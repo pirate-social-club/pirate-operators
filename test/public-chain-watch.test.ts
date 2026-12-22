@@ -13,7 +13,7 @@ const proofOf = (failure: Error, code = "public_post_provenance_unavailable") =>
   const client = watchChain({
     getTransactionReceipt: async () => { throw failure; },
   } as unknown as PublicClient);
-  return watched(client, () =>
+  return watched(() =>
     client.getTransactionReceipt({ hash: "0x" }).catch(() => {
       throw new CommunityError(code, 503);
     }),
@@ -43,7 +43,7 @@ test("a timeout in an earlier proof does not excuse the next one", async () => {
     getTransactionReceipt: async () => { throw failure; },
   } as unknown as PublicClient);
   const prove = () =>
-    watched(client, () =>
+    watched(() =>
       client.getTransactionReceipt({ hash: "0x" }).catch(() => {
         throw new CommunityError("public_post_provenance_unavailable", 503);
       }),
@@ -51,4 +51,23 @@ test("a timeout in an earlier proof does not excuse the next one", async () => {
   assert.equal(await prove(), true);
   failure = missing;
   assert.equal(await prove(), false);
+});
+
+test("of two proofs running together, one's timeout does not excuse the other's refusal", async () => {
+  let fail!: (error: Error) => void;
+  const client = watchChain({
+    getTransactionReceipt: ({ hash }: { hash: string }) =>
+      hash === "0x1" ? new Promise((_, reject) => { fail = reject; }) : Promise.reject(missing),
+    getBlock: () => new Promise((done) => setTimeout(done, 5)),
+  } as unknown as PublicClient);
+  const prove = (hash: "0x1" | "0x2") =>
+    watched(async () => {
+      await client.getTransactionReceipt({ hash }).catch(async () => {
+        await client.getBlock(); // Both have failed before either one reports.
+        throw new CommunityError("public_post_provenance_unavailable", 503);
+      });
+    }).catch((error: unknown) => chainUnreachable(error));
+  const both = Promise.all([prove("0x1"), prove("0x2")]);
+  fail(timeout);
+  assert.deepEqual(await both, [true, false]);
 });

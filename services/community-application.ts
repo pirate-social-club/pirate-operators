@@ -189,7 +189,7 @@ import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { createPublicResults, publicSongFeed } from "./public-song-feed.ts";
-import { warmPublicResults } from "./public-result-warmup.ts";
+import { warmDuring, warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
 import {
@@ -286,6 +286,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv {
   MEDIA: R2Bucket;
   /** Set by the process entry point. Without it every public read is verified anew. */
   PUBLIC_RESULTS?: PublicResultStore;
+  /** Set only by the scheduler, which renews answers before they run out. */
+  PUBLIC_RESULTS_RENEW?: boolean;
   /** The community's designated live host wallet; unset disables Live. */
   LIVE_HOST_WALLET?: string;
   LIVE_PAID_OWNER?: string;
@@ -1416,6 +1418,7 @@ async function communityFetchBusiness(
             configuration,
             reads: publicReads,
             runtime: async (config: CommunityConfig) => danceRuntime(config, true),
+            renew: env.PUBLIC_RESULTS_RENEW === true,
             background: env.LIVE_WAIT_UNTIL ?? (() => {}),
           },
           limit = Number(url.searchParams.get("limit") ?? 20);
@@ -3803,22 +3806,20 @@ export const keptPublicAnswers = createPublicResults();
 /** The scheduler tick of an entry point: maintenance, and warm public answers. */
 export async function communityTick(env: CommunityEnv) {
   const deployment = deploymentProfile(env),
-    warm = isWeb2Deployment(deployment)
-      ? warmPublicResults(
-          (path, waitUntil) =>
-            communityFetch(new Request(deployment.origin + path), {
-              ...env,
-              PUBLIC_RESULTS: keptPublicAnswers,
-              LIVE_WAIT_UNTIL: waitUntil,
-            }),
-          ["/api/feed", "/api/media/feed"],
-        )
-      : undefined;
-  try {
-    await communityScheduled(env);
-  } finally {
-    await warm;
-  }
+    maintenance = () => communityScheduled(env);
+  if (!isWeb2Deployment(deployment)) return maintenance();
+  await warmDuring(maintenance, () =>
+    warmPublicResults(
+      (path, waitUntil) =>
+        communityFetch(new Request(deployment.origin + path), {
+          ...env,
+          PUBLIC_RESULTS: keptPublicAnswers,
+          PUBLIC_RESULTS_RENEW: true,
+          LIVE_WAIT_UNTIL: waitUntil,
+        }),
+      ["/api/feed", "/api/media/feed"],
+    ),
+  );
 }
 
 export default {

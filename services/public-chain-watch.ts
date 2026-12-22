@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { PublicClient } from "viem";
 import { CommunityError } from "../packages/community/common.ts";
 import { isRegistrationAnchorFallbackAllowed } from "./community-registration-block.ts";
@@ -8,17 +9,19 @@ export class ChainUnreachable extends Error {}
 export const chainUnreachable = (error: unknown) =>
   error instanceof ChainUnreachable || isRegistrationAnchorFallbackAllowed(error);
 
-const failures = new WeakMap<object, { count: number }>();
-/** Counts the reads of this client that did not reach the chain. */
+/** The proof a read belongs to. Several run at a time on one client, and one
+ * proof's network failure must not excuse another one's refusal. */
+const proofs = new AsyncLocalStorage<{ count: number }>();
+/** Tells the proof that made it when a read did not reach the chain. */
 export function watchChain<T extends PublicClient>(client: T): T {
-  const seen = { count: 0 };
-  const watched = new Proxy(client, {
+  return new Proxy(client, {
     get(target, name) {
       const value = Reflect.get(target, name);
       if (typeof value !== "function") return value;
       return (...args: unknown[]) => {
-        const result: unknown = Reflect.apply(value, target, args);
-        if (result instanceof Promise)
+        const seen = proofs.getStore(),
+          result: unknown = Reflect.apply(value, target, args);
+        if (seen && result instanceof Promise)
           result.catch((error: unknown) => {
             if (chainUnreachable(error)) seen.count++;
           });
@@ -26,23 +29,19 @@ export function watchChain<T extends PublicClient>(client: T): T {
       };
     },
   });
-  failures.set(watched, seen);
-  return watched;
 }
 
 /** The two answers readers give for a read that failed, whatever the reason. */
 const MASKED = new Set(["public_post_provenance_unavailable", "video_read_unavailable"]);
 /** Runs one proof. If it failed with a masked answer while the chain was out of
  * reach, says so. Every other failure stays the refusal it is. */
-export async function watched<T>(client: PublicClient, proof: () => Promise<T>): Promise<T> {
-  const seen = failures.get(client),
-    before = seen?.count ?? 0;
+export async function watched<T>(proof: () => Promise<T>): Promise<T> {
+  const seen = { count: 0 };
   try {
-    return await proof();
+    return await proofs.run(seen, proof);
   } catch (error) {
     if (
-      seen &&
-      seen.count > before &&
+      seen.count > 0 &&
       error instanceof CommunityError &&
       MASKED.has(error.code)
     )

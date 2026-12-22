@@ -1,8 +1,30 @@
-/** Keeps the public answers ready between visitors. Each scheduler tick, one a
- * minute, asks for them once the way a visitor does and waits for the refresh
- * that starts. An answer may be served for 90 s, so a late tick or a slow
- * refresh leaves no gap. It never fails the tick: a visitor would then get the
- * same error, or a real check, on their own request. */
+/** Runs the scheduler's work with the public answers kept ready beside it. The
+ * next tick starts only after this one has ended, on the same one-minute grid,
+ * so work that takes longer would leave them to run out. */
+export async function warmDuring(
+  work: () => Promise<void>,
+  warm: () => Promise<void>,
+  every = 60_000,
+) {
+  let warming: Promise<void> | undefined;
+  const start = () => {
+    warming ??= warm().finally(() => { warming = undefined; });
+  };
+  start();
+  const timer = setInterval(start, every);
+  try {
+    await work();
+  } finally {
+    clearInterval(timer);
+    await warming;
+  }
+}
+
+/** Keeps the public answers ready between visitors. Once a minute it asks for
+ * them the way a visitor does and waits for the refresh that starts. An answer
+ * may be served for 90 s, so a late tick or a slow refresh leaves no gap. It
+ * never fails the tick: a visitor would then get the same error, or a real
+ * check, on their own request. */
 export async function warmPublicResults(
   ask: (path: string, waitUntil: (work: Promise<unknown>) => void) => Promise<Response>,
   paths: readonly string[],

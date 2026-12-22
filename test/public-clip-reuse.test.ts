@@ -62,7 +62,7 @@ test("public clips are reused, refreshed and withdrawn as agreed", { timeout: 24
   const store = new RecordingStore({
     now: () => now,
     unreachable: chainUnreachable,
-    places: { playback: 8 },
+    places: { playback: 8, clips: 2 },
   });
   env.PUBLIC_RESULTS = store;
   env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
@@ -190,7 +190,7 @@ test("a clip removed by its author or the community owner leaves the kept answer
   await f.chain.nextRevision();
   assert.equal((await f.application.fetch("/api/media/feed")).status, 200); // Bring the song index up to the chain first.
   let refreshes: Promise<unknown>[] = [];
-  env.PUBLIC_RESULTS = new RecordingStore({ now: Date.now, unreachable: chainUnreachable, places: { playback: 8 } });
+  env.PUBLIC_RESULTS = new RecordingStore({ now: Date.now, unreachable: chainUnreachable, places: { playback: 8, clips: 2 } });
   env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
   const ask = async (path: string, headers: Record<string, string> = {}) => {
     const start = f.chain.rpcMethods.length,

@@ -9,6 +9,14 @@ import { reported, watched } from "./public-chain-watch.ts";
 import { localSongs, retireOtherConfigurations, settledSongs } from "./public-result-local.ts";
 import type { PublicCheck, PublicResultStore } from "./public-result-store.ts";
 
+/** Clips proved at a time, so a full page is ready well before its 90 s end. */
+const CLIPS_AT_A_TIME = 5;
+/** A visitor's refresh leaves out a clip proved less than this long ago. */
+const YOUNG_MS = 45_000;
+/** The scheduler leaves out only what was proved just now: whatever it passes
+ * over must last until its next tick, a minute later, has ended. */
+const YOUNG_FOR_TICK_MS = 5_000;
+
 interface Proof extends ProvedClip {
   readonly config: CommunityConfig;
   /** The clip's own row and the song rows it was proved with. */
@@ -33,6 +41,8 @@ export interface PublicClipInput {
   /** The runtime opened with a configuration this request has just read. */
   runtime: (config: CommunityConfig) => Promise<ClipRuntime>;
   background: (refresh: Promise<unknown>) => void;
+  /** The scheduler asks, and proves the page again before it is needed. */
+  renew?: boolean;
 }
 /** Proved clips, and the configuration they were proved under. */
 export interface ReusedClips {
@@ -71,12 +81,20 @@ export async function publicClipFeed(
       store.drop(key.page(limit));
   }
   // What this request proved itself, in case it may not be kept.
-  const own = new Map<string, Proof>();
-  const page = await store
-    .read<Page>(key.page(limit), (check) => provePage(input, limit, check, own), input.background)
-    .catch((error: unknown) => {
-      throw reported(error);
-    });
+  const own = new Map<string, Proof>(),
+    prove = (check: PublicCheck) => provePage(input, limit, check, own);
+  let page: Page | undefined;
+  if (input.renew) {
+    // One check per tick: a failed one is not tried again before the next.
+    await store.renew(key.page(limit), prove);
+    page = store.peek<Page>(key.page(limit));
+    if (!page) throw new CommunityError("public_result_busy", 503);
+  } else
+    page = await store
+      .read<Page>(key.page(limit), prove, input.background)
+      .catch((error: unknown) => {
+        throw reported(error);
+      });
   const songs = await localSongs(db, communityId);
   return {
     config: page.config,
@@ -89,43 +107,71 @@ export async function publicClipFeed(
   };
 }
 
+interface Answer {
+  readonly record: MediaRecord;
+  /** Proved a short while ago, and still the same clip. */
+  readonly known?: Proof;
+  readonly clip?: ProvedClip;
+  /** False when the chain could not be asked. */
+  readonly refused?: boolean;
+}
+/** Runs `task` for every item, `limit` at a time, and keeps their order. */
+async function atMost<T, R>(limit: number, items: readonly T[], task: (item: T) => Promise<R>) {
+  const results: R[] = [];
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const at = next++;
+        results[at] = await task(items[at]!);
+      }
+    }),
+  );
+  return results;
+}
+
 async function provePage(
   input: PublicClipInput,
   limit: number,
   check: PublicCheck,
   own: Map<string, Proof>,
 ): Promise<Page> {
-  const { store, db, communityId, reads } = input,
-    key = keys(communityId);
+  const { store, db, communityId } = input,
+    key = keys(communityId),
+    young = input.renew ? YOUNG_FOR_TICK_MS : YOUNG_MS;
   return proveUnder(input, check, async (config, media) => {
     const {
       value: answers,
       songs,
       settled,
     } = await settledSongs(db, communityId, async () => {
-      const answers: { record: MediaRecord; clip?: ProvedClip; refused?: boolean }[] = [];
-      for (const record of await media.ports.repository.feed(limit))
+      const records = await media.ports.repository.feed(limit),
+        songs = await localSongs(db, communityId);
+      return atMost(CLIPS_AT_A_TIME, records, async (record): Promise<Answer> => {
+        // It keeps its own age: this page does not make it any younger.
+        const known = store.peek<Proof>(key.clip(record.id), young);
+        if (known && same(known, record, songs) && canonical(known.config) === canonical(config))
+          return { record, known };
         try {
-          answers.push(
-            await watched(reads.client, () => media.provePublicClip(record.id)),
-          );
+          return await watched(() => media.provePublicClip(record.id));
         } catch (error) {
-          answers.push({ record, refused: !store.unreachable(error) });
+          return { record, refused: !store.unreachable(error) };
         }
-      return answers;
+      });
     });
     return () => {
       // A clip that could not be asked about keeps the answer it has, no longer
       // than that one lasts, and this page is not kept without it.
       if (!settled || answers.some((answer) => answer.refused === false)) check.incomplete();
-      for (const { record, clip, refused } of answers) {
-        const known: Refused = { config, record: canonical(record), songs };
-        if (clip) {
-          own.set(record.id, { ...known, ...clip });
-          if (settled) store.put(key.clip(record.id), { ...known, ...clip }, check.startedAt);
+      for (const { record, known, clip, refused } of answers) {
+        const now: Refused = { config, record: canonical(record), songs };
+        if (known) own.set(record.id, known);
+        else if (clip) {
+          own.set(record.id, { ...now, ...clip });
+          if (settled) store.put(key.clip(record.id), { ...now, ...clip }, check.startedAt);
         } else if (refused) {
           store.refuse(key.clip(record.id), check.startedAt);
-          if (settled) store.put(key.refused(record.id), known, check.startedAt);
+          if (settled) store.put(key.refused(record.id), now, check.startedAt);
         }
       }
       return { config };
@@ -141,7 +187,7 @@ export async function publicClip(
   id: string,
   now: number,
 ): Promise<ReusedClips | undefined> {
-  const { store, db, communityId, reads } = input,
+  const { store, db, communityId } = input,
     key = keys(communityId).clip(id),
     record = await new MediaRepository(db, communityId).get(id);
   if (!record.publicationConsent || record.purpose === "private-review") return;
@@ -154,7 +200,7 @@ export async function publicClip(
       (check) =>
         proveUnder(input, check, async (config, media) => {
           const { value, songs, settled } = await settledSongs(db, communityId, () =>
-            watched(reads.client, () => media.provePublicClip(id)),
+            watched(() => media.provePublicClip(id)),
           );
           return () => {
             if (!settled) check.incomplete();

@@ -25,6 +25,8 @@ const LOST_MS = 60_000;
 const POLL_MS = 50;
 /** How long a request watches another one's check before it makes its own. */
 const PATIENCE_MS = 3_000;
+/** How long the scheduler waits for a running check before it leaves its own out. */
+const RENEW_WAIT_MS = 20_000;
 /** Checks of one answer at a time, so a burst cannot flood the chain service. */
 const MAX_CHECKS = 2;
 
@@ -95,9 +97,21 @@ export class PublicResultStore {
     return answer;
   }
 
-  /** What would be served now, so the caller can compare it with its database. */
-  peek<T>(key: string) {
-    return this.held(key, PUBLIC_RESULT_MAX_MS)?.value as T | undefined;
+  /** What would be served now, so the caller can compare it with its database.
+   * `younger` asks for an answer proved less than that long ago. */
+  peek<T>(key: string, younger = PUBLIC_RESULT_MAX_MS + 1) {
+    return this.held(key, younger - 1)?.value as T | undefined;
+  }
+
+  /** The scheduler's check: also of an answer that is still fresh, and after a
+   * running one, which may have left out what it found young enough. */
+  async renew<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<void> {
+    const since = this.now();
+    while (this.checks(key) || !this.free(key)) {
+      if (this.now() - since > RENEW_WAIT_MS) return;
+      await this.wait(POLL_MS);
+    }
+    await this.refresh(key, verify);
   }
 
   /** Verifies again unless a check is running. Never rejects. */

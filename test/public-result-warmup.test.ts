@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PublicResultStore } from "../services/public-result-store.ts";
-import { warmPublicResults } from "../services/public-result-warmup.ts";
+import { warmDuring, warmPublicResults } from "../services/public-result-warmup.ts";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -54,4 +54,42 @@ test("with a tick a minute, late or slow ones included, a visitor never waits", 
     await tick();
     assert.equal(checks, before + 1);
   }
+});
+
+test("work that takes longer than a minute keeps the answers warm, and its end is not held up", async () => {
+  let warmed = 0,
+    end!: () => void;
+  const tick = warmDuring(
+    () => new Promise<void>((done) => { end = done; }),
+    async () => { warmed++; },
+    10,
+  );
+  await new Promise((done) => setTimeout(done, 100));
+  assert.ok(warmed >= 3, `warmed ${warmed} times`);
+  end();
+  await tick;
+  const after = warmed;
+  await new Promise((done) => setTimeout(done, 40));
+  assert.equal(warmed, after, "nothing runs on after the tick");
+});
+
+test("a slow warm-up is not started twice, and failing work still fails", async () => {
+  let running = 0,
+    most = 0;
+  await assert.rejects(
+    warmDuring(
+      async () => {
+        await new Promise((done) => setTimeout(done, 60));
+        throw new Error("maintenance failed");
+      },
+      async () => {
+        most = Math.max(most, ++running);
+        await new Promise((done) => setTimeout(done, 35));
+        running--;
+      },
+      10,
+    ),
+    /maintenance failed/,
+  );
+  assert.deepEqual([most, running], [1, 0]);
 });

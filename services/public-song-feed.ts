@@ -13,7 +13,8 @@ export const createPublicResults = (
   new PublicResultStore({
     now,
     unreachable: chainUnreachable,
-    places: { playback: 8 },
+    // Page sizes share their places: a caller chooses the size freely.
+    places: { playback: 8, clips: 2 },
     ...(wait ? { wait } : {}),
   });
 
@@ -47,7 +48,7 @@ export async function publicSongFeed(input: {
         retireOtherConfigurations(store, config, check.startedAt);
         const { value: posts, songs, settled } = await settledSongs(db, communityId, () =>
           // Covers are the community's own data and are added on every call.
-          watched(reads.client, () => publicSongViews(db, config, { ...reads, artwork: undefined })),
+          watched(() => publicSongViews(db, config, { ...reads, artwork: undefined })),
         );
         if (!settled) check.incomplete();
         return { config, posts, songs };
