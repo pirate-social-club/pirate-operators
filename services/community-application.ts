@@ -248,9 +248,12 @@ import { verifyDanceSourceAt } from "../packages/dance-chain/reader.ts";
 import { danceReadPort } from "../packages/dance-chain/rpc.ts";
 import {
   createPrivatePracticeDance,
+  createPublicDanceRuntime,
   type CommunityPrivateDance,
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
+import { MediaRepository } from "../packages/community-media/repository.ts";
+import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
@@ -386,8 +389,10 @@ export interface CommunityDependencies {
     quicknetFetch?: typeof fetch;
   };
   /** Admitted private Dance runtime. Absent until source, authority and renderer are selected. */
-  /** `opened` says the caller has just authenticated this configuration for the
-   * public feed or playback, so only the closing check reads it from the chain again. */
+  /** `opened` says the caller has just authenticated this configuration for a
+   * public clip, the public feed or the published verdicts. The opening check does
+   * not read it from the chain again, and the runtime serves those alone, with
+   * the removal of public clips, without the Dance policy. */
   privateDance?(config: CommunityConfig, opened?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
 export function communityPrivateDanceDefaults(
@@ -785,18 +790,10 @@ function web2PrivateDanceV2Factory(
   now?: () => number,
 ) {
   return async (config: CommunityConfig, opened = false) => {
-    const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
-      env,
-      config,
-      publicReads,
-    );
     const currentProfile = communityPrivatePractice(env, deployment);
     insist(
-      selectedInputs &&
-        currentProfile?.activities.dance?.kind === "private-v2" &&
-        canonical(currentProfile) === canonical(privatePractice) &&
-        hashJson(selectedInputs.policy) ===
-          currentProfile.activities.dance.policyHash,
+      currentProfile?.activities.dance?.kind === "private-v2" &&
+        canonical(currentProfile) === canonical(privatePractice),
       "dance_private_v2_runtime_required",
       503,
     );
@@ -832,6 +829,50 @@ function web2PrivateDanceV2Factory(
       reads: publicReads,
       currentConfiguration: checkedConfig,
     });
+    const video: NonNullable<CommunityMediaPorts["video"]> = {
+      reads:publicReads,
+      currentConfiguration:checkedConfig,
+      posting:()=>firstSongRuntime(env,captured,freshConfig,deployment).posting,
+      publishingAvailable() {
+        if (!env.COMMUNITY_PIN_SERVICE || !env.OWNER_GRANT_JSON || !env.OWNER_AUTHORIZATION_JSON)
+          return false;
+        try {
+          const { ownerGrant } = firstSongRuntime(env, captured, freshConfig, deployment).posting;
+          const at = Math.floor((env.CLOCK_NOW ?? Date.now)() / 1000);
+          return !!ownerGrant && ownerGrant.validFrom <= at && at < ownerGrant.expiresAt;
+        } catch {
+          // Malformed or mismatched attachments must not block private practice.
+          return false;
+        }
+      },
+      pin:async request=>{
+        insist(env.COMMUNITY_PIN_SERVICE,"community_pin_service_unavailable",503);
+        return env.COMMUNITY_PIN_SERVICE.fetch(request);
+      },
+    };
+    if (opened)
+      return createPublicDanceRuntime({
+        db: env.DB,
+        bucket: env.MEDIA,
+        config: captured,
+        song,
+        video,
+        freshConfiguration: freshConfig,
+        current,
+        now,
+      });
+    const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
+      env,
+      config,
+      publicReads,
+    );
+    insist(
+      selectedInputs &&
+        hashJson(selectedInputs.policy) ===
+          currentProfile.activities.dance.policyHash,
+      "dance_private_v2_runtime_required",
+      503,
+    );
     const songByPostId = createDancePublishedSongFactsByPostId({
       db: env.DB,
       config: captured,
@@ -851,27 +892,7 @@ function web2PrivateDanceV2Factory(
         publicVideo: { reads: publicReads, currentConfiguration: freshConfig },
       }),
       renderer: selectedInputs.renderer,
-      video: {
-        reads:publicReads,
-        currentConfiguration:checkedConfig,
-        posting:()=>firstSongRuntime(env,captured,freshConfig,deployment).posting,
-        publishingAvailable() {
-          if (!env.COMMUNITY_PIN_SERVICE || !env.OWNER_GRANT_JSON || !env.OWNER_AUTHORIZATION_JSON)
-            return false;
-          try {
-            const { ownerGrant } = firstSongRuntime(env, captured, freshConfig, deployment).posting;
-            const at = Math.floor((env.CLOCK_NOW ?? Date.now)() / 1000);
-            return !!ownerGrant && ownerGrant.validFrom <= at && at < ownerGrant.expiresAt;
-          } catch {
-            // Malformed or mismatched attachments must not block private practice.
-            return false;
-          }
-        },
-        pin:async request=>{
-          insist(env.COMMUNITY_PIN_SERVICE,"community_pin_service_unavailable",503);
-          return env.COMMUNITY_PIN_SERVICE.fetch(request);
-        },
-      },
+      video,
       song,
       songByPostId,
       currentConfiguration: freshConfig,
@@ -1357,11 +1378,34 @@ async function communityFetchBusiness(
     ) {
       // The history snapshot is this request's own authenticated read, so the
       // public feed and playback open with it instead of reading the same facts twice.
+      const clipId =
+        request.method === "GET" || request.method === "HEAD"
+          ? /^\/api\/media\/([a-f0-9-]{36})\/playback$/.exec(url.pathname)?.[1]
+          : undefined;
+      const isPublicClip = (id: string) =>
+        new MediaRepository(env.DB, context.communityId).isPublicClip(id);
       const publicRead =
         privateDanceV2Route &&
         ((request.method === "GET" && url.pathname === "/api/media/feed") ||
-          ((request.method === "GET" || request.method === "HEAD") &&
-            /^\/api\/media\/[a-f0-9-]{36}\/playback$/.test(url.pathname)));
+          (clipId !== undefined && (await isPublicClip(clipId))));
+      // A public clip that can be watched can be taken down, and its author can
+      // find it. These open with a fresh read and keep every check of who asks.
+      const removedId =
+        request.method === "DELETE"
+          ? /^\/api\/media\/([a-f0-9-]{36})$/.exec(url.pathname)?.[1]
+          : request.method === "POST"
+            ? /^\/api\/media\/([a-f0-9-]{36})\/revoke$/.exec(url.pathname)?.[1]
+            : undefined;
+      const publicControl =
+        privateDanceV2Route &&
+        ((request.method === "GET" && url.pathname === "/api/media") ||
+          (removedId !== undefined && (await isPublicClip(removedId))));
+      // Published verdicts open with a fresh read, as before.
+      const verdictRead =
+        privateDanceV2Route &&
+        request.method === "GET" &&
+        url.pathname === "/api/public/dance/verdicts";
+      const withoutPolicy = publicRead || publicControl || verdictRead;
       const currentConfig = await configuration(privateDanceV2Route && !publicRead);
       if (privateDanceV2Route) {
         insist(
@@ -1371,8 +1415,8 @@ async function communityFetchBusiness(
           409,
         );
       }
-      const runtime = await ports.privateDance(currentConfig, publicRead);
-      if (privateDanceV2Route) {
+      const runtime = await ports.privateDance(currentConfig, withoutPolicy);
+      if (privateDanceV2Route && !withoutPolicy) {
         insist(
           runtime.privateV2 &&
             runtime.privateV2.policyHash ===
@@ -2459,10 +2503,28 @@ async function communityFetchBusiness(
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */
     const danceRuntime = () => resolveDanceRuntime(config);
+    /** Whether people can still watch public videos when that runtime is null.
+     * Watching needs no Dance policy; posting, takes and reviews do. */
+    const watchesWithoutPolicy = async () => {
+      if (
+        !web2 ||
+        !ports.privateDance ||
+        env.DANCE_PRODUCTION_INPUTS ||
+        !privatePractice?.activities.dance ||
+        !(hasProvidedDance || hasWeb2PrivateDanceV2Bindings(env))
+      )
+        return false;
+      try {
+        return (await ports.privateDance(config, true)).hasPublicPosting;
+      } catch {
+        return false;
+      }
+    };
     if (
       request.method === "GET" &&
       url.pathname === "/.well-known/pirate-client.json"
     ) {
+      const dance = await danceRuntime();
       const boot: CommunityClientConfig = {
         schema: "pirate.community-client-config/1",
         communityId: config.communityId,
@@ -2472,7 +2534,7 @@ async function communityFetchBusiness(
         defaultLanguage: "en",
         supportedLanguages: ["en"],
         mirrors: configuredMirrors(env.COMMUNITY_MIRRORS_JSON),
-        ...((await danceRuntime())?.hasPublicPosting ? { publicVideo: true } : {}),
+        ...((dance ? dance.hasPublicPosting : await watchesWithoutPolicy()) ? { publicVideo: true } : {}),
       };
       return reply(boot);
     }
@@ -2491,7 +2553,11 @@ async function communityFetchBusiness(
       let danceSongs: CommunityCapabilities["danceSongs"] | undefined;
       const checkDance = async () => {
         const runtime = await danceRuntime();
-        if (!runtime) return;
+        if (!runtime) {
+          // publicVideoPublishing stays false: people watch, nobody posts.
+          publicVideo = await watchesWithoutPolicy();
+          return;
+        }
         // The entry point is account-wide. The selected song and member
         // authority are checked again before a public release.
         publicVideo = runtime.hasPublicPosting;
@@ -3097,16 +3163,17 @@ async function web2DanceRuntime(
   ports: CommunityDependencies,
   config: CommunityConfig,
   provided?: CommunityDependencies,
+  withoutPolicy = false,
 ) {
   const privatePractice = communityPrivatePractice(env, deployment);
   if(privatePractice?.activities.dance && (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))) {
     ports = withWeb2Dance(env, deployment, privatePractice, ports);
     insist(ports.privateDance,"dance_private_v2_runtime_required",503);
-    const runtime = await ports.privateDance(config);
+    const runtime = await ports.privateDance(config, withoutPolicy);
     insist(
       runtime.communityId === config.communityId &&
-        runtime.privateV2 &&
-        runtime.privateV2.policyHash === privatePractice.activities.dance.policyHash,
+        (withoutPolicy ||
+          runtime.privateV2?.policyHash === privatePractice.activities.dance.policyHash),
       "dance_private_v2_runtime_required",
       503,
     );
@@ -3122,7 +3189,23 @@ async function maintainWeb2Media(
   provided?: CommunityDependencies,
 ) {
   try {
-    await (await web2DanceRuntime(env, deployment, ports, config, provided))?.tick();
+    let runtime: CommunityPrivateDance | null;
+    try {
+      runtime = await web2DanceRuntime(env, deployment, ports, config, provided);
+    } catch (error) {
+      // Without its policy a public clip can still be taken down, so what that
+      // left unfinished is finished here. The scheduler still hears why the
+      // rest did not run.
+      try {
+        await (
+          await web2DanceRuntime(env, deployment, ports, config, provided, true)
+        )?.finishPublicRemovals();
+      } catch (removal) {
+        throw new AggregateError([error, removal], "community_scheduled_failed");
+      }
+      throw error;
+    }
+    await runtime?.tick();
   } finally {
     // After the tick: a new selection advances the host context revision that
     // the tick's own decisions are checked against.

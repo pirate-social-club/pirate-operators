@@ -16,8 +16,8 @@
 // - someone other than the controller switches a song;
 // - off still admits new takes, breaks a take already started, or is undone by a tick;
 // - on does not bring back the same selection;
-// - the public verdict list is refused before Dance has started, or a changed
-//   policy is reported as an empty list.
+// - the public verdict list is refused before Dance has started, or because the
+//   policy changed; new takes are admitted under a policy that differs.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -324,11 +324,19 @@ test(
     assert.equal((await catalogue()).choices.length, 1);
     assert.deepEqual(await f.selections(), selected);
 
-    // A saved policy that differs is a refusal, never an empty list.
+    // A policy that differs from the saved one stops new takes. Published
+    // verdicts stay readable; this community has none.
     f.install(f.policy("Another rubric."));
+    const other = await take("take-under-another-policy");
+    assert.equal(other.status, 409);
+    assert.deepEqual(await other.json(), { error: "dance_private_policy_changed" });
     assert.deepEqual(await f.verdicts(), {
-      status: 409,
-      body: { error: "dance_private_policy_changed" },
+      status: 200,
+      body: {
+        version: "pirate.dance-public-verdicts/1",
+        communityId: f.communityId,
+        items: [],
+      },
     });
   },
 );

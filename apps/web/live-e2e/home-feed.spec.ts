@@ -1111,6 +1111,26 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(videos(page)).toHaveCount(0);
     });
 
+    // What the server answers after a configuration revision without its Dance policy.
+    test("videos that can be watched but not posted play, and no posting is offered", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        capabilities: { publicVideo: true, publicVideoPublishing: false },
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+
+      await page.goto(`${site.origin}/#/publish`);
+      await expect(
+        page.getByRole("heading", { name: "Publishing isn’t available" }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Post a video", exact: true }),
+      ).toHaveCount(0);
+    });
+
     test("until the community answers Home waits, and shows nothing it may take back", async ({
       page,
     }) => {

@@ -68,8 +68,8 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
       rubricText: "Private practice take.",
       mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
     };
-    // The policy belongs to one configuration revision. After another one, the
-    // product refuses public video until the matching policy is installed.
+    // The policy belongs to one configuration revision. After another one,
+    // everything private or new is refused until the matching policy is installed.
     const installPolicy = (configurationRevision: number) => {
       const current = { ...policy, configurationRevision };
       Object.assign(env, {
@@ -225,6 +225,7 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
     return {
       f,
       ids,
+      owner,
       renewPolicy: () => installPolicy(f.application.configuration().configurationRevision),
     };
   } catch (error) {

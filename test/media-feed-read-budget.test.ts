@@ -126,11 +126,8 @@ test(
         [409, "dance_private_configuration_changed"],
       );
       const later = await play();
-      assert.deepEqual(
-        [later.status, JSON.parse(text(later.bytes)).error],
-        [503, "dance_private_policy_changed"],
-        "no clip is served under a policy of the old configuration",
-      );
+      assert.equal(later.status, 200, "a published clip does not need the Dance policy");
+      assert.deepEqual(later.bytes, whole.bytes);
       renewPolicy();
       const renewed = await play();
       assert.equal(renewed.status, 200, "the matching policy opens the new configuration");

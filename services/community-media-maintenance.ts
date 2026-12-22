@@ -76,6 +76,13 @@ export async function eraseCommunityMedia(
   }
 }
 
+/** Finishes removals of public clips and does nothing else: no clip is expired,
+ * processed or published here. Each attempt keeps its own failure. */
+export async function finishPublicRemovals(service: CommunityMedia) {
+  for (const record of await service.ports.repository.unfinishedPublicRemovals(10))
+    await service.erase(record);
+}
+
 // A concurrent writer owns the newer revision. Leave it for the next sweep.
 async function saveRecovery(
   service: CommunityMedia,
