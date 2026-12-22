@@ -29,6 +29,7 @@ const worker = build({
   stdin: {
     resolveDir: process.cwd(),
     contents: `
+      import { Bee, FeedIndex, PrivateKey, Topic } from "@ethersphere/bee-js";
       import { createSwarmLiveTransport } from "./services/community-live-swarm.ts";
       import { communityLiveApi } from "./services/community-live.ts";
       import { withInstalledPaidLive } from "./services/live-paid-runtime.ts";
@@ -56,6 +57,13 @@ const worker = build({
             return new Response(null, { status: 204 });
           } finally { writer.close(); }
         }
+        if (path === "/write-slot") {
+          const { slot, payload } = await request.json();
+          const { topic } = await bindings.DB.prepare("SELECT feed_topic AS topic FROM live_swarm_publications").first();
+          await new Bee("${NODE}").feed.makeWriter(new Topic(topic), new PrivateKey("${FEED_KEY}"))
+            .uploadPayload("${"22".repeat(32)}", payload, { index: FeedIndex.fromBigInt(BigInt(slot)) });
+          return new Response(null, { status: 204 });
+        }
         if (path === "/directory-reads") return reply(directoryReads);
         const gateway = request.headers.get("x-test-gateway");
         const env = { ...bindings, ...settings, ...(gateway ? { LIVE_SWARM_GATEWAY_URL: gateway } : {}),
@@ -82,10 +90,11 @@ const playlist = (segments: number, end = false) =>
   Array.from({ length: segments }, (_, i) => `#EXTINF:2,\nsegment-${i + 1}.m4s\n`).join("") +
   (end ? "#EXT-X-ENDLIST\n" : "");
 
-/** A storage node with a slow feed lookup. Uploads and signatures are the writer's own. */
+/** A storage node with slow feed reads, whether of one slot or a search for the newest one.
+ * Uploads and signatures are the writer's own. */
 async function start(t: TestContext) {
   const files = new Map<string, Buffer>(), chunks = new Map<string, Buffer>(), gets: string[] = [];
-  let feed: { payload: Buffer; index: number } | undefined, slow = false, failing = 0;
+  let feed: { payload: Buffer; index: number } | undefined, slow = false, failing = 0, searchMs = 0;
   async function node(request: WorkerRequest) {
     const url = new URL(request.url), [, kind, id = "", identifier = ""] = url.pathname.split("/");
     if (url.origin !== NODE) return new WorkerResponse(null, { status: 403 });
@@ -103,10 +112,11 @@ async function start(t: TestContext) {
       return WorkerResponse.json({ reference }, { status: 201 });
     }
     if (kind === "bzz") return found(files.get(id));
-    if (kind === "chunks") return found(chunks.get(id));
-    const current = feed;
+    const current = feed, chunk = chunks.get(id);
+    if (kind === "feeds" && searchMs) await new Promise(resolve => setTimeout(resolve, searchMs));
     if (slow) await new Promise(resolve => setTimeout(resolve, LOOKUP_MS));
     if (failing > 0) { failing--; return new WorkerResponse(null, { status: 503 }); }
+    if (kind === "chunks") return found(chunk);
     if (!current) return found();
     return new WorkerResponse(current.payload, { headers: {
       "swarm-feed-index": current.index.toString(16).padStart(16, "0"),
@@ -140,7 +150,22 @@ async function start(t: TestContext) {
   };
   return {
     publish, read, gets,
-    lookups: () => gets.filter(path => path.startsWith("/feeds/")).length,
+    lookups: () => gets.filter(path => /^\/(feeds|chunks)\//.test(path)).length,
+    searches: () => gets.filter(path => path.startsWith("/feeds/")).length,
+    delaySearches(ms: number) { searchMs = ms; },
+    dropSlots() { chunks.clear(); },
+    latest: () => feed!.payload.toString(),
+    /** Sign other bytes for one slot with the feed's own key. A search finds them only if asked to. */
+    async writeSlot(slot: number, payload: string, newest = false) {
+      const before = feed;
+      const response = await runtime.dispatchFetch("https://community.invalid/write-slot",
+        { method: "POST", body: JSON.stringify({ slot, payload }) });
+      assert.equal(response.status, 204, await response.text());
+      feed = newest ? { payload: Buffer.from(payload), index: slot } : before;
+    },
+    async unconfirmPlaylists() {
+      await community.db.prepare("UPDATE live_swarm_publication_events SET status='uploading' WHERE kind='playlist'").run();
+    },
     directoryReads: async () => await (await runtime.dispatchFetch("https://community.invalid/directory-reads")).json() as number,
     failFeed(count: number) { failing = count; },
     async authority(state: string, change: Record<string, unknown>) {
@@ -166,7 +191,7 @@ test("viewers share one closed playlist read briefly, then look the feed up agai
   assert.match(together[0]!.body, /#EXT-X-ENDLIST/);
   assert.equal(together[0]!.body.split(GATEWAY + "/bzz/").length - 1, 2);
   assert.equal(live.lookups(), 1, live.gets.join("\n"));
-  assert.equal(live.gets.length, 2, "one feed lookup and one playlist object");
+  assert.equal(live.gets.length, 2, "one feed read and one playlist object");
 
   const startedAt = performance.now();
   assert.equal((await live.read()).body, together[0]!.body);
@@ -310,6 +335,68 @@ test("a failed or abandoned playlist read does not hold up the next viewer", { t
   for (const view of await Promise.all(staying)) assert.equal(view.status, 200, view.body);
   await left;
   assert.ok(live.lookups() - lookups <= 2, "waiting viewers each started a read");
+});
+
+for (const state of ["live", "sealed"] as const) {
+  test(`a ${state} playlist does not wait for a feed search that takes 9 s`, { timeout: 40_000 }, async t => {
+    const live = await start(t), sealed = state === "sealed";
+    await live.publish([...media, ["live.m3u8", playlist(1, sealed)]], sealed);
+    if (sealed) await live.authority("ended", { state: "ended", endedAtMs: now });
+    live.delaySearches(9_000);
+    const startedAt = performance.now(), view = await live.read();
+    const elapsed = performance.now() - startedAt;
+    assert.equal(view.status, 200, view.body);
+    assert.equal((view.body.match(/#EXTINF:/g) ?? []).length, 1);
+    assert.ok(elapsed < 2_000, `the playlist took ${elapsed} ms`);
+    assert.equal(live.searches(), 0);
+  });
+}
+
+for (const fault of ["different bytes", "an earlier playlist", "nothing"] as const) {
+  test(`a sealed replay whose slot holds ${fault} is unavailable, whatever a search would find`, { timeout: 40_000 }, async t => {
+    const live = await start(t);
+    await live.publish([...media, ["live.m3u8", playlist(1)]]);
+    const earlier = live.latest();
+    await live.publish([["segment-2.m4s", "second"], ["live.m3u8", playlist(2, true)]], true);
+    await live.authority("ended", { state: "ended", endedAtMs: now });
+    if (fault === "nothing") live.dropSlots();
+    else await live.writeSlot(1, fault === "different bytes" ? "#EXTM3U\n#EXT-X-ENDLIST\n" : earlier);
+    const view = await live.read();
+    assert.deepEqual([view.status, JSON.parse(view.body).error], [503, "live_playlist_unavailable"]);
+    assert.equal(live.searches(), 0);
+  });
+}
+
+for (const fault of ["different bytes", "nothing"] as const) {
+  test(`a live playlist whose slot holds ${fault} is found by one search`, { timeout: 40_000 }, async t => {
+    const live = await start(t);
+    await live.publish([...media, ["live.m3u8", playlist(1)]]);
+    if (fault === "nothing") live.dropSlots();
+    else await live.writeSlot(0, "#EXTM3U\n#EXTINF:2,\nother.m4s\n");
+    const view = await live.read();
+    assert.equal(view.status, 200, view.body);
+    assert.equal(view.body.split(GATEWAY + "/bzz/").length - 1, 2);
+    assert.equal(live.searches(), 1);
+  });
+}
+
+test("a live playlist found by a search must be one that the journal holds", { timeout: 40_000 }, async t => {
+  const live = await start(t);
+  await live.publish([...media, ["live.m3u8", playlist(1)]]);
+  live.dropSlots();
+  await live.writeSlot(1, "#EXTM3U\n#EXTINF:2,\nother.m4s\n", true);
+  const view = await live.read();
+  assert.deepEqual([view.status, JSON.parse(view.body).error], [503, "live_playlist_unavailable"]);
+  assert.equal(live.searches(), 1);
+});
+
+test("a live broadcast without a confirmed playlist is searched for", { timeout: 40_000 }, async t => {
+  const live = await start(t);
+  await live.publish([...media, ["live.m3u8", playlist(1)]]);
+  await live.unconfirmPlaylists();
+  const view = await live.read();
+  assert.equal(view.status, 200, view.body);
+  assert.deepEqual([live.searches(), live.lookups()], [1, 1]);
 });
 
 test("public Live files are typed, not sniffed, and limited to the names a broadcast has", { timeout: 40_000 }, async t => {
