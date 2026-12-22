@@ -21,6 +21,18 @@ import { SetupShell } from "./setup-shell.tsx";
 const WAITS: Record<WaitKind, { title: string; line: string }> = {
   preparing: { title: "Getting your install ready", line: "This can take a few minutes." },
   installing: { title: "Installing your community", line: "This can take a few minutes." },
+  "approval-renewal": {
+    title: "Waiting for a new approval",
+    line: "Leave this page open. Setup continues by itself.",
+  },
+  "registration-closed": {
+    title: "Waiting for registration to open",
+    line: "Leave this page open. Setup continues by itself.",
+  },
+  "registration-outdated": {
+    title: "The registration service needs an update",
+    line: "Tell the person who runs it. Setup continues by itself after the update.",
+  },
   registering: { title: "Registering your community", line: "This can take several minutes." },
   activating: { title: "Turning on publishing", line: "This can take a few minutes." },
   "activating-activities": {

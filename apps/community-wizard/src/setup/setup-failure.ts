@@ -71,6 +71,15 @@ export function isStaleSafeObserveError(error: unknown): boolean {
   );
 }
 
+/** A check before Connect wallet that names its own fault. It stops setup with
+ * that reason. Any other failure there means the signing window is unavailable. */
+export function stopsBeforeWallet(error: unknown): boolean {
+  const code = safeErrorCode((error as { code?: unknown } | null)?.code);
+  if (httpStatus(error) === 409)
+    return code === "unregistered_state_writer" || Boolean(code?.startsWith("web2_activation_"));
+  return httpStatus(error) === 503 && code === "web2_state_writer_check_unavailable";
+}
+
 /** Expected chain lag leaves the bounded observation's outage budget intact. */
 export function classifyObserveFailure(input: {
   key: string;

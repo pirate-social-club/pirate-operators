@@ -229,6 +229,9 @@ export async function megapotPurchase(
     } catch {
       continue;
     }
+    // viem picks the event by its topic and ignores eventName here, so any
+    // other event in the ABI decodes too.
+    if (event.eventName !== "TicketPurchased") continue;
     const a = event.args;
     if (!expected.has(a.userTicketId.toString())) continue;
     insist(
@@ -389,6 +392,7 @@ export async function megapotWinnings(
       } catch {
         continue;
       }
+      if (event.eventName !== "TicketWinningsClaimed") continue;
       const a = event.args,
         id = a.userTicketId.toString();
       insist(
@@ -438,6 +442,7 @@ export async function megapotWinnings(
       } catch {
         continue;
       }
+      if (e.eventName !== "Transfer") continue;
       if (
         e.args.from.toLowerCase() === jackpot &&
         e.args.to.toLowerCase() === profile.ticketWallet

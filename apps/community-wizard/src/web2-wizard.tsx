@@ -66,6 +66,7 @@ import {
   isWeb2SessionEnded,
   shouldPollWeb2State,
   stoppedFailureFromError,
+  stopsBeforeWallet,
   type StoppedFailureBase,
 } from "./setup/setup-failure.ts";
 import { type WaitKind, fundingConfirmationPending, waitProgress } from "./setup/setup-progress.ts";
@@ -332,15 +333,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return;
       }
       setNetworkWaiting(false);
-      const stopped = stoppedFailureFromError(e);
-      if (
-        !continuation() &&
-        (e as { status?: unknown }).status === 409 &&
-        stopped.code?.startsWith("web2_activation_")
-      ) {
+      if (!continuation() && stopsBeforeWallet(e)) {
         // Try again reads fresh state, and idle lets that start a new check.
         setSigningPreflight("idle");
-        setFailure(stopped);
+        setFailure(stoppedFailureFromError(e));
         return;
       }
       setSigningPreflight("unavailable");
@@ -1219,7 +1215,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   type Stage =
     | {
         page: "wait";
-        kind: "resuming" | "preparing" | "installing" | "registering" | "activating" | "activating-activities";
+        kind: WaitKind;
         line?: string;
         /** A step to run once, by key. Afterwards, if the page still asks for
          * it: `every` repeats a read-only observation after that many
@@ -1273,6 +1269,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         kind: "resuming",
         auto: ["resume", () => send("resume-prepare"), { unsettled: "Setup couldn’t finish preparing your community." }],
       };
+    // Too little time is left to sign. At its end the approval is renewed once,
+    // which is safe to ask for again: the registrar returns the same new one.
+    if (v.enrollmentStep === "approve" && v.approvalRenewal) {
+      const { at, due } = v.approvalRenewal;
+      const time = new Date(at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      return {
+        page: "wait",
+        kind: "approval-renewal",
+        line: reconnecting()
+          ? "Reconnecting. Your setup is saved."
+          : due ? undefined : `Leave this page open. Setup continues by itself at ${time}.`,
+        auto: due
+          ? [`approval-renew:${at}`, () => send("approval-renew"), { every: PUBLISHING_DELIVERY_POLL_MS }]
+          : undefined,
+      };
+    }
     if (v.enrollmentStep === "approve")
       return {
         page: "approve",
@@ -1287,6 +1299,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       };
     if (!v.installationAvailable) return { page: "cant-continue" };
     const registration = operations("registration")[0];
+    // Installing registers at once, so neither starts unless the registrar is
+    // known to be open. The page only reads state here, and goes on when it is.
+    // Once there is a registration, installing again does not need the registrar.
+    const registrarWait: Stage | undefined =
+      registration || v.registrationService === "open"
+        ? undefined
+        : {
+            page: "wait",
+            kind: v.registrationService === "outdated" ? "registration-outdated" : "registration-closed",
+            line: reconnecting() ? "Reconnecting. Your setup is saved." : undefined,
+          };
     if (!registration && v.registrationRetryRequired && !installRunning())
       // A registration attempt ended without an acknowledgement and the host
       // is not seen running. Only read: registration status first (a recorded
@@ -1362,7 +1385,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           kind: "installing",
           auto: ["install", install, { unsettled: "Install was not confirmed.", recovery: installRecovery }],
         };
-      return { page: "approve", kind: "install", approve: install };
+      return registrarWait ?? { page: "approve", kind: "install", approve: install };
     };
     // Install before any registration attempt.
     if (!installRunning() && !registration && !v.registrationRetryRequired) return installStage();
@@ -1392,7 +1415,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       };
     if (!registration)
       // This reconcile may redeem the first registration (an effect).
-      return {
+      return registrarWait ?? {
         page: "wait",
         kind: "registering",
         auto: ["register", () => sendChecked("reconcile"), { unsettled: "Registration did not start." }],
@@ -1567,18 +1590,30 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     stage().page !== "live" &&
     !recoveringEffect() &&
     (!speechKey.accepted() || speechKey.pending() !== null);
-  // While the owner is away, only read state: on a timer, and at once when the
-  // tab is shown again. One lost read keeps the page and tries again.
+  // While setup waits for the operator or for a new approval, or offers an
+  // approval that can still be withdrawn, only read state: on a timer, and at once when the tab is
+  // shown again. One lost read keeps the page and tries again.
   const [sawPublishingGap, setSawPublishingGap] = createSignal(false);
   const [reconnecting, setReconnecting] = createSignal(false);
   const shownPage = () =>
     snapshot() && continuation() && !storageDetour() && !speechDetour() && !speechNeedsRepair()
       ? stage()
       : undefined;
-  const publishingGapShown = createMemo(() => !failure() && shownPage()?.page === "publishing-gap");
-  createEffect(publishingGapShown, (shown) => {
-    if (!shown) return;
-    setSawPublishingGap(true);
+  const operatorWait = createMemo(() => {
+    // An approval that was not finished stays on offer.
+    const f = failure();
+    const page = f && f.kind !== "approval" ? undefined : shownPage();
+    if (page?.page === "publishing-gap") return "publishing";
+    if (page?.page === "approve" && (page.kind === "register" || page.kind === "install")) return "approval";
+    if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
+    return page?.page === "wait" && (page.kind === "registration-closed" || page.kind === "registration-outdated")
+      ? "registration" : undefined;
+  });
+  createEffect(operatorWait, (waiting) => {
+    if (!waiting) return;
+    if (waiting === "publishing") setSawPublishingGap(true);
+    // A registration step that found the registrar closed runs again.
+    else if (waiting === "registration") resetAttempts();
     setReconnecting(false);
     let latest = 0;
     let reading = false;

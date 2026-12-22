@@ -262,7 +262,7 @@ async function setupFixture(t: { after(fn: () => Promise<void> | void): void }) 
   );
   const sqlFiles = await Promise.all([
     readFile(new URL("../packages/community/catalog-obligation.sql", import.meta.url), "utf8"),
-    readFile(new URL("../packages/community-media/schema.sql", import.meta.url), "utf8"),
+    readFile(new URL("../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url), "utf8"),
     readFile(new URL("../packages/dance/schema.sql", import.meta.url), "utf8"),
     readFile(new URL("../apps/community-wizard/infra/migrations/0022_dance_private_practice.sql", import.meta.url), "utf8"),
   ]);

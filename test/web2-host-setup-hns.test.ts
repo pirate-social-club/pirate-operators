@@ -66,7 +66,7 @@ class Checked(m.Setup):
     def claim(self): pass  # No folder is made here.
 class Machine(m.Host):
     setup = keys = library = tmpfiles = Path(sys.argv[2]); roots = ()
-    def root(self, *args): pass
+    def root(self, *args): return 0, ""
     def port_free(self, port): return True
     def low_ports_restricted(self): return sys.argv[4] == "true"
 made, c = [], {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], "drawingSender": False, "serviceUser": "u",

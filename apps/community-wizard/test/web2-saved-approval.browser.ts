@@ -105,6 +105,40 @@ test("a fresh setup with a wrong pair shows the refusal code and no Connect wall
   expect(seen).toEqual({ windows: 0, posts: ["signing-preflight", "signing-preflight"] });
 });
 
+const OLD = { id: "a".repeat(64), name: "old-community", paths: ["/var/lib/pirate-community/data"] };
+
+test("a fresh setup names a container that uses its storage and shows no Connect wallet until it is gone", async ({
+  page,
+}) => {
+  const { open, service } = await newHost();
+  service.stateWriters = [OLD];
+  const seen = await load(page, (await open(rpc(), pair, { mediaStorage: savedStorage })).setup);
+  await shown(errorCode(page, "unregistered_state_writer"));
+  await shown(page.getByText("uses this community’s storage: old-community."));
+  await absent(button(page, "Connect wallet"));
+  expect(seen).toEqual({ windows: 0, posts: ["signing-preflight"] });
+
+  service.stateWriters = [];
+  await button(page, "Try again").click();
+  await shown(button(page, "Connect wallet"));
+  expect(seen.windows).toBe(0);
+});
+
+test("a saved registration approval without activities names the container before Approve", async ({ page }) => {
+  const { open, service } = await newHost();
+  await (await open(rpc(), pair, { activation: undefined })).send("prepare", selection);
+  service.stateWriters = [OLD];
+  const seen = await load(page, (await open(rpc(), pair, { activation: undefined })).setup);
+  await shown(page.getByText("uses this community’s storage: old-community."));
+  await absent(button(page, "Approve"));
+  expect(seen).toEqual({ windows: 0, posts: ["signing-preflight"] });
+
+  service.stateWriters = [];
+  await button(page, "Try again").click();
+  await shown(heading(page, "Register your community"));
+  expect(seen.windows).toBe(0);
+});
+
 test("a fresh setup waits out a stale safe block without a click", async ({ page }) => {
   const chain = rpc({ fault: "stale" });
   const seen = await fresh(page, chain);

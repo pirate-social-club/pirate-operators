@@ -107,9 +107,10 @@ export const preparedPublishing = (): Row => ({
 /** What the owner and the host have done before each question is asked. */
 const EFFECTS: Record<string, (v: Row) => void> = {
   connected: (v) => Object.assign(v, connectedView()),
-  "before-install": (v) => Object.assign(v, { controllerAuthorized: true, enrollmentStep: "install",
+  "before-install": (v) => Object.assign(v, { controllerAuthorized: true, enrollmentStep: "install", registrationService: "open",
     installPlan: { planId: "web2-" + PLANNED.id.slice(2), planDigest: "d".repeat(64), installationId: HOST } }),
   "before-delivery": (v) => Object.assign(v, { phase: "running", enrollmentStep: "registered", installationApproved: true,
+    registrationService: undefined,
     observation: { state: "running" },
     enrollment: { operations: [{ kind: "registration", state: "consumed", transactionHash: "0x" + "7".repeat(64) }] } }),
   // The owner has opened the limits, so they are on the page for the comparison.
@@ -218,13 +219,14 @@ export const simulatedDrive = (world: World, results: (LaunchDriveResult | Error
   return next;
 }) as unknown as typeof runLaunchDrive;
 
-export const ARMED = { enrollmentArmed: true, signersCompared: true, enrollmentId: PLANNED.id, gasBalanceWei: "50000000000000" };
+export const COMPARED = { signersCompared: true, gasBalanceWei: "50000000000000" };
+export const ARMED = { enrollmentArmed: true, enrollmentId: PLANNED.id };
 export const HARD_STOP = { ending: "hard_stop", ownerAgreed: true, songSettled: true, verdictSettled: true, enrollmentDisarmed: true, signedOut: false };
 export const POSTED = { ending: "song_posted", ownerAgreed: true, songPublished: true, danceEnabled: false, verdictStored: false, signedOut: true };
 export const SETUP: Step[] = [
   ["connected", { ownerConnected: true }],
-  ["prepared", ARMED],
-  ["before-install", { enrollmentStillArmed: true }],
+  ["prepared", COMPARED],
+  ["before-install", ARMED],
   ["before-delivery", { windowLeftOpen: true, enrollmentClosed: true }],
   ["pair-again", CODE],
   ["before-publishing", { deliveryRecorded: true, agentStartedFirst: true }],

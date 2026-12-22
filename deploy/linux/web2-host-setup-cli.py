@@ -30,11 +30,12 @@ PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
     "choices": "bde7367f11d7fdc2343287028635c31c2e9e3d61fdd262c679993a3de8a3b06e",
-    "host": "a04e69a976564d972156032e7c1672b6c5cfab929c2f1a1d50af9e5a38a0c432",
+    "host": "5265e57a5b1b83a9839ce4419aea69cba040e772bd57aba0d0dd5d9ea6371717",
     "record": "c81d7b0aec533b9fd529aeb95c42ad045ea914e0c2e58fc7b6a5ad6e8ca1b201",
-    "release": "3cfefc34ff3c887e20002910b94cc1dca5eb6d0a8e14ee1db07d4e527d488a4a",
+    "space": "cff3945380a5f263b9c055ab09224b318b17eba7de4663dc9a79814e7a062c9d",
+    "release": "311ab75d437c922523688d5d5361d0e6d8052d46397d916b958761225982f144",
     "compose": "9ee1b0455fe330596be9411a7b74d3ec1d989f38fcaf14b395a7d9b46948a3c3",
-    "approval": "659f159edf5a17de31ab90740d9bedf2a5b31763c0f7c5576abfedfbd4cdfffb",
+    "approval": "f65cb79ab3039da42805a513eab8e53c68d0072ce79f05a86893020b495ae34b",
     "units": "ec965a0874dc8e43c92b762034712a58b37ea3470706dc46b3c805eca0750d2f",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
 }
@@ -78,6 +79,8 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
 
     def main(self, stop_attended=False):
         self.h.check()
+        if not stop_attended and not os.path.lexists(self.root / "steps.json"):
+            self.space()  # A new setup has changed nothing yet.
         self.directory(self.root, private=False)
         lock = os.open(self.root / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
@@ -112,6 +115,8 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
     def steps(self):
         # A Unix socket path is limited to 107 bytes. Check before keys exist.
         require(len(str(self.keys / "agent/socket/temporary")) < 104, "choices_hostname_too_long")
+        if "choices" in self.done:
+            self.space()  # A continued setup needs only what is still to come.
         self.step("choices", lambda: self.fixed)
         self.h.account(self.c["serviceUser"], self.root)
         for name in ("requests", "public"):

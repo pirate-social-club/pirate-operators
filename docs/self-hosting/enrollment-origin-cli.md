@@ -74,7 +74,9 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    activation and proceed directly to observation.
 2. Set `REVIEW` to the reviewed `review` digest from the command output.
    Run `node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"`.
-   Wait for `armed` before letting the Wizard redeem. Alchemy must plan
+   Arm only after Approval 1, right before Approval 2, and never leave the
+   service armed over a pause. The Wizard offers Approval 2 by itself once
+   the service answers that registration is open. Wait for `armed` before letting the Wizard redeem. Alchemy must plan
    only the registrar binding change and leave D1 unchanged. The Wizard
    and Worker verify the controller authorization and publisher's live
    HTTPS installation proof. They own signing and transaction submission.
@@ -120,8 +122,10 @@ server repeats it every 30 seconds, also after the page has moved to “Turn on
 publishing” and after a restart. If the service does not answer, the server
 waits longer between reads, up to 10 minutes. The read cannot redeem, fund or
 send. Keep the Wizard running until `observe` reports `closed`. Upgrade the
-Wizard before or together with the enrollment service, because an older Wizard
-saves the pending flag in its journal. Keep both records. An inclusion witness
+enrollment service [before the Wizard](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service).
+The exception is a Wizard from before `a2307612`, such as `586a9e81`: finish or
+upgrade it first, because it saves the pending flag in its journal and does not
+repeat the read. Keep both records. An inclusion witness
 does not authorize funding, a second registration or a new nonce.
 
 If the block that held the registration is replaced before it is safe, the

@@ -183,3 +183,51 @@ test("Try again after the approval expired asks for it again and registers once"
     process.chdir(previous);
   }
 });
+
+test("an approval with little time left shows when setup continues, and renews without the owner", async ({
+  page, context,
+}) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ signingOrigin, scriptedInstallation: true });
+  const now = Date.now;
+  let behind = 1900;
+  Date.now = () => now() - behind * 1000;
+  try {
+    const first = await f.send("prepare", f.prepareInput);
+    const ends = Number((first.challenge as { message: { expiresAt: string } }).message.expiresAt);
+    const signed = await pair(context, f);
+    await context.clock.install();
+    const actions: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST") actions.push(new URL(request.url()).pathname);
+    });
+    const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect(heading("Register your community")).toBeVisible();
+
+    // The time runs down while the page is open.
+    behind = 990;
+    await context.clock.fastForward(15_000);
+    await expect(heading("Waiting for a new approval")).toBeVisible();
+    await expect(approve).toHaveCount(0);
+    const time = await page.evaluate((at) =>
+      new Date(at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }), ends);
+    await expect(page.getByText(`Setup continues by itself at ${time}.`)).toBeVisible();
+    expect(actions).toEqual([]);
+
+    behind = 0;
+    await context.clock.fastForward(15_000);
+    await expect(heading("Register your community")).toBeVisible();
+    await expect(approve).toBeEnabled();
+    await expect(page.getByText("This approval expired. Approve again.")).toHaveCount(0);
+    expect(actions).toEqual(["/api/web2/approval-renew"]);
+    expect(signed).toEqual([]);
+  } finally {
+    Date.now = now;
+    await f.close();
+    process.chdir(previous);
+  }
+});

@@ -245,6 +245,37 @@ test("a redeem sent before arming does not block the reviewed arming or its one 
   } finally { await f.close(); }
 });
 
+test("after a pause disarmed with nothing sent, only a new journal arms again and registers once", async () => {
+  const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true });
+  try {
+    await f.worker!.restart({ registrar: null, funder: null });
+    const local = await registrationPorts(f);
+    const { directory, input, ports, selection } = local;
+    const prepared = await f.prepare(selection);
+    const first = await runOrigin(directory, input, ports, "plan");
+    assert.equal((await runOrigin(directory, input, ports, "arm-service", first.review)).phase, "armed");
+    assert.equal((await runOrigin(directory, input, ports, "disarm", first.review)).phase, "contained");
+    assert.equal(local.current.armed, false);
+    assert.equal((await f.post("/redeem", prepared.registrationAuth)).status, 503);
+    await assert.rejects(runOrigin(directory, input, ports, "arm-service", first.review), /registration_window_closed/);
+    await assert.rejects(runOrigin(directory, input, ports, "plan"), /existing_operation_requires_observation/);
+
+    const again = await mkdtemp(join(tmpdir(), "origin-"));
+    const second = await runOrigin(again, input, ports, "plan");
+    assert.equal(second.phase, "disarmed");
+    assert.notEqual(second.review, first.review, "the new plan needs its own review");
+    await assert.rejects(runOrigin(again, input, ports, "arm-service", first.review), /origin_review_required/);
+    assert.equal((await runOrigin(again, input, ports, "arm-service", second.review)).phase, "armed");
+    assert.equal((await f.post("/redeem", prepared.registrationAuth)).status, 200);
+    await f.mine();
+    assert.equal((await f.post("/status", prepared.auth)).status, 200);
+    assert((await runOrigin(again, input, ports, "observe", second.review)).registration);
+    assert.equal((await runOrigin(again, input, ports, "disarm", second.review)).phase, "closed");
+    assert.equal(f.state.sendCount, 1);
+    assert.equal(local.updates, 4);
+  } finally { await f.close(); }
+});
+
 test("a disarmed registrar can witness inclusion while settlement remains pending", async () => {
   const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true });
   try {

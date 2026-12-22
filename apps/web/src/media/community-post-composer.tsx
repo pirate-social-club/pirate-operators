@@ -41,9 +41,6 @@ export interface SongComposerPort {
   };
   /** Actual coordinator submit/reconciliation; never an optimistic receipt. */
   readonly publish: () => Promise<SongSubmissionHandover>;
-  readonly resume?: (submissionId: string) => void;
-  readonly resuming?: () => boolean;
-  readonly resumeError?: () => string | null;
   readonly chooseFile: (file: File) => void;
   readonly unresolved: () => boolean;
   /** Owned backend-specific composition; defaults to the preserved reference. */
@@ -178,7 +175,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
       props.song.owner.adopt(receipt);
       setSubmittedSongId(receipt.submissionId);
     } catch {
-      if (current()) setSongError("The song could not be submitted safely.");
+      if (current()) setSongError("Posting didn't finish. Press Post again.");
     } finally {
       if (current()) setSongBusy(false);
     }
@@ -286,9 +283,6 @@ function ComposerSession(props: CommunityPostComposerProps) {
           onClose={close}
           onCheck={props.song!.owner.check}
           onRetry={props.song!.owner.retry}
-          onResume={props.song?.resume}
-          resuming={props.song?.resuming?.()}
-          resumeError={props.song?.resumeError?.()}
           onBindOriginal={props.song!.owner.bindOriginal}
           onRetryOriginal={props.song!.owner.retryOriginal}
           onDismiss={(id) => {

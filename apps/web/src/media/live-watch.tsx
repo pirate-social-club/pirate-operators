@@ -65,8 +65,19 @@ export function LiveWatchPage(props: {
     };
   };
   let startupPlayback = true;
+  // True once this attachment's play request was accepted. A pause after that is the viewer's.
+  let playbackAccepted = false;
   const ensurePlayback = () => {
-    if (startupPlayback && video?.paused && !video.ended) void video.play().catch(() => undefined);
+    if (!startupPlayback || !video || video.ended) return;
+    if (video.paused) {
+      // The browser reports "timeupdate" before "pause", so this can be the first sign of a pause.
+      if (playbackAccepted) {
+        startupPlayback = false;
+        return;
+      }
+      void video.play().catch(() => undefined);
+    }
+    playbackAccepted = !video.paused;
   };
   const measureFrame = () => {
     if (disposed || !video) return;
@@ -216,6 +227,8 @@ export function LiveWatchPage(props: {
       });
       player.loadSource(source);
       player.attachMedia(video);
+      // Loading a new source pauses the video without the viewer asking.
+      playbackAccepted = false;
       ensurePlayback();
       return;
     }

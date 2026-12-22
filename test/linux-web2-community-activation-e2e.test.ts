@@ -3767,7 +3767,7 @@ test(
           controller: controllerAddress, signMessage: (message) => controllerAccount.signMessage({ message }),
         });
         const song = await verifyMountedPublication(
-          { call: callIngress, songBytes: audioBytes }, published.postId, published.resumedFromUncertain,
+          { call: callIngress, songBytes: audioBytes }, published.postId, 0,
         );
         songPostId = song.postId;
         verifyUploadedSong = song.verifyPublicSongReadback;

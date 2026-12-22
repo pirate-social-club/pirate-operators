@@ -33,10 +33,22 @@ import type { OfferRow } from "../packages/rewards/store.ts";
 import { offerInput, offerView } from "../packages/rewards/offers.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/contracts.ts";
-import type { PublicReadPorts } from "./community-public.ts";
+import { Mp3WindowFailure } from "../packages/moderation/mp3-frames.ts";
+import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import { hostRowFence, type HostRow } from "./dance-account-facts-store.ts";
 import { createDanceSongResources } from "./dance-song-resources.ts";
 import { preparePrivateDanceState } from "./dance-private-practice-state.ts";
+import {
+  danceFencesHold,
+  danceSongExceptions,
+  danceSongIsOff,
+  danceSongOnFence,
+  danceSongPublished,
+  danceSongSwitchStatement,
+  danceSweepFences,
+  markDanceSongUnsupported,
+  songAwaitingDance,
+} from "./dance-song-switch.ts";
 import {
   projectPublishedSongDanceSelection,
   projectReadyMediaRoutineSelection,
@@ -64,6 +76,13 @@ type Snapshot = Omit<
   PrivateCaptureV2,
   "captureId" | "captureHash" | "consent" | "reservedAtMs"
 >;
+/** Refusals of the audio itself. The same bytes will be refused again. */
+const audioRefused = (error: unknown) =>
+  error instanceof Mp3WindowFailure ||
+  (error instanceof CommunityError &&
+    ["dance_song_audio_unsupported", "dance_interval_invalid"].includes(
+      error.code,
+    ));
 const targetOf = (
   c: Pick<
     PrivateCaptureV2,
@@ -361,6 +380,9 @@ export function createDancePrivateCatalogue(input: {
   async function select(
     actor: DancePrivateActor,
     target: DanceProductionTarget,
+    // A new take needs the song to be on. One already started may finish.
+    options: { newTake?: boolean } = {},
+    publication = resources.publication,
   ) {
     insist(
       validDanceTarget(target) && target.communityId === community,
@@ -396,7 +418,15 @@ export function createDancePrivateCatalogue(input: {
       "dance_preparation_target_changed",
       409,
     );
-    const published = await resources.publication(target.songKey, s);
+    if (options.newTake) {
+      insist(
+        !(await danceSongIsOff(db, community, s.postId)),
+        "dance_song_off",
+        409,
+      );
+      fences.push(danceSongOnFence(community, s.postId));
+    }
+    const published = await publication(target.songKey, s);
     fences.push(selected.fence, published.fence, ...(await offer(s)));
     let referenceGrant: {
       target: DanceProductionTarget;
@@ -572,6 +602,28 @@ export function createDancePrivateCatalogue(input: {
       cursor === null
         ? null
         : parseCatalogueCursor(cursor, community, normalizedSongKey);
+    const mapped = await db
+      .prepare(
+        "SELECT post_id FROM dance_host_song_keys WHERE community_id=? AND song_key=?",
+      )
+      .bind(community, normalizedSongKey)
+      .first<{ post_id: string }>();
+    if (mapped && (await danceSongIsOff(db, community, mapped.post_id))) {
+      const op = await operator(actor);
+      await store.assert([...op.fences]);
+      return {
+        page: {
+          version: "pirate.dance-catalogue/1" as const,
+          communityId: community,
+          accountId: actor.accountId,
+          choices: [],
+          consent: structuredClone(policy.consent),
+          owner: op.allowed,
+          cursor: null,
+        },
+        fences: [...op.fences],
+      };
+    }
     const controllerWallet =
       "controller" in config && typeof config.controller === "string"
         ? config.controller
@@ -708,6 +760,26 @@ export function createDancePrivateCatalogue(input: {
     const choices = [],
       op = await operator(actor),
       fences = [...op.fences];
+    // Choices on one page share a song, so they share one proof of it. The key
+    // holds every selected field that publication() checks.
+    const proofs = new Map<
+      string,
+      Awaited<ReturnType<typeof resources.publication>>
+    >();
+    const publicationOnce: typeof resources.publication = async (key, s) => {
+      const id = canonical([
+        key,
+        s.postId,
+        s.songRevision,
+        s.manifestSha256,
+        s.audioSha256,
+      ]);
+      const known = proofs.get(id);
+      if (known) return known;
+      const proof = await resources.publication(key, s);
+      proofs.set(id, proof);
+      return proof;
+    };
     for (const row of pageRows) {
       const chosen = await resources.selected(
           normalizedSongKey,
@@ -727,7 +799,7 @@ export function createDancePrivateCatalogue(input: {
       };
       let selected;
       try {
-        selected = await select(actor, target);
+        selected = await select(actor, target, {}, publicationOnce);
       } catch (error) {
         // A stale routine cannot remove other choices or grant a playback lease.
         if (target.reference && error instanceof CommunityError &&
@@ -839,6 +911,115 @@ export function createDancePrivateCatalogue(input: {
     return [...(await context()), selected.fence, published.fence];
   }
   const policyHash = hashJson(policy);
+  async function checkCurrent() {
+    await input.current?.();
+    if (input.currentConfiguration) {
+      insist(
+        canonical(await input.currentConfiguration()) === canonical(config),
+        "dance_private_configuration_changed",
+        409,
+      );
+    }
+  }
+  function requireController(actor: DancePrivateActor) {
+    const controller =
+      "controller" in config && typeof config.controller === "string"
+        ? config.controller
+        : null;
+    insist(
+      controller !== null &&
+        actor.wallet.toLowerCase() === controller.toLowerCase(),
+      "dance_song_selection_forbidden",
+      403,
+    );
+    return controller;
+  }
+  /** Give one published song its Dance selection without asking the controller.
+   * With a postId, that song, right after its publication. Without one, a
+   * maintenance tick: a single attempt at any song still waiting, and only
+   * while nothing is being published or broadcast. Repeats and races settle on
+   * the same row, and a song switched off in the meantime stays without one. */
+  async function enableWaitingSong(justPublished?: string) {
+    const idle = justPublished ? [] : await danceSweepFences(db, community);
+    const quiet = async () =>
+      !idle.length || (await danceFencesHold(db, idle));
+    if (!(await quiet())) return null;
+    await checkCurrent();
+    await syncPublicSongs(db, config, input.reads);
+    const song = await songAwaitingDance(db, community, justPublished ?? null);
+    // Asked again: reading the chain for the song index can take a while.
+    if (!song || !(await quiet())) return null;
+    const { postId, revision } = song;
+    await preparePrivateDanceState({
+      db,
+      config,
+      policy,
+      policyHash,
+      current: checkCurrent,
+    });
+    try {
+      await projectPublishedSongDanceSelection({
+        db,
+        config,
+        reads: input.reads,
+        currentConfiguration:
+          input.currentConfiguration ?? (async () => structuredClone(config)),
+        postId,
+        extraFences: [danceSongOnFence(community, postId), ...idle],
+      });
+      return { postId, state: "enabled" as const };
+    } catch (error) {
+      const unusable = audioRefused(error);
+      if (unusable)
+        await markDanceSongUnsupported(db, community, postId, revision);
+      console.warn(
+        JSON.stringify({
+          event: "dance_song_not_enabled",
+          postId,
+          code: error instanceof Error ? error.message : "unknown",
+        }),
+      );
+      return {
+        postId,
+        state: unusable ? ("unsupported" as const) : ("deferred" as const),
+      };
+    }
+  }
+  /** The controller's switch for one published song. Off refuses new takes and
+   * hides the song's dances. Selections, started takes, reviews and verdicts
+   * are kept, so on restores exactly what was there. */
+  async function switchSong(
+    actor: DancePrivateActor,
+    postId: string,
+    enabled: boolean,
+    sessionFences: readonly DanceFence[],
+  ) {
+    bytes32(postId);
+    const actorFence = await account(actor);
+    await checkCurrent();
+    requireController(actor);
+    const song = await danceSongPublished(db, community, postId);
+    // Select before switching on, so a refusal leaves the song as it was.
+    if (enabled && !song.selected)
+      await selectPublishedSong(actor, postId, { sessionFences });
+    const fences = [
+      ...sessionFences,
+      actorFence,
+      await configurationFence(),
+    ];
+    await store.atomic(fences, [
+      danceSongSwitchStatement(db, community, postId, enabled),
+    ]);
+    return {
+      body: {
+        version: "pirate.dance-song-switch/1" as const,
+        communityId: community,
+        postId,
+        enabled,
+      },
+      fences: [actorFence],
+    };
+  }
   async function selectPublishedSong(
     actor: DancePrivateActor,
     postId: string,
@@ -857,25 +1038,8 @@ export function createDancePrivateCatalogue(input: {
       ...(options.sessionFences ?? []),
       actorFence,
     ];
-    const checkCurrent = async () => {
-      await input.current?.();
-      if (input.currentConfiguration) {
-        insist(
-          canonical(await input.currentConfiguration()) === canonical(config),
-          "dance_private_configuration_changed",
-          409,
-        );
-      }
-    };
     await checkCurrent();
-    const controllerWallet =
-      "controller" in config && typeof config.controller === "string"
-        ? config.controller
-        : null;
-    const isController =
-      controllerWallet !== null &&
-      actor.wallet.toLowerCase() === controllerWallet.toLowerCase();
-    insist(isController, "dance_song_selection_forbidden", 403);
+    const controllerWallet = requireController(actor);
     let offerBinding:
       | Parameters<typeof projectPublishedSongDanceSelection>[0]["offer"]
       | undefined;
@@ -996,7 +1160,7 @@ export function createDancePrivateCatalogue(input: {
              JOIN credential_bindings b ON b.account_id=a.account_id
              WHERE a.account_id=? AND b.namespace='moss' AND b.network=6343 AND LOWER(b.subject)=LOWER(?)`,
           )
-          .bind(mediaRow.account_id, controllerWallet!)
+          .bind(mediaRow.account_id, controllerWallet)
           .first<{
             account_created: number;
             binding_id: string;
@@ -1107,12 +1271,19 @@ export function createDancePrivateCatalogue(input: {
     reviewerConsent,
     hostReady,
     selectPublishedSong,
+    enableWaitingSong,
+    switchSong,
+    songExceptions: () => danceSongExceptions(db, community),
     context,
     account,
     operator,
     publicVideoOperator,
     now: input.now,
-    select,
+    select: (
+      actor: DancePrivateActor,
+      target: DanceProductionTarget,
+      options?: { newTake?: boolean },
+    ) => select(actor, target, options),
     current,
     mediaAccess,
     releaseSourceFences,

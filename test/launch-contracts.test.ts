@@ -360,6 +360,24 @@ test("a review is refused once its operation has expired, changed or been overta
   assert.equal(f.chain.sent.length, 1);
 });
 
+test("a review with a 30-day window sends 25 hours later, and still refuses a changed nonce", async (t) => {
+  const f = await setup(t);
+  f.terms.learning.approvalWindowSeconds = 2_592_000;
+  const files = await f.files(), send = await approve(f, files, "learning");
+  // The chain keeps producing blocks. Only the review is old.
+  f.chain.now += 25 * 3_600_000;
+  for (const tag of ["latest", "pending", "safe"] as const) f.chain.nonce[tag]++;
+  await assert.rejects(run(f, "send", send), refused("launch_contract_changed_since_approval"));
+  for (const tag of ["latest", "pending", "safe"] as const) f.chain.nonce[tag]--;
+  assert.equal(f.chain.sent.length, 0);
+  await run(f, "send", send);
+  assert.equal(f.chain.sent.length, 1);
+
+  const over = await setup(t);
+  over.terms.learning.approvalWindowSeconds = 2_592_001;
+  await assert.rejects(over.files().then((given) => run(over, "prepare", given.learning)));
+});
+
 test("only a current review and the pinned deployer key reach a signature", async (t) => {
   const f = await setup(t), files = await f.files(), send = await approve(f, files, "learning");
   f.chain.balance += 1n;
