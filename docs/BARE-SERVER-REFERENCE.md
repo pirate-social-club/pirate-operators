@@ -1475,15 +1475,29 @@ The administrator repeats this check until it prints `attended_released`. It say
 set -eu
 STATE_NOW=$(systemctl show pirate-web2-attended.service -p ActiveState --value)
 test "$STATE_NOW" = inactive || { test "$STATE_NOW" = failed && echo failed || echo waiting; exit 1; }
-for FILE in "$CONTROL_DIR/active-web2-service.json" "$INPUTS_DIR"/community-{pin,speech,dance-renderer}.sock
+for FILE in "$CONTROL_DIR/active-web2-service.json" "$INPUTS_DIR"/community-{pin,speech}.sock
 do sudo test ! -e "$FILE" && sudo test ! -L "$FILE" || { echo "still_present ${FILE##*/}"; exit 1; }; done
+for FILE in "$INPUTS_DIR"/community-{telegram,dance-renderer}.sock
+do sudo -u "$SERVICE_USER" /usr/bin/python3 -I -c '
+import os, socket, stat, sys
+folder, name = os.path.split(sys.argv[1])
+try:
+    os.chdir(folder)
+    if not stat.S_ISSOCK(os.lstat(name).st_mode): sys.exit(1)
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(2)
+        s.connect(name)
+except (FileNotFoundError, ConnectionRefusedError):
+    sys.exit(0)
+sys.exit(1)
+' "$FILE" 2>/dev/null || { echo "still_in_use ${FILE##*/}"; exit 1; }; done
 LISTENERS=$(sudo ss -Hlnt '( sport = :80 or sport = :443 )')
 test -z "$LISTENERS" || { echo port_still_in_use; exit 1; }
 echo attended_released
 )
 ```
 
-If the unit is `failed`, or is inactive while a file is still present, treat it as [an unclean exit](#after-an-unclean-exit).
+A Dance or Telegram socket that refuses connections may stay after a clean stop, and the next start replaces it. If the unit is `failed`, or is inactive while the check prints `still_present` or `still_in_use`, treat it as [an unclean exit](#after-an-unclean-exit).
 
 ## File formats
 
@@ -1496,7 +1510,7 @@ The guide builds these files with commands. The tables say what each field means
 | `schema`, `hostname`, `serverIpv4` | `pirate.web2-host-setup/1`, the lowercase hostname and the public address |
 | `communityKey` | `0x` and 64 lowercase hex characters. Without it, setup makes one |
 | `shipment` | `sha256`, with `directory` or an HTTPS `url` |
-| `features` | Any of `study`, `karaoke`, `dance`, `live`, `rewards` |
+| `features` | Any of `study`, `karaoke`, `dance`, `live`, `rewards`, `telegram`. `telegram` adds the Wizard's optional step for a bot, and has no part in `services.json` |
 | `drawingSender`, `installDocker` | `true` or `false`, by default `false` |
 | `serviceUser` | The account with ID `1000`, by default `pirate` |
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |
@@ -1929,12 +1943,12 @@ What happens next depends on which service ended.
 
 The permanent service and the key agent repair an ordinary crash by themselves. systemd starts the unit again after five seconds. The new process finds the old lease and takes it over, but only if the lease belongs to the same kind of service, installation, user and PID namespace, and only after it has proved that the old process is gone or that the server has rebooted since. It then removes an old socket only if that socket refuses a connection and no process has it open. A power loss is handled in the same way at the next boot. While a maintenance guard exists, the control service refuses. If the site is back, note the time and the journal. There is nothing else to do.
 
-The attended service is different. Setup never removes a lease or a socket, and it answers `attended_not_released` while one is there. What is left depends on the process that was lost.
+The attended service is different. Setup never removes a lease or a socket. It answers `attended_not_released` while a lease, a pin or speech socket, or a Dance or Telegram socket that may still be in use is there. A Dance or Telegram socket that refuses connections is accepted, because the next start replaces it. What is left depends on the process that was lost.
 
 | What ended | What is left | What setup says |
 | --- | --- | --- |
 | The launcher, which is the unit’s main process | Normally nothing. systemd sends `SIGTERM` to the rest of the group, and the controller treats that as a normal stop. The unit is still `failed` | `--stop-attended` answers `attended_stop_failed`. Setup without that flag clears the failed unit and starts a new session |
-| The controller, the launcher’s child | `<state>/control/active-web2-service.json` and the `community-*.sock` files in `<state>/inputs`. Caddy and the ports are closed with the group | `attended_not_released`, with the names of what is left |
+| The controller, the launcher’s child | `<state>/control/active-web2-service.json` and the `community-*.sock` files in `<state>/inputs`. Caddy and the ports are closed with the group | `attended_not_released`, with the names of what is left, except Dance and Telegram sockets that refuse connections |
 | The whole server | The same files. The permanent unit then starts at boot and takes them over | `controller_already_running` |
 
 The first two rows were seen in an isolated Ubuntu 24.04 virtual machine with the real setup program, systemd, Caddy and lease code, and a stand-in for the Wizard. After the controller was killed, starting the permanent unit took over the lease, and the page answered. For the third row, a clean reboot during the attended session gave `controller_already_running`. A power loss during the attended session was not tried. None of this has been seen on a real server.
@@ -1948,7 +1962,7 @@ systemctl show pirate-web2-attended.service "$WEB_UNIT" "$AGENT_UNIT" \
   -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus -p MainPID -p NRestarts
 sudo journalctl --no-pager -n 100 -u pirate-web2-attended.service -u "$WEB_UNIT"
 sudo stat -c '%n %F dev=%d ino=%i links=%h uid=%u mode=%a size=%s' \
-  "$CONTROL_DIR/active-web2-service.json" "$INPUTS_DIR"/community-{pin,speech,dance-renderer}.sock
+  "$CONTROL_DIR/active-web2-service.json" "$INPUTS_DIR"/community-{pin,speech,telegram,dance-renderer}.sock
 sudo jq '{operationId, installationId, holder}' "$CONTROL_DIR/active-web2-service.json"
 readlink /proc/self/ns/pid
 sudo ss -lntp '( sport = :80 or sport = :443 )'
@@ -1975,7 +1989,7 @@ jq '{leases, explanations}' "$OUT/inspect-incident.json"
 `stale_control_lock_holder_dead` in the inspection means that the recorded process has gone. Never delete the lease, a socket or any other state on your own. Give the facts to the reviewer, who decides the recovery. If only the attended service left files and the installation is complete, with `observe` at `closed`, one option is to start the permanent unit, which makes the takeover checks itself. In every other case the recovery has to show at least the following first.
 
 1. The recorded holder and its Caddy process are gone, judged by process ID and start ticks in the same PID namespace.
-2. No maintenance guard exists, and nothing listens on ports 80 and 443 or on the three sockets.
+2. No maintenance guard exists, and nothing listens on ports 80 and 443 or on the four sockets.
 3. Each file is still the one that was inspected, by device, inode and digest.
 
 Record what was changed and when. Count the outage separately from setup time.

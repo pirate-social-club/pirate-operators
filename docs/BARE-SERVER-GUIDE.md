@@ -339,6 +339,8 @@ getent passwd 1000
 sudo ufw status
 ```
 
+If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
+
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, note its name. On a fresh Ubuntu server it is often the administrator’s own account. That works, and you name it as `serviceUser` below. If it belongs to something else, use another server.
 
 Copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
@@ -358,7 +360,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 `verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
 
-Write `choices.json` beside the program. Leave out the activities you do not want, and keep `communityKey` from step 2. For Rewards, also set `"drawingSender": true`.
+Write `choices.json` beside the program. Leave out the activities you do not want, and keep `communityKey` from step 2. For Rewards, also set `"drawingSender": true`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
 
 ```json
 {
@@ -1588,7 +1590,7 @@ jq -e '.installation.configurationRevision.activeRevision == 2' "$OUT/inspect-be
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
 ```
 
-The middle command must print `true`. The last one sends one `SIGTERM` to the main process only, waits up to 5 minutes, and checks that the lease, the sockets and ports 80 and 443 are free. It prints `attended_released` and the name of the permanent unit. A normal time was not recorded. If it prints `attended_still_stopping`, run it once more. If that also takes 5 minutes, or it prints `attended_stop_failed` or `attended_not_released`, change nothing and read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit).
+The middle command must print `true`. The last one sends one `SIGTERM` to the main process only, waits up to 5 minutes, and checks that the lease is gone, that no socket can still be in use and that ports 80 and 443 are free. A Dance or Telegram socket file that refuses connections may stay, because the next start replaces it. It prints `attended_released` and the name of the permanent unit. A normal time was not recorded. If it prints `attended_still_stopping`, run it once more. If that also takes 5 minutes, or it prints `attended_stop_failed` or `attended_not_released`, change nothing and read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit).
 
 Read the publisher’s balance once more as in step 6. Then start the site.
 
