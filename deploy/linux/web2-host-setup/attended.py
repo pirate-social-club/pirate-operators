@@ -19,6 +19,25 @@ from web2_host_setup_units import UnitSteps
 ATTENDED = "pirate-web2-attended.service"
 START_SECONDS, STOP_SECONDS = 300, 300
 SOCKETS = ("pin", "speech", "telegram", "dance-renderer")
+# A release never unlinks these two. After a clean stop a dead one stays, and
+# refuses connections until the next listener takes its place.
+STAYING = ("telegram", "dance-renderer")
+# Exit 0 only for a path that is absent or a socket that refuses a connection.
+# A connection to a file that is no socket is refused too, so check the type
+# first. Any other result is an uncaught exception or a connection: exit 1.
+PROBE = """
+import os, socket, stat, sys
+folder, name = os.path.split(sys.argv[1])
+try:
+    os.chdir(folder)
+    if not stat.S_ISSOCK(os.lstat(name).st_mode): sys.exit(1)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(2)
+        s.connect(name)
+except (FileNotFoundError, ConnectionRefusedError):
+    sys.exit(0)
+sys.exit(1)
+"""
 # The first code has no expiry. A renewed one has. The last whole line is current.
 CODE = re.compile(rb"Private pairing code(?: \(expires [0-9TZ:.-]+\))?: [A-Za-z0-9_-]{43}\n\Z")
 
@@ -32,11 +51,19 @@ class AttendedSteps(UnitSteps):
         return state if state in ("inactive", "failed") else "live"
 
     def leftovers(self):
-        """What a controller that stopped cleanly removes. Never removed here."""
+        """What a controller that stopped cleanly removes, and any socket that
+        may still have a listener. Never removed here."""
         paths = [self.state / "control/active-web2-service.json",
                  *(self.state / f"inputs/community-{name}.sock" for name in SOCKETS)]
+        staying = [self.state / f"inputs/community-{name}.sock" for name in STAYING]
         ports = (80, 443, self.c["ports"]["front"], self.c["ports"]["inner"])
-        return [path.name for path in paths if os.path.lexists(path)] + [f"port-{port}" for port in ports if not self.h.port_free(port)]
+        left = [path.name for path in paths if os.path.lexists(path) and not (path in staying and self.refuses(path))]
+        return left + [f"port-{port}" for port in ports if not self.h.port_free(port)]
+
+    def refuses(self, path):
+        """The service account can change this folder, so root never connects to
+        a path in it. The account does, with no more access than it has."""
+        return self.h.run(["/usr/bin/python3", "-I", "-B", "-c", PROBE, str(path)], user=True, allow=(0, 1), seconds=30)[0] == 0
 
     def released(self):
         # A failed unit, a lock or a socket means an unclean exit. Its evidence

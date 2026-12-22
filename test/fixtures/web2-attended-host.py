@@ -1,8 +1,9 @@
 """Run the real attended start and stop against a stand-in for systemd.
 
 `systemd-run` here opens the output file and starts a real process in its own
-session, as systemd does. That process takes the lock and a socket, writes a
-code, and on SIGTERM behaves as `behaviour` says. The other steps are left out.
+session, as systemd does. That process takes the lock and its sockets, writes a
+code, and on SIGTERM behaves as `behaviour` says. Like a real release it leaves
+the Telegram and Dance sockets behind. The other steps are left out.
 usage: web2-attended-host.py ROOT PROGRAM BEHAVIOUR [program arguments]
 """
 import importlib.util
@@ -20,7 +21,7 @@ spec.loader.exec_module(setup)
 attended = sys.modules["web2_host_setup_attended"]
 attended.START_SECONDS = attended.STOP_SECONDS = 1 if behaviour in ("silent", "stubborn") else 10
 SERVICE = """
-import os, signal, sys, time
+import os, signal, socket, sys, time
 way, state = sys.argv[1:]
 files = [state + "/control/active-web2-service.json", state + "/inputs/community-pin.sock"]
 def stop(*_):
@@ -29,6 +30,15 @@ def stop(*_):
         if way != "leaves-lock" or path.endswith(".sock"): os.unlink(path)
     os._exit(1 if way == "fails" else 0)
 signal.signal(signal.SIGTERM, stop)
+# Bound to a path of their own and moved into place, as the real listeners do.
+os.chdir(state + "/inputs")
+listeners = []
+for name in ("telegram", "dance-renderer"):
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(name + "-new.sock")
+    s.listen()
+    os.replace(name + "-new.sock", "community-" + name + ".sock")
+    listeners.append(s)
 for path in files: open(path, "x").close()
 if way == "dies": os._exit(1)
 if way != "silent":
@@ -81,6 +91,10 @@ class Machine(setup.Host):
                                          stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, start_new_session=True)
             (root / "pid").write_text(str(child.pid))
             return 0, ""
+        if argv[0] == "/usr/bin/python3":
+            # The socket probe. It must run as the service account, not as root.
+            assert options.get("user") is True, options
+            return super().run(argv, **options)
         assert argv[0] == "/usr/bin/systemctl", argv
         if argv[1] == "show":
             return 0, "ActiveState=" + self.state() + "\n"
