@@ -133,3 +133,52 @@ test("a timing file that cannot be written never stops setup, and a link is not 
   assert.deepEqual([second.code, second.stderr], [0, ""]);
   assert.equal(await readFile(other, "utf8"), "kept");
 });
+
+/** The real record and the real command runner. Only the commands are invented. */
+const PARTS = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+base, said = Path(sys.argv[2]), sys.argv[3]
+class Machine(m.Host):
+    setup = keys = library = runtime = base
+    def identity(self): return {}
+s = m.Setup(Machine(), {"hostname": "a.example"})
+s.root.mkdir(exist_ok=True)
+def command(text, status=0):
+    return ["/usr/bin/python3", "-I", "-c", "import sys; sys.stderr.write(sys.argv[1]); print('out'); sys.exit(int(sys.argv[2]))", text, str(status)]
+assert s.step("install", lambda: s.measured("receiver.py", command(said))[1]) == "out\\n"
+assert s.measured("preflight.ts", command("", 1), allow=(0, 1)) == (1, "out\\n")
+try:
+    s.measured("failed.ts", command(said, 1))
+except m.Stop as stop:
+    print(stop.report["error"])
+`;
+
+test("a command's own parts are recorded with fixed names and numbers only", async t => {
+  const base = await mkdtemp(join(tmpdir(), "timing-")), file = join(base, "a-example/timing-parts.jsonl");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const check = (phase: string, elapsed: string) => `{"event":"installed-artifact-verification","sourceHead":"${secret}","fileCount":3,"phase":"${phase}","at":1${elapsed}}`;
+  const said = ['{"part":"hash_files","elapsedMs":12}', '{"part":"sync_stage","elapsedMs":3456}', check("start", ""),
+    check("end", ',"elapsedMs":5910.591853,"filesVerified":3,"outcome":"verified"'),
+    // Nothing else that a command prints may reach the file.
+    `{"part":"${secret}","elapsedMs":1}`, `{"part":"extra","elapsedMs":1,"path":"${base}"}`, `warning at ${base}`, ""].join("\n");
+  const setup = () => run("/usr/bin/python3", ["-I", "-B", "-c", PARTS, program, base, said]);
+  const done = await setup();
+  assert.deepEqual([done.stdout, done.stderr], ['{"step": "install"}\ncommand_failed\n', ""]);
+  const text = await readFile(file, "utf8"), lines = text.trim().split("\n");
+  for (const line of lines)
+    assert.match(line, /^\{"step": (?:"install"|null), "command": "[a-z.]+", "part": "[a-z_]+", "monotonicMs": \d+, "elapsedMs": \d+\}$/);
+  assert(!text.includes(secret) && !text.includes(base));
+  const rows = lines.map(line => JSON.parse(line) as { step: string | null; command: string; part: string; elapsedMs: number });
+  assert.deepEqual(rows.map(row => [row.step, row.command, row.part, row.part === "command" ? "measured" : row.elapsedMs]), [
+    ["install", "receiver.py", "hash_files", 12], ["install", "receiver.py", "sync_stage", 3456],
+    ["install", "receiver.py", "tree_check", 5910], ["install", "receiver.py", "command", "measured"],
+    [null, "preflight.ts", "command", "measured"]]);
+  assert.equal((await lstat(file)).mode & 0o7777, 0o600);
+  // A lost file changes no result and no output. This is a new process, so the step runs again.
+  await rm(file);
+  await mkdir(file);
+  assert.equal((await setup()).stderr, "");
+});

@@ -93,6 +93,7 @@ class ApprovalSteps(Record):
     def temporary_agent(self):
         path = self.keys / "agent/socket/temporary"
         prefix, linux = self.h.tools(self.release)
+        began, said = time.monotonic(), b""
         child = self.h.spawn([*prefix, str(linux / "web2-host-agent-cli.ts"), "--action", "serve", "--config",
                               str(self.host / "temporary-agent.json")])
         try:
@@ -106,11 +107,12 @@ class ApprovalSteps(Record):
             if child.poll() is None:
                 child.send_signal(signal.SIGTERM)
             try:
-                child.communicate(timeout=60)
+                said = child.communicate(timeout=60)[1]
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.communicate()
         require(child.returncode == 0, "temporary_agent_failed")
+        self.parts("web2-host-agent-cli.ts", began, said or b"")
         args = ["--temp-agent-socket", str(path), "--temp-agent-pid", str(child.pid), "--temp-agent-start-ticks", ticks]
         self.provision("verify-shutdown", *args)
         return args
