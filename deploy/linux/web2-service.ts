@@ -385,7 +385,9 @@ export async function createWeb2BootstrapInstallation(
         insist(
           await binder.retained(
             undefined,
-            { expectTemplateRevision: true },
+            // Before safe reaches it, this activation's own confirmed
+            // transaction is the only proof that permits a current read.
+            { expectTemplateRevision: true, allowPendingActivation: true },
             scope,
           ),
           "original_web2_runtime_unavailable",
