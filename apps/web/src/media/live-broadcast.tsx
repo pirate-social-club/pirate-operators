@@ -414,6 +414,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (startedCapture) {
         reportCameraLoss?.();
       } else {
+        // Nothing holds the kept microphone once the stream is cleared.
+        stopTracks(existingAudioTracks);
         setStream(null);
         setError("Camera or microphone access is off.");
       }

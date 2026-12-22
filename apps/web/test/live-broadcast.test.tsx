@@ -742,6 +742,38 @@ test("flip camera is disabled until the initial preview resolves, preventing con
   expect(mic.stopped).toBe(false);
 });
 
+// The preview keeps the microphone across a camera switch. Once the stream is
+// cleared nothing else holds it, so closing Live would leave it recording.
+test("when neither camera can be opened in the preview, the kept microphone is stopped", async () => {
+  stubPhoneViewport();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const frontVideo = new FakeTrack("video", "front-preview");
+  const mic = new FakeTrack("audio", "mic-preview");
+  const openPreview = vi.fn<LiveBroadcastPorts["openPreview"]>()
+    .mockResolvedValueOnce(fakeStream([frontVideo, mic]))
+    .mockRejectedValue(new Error("NotReadableError"));
+  const ports: LiveBroadcastPorts = {
+    openPreview,
+    createSetup: unavailable,
+    goLive: unavailable,
+    readBroadcast: unavailable,
+    endBroadcast: unavailable,
+    uploadFile: unavailable,
+    startCapture: unavailable,
+  };
+
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
+  await advance();
+  host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!.click();
+  await advance();
+
+  expect(openPreview).toHaveBeenCalledTimes(4); // initial + held attempt + retry + first camera again
+  expect(host.textContent).toContain("Camera or microphone access is off.");
+  expect(frontVideo.stopped).toBe(true);
+  expect(mic.stopped).toBe(true);
+});
+
 test("while broadcasting normally, a heartbeat returning live_broadcast_ended during End preserves Live ended", async () => {
   let finishEnd!: (view: LiveBroadcastView) => void;
   const ui = await mountMobileLive({
