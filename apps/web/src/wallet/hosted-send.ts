@@ -62,7 +62,7 @@ export async function sendHostedReward(
     const moss = await connectRewardWallet(view.address, load);
     if (signal?.aborted) throw Error("Send was closed before opening.");
     if (!moss.send)
-      throw Error("Wallet Send is unavailable. Open your wallet to continue.");
+      throw Error("Open your wallet to continue.");
     let result: unknown;
     try {
       result = await moss.send({ token: view.token as `0x${string}` });

@@ -203,7 +203,7 @@ test("guarded adapter refuses changed nonce before MOSS; cancellation retains fr
     record = sendRecord(sourceWalletView, intent);
   await assert.rejects(
     wallet.approveRecorded(record, "cancel"),
-    /prepared Send changed/,
+    /payment changed/,
   );
   assert.equal(calls, 0);
   changeNonce = false;

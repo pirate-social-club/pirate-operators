@@ -169,7 +169,7 @@ function SponsoredSendSheet(
         shutdown();
         setStep("unavailable");
         setError(
-          "The account or wallet changed. Reopen Send from your wallet.",
+          "The account changed. Reopen Send.",
         );
       }
     },
@@ -295,7 +295,7 @@ function SponsoredSendSheet(
       returnChecked = true;
       setReturnConflict(true);
       setError(
-        "The recorded send changed. Nothing was signed. Check its status.",
+        "Nothing new was signed. Check your last send.",
       );
       setStep(current === null ? "unavailable" : "status");
       return;
@@ -412,14 +412,14 @@ function SponsoredSendSheet(
     ) {
       setRecord(fresh);
       setStep("status");
-      setError("The recorded send changed. Nothing was signed.");
+      setError("Nothing new was signed. Check your last send.");
       return;
     }
     const intended = transfer(fresh);
     if (!matches(fresh, intended)) {
       setRecord(fresh);
       setStep("status");
-      setError("The assigned wallet changed. Nothing was signed.");
+      setError("The wallet changed. Nothing was signed.");
       return;
     }
     const currentWallet = await openWallet();
@@ -535,7 +535,7 @@ function SponsoredSendSheet(
           setStep("unavailable");
         }
         setError(
-          "The send could not be recorded. Nothing was signed. Check its status.",
+          "Nothing new was signed. Check your last send.",
         );
         return;
       }
@@ -559,7 +559,7 @@ function SponsoredSendSheet(
         reserved.authorization === null
       ) {
         setError(
-          "The recorded send differs from this form. Nothing was signed.",
+          "Nothing new was signed. Check your last send.",
         );
         return;
       }
@@ -827,14 +827,12 @@ function SponsoredSendSheet(
                       </Match>
                       <Match when={current().status === "reverted"}>
                         <Type role="status">
-                          This transaction failed. Its token transfer did not
-                          happen.
+                          The transaction failed. No tokens moved.
                         </Type>
                       </Match>
                       <Match when={current().status === "abandoned"}>
                         <Type role="status">
-                          This unsigned request expired. No transaction was
-                          submitted.
+                          Nothing was submitted. This request expired.
                         </Type>
                       </Match>
                       <Match when={current().status === "reserved"}>
@@ -933,8 +931,7 @@ function SponsoredSendSheet(
               </Show>
               <Show when={dependencies.hosted}>
                 <Type role="status">
-                  Check your wallet history for any Send you approved. This page
-                  does not confirm a transfer or retry it.
+                  Check your wallet for sends you approved.
                 </Type>
                 <Show when={hostedOutcome()?.hash}>
                   <Type class="break-all text-sm">

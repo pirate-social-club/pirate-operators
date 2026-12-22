@@ -260,7 +260,7 @@ test("wallet outcomes remain distinct and never imply terminal cancellation; can
       }),
       async () => moss,
     ),
-    /prepared payment changed/,
+    /payment changed/,
   );
   assert.equal(calls, 1);
 });
@@ -324,7 +324,7 @@ test("missing receipt chain metadata never bypasses the connected network check"
       },
       async () => moss,
     ),
-    /Wrong wallet network/,
+    /Switch your wallet to the MegaETH test network/,
   );
   assert.equal(persisted, 0);
   assert.equal(calls, 0);

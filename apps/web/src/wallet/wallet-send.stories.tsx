@@ -111,7 +111,7 @@ export const PrepareFailureRecovery: Story = {
       await sheet.findByRole("button", { name: "Authorize send" }),
     );
     await expect(await sheet.findByRole("alert")).toHaveTextContent(
-      "The send could not be recorded. Nothing was signed. Check its status.",
+      "Nothing new was signed. Check your last send.",
     );
     await userEvent.click(
       sheet.getByRole("button", { name: "Cancel prepared Send" }),

@@ -38,7 +38,7 @@ export function checkRecipient(
     };
   }
   if (address === zeroAddress)
-    return { ok: false, message: "This address cannot receive USDm." };
+    return { ok: false, message: "This address can’t receive USDm." };
   if (address === getAddress(sender.toLowerCase()))
     return {
       ok: false,
