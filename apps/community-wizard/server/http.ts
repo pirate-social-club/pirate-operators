@@ -13,6 +13,7 @@ import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
 import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
+import { STATE_WRITER_CODE, stateWriterMessage } from "../../../packages/community-setup/state-writer-conflicts.ts";
 import { LinuxInputError } from "../../../packages/community-setup/shared-linux-profile.ts";
 
 async function body(req: IncomingMessage, limit = 24_576) {
@@ -311,7 +312,9 @@ export function createWizardServer(
           json(error.status, {
             code: error.code,
             error:
-              web2Corrections[error.code] ??
+              (error.code === STATE_WRITER_CODE
+                ? stateWriterMessage(error.details)
+                : web2Corrections[error.code]) ??
               "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
           });
         }
@@ -364,6 +367,8 @@ function codedAssertionError(error: unknown): string | null {
 }
 
 const web2Corrections: Record<string,string> = {
+  [STATE_WRITER_CODE]:stateWriterMessage(),
+  web2_state_writer_check_unavailable:"Couldn’t check the other containers on this server. Try again.",
   backend_home_changed:"The service on this server is running with a different HOME than its signed settings require. Stop it with the host runbook's stop procedure and correct HOME for the service. After it is started again, reconcile before retrying.",
   web2_approval_expired:"This approval expired.",
   owner_grant_outside_window:"Publishing limits expired. Update the host publishing grant to continue.",

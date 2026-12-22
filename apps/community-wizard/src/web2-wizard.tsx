@@ -65,6 +65,7 @@ import {
   isWeb2SessionEnded,
   shouldPollWeb2State,
   stoppedFailureFromError,
+  stopsBeforeWallet,
   type StoppedFailureBase,
 } from "./setup/setup-failure.ts";
 import { type WaitKind, fundingConfirmationPending, waitProgress } from "./setup/setup-progress.ts";
@@ -327,15 +328,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return;
       }
       setNetworkWaiting(false);
-      const stopped = stoppedFailureFromError(e);
-      if (
-        !continuation() &&
-        (e as { status?: unknown }).status === 409 &&
-        stopped.code?.startsWith("web2_activation_")
-      ) {
+      if (!continuation() && stopsBeforeWallet(e)) {
         // Try again reads fresh state, and idle lets that start a new check.
         setSigningPreflight("idle");
-        setFailure(stopped);
+        setFailure(stoppedFailureFromError(e));
         return;
       }
       setSigningPreflight("unavailable");

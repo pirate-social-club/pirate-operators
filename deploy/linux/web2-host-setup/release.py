@@ -28,6 +28,8 @@ RUNTIME = ("docker.io", "docker-ce", "docker-ce-cli", "containerd", "containerd.
 BASE_INSPECT = ("{" + ",".join('"%s":{{json .%s}}' % row for row in (
     ("Id", "Id"), ("Os", "Os"), ("Architecture", "Architecture"), ("User", "Config.User"),
     ("Entrypoint", "Config.Entrypoint"), ("Cmd", "Config.Cmd"))) + "}")
+# Nothing else is read, because another container's settings can hold secrets.
+MOUNTS = '{"Id":{{json .Id}},"Name":{{json .Name}},"Mounts":{{json .Mounts}}}'
 
 
 class ReleaseSteps(Record):
@@ -187,7 +189,9 @@ class ReleaseSteps(Record):
             shutil.copyfileobj(f, out)
 
     def clear(self):
-        # A separate step, so an interrupted folder step can continue.
+        # A separate step, so an interrupted folder step can continue. First the
+        # containers: a running one also holds ports, which would hide its name.
+        self.writers()
         require(not os.path.lexists(self.state) or not any(self.state.iterdir()), "state_directory_not_empty", path=str(self.state))
         require(not os.path.lexists(self.release), "release_already_installed", path=str(self.release))
         for port in (80, 443, *self.c["ports"].values()):
@@ -196,6 +200,30 @@ class ReleaseSteps(Record):
         require("hnsHostname" not in self.c or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
         require(Path(self.done["verify"]["plans"]) == self.state / "plans", "release_plan_directory_unsupported")
         return True
+
+    def writers(self):
+        """Installation refuses any other container, running or stopped, that can
+        write to these folders. Name it now, before anyone approves anything. This
+        installation's own container does not exist until the owner installs."""
+        ids = self.docker("container", "ls", "--all", "--quiet", "--no-trunc")[1].split()
+        if not ids:
+            return
+        roots = [str(path) for path in (self.state / "data", self.state / "native", self.run_dir)]
+        def writes(mount):
+            # As the controller decides. Only a bind or volume mount reaches host
+            # files. A tmpfs has an empty source. The whole disk covers every root.
+            path = mount["Source"]
+            return (mount["RW"] and mount["Type"] in ("bind", "volume") and path != ""
+                    and any(path in ("/", root) or path.startswith(root + "/") or root.startswith(path + "/") for root in roots))
+        found = []
+        for line in self.docker("inspect", "--type", "container", "--format", MOUNTS, *ids)[1].splitlines():
+            row = json.loads(line)
+            paths = sorted({mount["Source"] for mount in row["Mounts"] or [] if writes(mount)})
+            if paths:
+                found.append({"name": row["Name"].removeprefix("/"), "id": row["Id"], "paths": paths})
+        require(not found, "unregistered_state_writer", containers=found,
+                remedy="These containers can write to this community's storage. Find out what each one belongs to. If it is no longer "
+                       "needed, stop and remove it with docker stop and docker rm, then run setup again. Setup removes none of them.")
 
     def state_owner(self):
         """The installation that the state folder names, or None without a marker."""

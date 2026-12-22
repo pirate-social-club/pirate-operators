@@ -173,6 +173,8 @@ class Machine(setup.Host):
             if action == "create":
                 save(network={"Id": "n" * 64, "Driver": "bridge", "Labels": dict([args[5].split("=")])})
             return (0, [db["network"]]) if db["network"] or action == "create" else (1, "")
+        if (kind, action) == ("container", "ls"):  # Setup asks only while its own container does not exist.
+            return 0, ""
         if (kind, action) == ("container", "create"):
             labels = [args[i + 1].split("=") for i, a in enumerate(args) if a == "--label"]
             image = args.index("--entrypoint") + 2
