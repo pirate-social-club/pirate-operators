@@ -110,7 +110,9 @@ test("an owner's cover is published with its song and only its song", { timeout:
   assert.equal(head.headers.get("content-length"), String(webp.length));
   assert.equal((await head.arrayBuffer()).byteLength, 0);
   assert.equal(await status(fetch(artworkPath + "?size=1")), 405);
-  assert.equal(await status(fetch(artworkPath.replace(/0x../, "0x00"))), 404);
+  // Another post's address. Always a different one, also when this one starts with 00.
+  const otherPath = artworkPath.replace(/0x(..)/, (_, byte) => (byte === "00" ? "0x01" : "0x00"));
+  assert.equal(await status(fetch(otherPath)), 404);
 
   // Published, so it stays as it is.
   for (const method of ["PUT", "DELETE"])
