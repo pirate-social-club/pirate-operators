@@ -10,16 +10,19 @@ export interface ShellFeatureContext {
   songs: Readonly<CommunityFeed["posts"]>;
 }
 export interface ShellDanceNavigation {
+  /** False for a song that does not offer Dance. */
+  available(postId: string): boolean;
   postHref(postId: string): string;
   open(href: string): void;
 }
-export interface ShellDanceSongBootstrap {
+export interface ShellDanceSongSwitch {
+  state(postId: string): "on" | "off" | "unsupported";
   pending(postId: string): boolean;
   busy(): boolean;
   status(
     postId: string,
   ): { readonly kind: "ready" | "error"; readonly message: string } | null;
-  enable(postId: string): void;
+  set(postId: string, enabled: boolean): void;
 }
 export interface ShellCommunityMembership {
   /** Only an accepted observational Join readback may set this. */
@@ -49,8 +52,8 @@ export interface ShellIntegrations {
   communityMembership?: ShellCommunityMembership;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;
-  /** Controller-only song bootstrap action for POST /api/dance/songs/:postId. */
-  danceSongBootstrap?: ShellDanceSongBootstrap;
+  /** Controller-only switch for POST /api/dance/songs/:postId/switch. */
+  danceSongSwitch?: ShellDanceSongSwitch;
   publicFeed?: (context: ShellFeatureContext) => JSX.Element;
   publicPosting?: "unresolved" | "unavailable" | "allowed";
   publicComposer?: (context: ShellFeatureContext) => JSX.Element;

@@ -2459,6 +2459,7 @@ async function communityFetchBusiness(
       };
       let publicVideo = false, publicVideoPublishing = false;
       let danceCapability: CommunityCapabilities["dance"] | undefined;
+      let danceSongs: CommunityCapabilities["danceSongs"] | undefined;
       const checkDance = async () => {
         const runtime = await danceRuntime();
         if (!runtime) return;
@@ -2469,6 +2470,8 @@ async function communityFetchBusiness(
         try {
           const candidate = await runtime.danceCapability(false);
           if (candidate) danceCapability = candidate;
+          const songs = await runtime.privateV2?.songExceptions();
+          if (songs?.off.length || songs?.unsupported.length) danceSongs = songs;
         } catch {
           /* Fail closed when Dance inputs do not verify. */
         }
@@ -2504,6 +2507,7 @@ async function communityFetchBusiness(
         ...(web2 ? {membership: false} : {}),
         ...(publicVideo ? { publicVideo: true, publicVideoPublishing } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
+        ...(danceSongs ? { danceSongs } : {}),
         ...((!web2 && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
@@ -3058,7 +3062,7 @@ async function maintainWeb2Study(
   }
 }
 
-async function maintainWeb2Media(
+async function web2DanceRuntime(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
   ports: CommunityDependencies,
@@ -3077,7 +3081,60 @@ async function maintainWeb2Media(
       "dance_private_v2_runtime_required",
       503,
     );
-    await runtime.tick();
+    return runtime;
+  }
+  return null;
+}
+async function maintainWeb2Media(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+  provided?: CommunityDependencies,
+) {
+  try {
+    await (await web2DanceRuntime(env, deployment, ports, config, provided))?.tick();
+  } finally {
+    // After the tick: a new selection advances the host context revision that
+    // the tick's own decisions are checked against.
+    await enableWeb2Dance(env, deployment, ports, config, provided);
+  }
+}
+/** Dance for the published songs of a Web2 community that chose it: the songs
+ * these jobs just published, or without any the maintenance tick's one attempt
+ * at a waiting song. Its failures are reported here and never reach the caller. */
+async function enableWeb2Dance(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+  provided?: CommunityDependencies,
+  publishedJobs?: readonly string[],
+) {
+  try {
+    const dance = (await web2DanceRuntime(env, deployment, ports, config, provided))
+      ?.privateV2;
+    if (!dance) return;
+    if (!publishedJobs) {
+      await dance.enableWaitingSong();
+      return;
+    }
+    for (const jobId of publishedJobs) {
+      const postId = await env.DB.prepare(
+        `SELECT m.post_id FROM publication_jobs j
+         JOIN media_submissions m ON m.submission_id=j.submission_id WHERE j.job_id=?`,
+      )
+        .bind(jobId)
+        .first<string>("post_id");
+      if (postId) await dance.enableWaitingSong(postId);
+    }
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: "dance_song_sweep_failed",
+        code: error instanceof Error ? error.message : "unknown",
+      }),
+    );
   }
 }
 /** The automatic forced alignments of a Web2 community that chose Karaoke. Its
@@ -3524,7 +3581,7 @@ export async function communityQueue(
   }
   let publication: FirstSongDriverPorts | undefined;
   let privateDance: CommunityPrivateDance | undefined;
-  let published = false;
+  const publishedJobs: string[] = [];
   for (const message of batch.messages) {
     try {
       const job = message.body;
@@ -3572,7 +3629,7 @@ export async function communityQueue(
           firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
         const phase = await runCommunityJob(publication, env.JOBS, job.jobId, job.revision);
         if (phase === "published") invalidateFirstSongReadiness(env.DB);
-        published ||= web2 && phase === "published";
+        if (web2 && phase === "published") publishedJobs.push(job.jobId);
       }
       message.ack();
     } catch (error) {
@@ -3584,7 +3641,11 @@ export async function communityQueue(
       message.retry({ delaySeconds });
     }
   }
-  if (published && config) await alignWeb2Karaoke(env, deployment, ports, config);
+  if (publishedJobs.length && config)
+    await Promise.all([
+      enableWeb2Dance(env, deployment, ports, config, provided, publishedJobs),
+      alignWeb2Karaoke(env, deployment, ports, config),
+    ]);
 }
 
 export default {
