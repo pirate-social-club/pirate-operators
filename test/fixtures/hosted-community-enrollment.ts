@@ -758,8 +758,23 @@ crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:res
         },
       };
     };
+    /** Leaves the planned original of a redeem that reserved and then could not
+     * sign. An unarmed registrar no longer reaches this state by itself. */
+    const planWithoutSigning = async (registrationAuth: unknown) => {
+      const response = await post("/redeem", registrationAuth, createHostedEnrollmentService({
+        ...runtime,
+        db,
+        ...(worker ? { now: () => Math.floor(Date.now() / 1000) } : {}),
+        registrar: {
+          ...runtime.registrar,
+          signTransaction: async () => { throw new Error("fixture_signer_failed"); },
+        },
+      }));
+      assert.equal(response.status, 503, JSON.stringify(response));
+    };
     return {
       runtime,
+      planWithoutSigning,
       worker,
       get db() { return db; },
       policy,

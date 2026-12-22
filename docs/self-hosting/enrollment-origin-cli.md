@@ -147,8 +147,10 @@ journal, retain service supervision and reconcile the exact Alchemy update
 before any further change. Do not delete an intent or start a second arm.
 An error exits 2 and can follow a real provider effect.
 
-A disarmed redeem can reserve a nonce and budget before it fails. An exact
-`planned` row can be reviewed for activation with the original nonce. A
+A disarmed redeem fails before it reserves a nonce or budget, so it does not
+block arming. A registrar deployed before this check could leave a `planned`
+row, and so can a failure between reservation and signing. An exact `planned`
+row can be reviewed for activation with the original nonce. A
 different pending registrar operation blocks activation. A signed original
 can still be dispatched without the key. Removing the binding cannot cancel
 a signed or dispatched transaction. For a retained original, keep the same
