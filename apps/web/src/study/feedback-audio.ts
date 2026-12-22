@@ -40,8 +40,9 @@ export function createStudyFeedbackAudio() {
             }
           ).webkitAudioContext;
         if (Constructor) context ??= new Constructor();
-        if (context?.state === "suspended")
-          void context.resume().catch(() => {});
+        const state = context?.state as string | undefined;
+        if (state === "suspended" || state === "interrupted")
+          void context!.resume().catch(() => {});
         for (const outcome of ["correct", "incorrect"] as const)
           void load(outcome)?.catch(() => {});
       } catch {
@@ -55,13 +56,20 @@ export function createStudyFeedbackAudio() {
         return;
       }
       void pending
-        .then((buffer) => {
-          if (!context || context.state === "closed") return;
-          const source = context.createBufferSource(),
-            gain = context.createGain();
+        .then(async (buffer) => {
+          const target = context;
+          if (!target || (target.state as string) === "closed") return;
+          const state = target.state as string;
+          if (state === "suspended" || state === "interrupted") {
+            await target.resume();
+          }
+          if (context !== target || (target.state as string) === "closed")
+            return;
+          const source = target.createBufferSource(),
+            gain = target.createGain();
           gain.gain.value = 0.7;
           source.buffer = buffer;
-          source.connect(gain).connect(context.destination);
+          source.connect(gain).connect(target.destination);
           source.start();
         })
         .catch(() => fallback(outcome));

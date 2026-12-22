@@ -57,6 +57,10 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
   let capturedBytes = 0;
   let captureTimer: number | undefined;
   let oversize = false;
+  let stopping = false;
+  let interruptedMessage: string | undefined;
+  let onInterrupted: ((message: string) => void) | undefined;
+  let clearInterruptListeners: (() => void) | undefined;
   // Bumping the generation invalidates everything an earlier start() is still
   // waiting on, so a permission granted after cancellation is released
   // immediately instead of recording unwatched.
@@ -76,16 +80,31 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
 
   const haltCapture = () => {
     clearCaptureTimer();
-    if (recorder !== undefined && recorder.state !== "inactive")
-      recorder.stop();
-    stopTracks();
+    clearInterruptListeners?.();
+    clearInterruptListeners = undefined;
+    const current = recorder;
     recorder = undefined;
+    if (current !== undefined && current.state !== "inactive") {
+      stopping = true;
+      current.stop();
+    }
+    stopTracks();
   };
 
   const release = () => {
+    onInterrupted = undefined;
     haltCapture();
     chunks = [];
     capturedBytes = 0;
+  };
+
+  const interrupt = (message: string) => {
+    if (stopping || interruptedMessage !== undefined) return;
+    interruptedMessage = message;
+    const notify = onInterrupted;
+    onInterrupted = undefined;
+    release();
+    notify?.(message);
   };
 
   const armCaptureLimits = () => {
@@ -98,7 +117,7 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
   };
 
   return {
-    async start() {
+    async start(options) {
       if (
         !globalThis.navigator?.mediaDevices ||
         typeof MediaRecorder === "undefined"
@@ -107,6 +126,9 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
       }
       const myGeneration = ++generation;
       oversize = false;
+      stopping = false;
+      interruptedMessage = undefined;
+      onInterrupted = options?.onInterrupted;
       const acquired = await navigator.mediaDevices
         .getUserMedia({ audio: true })
         .catch((error: unknown) => {
@@ -118,17 +140,67 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
         acquired.getTracks().forEach((track) => track.stop());
         throw new Error("Study recording was cancelled.");
       }
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        acquired.getTracks().forEach((track) => track.stop());
+        throw new Error(
+          "Recording stopped because you left the page. Record again.",
+        );
+      }
       stream = acquired;
       const contentType = CONTENT_TYPES.find((candidate) =>
         MediaRecorder.isTypeSupported(candidate),
       );
       try {
-        recorder = contentType
+        const nextRecorder = contentType
           ? new MediaRecorder(stream, { mimeType: contentType })
           : new MediaRecorder(stream);
+        recorder = nextRecorder;
         chunks = [];
         capturedBytes = 0;
-        recorder.addEventListener("dataavailable", (event) => {
+        const tracks = stream.getTracks();
+        const onTrackEnded = () =>
+          interrupt(
+            "Recording stopped because the microphone was interrupted. Record again.",
+          );
+        const onVisibilityChange = () => {
+          if (document.visibilityState === "hidden") {
+            interrupt(
+              "Recording stopped because you left the page. Record again.",
+            );
+          }
+        };
+        const onRecorderError = () =>
+          interrupt("Recording stopped unexpectedly. Record again.");
+        const onUnexpectedStop = () => {
+          if (!stopping && !oversize) {
+            interrupt("Recording stopped unexpectedly. Record again.");
+          }
+        };
+        for (const track of tracks) {
+          track.addEventListener("ended", onTrackEnded);
+        }
+        if (typeof document !== "undefined") {
+          document.addEventListener("visibilitychange", onVisibilityChange);
+        }
+        nextRecorder.addEventListener("error", onRecorderError);
+        nextRecorder.addEventListener("stop", onUnexpectedStop);
+        clearInterruptListeners = () => {
+          for (const track of tracks) {
+            track.removeEventListener("ended", onTrackEnded);
+          }
+          if (typeof document !== "undefined") {
+            document.removeEventListener(
+              "visibilitychange",
+              onVisibilityChange,
+            );
+          }
+          nextRecorder.removeEventListener("error", onRecorderError);
+          nextRecorder.removeEventListener("stop", onUnexpectedStop);
+        };
+        nextRecorder.addEventListener("dataavailable", (event) => {
           if (event.data.size === 0) return;
           chunks.push(event.data);
           capturedBytes += event.data.size;
@@ -137,15 +209,24 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
             haltCapture();
           }
         });
-        recorder.start(250);
+        nextRecorder.start(250);
         startedAt = performance.now();
         armCaptureLimits();
+        if (tracks.some((track) => track.readyState === "ended")) {
+          onTrackEnded();
+        }
       } catch (error) {
         release();
         throw error;
       }
     },
     async stop() {
+      if (interruptedMessage !== undefined) {
+        const message = interruptedMessage;
+        interruptedMessage = undefined;
+        release();
+        throw new Error(message);
+      }
       if (oversize) {
         release();
         throw new Error(
@@ -167,6 +248,9 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
         release();
         throw error;
       }
+      stopping = true;
+      clearInterruptListeners?.();
+      clearInterruptListeners = undefined;
       return await new Promise((resolve, reject) => {
         current.addEventListener(
           "error",
@@ -208,6 +292,8 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
     async cancel() {
       generation += 1;
       oversize = false;
+      stopping = false;
+      interruptedMessage = undefined;
       release();
     },
   };

@@ -401,7 +401,23 @@ function LoadedStudyingLesson(
       },
     }));
     void recorder
-      .start()
+      .start({
+        onInterrupted: (message) => {
+          if (!active) return;
+          updateSayItBack(card.exercise.id, (latest, current) =>
+            latest.phase === "listening" || latest.phase === "acquiring"
+              ? {
+                  ...current,
+                  surface: {
+                    ...latest,
+                    phase: "idle" as const,
+                    submitError: message,
+                  },
+                }
+              : current,
+          );
+        },
+      })
       .then(() => {
         if (!active) return;
         updateSayItBack(card.exercise.id, (latest, current) =>
