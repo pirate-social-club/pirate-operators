@@ -664,6 +664,20 @@ test("paused duplicate wakes cannot resume, lease, or schedule past their expect
         });
       return { db: wrap(baseDb), entered: entered.promise, release: resume.resolve };
     };
+    // A run that ends without pausing missed its SQL match. Fail then, because
+    // nothing would ever settle the wait.
+    const reachPause = (entered: Promise<void>, run: Promise<unknown>) =>
+      Promise.race([
+        entered,
+        run.then(
+          () => {
+            throw new Error("pause_never_reached");
+          },
+          (cause: unknown) => {
+            throw new Error("pause_never_reached", { cause });
+          },
+        ),
+      ]);
 
     // 0. Legacy unversioned initial run enters uncertain / catalog_pending with revision 1
     assert.equal(await runCommunityJob(ports, jobs, sealed.jobId), "uncertain");
@@ -686,7 +700,7 @@ test("paused duplicate wakes cannot resume, lease, or schedule past their expect
       wake1.jobId,
       wake1.revision,
     );
-    await ownerPause.entered;
+    await reachPause(ownerPause.entered, delayedOwnerWake);
     await runCommunityJob(ports, jobs, wake1.jobId, wake1.revision);
     const pollsAfterWinner1: number = providerPolls;
     assert.equal(pollsAfterWinner1, 2);
@@ -723,7 +737,7 @@ test("paused duplicate wakes cannot resume, lease, or schedule past their expect
       wake2.jobId,
       wake2.revision,
     );
-    await leasePause.entered;
+    await reachPause(leasePause.entered, delayedLeaseWake);
     // Job is now resumed in catalog_reserve at wake2.revision; an unversioned wake steps it cleanly.
     await runCommunityJob(ports, jobs, wake2.jobId);
     const pollsAfterWinner2: number = providerPolls;
@@ -751,7 +765,7 @@ test("paused duplicate wakes cannot resume, lease, or schedule past their expect
     now = wake3.deliverAt;
     const schedulePause = interceptOnce(
       ports.db,
-      "SELECT phase, error_code, revision FROM publication_jobs WHERE job_id=? AND revision=?",
+      "SELECT phase, error_code, revision, progress_json FROM publication_jobs WHERE job_id=? AND revision=?",
       "first",
     );
     const delayedScheduleWinner = runCommunityJob(
@@ -760,7 +774,7 @@ test("paused duplicate wakes cannot resume, lease, or schedule past their expect
       wake3.jobId,
       wake3.revision,
     );
-    await schedulePause.entered;
+    await reachPause(schedulePause.entered, delayedScheduleWinner);
     assert.equal(providerPolls, 4);
     // Advance the job from R+1 -> R+2 while winner #1 is paused before scheduling R+1.
     now += 15_000;
@@ -814,7 +828,7 @@ test("paused duplicate wakes cannot resume, lease, or schedule past their expect
       activeWake.jobId,
       activeWake.revision,
     );
-    await activeLeasePause.entered;
+    await reachPause(activeLeasePause.entered, delayedActiveWake);
     // Winner executes pin_audio -> pin_lyrics and schedules [activeWake.revision + 1].
     const winnerActivePhase = await runCommunityJob(
       ports,
