@@ -114,6 +114,8 @@ test("a packaged redeem without a usable registrar key plans and reserves nothin
     ] as const;
     for (const { registrar, error } of refusals) {
       await f.worker.restart({ registrar, funder: null });
+      assert.deepEqual(await f.post("/readiness", { enrollmentId: p.e.id }), { status: 200, body: {
+        schema: "pirate.hosted-enrollment-readiness/1", enrollmentId: p.e.id, registration: "closed" } });
       const refused = await f.post("/redeem", p.registrationAuth);
       assert.equal(refused.status, 503);
       assert.equal(refused.body.error, error);
@@ -123,6 +125,13 @@ test("a packaged redeem without a usable registrar key plans and reserves nothin
     }
     assert.equal(f.state.sendCount, 0);
     await f.worker.restart({ funder: null });
+    // Readiness answers only for a saved preparation, and signs and sends nothing.
+    assert.equal((await f.post("/readiness", { enrollmentId: p.e.id })).body.registration, "open");
+    assert.equal((await f.post("/readiness", { enrollmentId: `0x${"9".repeat(64)}` })).status, 404);
+    assert.equal((await f.post("/readiness", {})).status, 400);
+    assert.equal((await f.post("/readiness", { enrollmentId: p.e.id, padding: "x".repeat(2048) })).status, 413);
+    assert.deepEqual(await allOperations(f.db, p.e.id), []);
+    assert.equal(f.state.sendCount, 0);
     assert.equal((await f.post("/redeem", p.registrationAuth)).status, 200);
     const operations = await allOperations(f.db, p.e.id);
     assert.equal(operations.length, 1);
@@ -130,6 +139,22 @@ test("a packaged redeem without a usable registrar key plans and reserves nothin
     assert.equal(f.state.sendCount, 1);
     await f.worker.evidence("unarmed-redeem-leaves-nothing", { refusals: refusals.map(r => r.error), nonce: operations[0]!.nonce, sends: f.state.sendCount });
   } finally { await f.close(); }
+});
+
+test("readiness answers each caller a fixed number of times a minute, before any other work", async (t) => {
+  const { default: worker } = await import("../services/hosted-community-worker.ts");
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(console, "error", () => {});
+  // Without a configuration, a request that passes the limit is refused by the next check.
+  const status = async (caller: string, path = "/readiness") => (await worker.fetch(new Request("https://hosted.example" + path,
+    { method: "POST", headers: { "cf-connecting-ip": caller }, body: "{}" }), {} as never)).status;
+  for (let i = 0; i < 240; i++) assert.notEqual(await status("192.0.2.1"), 429);
+  assert.equal(await status("192.0.2.1"), 429);
+  assert.notEqual(await status("192.0.2.2"), 429, "one caller cannot use up another's answers");
+  assert.notEqual(await status("192.0.2.1", "/redeem"), 429, "a registration is never held back by it");
+  now += 60_000;
+  assert.notEqual(await status("192.0.2.1"), 429);
 });
 
 test("packaged effect keys are lazy and missing or wrong roles cannot replace reserved operations", async () => {

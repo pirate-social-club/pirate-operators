@@ -133,7 +133,8 @@ export function createHostedEnrollmentClient(
     uncertainServerError = false,
   ) {
     let response: Response;
-    const deadline = AbortSignal.timeout(60_000);
+    // Every state read of an open page can wait for readiness.
+    const deadline = AbortSignal.timeout(path === "/readiness" ? 10_000 : 60_000);
     try {
       response = await bounded(
         transport(policy.serviceOrigin + path, {
@@ -201,6 +202,8 @@ export function createHostedEnrollmentClient(
           throw new CommunityError("hosted_authorization_refused", 409);
         if (response.status === 409 && code === "enrollment_inactive")
           throw new CommunityError("enrollment_inactive", 409);
+        if (path === "/readiness" && response.status === 404 && code === "not_found")
+          throw new CommunityError("hosted_readiness_unsupported", 404);
         // Transient /status read failures (5xx or 408) stay failed as HTTP 503
         // hosted_status_unavailable so callers preserve the ambiguous journal
         // and retry reads without misclassifying the read as a refusal or an
@@ -319,6 +322,16 @@ export function createHostedEnrollmentClient(
         noticeSha256: policy.noticeSha256,
       });
       return checkedHostedPreparation(value, plan, policy, clock());
+    },
+    /** Whether the registrar can register now. Read-only and unsigned. A
+     * service that lacks this check, or answers it in another form, fails with
+     * hosted_readiness_unsupported. */
+    async readiness(prepared: PreparedHostedEnrollment): Promise<"open" | "closed"> {
+      const value = await post("/readiness", { enrollmentId: prepared.enrollmentId });
+      for (const registration of ["open", "closed"] as const)
+        if (canonical(value) === canonical({ schema: "pirate.hosted-enrollment-readiness/1",
+          enrollmentId: prepared.enrollmentId, registration })) return registration;
+      throw new CommunityError("hosted_readiness_unsupported", 503);
     },
     redeem: (
       prepared: PreparedHostedEnrollment,

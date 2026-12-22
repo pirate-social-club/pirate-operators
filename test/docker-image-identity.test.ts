@@ -226,6 +226,7 @@ interface MockDaemonState {
       PidMode: string;
       RestartPolicy: { Name: string };
       CapDrop: string[];
+      LogConfig?: { Type: string; Config: Record<string, string> };
     };
     Mounts: Array<{ Source: string; Destination: string; RW: boolean }>;
     State: {
@@ -239,6 +240,8 @@ interface MockDaemonState {
       StartedAt: string;
     };
   }>;
+  /** Every create call, including the probe that is removed again. */
+  created?: Array<{ name: string; logConfig: { Type: string; Config: Record<string, string> } }>;
   injectLostCreateReply?: boolean;
   mutateCreatedConfigImage?: string | null;
   mutateCreatedImage?: string | null;
@@ -368,12 +371,14 @@ if (args[0] === "inspect") {
 }
 if (args[0] === "container" && args[1] === "create") {
   let name = "", hostname = "", user = "", entrypoint = "";
-  const labels = {}, mounts = [];
+  const labels = {}, mounts = [], logConfig = { Type: "json-file", Config: {} };
   let i = 2;
   for (; i < args.length; i++) {
     const a = args[i];
     if (a === "--pull=never" || a === "--read-only" || a === "--cap-drop=ALL" ||
         a === "--security-opt=no-new-privileges" || a === "--restart=no") continue;
+    if (a.startsWith("--log-driver=")) { logConfig.Type = a.slice(13); continue; }
+    if (a.startsWith("--log-opt=")) { const [k, v] = a.slice(10).split("="); logConfig.Config[k] = v; continue; }
     if (a === "--name") { name = args[++i]; continue; }
     if (a === "--hostname") { hostname = args[++i]; continue; }
     if (a === "--user") { user = args[++i]; continue; }
@@ -430,6 +435,7 @@ if (args[0] === "container" && args[1] === "create") {
       PidMode: "",
       RestartPolicy: { Name: "no" },
       CapDrop: ["ALL"],
+      LogConfig: logConfig,
     },
     Mounts: mounts,
     State: {
@@ -444,6 +450,7 @@ if (args[0] === "container" && args[1] === "create") {
     },
   };
   state.containers.push(row);
+  (state.created ??= []).push({ name, logConfig });
   const lost = !name.includes("-pf-") && Boolean(state.injectLostCreateReply);
   if (lost) state.injectLostCreateReply = false;
   write(state);
@@ -916,6 +923,13 @@ test("createLocalController runs full create, inspect, start, stop, retire, pref
       await c1.dispose();
     }
 
+    // A container that an earlier release made has no log limits of its own. It
+    // must still be recognized, stopped and retired below.
+    const older = await h.readState();
+    assert.equal(older.containers.length, 1);
+    older.containers[0]!.HostConfig.LogConfig = { Type: "json-file", Config: {} };
+    await h.writeState(older);
+
     // Gen-2 preflight while gen-1 is running: on containerd, refuse before bind-tar, then bind-tar + verify-binding -> succeed
     const c2 = await createLocalController(h.makeTarget([gen2Spec]), h.lease);
     try {
@@ -978,6 +992,13 @@ test("createLocalController runs full create, inspect, start, stop, retire, pref
     } finally {
       await c2Reconcile.dispose();
     }
+
+    // The first create, the preflight probe and the upgrade create all limit logs.
+    const { created = [] } = await h.readState();
+    assert.deepEqual(created.map((row) => row.name.replace(/-pf-[0-9a-f]+$/, "-probe")),
+      ["pirate-gen1", "pirate-gen2-probe", "pirate-gen2"]);
+    for (const { name, logConfig } of created)
+      assert.deepEqual(logConfig, { Type: "json-file", Config: { "max-size": "50m", "max-file": "3" } }, name);
   }
 });
 

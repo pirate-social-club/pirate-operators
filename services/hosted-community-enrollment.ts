@@ -64,7 +64,7 @@ export function ownHostedRuntime(input: HostedRuntime): HostedRuntime {
     funder: Object.freeze({ ...input.funder }),
   });
 }
-export async function readHostedRequest(r: HostedRuntime, request: Request) {
+function checkHostedRequest(r: HostedRuntime, request: Request) {
   insist(
     new URL(request.url).origin === r.policy.serviceOrigin,
     "wrong_host",
@@ -73,6 +73,9 @@ export async function readHostedRequest(r: HostedRuntime, request: Request) {
   insist(request.method === "POST", "post_required", 405);
   // No cookies or ambient authority; proofs are required on every action.
   insist(!request.headers.has("cookie"), "cookie_authority_not_supported", 403);
+}
+export async function readHostedRequest(r: HostedRuntime, request: Request) {
+  checkHostedRequest(r, request);
   await assertHostedSchema(r.db, r.schemaContext);
   await ensureBudgetNamespace(r.db, r.policy);
   return jsonBody(request, 128 * 1024);
@@ -289,16 +292,45 @@ export async function verifyHostedInstallation(
   insist(valid, "installation_plan_commitment_invalid", 409);
 }
 
+/** Whether the registrar could sign now. It never signs, and opens nothing:
+ * redeem still makes every check of its own. */
+async function registrationState(r: HostedRuntime): Promise<"open" | "closed"> {
+  try {
+    await r.registrar.assertCanSign?.();
+    return "open";
+  } catch (error) {
+    if (
+      error instanceof CommunityError &&
+      ["hosted_effect_key_unavailable", "hosted_effect_key_mismatch"].includes(error.code)
+    )
+      return "closed";
+    throw error;
+  }
+}
+
 export function createHostedEnrollmentService(input: HostedRuntime) {
   const r = ownHostedRuntime(input);
   return async function fetch(request: Request): Promise<Response> {
     try {
       const path = new URL(request.url).pathname;
       insist(
-        ["/prepare", "/redeem", "/status"].includes(path),
+        ["/prepare", "/readiness", "/redeem", "/status"].includes(path),
         "not_found",
         404,
       );
+      if (path === "/readiness") {
+        // A page polls this, so it takes no proof, reads one row and no chain,
+        // and says nothing about the key. It answers only for a saved preparation.
+        checkHostedRequest(r, request);
+        const body = await jsonBody(request, 1024);
+        exact(body, ["enrollmentId"]);
+        const { id } = await loadEnrollment(r.db, sharedBytes32(body.enrollmentId));
+        return hostedResponse({
+          schema: "pirate.hosted-enrollment-readiness/1",
+          enrollmentId: id,
+          registration: await registrationState(r),
+        });
+      }
       const body = await readHostedRequest(r, request);
       if (path === "/prepare") {
         exact(body, [

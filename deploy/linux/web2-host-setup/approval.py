@@ -57,6 +57,7 @@ class ApprovalSteps(Record):
             if waiting:
                 raise Stop("waiting_for_current_block", 3, checks=waiting)
             require(report["ok"] or later, "preflight_refused", refusals=[])
+        self.writers()  # One can have appeared since the folders were clear.
         return True
 
     def prepare(self):

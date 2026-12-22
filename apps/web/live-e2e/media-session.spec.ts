@@ -265,7 +265,7 @@ for (const width of [1440, 390])
         await expect.poll(() => reservations.length).toBe(1);
         await expect(
           page.getByText(
-            "The release service is temporarily unavailable. Your recording is saved. Try this step again.",
+            "Posting is unavailable right now. Your song is saved. Try again.",
             { exact: true },
           ),
         ).toHaveCount(1);

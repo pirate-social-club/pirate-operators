@@ -8,6 +8,7 @@ import {privateFile,privateDirectory,syncDirectory,hash,createJSON,processIdenti
 import {assertStartAllowed,createMaintenanceGuard} from "./maintenance-guard.ts";
 import {containerProcessEvidence,requireObserverHostFrame,requireLifetimeAbsent} from "./writer-evidence.ts";
 import {readPrivateJSON,canonicalDigest,evidenceId} from "./installed-records.ts";
+import type {StateWriterConflict} from "../../packages/community-setup/state-writer-conflicts.ts";
 import {
   assertContainerMatchesSpecImage,
   classifyDockerStoreMode,
@@ -20,6 +21,11 @@ import {
 
 export const CONTAINER_STOP_BUDGET_MS = 45_000;
 export const CONTAINER_START_BUDGET_MS = 45_000;
+/** Docker keeps container output without a limit unless each container sets one.
+ * These land in HostConfig.LogConfig, which neither the signed configuration
+ * digest nor the ownership checks cover, so a container created without them
+ * is still accepted until an upgrade replaces it. */
+export const CONTAINER_LOG_LIMITS = ["--log-driver=json-file","--log-opt=max-size=50m","--log-opt=max-file=3"] as const;
 
 export interface InstalledContainer {
   key:string;name:string;imageId:string;configurationDigest:string;ingress:boolean;
@@ -83,7 +89,10 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   async function all(signal:AbortSignal):Promise<any[]> {
     return (await allWithEngine(signal)).rows;
   }
-  const overlaps=(a:string,b:string)=>a===b || a.startsWith(b+"/") || b.startsWith(a+"/");
+  // Only a bind or volume mount reaches host files. Docker reports a tmpfs with
+  // an empty source, which matches nothing. The whole disk matches every root.
+  const writesTo=(m:any,root:string)=>m.RW && (m.Type==="bind" || m.Type==="volume") && m.Source!=="" &&
+    (m.Source==="/" || m.Source===root || m.Source.startsWith(root+"/") || root.startsWith(m.Source+"/"));
   async function resolveStoreMode(signal:AbortSignal):Promise<DockerStoreMode> {
     if(lastDaemonInfo===null)await daemon(signal);
     return classifyDockerStoreMode(lastDaemonInfo);
@@ -121,14 +130,24 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   async function inspectStateRootWriters(signal:AbortSignal) {
     const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
     return rows
-      .filter(row=>row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r))))
+      .filter(row=>row.Mounts.some((m:any)=>roots.some(r=>writesTo(m,r))))
       .map(row=>({id:String(row.Id),name:String(row.Name)}));
+  }
+  // The rule that inspectWithEngine refuses on, reported with names so that the
+  // owner can be told before an approval. This refuses and changes nothing.
+  async function inspectStateWriterConflicts(signal:AbortSignal):Promise<StateWriterConflict[]> {
+    const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+    return rows
+      .filter(row=>!config.containers.some(x=>row.Name==="/"+x.name))
+      .map(row=>({id:String(row.Id),name:String(row.Name).replace(/^\//,""),
+        paths:[...new Set<string>(row.Mounts.filter((m:any)=>roots.some(r=>writesTo(m,r))).map((m:any)=>String(m.Source)))].sort()}))
+      .filter(row=>row.paths.length>0);
   }
   async function inspectWithEngine(signal:AbortSignal) {
     const {engine,rows}=await allWithEngine(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
     await resolveStoreMode(signal);
     for(const row of rows) {
-      const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
+      const touches=row.Mounts.some((m:any)=>roots.some(r=>writesTo(m,r)));
       assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
     }
     const resources=[];
@@ -141,7 +160,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     return (await inspectWithEngine(signal)).result;
   }
   return {
-    config,command,inspect,inspectStateRootWriters,
+    config,command,inspect,inspectStateRootWriters,inspectStateWriterConflicts,
     async inspectHost(signal:AbortSignal) {
       const {engine,result}=await inspectWithEngine(signal),operatingSystem=await readFile("/etc/os-release","utf8");
       // Distribution branding is evidence, not an application capability. The
@@ -173,7 +192,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         }
         const identity=await resolveSpecImage(spec,signal);
         const args=["container","create","--pull=never","--name",spec.name,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
-          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--security-opt=no-new-privileges","--restart=no",...CONTAINER_LOG_LIMITS,"--user",spec.user,"--network",spec.network,
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const m of spec.mounts)args.push("--mount","type=bind,src="+m.source+",dst="+m.target+(m.readOnly?",readonly":""));
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
@@ -413,7 +432,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         // via a zero-mount, non-starting probe container removed immediately in finally.
         const probeName=`${spec.name.slice(0,72)}-pf-${randomBytes(6).toString("hex")}`;
         const args=["container","create","--pull=never","--name",probeName,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
-          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--security-opt=no-new-privileges","--restart=no",...CONTAINER_LOG_LIMITS,"--user",spec.user,"--network",spec.network,
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
         args.push("--entrypoint",spec.argv[0]!,identity.daemonImageId,...spec.argv.slice(1));
@@ -497,7 +516,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await resolveStoreMode(signal);
       let anyAlreadyStarted=false;
       for(const row of rows) {
-        const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
+        const touches=row.Mounts.some((m:any)=>roots.some(r=>writesTo(m,r)));
         assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
       }
       for(const spec of config.containers) {
@@ -551,7 +570,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           assert.equal(await realpath(mount.source),mount.source);
         }
         const args=["container","create","--pull=never","--name",spec.name,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
-          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--security-opt=no-new-privileges","--restart=no",...CONTAINER_LOG_LIMITS,"--user",spec.user,"--network",spec.network,
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const m of spec.mounts)args.push("--mount","type=bind,src="+m.source+",dst="+m.target+(m.readOnly?",readonly":""));
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}

@@ -110,6 +110,17 @@ export function createBrowserSongStorage(
 const id = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9:_-]{1,128}$/.test(value);
 const digest = (body: object) => fileHash(new Blob([JSON.stringify(body)]));
+/** The server's own step count, or nothing when it sent none that adds up. */
+function publishProgress(value: CommunityJobView["progress"]) {
+  return value &&
+    Number.isSafeInteger(value.completed) &&
+    Number.isSafeInteger(value.total) &&
+    value.completed >= 0 &&
+    value.total > 0 &&
+    value.completed <= value.total
+    ? { progress: { completed: value.completed, total: value.total } }
+    : {};
+}
 const phases = [
   "catalog_reserve",
   "admission",
@@ -352,7 +363,10 @@ export class CommunitySongController {
   }
   restore() {
     return this.exclusive(async () => {
-      if (this.record?.submissionId) await this.recoverUploads();
+      // An accepted job has nothing left to upload. Reading the uploads again
+      // would only let a failed read keep the song from being watched.
+      if (this.record?.submissionId && !this.record.jobId)
+        await this.recoverUploads();
       return this.record;
     });
   }
@@ -601,6 +615,7 @@ export class CommunitySongController {
           : draft.pending,
     });
     this.assertActive();
+    const progress = publishProgress(job.progress);
     if (job.phase === "published") {
       const feed = await this.http<CommunityFeed>("/api/feed", {}, signal);
       this.assertActive();
@@ -615,6 +630,7 @@ export class CommunitySongController {
           submissionId: draft.submissionId,
           resumable: false,
           reasonCode: null,
+          ...progress,
         };
       const proof = await this.http<{
         schema: string;
@@ -643,6 +659,7 @@ export class CommunitySongController {
         submissionId: draft.submissionId,
         resumable: job.resumable,
         reasonCode: job.errorCode,
+        ...progress,
       };
     if (["held", "failed"].includes(job.phase))
       return {
@@ -662,6 +679,7 @@ export class CommunitySongController {
         : job.errorCode === "publication_publisher_balance_low"
           ? { reasonCode: "publication_publisher_balance_low" as const }
           : {}),
+      ...progress,
     };
   }
   observe(signal?: AbortSignal) {

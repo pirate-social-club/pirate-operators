@@ -194,6 +194,7 @@ test("classification and hazard guards refuse existing approved installs, uncert
     "offline_upgrade_or_recovery",
   );
   assert.equal(checkHazardState(cleanFresh, "Setup stopped", false), "setup_stopped");
+  assert.equal(checkHazardState(cleanFresh, "The registration service needs an update", false), "registration_service_outdated");
 
   const returningLive = {
     ...cleanFresh,

@@ -68,6 +68,20 @@ export const Installing: Story = {
   name: "installing",
   render: () => <WaitPage kind="installing" />,
 };
+export const ApprovalRenewal: Story = {
+  name: "approval-renewal",
+  render: () => (
+    <WaitPage kind="approval-renewal" line="Leave this page open. Setup continues by itself at 2:30 PM." />
+  ),
+};
+export const RegistrationClosed: Story = {
+  name: "registration-closed",
+  render: () => <WaitPage kind="registration-closed" />,
+};
+export const RegistrationOutdated: Story = {
+  name: "registration-outdated",
+  render: () => <WaitPage kind="registration-outdated" />,
+};
 export const Registering: Story = {
   name: "registering",
   render: () => <WaitPage kind="registering" />,

@@ -218,7 +218,7 @@ test("genuine non-delivery confirms absence via status first and delivers explic
     });
 
     view = await f.send("redeem", {});
-    assert.deepEqual(order, ["/status", "/redeem"]);
+    assert.deepEqual(order, ["/status", "/readiness", "/redeem"]);
     assert.equal(f.redeemDeliveries(), 1);
     assert.equal(f.broadcasts(), 1);
     assert.equal(view.registrationRetryRequired, false);

@@ -203,6 +203,20 @@ export function createCommunityComposerRuntime(
           }
       },
     );
+    // Reads slow down while they fail, and a hidden tab's timers slow down too.
+    // Read again as soon as either ends, so nobody has to ask for it.
+    const readNow = () => {
+      if (!active() || document.visibilityState === "hidden") return;
+      for (const item of items()) observer.check(item.submissionId);
+    };
+    if (typeof window !== "undefined" && typeof document !== "undefined") {
+      window.addEventListener("online", readNow);
+      document.addEventListener("visibilitychange", readNow);
+      onCleanup(() => {
+        window.removeEventListener("online", readNow);
+        document.removeEventListener("visibilitychange", readNow);
+      });
+    }
     const bind = (draft: CommunitySongDraft) => {
       const id = draft.submissionId!;
       let job = jobs.get(id);
@@ -267,7 +281,7 @@ export function createCommunityComposerRuntime(
           setError(
             failure instanceof CommunityPortError &&
               failure.code === "release_processing_unavailable"
-              ? "The release service is temporarily unavailable. Your recording is saved. Try this step again."
+              ? "Posting is unavailable right now. Your song is saved. Try again."
               : failure instanceof Error
                 ? failure.message
                 : "The saved release could not be confirmed.",
@@ -284,8 +298,23 @@ export function createCommunityComposerRuntime(
         const draft = await controller!.restore();
         owner.assert();
         if (draft?.jobId) {
-          const job = bind(draft),
+          const job = bind(draft);
+          let view: SongSubmissionView | null;
+          try {
             view = await job.source.refresh();
+          } catch {
+            // One lost read must not leave an accepted song unwatched: hand it
+            // to the observer, which keeps reading until the server answers.
+            owner.assert();
+            if (items().some((item) => item.submissionId === draft.submissionId))
+              return;
+            view = {
+              status: "reconciling",
+              submissionId: draft.submissionId!,
+              resumable: false,
+              reasonCode: null,
+            };
+          }
           if (view) adopt(draft, view);
         }
       });
@@ -403,21 +432,6 @@ export function createCommunityComposerRuntime(
             view = await c.publish();
           owner.assert();
           return adopt(c.current!, view);
-        }),
-      resume: (id: string) =>
-        run(async () => {
-          const job = jobs.get(id);
-          if (!job || !items().some((item) => item.submissionId === id))
-            throw new Error("The owned job is unavailable.");
-          observer.pause();
-          try {
-            const view = await job.source.retry();
-            owner.assert();
-            observer.dismiss(id);
-            adopt(job.controller.current!, view);
-          } finally {
-            if (active()) observer.resume(owner.accountId);
-          }
         }),
       closeSaved: () =>
         run(async () => {
