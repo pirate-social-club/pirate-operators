@@ -311,6 +311,143 @@ for (const [screen, viewport] of Object.entries(screens)) {
       expect(errors).toEqual([]);
     });
 
+    test("a late answer about the community reads no list again, and the video plays on", async ({
+      page,
+    }) => {
+      let answer!: () => void;
+      await using site = await home({
+        capabilities: { publicVideo: true },
+        hold: {
+          path: "/api/capabilities",
+          until: new Promise<void>((done) => (answer = done)),
+        },
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      const video = (await post(page, 1).locator("video").elementHandle())!;
+      await video.evaluate((element) => {
+        for (const kind of ["pause", "emptied"])
+          element.addEventListener(kind, () => {
+            element.setAttribute("data-stopped", kind);
+          });
+      });
+      const answered = page.waitForResponse("**/api/capabilities");
+      answer();
+      await answered;
+      await page.waitForTimeout(1_000);
+      expect(
+        site.requests.filter((path) => path.startsWith("/api/media/feed")),
+      ).toEqual(["/api/media/feed"]);
+      expect(
+        await video.evaluate((element) => [
+          element.isConnected,
+          element.getAttribute("data-stopped"),
+        ]),
+      ).toEqual([true, null]);
+      await plays(page, 1).toBe(true);
+    });
+    test("the next two videos wait until the first one shows", async ({
+      page,
+    }) => {
+      const path = (n: number) => `/api/media/${VIDEOS[n - 1]!.id}/playback`;
+      let answer!: () => void;
+      await using site = await home({
+        pages: [VIDEOS],
+        hold: {
+          path: path(1),
+          until: new Promise<void>((done) => (answer = done)),
+        },
+      });
+      const asked = () =>
+        [...new Set(site.requests.filter((to) => to.endsWith("/playback")))].sort();
+      await page.goto(site.origin);
+      await expect.poll(asked).toEqual([path(1)]);
+      await page.waitForTimeout(1_000);
+      expect(asked()).toEqual([path(1)]);
+      answer();
+      await plays(page, 1).toBe(true);
+      await expect.poll(asked).toEqual([path(1), path(2), path(3)]);
+      await page.waitForTimeout(1_000);
+      expect(asked()).toEqual([path(1), path(2), path(3)]);
+    });
+    test("a list of twenty never has more than four videos asked for or held", async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      const count = 20;
+      const list = Array.from({ length: count }, (_, i) => {
+        const id = `00000000-0000-4000-8000-0000000001${String(i + 1).padStart(2, "0")}`;
+        return { ...VIDEOS[0]!, id, playbackUrl: `/api/media/${id}/playback` };
+      });
+      await using site = await home({ pages: [list] });
+      // Counted on every change, so nothing in between two swipes is missed.
+      await page.addInitScript(() => {
+        const seen = window as unknown as { mostVideos: number };
+        seen.mostVideos = 0;
+        new MutationObserver(() => {
+          const now = document.querySelectorAll("video").length;
+          seen.mostVideos = Math.max(seen.mostVideos, now);
+        }).observe(document, { childList: true, subtree: true });
+      });
+      const held = () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll("video[src]")].map((video) =>
+            Number(
+              video
+                .closest("[data-media-post]")!
+                .getAttribute("data-media-post")!
+                .slice(-2),
+            ),
+          ),
+        );
+      const furthest = () =>
+        Math.max(
+          ...site.requests
+            .filter((path) => path.endsWith("/playback"))
+            .map((path) => Number(path.split("/")[3]!.slice(-2))),
+        );
+      const from = (first: number, last: number) =>
+        Array.from({ length: count }, (_, i) => i + 1).filter(
+          (n) => n >= first && n <= last,
+        );
+      const at = (n: number) =>
+        expect(
+          page.locator(`[data-media-post="${list[n - 1]!.id}"]`),
+        ).toBeInViewport({ ratio: 0.99 });
+      await page.goto(site.origin);
+      for (let n = 1; n <= count; n++) {
+        if (n > 1) await videos(page).press("ArrowDown");
+        await at(n);
+        await expect.poll(held).toEqual(from(n - 1, n + 2));
+        expect(furthest()).toBeLessThanOrEqual(n + 2);
+      }
+      for (let n = count - 1; n >= 1; n--) {
+        await videos(page).press("ArrowUp");
+        await at(n);
+        await expect.poll(held).toEqual(from(n, n + 2));
+      }
+      expect(
+        await page.evaluate(
+          () => (window as unknown as { mostVideos: number }).mostVideos,
+        ),
+      ).toBeLessThanOrEqual(4);
+    });
+    test("a first list that fails is asked for once more by itself", async ({
+      page,
+    }) => {
+      const down = new Set(["/api/media/feed"]);
+      await using site = await home({ down });
+      const feeds = () =>
+        site.requests.filter((path) => path === "/api/media/feed").length;
+      const failed = page.getByText("Couldn’t load the feed.");
+      await page.goto(site.origin);
+      await expect.poll(feeds).toBe(1);
+      await expect(failed).toHaveCount(0);
+      down.clear();
+      await plays(page, 1).toBe(true);
+      expect(feeds()).toBe(2);
+      await expect(failed).toHaveCount(0);
+    });
     test("a video paused by its viewer plays again when they come back to it", async ({
       page,
     }) => {
@@ -439,7 +576,12 @@ for (const [screen, viewport] of Object.entries(screens)) {
       const down = new Set(["/api/media/feed"]);
       await using site = await home({ down });
       await page.goto(site.origin);
+      const feeds = () =>
+        site.requests.filter((path) => path === "/api/media/feed").length;
       await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      expect(feeds()).toBe(2);
+      await page.waitForTimeout(2_500);
+      expect(feeds()).toBe(2);
       down.clear();
       await page.getByRole("button", { name: "Try again" }).click();
       await plays(page, 1).toBe(true);

@@ -34,7 +34,15 @@ export function FeedVideoPlayer(props: Props) {
     timer = undefined;
     pending = false;
   }
-  onCleanup(cancel);
+  onCleanup(() => {
+    cancel();
+    // Out of the page alone, it would go on downloading. Later in this turn,
+    // so whoever is leaving can still take a picture of it.
+    queueMicrotask(() => {
+      video?.removeAttribute("src");
+      video?.load();
+    });
+  });
 
   async function play(attempt = 0) {
     if (!video || !video.paused || pending || timer !== undefined) return;

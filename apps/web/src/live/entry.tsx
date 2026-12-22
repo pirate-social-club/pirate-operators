@@ -953,7 +953,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (gen !== bootGeneration || committedGen !== gen) return;
     setCapabilities(caps);
     setCapabilitiesReady(true);
-    if (caps?.publicVideo) setVideoFeedVersion((value) => value + 1);
+    // The videos are read without this answer, so it is no reason to read
+    // them again under whoever is watching.
     membership.sync();
     if (session() && caps?.rewards && !walletPage) void loadRewardOffers();
     else {
