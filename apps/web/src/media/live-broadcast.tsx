@@ -247,6 +247,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const setupRequestId = requestId();
 
   void (async () => {
+    // With no camera access the port throws at once, while setup is still being
+    // drawn and state may not be written. Ask a moment later.
+    await Promise.resolve();
+    if (disposed) return;
     try {
       const opened = await ports.openPreview({ facingMode: "user" });
       if (disposed) {

@@ -1085,3 +1085,18 @@ test("only when neither the second camera nor reopening the first succeeds does 
   expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
   expect(ui.host.textContent).toContain("The live upload stopped.");
 });
+
+test("a browser with no camera access says so instead of failing while setup is drawn", async () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const ports: LiveBroadcastPorts = {
+    // With no mediaDevices the call throws at once rather than rejecting.
+    openPreview: () => { throw new TypeError("mediaDevices is undefined"); },
+    createSetup: unavailable, goLive: unavailable, readBroadcast: unavailable,
+    endBroadcast: unavailable, uploadFile: unavailable, startCapture: unavailable,
+  };
+  dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
+  await vi.waitFor(() => {
+    flush();
+    expect(host.textContent).toContain("Camera or microphone access is off.");
+  });
+});
