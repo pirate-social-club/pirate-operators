@@ -615,7 +615,7 @@ export function DanceReviewPage(props: {
         }
       >
         <Show when={!fullMedia()}>
-          <DanceStatusHeader onBack={provided.onBack} />
+          <DanceStatusHeader title={phase() === "error" ? props.songLabel : undefined} onBack={provided.onBack} />
         </Show>
         <div class={fullMedia() ? "contents" : "relative flex min-h-0 flex-1 flex-col"}>
           <Show when={phase() === "loading"}>

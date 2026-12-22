@@ -343,7 +343,7 @@ export function DanceRecorderPanel(props: {
               <Show when={!camera()}>
                 <h1 class="sr-only">Dance</h1>
                 <MobilePageHeader
-                  title="Dance"
+                  title={options.songLabel || "Dance"}
                   density="compact"
                   onBackClick={back}
                   backAriaLabel="Back to dance"
