@@ -6,6 +6,14 @@ It never clicks Connect wallet, an approval or anything in a wallet. It has no c
 
 Passing a check in this tool never invites the owner. It only permits the reviewer to consider an invitation. The reviewer gives every invitation.
 
+## When to use this tool
+
+Use this tool only with [stopped-host delivery](managed-install.md#stopped-host-delivery). It always expects the attended service to stop after Approval 2, and it pairs the same window a second time before Approval 3.
+
+It does not work with [one attended session](managed-install.md#one-attended-session-on-a-fresh-host). For that method the owner uses an ordinary browser as described in [From a bare server to a working community site](../BARE-SERVER-GUIDE.md). There is one pairing, and nothing stops or restarts between Approval 2 and Approval 4.
+
+Choose one method before the key agent starts. Never switch or combine them on the same installation.
+
 ## Before the sitting
 
 The tool works only with a fresh setup. It has no resume option, because a saved setup can continue an approved installation as soon as the service starts. Before ready, one refused key, one failed DNS check or one failed signing check ends the run. If the name was already saved, this command will not accept that host again. Agree in advance whether such a host is replaced or finished by hand.
@@ -88,9 +96,9 @@ The receipt has `hostname`, `txtName`, `txtValue`, `serverIpv4` and `routingAddr
 
 ## A stale safe block at the wallet page
 
-The wallet page checks signing as soon as it opens. In `9e4ab587` this checks the signing origin. That release has no automatic retry of the signing check. The separate provisioning preflight still checks the safe block.
+The wallet page checks signing as soon as it opens. If the service answers that the safe block is stale, the page repeats the check by itself until a newer block arrives.
 
-On releases whose page repeats the signing check after a stale safe block, the tool allows one repeat per stale reply and reads the setup state before each repeat. It waits up to 600 seconds for Connect wallet. If the block stays stale, the run ends as `step_timeout`.
+The tool allows one repeat per stale reply and reads the setup state before each repeat. It waits up to 600 seconds for Connect wallet. If the block stays stale, the run ends as `step_timeout`.
 
 No other request may be repeated. Any other failed answer ends the run as `signing_unavailable`. A failure in the first moment can be reported as `speech_rejected`, so read the host's own record before blaming the speech key.
 
@@ -122,7 +130,7 @@ All answers below are `true` unless another value is shown.
 | `prepared` | `enrollmentArmed`, `signersCompared`, `enrollmentId`, `gasBalanceWei` | Enrollment is armed for this ID, and both signer addresses match the launch record |
 | `before-install` | `enrollmentStillArmed` | Approval 1 is done and a fresh `observe` shows nothing else changed |
 | `before-delivery` | `windowLeftOpen`, `enrollmentClosed` | Approval 2 is done, the registration is safe, and enrollment is disarmed and observed as closed |
-| `pair-again` | The new pairing code, with `--code` | The service has restarted and the forward is open again |
+| `pair-again` | The new pairing code, with `--code` | Stopped-host delivery is done, the service has restarted and the forward is open again |
 | `before-publishing` | `deliveryRecorded`, `agentStartedFirst` | Delivery is recorded and the key agent started first. The limits are still closed |
 | `before-publishing-approval` | `termsCompared` | The owner has opened the limits, and the limits and dates on the page match the accepted terms |
 | `before-activation` | `attachPassed`, `healthPassed`, `batchCompared` | Approval 3 is done and the saved batch matches the launch plan |
@@ -154,6 +162,8 @@ The approval time starts when the owner connects. Before Connect is invited, hav
 
 ## The restart before Approval 3
 
+This restart belongs to stopped-host delivery. Do not follow this section in a single attended session.
+
 After `before-delivery` passes, the tool locks the setup tab. A click there sends nothing until the second pairing succeeds.
 
 Stop the attended service by the host runbook, not with `systemctl stop`. When the service stops, the private boot terminal ends and the SSH forward is released. Both are expected. The browser window stays open and shows a page that cannot load.
@@ -163,7 +173,7 @@ Stop the attended service by the host runbook, not with `systemctl stop`. When t
 3. Open the forward again on the same local port. The tool is tied to that address and refuses any other.
 4. Start the attended boot and send the new code with `--code`.
 
-At `pair-again`, `connection_lost` means the tool stopped before clicking Connect. Only in that case can the operator submit the same unused code once the forward works. Never reuse a code after any other result. For an expired or refused code, use `pair` in the attended boot terminal if it offers that command. Never request a code after `pairing_unconfirmed`.
+At `pair-again`, `connection_lost` means the tool stopped before clicking Connect. Only in that case can the operator submit the same unused code once the forward works. Never reuse a code after any other result. For an expired or refused code, type `pair` in the attended boot terminal and press Enter. It prints a fresh 30-minute code without another restart. Never request a code after `pairing_unconfirmed`.
 
 If the tool cannot establish the result of the click, `pairing_unconfirmed` closes the remaining write permissions. The tool asks for no further code. Keep `finish` open and report the stop to the reviewer. It accepts only `hard_stop`.
 

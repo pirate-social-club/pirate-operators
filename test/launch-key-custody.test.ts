@@ -73,6 +73,23 @@ test("one key file exists for one command and is gone after success or refusal",
   assert(await missing(unused));
 });
 
+test("seal uses the site and environment of the approved plan and refuses a login from another place", async (t) => {
+  const target = { siteUrl: "https://eu.infisical.com", environment: "production" }, s = await custodyLab(t, "private", target);
+  const stated = (site: string, environment: string) => ["--infisical-url", site, "--infisical-environment", environment];
+  await s.sealSucceeds();
+  await s.sealSucceeds(stated(target.siteUrl, target.environment));
+  const { args, log } = await s.sealArgs("success");
+  for (const [extra, code] of [
+    [stated("https://app.infisical.com", target.environment), "custody_input_invalid"],
+    [stated(target.siteUrl, "staging"), "custody_input_invalid"],
+    [["--infisical-url", target.siteUrl, "--infisical-url", target.siteUrl], "launch_arguments_invalid"],
+  ] as const) {
+    const result = await s.run("seal", [...args, ...extra]);
+    assert.deepEqual([result.code, result.stdout, result.stderr], [1, "", refused(code)]);
+    assert(await missing(result.store + ".opened") && await missing(log) && await missing(s.folder));
+  }
+});
+
 test("a signal stops every process of the run and then removes the key", async (t) => {
   const s = await custodyLab(t, "private");
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)

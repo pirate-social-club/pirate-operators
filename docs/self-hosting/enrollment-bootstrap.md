@@ -1,9 +1,9 @@
 # Bootstrap a disarmed enrollment service
 
-Live validation is pending. This is a proposed procedure for a separate
-staging window. The executable uses real account, custody and RPC access.
+One staging installation has completed `plan` and `create` live. The
+[live evidence](#live-evidence) section says what that run covers and what is
+still unqualified. The executable uses real account, custody and RPC access.
 Even `plan` makes reads. Only the integration test uses simulated transport.
-No live deployment or permission check is claimed here.
 
 Use this once for a fresh stock enrollment service feeding the
 [registration command](enrollment-origin-cli.md). The only permitted Alchemy
@@ -11,19 +11,42 @@ changes are creation of `HostedDatabase` and `HostedService` at stage
 `managed`. The service has four bindings, namely D1, the hosted profile,
 the configuration and its SHA-256. It receives no registrar or funder key.
 The bootstrap never signs, registers, arms, funds or calls a community
-endpoint. A disarmed Worker is still public and can receive requests.
+endpoint. Funding the publisher is a separate reviewed step. A disarmed
+Worker is still public and can receive requests.
 
 ## Before a separately authorized run
 
-Use a reviewed Linux checkout with Node 24, `flock`, the locked root
-dependencies and the historical managed installation accepted by
-`verifyManagedDependencies`. Preserve that installation and the original
-stack directories. The old wrappers, previous D1 journals and a fresh
-installation of the same dependency versions cannot supply this provenance.
+Use the [operator tools](operator-tools.md) from the same release on
+Linux with `flock`. Verify the archive and keep the unpacked directory at
+the same path. The builder installs the locked dependencies with `npm ci`
+at the product root and in `apps/community-wizard`. When building from
+source, use Node 24 and do this immediately before the first plan. Never
+run npm inside the unpacked tools.
 
-Use the existing default `cf` login for the selected account and staging
-Infisical access for the existing state password under `/runner`. Disable
-core dumps and terminal recording. Set a private `TMPDIR` and keep all
+The Wizard installation must include npm's own
+`node_modules/.package-lock.json`. A new plan records the installation as
+`owned-committed-lock`, including the path, lock and manifest digests and
+a digest over every selected package file. The digests detect changes
+after planning. Check the archive or the source locks before planning.
+
+Keep this directory and its dependencies unchanged until `observe`
+reports `closed` for every registration using the package. That can be
+some time after disarm. Every action checks the same pins, including
+`disarm` and the later observations.
+
+A package already recorded as `historical-retained` keeps its original check
+by `verifyManagedDependencies` and still needs that preserved installation.
+Its files and digest are not rewritten. A fresh install cannot replace it, and
+new plans no longer select it. Preserve the original stack directories.
+
+Use the Infisical CLI login for the site, project and environment in the
+reviewed request. The command reads `PIRATE_WIZARD_STATE_PASSWORD` and
+`CLOUDFLARE_API_TOKEN` from `/runner`. The token must be active and owned
+by the reviewed account. `harness/cloudflare-runner-token.ts` checks it
+with the provider. A local `cf` login or a shell token cannot supply this
+access. See the [token permissions](cloudflare-token-permissions.md).
+
+Disable core dumps and terminal recording. Set a private `TMPDIR` and keep all
 requests, output and state outside Git. Never supply credentials in a
 request, endpoint or command argument.
 
@@ -38,13 +61,16 @@ cannot be established.
 
 Prepare an operator-owned JSON file at mode 0600. Set `REQUEST` to its
 absolute canonical path. Supply these fields. Only fresh staging adds a profile.
+An ordinary request can add a [reviewed registrar revision](#reviewed-registrar-revision-and-publisher-gas).
 
 | Field | Required value |
 | --- | --- |
 | `directory` | Absolute canonical path to a new empty operator-owned directory at mode 0700. Keep the request outside it. |
 | `prefix` | Fresh `pirate-` stack and Worker name. D1 uses the same name with `-hosted-db` appended. |
 | `accountId` | Reviewed account ID in lowercase hexadecimal. |
-| `projectId` | Staging Infisical project UUID. |
+| `projectId` | Infisical project UUID. |
+| `infisicalUrl` | Optional. Plain HTTPS origin of the Infisical site. The default is `https://app.infisical.com`. |
+| `infisicalEnvironment` | Optional. Lowercase environment slug. The default is `staging`. |
 | `registrarReference` | Existing key name for the later registration command. Bootstrap records this reference without reading its value. |
 | `policy` | Exact reviewed `pirate.hosted-enrollment-policy/1` document, with decimal strings for the deployment block and registrar revision. |
 | `rpcUrl` | Reviewed public HTTPS endpoint for MegaETH testnet 6343. |
@@ -58,6 +84,18 @@ revision and prior capacity report are historical observations. The command
 checks the Directory code, permission, remaining capacity, expiry, balance,
 fee bound and nonce at fresh safe and latest blocks. A changed permission
 requires a new review. Never copy or edit an earlier package to match it.
+
+## Reviewed registrar revision and publisher gas
+
+Without the optional field `registrarRevision`, a request must use registrar revision 9. To use another value, put it in `policy.registrarRevision` and repeat it beside the policy in the request. It is a decimal string from 1 to 2^64 - 1 without a leading zero.
+
+`plan` saves the supplied value as `reviewed` in `plan.json`, so the `review` digest covers it. The reviewer compares it before approving. `create` refuses with `bootstrap_review_changed` if the request, the policy or the saved value differ. A default request saves no `reviewed` field.
+
+A reviewed revision does not replace the chain check. Read the Directory's registrar permission first. `plan` and `create` still require the live revision to equal the policy at the safe and the latest block.
+
+Fresh staging does not accept the field. It keeps revision 1.
+
+In v1 `policy.publisherInitialWei` must be `0`, and so must `policy.controllerInitialWei`. The bootstrap refuses any other amount with `bootstrap_policy_invalid`, and the paired launch tools refuse it with `funding_required`. The operator funds the publisher by hand, with a separate transfer to its public address, before the first song.
 
 ## Fresh staging
 
@@ -73,7 +111,7 @@ Keep the provider registration and signing steps separate. An unused chain nonce
    Check the returned `review` against the canonical SHA-256 of `plan.json`
    and inspect `deployment/managed-web2-package.json`. Confirm both names
    are free, the stage is `managed`, the dependency selection is
-   `historical-retained`, and the policy, permission, package and Worker
+   `owned-committed-lock`, and the policy, permission, package and Worker
    digests match the review. The plan ID binds the entire request and stage.
    The plan installs local files only.
 2. Set `REVIEW` to the approved 0x-prefixed review digest. In a new process
@@ -107,6 +145,25 @@ adopt a resource, replace a database or start a second stack to bypass a
 failure. After handoff use the registration journal for subsequent work.
 The bootstrap requires fresh D1 and cannot resume a registration.
 
+## Live evidence
+
+On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`,
+ran this procedure on testnet 6343. `plan` returned `planned`. `create`
+returned `disarmed` with a matching `complete.json`. The run used the default
+request at registrar revision 9 and the `historical-retained` dependencies on
+the workstation that holds them. The [registration command](enrollment-origin-cli.md#live-evidence)
+then used the resulting service.
+
+These paths still lack live evidence.
+
+- a workstation without the retained managed installation
+- the `fresh-staging` profile, or any registrar revision other than 9
+- an environment other than `staging`, or a chain other than 6343
+- every refusal, an interrupted `create`, reconciliation after a lost reply,
+  and removal of a created service
+- provider behavior on name conflicts and concurrent writes
+- the minimum permissions of the Cloudflare token
+
 ## Offline evidence
 
 With the public test dependencies, Anvil and an existing private
@@ -114,9 +171,11 @@ With the public test dependencies, Anvil and an existing private
 `node --test --test-concurrency=1 test/enrollment-bootstrap.test.ts`.
 The test writes `bootstrap-*/evidence.json` alongside the operation and
 registration journals. It uses a local Directory, the stock writer and
-verifier with the explicitly labeled owned-lock fixture, real stack
+verifier with this checkout's locked Wizard install, real stack
 collection and Alchemy migrations on disposable D1. Simulated inventory,
 native plan metadata, encrypted fixture records and provider responses
 exercise refusal and lost-reply recovery through the registration plan.
-The test does not qualify the retained installation, native apply, real
+`test/enrollment-bootstrap-dependencies.test.ts` covers dependency selection
+and refusal with an empty HOME and a small synthetic install.
+Neither test qualifies the retained installation, native apply, real
 provider, real custody or the installed Wizard journey.

@@ -1,0 +1,116 @@
+"""Steps that make the server's keys, install the release and compose its files."""
+import hashlib
+import json
+import os
+from pathlib import Path
+
+from web2_host_setup_base import ID, Stop, require
+from web2_host_setup_record import Record
+
+
+class ComposeSteps(Record):
+    def issuer(self):
+        directory = self.keys / "issuer"
+        if not directory.exists():
+            self.node("web2-host-issuer-cli.ts", "--action", "init", "--issuer-dir", directory, "--key-id", self.id[:64],
+                      "--exclude-root", self.state, "--exclude-root", self.release, "--exclude-root", self.keys / "agent")
+        return self.node("web2-host-issuer-cli.ts", "--action", "public", "--issuer-dir", directory)
+
+    def services(self):
+        raw = Path(self.c["services"]["file"])
+        try:
+            data = raw.read_bytes()
+        except OSError:
+            raise Stop("services_unreadable")
+        require(hashlib.sha256(data).hexdigest() == self.c["services"]["sha256"], "services_digest_mismatch")
+        return data
+
+    def identities(self):
+        key = {k: self.c[k] for k in ("communityKey",) if k in self.c}
+        row = {"record": str(self.root / "public"), "inputs": str(self.state / "inputs"), "roles": str(self.keys / "roles"),
+               "hostname": self.c["hostname"], **key}
+        if self.c["drawingSender"]:
+            row["drawing"] = {"directory": str(self.keys / "drawing"), "stateRoots": [str(self.state), str(self.release)]}
+        return self.node("web2-host-compose-cli.ts", "--action", "identities", "--request", self.request("identities", row))
+
+    def measure(self):
+        label = "io.pirate.installation=" + self.id
+        status, text = self.docker("network", "inspect", self.name, allow=(0, 1))
+        if status:
+            self.docker("network", "create", "--driver", "bridge", "--label", label, self.name)
+            text = self.docker("network", "inspect", self.name)[1]
+        network, = json.loads(text)
+        require(network["Driver"] == "bridge" and (network["Labels"] or {}).get("io.pirate.installation") == self.id, "docker_network_conflict")
+        def inspect():
+            code, body = self.docker("inspect", "--type", "container", self.name, allow=(0, 1))
+            if code:
+                return None
+            row, = json.loads(body)
+            # Remove only the measurement container, which has never started.
+            require(row["Config"]["Labels"].get("io.pirate.installation") == self.id and row["State"]["Status"] == "created",
+                    "docker_container_conflict")
+            return row
+        stale = inspect()
+        if stale:
+            self.docker("container", "rm", stale["Id"])
+        node = str(self.release / "toolchain/node")
+        self.docker("container", "create", "--pull=never", "--name", self.name, "--hostname", self.name, "--read-only",
+                    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--restart=no", "--user", f"{ID}:{ID}",
+                    "--network", network["Id"], "--label", label, "--label", "io.pirate.resource=application",
+                    "--publish", f"127.0.0.1:{self.c['ports']['upstream']}:8443", "--entrypoint", node, self.done["image"]["id"],
+                    str(self.release / "full-launch.mjs"), str(self.state / "plans/web2-launch.json"))
+        row = inspect()
+        self.docker("container", "rm", row["Id"])
+        return {"network": network["Id"], "config": row["Config"]}
+
+    def facts(self):
+        facts = {
+            "schema": "pirate.web2-host-facts/1", "installationId": self.id, "hostname": self.c["hostname"],
+            "serverIpv4": self.c["serverIpv4"], "serviceUser": self.c["serviceUser"], "features": self.c["features"],
+            "paths": {"state": str(self.state), "plans": self.done["verify"]["plans"], "keys": str(self.keys),
+                      "runtime": str(self.run_dir), "issuer": str(self.keys / "issuer"), "signed": str(self.keys / "signed"),
+                      "systemd": str(self.h.system), "canonicalCa": str(self.state / "inputs/ingress-ca.pem"), "caddy": self.done["caddy"],
+                      "docker": self.h.docker, "dockerSocket": self.h.socket, "tools": self.done["tools"]},
+            "ports": self.c["ports"], "units": self.units, "containerName": self.name, "network": self.done["measure"]["network"],
+            "daemonId": self.done["engine"]["daemonId"], "containerConfig": self.done["measure"]["config"],
+        }
+        if self.c["drawingSender"]:
+            facts["drawing"] = self.done["identities"]["drawing"]
+        return facts
+
+    def layout(self):
+        # The receiver reads only paths, image, mounts and ports. All are known
+        # now, so the release is installed before the services are ready.
+        output = self.root / "public" / "layout.json"
+        output.unlink(missing_ok=True)
+        saved = self.node("web2-host-compose-cli.ts", "--action", "layout", "--request", self.request("layout", {
+            "facts": self.facts(), "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output)}))
+        # An interrupted import never leaves the final name, so check it instead.
+        return self.receive("check" if os.path.lexists(self.release) else "import", output, saved["sha256"])
+
+    def receive(self, action, provision, pin):
+        image = self.done["image"]
+        receipt = json.loads(self.receiver(action, provision, pin, image["inspect"], image["sha256"])[1])
+        if "ociBindingFile" in receipt:
+            self.node("docker-image-identity.ts", "--action", "verify-binding", "--resource-dir", self.state / "resources",
+                      "--config-digest", self.done["verify"]["imageId"], installed=True)
+        return receipt
+
+    def compose(self):
+        facts = self.facts()
+        services = self.root / "requests" / "services.json"
+        self.write(services, self.services(), owned=True)
+        pin = self.c["services"]["sha256"]
+        name = hashlib.sha256((json.dumps(facts, sort_keys=True) + pin).encode()).hexdigest()[:16]
+        output = self.root / "public" / ("host-" + name)
+        prior = self.done.get("prepare")
+        require(prior is None or prior["host"] == str(output), "inputs_changed_after_prepare")
+        saved = self.node("web2-host-compose-cli.ts", "--action", "compose", "--request", self.request("compose", {
+            "facts": facts, "services": str(services), "servicesSha256": pin, "identities": str(self.root / "public/identities.json"),
+            "issuer": self.done["issuer"], "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output)}))
+        self.host = output
+        return saved
+
+    def check(self):
+        # The final file, not the early layout, is what the reviewer approves.
+        self.receive("check", self.host / "provision.json", self.saved["files"]["provision.json"])

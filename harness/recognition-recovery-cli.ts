@@ -47,11 +47,11 @@ export async function recognitionRecovery(action: string, db: D1Database, { prof
     : resolveRecognition(db, profile.namespace, exact, now)) };
 }
 
-export type OpenInstallation = (config: InstallConfig, action: string) => Promise<{ db: D1Database; installation: LoadedManagedWeb2Package["recognition"] }>;
-const openInstalled: OpenInstallation = async (config, action) => {
+export type OpenInstallation = (config: InstallConfig, action: string, reviewed?: { reservation: string; evidence: string }) => Promise<{ db: D1Database; installation: LoadedManagedWeb2Package["recognition"] }>;
+const openInstalled: OpenInstallation = async (config, action, reviewed) => {
   const loaded = await loadManagedWeb2Package(config.packageDir, managedDigest(config.profileHash));
   // The same read-only identity, version, bundle and binding checks as health.
-  const live = await cloud(config, action).inspect(loaded);
+  const live = await cloud(config, action, reviewed).inspect(loaded);
   verifyManagedWeb2DeploymentReadback(loaded, live.readback);
   return { db: live.recognitionDb, installation: loaded.recognition };
 };
@@ -62,11 +62,12 @@ export async function recoveryCommand(argv: string[], ports: { open?: OpenInstal
     action: { type: "string" }, config: { type: "string" }, commitment: { type: "string" },
     reservation: { type: "string" }, evidence: { type: "string" },
   } });
-  const { listing } = selected(args.action, args);
+  const { changes, listing } = selected(args.action, args);
   insist(args.config && args.commitment, "recognition_recovery_arguments_required");
   const config = await readPrivateJSON<InstallConfig>(args.config);
   insist(hashJson(config) === managedDigest(args.commitment), "install_intent_changed", 409);
-  const { db, installation } = await (ports.open ?? openInstalled)(config, args.action!), { binding, profile } = installation;
+  const { db, installation } = await (ports.open ?? openInstalled)(config, args.action!,
+    changes ? { reservation: args.reservation!, evidence: args.evidence! } : undefined), { binding, profile } = installation;
   const token = (ports.environment ?? process.env).ACRCLOUD_CATALOG_TOKEN;
   // One listing request to the bucket named by the reviewed signed binding.
   const catalog = listing && token ? acrCatalog({ namespace: profile.namespace, origin: binding.catalogOrigin, bucketId: binding.bucketId, token,

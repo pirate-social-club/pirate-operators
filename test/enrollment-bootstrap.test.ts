@@ -21,7 +21,6 @@ import { parsePolicyDocument, policyDocument } from "../packages/community/hoste
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { runAlchemyD1Migrations } from "./fixtures/alchemy-d1-migrations.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
-import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
 
 // Collect the installed stock program using the real Alchemy context and empty
 // role config, as in fixtures/hosted-community-enrollment.ts. Only planning
@@ -153,7 +152,6 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     await save(request);
     const db = await mf.getD1Database("DB");
     const state = publicId();
-    const dependencies = await ownedManagedPackageDependencies();
     let fault = "", applies = 0, observedVersion: string = versionId;
     let finish: () => Promise<void>;
     const readback = {
@@ -278,7 +276,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
       },
       async origin() { return readback; },
     };
-    const invoke = (...args: string[]) => bootstrapCommand(args, { dependencies, transport });
+    const invoke = (...args: string[]) => bootstrapCommand(args, { transport });
     const plan = () => invoke("plan", file);
     // Rehearse a new, independent directory before exercising the shared revision.
     const staging = { ...request, prefix: independentPrefix, profile: "fresh-staging", registrarReference: "STAGING_FIXTURE",
@@ -488,9 +486,8 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     assert.deepEqual(await create(), result);
     assert.deepEqual(result.target, { accountId, workerId, databaseId, projectId: request.projectId,
       registrarReference: request.registrarReference, packageDigest: preview.packageDigest });
-    const pkg = await verifyStockPackage(result.deployment, result.target.packageDigest, true, dependencies);
+    const pkg = await verifyStockPackage(result.deployment, result.target.packageDigest, true);
     assert.equal(pkg.dependencies.verifier, "owned-committed-lock");
-    await assert.rejects(verifyStockPackage(result.deployment, result.target.packageDigest, false), /stock_dependencies_changed/);
     const selected = await f.permissionless();
     const keys = generateKeyPairSync("ed25519"), installationId = "bootstrap-host";
     const trust = { keyId: "issuer", spki: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64") };

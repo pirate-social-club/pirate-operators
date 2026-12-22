@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { bytes32, canonical, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { parseRolePlan } from "./create-install-roles.ts";
 import { destination, options, pinnedJSON } from "./launch-cli.ts";
 import { openInfisicalCli, type SecretLocator } from "./launch-deploy.ts";
@@ -29,8 +30,6 @@ const KEY_MS = 120_000, CLOSE_MS = 5_000, LOCAL_SIGN_MS = 120_000;
  * five minutes are for the package check and login before that. */
 const SEAL_MS = 1_200_000;
 
-// The role command stores its keys at this site, in this environment.
-const SITE = "https://app.infisical.com", ENVIRONMENT = "staging";
 const LOGIN_ENV = ["PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
   "DBUS_SESSION_BUS_ADDRESS", "INFISICAL_PROFILE"];
 /** The stock launcher's own login. It is never used to read the key. */
@@ -98,12 +97,17 @@ const late = (ms: number) => delay(ms).then((): never => { throw new CommunityEr
 const pick = (env: NodeJS.ProcessEnv, names: readonly string[]) =>
   Object.fromEntries(names.filter((name) => env[name]).map((name) => [name, env[name]!]));
 
+/** Optional for seal. The approved role plan already names the site and environment.
+ * A caller that read the launcher's login states where, and another place is refused. */
+const TARGET_OPTIONS = ["infisical-url", "infisical-environment"] as const;
+
 /** Everything that can be checked before a login or a file exists. */
 async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder: string) {
   const [name, ...rest] = argv;
   insist(name !== undefined && Object.hasOwn(COMMANDS, name), codes.command);
   const command = name as Command, stock = COMMANDS[command];
-  const args: Record<string, string> = options(rest, [...PINS, ...stock.options]);
+  const stated = command === "seal" ? TARGET_OPTIONS.filter((key) => rest.includes("--" + key)) : [];
+  const args: Record<string, string> = options(rest, [...PINS, ...stock.options, ...stated]);
   insist(Object.entries(args).every(([key, value]) => !PATHS.includes(key) || value.startsWith("/")), codes.input);
 
   // Proxy, loader and site settings would otherwise apply while a key is read.
@@ -116,6 +120,10 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
   const run = await step(codes.input, async () => {
     const raw = await readPrivateJSON<unknown>(args["role-plan"]!), plan = parseRolePlan(raw);
     insist(canonical(plan) === canonical(raw) && hashJson(plan) === bytes32(args["role-plan-digest"]), codes.input);
+    // The role command stored its keys at this site, in this environment.
+    const { siteUrl, environment } = infisicalTarget(plan.siteUrl, plan.environment);
+    const target: Record<typeof TARGET_OPTIONS[number], string> = { "infisical-url": siteUrl, "infisical-environment": environment };
+    insist(stated.every((key) => args[key] === target[key]), codes.input);
     const saved = await pinnedJSON(args.identities!, args["identities-sha256"]!);
     exact(saved, ["schema", "approval", "roles"]);
     insist(saved.schema === "pirate.install-role-identities/1" && saved.approval === hashJson(plan), codes.input);
@@ -128,8 +136,9 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
     insist((await realpath(script)) === script, codes.input);
     return {
       command, stock, trust: trust as unknown as TrustAnchor,
-      at: { projectId: plan.projectId, environment: ENVIRONMENT, secretPath, secretName },
-      argv: [script, ...stock.first, ...stock.options.flatMap((key) => ["--" + key, args[key]!]), stock.key, folder + "/" + KEY_NAME],
+      siteUrl, at: { projectId: plan.projectId, environment, secretPath, secretName },
+      argv: [script, ...stock.first, ...stock.options.flatMap((key) => ["--" + key, args[key]!]),
+        ...(command === "seal" ? TARGET_OPTIONS.flatMap((key) => ["--" + key, target[key]]) : []), stock.key, folder + "/" + KEY_NAME],
       loginEnv: pick(env, LOGIN_ENV),
       childEnv: { ...pick(env, ["TMPDIR", ...machine]), PATH: "/usr/bin:/bin" },
     };
@@ -279,7 +288,7 @@ async function runCustody(argv: readonly string[], env: NodeJS.ProcessEnv, lab: 
   try {
     await step(codes.memory, () => privateDirectory(folder));
     const value = await Promise.race([interrupted, late(lab?.limits?.keyMs ?? KEY_MS),
-      step(codes.key, async () => (await open(SITE, run.loginEnv))(run.at))]);
+      step(codes.key, async () => (await open(run.siteUrl, run.loginEnv))(run.at))]);
     const der = decodeKey(value, run.trust);
     try { await step(codes.memory, () => writeFile(folder + "/" + KEY_NAME, der, { mode: 0o600, flag: "wx" })); }
     finally { der.fill(0); }

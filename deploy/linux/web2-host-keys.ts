@@ -1,0 +1,204 @@
+/** Values that are created on a new host and never leave it. Nothing here
+ * replaces an existing file, and no return value or error contains a secret. */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { constants } from "node:fs";
+import { link, lstat, mkdtemp, open, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import type { Hex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { bytes32 } from "../../packages/community/common.ts";
+import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
+import { hash, privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
+import { readPrivateJSON } from "./installed-records.ts";
+
+const run = promisify(execFile);
+const RECORD = "identities.json";
+const DRAWING = "drawing.hex";
+const ACCOUNTS = ["publisher", "operator", "live-feed"] as const;
+
+/** Public facts only. The community key is public: it goes in the signed policy. */
+export interface HostIdentities {
+  schema: "pirate.web2-host-identities/1";
+  hostname: string;
+  communityKey: Hex;
+  communityId: Hex;
+  durableScope: string;
+  rewardsProgramId: Hex;
+  addresses: Record<(typeof ACCOUNTS)[number], string>;
+  swarmTokenSha256: string;
+  upstreamCaSha256: string;
+}
+
+async function present(path: string) {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function put(path: string, bytes: string | Uint8Array) {
+  const file = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+  try {
+    await file.writeFile(bytes);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+}
+
+async function secret(path: string, size: number) {
+  const file = await privateFile(path, size);
+  try {
+    const bytes = await file.readFile();
+    assert(bytes.length === size, "host_setup_key_file_invalid");
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Read a key exactly as the runtime embeds it: 0x, 64 lowercase hex, no newline. */
+async function keyAddress(path: string) {
+  const bytes = await secret(path, 66);
+  try {
+    const text = bytes.toString("latin1");
+    assert(/^0x[0-9a-f]{64}$/.test(text) && text.length === 66, "host_setup_key_file_invalid");
+    return privateKeyToAccount(text as Hex).address.toLowerCase();
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/** Private connection between Caddy and the application on this host. The CA
+ * key exists only in memory and is removed before this returns. */
+async function certificate(inputs: string, hostname: string) {
+  const work = await mkdtemp("/dev/shm/web2-host-");
+  const openssl = (...args: string[]) =>
+    run("/usr/bin/openssl", args, { cwd: work, env: { PATH: "/usr/bin:/bin" }, timeout: 60_000 });
+  const key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-sha256"];
+  try {
+    await openssl("req", "-new", "-x509", ...key, "-days", "3760", "-keyout", "ca.key", "-out", "upstream-ca.crt",
+      "-subj", "/CN=private-upstream", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+      "-addext", "keyUsage=critical,keyCertSign,cRLSign");
+    // The hostname can be longer than a common name allows, so only the SAN has it.
+    await openssl("req", "-new", ...key, "-keyout", "server.key", "-out", "server.csr", "-subj", "/CN=private-application");
+    await writeFile(join(work, "ext"), ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,digitalSignature",
+      "extendedKeyUsage=serverAuth", `subjectAltName=DNS:${hostname},IP:127.0.0.1`, ""].join("\n"));
+    await openssl("x509", "-req", "-days", "3700", "-sha256", "-CA", "upstream-ca.crt", "-CAkey", "ca.key",
+      "-set_serial", "0x" + randomBytes(16).toString("hex"), "-extfile", "ext", "-in", "server.csr", "-out", "server.crt");
+    await openssl("verify", "-no-CApath", "-no-CAstore", "-CAfile", "upstream-ca.crt",
+      "-verify_hostname", hostname, "-purpose", "sslserver", "server.crt");
+    for (const name of ["upstream-ca.crt", "server.crt", "server.key"])
+      await put(join(inputs, name), await readFile(join(work, name)));
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+
+/** Run once. A completed set is checked and reported again. A partial set is
+ * refused, because replacing one key would break whatever already uses it. */
+export async function createHostIdentities(input: {
+  record: string; inputs: string; roles: string; hostname: string; communityKey?: string;
+}): Promise<HostIdentities> {
+  const { inputs, roles, hostname } = input;
+  for (const directory of [input.record, inputs, roles]) await privateDirectory(directory);
+  const record = join(input.record, RECORD);
+  const files = [
+    ...["channel", "media", "speech", "publisher"].map(name => join(roles, name + ".bin")),
+    ...ACCOUNTS.map(name => join(inputs, name + ".hex")),
+    ...["readback.key", "swarm-auth.txt", "upstream-ca.crt", "server.crt", "server.key"].map(name => join(inputs, name)),
+  ];
+  if (await present(record)) {
+    const saved = await readPrivateJSON<HostIdentities>(record);
+    assert(saved.schema === "pirate.web2-host-identities/1" && saved.hostname === hostname, "host_setup_hostname_changed");
+    assert(input.communityKey === undefined || input.communityKey === saved.communityKey, "host_setup_community_key_changed");
+    for (const name of ACCOUNTS)
+      assert(await keyAddress(join(inputs, name + ".hex")) === saved.addresses[name], "host_setup_identities_changed");
+    for (const name of ["channel", "media", "speech", "publisher"]) (await secret(join(roles, name + ".bin"), 32)).fill(0);
+    (await secret(join(inputs, "readback.key"), 64)).fill(0);
+    const token = await secret(join(inputs, "swarm-auth.txt"), 64);
+    const authority = await readFile(join(inputs, "upstream-ca.crt"));
+    assert(hash(token) === saved.swarmTokenSha256 && hash(authority) === saved.upstreamCaSha256, "host_setup_identities_changed");
+    token.fill(0);
+    const leaf = new X509Certificate(await readFile(join(inputs, "server.crt")));
+    assert(leaf.checkHost(hostname) !== undefined && leaf.verify(new X509Certificate(authority).publicKey),
+      "host_setup_identities_changed");
+    return saved;
+  }
+  for (const file of files) assert(!(await present(file)), "host_setup_identities_incomplete");
+  const communityKey = bytes32(input.communityKey ?? "0x" + randomBytes(32).toString("hex"));
+  assert(!/^0x0+$/.test(communityKey), "host_setup_community_key_invalid");
+  for (const name of ["channel", "media", "speech"]) await put(join(roles, name + ".bin"), randomBytes(32));
+  await put(join(inputs, "readback.key"), randomBytes(32).toString("hex"));
+  const token = randomBytes(32).toString("hex");
+  await put(join(inputs, "swarm-auth.txt"), token);
+  const addresses = {} as HostIdentities["addresses"];
+  for (const name of ACCOUNTS) {
+    const key = generatePrivateKey();
+    await put(join(inputs, name + ".hex"), key);
+    if (name === "publisher") await put(join(roles, "publisher.bin"), Buffer.from(key.slice(2), "hex"));
+    addresses[name] = privateKeyToAccount(key).address.toLowerCase();
+  }
+  await certificate(inputs, hostname);
+  const identities: HostIdentities = {
+    schema: "pirate.web2-host-identities/1", hostname, communityKey,
+    communityId: directoryInstanceId(6343, communityKey),
+    durableScope: randomBytes(32).toString("hex"),
+    rewardsProgramId: bytes32("0x" + randomBytes(32).toString("hex")),
+    addresses, swarmTokenSha256: hash(token),
+    upstreamCaSha256: hash(await readFile(join(inputs, "upstream-ca.crt"))),
+  };
+  // The record is last, so its presence means that every file above is complete.
+  for (const directory of [inputs, roles]) await syncDirectory(directory);
+  await put(record, JSON.stringify(identities) + "\n");
+  await syncDirectory(input.record);
+  return identities;
+}
+
+/** The optional account that opens and seals drawings. The final name appears
+ * only when its bytes are complete, so a retry reads the same key and never
+ * replaces it. `stateRoots` are the captured state and release directories. */
+export async function createDrawingSender(directory: string, stateRoots: readonly string[]) {
+  await privateDirectory(directory);
+  const file = join(directory, DRAWING), pending = file + ".new";
+  for (const root of stateRoots)
+    assert(file !== root && !file.startsWith(root + "/"), "host_setup_drawing_key_location_refused");
+  if (await present(pending)) {
+    // Either the link below was made, or this key was never published or used.
+    if (await present(file)) {
+      const [a, b] = [await lstat(pending), await lstat(file)];
+      assert(a.dev === b.dev && a.ino === b.ino, "host_setup_drawing_key_conflict");
+    }
+    await unlink(pending);
+    await syncDirectory(directory);
+  }
+  if (!(await present(file))) {
+    await put(pending, generatePrivateKey());
+    await link(pending, file); // Fails if the final name exists.
+    await unlink(pending);
+    await syncDirectory(directory);
+  }
+  return { drawingKeyFile: file, drawingWallet: await keyAddress(file) };
+}
+
+/** The publishing credential. Only its digest is shown, for the service issuer. */
+export async function createServiceCredential(file: string) {
+  await privateDirectory(dirname(file));
+  if (!(await present(file))) {
+    await put(file, randomBytes(32).toString("base64url"));
+    await syncDirectory(dirname(file));
+  }
+  const bytes = await secret(file, 43);
+  try {
+    assert(/^[A-Za-z0-9_-]{43}$/.test(bytes.toString("latin1")), "host_setup_key_file_invalid");
+    return { ref: "service-auth", generation: 1, sha256: "0x" + createHash("sha256").update(bytes).digest("hex") };
+  } finally {
+    bytes.fill(0);
+  }
+}

@@ -22,8 +22,9 @@ Any change to this file after Learning is claimed blocks Dance.
 | `genesisHash`, `communityId`, `saltVersion` | Block 0, the launch community and the plan's salt version |
 | `sender` | Public address of the contract deployer |
 | `signerKey` | Where the deployer key is stored: `projectId`, `environment`, `secretPath` and `secretName`. Never the key. The reviewer checks that the environment is the intended one |
+| `infisicalUrl` | Optional. The Infisical site that holds the signer key, as a plain HTTPS origin with no path or trailing slash. Omit it for `https://app.infisical.com`. A bad value stops every action with `launch_contract_signer_site` |
 | `stateDirectory` | An existing private directory, mode `0700`, for this launch only |
-| `directory`, `posts`, `capturePolicy` | Each has `address` and `runtimeHash` |
+| `directory`, `posts`, `capturePolicy` | Each has `address` and `runtimeHash`. See the [shared contract record](shared-contracts.md) |
 | `feeOracle` | `address`, `proxyRuntimeHash`, `implementation` and `implementationRuntimeHash` |
 
 The file holds the community ID, not the community key. First confirm separately that the ID comes from the launch key.
@@ -116,7 +117,7 @@ Verifying Dance writes `launch-contracts-result.json` in the stock format and pr
 
 ## Signer
 
-Only `send` opens the signer. It uses the operator's existing Infisical CLI login through `openInfisicalCli` in `harness/launch-deploy.ts`. It reads the one secret named in `signerKey` and writes nothing to the provider. There is no option for a key, a key file or another source.
+Only `send` opens the signer. It uses the operator's existing Infisical CLI login through `openInfisicalCli` in `harness/launch-deploy.ts`. It reads the one secret named in `signerKey` at the site in `infisicalUrl` and writes nothing to the provider. There is no option for a key, a key file or another source.
 
 Before the signer is opened, the approved review must match its stored operation in every field. Its review time must be inside the approval window. Its observed base fee, gas estimate, data fee and checked block must be possible under the reviewed limits.
 
@@ -177,7 +178,7 @@ This list was written before the tests and code. Every refusal happens before th
 ### Reviewed files
 
 1. A file differs from its approved digest, cannot be read or has the wrong fields.
-2. The inputs name another chain, a public fixture sender or another template. The RPC address could carry a token.
+2. The inputs name another chain, a public fixture sender or another template. The RPC address could carry a token. The Infisical site is not a plain HTTPS origin.
 3. The plan is an executed result, nests its contracts under `.contracts`, or says the capture policy is missing.
 4. The plan names another community, directory, posts contract or policy than the inputs.
 5. The calldata does not go to the standard factory, carries value, or does not produce the planned address.

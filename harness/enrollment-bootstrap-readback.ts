@@ -150,10 +150,13 @@ async function stored(directory: string, pkg: StockPackage, material: string) {
 
 export async function readback(io: BootstrapTransport, scope: Scope, policy: HostedPolicy,
   deployment: string, pkg: StockPackage, packageDigest: Hex) {
-  const { prefix, accountId, projectId, registrarReference } = scope;
+  const { prefix, accountId, projectId, registrarReference, infisicalUrl, infisicalEnvironment } = scope;
   const before = await stored(deployment, pkg, io.state);
   const { databaseId, workerId, versionId } = before;
-  const target = { accountId, projectId, registrarReference, databaseId, workerId, packageDigest };
+  // The receipt hands the reviewed site and environment to the registration command.
+  const target = { accountId, projectId, registrarReference, databaseId, workerId, packageDigest,
+    ...(infisicalUrl === undefined ? {} : { infisicalUrl }),
+    ...(infisicalEnvironment === undefined ? {} : { infisicalEnvironment }) };
   const observed = { armed: false, versionId };
   await checkStoredService(deployment, { ...target, prefix }, pkg, io.state, observed);
   await inventory(io, scope, policy, target);

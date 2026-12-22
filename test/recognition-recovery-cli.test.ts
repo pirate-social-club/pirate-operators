@@ -48,19 +48,20 @@ test("the command refuses incomplete or unreviewed input with one code and nothi
 
 type Wire = { sql: string; params: string[] } | { batch: { sql: string; params: string[] }[] };
 async function session(s: StallFixture, change: (results: Record<string, unknown>[]) => unknown = r => r) {
-  const row = (await s.read("installation"))[0]!, opened: string[] = [], listed: string[] = [];
+  const row = (await s.read("installation"))[0]!, opened: string[] = [], pairs: unknown[] = [], listed: string[] = [];
   const db = database(async (wire: Wire) => {
     const entries = "batch" in wire ? wire.batch : [wire];
     const results = await s.f.db.batch(entries.map(x => s.f.db.prepare(x.sql).bind(...x.params)));
     return change(results.map(r => ({ ...r, meta: { ...r.meta, served_by_primary: true } })));
   });
-  const open: OpenInstallation = async (_config, action) => {
+  const open: OpenInstallation = async (_config, action, reviewed) => {
     opened.push(action);
+    pairs.push(reviewed);
     return { db, installation: { profile: s.f.profile, binding: s.f.binding,
       journal: { epoch: String(row.journal_epoch), restoreAnchorSha256: String(row.restore_anchor_sha256) } } as never };
   };
   const transport = { async request(request: Request) { listed.push(request.method); return Response.json({ data: [...s.f.files.values()] }); } };
-  return { opened, listed, open, transport };
+  return { opened, pairs, listed, open, transport };
 }
 
 test("the command inspects, reads back and adopts through the remote database adapter", { timeout: 120_000 }, async t => {
@@ -107,6 +108,10 @@ test("the command inspects, reads back and adopts through the remote database ad
   assert.deepEqual(await s.saved(), before);
 
   const adopted = await run("recognition-adopt", reviewed);
+  // Only a changing action hands the reviewed pair to the launcher's digest check.
+  assert.deepEqual(live.pairs.at(-1), { reservation: song.id, evidence: seen.evidenceSha256 });
+  assert.deepEqual(live.opened.map((action, index) => [action, live.pairs[index] !== undefined]),
+    live.opened.map(action => [action, /resolve|adopt/.test(action)]));
   assert.deepEqual([adopted.alreadyAdopted, (await s.read("recordings"))[0]!.state], [false, "processing"]);
   assert.equal((await run("recognition-adopt", reviewed)).alreadyAdopted, true);
   assert.deepEqual([...new Set(live.listed)], ["GET"]);

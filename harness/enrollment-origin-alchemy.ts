@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { realpath } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { canonical, hashText, insist, object } from "../packages/community/common.ts";
+import { infisicalTarget, type InfisicalTarget } from "../packages/community/infisical-target.ts";
 import { requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
 import { unseal } from "../apps/managed-moderation/protected-data.ts";
 import { readPrivateText } from "../deploy/linux/installed-records.ts";
+import type { RunnerInfisicalSdk } from "./cloudflare-runner-token.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts, WorkerState } from "./enrollment-origin.ts";
@@ -31,12 +33,14 @@ interface Change {
   custody: Awaited<ReturnType<typeof managedCustody>>;
 }
 
-export async function managedCustody(projectId: string, clean: Record<string, string>) {
-  const sdk = await preflightManagedInfisicalGate({ env: clean });
+export async function managedCustody(projectId: string, clean: Record<string, string>,
+  { siteUrl, environment }: InfisicalTarget = infisicalTarget(),
+  open: (options: { env: NodeJS.ProcessEnv }) => Promise<RunnerInfisicalSdk> = preflightManagedInfisicalGate) {
+  const sdk = await open({ env: { ...clean, INFISICAL_SITE_URL: siteUrl } });
   async function read(secretPath: string, secretName: string) {
-    const result = object(await sdk.secrets().getSecret({ projectId, environment: "staging",
+    const result = object(await sdk.secrets().getSecret({ projectId, environment,
       secretPath, secretName, includeImports: false, expandSecretReferences: false, viewSecretValue: true }));
-    insist(result.secretKey === secretName && result.type === "shared" && result.environment === "staging" &&
+    insist(result.secretKey === secretName && result.type === "shared" && result.environment === environment &&
       (result.workspaceId ?? result.workspace) === projectId &&
       (result.secretPath === undefined || result.secretPath === secretPath) &&
       result.secretValueHidden === false && typeof result.secretValue === "string" &&
