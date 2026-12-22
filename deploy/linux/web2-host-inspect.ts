@@ -23,6 +23,7 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../../packages/community/owner-policy.ts";
 import { jobSteps, type PublicationStep } from "../../packages/community/publication-store.ts";
+import { UNFINISHED_PUBLIC_REMOVAL } from "../../packages/community-media/public-removal.ts";
 import {
   privateDirectory,
   processIdentity,
@@ -912,6 +913,9 @@ async function inspectPublications(
   let jobTableRead = false;
   let latestLowBalanceAt: number | null = null;
   const lowBalanceJobIds = new Set<string>();
+  let mediaTableRead = false;
+  let unfinishedRemovals = 0;
+  let outdatedRemovals = 0;
 
   function collectLowBalanceJobs(db: DatabaseSync) {
     const rows = db.prepare(
@@ -1149,6 +1153,16 @@ async function inspectPublications(
   for (const d1File of dbFiles) {
     await withPrivateSqliteSnapshot(d1File, "database", "stateRoots.database", (db) => {
       const tables = new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
+      if (expectedCommunityId !== null && tables.has("community_media")) {
+        const row = db.prepare(
+          `SELECT count(*) AS unfinished,
+             count(CASE WHEN json_extract(body,'$.videoPost.hideOutdated')=1 THEN 1 END) AS outdated
+           FROM community_media WHERE lower(community_id)=? AND ${UNFINISHED_PUBLIC_REMOVAL}`,
+        ).get(expectedCommunityId) as { unfinished: number; outdated: number };
+        unfinishedRemovals += Number(row.unfinished);
+        outdatedRemovals += Number(row.outdated);
+        mediaTableRead = true;
+      }
       if (!tables.has("publication_jobs")) return;
       for (const r of db.prepare("SELECT phase, count(*) AS c FROM publication_jobs GROUP BY phase").all() as Array<{ phase: string; c: number }>) {
         const key = KNOWN_PHASES.has(r.phase) ? r.phase : "other";
@@ -1180,8 +1194,19 @@ async function inspectPublications(
       explanation: `Publisher balance is low for ${lowCount} current publication job${lowCount === 1 ? "" : "s"}.`,
     });
   }
+  if (unfinishedRemovals > 0) {
+    explanations.push({
+      stage: "public_removals", field: "community_media", code: "public_video_removal_unfinished",
+      explanation: `${unfinishedRemovals} removal${unfinishedRemovals === 1 ? "" : "s"} of public videos unfinished. Do not change the configuration.`,
+    });
+  }
   return {
     publications: { databasePresent: dbFiles.length > 0, totalJobs, countsByPhase },
+    // Null means unknown, as below. An outdated removal is part of the first count.
+    publicRemovals: {
+      unfinished: mediaTableRead ? unfinishedRemovals : null,
+      outdated: mediaTableRead ? outdatedRemovals : null,
+    },
     job: foundJob as ReturnType<typeof buildJobView> | null,
     // Null means unknown: no signed community to match, or no job table to read.
     lowBalanceJobs: {
@@ -1413,7 +1438,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     );
   }
 
-  const { publications, job, lowBalanceJobs } = await inspectPublications(
+  const { publications, publicRemovals, job, lowBalanceJobs } = await inspectPublications(
     policy.graph.stateRoots.database, jobId, communityId, nowMs, fundedPinStates, explanations, options.afterSnapshotCopyHook,
   );
 
@@ -1533,6 +1558,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
     queue,
     publisher: { address: publisherAddress, balance: publisherBalance, lowBalanceJobs },
     publications,
+    publicRemovals,
     job,
     ...(continuity !== undefined ? { continuity } : {}),
     ...(continuityDiff !== undefined ? { continuityDiff } : {}),

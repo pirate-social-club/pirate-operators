@@ -58,6 +58,12 @@
  *    - Presenting a failed or malformed read as an empty balance.
  *    - Counting another community's jobs, finished jobs or other error codes, or
  *      reporting zero when the community or job table is unknown.
+ *
+ * 8. Unfinished removals of public videos:
+ *    - Missing a withdrawn or revoked public video that is not all gone, or an
+ *      outdated one, or counting private, finished, live or foreign rows.
+ *    - Reporting zero when the community or the media table is unknown, or when
+ *      a row cannot be read.
  */
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -367,6 +373,60 @@ test("low balance facts cover only current jobs in this community and add one re
     assert.deepEqual(report.publisher.lowBalanceJobs, { count: null, latestUpdatedAt: null });
   } finally {
     await noTable.cleanup();
+  }
+});
+
+test("unfinished removals of public videos are counted, and unknown is never zero", async () => {
+  const fx = await createInstalledHostFixture();
+  const inspect = () => inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+  const change = (run: (db: DatabaseSync) => void) => {
+    const db = new DatabaseSync(fx.d1Path);
+    try {
+      run(db);
+    } finally {
+      db.close();
+    }
+  };
+  const removed = { publicationConsent: "pirate.public-video/1", erasePending: true };
+  const insert = (id: string, body: object | string, columns: { state?: string; purpose?: string; communityId?: string } = {}) =>
+    change((db) =>
+      db.prepare("INSERT INTO community_media(id,community_id,state,purpose,body) VALUES(?,?,?,?,?)").run(
+        id, columns.communityId ?? SAMPLE_COMMUNITY_ID, columns.state ?? "withdrawn", columns.purpose ?? "public-feed",
+        typeof body === "string" ? body : JSON.stringify(body),
+      ));
+  try {
+    assert.deepEqual((await inspect()).publicRemovals, { unfinished: null, outdated: null }, "no media table");
+
+    // Only the columns that the count reads.
+    change((db) => db.exec("CREATE TABLE community_media(id TEXT PRIMARY KEY, community_id TEXT, state TEXT, purpose TEXT, body TEXT)"));
+    insert("live", { ...removed, erasePending: false }, { state: "ready" });
+    insert("finished", { ...removed, erasePending: false });
+    insert("expired", removed, { state: "expired" });
+    insert("private", removed, { purpose: "private-practice" });
+    insert("never-public", { erasePending: true });
+    insert("foreign", removed, { communityId: "0x" + "ef".repeat(32) });
+    const clean = await inspect();
+    assert.deepEqual(clean.publicRemovals, { unfinished: 0, outdated: 0 });
+    assert(!clean.explanations.some((e) => e.stage === "public_removals"));
+
+    insert("withdrawn", removed);
+    insert("revoked", { ...removed, videoPost: { hideOutdated: true } }, { state: "revoked" });
+    const report = await inspect();
+    assertNoSecrets(report);
+    assert.deepEqual(report.publicRemovals, { unfinished: 2, outdated: 1 });
+    assert.equal(report.explanations.filter((e) => e.code === "public_video_removal_unfinished").length, 1);
+
+    insert("unreadable", "{");
+    await assert.rejects(inspect(), (error: unknown) =>
+      error instanceof Web2HostInspectError && error.code === "sqlite_integrity_failed");
+    change((db) => db.exec("DELETE FROM community_media WHERE id='unreadable'"));
+
+    // Without a signed community the rows cannot be attributed.
+    await rm(join(fx.root, "binding", "web2-original.json"));
+    await rm(join(fx.root, "admission", "web2-host-admission.json"));
+    assert.deepEqual((await inspect()).publicRemovals, { unfinished: null, outdated: null });
+  } finally {
+    await fx.cleanup();
   }
 });
 

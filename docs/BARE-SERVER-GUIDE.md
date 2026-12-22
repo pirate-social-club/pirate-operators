@@ -1573,7 +1573,15 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
 
    `result_unknown` does not mean that nothing was sent. After that or any error, do not ask the owner again. Ask the reviewer. If the page was reloaded before the approval, use [the recheck](BARE-SERVER-REFERENCE.md#recheck-a-reloaded-activation) in place of a second `before`.
 
-Approval 4 changes the community’s configuration. Before any later configuration change, ask the reviewer to confirm that no removal of a public video is unfinished: `community_media` must have no row whose `state` is `withdrawn` or `revoked` and whose `body` has `erasePending` set to `true`. Until Status and the host inspection show that count, never change the configuration of a live site unless the reviewer has read the table by hand. If there is such a row, do not change the configuration. Wait for the next scheduled runs and ask again. If the configuration changes while a removal is unfinished, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
+Approval 4 changes the community’s configuration. Immediately before any later configuration change, check on the server that no removal of a public video is unfinished. The command only reads.
+
+```sh
+. "$HOME/server.env"
+release_run web2-host-inspect-cli.ts "$INSTALLATION_FILE" > "$OUT/inspect-removals.json" &&
+jq -e '.publicRemovals.unfinished == 0' "$OUT/inspect-removals.json"
+```
+
+It must print `true`. After anything else, do not change the configuration. If it prints `false`, look at `publicRemovals` in the file. With a number in `unfinished` and `0` in `outdated`, wait for the next scheduled runs and repeat the command. A removal counted in `outdated` does not finish by waiting. If `publicRemovals` is missing or has `null`, this release or this server cannot answer, which is not the same as zero. If the command prints nothing, read `code` in the file: `unstable_sqlite_snapshot` means that the site was writing at that moment, so repeat the command. If the configuration changes while a removal is unfinished, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
 
 ### Wait for the network to settle
 
