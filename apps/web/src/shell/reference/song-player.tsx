@@ -57,6 +57,11 @@ export interface SongPlayerProps {
   readonly variant?: "default" | "tile";
   readonly artworkSrc?: string;
   readonly artist?: string;
+  /** Tile only: links the title, and the post around it opens the same page. */
+  readonly titleHref?: string;
+  readonly nativeNavigation?: boolean;
+  /** Tile only: a post in a list, where the title is not the page's heading. */
+  readonly listed?: boolean;
   /** Targeted private detail owns its grant for this mount only. */
   readonly cacheAccess?: boolean;
   /** Optional CORS attribute for cross-origin anonymous media mirrors. */
@@ -69,6 +74,9 @@ function SongTileControls(props: {
   readonly title: string;
   readonly artist?: string;
   readonly artworkSrc?: string;
+  readonly titleHref?: string;
+  readonly nativeNavigation?: boolean;
+  readonly listed?: boolean;
   readonly playing: boolean;
   readonly buffering: boolean;
   readonly position?: number;
@@ -95,6 +103,19 @@ function SongTileControls(props: {
     (props.playing ||
       props.buffering ||
       (props.position !== undefined && props.position > 0));
+  const title = () => (
+    <Show when={props.titleHref} fallback={props.title}>
+      {(href) => (
+        <a
+          href={href()}
+          rel={props.nativeNavigation ? "external" : undefined}
+          class="hover:underline after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+        >
+          {props.title}
+        </a>
+      )}
+    </Show>
+  );
   return (
     <div class="flex w-full min-w-0 flex-col rounded-xl border border-border-soft bg-muted p-3">
       <div class="flex min-w-0 items-center gap-3">
@@ -108,6 +129,7 @@ function SongTileControls(props: {
                 alt=""
                 aria-hidden="true"
                 class="size-full object-cover"
+                loading={props.listed ? "lazy" : undefined}
                 src={src()}
                 onError={() => setFailedArtworkSrc(src())}
               />
@@ -115,9 +137,16 @@ function SongTileControls(props: {
           </Show>
         </div>
         <div class="flex min-w-0 flex-1 flex-col">
-          <h1 class="break-words text-base leading-6 font-semibold text-foreground">
-            {props.title}
-          </h1>
+          <Show
+            when={props.listed}
+            fallback={
+              <h1 class="break-words text-base leading-6 font-semibold text-foreground">{title()}</h1>
+            }
+          >
+            <span class="line-clamp-2 break-words text-base leading-6 font-semibold text-foreground">
+              {title()}
+            </span>
+          </Show>
           <Show
             when={props.stalled}
             fallback={
@@ -135,19 +164,21 @@ function SongTileControls(props: {
             </span>
           </Show>
         </div>
-        <PlayPauseButton
-          title={props.title}
-          playing={props.playing}
-          buffering={props.buffering}
-          onPlay={props.onPlay}
-          onPause={props.onPause}
-        />
+        <div class="relative z-10 shrink-0">
+          <PlayPauseButton
+            title={props.title}
+            playing={props.playing}
+            buffering={props.buffering}
+            onPlay={props.onPlay}
+            onPause={props.onPause}
+          />
+        </div>
       </div>
       <Show when={showScrubber()}>
         <div
           dir="ltr"
           data-song-time
-          class="mt-2.5 flex min-w-0 items-center gap-2 border-t border-border-soft pt-2.5"
+          class="relative z-10 mt-2.5 flex min-w-0 items-center gap-2 border-t border-border-soft pt-2.5"
         >
           <TrackTimeline
             variant="tile"
@@ -161,7 +192,7 @@ function SongTileControls(props: {
       </Show>
       <Show when={props.issue}>
         {(message) => (
-          <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-2.5">
+          <div class="relative z-10 mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border-soft pt-2.5">
             <Type
               role="status"
               variant="caption"
@@ -347,6 +378,9 @@ function SongPlayerInstance(
           title={props.title}
           artist={props.artist}
           artworkSrc={props.artworkSrc}
+          titleHref={props.titleHref}
+          nativeNavigation={props.nativeNavigation}
+          listed={props.listed}
           playing={active()?.playing() ?? false}
           buffering={buffering()}
           position={active()?.position()}
