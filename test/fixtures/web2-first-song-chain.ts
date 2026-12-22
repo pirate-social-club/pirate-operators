@@ -117,6 +117,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     logSearches: bigint[] = [],
     documentReads: string[] = [];
   let heldSafe: Hex | undefined, safeUnavailable = false;
+  let replyDelayMs = 0;
   let unavailable = false,
     loseBroadcastAck = false,
     dropBroadcast = false,
@@ -171,6 +172,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
           if (call.method === "eth_getBlockByNumber" && String(call.params?.[0]) === "safe")
             call.params![0] = heldSafe;
         }
+        if (replyDelayMs) await new Promise((done) => setTimeout(done, replyDelayMs));
         const response = await fetch(direct, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -461,6 +463,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       },
       broadcastAcknowledgementLost: () => broadcastAckLost,
       current: () => config,
+      /** Hold every RPC reply this long, as a remote node would. */
+      delayReplies: (ms: number) => { replyDelayMs = ms; },
       afterNextVerification:(action:()=>Promise<void>)=>{afterVerification=action;},
       unavailable: (value: boolean) => {
         unavailable = value;

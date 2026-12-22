@@ -452,17 +452,12 @@ export async function removeVideo(
 export async function publicVideoBytes(
   service: CommunityMedia,
   record: MediaRecord,
+  intent: Awaited<ReturnType<typeof verifiedVideo>>,
 ) {
   const video = service.ports.video;
   requireMedia(video, "media_publication_unavailable", 503);
   const key = record.renditionKey;
   requireMedia(key, "media_not_ready", 409);
-  const intent = await verifiedVideo(
-    record,
-    await video.currentConfiguration(),
-    video.reads,
-    service.ports.song,
-  );
   const { bytes } = await fetchPublicIpfs(
     intent.uri,
     intent.sha256,

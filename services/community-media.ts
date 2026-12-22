@@ -464,6 +464,48 @@ export class CommunityMedia {
   async status(id: string, actor: MediaActor) {
     return this.statusOf(await this.owned(id, actor));
   }
+  /** Opens playback. A permanent public clip and its song are proved together,
+   * so the song is not proved a second time for the same bytes. */
+  async openPlayback(id: string, actor: MediaActor | null) {
+    const record = await this.ports.repository.get(id),
+      video = this.ports.video;
+    if (!record.publicationConsent || record.purpose === "private-review")
+      return { record: await this.playbackRecord(id, actor) };
+    requireMedia(
+      !terminal(record) && this.ports.now() < record.expiresAt,
+      "media_unavailable",
+      410,
+    );
+    requireMedia(record.state === "ready", "media_not_ready", 409);
+    requireMedia(video, "media_publication_unavailable", 503);
+    let song: PublishedMediaSong | undefined, refusal: unknown;
+    let published: Awaited<ReturnType<typeof verifiedVideo>>;
+    try {
+      published = await verifiedVideo(
+        record,
+        await video.currentConfiguration(),
+        video.reads,
+        async (_key, _revision, head) => {
+          try {
+            return (song = await this.usable(record, head));
+          } catch (error) {
+            refusal = error;
+            throw error;
+          }
+        },
+      );
+    } catch (error) {
+      // The reader reports any song failure as its own. Keep the real refusal.
+      throw refusal ?? error;
+    }
+    requireMedia(
+      song &&
+        (await this.visibility({ accountId: record.accountId }, song)).allowed,
+      "media_unavailable",
+      410,
+    );
+    return { record, published };
+  }
   async playbackRecord(id: string, actor: MediaActor | null) {
     const record = await this.ports.repository.get(id),
       song = await this.usable(record);
