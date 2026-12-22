@@ -6,6 +6,7 @@ import type {
   CommunityDanceMediaCapability,
   CommunityClientConfig,
   CommunityFeed,
+  CommunityLivePosts,
   CommunitySessionView,
   CommunityUploadView,
   CommunityJobView,
