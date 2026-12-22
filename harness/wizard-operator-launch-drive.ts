@@ -467,9 +467,10 @@ export async function runLaunchDrive(options: LaunchDriveOptions): Promise<Launc
     if (!["uploading", "processing", "reconciling", "published"].includes(status ?? ""))
       stop("song_needs_attention");
     // The server parks the job here while it waits for a receipt, then continues
-    // the same job by itself. The button is never clicked. Only a state that
-    // does not clear needs a person.
-    if (await only(button("Check and resume"))) {
+    // the same job by itself. The page shows that wait as ordinary publishing,
+    // so it is read from the status. Only a wait that does not clear needs a
+    // person.
+    if (status === "reconciling") {
       if (unconfirmedSince === null) {
         unconfirmedSince = Date.now();
         await note("publication_unconfirmed_wait");

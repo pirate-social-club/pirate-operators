@@ -359,7 +359,7 @@ test("hosted enrollment receives a full minute for the original request", async 
   const transport = f.inputs.transport!;
   const budgets: (number | undefined)[] = [];
   f.inputs.transport = async (url, init) => {
-    budgets.push(deadlines.get(init!.signal!));
+    if (new URL(String(url)).pathname === "/prepare") budgets.push(deadlines.get(init!.signal!));
     return transport(url, init);
   };
   await f.restart();

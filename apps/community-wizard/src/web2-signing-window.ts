@@ -48,14 +48,18 @@ export function createWeb2SigningWindow(config: {
     input:
       | { kind: "typed"; data: TypedDataDefinition; expectedController: Address; requestDigest: Hex }
       | { kind: "activation-batch"; data: Web2ActivationBatchData; expectedController: Address; requestDigest: Hex }
+      | { kind: "connect-another"; before?: () => Promise<void> }
       | null,
   ): Promise<MossWindowResponse> {
     const channel = ("0x" + Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")) as Hex;
-    const purpose: SigningPurpose = !input
+    const another = input?.kind === "connect-another" ? input : undefined;
+    const signing = input?.kind === "connect-another" ? null : input;
+    const disconnect = another ? { disconnect: true } : null;
+    const purpose: SigningPurpose = !signing
       ? "connect"
-      : input.kind === "activation-batch"
+      : signing.kind === "activation-batch"
         ? "community-activation"
-        : mossSigningPurpose(signingWire(input.data), input.expectedController);
+        : mossSigningPurpose(signingWire(signing.data), signing.expectedController);
     const prepared = checkedMossWindowRequest(
       {
         protocol: MOSS_WINDOW_PROTOCOL,
@@ -63,9 +67,11 @@ export function createWeb2SigningWindow(config: {
         channel,
         purpose,
         network: "testnet",
-        expectedController: input?.expectedController ?? null,
-        data: input ? signingWire(input.data) : null,
-        requestDigest: input?.requestDigest ?? hashJson({ purpose: "connect", network: "testnet", channel, openerOrigin, signingOrigin }),
+        expectedController: signing?.expectedController ?? null,
+        data: signing ? signingWire(signing.data) : disconnect,
+        requestDigest:
+          signing?.requestDigest ??
+          hashJson({ purpose: "connect", network: "testnet", channel, openerOrigin, signingOrigin, ...disconnect }),
       },
       openerOrigin,
       signingOrigin,
@@ -83,8 +89,10 @@ export function createWeb2SigningWindow(config: {
       network: "testnet" as const,
       requestDigest: prepared.requestDigest,
     };
-    const review = config.publishing;
-    insist(!review || purpose === "owner-authorization", "web2_wallet_request_invalid");
+    insist(!config.publishing || purpose === "owner-authorization", "web2_wallet_request_invalid");
+    const review =
+      config.publishing ??
+      (another?.before ? { beforeNavigation: another.before, checkCurrent() {} } : undefined);
     let rejectReview!: (error: unknown) => void;
     const result = new Promise<MossWindowResponse>((resolve, reject) => {
       const dispose = () => {
@@ -211,21 +219,21 @@ export function createWeb2SigningWindow(config: {
     return result;
   }
 
+  function connected(r: MossWindowResponse) {
+    if (r.status !== "connected") {
+      throw Error(
+        r.status === "cancelled"
+          ? "web2_wallet_window_cancelled"
+          : r.status === "error"
+            ? r.code
+            : "web2_wallet_window_protocol_changed",
+      );
+    }
+    return { address: r.address, network: "testnet" as const };
+  }
   return {
-    connect() {
-      return request(null).then((r) => {
-        if (r.status !== "connected") {
-          throw Error(
-            r.status === "cancelled"
-              ? "web2_wallet_window_cancelled"
-              : r.status === "error"
-                ? r.code
-                : "web2_wallet_window_protocol_changed",
-          );
-        }
-        return { address: r.address, network: "testnet" };
-      });
-    },
+    connect: () => request(null).then(connected),
+    connectAnother: (before) => request({ kind: "connect-another", before }).then(connected),
     signTypedData(input) {
       try {
         return request({ kind: "typed", ...structuredClone(input) }).then((r) =>

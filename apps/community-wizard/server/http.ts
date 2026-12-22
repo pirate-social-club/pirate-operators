@@ -13,6 +13,7 @@ import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
 import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
+import { STATE_WRITER_CODE, stateWriterMessage } from "../../../packages/community-setup/state-writer-conflicts.ts";
 import { LinuxInputError } from "../../../packages/community-setup/shared-linux-profile.ts";
 
 async function body(req: IncomingMessage, limit = 24_576) {
@@ -138,6 +139,7 @@ export function createWizardServer(
         if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
         await integrations.authorizeWeb2!(req, "read");
         await integrations.web2.refreshPublishingDelivery?.();
+        await integrations.web2.refreshRegistrationService?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -311,7 +313,9 @@ export function createWizardServer(
           json(error.status, {
             code: error.code,
             error:
-              web2Corrections[error.code] ??
+              (error.code === STATE_WRITER_CODE
+                ? stateWriterMessage(error.details)
+                : web2Corrections[error.code]) ??
               "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
           });
         }
@@ -364,6 +368,8 @@ function codedAssertionError(error: unknown): string | null {
 }
 
 const web2Corrections: Record<string,string> = {
+  [STATE_WRITER_CODE]:stateWriterMessage(),
+  web2_state_writer_check_unavailable:"Couldn’t check the other containers on this server. Try again.",
   backend_home_changed:"The service on this server is running with a different HOME than its signed settings require. Stop it with the host runbook's stop procedure and correct HOME for the service. After it is started again, reconcile before retrying.",
   web2_approval_expired:"This approval expired.",
   owner_grant_outside_window:"Publishing limits expired. Update the host publishing grant to continue.",
@@ -415,7 +421,6 @@ const web2Corrections: Record<string,string> = {
   hosted_signing_request_changed: "The service returned different signing terms. No wallet request is authorized. Reconnect to the selected service.",
   web2_revision_changed: "Another tab or request advanced setup. Refresh the original runner before continuing.",
   invalid_community_image: "The image couldn’t be saved. Choose another image or remove it and continue.",
-  community_image_consent_required: "Confirm that the images can be shown publicly or remove them and continue.",
   web2_original_selection_changed: "This runner retains an existing community request. Reconcile that original instead of replacing it.",
   hosted_request_refused: "The hosted service refused this step or is unavailable. Keep the original request and check enrollment status.",
   hosted_status_unavailable: "Could not read enrollment status from the hosted service. Your registration request is still kept; try checking status again.",
@@ -434,6 +439,8 @@ const web2Corrections: Record<string,string> = {
   hosted_authorization_refused: "The service rejected the authorization before new effects. Select the named account and authorize again; the community request is retained.",
   web2_safe_block_stale: "Waiting for network confirmation.",
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
+  web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
+  web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

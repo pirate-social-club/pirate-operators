@@ -1,12 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { encodeEventTopics, encodeAbiParameters, erc20Abi } from "viem";
 import { rewardChain } from "../packages/rewards/chain.ts";
+import { RewardTreasury } from "../packages/rewards/treasury.ts";
 import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import { boundSubject, queryFor } from "../packages/rewards/very-proof.ts";
 import { encrypt, decrypt } from "../packages/rewards/very-transport.ts";
 import { proofFixture } from "./very-fixture.ts";
 import {
+  manualRewardsFixture,
   rewardHash,
   rewardTestProfile as profile,
 } from "./manual-rewards-fixture.ts";
@@ -183,5 +186,130 @@ test("RPC reconciliation uses the exact token event despite a relayer sender, an
     );
   } finally {
     globalThis.fetch = original;
+  }
+});
+
+// A real payment on chain 6343. The token emits Approval at log 76, then
+// Transfer at log 78 for the same 500 units.
+test("an audit across a payment that also approves lists only its transfer, and a cost entry clears it", async () => {
+  const { receipt } = JSON.parse(
+    await readFile(
+      new URL("./fixtures/reward-approval-transfer-6343-38220906.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  const hash = "0x13f470f79eb3d96c286ddcae598b5e450ad1bb865e927e4fa86639c8f9f2855a",
+    token = "0xc5321666f425812d1c12f44da7bfe08ceb00044b",
+    payer = "0xb86fa6b828d93ef17f20dafc2e42d7158ed22271",
+    recipient = "0x6102d52af20a0b7015ff8566bfcf7d1570dfcb49",
+    block = 38_220_906n,
+    safe = block + 4n;
+  type Log = { address: string; topics: string[]; logIndex: string };
+  let logs: Log[] = receipt.logs;
+  const f = await manualRewardsFixture({ token, payoutWallet: payer });
+  const original = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    if (new URL(input instanceof Request ? input.url : String(input)).origin !== profile.rpcUrl)
+      return original(input, init);
+    const rpc = JSON.parse(String(init?.body));
+    let result: unknown;
+    switch (rpc.method) {
+      case "eth_chainId":
+        result = "0x18c7";
+        break;
+      case "eth_call":
+        result = encodeAbiParameters([{ type: "uint8" }], [profile.decimals]);
+        break;
+      case "eth_getTransactionReceipt":
+        assert.equal(rpc.params[0], hash);
+        result = { ...receipt, logs };
+        break;
+      case "eth_getLogs": {
+        const query = rpc.params[0];
+        const wanted = (query.topics as (string | string[] | null)[]).map(
+          (topic) => topic === null ? null : [topic].flat(),
+        );
+        result = block < BigInt(query.fromBlock) || block > BigInt(query.toBlock)
+          ? []
+          : logs.filter(
+              (log) =>
+                log.address === query.address.toLowerCase() &&
+                wanted.every((topic, i) => topic === null || topic.includes(log.topics[i]!)),
+            );
+        break;
+      }
+      case "eth_getBlockByNumber": {
+        const n = rpc.params[0] === "safe" ? safe : BigInt(rpc.params[0]);
+        result = {
+          number: `0x${n.toString(16)}`,
+          hash: n === block ? receipt.blockHash : rewardHash(Number(n)),
+          timestamp: "0x1",
+          transactions: [],
+          gasLimit: "0x1",
+          gasUsed: "0x1",
+          size: "0x1",
+          difficulty: "0x0",
+          totalDifficulty: "0x0",
+          baseFeePerGas: "0x1",
+        };
+        break;
+      }
+      default:
+        throw Error(`unexpected RPC ${rpc.method}`);
+    }
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+  };
+  try {
+    const funding = rewardHash(810);
+    f.transfers.set(funding, {
+      ...f.receipt(funding, payer, "2000000"),
+      blockNumber: (block - 6n).toString(),
+      sender: `0x${"77".repeat(20)}`,
+    });
+    await f.payments.fund("funding_001", funding, 2, {
+      kind: "prefunding",
+      sourceUsdcAtomic: "0",
+      sourceTransactionHash: null,
+      feeUsdcAtomic: "0",
+    });
+    const chain = rewardChain(),
+      treasury = new RewardTreasury(f.store, chain);
+    const audited = await treasury.audit();
+    assert.equal(audited.complete, true);
+    assert.equal(audited.range?.through, safe.toString());
+    assert.deepEqual(
+      audited.unmatched.map((row) => {
+        const { sender, recipient, amountAtomic } = JSON.parse(row.receipt_json);
+        return [row.transaction_hash, row.log_index, sender, recipient, amountAtomic];
+      }),
+      [[hash, 78, payer, recipient, "500"]],
+    );
+    await treasury.cost("cost_0001", hash, 78);
+    const cleared = await treasury.audit();
+    assert.equal(cleared.complete, true);
+    assert.deepEqual(cleared.unmatched, []);
+    assert.equal(
+      (
+        await f.store
+          .statement("SELECT cost_atomic FROM reward_inventory")
+          .first<{ cost_atomic: string }>()
+      )?.cost_atomic,
+      "500",
+    );
+
+    // An approval alone moves nothing, so it is neither a payment nor a deposit.
+    logs = receipt.logs.filter((log: Log) => log.logIndex === "0x4c");
+    assert.equal(logs.length, 1);
+    await assert.rejects(
+      chain.transfer(f.store.profile, hash, { sender: payer, recipient, amountAtomic: "500" }),
+      { code: "reward_payment_transfer_not_unique", status: 409 },
+    );
+    await assert.rejects(chain.incoming(f.store.profile, hash, 76), {
+      code: "reward_funding_transfer_missing",
+      status: 409,
+    });
+  } finally {
+    globalThis.fetch = original;
+    await f.dispose();
   }
 });

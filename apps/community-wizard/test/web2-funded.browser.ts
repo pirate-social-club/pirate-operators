@@ -230,6 +230,8 @@ test("funded enrollment observes registration and top-up to completion without a
     // Only the page's first state read is rewritten; its mutations reach the
     // real server, which resumes each operation and skips consumed ones.
     type Op = { kind: string; state: string };
+    // Without a registration row the server also says whether the registrar is
+    // open, so a reply that hides the row must say it too.
     const rewriteNextState = (change: (ops: Op[]) => Op[], times = 1) =>
       page.route(
         "**/api/web2/state",
@@ -237,6 +239,8 @@ test("funded enrollment observes registration and top-up to completion without a
           const reply = await route.fetch();
           const body = await reply.json();
           body.view.enrollment.operations = change(body.view.enrollment.operations);
+          if (!body.view.enrollment.operations.some((op: Op) => op.kind === "registration"))
+            body.view.registrationService = "open";
           await route.fulfill({ response: reply, json: body });
         },
         { times },
@@ -435,6 +439,7 @@ test("funded enrollment observes registration and top-up to completion without a
         const body = await reply.json();
         body.view.phase = "unknown";
         body.view.enrollment.operations = [];
+        body.view.registrationService = "open";
         await route.fulfill({ response: reply, json: body });
       },
       { times: 1 },

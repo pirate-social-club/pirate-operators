@@ -113,6 +113,7 @@ class AttendedSteps(UnitSteps):
                 "--property=KillMode=control-group", "--property=SendSIGKILL=yes", "--property=TimeoutStopSec=90",
                 "--property=StandardInput=null", "--property=StandardOutput=file:" + output, "--property=StandardError=journal",
                 *(low if self.h.low_ports_restricted() else []), f"--setenv=HOME={self.state}", "--setenv=PATH=/usr/bin:/bin",
+                "--setenv=PIRATE_WEB2_ATTENDED=1",  # systemd does not restart this unit, so a slow start retries inside.
                 *prefix, str(linux / "web2-service-boot.ts"), self.done["provisioned"]["installation"]]
 
     def session_text(self, output):

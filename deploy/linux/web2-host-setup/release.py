@@ -9,12 +9,12 @@ import socket
 import stat
 import tarfile
 import tempfile
+import time
 
 from web2_host_setup_base import ID, MIB, Stop, require, sha256
 from web2_host_setup_download import download, https
-from web2_host_setup_record import RECEIVER, Record
+from web2_host_setup_space import FILES, SpaceSteps, shipment_index
 
-FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", RECEIVER}
 DRAWING_SCHEMA = "sql/0032_drawing_sender.sql"  # Only in a release built for a drawing sender.
 CADDY_URL = "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz"
 CADDY_TAR = "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb"
@@ -23,14 +23,69 @@ CADDY = "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf"
 # communities. This file in it says which setup the folder belongs to.
 OWNER, OWNER_SCHEMA = "installation-owner.json", "pirate.web2-state-owner/1"
 OWNER_LIMIT = 512
+# This file in an unpacked folder says that setup made it and may remove it.
+MARKER, MARKER_SCHEMA = ".pirate-stage-marker.json", "pirate.stage-marker/1"
+TOOLS_PREFIX, TOOLS_KIND = "tools-", "host-setup-tools"
 # Each of these can replace the Docker client or restart its daemon.
 RUNTIME = ("docker.io", "docker-ce", "docker-ce-cli", "containerd", "containerd.io", "runc")
 BASE_INSPECT = ("{" + ",".join('"%s":{{json .%s}}' % row for row in (
     ("Id", "Id"), ("Os", "Os"), ("Architecture", "Architecture"), ("User", "Config.User"),
     ("Entrypoint", "Config.Entrypoint"), ("Cmd", "Config.Cmd"))) + "}")
+# Nothing else is read, because another container's settings can hold secrets.
+MOUNTS = '{"Id":{{json .Id}},"Name":{{json .Name}},"Mounts":{{json .Mounts}}}'
 
 
-class ReleaseSteps(Record):
+def mark_stage(stage):
+    body = {"schema": MARKER_SCHEMA, "kind": TOOLS_KIND, "directory": stage.name, "owner": os.geteuid(),
+            "pid": os.getpid(), "createdAt": int(time.time())}
+    fd = os.open(stage / MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with open(fd, "wb") as f:
+        os.fchmod(fd, 0o600)
+        f.write(json.dumps(body).encode() + b"\n")
+
+
+def stage_marked(path):
+    """The service account can write in the folder, but only root can make a
+    file that root owns. Anything unexpected means the folder is not ours."""
+    try:
+        folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fd = os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+        with open(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 1024):
+                return False
+            row = json.loads(f.read(1024))
+    except (OSError, ValueError):
+        return False
+    finally:
+        os.close(folder)
+    return (type(row) is dict and set(row) == {"schema", "kind", "directory", "owner", "pid", "createdAt"}
+            and (row["schema"], row["kind"], row["directory"]) == (MARKER_SCHEMA, TOOLS_KIND, path.name)
+            and row["owner"] == os.geteuid() and type(row["pid"]) is int and type(row["createdAt"]) is int)
+
+
+def remove_stage(path):
+    # By descriptor, because the service account could swap a folder for a link.
+    folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for _, _, _, fd in os.fwalk(".", dir_fd=folder):
+            os.chmod(".", 0o700, dir_fd=fd)
+        # The marker goes last, so an interrupted removal can be finished later.
+        for name in sorted(os.listdir(folder), key=lambda name: name == MARKER):
+            if stat.S_ISDIR(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
+                shutil.rmtree(name, dir_fd=folder)
+            else:
+                os.unlink(name, dir_fd=folder)
+    finally:
+        os.close(folder)
+    path.rmdir()
+
+
+class ReleaseSteps(SpaceSteps):
     def shipment(self):
         # Only this program can write here until every digest has matched.
         ship, incoming = self.c["shipment"], self.root / "incoming"
@@ -49,11 +104,7 @@ class ReleaseSteps(Record):
                 shutil.copyfile(source, target)
                 require(sha256(target) == pin, "shipment_digest_mismatch", file=name)
             return target
-        index = json.loads(take("shipment.json", ship["sha256"]).read_bytes())
-        require(index.get("schema") == "pirate.web2-release-shipment/1" and set(index["files"]) == FILES, "shipment_kind_unsupported")
-        total = sum(row["size"] for row in index["files"].values())
-        # Inbox, stored image, unpacked tools and installed release, then 2 GB.
-        require(shutil.disk_usage(self.root).free > 3 * total + 2 * 1024 ** 3, "disk_space_insufficient")
+        index = shipment_index(take("shipment.json", ship["sha256"]).read_bytes())
         for name, row in index["files"].items():
             take(name, row["sha256"], row["size"])
         for name in (*FILES, "shipment.json"):
@@ -75,7 +126,13 @@ class ReleaseSteps(Record):
         return {**json.loads(text), "release": body["root"], "plans": plans}
 
     def tools(self):
-        target = Path(tempfile.mkdtemp(prefix="tools-", dir=self.root))
+        # This step runs only while no finished tools folder is recorded, and
+        # with the setup lock, so a marked folder here is an interrupted one.
+        for name in sorted(os.listdir(self.root)):
+            if name.startswith(TOOLS_PREFIX) and stage_marked(self.root / name):
+                remove_stage(self.root / name)
+        target = Path(tempfile.mkdtemp(prefix=TOOLS_PREFIX, dir=self.root))
+        mark_stage(target)
         self.h.own(target)
         self.h.run(["/usr/bin/tar", "--no-same-owner", "-xf", str(self.inbox / "release-primary.tar"), "-C", str(target),
                     "release/source", "release/toolchain", "release/migration-plan.json"], user=True)
@@ -187,7 +244,9 @@ class ReleaseSteps(Record):
             shutil.copyfileobj(f, out)
 
     def clear(self):
-        # A separate step, so an interrupted folder step can continue.
+        # A separate step, so an interrupted folder step can continue. First the
+        # containers: a running one also holds ports, which would hide its name.
+        self.writers()
         require(not os.path.lexists(self.state) or not any(self.state.iterdir()), "state_directory_not_empty", path=str(self.state))
         require(not os.path.lexists(self.release), "release_already_installed", path=str(self.release))
         for port in (80, 443, *self.c["ports"].values()):
@@ -196,6 +255,30 @@ class ReleaseSteps(Record):
         require("hnsHostname" not in self.c or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
         require(Path(self.done["verify"]["plans"]) == self.state / "plans", "release_plan_directory_unsupported")
         return True
+
+    def writers(self):
+        """Installation refuses any other container, running or stopped, that can
+        write to these folders. Name it now, before anyone approves anything. This
+        installation's own container does not exist until the owner installs."""
+        ids = self.docker("container", "ls", "--all", "--quiet", "--no-trunc")[1].split()
+        if not ids:
+            return
+        roots = [str(path) for path in (self.state / "data", self.state / "native", self.run_dir)]
+        def writes(mount):
+            # As the controller decides. Only a bind or volume mount reaches host
+            # files. A tmpfs has an empty source. The whole disk covers every root.
+            path = mount["Source"]
+            return (mount["RW"] and mount["Type"] in ("bind", "volume") and path != ""
+                    and any(path in ("/", root) or path.startswith(root + "/") or root.startswith(path + "/") for root in roots))
+        found = []
+        for line in self.docker("inspect", "--type", "container", "--format", MOUNTS, *ids)[1].splitlines():
+            row = json.loads(line)
+            paths = sorted({mount["Source"] for mount in row["Mounts"] or [] if writes(mount)})
+            if paths:
+                found.append({"name": row["Name"].removeprefix("/"), "id": row["Id"], "paths": paths})
+        require(not found, "unregistered_state_writer", containers=found,
+                remedy="These containers can write to this community's storage. Find out what each one belongs to. If it is no longer "
+                       "needed, stop and remove it with docker stop and docker rm, then run setup again. Setup removes none of them.")
 
     def state_owner(self):
         """The installation that the state folder names, or None without a marker."""

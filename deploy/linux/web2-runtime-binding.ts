@@ -1162,6 +1162,17 @@ export async function createWeb2RuntimeBinder(
     bootstrap: captured.bootstrap,
     trust: captured.trust,
     lease,
+    async stateWriterConflicts() {
+      live();
+      await lease.assertHeld();
+      const controller = await createLocalController(policy.target, lease);
+      try {
+        // Shorter than the browser's own limit for the check before approval.
+        return await controller.inspectStateWriterConflicts(AbortSignal.timeout(15_000));
+      } finally {
+        await controller.dispose();
+      }
+    },
     async checkReselection(
       draft: LinuxWeb2Draft,
       prior: LinuxWeb2PlanSummary,

@@ -917,8 +917,8 @@ JS
     "funder": "<address>",
     "registrarRevision": "9",
     "noticeSha256": "<0x and SHA-256 of notice>",
-    "inviteMaxSeconds": 3600,
-    "challengeSeconds": 2700,
+    "inviteMaxSeconds": 2592000,
+    "challengeSeconds": 2592000,
     "maxSafeBlockAgeSeconds": 600,
     "broadcastRetrySeconds": 30,
     "maxBroadcastAttempts": 1,
@@ -954,7 +954,7 @@ JS
 }
 ```
 
-The policy must be the one that the registration service was created with. `policy.maxSafeBlockAgeSeconds` is a number and `deployment.freshness.maxSafeBlockAgeSeconds` is the same value as a string. If they differ, the preflight refuses with `REFUSE_MAX_SAFE_BLOCK_AGE_MISMATCH`. The example leaves 45 minutes from Connect wallet to the end of the owner’s first two approvals. The `fresh-staging` profile fixes several of these values, listed in [Create the registration service](BARE-SERVER-GUIDE.md#registration-service).
+The policy must be the one that the registration service was created with. `policy.maxSafeBlockAgeSeconds` is a number and `deployment.freshness.maxSafeBlockAgeSeconds` is the same value as a string. If they differ, the preflight refuses with `REFUSE_MAX_SAFE_BLOCK_AGE_MISMATCH`. The example leaves 30 days from Connect wallet to the end of the owner’s first two approvals. `challengeSeconds` also limits how old a hosted name proof may be. The `fresh-staging` profile fixes several of these values, listed in [Create the registration service](BARE-SERVER-GUIDE.md#registration-service).
 The fields of the policy are explained under [Values for the enrollment policy](#values-for-the-enrollment-policy).
 
 The recognition profile has `schema` (`pirate.recognition-profile/1`), `namespace`, `origin`, `signer`, `providerBindingSha256` and `sha256`. `namespace` is a new random 32-byte value. `providerBindingSha256` is the canonical digest of the catalog binding. `sha256` is the canonical digest of the profile without that field. The catalog binding has `schema` (`pirate.managed-recognition-binding/1`), `namespace`, `catalogOrigin`, `bucketId`, `projectId`, `identifyHost`, `accessKeySha256` and `associationEvidenceSha256`. `associationEvidenceSha256` is explained under [Journal values and evidence digests](BARE-SERVER-GUIDE.md#journal-values-and-catalog-evidence). `accessKeySha256` is `hashJson({ accessKey: ACRCLOUD_ACCESS_KEY })`, not the plain SHA-256 of the key. Calculate it and check all three digests as shown in [Check the recognition binding before signing](#check-the-recognition-binding-before-signing).
@@ -1148,7 +1148,7 @@ TEMP_ARGS=(--temp-agent-socket "$TEMP_SOCKET" --temp-agent-pid "$TEMP_PID" --tem
 
 ### Check again with the Wizard
 
-Run this after the owner has saved both provider keys and before Connect wallet. Add `wizard.origin` to `PREFLIGHT`. The check needs the owner’s Wizard cookie, which controls the Wizard for up to seven days, so treat it like the pairing code. On the owner’s computer, open the browser’s developer tools on the Wizard tab, find the cookie `pirate_operator_session` for `127.0.0.1` and copy its value. Then run this there, with the same `SSH_DESTINATION` as the tunnel, and paste the value when it waits. Nothing is shown.
+Run this after the owner has saved both provider keys and before Connect wallet. Add `wizard.origin` to `PREFLIGHT`. The check needs the owner’s Wizard cookie, which controls the Wizard for up to 30 days, so treat it like the pairing code. On the owner’s computer, open the browser’s developer tools on the Wizard tab, find the cookie `pirate_operator_session` for `127.0.0.1` and copy its value. Then run this there, with the same `SSH_DESTINATION` as the tunnel, and paste the value when it waits. Nothing is shown.
 
 ```sh
 read -rs COOKIE
@@ -1335,7 +1335,7 @@ Do not open the setup ports, the application port or Docker.
 
 The attended service must not depend on anyone’s terminal. Run it as a detached unit, as below. Do not use `systemd-run --pty` or `systemd-run --pipe`, including the `--pty` example in [`deploy/linux/README-web2-host-provision.md`](../deploy/linux/README-web2-host-provision.md). With either one, a dropped SSH connection can end the session. The service now treats `SIGHUP` as a normal stop and releases its lease, but the owner’s session is lost all the same.
 
-Before you start it, have the owner online with a terminal open and the SSH command ready. The code’s 30 minutes begin when the setup page starts, not when the owner receives the code.
+The owner needs a terminal and the SSH command. The code’s 24 hours begin when the setup page starts, not when the owner receives the code.
 
 The administrator runs this, in the administrator’s own shell with [the shared values](#save-the-values-both-accounts-use) loaded. The service account does not run it and needs no `sudo`. `sudo` may ask for the administrator’s password, and then starts the service as the service account. `SIGNED_HOME` must be the same home path as for the permanent service. Only one controller can run at a time.
 
@@ -1353,6 +1353,7 @@ sudo systemd-run --service-type=exec \
   --property=AmbientCapabilities=CAP_NET_BIND_SERVICE \
   --property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
   --setenv=HOME="$SIGNED_HOME" --setenv=PATH=/usr/bin:/bin \
+  --setenv=PIRATE_WEB2_ATTENDED=1 \
   "$NODE" --import "$LOADER" "$LINUX/web2-service-boot.ts" \
   "$SERVICE_DIR/web2-local-installation.json"
 ```
@@ -1377,7 +1378,7 @@ On `code_ready`, show the file. It has a forwarding command, a line “Then open
 sudo cat "$SESSION_OUT/stdout"
 ```
 
-Give the owner only the code and the port, by phone or in a private message to them alone. The code works once, for 30 minutes, and only through the SSH tunnel. Do not send the file or put the code in a group chat, a ticket or a log.
+Give the owner only the code and the port, by phone or in a private message to them alone. The code works once, for 24 hours, and only through the SSH tunnel. Do not send the file or put the code in a group chat, a ticket or a log.
 
 If it printed `attended_not_running`, or nothing after two minutes, the file will not help. The reason is in the journal.
 
@@ -1423,7 +1424,7 @@ case "$SESSION_OUT" in "$PRIVATE_DIR"/attended.??????) sudo rm -r -- "$SESSION_O
 
 ### Get a fresh code before pairing
 
-This unit has no terminal, so it cannot accept `pair`, although the page “Pairing code required” also mentions it. The service adds a new code as the last line of the output file when the old one’s 30 minutes are over, also after ten wrong tries. The output file must stay in place with mode `0600`, or no new code is written. If you cannot wait, a clean stop and a new start also give a new code. Use this section only while the check above shows `0` files. Nothing is installed or on the chain at that point, so a clean restart loses nothing. The checks in [Stop the attended session](#stop-the-attended-session) are for the end of setup and do not apply here.
+This unit has no terminal, so it cannot accept `pair`, although the page “Pairing code required” also mentions it. The service adds a new code as the last line of the output file when the old one’s 24 hours are over, or 30 minutes after ten wrong tries. The output file must stay in place with mode `0600`, or no new code is written. If you cannot wait, a clean stop and a new start also give a new code. Use this section only while the check above shows `0` files. Nothing is installed or on the chain at that point, so a clean restart loses nothing. The checks in [Stop the attended session](#stop-the-attended-session) are for the end of setup and do not apply here.
 
 First stop it and wait.
 

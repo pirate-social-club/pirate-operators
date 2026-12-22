@@ -41,6 +41,7 @@ class Machine(m.Host):
     def identity(self): return {}
     def port_free(self, port): return True
     def root(self, argv, **options):
+        if argv[0] == self.docker: return 0, ""  # No containers.
         if fail == "tmpfiles": raise m.Stop("injected_failure")
         return 0, "ActiveState=inactive\\n" if "show" in argv else "inactive\\n"
 def work(name, value):
@@ -49,6 +50,7 @@ def work(name, value):
         return value
     return action
 class Invented(m.Setup):
+    def space(self): pass  # The invented shipment has no sizes.
     def compose(self): return {}
     def recognition(self): pass
     def preflight(self): pass

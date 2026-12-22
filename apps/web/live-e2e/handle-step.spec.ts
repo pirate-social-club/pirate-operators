@@ -210,7 +210,7 @@ test("a song posted before the claim sync initially shows the fallback label and
   expect(state.profileMutations).toHaveLength(1);
 });
 
-const slowConfirm = "Still confirming your handle on testnet…";
+const slowConfirm = "Still confirming your handle…";
 const couldNotGet = "Couldn't get it right now. Try later from your profile.";
 
 /** Claims the suggested handle in a service whose chain has not settled it yet. */

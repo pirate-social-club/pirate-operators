@@ -24,6 +24,7 @@ import {
 } from "../packages/community/owner-policy.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { validatePost } from "../packages/community/post-manifest.ts";
+import { DanceStore } from "../packages/dance/store.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { DANCE_HOST_INPUTS_SCHEMA_PROPOSAL } from "../services/dance-account-facts-store.ts";
 import type { DanceSelectedSong } from "../services/dance-selected-catalogue.ts";
@@ -391,22 +392,77 @@ test("lagging chain_scan_state cursor refreshes via publicSongs when empty block
   assert.equal(cursor?.next_block, "104");
   assert.equal(cursor?.checkpoint_hash, f.hashForBlock(103n));
 
-  // Verify the returned SQL fence evaluates true against the refreshed cursor
-  // and fails closed if chain_scan_state or a newer revision changes before commit.
-  const okRow = f.db.sqlite
-    .prepare(`SELECT CASE WHEN ${pub.fence.sql} THEN 1 ELSE 0 END AS ok`)
-    .get(...pub.fence.values) as { ok: number };
-  assert.equal(okRow.ok, 1);
+  await new DanceStore(f.db.asD1()).assert([pub.fence]);
+});
 
+test("a publication fence survives forward index progress and refuses every other index change", async (t) => {
+  const f = await makeMovingHeadFixture({ latestBlock: 104n });
+  t.after(() => f.close());
+  const store = new DanceStore(f.db.asD1());
+  const { fence } = await f.resources.publication(f.songKey, f.selected);
+  assert.equal(f.readCursor()?.next_block, "104");
+  const refuses = (label: string) =>
+    assert.rejects(
+      store.assert([fence]),
+      { code: "dance_fence_changed", status: 409 },
+      label,
+    );
+
+  // The real indexer moves the cursor. 1001 sorts before 104 as text.
+  for (const latestBlock of [105n, 1001n, 1002n]) {
+    f.state.latestBlock = latestBlock;
+    await publicSongs(f.db.asD1(), f.config, f.reads);
+    assert.equal(f.readCursor()?.next_block, latestBlock.toString());
+    await store.assert([fence]);
+  }
+
+  const setCursor = (next: string, hash: string | null) =>
+    f.db.sqlite
+      .prepare("UPDATE chain_scan_state SET next_block=?,checkpoint_hash=?")
+      .run(next, hash);
+  // 99 sorts after 104 as text.
+  for (const [label, next, hash] of [
+    ["behind", "103", f.hashForBlock(102n)],
+    ["far behind", "99", f.hashForBlock(98n)],
+    ["same height, another checkpoint", "104", dh(997)],
+    ["same height, no checkpoint", "104", null],
+    ["ahead, no checkpoint", "105", null],
+    ["ahead, empty checkpoint", "105", ""],
+    ["malformed", "105x", f.hashForBlock(104n)],
+    ["empty", "", f.hashForBlock(104n)],
+  ] as const) {
+    setCursor(next, hash);
+    await refuses(label);
+  }
+  setCursor("105", f.hashForBlock(104n));
+  await store.assert([fence]);
+
+  // Index progress never hides a change to the post itself.
+  f.db.sqlite.prepare("UPDATE public_post_revisions SET quarantined=1").run();
+  await refuses("quarantined");
+  f.db.sqlite.prepare("UPDATE public_post_revisions SET quarantined=0").run();
+  f.db.sqlite
+    .prepare("UPDATE public_post_revisions SET block_hash=?")
+    .run(dh(996));
+  await refuses("changed provenance");
+  f.db.sqlite
+    .prepare("UPDATE public_post_revisions SET block_hash=?")
+    .run(f.hashForBlock(100n));
+  await store.assert([fence]);
   f.db.sqlite
     .prepare(
-      "UPDATE chain_scan_state SET next_block='105', checkpoint_hash=? WHERE chain_id=6343 AND contract_address=?",
+      `INSERT INTO public_post_revisions
+       SELECT community_id,post_id,2,author_id,configuration_revision,manifest_uri,
+         manifest_sha256,manifest_json,'104',block_hash,transaction_hash,log_index,0
+       FROM public_post_revisions`,
     )
-    .run(f.hashForBlock(104n), f.config.postsContract);
-  const movedRow = f.db.sqlite
-    .prepare(`SELECT CASE WHEN ${pub.fence.sql} THEN 1 ELSE 0 END AS ok`)
-    .get(...pub.fence.values) as { ok: number };
-  assert.equal(movedRow.ok, 0, "SQL fence must reject cursor drift before commit");
+    .run();
+  await refuses("newer revision");
+  f.db.sqlite.prepare("DELETE FROM public_post_revisions WHERE revision=2").run();
+  await store.assert([fence]);
+
+  f.db.sqlite.prepare("DELETE FROM chain_scan_state").run();
+  await refuses("missing cursor");
 });
 
 test("absent chain_scan_state cursor initializes via publicSongs using registrationBlock anchor", async (t) => {

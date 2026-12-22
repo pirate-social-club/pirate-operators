@@ -2828,6 +2828,18 @@ export class DancePrivateReviewService {
     if (input.songKey) {
       songFilter = bytes32(input.songKey);
     }
+    // Dance has not started here, so there is nothing to list. A saved policy
+    // that differs from this one is still refused below.
+    const started = await input.db
+      .prepare("SELECT 1 AS started FROM dance_host_context WHERE community_id=?")
+      .bind(communityId)
+      .first();
+    if (!started)
+      return {
+        version: "pirate.dance-public-verdicts/1",
+        communityId,
+        items: [],
+      };
     const rows = await input.db
       .prepare(
         `SELECT r.review_id, c.capture_json, i.preimage_json,

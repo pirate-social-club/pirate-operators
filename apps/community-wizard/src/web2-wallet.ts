@@ -14,7 +14,8 @@ interface Moss {
     debug: false;
     handshakeTimeoutMs: 45000;
   }): Promise<unknown>;
-  connect(): Promise<{ address?: string; network?: string }>;
+  connect(): Promise<{ status?: string; address?: string; network?: string }>;
+  disconnect?(): Promise<{ status: string }>;
   signData(request: {
     data: unknown;
   }): Promise<{
@@ -37,7 +38,7 @@ export function createWeb2Wallet(
   load: () => Promise<Moss> = async () =>
     (await import("@megaeth-labs/wallet-sdk")).mega as unknown as Moss,
 ): Web2Wallet {
-  async function connect() {
+  async function open() {
     const mega = await load();
     await mega.initialise({
       network: "testnet",
@@ -45,7 +46,12 @@ export function createWeb2Wallet(
       debug: false,
       handshakeTimeoutMs: 45000,
     });
+    return mega;
+  }
+  async function connect(ready?: Moss) {
+    const mega = ready ?? (await open());
     const account = await mega.connect();
+    insist(account.status !== "cancelled", "web2_wallet_connection_cancelled", 409);
     insist(
       account.network === "testnet" &&
         account.address &&
@@ -62,6 +68,14 @@ export function createWeb2Wallet(
   return {
     async connect() {
       const { address, network } = await connect();
+      return { address, network };
+    },
+    async connectAnother() {
+      const mega = await open();
+      insist(mega.disconnect, "web2_wallet_disconnect_failed", 409);
+      const ended = await mega.disconnect();
+      insist(ended.status === "disconnected", "web2_wallet_disconnect_failed", 409);
+      const { address, network } = await connect(mega);
       return { address, network };
     },
     async signTypedData(request) {

@@ -18,7 +18,7 @@ export function rewardWalletIdentity(view: RewardWalletView) {
     !/^0x[0-9a-fA-F]{40}$/.test(view.token) ||
     BigInt(view.token) === 0n
   )
-    throw Error("This wallet is available on testnet only.");
+    throw Error("This wallet is available on the test network only.");
   return (
     String(view.chainId) +
     ":" +

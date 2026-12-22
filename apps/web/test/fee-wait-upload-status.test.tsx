@@ -100,9 +100,9 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
     const pendingStatusCleared = root.querySelector('[data-surface="pending"] [role="status"]');
     const pendingBarCleared = root.querySelector('[data-surface="pending"] [role="progressbar"]');
     const postedHeadingCleared = root.querySelector('[data-surface="posted"] h3');
-    expect(pendingStatusCleared?.textContent).toBe("Processing your song.");
-    expect(pendingBarCleared?.getAttribute("aria-valuetext")).toBe("Processing your song");
-    expect(postedHeadingCleared?.textContent).toBe("Processing your song");
+    expect(pendingStatusCleared?.textContent).toBe("Publishing your song.");
+    expect(pendingBarCleared?.getAttribute("aria-valuetext")).toBe("Publishing your song");
+    expect(postedHeadingCleared?.textContent).toBe("Publishing your song");
   });
 
   const shows = (status: string, ariaValue: string, heading: string) =>
@@ -129,7 +129,7 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
   await shows(funds, funds, funds);
 
   setItem(normalProcessingItem);
-  await shows("Processing your song.", "Processing your song", "Processing your song");
+  await shows("Publishing your song.", "Publishing your song", "Publishing your song");
 
   // Both audio refusals name their reason on both surfaces and offer no retry.
   for (const [reasonCode, reason] of [

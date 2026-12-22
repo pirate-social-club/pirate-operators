@@ -195,6 +195,8 @@ async function composed(t: TestContext, features: HostFacts["features"]) {
 test("every feature composes into files that pass the stock policy checks and contain no secret", async t => {
   const { base, compose, services, identities } = await composed(t, ["study", "karaoke", "dance", "live", "rewards"]);
   const files = await compose();
+  // The Wizard refuses any wallet other than this one.
+  assert.equal(files.provision.wizard.controller, services.controller);
   const policy = files.provision.bindingPolicyBody, all = JSON.stringify(files);
   for (const directory of ["state/inputs", "keys/roles"]) for (const name of await readdir(join(base, directory))) {
     if (name.endsWith(".crt")) continue;

@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { hash } from "../deploy/linux/backend-state.ts";
+import { plantForeignStages, STAGE_MARKER } from "./fixtures/stage-leftovers.ts";
+import { restoreWritable } from "./fixtures/web2-upgrade-installation.ts";
+
+const run = promisify(execFile);
+const program = join(import.meta.dirname, "../deploy/linux/web2-host-setup-cli.py");
+const GIB = 1024 ** 3;
+
+/** The real program up to its first change, the service account. Only the
+ * filesystems are invented: each folder has a device and free bytes. */
+const DRIVER = `
+import importlib.util, json, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+base, way, given = Path(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4])
+class Machine(m.Host):
+    setup, keys, library, runtime = base / "s", base / "k", base / "lib", base / "run"
+    docker, docker_data, containerd_data = str(base / "no-docker"), str(base / "docker"), str(base / "containerd")
+    def check(self): pass
+    def own(self, path): pass
+    def identity(self): return {}
+    def account(self, name, home): raise m.Stop("reached_first_change")
+    def space(self, path):
+        real = super().space(path)
+        assert real[0] == os.stat(base).st_dev and real[1] > 0  # No folder exists yet.
+        return tuple(given[next(k for k in ("s", "k", "lib", "release", "state", "docker", "containerd") if Path(path).is_relative_to(base / k))])
+choices = {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], "drawingSender": False, "serviceUser": "pirate", "ports": {},
+    "shipment": {"directory": str(base / "shipment"), "sha256": sys.argv[5]}}
+if way == "tools":
+    setup = m.Setup(Machine(), choices)
+    try: print(json.dumps({"tools": setup.tools()}))
+    except m.Stop as stop: print(json.dumps(stop.report))
+    sys.exit()
+m.load_choices = lambda path: choices
+sys.exit(m.main(["choices"], Machine()))
+`;
+
+async function host(t: TestContext) {
+  const base = await mkdtemp(join(tmpdir(), "space-")), shipment = join(base, "shipment");
+  t.after(async () => {
+    await restoreWritable(base);
+    await rm(base, { recursive: true, force: true });
+  });
+  await mkdir(shipment);
+  const put = async (name: string, value: object) => {
+    const text = JSON.stringify(value);
+    await writeFile(join(shipment, name), text);
+    return { size: text.length, sha256: hash(text) };
+  };
+  // Only the three small files are read here. The large ones are named by size.
+  const large = (size: number) => ({ size, sha256: "0".repeat(64) });
+  const { sha256 } = await put("shipment.json", { schema: "pirate.web2-release-shipment/1", files: {
+    "release-primary.tar": large(GIB), "image.tar": large(2 * GIB), "web2-release-shipment-cli.py": large(1),
+    "bootstrap-body.json": await put("bootstrap-body.json", { root: join(base, "release/gen1") }),
+    "release-build-manifest.json": await put("release-build-manifest.json", { oci: { planDirectory: join(base, "state/plans") } }),
+  } });
+  const start = async (way: string, space: object) => {
+    const done = await run("/usr/bin/python3", ["-I", "-B", "-c", DRIVER, program, base, way, JSON.stringify(space), sha256])
+      .then(o => ({ ...o, code: 0 }), (e: { stdout: string; stderr: string; code: number }) => e);
+    const rows = done.stdout.trim().split("\n").filter(Boolean).map(row => JSON.parse(row));
+    return { rows, space: rows.flatMap(row => row.space ?? []) as string[], error: done.stderr ? JSON.parse(done.stderr) : undefined };
+  };
+  return { base, start };
+}
+const passed = { error: "reached_first_change" };
+const remedy = "Free or add space on each filesystem listed, then run the same command again. This run started no step.";
+
+// Ways this check can fail:
+// 1. It runs after something has changed, or not at all when setup continues.
+// 2. A filesystem is missed, or folders that share one are each compared alone.
+// 3. The operator cannot see how much is free, needed or missing.
+test("setup prints free and required space for each filesystem and refuses a short one before any change", async t => {
+  const { base, start } = await host(t), at = (...names: string[]) => names.map(name => join(base, name)).join(", ");
+  const site = at("s/a-example"), keys = at("k/a-example"), library = at("lib/a-example");
+  const one = (free: number) => Object.fromEntries(["s", "k", "lib", "release", "state", "docker", "containerd"].map(name => [name, [1, free]]));
+  const all = [site, at("release/gen1", "state"), keys, library, at("docker", "containerd")].join(", ");
+
+  // Shipment 3, tools 1, release 1, image 4 and 2 to spare. The image counts once.
+  const short = await start("main", one(10.5 * GIB));
+  assert.deepEqual(short.space, [all + ": 10.5 GiB free, 11.0 GiB required"]);
+  assert.deepEqual(short.error, { error: "disk_space_insufficient", filesystems: [all + ": 10.5 GiB free, 11.0 GiB required, 512 MiB short"], remedy });
+  assert.deepEqual(await readdir(base), ["shipment"]);
+
+  const apart = { s: [1, 100 * GIB], k: [1, 100 * GIB], lib: [1, 100 * GIB], release: [2, 100 * GIB], state: [3, 100 * GIB],
+    docker: [4, 100 * GIB], containerd: [5, 100 * GIB] };
+  const needs = { s: ["6.0", [site, keys, library].join(", ")], release: ["3.0", at("release/gen1")], state: ["2.0", at("state")],
+    docker: ["6.0", at("docker")], containerd: ["6.0", at("containerd")] } as const;
+  for (const [name, [size, folders]] of Object.entries(needs)) {
+    const refused = await start("main", { ...apart, [name]: [apart[name as keyof typeof apart][0], GIB],
+      ...(name === "s" ? { k: [1, GIB], lib: [1, GIB] } : {}) });
+    assert.equal(refused.space.length, 5);
+    assert.deepEqual(refused.error, { error: "disk_space_insufficient",
+      filesystems: [`${folders}: 1.0 GiB free, ${size} GiB required, ${Number(size) - 1}.0 GiB short`], remedy });
+    assert.deepEqual(await readdir(base), ["shipment"], name);
+  }
+
+  const enough = await start("main", apart);
+  assert.deepEqual(enough.space, Object.values(needs).map(([size, folders]) => `${folders}: 100.0 GiB free, ${size} GiB required`));
+  assert.deepEqual(enough.error, passed);
+  // A setup that continues is checked again, still before its next change.
+  const journal = join(base, "s/a-example/steps.json"), saved = await readFile(journal, "utf8");
+  assert.equal((await start("main", one(GIB))).error.error, "disk_space_insufficient");
+  assert.equal(await readFile(journal, "utf8"), saved);
+  assert.deepEqual((await start("main", one(11.1 * GIB))).error, passed);
+  // Nothing large is left to write once the release is installed.
+  await writeFile(journal, JSON.stringify({ ...JSON.parse(saved), install: true }));
+  const later = await start("main", one(0));
+  assert.deepEqual([later.space, later.error], [[], passed]);
+});
+
+test("the tools step removes a marked folder that an interrupted run left, and no other folder", async t => {
+  const { base, start } = await host(t), site = join(base, "s/a-example"), inbox = join(site, "inbox"), tree = join(base, "tree");
+  await mkdir(inbox, { recursive: true });
+  for (const name of ["source", "toolchain"]) {
+    await mkdir(join(tree, "release", name), { recursive: true });
+    await writeFile(join(tree, "release", name, "file"), name);
+    await chmod(join(tree, "release", name), 0o555); // As in a sealed release.
+  }
+  await writeFile(join(tree, "release/migration-plan.json"), "{}");
+  const pack = (...names: string[]) => run("/usr/bin/tar", ["-cf", join(inbox, "release-primary.tar"), "-C", tree, ...names]);
+
+  // The archive ends early, so tar fails with most of the tools unpacked.
+  await pack("release/source", "release/toolchain");
+  assert.equal((await start("tools", {})).rows[0].error, "command_failed");
+  const [left] = (await readdir(site)).filter(name => name.startsWith("tools-"));
+  assert((await lstat(join(site, left!, "release/source/file"))).isFile());
+  const marker = await lstat(join(site, left!, STAGE_MARKER));
+  assert.deepEqual([marker.isFile(), marker.mode & 0o7777], [true, 0o600]);
+  assert.equal(JSON.parse(await readFile(join(site, left!, STAGE_MARKER), "utf8")).kind, "host-setup-tools");
+  const foreign = plantForeignStages(site, join(base, "outside"), "tools-", "host-setup-tools");
+
+  await pack("release/source", "release/toolchain", "release/migration-plan.json");
+  const { tools } = (await start("tools", {})).rows[0];
+  const made = tools.slice(site.length + 1, -"/release".length);
+  assert.equal(await readFile(join(tools, "migration-plan.json"), "utf8"), "{}");
+  assert.deepEqual((await readdir(site)).sort(), [...foreign.names, "inbox", made].sort());
+  foreign.assertIntact();
+});

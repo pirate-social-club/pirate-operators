@@ -3,9 +3,13 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createInterface } from "node:readline";
 import { hash } from "./backend-state.ts";
 
-export const PAIRING_CODE_TTL_MS = 30 * 60_000;
-export const OPERATOR_SESSION_TTL_MS = 7 * 86_400_000;
+export const PAIRING_CODE_TTL_MS = 24 * 60 * 60_000;
+export const OPERATOR_SESSION_TTL_MS = 30 * 86_400_000;
 export const MAX_PAIRING_ATTEMPTS = 10;
+/** After the last allowed attempt, a new code is due this much later. */
+export const PAIRING_LOCKOUT_MS = 30 * 60_000;
+/** Node fires a timer above 2147483647 ms, about 24.8 days, at once. */
+const LONGEST_TIMER_MS = 86_400_000;
 
 export interface PairedOperatorClock {
   now(): number;
@@ -39,11 +43,11 @@ export function createPairedOperatorSession(
   let pairingGeneration = 1;
   let pairingAttempts = 0;
   let pairingTimer: ReturnType<typeof setTimeout> | undefined;
-  // The end of the latest window. Unlike pairingExpiresAt, it survives
+  // When a new code is due. Unlike pairingExpiresAt, it survives
   // clearPairing, so renewal still works after a request cleared the code.
   let pairingWindowEndsAt: number | null = null;
   // Never reset. sessionState cannot serve here: it becomes "expired" when the
-  // seven-day session ends, and renewal must not start again then.
+  // 30-day session ends, and renewal must not start again then.
   let everPaired = false;
 
   let sessionHash: Buffer | null = null;
@@ -111,11 +115,12 @@ export function createPairedOperatorSession(
   }
 
   function scheduleSessionExpiry(expectedGeneration: number) {
+    if (sessionExpiresAt === null) return;
     sessionTimer = clock.setTimeout(() => {
-      if (!closed && sessionGeneration === expectedGeneration) {
-        clearSession("expired");
-      }
-    }, OPERATOR_SESSION_TTL_MS);
+      if (closed || sessionGeneration !== expectedGeneration) return;
+      syncClock();
+      if (sessionGeneration === expectedGeneration) scheduleSessionExpiry(expectedGeneration);
+    }, Math.min(LONGEST_TIMER_MS, Math.max(1, sessionExpiresAt - clock.now())));
   }
 
   function issuePairing(): ReissuedPairingCode {
@@ -131,7 +136,8 @@ export function createPairedOperatorSession(
 
   function pairingRenewal(): PairingRenewalState {
     if (closed || everPaired) return "finished";
-    // Only time makes a renewal due. Reaching the attempt limit does not.
+    // Only time makes a renewal due. The attempt limit brings that time
+    // forward, but never makes a new code due at once.
     return pairingWindowEndsAt !== null && clock.now() >= pairingWindowEndsAt
       ? "due"
       : "waiting";
@@ -170,6 +176,8 @@ export function createPairedOperatorSession(
           clock.now() < pairingExpiresAt,
         "pairing_denied",
       );
+      if (pairingAttempts === MAX_PAIRING_ATTEMPTS)
+        pairingWindowEndsAt = Math.min(pairingWindowEndsAt!, clock.now() + PAIRING_LOCKOUT_MS);
       return { generation: pairingGeneration };
     },
 
@@ -349,7 +357,7 @@ export function attachInteractivePairingTerminal(
         ({ pairingCode }) => {
           if (detached || options.isStopped()) return;
           options.output.write(
-            `Fresh private pairing code (valid for 30 minutes; previous browser session cleared): ${pairingCode}\n`,
+            `Fresh private pairing code (valid for 24 hours; previous browser session cleared): ${pairingCode}\n`,
           );
         },
         (error) => {

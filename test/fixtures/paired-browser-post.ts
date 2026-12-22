@@ -192,22 +192,13 @@ export async function publishBrowserSong(input: Input) {
     }
     await composer.getByRole("button", { name: "Post", exact: true }).click();
     const link = page.getByRole("link", { name: "View song", exact: true }).first();
-    const resume = button("Check and resume").first();
-    let resumedFromUncertain = 0;
-    const end = Date.now() + 90_000;
+    // The page offers no resume. A paused job has to continue by itself, and the
+    // server's own recovery can take more than a minute to reach it.
+    const end = Date.now() + 180_000;
     while (!(await link.isVisible())) {
       assert.equal(unexpected, 0, "unexpected_community_request");
       assert.equal(uploadFailure, undefined);
       assert.ok(Date.now() < end, "song_did_not_reach_published");
-      if (await resume.isVisible() && await resume.isEnabled()) {
-        assert.ok(resumedFromUncertain < 3, "song_remained_uncertain");
-        await Promise.all([
-          page.waitForResponse((r: Reply) => r.request().method() === "POST" &&
-            r.url().startsWith(origin + "/api/jobs/") && r.url().endsWith("/resume") && r.status() === 200),
-          resume.click(),
-        ]);
-        resumedFromUncertain++;
-      }
       await delay(250);
     }
     const sealed = await once("POST " + path + "/seal", 202).json();
@@ -221,8 +212,8 @@ export async function publishBrowserSong(input: Input) {
     assert.ok(job?.phase === "published" && job.postId === postId && job.submissionId === submissionId);
     assert.equal(await link.getAttribute("href"), "/#song-" + postId);
     assert.equal(unexpected, 0, "unexpected_community_request");
-    console.log(JSON.stringify({ event: "paired-browser-song-uploaded", postId, stems: 2, resumedFromUncertain }));
-    return { postId: postId as Hex, resumedFromUncertain };
+    console.log(JSON.stringify({ event: "paired-browser-song-uploaded", postId, stems: 2 }));
+    return { postId: postId as Hex };
   } finally {
     await browser.close();
   }

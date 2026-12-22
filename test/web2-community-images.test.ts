@@ -87,7 +87,7 @@ test("installed Web2 community exposes only the images approved for this draft",
     },
   });
   const send = (action: string, body: object) => setup.send(action, { revision: setup.snapshot().revision, ...body });
-  await send("identity-save", { name: selected.name, images: { publish: true, avatar: jpeg, cover: jpeg } });
+  await send("identity-save", { name: selected.name, images: { avatar: jpeg, cover: jpeg } });
   await send("dns-select", { name: "Earlier name", hostname: new URL(selected.origin).hostname });
   txt = dns.snapshot().challenge!.value;
   await send("dns-check", {});
@@ -103,11 +103,11 @@ test("installed Web2 community exposes only the images approved for this draft",
   await send("authorize", { signature: "0x01" });
   const reopened = await createWeb2Journal(directory, policy, inputs.hostInstallationId, clock);
   const draft = reopened.enrollmentDraft();
-  assert.deepEqual(draft.images, { publish: true, avatar: jpeg, cover: jpeg });
+  assert.deepEqual(draft.images, { avatar: jpeg, cover: jpeg });
   const deployment = draft.deployment;
   const plan = parsePlan(reopened.journal.plan);
-  assert.throws(() => linuxWeb2DraftFrom({ ...draft, images: { avatar: jpeg } }));
-  assert.throws(() => linuxWeb2DraftFrom({ ...draft, images: { publish: true, avatar: "https://other.example" } }));
+  assert.throws(() => linuxWeb2DraftFrom({ ...draft, images: { publish: false, avatar: jpeg } }));
+  assert.throws(() => linuxWeb2DraftFrom({ ...draft, images: { avatar: "https://other.example" } }));
   const runtime = await communityRuntime();
   t.after(() => runtime.dispose());
   await runtime.db
@@ -132,7 +132,7 @@ test("installed Web2 community exposes only the images approved for this draft",
     plan.config,
   );
   const { images: approved, ...withoutImages } = draft;
-  for (const images of [undefined, { publish: true, avatar: jpeg }, { publish: true, cover: jpeg }, approved]) {
+  for (const images of [undefined, { publish: true, avatar: jpeg }, { cover: jpeg }, approved]) {
     const owned = linuxWeb2DraftFrom({ ...withoutImages, ...(images && { images }) });
     const record = sign({
       schema: "pirate.linux-web2-install-plan/1",

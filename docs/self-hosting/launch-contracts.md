@@ -47,7 +47,7 @@ If the code stays after the safe block has passed Learning's block, run `verify`
 | `confirmation` | Optional, for Learning only. The one accepted value is `included` |
 | `rpcUrl` | HTTPS address with no path or `/rpc`. It is printed, so a login or query is refused |
 | `maxSafeAgeSeconds` | Highest age of the checked head, up to 900 |
-| `approvalWindowSeconds` | Life of one prepared operation, from 60 to 900. Both the review and the send must fit in it |
+| `approvalWindowSeconds` | Life of one prepared operation, from 60 to 2592000 (30 days). Both the review and the send must fit in it. The nonce, balances and chain age are read again at the send |
 | `walletBalanceCapWei` | Highest balance the deployer may hold during this step |
 | `gas`, `maxFeePerGasWei`, `maxPriorityFeePerGasWei` | Exact limits in the signed transaction |
 | `dataFeeReserveWei` | Highest accepted quote for the data and operator fees |
