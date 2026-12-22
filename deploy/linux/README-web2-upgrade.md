@@ -66,6 +66,20 @@ payment can still be found by the successor.
 database archive would forget purchases that remain spent on chain. Once the
 successor has started, recovery is forward only.
 
+### Upgrading an installation with Rewards
+
+The upgrade reads the prize payments before it stops the writer and again after
+the stop, before the backup, from the same kind of private copy as above.
+
+| Refusal | What to do |
+| --- | --- |
+| `web2_upgrade_old_reward_payment_in_flight` | A payment for the earlier wallet call was opened in the wallet and is not settled. Settle it to “confirmed” or “cancelled” on the installed release first. If the wallet refuses that call, stop and call the reviewer. Do not edit rows or pay by hand. |
+| `web2_upgrade_reward_payment_state_unavailable` | The payments could not be read reliably. Retry, then investigate. |
+
+A prepared payment that was never opened does not block the upgrade. Cancel it
+afterwards with “Cancel prepared payment” and prepare it again. PayOnce payments
+never block. After a refusal that follows the stop, run `--action rollback`.
+
 ### Scheduler recovery
 
 An [approved change from 300 to 60 seconds](README-web2-upgrade-prepare.md#shortening-the-installed-scheduler-interval)

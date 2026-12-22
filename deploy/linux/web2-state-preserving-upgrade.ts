@@ -97,6 +97,7 @@ import {
   verifyWeb2LiveSecretCustody, type Web2LiveOptIn,
 } from "./web2-live-release.ts";
 import { requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import {
   ensureWeb2PirateNamesSigningKey,
@@ -4053,6 +4054,7 @@ async function runWeb2StatePreservingUpgrade(
     await verifyWeb2LiveSecretCustody(successorGraph);
     // Refuse while the writer still runs, so a capture is never cut off here.
     await requireSettledPaidLive(priorPolicy, now());
+    await requireNoOldRewardPayment(priorPolicy);
     await verifyWeb2PirateNamesSecretCustody(
       successorGraph,
       originalPlan.draft.enrollment.communityId,
@@ -4118,6 +4120,7 @@ async function runWeb2StatePreservingUpgrade(
     // Work may have begun between the first check and the stop barrier. Nothing
     // has been retired yet, so the ordinary rollback restarts this generation.
     await requireSettledPaidLive(priorPolicy, now());
+    await requireNoOldRewardPayment(priorPolicy);
     if (journal.phase !== "backing_up") {
       await advance("backing_up", upgradeDigest);
     }
