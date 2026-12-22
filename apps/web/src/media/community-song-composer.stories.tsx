@@ -273,7 +273,7 @@ export const CouldNotProcess: Story = {
   render: () => <HostPreview prepare={(server) => { server.state.phase = "failed"; }} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await expect(await canvas.findByRole("heading", { name: "Couldn’t process this song" })).toBeVisible();
+    await expect(await canvas.findByRole("heading", { name: "Couldn’t publish this song" })).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Start again" })).toBeVisible();
   },
 };

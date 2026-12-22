@@ -414,13 +414,30 @@ describe("what the form says and offers", () => {
     expect(server.publishes()).toBe(1);
   });
 
+  test("offers another song only once the feed shows this one", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill("Slow to show");
+    server.state.phase = "published";
+    server.state.inFeed = false;
+    await page.tap("Post");
+    await until(() => page.posted(), "the posted song");
+    expect(page.text()).toContain("Publishing your song");
+    expect(page.button("Post another song")).toBeUndefined();
+    // Coming back online reads again at once; nobody has to wait for the timer.
+    server.state.inFeed = true;
+    window.dispatchEvent(new Event("online"));
+    await until(() => page.button("Post another song"), "the offer of another song");
+    expect(server.publishes()).toBe(1);
+  });
+
   test("a song that could not be processed can be started again with its words", async () => {
     const { server, open } = setup();
     const page = open();
     await page.fill("Would not process");
     server.state.phase = "failed";
     await page.tap("Post");
-    await until(() => page.text().includes("Couldn’t process this song"), "the failure screen");
+    await until(() => page.text().includes("Couldn’t publish this song"), "the failure screen");
     await page.tap("Start again");
     await until(() => page.title() === "Would not process", "the form again");
   });

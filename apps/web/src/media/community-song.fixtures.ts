@@ -69,6 +69,9 @@ export function browser() {
 export type Step = "reserve" | "audio" | "instrumental" | "vocals" | "seal" | "job" | "list" | "item" | "cover" | "stem";
 type Fault = "drop" | "lose" | number | { error: string };
 
+const community = "0x" + "11".repeat(32);
+const author = "0x" + "22".repeat(20);
+
 export function service() {
   interface Upload {
     submissionId: string;
@@ -87,7 +90,7 @@ export function service() {
   const requests: string[] = [];
   const faults = new Map<Step, Fault[]>();
   const holds = new Map<Step, Promise<void>>();
-  const state = { phase: "admission", hideJob: false };
+  const state = { phase: "admission", hideJob: false, inFeed: true };
   const step = (method: string, path: string): Step | null => {
     if (path === "/api/uploads") return method === "POST" ? "reserve" : "list";
     if (path.endsWith("/audio")) return "audio";
@@ -142,6 +145,24 @@ export function service() {
         phase: state.phase,
         errorCode: null,
         resumable: state.phase === "uncertain",
+      });
+    }
+    // A published song reaches the feed, which is what makes it read as posted.
+    const shown = () => (state.phase === "published" && state.inFeed ? uploads.filter((row) => row.jobId) : []);
+    const transactionHash = "0x" + "33".repeat(32);
+    if (path === "/api/feed")
+      return Response.json({
+        schema: "pirate.community-feed/1",
+        communityId: community,
+        posts: shown().map((row) => ({ manifest: { postId: row.postId, authorId: author }, transactionHash })),
+      });
+    if (path.startsWith("/api/public/posts/")) {
+      const row = shown().find((entry) => path === `/api/public/posts/${entry.postId}/proof`);
+      if (!row) return Response.json({ error: "not_found" }, { status: 404 });
+      return Response.json({
+        schema: "pirate.community-publication-proof/1",
+        post: { communityId: community, postId: row.postId, authorId: author },
+        transactionHash,
       });
     }
     const [, , , submissionId, kind, slot] = path.split("/");
@@ -270,9 +291,7 @@ export function service() {
   };
 }
 
-const community = "0x" + "11".repeat(32);
 export function hostContext(csrf = "csrf-1"): CommunityHostContext {
-  const author = "0x" + "22".repeat(20);
   return {
     community: { id: community, name: "Fixture", origin: "https://fixture.invalid" },
     language: "en",
