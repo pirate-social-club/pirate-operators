@@ -15,6 +15,7 @@ import {
 } from "mediabunny";
 
 import { GUIDED_TAKE_MAX_DURATION_SECONDS } from "./clip-duration.ts";
+import { acquireScreenWakeLock } from "../../../wake-lock.ts";
 import {
   cameraFailure,
   createCaptureFailureBoundary,
@@ -427,7 +428,9 @@ export async function startOriginalVideoCapture(
   };
   const tracks = stream.getTracks();
   const orientation = globalThis.screen?.orientation;
+  const wakeLock = acquireScreenWakeLock();
   const release = () => {
+    wakeLock.release();
     clearInterval(timer);
     orientation?.removeEventListener("change", rotated);
     portraitTrack?.track.removeEventListener("ended", trackEnded);

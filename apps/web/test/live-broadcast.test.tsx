@@ -943,3 +943,28 @@ test("endBroadcast returning endReason grace_expired closes the camera with the 
   expect(ui.host.querySelector("[data-live-ended]")).toBeNull();
   expect(ui.host.textContent).toContain("This camera is no longer broadcasting");
 });
+
+test("broadcasting holds a screen wake lock and releases it when the stream ends", async () => {
+  const release = vi.fn(async () => {});
+  const request = vi.fn(async () => ({
+    released: false,
+    release,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  Object.defineProperty(navigator, "wakeLock", {
+    configurable: true,
+    value: { request },
+  });
+  try {
+    const ui = await mountMobileLive();
+    expect(request).toHaveBeenCalledWith("screen");
+    expect(release).not.toHaveBeenCalled();
+
+    ui.endButton().click();
+    await advance();
+    expect(release).toHaveBeenCalledTimes(1);
+  } finally {
+    delete (navigator as unknown as { wakeLock?: unknown }).wakeLock;
+  }
+});

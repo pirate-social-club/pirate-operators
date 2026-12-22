@@ -23,6 +23,7 @@ import type {
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 import { LiveUploadRejected } from "./live-client.ts";
+import { acquireScreenWakeLock } from "../wake-lock.ts";
 
 export class LiveStorageCheckFailed extends Error {}
 
@@ -254,6 +255,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     () => [stream(), micOn()] as const,
     ([current, microphone]) => {
       for (const track of current?.getAudioTracks() ?? []) track.enabled = microphone;
+    },
+  );
+  createEffect(
+    () => phase() === "broadcasting",
+    (broadcasting) => {
+      if (!broadcasting) return;
+      const lock = acquireScreenWakeLock();
+      return () => lock.release();
     },
   );
   onCleanup(() => {
