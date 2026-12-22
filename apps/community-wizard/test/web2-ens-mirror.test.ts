@@ -1401,6 +1401,9 @@ test("single-flight serializes unattended renewal with manual ens-publish, and h
         async assertHeld() {
           if (leaseDisposed) throw new CommunityError("web2_service_lease_lost", 409);
         },
+        async record(phase: string) {
+          order.push(phase);
+        },
       } as never,
     },
     {
@@ -1477,6 +1480,7 @@ test("single-flight serializes unattended renewal with manual ens-publish, and h
   await shutdownPromise;
 
   assert.deepEqual(order, [
+    "ens-mirror-enabled",
     "renewal-started",
     "renewal-finished",
     "ens-closed",
