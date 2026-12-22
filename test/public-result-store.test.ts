@@ -12,6 +12,7 @@ function setup() {
     now: () => now,
     unreachable: (error) => error === timeout,
     limit: 2,
+    places: { clip: 8 },
     wait: () => settle(),
   });
   const runs: { resolve(value: string): void; reject(error: Error): void }[] = [];
@@ -262,4 +263,45 @@ test("a first check that was slow, not lost, still answers those who watch it", 
   for (let i = 0; i < 5; i++) await settle();
   f.runs[1]!.resolve("one");
   assert.deepEqual(await Promise.all(all), Array(5).fill("one"));
+});
+
+test("at most eight clips are checked at once; the ninth waits for a place", async () => {
+  const f = setup();
+  const eight = Array.from({ length: 8 }, (_, i) => f.read(`clip:${i}`)),
+    ninth = f.read("clip:8");
+  await settle();
+  assert.equal(f.runs.length, 8);
+  void f.read("feed");
+  assert.equal(f.runs.length, 9, "another kind of answer is not held up");
+  f.runs[3]!.resolve("three");
+  assert.equal(await eight[3], "three");
+  await settle();
+  await settle();
+  assert.equal(f.runs.length, 10);
+  f.runs[9]!.resolve("eight");
+  assert.equal(await ninth, "eight");
+});
+
+test("a refresh without a free place is skipped and the answer is still served", async () => {
+  const f = setup();
+  await f.hold("held", "clip:held");
+  for (let i = 0; i < 8; i++) void f.read(`clip:${i}`);
+  f.pass(20_000);
+  assert.equal(await f.read("clip:held"), "held");
+  assert.equal(f.runs.length, 9);
+});
+
+test("a request that never gets a place is refused after 60 s, not held for ever", async () => {
+  const f = setup();
+  for (let i = 0; i < 8; i++) void f.read(`clip:${i}`);
+  f.pass(30_000);
+  const ninth = f.read("clip:8");
+  const refusal = assert.rejects(ninth, { code: "public_result_busy", status: 503 });
+  f.pass(30_000);
+  for (let i = 0; i < 3; i++) await settle();
+  // The first eight are given up only after 60 s, so refill their places.
+  f.pass(1);
+  for (let i = 10; i < 18; i++) void f.read(`clip:${i}`);
+  f.pass(30_000);
+  await refusal;
 });

@@ -1,3 +1,5 @@
+import { CommunityError } from "../packages/community/common.ts";
+
 /** A verified public answer is used as it is for this long. */
 export const PUBLIC_RESULT_FRESH_MS = 15_000;
 /** After that it is still served, while one refresh runs, up to this age. */
@@ -32,6 +34,7 @@ export class PublicResultStore {
   private readonly unreachable: (error: unknown) => boolean;
   private readonly wait: (ms: number) => Promise<void>;
   private readonly limit: number;
+  private readonly places: Readonly<Record<string, number>>;
 
   constructor(options: {
     now: () => number;
@@ -40,11 +43,14 @@ export class PublicResultStore {
     unreachable: (error: unknown) => boolean;
     wait?: (ms: number) => Promise<void>;
     limit?: number;
+    /** Checks at a time over all keys that share the part before ":". */
+    places?: Readonly<Record<string, number>>;
   }) {
     this.now = options.now;
     this.unreachable = options.unreachable;
     this.wait = options.wait ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
     this.limit = options.limit ?? 256;
+    this.places = options.places ?? {};
   }
 
   /** `background` keeps a refresh alive after the response, as waitUntil does. */
@@ -61,11 +67,13 @@ export class PublicResultStore {
     const since = this.now();
     for (;;) {
       const checks = this.checks(key);
+      const waited = this.now() - since;
       if (
-        checks === 0 ||
-        (checks < MAX_CHECKS && this.now() - since >= PATIENCE_MS)
+        this.free(key) &&
+        (checks === 0 || (checks < MAX_CHECKS && waited >= PATIENCE_MS))
       )
         break;
+      if (waited > LOST_MS) throw new CommunityError("public_result_busy", 503);
       await this.wait(POLL_MS);
       const found = this.held(key, PUBLIC_RESULT_MAX_MS);
       if (found) return found.value as T;
@@ -78,7 +86,7 @@ export class PublicResultStore {
 
   /** Verifies again unless a check is running. Never rejects. */
   async refresh(key: string, verify: () => Promise<unknown>): Promise<void> {
-    if (this.checks(key)) return;
+    if (this.checks(key) || !this.free(key)) return;
     try {
       await this.check(key, verify);
     } catch {
@@ -123,6 +131,17 @@ export class PublicResultStore {
     }
     if (!runs.size) this.running.delete(key);
     return runs.size;
+  }
+
+  /** Whether this kind of answer has a place for one more check. */
+  private free(key: string) {
+    const kind = key.split(":", 1)[0]!,
+      places = this.places[kind];
+    if (places === undefined) return true;
+    let used = 0;
+    for (const other of [...this.running.keys()])
+      if (other.split(":", 1)[0] === kind) used += this.checks(other);
+    return used < places;
   }
 
   /** A clock that went back proves nothing about age. */
