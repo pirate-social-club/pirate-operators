@@ -105,6 +105,29 @@ export interface RewardAccounts {
   readonly payoutNetwork: string;
 }
 
+/** The calls that move money, and where it goes. */
+export interface RewardPayments {
+  readonly accounts: RewardAccounts;
+  /** One wallet approval. A failure counts as uncertain. */
+  readonly onPay: (task: RewardTask) => Promise<RewardOutcome>;
+  /**
+   * Looks again for a payment that may be out. Answer `cancelled` only when it
+   * certainly did not go out; any other answer but `done` keeps the check open.
+   */
+  readonly onCheck?: (task: RewardTask) => Promise<RewardOutcome>;
+  /**
+   * Winners only. Wire this only where a second send cannot pay twice, such as
+   * a payout the contract pays once; otherwise leave it out and no
+   * "Send again" is drawn.
+   */
+  readonly onResend?: (task: RewardTask) => Promise<RewardOutcome>;
+  /** Winners only: withdraws a payment that was declined or has not cleared. */
+  readonly onCancel?: (task: RewardTask) => Promise<void>;
+}
+
+/** How an answer about money sent from outside Management ended. */
+export type PaymentAnswer = "cleared" | "short" | "unrecorded";
+
 /** Money the owner has to look after, listed above the payments. */
 export type AccountTask =
   | { readonly id: string; readonly kind: "payment_check"; readonly amount: string; readonly to: string }

@@ -1,14 +1,16 @@
 // The Rewards section's state: which page is open inside Management and which
 // payment is on screen. What became of each payment is kept in payment-holds.
 import { createSignal, Match, Show, Switch } from "solid-js";
-import { GasPage, PaymentCheck, PrizeMoney, type PaymentAnswer, type PrizeMoneyProps } from "./account-pages.tsx";
-import { RewardPayment, type RewardPaymentProps } from "./reward-payment.tsx";
+import { GasPage, PaymentCheck, PrizeMoney, type PrizeMoneyProps } from "./account-pages.tsx";
+import { RewardPayment } from "./reward-payment.tsx";
 import { createPaymentHolds } from "./payment-holds.ts";
 import {
   accountCopy,
   openPayment,
   payOne,
   type AccountTask,
+  type PaymentAnswer,
+  type RewardPayments,
   type RewardSong,
   type RewardTask,
 } from "./reward-tasks.ts";
@@ -18,7 +20,7 @@ export interface RewardsPagesProps {
   readonly tasks: readonly RewardTask[];
   readonly songs: readonly RewardSong[];
   readonly rewards: Pick<RewardsHomeProps, "drawing" | "past" | "state" | "onRetry">;
-  readonly payments: Pick<RewardPaymentProps, "accounts" | "onPay" | "onCheck" | "onResend" | "onCancel">;
+  readonly payments: RewardPayments;
   readonly money?: {
     readonly tasks: readonly AccountTask[];
     readonly balance?: string;
@@ -37,8 +39,15 @@ export function createRewardsPages(props: RewardsPagesProps) {
   // Held apart from the list: a finished task leaves the list while its
   // result is still on screen.
   const [paying, setPaying] = createSignal<RewardTask | null>(null);
-  const holds = createPaymentHolds(() => props.tasks);
+  const holds = createPaymentHolds(
+    () => props.tasks,
+    () => props.money?.tasks ?? [],
+  );
   const tasks = holds.tasks;
+  function openPaymentScreen(task: RewardTask) {
+    holds.opened(task.id);
+    setPaying(task);
+  }
   // The list is read again each time, so it shows what is true now.
   const winners = () =>
     tasks().find((task): task is Winners => task.kind === "winners" && task.id === winnersId());
@@ -78,7 +87,10 @@ export function createRewardsPages(props: RewardsPagesProps) {
             <PaymentCheck
               amount={task.amount}
               to={task.to}
-              onAnswer={(forWinner) => props.money!.onAnswer!(task.id, forWinner)}
+              state={holds.checkView(task.id)}
+              onAnswer={(forWinner) =>
+                void holds.answer(task.id, () => props.money!.onAnswer!(task.id, forWinner))
+              }
               onAddPrizeMoney={() => setMoneyPage({ kind: "prize_money" })}
               onDone={leave}
             />
@@ -89,9 +101,9 @@ export function createRewardsPages(props: RewardsPagesProps) {
             <RewardWinners
               task={task()}
               blocked={holds.openId() !== undefined && holds.openId() !== task().id}
-              onReview={() => setPaying(task())}
-              onPayOne={(winner) => setPaying(payOne(task(), winner))}
-              onOpen={() => setPaying(openPayment(task()))}
+              onReview={() => openPaymentScreen(task())}
+              onPayOne={(winner) => openPaymentScreen(payOne(task(), winner))}
+              onOpen={() => openPaymentScreen(openPayment(task()))}
             />
           )}
         </Match>
@@ -99,14 +111,17 @@ export function createRewardsPages(props: RewardsPagesProps) {
         <Match when={true}>
           <RewardsHome
             {...props.rewards}
-            accountTasks={props.money?.tasks}
+            accountTasks={props.money ? holds.accounts() : undefined}
             tasks={tasks()}
             songs={props.songs}
-            onAccountTask={setMoneyPage}
+            onAccountTask={(task) => {
+              if (task.kind === "payment_check") holds.checkOpened(task.id);
+              setMoneyPage(task);
+            }}
             onTask={(task) => {
               // An unclear or unfinished payment opens on itself, not on the list to pay from.
               if (task.kind === "winners" && !task.checking && !task.open) setWinnersId(task.id);
-              else setPaying(openPayment(task));
+              else openPaymentScreen(openPayment(task));
             }}
             onSong={(item) => setSongId(item.id)}
           />
@@ -117,19 +132,20 @@ export function createRewardsPages(props: RewardsPagesProps) {
 
   function Payment() {
     return (
-      <Show when={paying()}>
+      <Show when={paying()} keyed>
         {(task) => (
           <RewardPayment
-            task={task()}
+            task={task}
             accounts={props.payments.accounts}
+            view={holds.view(task)}
             prizeMoney={{
               balance: props.money?.balance,
               onCheckTransaction: props.money?.onCheckTransaction,
             }}
-            onPay={(item) => holds.send(item, props.payments.onPay)}
+            onPay={() => void holds.send(task, props.payments.onPay)}
             onCheck={
               props.payments.onCheck
-                ? (item) => holds.check(item, props.payments.onCheck!)
+                ? () => void holds.check(task, props.payments.onCheck!)
                 : undefined
             }
             // Wire `onResend` only where a second send cannot pay twice (a
@@ -137,14 +153,15 @@ export function createRewardsPages(props: RewardsPagesProps) {
             // someone again.
             onResend={
               props.payments.onResend
-                ? (item) => holds.resend(item, props.payments.onResend!)
+                ? () => void holds.resend(task, props.payments.onResend!)
                 : undefined
             }
             onCancel={
               props.payments.onCancel
-                ? (item) => holds.cancel(item, props.payments.onCancel!)
+                ? () => holds.cancel(task, props.payments.onCancel!)
                 : undefined
             }
+            onRetry={() => holds.opened(task.id)}
             onClose={() => {
               setPaying(null);
               // One at a time keeps its list: the next Pay is there.
@@ -163,7 +180,7 @@ export function createRewardsPages(props: RewardsPagesProps) {
     /** A payment covers the page on a phone. */
     paying: () => paying() !== null,
     /** Things waiting for the owner. */
-    waiting: () => (props.money?.tasks.length ?? 0) + props.tasks.length,
+    waiting: () => holds.accounts().length + tasks().length,
     /** Names the page inside Rewards; undefined on its home. */
     title: () => moneyTitle() ?? (winners() ? "Pay winners" : song()?.title),
   };

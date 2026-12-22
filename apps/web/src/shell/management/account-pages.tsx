@@ -1,10 +1,11 @@
 // Paper Flows/Rewards/Manage, Group/Accounts: gas, prize money and a payment
 // to check. These name the token and network because money has to be sent.
-import { createSignal, Match, Show, Switch } from "solid-js";
+import { createEffect, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
 import { Button, TextField, TextFieldInput, TextFieldLabel, Type } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
 import { CopyValue } from "./copy-value.tsx";
 import { PageActions } from "./page-actions.tsx";
+import type { CheckView } from "./payment-holds.ts";
 import type { RewardAccounts } from "./reward-tasks.ts";
 
 /** A result takes the place of what had focus, so its title takes it. */
@@ -116,40 +117,28 @@ export function PrizeMoney(props: PrizeMoneyProps) {
   );
 }
 
-/** How an answer about an outside payment ended. */
-export type PaymentAnswer = "cleared" | "short" | "unrecorded";
-
 export function PaymentCheck(props: {
   readonly amount: string;
   readonly to: string;
+  /** The answer out or given, kept by payment-holds across screens. */
+  readonly state: CheckView;
   /** Says whether the money went to a winner. */
-  readonly onAnswer: (forWinner: boolean) => Promise<PaymentAnswer>;
+  readonly onAnswer: (forWinner: boolean) => void;
   readonly onAddPrizeMoney: () => void;
   readonly onDone: () => void;
 }) {
-  const [answer, setAnswer] = createSignal<PaymentAnswer | null>(null);
-  const [busy, setBusy] = createSignal(false);
-  const [failed, setFailed] = createSignal(false);
-  let running = false;
-  async function send(forWinner: boolean) {
-    if (running) return;
-    running = true;
-    setBusy(true);
-    setFailed(false);
-    try {
-      const result = await props.onAnswer(forWinner);
-      if (result === "cleared") props.onDone();
-      else setAnswer(result);
-    } catch {
-      setFailed(true);
-    } finally {
-      running = false;
-      setBusy(false);
-    }
-  }
+  // Only the screen showing this check leaves when its answer clears it.
+  let gone = false;
+  onCleanup(() => (gone = true));
+  createEffect(
+    () => props.state.result,
+    (result) => {
+      if (result === "cleared") queueMicrotask(() => gone || props.onDone());
+    },
+  );
   return (
     <Switch>
-      <Match when={answer() === "unrecorded"}>
+      <Match when={props.state.result === "unrecorded"}>
         <ErrorState
           page
           tone="calm"
@@ -171,18 +160,18 @@ export function PaymentCheck(props: {
         />
         <PageActions>
           <Show
-            when={answer() === "short"}
+            when={props.state.result === "short"}
             fallback={
               <>
-                <Show when={failed()}>
+                <Show when={props.state.failed}>
                   <p role="alert" class="text-center text-sm text-destructive-text">
                     Couldn’t save. Choose again.
                   </p>
                 </Show>
-                <Button variant="secondary" disabled={busy()} onClick={() => void send(false)}>
+                <Button variant="secondary" disabled={props.state.busy} onClick={() => props.onAnswer(false)}>
                   No
                 </Button>
-                <Button variant="secondary" disabled={busy()} onClick={() => void send(true)}>
+                <Button variant="secondary" disabled={props.state.busy} onClick={() => props.onAnswer(true)}>
                   Yes
                 </Button>
               </>
