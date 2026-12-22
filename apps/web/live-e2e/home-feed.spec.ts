@@ -143,8 +143,7 @@ async function home(options: Home = {}) {
       });
     if (path === "/api/logout") {
       options.signedIn = false;
-      res.writeHead(204);
-      return res.end();
+      return json(res, { signedOut: true });
     }
     if (path === "/api/session")
       return options.signedIn
@@ -774,7 +773,8 @@ for (const [screen, viewport] of Object.entries(screens)) {
       down.add("/api/media/feed?cursor=3");
       await again.click();
       await plays(page, 1).toBe(true);
-      expect([reads(), reads("?cursor=1")]).toEqual([1, 2]);
+      // Asked for, once more by itself, and once more by its viewer.
+      expect([reads(), reads("?cursor=1")]).toEqual([1, 3]);
 
       await expect(page.getByText("Couldn’t load more.")).toBeVisible();
       expect([reads("?cursor=2"), reads("?cursor=3")]).toEqual([1, 1]);
