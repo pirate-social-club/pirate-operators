@@ -138,3 +138,18 @@ export function ensRefusal(code?: string | null): EnsBlocked | undefined {
       return undefined;
   }
 }
+
+/** How long the published record lasts without another renewal. The server
+ * renews it daily, so fewer than three days means that renewal is failing. */
+export function ensValidity(seconds: number | undefined): { text: string; urgent: boolean } | undefined {
+  if (seconds === undefined) return undefined;
+  if (seconds <= 0) return { text: "This name may have stopped working.", urgent: true };
+  const hours = Math.max(1, Math.floor(seconds / 3600));
+  const days = Math.floor(hours / 24);
+  if (days >= 3) return { text: `Valid for ${days} more days`, urgent: false };
+  const [count, unit] = days >= 1 ? [days, "day"] : [hours, "hour"];
+  return {
+    text: `This name stops working in ${count} ${unit}${count === 1 ? "" : "s"} if it is not renewed.`,
+    urgent: true,
+  };
+}

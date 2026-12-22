@@ -14,6 +14,7 @@ type Story = StoryObj<typeof meta>;
 const act = () => {};
 const name = "example-club-name.eth";
 const content = `ipns://k51${"example".repeat(8)}`;
+const day = 86_400;
 const first = { name, onBack: act, onPublish: act, onCheckPublish: act };
 const published = { name, content, onBack: act, onCheck: act };
 
@@ -22,6 +23,14 @@ export const LiveEns: Story = {
   render: () => (
     <StatusPage domain={domain} kind="live">
       <EnsRow name={name} onOpen={act} />
+    </StatusPage>
+  ),
+};
+export const LiveEnsNewVersion: Story = {
+  name: "live-ens-new-version",
+  render: () => (
+    <StatusPage domain={domain} kind="live">
+      <EnsRow name={name} content={content} check="found" newVersion onOpen={act} validForSeconds={6.5 * day} />
     </StatusPage>
   ),
 };
@@ -66,4 +75,16 @@ export const PublishUpdateBeforeCheck: Story = {
 export const PublishUpdate: Story = {
   name: "ens-publish-update",
   render: () => <EnsPage {...published} check="found" onPublish={act} />,
+};
+export const NewVersion: Story = {
+  name: "ens-new-version",
+  render: () => <EnsPage {...published} check="missing" newVersion onPublish={act} validForSeconds={6.5 * day} />,
+};
+export const Expiring: Story = {
+  name: "ens-expiring",
+  render: () => <EnsPage {...published} check="found" validForSeconds={2.5 * day} />,
+};
+export const Expired: Story = {
+  name: "ens-expired",
+  render: () => <EnsPage {...published} validForSeconds={0} />,
 };
