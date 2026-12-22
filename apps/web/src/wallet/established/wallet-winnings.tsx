@@ -25,7 +25,7 @@ const TERMINAL_CLAIM_ERROR_CODES = new Set([
   "reward_claim_not_available",
   "reward_verification_expired",
 ]);
-const REWARD_UNAVAILABLE_NOTICE = "This reward is no longer available to claim.";
+const REWARD_UNAVAILABLE_NOTICE = "This reward can no longer be claimed.";
 
 function isTerminalClaimUnavailableError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -94,7 +94,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
       if (step.kind === "verify") {
         if (resumed) {
           setNotice(
-            "Your palm scan could not be used to claim yet. Try verifying again.",
+            "Couldn’t claim with this scan. Scan again.",
           );
           return;
         }
@@ -104,7 +104,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
       }
       if (step.kind === "support") {
         setNotice(
-          "This amount stays held for you, but it cannot be claimed with your current verification.",
+          "Your winnings are held. Contact support.",
         );
       }
       if (step.kind === "unavailable")
@@ -118,7 +118,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
         if (alive) setNotice(REWARD_UNAVAILABLE_NOTICE);
         return;
       }
-      if (alive) setNotice("Claiming failed. Try again.");
+      if (alive) setNotice("Couldn’t confirm the claim. Try again.");
     } finally {
       if (alive) {
         setBusy(undefined);

@@ -201,15 +201,15 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     expect(abortedReads).toBe(1);
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
-    expect(host.textContent).toContain("Awaiting payment. Payments are processed daily.");
-    expect(host.textContent).not.toContain("Verification is still pending");
+    expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
+    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
 
     // Advancing well past multiple poll intervals must NOT schedule another poll or restore ?claim=.
     await vi.advanceTimersByTimeAsync(12_000);
     expect(pollCalls).toBe(2);
     expect(claimCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
-    expect(host.textContent).not.toContain("Verification is still pending");
+    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
 
     // Full reload at the current URL must keep claim count at 2 (zero extra claim POST).
     while (disposers.length) disposers.pop()!();
@@ -217,7 +217,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
       <LiveRewardWallet csrf="csrf-race-reload" onExit={() => {}} data={data} />
     ));
     await vi.advanceTimersByTimeAsync(0);
-    expect(reloaded.textContent).toContain("Awaiting payment. Payments are processed daily.");
+    expect(reloaded.textContent).toContain("Waiting to be paid. Payments go out daily.");
     expect(claimCalls).toBe(2);
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
@@ -401,7 +401,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     claimBtn.click();
     await vi.waitFor(() => {
       expect(host.textContent).toContain(
-        "This reward is no longer available to claim.",
+        "This reward can no longer be claimed.",
       );
     });
 
@@ -466,7 +466,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain(
-        "This reward is no longer available to claim.",
+        "This reward can no longer be claimed.",
       );
     });
 
@@ -544,7 +544,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await vi.waitFor(() => {
       expect(host.textContent).toContain(
-        "This reward is no longer available to claim.",
+        "This reward can no longer be claimed.",
       );
     });
 
@@ -553,7 +553,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     expect(location.pathname + location.search).toBe("/wallet");
     expect(host.textContent).not.toContain("0.18 test USDm");
     expect(host.textContent).not.toContain("$0.18");
-    expect(host.textContent).not.toContain("Verification is still pending");
+    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
     expect(host.textContent).not.toContain("Check palm scan");
 
     // Advance past multiple poll intervals: zero retry requests may be scheduled.
@@ -634,7 +634,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
 
     await vi.waitFor(() => {
       expect(host1.textContent).toContain(
-        "That did not open. Press Claim again in a moment.",
+        "Didn’t open. Press Claim again.",
       );
     });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
@@ -673,7 +673,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await vi.waitFor(() => {
       expect(host2.textContent).toContain(
-        "That did not open. Press Claim again in a moment.",
+        "Didn’t open. Press Claim again.",
       );
     });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
@@ -734,7 +734,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     claimBtn.click();
 
     await vi.waitFor(() => {
-      expect(host.textContent).toContain("Awaiting payment. Payments are processed daily.");
+      expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
     });
     expect(claimCalls).toBe(1);
     expect(
@@ -759,7 +759,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
     });
     expect(claimCalls).toBe(1);
     expect(walletCalls).toBe(3);
-    expect(host.textContent).toContain("Awaiting payment. Payments are processed daily.");
+    expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
   });
 
   test("a claim that actually fails still reports Claiming failed and keeps the Claim button", async () => {
@@ -799,11 +799,11 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
 
     await vi.waitFor(() => {
       expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-        "Claiming failed. Try again.",
+        "Couldn’t confirm the claim. Try again.",
       );
     });
     expect(claimCalls).toBe(1);
-    expect(host.textContent).not.toContain("Awaiting payment. Payments are processed daily.");
+    expect(host.textContent).not.toContain("Waiting to be paid. Payments go out daily.");
     expect(
       Array.from(host.querySelectorAll("button")).find(
         (b) => b.textContent?.trim() === "Claim",

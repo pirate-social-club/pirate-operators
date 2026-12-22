@@ -92,7 +92,7 @@ for (const [label, width, result] of [
     expect(new URL(page.url()).searchParams.has("claim")).toBe(false);
     await expect(
       page.getByText(
-        /fixture-private|Verification is still pending|contact support/,
+        /fixture-private|Still checking\. Your winnings|[Cc]ontact support/,
       ),
     ).toHaveCount(0);
     expect(errors).toEqual([]);
@@ -392,7 +392,7 @@ test("a genuine current simulated verification result still resumes the original
     window.rewardVerificationFixture.settlePoll(0, "verified"),
   );
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();

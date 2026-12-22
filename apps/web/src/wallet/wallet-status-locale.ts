@@ -12,27 +12,27 @@ const walletEn = {
   unavailableDescription: "Your wallets could not be loaded.",
   signInAgain: "Sign in again",
   signInAgainNotice: "Sign in again to view your wallet.",
-  rewardUnavailable: "This reward is no longer available to claim.",
-  openingRecovery: "That did not open. Press Claim again in a moment.",
+  rewardUnavailable: "This reward can no longer be claimed.",
+  openingRecovery: "Didn’t open. Press Claim again.",
   networkRefresh:
     "Your wallet could not be refreshed. Check your connection and try again.",
   networkAction:
     "Could not reach the community. Check your connection and try again.",
   stepFailed: "This step could not complete. Refresh to check again.",
   verificationPending:
-    "Verification is still pending. Your winnings stay held.",
+    "Still checking. Your winnings are held.",
   verificationCheckFailed:
-    "Verification could not be checked. Your winnings stay held. Press Check palm scan to resume this same verification.",
+    "Couldn’t check your scan. Your winnings are held. Press Check palm scan.",
   subjectConflict:
-    "This palm scan is linked to another reward account. Your amount stays held; contact support.",
+    "This palm is linked to another account. Your winnings are held. Contact support.",
   verificationExpired:
-    "Verification expired. Your winnings stay held. Press Claim again.",
+    "Code expired. Your winnings are held. Press Claim again.",
   palmLinkIncomplete:
     "This palm verification link is incomplete. Press Claim to start again.",
   palmClaimNotReady:
-    "Your palm scan could not be used to claim yet. Try verifying again.",
-  amountHeldSupport: "Your amount stays held.",
-  codeExpired: "This code expired. Your winnings stay held.",
+    "Couldn’t claim with this scan. Scan again.",
+  amountHeldSupport: "Your winnings are held. Contact support.",
+  codeExpired: "Code expired. Your winnings are held.",
   codeTimedOut: "Couldn’t load the code. Try again.",
 } as const;
 
@@ -46,26 +46,26 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
   unavailableDescription: "تعذّر تحميل محافظك.",
   signInAgain: "سجّل الدخول مرة أخرى",
   signInAgainNotice: "سجّل الدخول مرة أخرى لعرض محفظتك.",
-  rewardUnavailable: "لم تعد هذه المكافأة متاحة للمطالبة بها.",
-  openingRecovery: "تعذّر الفتح. اضغط على Claim مرة أخرى بعد لحظات.",
+  rewardUnavailable: "لم يعد بالإمكان المطالبة بهذه المكافأة.",
+  openingRecovery: "لم يُفتح. اضغط على Claim مرة أخرى.",
   networkRefresh:
     "تعذّر تحديث محفظتك. تحقّق من اتصالك وحاول مرة أخرى.",
   networkAction:
     "تعذّر الوصول إلى المجتمع. تحقّق من اتصالك وحاول مرة أخرى.",
   stepFailed: "تعذّر إكمال هذه الخطوة. حدّث المحفظة للتحقّق مرة أخرى.",
-  verificationPending: "لا يزال التحقّق قيد الانتظار. تبقى مكافأتك محفوظة.",
+  verificationPending: "ما زال التحقّق جارياً. مكافأتك محفوظة.",
   verificationCheckFailed:
-    "تعذّر التحقّق من حالة المسح. تبقى مكافأتك محفوظة. اضغط على Check palm scan لاستئناف عملية التحقّق نفسها.",
+    "تعذّر التحقّق من المسح. مكافأتك محفوظة. اضغط على Check palm scan.",
   subjectConflict:
-    "مسح راحة اليد هذا مرتبط بحساب مكافآت آخر. يبقى مبلغك محفوظًا؛ تواصل مع الدعم.",
+    "راحة اليد هذه مرتبطة بحساب آخر. مكافأتك محفوظة. تواصل مع الدعم.",
   verificationExpired:
-    "انتهت صلاحية التحقّق. تبقى مكافأتك محفوظة. اضغط على Claim مرة أخرى.",
+    "انتهت صلاحية الرمز. مكافأتك محفوظة. اضغط على Claim مرة أخرى.",
   palmLinkIncomplete:
     "رابط التحقّق براحة اليد غير مكتمل. اضغط على Claim للبدء من جديد.",
   palmClaimNotReady:
-    "لا يمكن استخدام مسح راحة يدك للمطالبة بالمكافأة بعد. حاول التحقّق مرة أخرى.",
-  amountHeldSupport: "يبقى مبلغك محفوظًا.",
-  codeExpired: "انتهت صلاحية هذا الرمز. تبقى مكافأتك محفوظة.",
+    "تعذّرت المطالبة بهذا المسح. امسح مجدداً.",
+  amountHeldSupport: "مكافأتك محفوظة. تواصل مع الدعم.",
+  codeExpired: "انتهت صلاحية الرمز. مكافأتك محفوظة.",
   codeTimedOut: "تعذّر تحميل الرمز. حاول مجددًا.",
 };
 

@@ -124,7 +124,7 @@ test("pending or unknown eligibility never reads as guaranteed winnings", () => 
     qualified: null,
     state: "closed",
   } as const;
-  assert.match(drawingStatus(drawing), /still being checked/);
+  assert.match(drawingStatus(drawing), /Still checking if you qualify/);
   assert.match(
     drawingStatus({ ...drawing, qualified: true }),
     /not guaranteed/,
@@ -304,7 +304,7 @@ test("hosted navigation still refuses another account or network and preserves c
   };
   await assert.rejects(
     sendHostedReward(view, locking(), async () => moss),
-    /Wrong wallet network/,
+    /Switch your wallet to the MegaETH test network/,
   );
   moss.connect = async () => ({ address: recipient, network: "testnet" });
   await assert.rejects(

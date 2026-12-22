@@ -142,10 +142,10 @@ export const MegapotShares: Story = {
       await canvas.findByRole("group", { name: "Pool winnings" }),
     ).toBeVisible();
     await expect(
-      canvas.getByText(/Drawing pending\. A prize is not guaranteed\./),
+      canvas.getByText(/The drawing hasn’t run\. A prize isn’t guaranteed\./),
     ).toBeVisible();
     await expect(
-      canvas.getByText(/Eligibility is still being checked\./),
+      canvas.getByText(/Still checking if you qualify\./),
     ).toBeVisible();
     await expect(
       canvas.getByText(/Lottery winnings recorded\./),
@@ -227,11 +227,11 @@ export const ClaimFailureRetry: Story = {
       await canvas.findByRole("button", { name: "Claim" }),
     );
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "Claiming failed. Try again.",
+      "Couldn’t confirm the claim. Try again.",
     );
     await userEvent.click(canvas.getByRole("button", { name: "Claim" }));
     await expect(
-      await canvas.findByText("Awaiting payment. Payments are processed daily."),
+      await canvas.findByText("Waiting to be paid. Payments go out daily."),
     ).toBeVisible();
   },
 };
@@ -244,7 +244,7 @@ export const ClaimExpired: Story = {
       await canvas.findByRole("button", { name: "Claim" }),
     );
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "This reward is no longer available to claim.",
+      "This reward can no longer be claimed.",
     );
     await expect(canvas.queryByRole("button", { name: "Claim" })).toBeNull();
   },
@@ -262,7 +262,7 @@ export const ClaimSubjectConflict: Story = {
       await body.findByRole("button", { name: "Scan palm" }),
     );
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "This palm scan is linked to another reward account. Your amount stays held; contact support.",
+      "This palm is linked to another account. Your winnings are held. Contact support.",
     );
     await expect(canvas.getByText("Held")).toBeVisible();
   },
@@ -280,7 +280,7 @@ export const ClaimOpeningRecovery: Story = {
       await body.findByRole("button", { name: "Scan palm" }),
     );
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "That did not open. Press Claim again in a moment.",
+      "Didn’t open. Press Claim again.",
     );
     await expect(canvas.getByRole("button", { name: "Claim" })).toBeEnabled();
   },

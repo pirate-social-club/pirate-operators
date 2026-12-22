@@ -186,15 +186,13 @@ export function VeryClaimPresentation(props: {
             <ModalDescription>
               <span role="status">
                 {isOpening()
-                  ? "That did not open. Press Claim again in a moment."
+                  ? "Didn’t open. Press Claim again."
                   : scanWithPhone()
                     ? PALM_SCAN_EXPLANATION
                     : waiting()
-                      ? props.accountLabel
-                        ? `Waiting for Very. Come back here when you're done. You'll return to ${props.accountLabel} and this win.`
-                        : "Waiting for Very. Come back here when you're done."
+                      ? "Waiting for Very. Come back here when you’re done."
                       : props.accountLabel
-                        ? `Open Very to scan your palm, or scan the QR code below. You'll return to ${props.accountLabel} and this win.`
+                        ? `Open Very to scan your palm, or scan the QR code below. You’ll return to ${props.accountLabel} and this win.`
                         : "Open Very to scan your palm, or scan the QR code below."}
               </span>
             </ModalDescription>

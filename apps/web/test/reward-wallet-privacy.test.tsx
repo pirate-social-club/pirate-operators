@@ -440,7 +440,7 @@ for (const intermediate of ["session-b", null] as const) {
       await originalController.resumeVerification();
       await expect(
         originalController.claimFromRow("credit_0001"),
-      ).rejects.toThrow("account or wallet changed");
+      ).rejects.toThrow("This changed. Reopen your wallet.");
       expectPermanentlyMasked(x);
       expect(f.requests).toEqual(requests);
       expect(JSON.stringify(f.original)).toBe(f.originalBytes);

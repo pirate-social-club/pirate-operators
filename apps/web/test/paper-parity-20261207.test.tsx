@@ -616,11 +616,9 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     )!;
     expect(waitingDialog.textContent).toContain("Claim 5.00 test USDm");
     expect(waitingDialog.textContent).toContain(
-      "Waiting for Very. Come back here when you're done.",
+      "Waiting for Very. Come back here when you’re done.",
     );
-    expect(waitingDialog.textContent).toContain(
-      "You'll return to harbor.8s28 and this win.",
-    );
+    expect(waitingDialog.textContent).not.toContain("return to harbor.8s28");
     const panel = waitingDialog.querySelector("[data-very-verifier-panel]");
     expect(panel).not.toBeNull();
     expect(panel!.textContent).toContain("Scan with the Very app");
@@ -962,7 +960,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         poll: () => (expired ? expire() : pendingNativeCode()),
       });
       await press(wallet.host, "Claim");
-      const sheet = await codeSheet("This code expired. Your winnings stay held.");
+      const sheet = await codeSheet("Code expired. Your winnings are held.");
       expect(sheet.querySelector("img")).toBeNull();
       expect(wallet.intent).toHaveBeenCalledTimes(1);
 
@@ -1003,10 +1001,10 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       let expired = true;
       const poll = vi.fn(() => (expired ? expire() : pendingNativeCode()));
       const wallet = nativeWallet({ poll });
-      const sheet = await codeSheet("This code expired. Your winnings stay held.");
+      const sheet = await codeSheet("Code expired. Your winnings are held.");
       expect(poll).toHaveBeenCalledTimes(1);
       expect(wallet.intent).not.toHaveBeenCalled();
-      expect(wallet.host.textContent).not.toContain("no longer available");
+      expect(wallet.host.textContent).not.toContain("can no longer be claimed");
 
       expired = false;
       await press(sheet, "New code");
