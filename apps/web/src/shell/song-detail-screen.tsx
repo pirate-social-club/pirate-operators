@@ -2,17 +2,17 @@ import { createMemo, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   Avatar,
-  Card,
-  CardContent,
   CommunityAvatar,
   IconArrowLeft,
   IconButton,
   MobilePageHeader,
+  Skeleton,
   Type,
   buttonVariants,
   cn,
 } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
+import { ListSkeleton } from "../ui/list-skeleton.tsx";
 import { SongPlayer } from "./reference/song-player.tsx";
 import {
   ContentOverflowMenu,
@@ -158,54 +158,52 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
         <Show
           when={!props.loading}
           fallback={
-            <Card>
-              <CardContent class="p-6">
-                <div role="status">
-                  <Type as="h1" variant="body">Loading song…</Type>
-                </div>
-              </CardContent>
-            </Card>
+            <div role="status" class="flex flex-col gap-3">
+              <h1 class="sr-only">Loading song…</h1>
+              <div aria-hidden="true" class="flex flex-col gap-3">
+                <Skeleton class="h-5 w-3/4" />
+                <Skeleton class="h-3 w-full" />
+                <Skeleton class="h-[72px] w-full rounded-lg" />
+              </div>
+              <ListSkeleton rows={3} />
+            </div>
           }
         >
           <Show
             when={props.post}
             fallback={
-              <Card>
-                <CardContent class="p-6">
-                  <Show
-                    when={props.error}
-                    fallback={
-                      <ErrorState
-                        headingLevel="h1"
-                        title="Post unavailable"
-                        description="This song is not in this community right now."
-                        tone="blocked"
-                        primaryAction={{
-                          label: "Go home",
-                          href: communityHref(),
-                        }}
-                      />
-                    }
-                  >
-                    <ErrorState
-                      error
-                      headingLevel="h1"
-                      title="Song temporarily unavailable"
-                      description="The community could not be reached. Try again in a moment."
-                      tone="retryable"
-                      primaryAction={
-                        props.onRetry
-                          ? { label: "Try again", onClick: props.onRetry }
-                          : undefined
-                      }
-                      secondaryAction={{
-                        label: "Go home",
-                        href: communityHref(),
-                      }}
-                    />
-                  </Show>
-                </CardContent>
-              </Card>
+              <Show
+                when={props.error}
+                fallback={
+                  <ErrorState
+                    page
+                    headingLevel="h1"
+                    title="This post is gone"
+                    tone="calm"
+                    primaryAction={{
+                      label: "Go home",
+                      href: communityHref(),
+                    }}
+                  />
+                }
+              >
+                <ErrorState
+                  page
+                  error
+                  headingLevel="h1"
+                  title="Couldn’t load this post"
+                  tone="failed"
+                  primaryAction={
+                    props.onRetry
+                      ? { label: "Try again", onClick: props.onRetry }
+                      : undefined
+                  }
+                  secondaryAction={{
+                    label: "Go home",
+                    href: communityHref(),
+                  }}
+                />
+              </Show>
             }
           >
             {(song) => {
