@@ -45,7 +45,7 @@ private temporary directory and opens only the copy. The directory follows
 | Refusal | What to do |
 | --- | --- |
 | `web2_live_paid_capture_active` | End the broadcast. |
-| `web2_live_paid_replay_unsettled` | Leave the current release running until the replay is final. |
+| `web2_live_paid_replay_unsettled` | Leave the current release running until the replay is final. When the message gives a time, recovery looks for a missing replay until then. If it is still missing, the next recovery run records it as lost and the upgrade can proceed. |
 | `web2_live_paid_quote_open` | Wait for the quote to expire, at most ten minutes. |
 | `web2_live_paid_purchase_outstanding` | Start the purchased broadcast, or let the server release the order. |
 | `web2_live_paid_state_mismatch` | A stored order or feed belongs to another identity. Restore the original key file; do not edit rows. |

@@ -261,6 +261,25 @@ test("an upgrade refuses a capture, upload, open quote or unconsumed purchase", 
   }
 });
 
+test("an upgrade refused for a replay says until when", async t => {
+  const f = await database(t);
+  const message = () => f.check().then(() => assert.fail("the upgrade was allowed"), (error: Error) => error.message);
+  const until = now + 3_600_000;
+  f.broadcast("first", "ended", { replayPending: true, replayUntilMs: until - 1 }, null);
+  f.broadcast("last", "ended", { replayPending: true, replayUntilMs: until }, null);
+  f.broadcast("settled", "ended", { replayUntilMs: until + 1 });
+  assert.equal(await message(),
+    `web2_live_paid_replay_unsettled: replay pending until ${new Date(until).toISOString()} (replayUntilMs ${until})`);
+  // An unusable deadline still refuses, without repeating the stored value.
+  f.broadcast("damaged", "ended", { replayPending: true, replayUntilMs: "secret" }, null);
+  assert.equal(await message(), "web2_live_paid_replay_unsettled");
+  f.db.exec("DELETE FROM live_broadcasts WHERE setup_id='damaged'");
+  // The deadline does not cover an upload that is still running.
+  f.broadcast("upload", "ended", {}, null);
+  f.event("upload", "pending");
+  assert.equal(await message(), "web2_live_paid_replay_unsettled");
+});
+
 test("an upgrade needs exactly one application database to judge paid state", async t => {
   const f = await database(t);
   const empty = join(f.root, "..", "empty");

@@ -67,6 +67,7 @@ type StoredLiveBroadcast = LiveBroadcastView & {
   recovery?: unknown;
   replayMediaCleanedAtMs?: number;
   replayCleanupAttempts?: number;
+  replayLostAtMs?: number;
 };
 
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -535,6 +536,7 @@ function hostView(row: StoredLiveBroadcast) {
     paidAdmission: _paidAdmission,
     replayMediaCleanedAtMs: _cleanedAt,
     replayCleanupAttempts: _cleanupAttempts,
+    replayLostAtMs: _lostAt,
     ...view
   } = row;
   return {
