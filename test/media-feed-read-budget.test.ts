@@ -51,13 +51,32 @@ test(
   "signed-out playback of a public clip opens and closes on one authority read each, and refuses it in an outage",
   { timeout: 120_000 },
   async (t) => {
-    const { f, ids } = await publishedClips(1);
+    const { f, ids } = await publishedClips(2);
     t.after(f.close);
     await f.application.fetch("/api/media/feed"); // Bring the song index up first.
-    const play = async (range?: string) => {
+    // Runs `change` once the clip's bytes have been read, which is after its
+    // opening proof and before every closing check.
+    const media = f.application.env.MEDIA;
+    let change: (() => Promise<unknown>) | undefined;
+    f.application.env.MEDIA = new Proxy(media, {
+      get(target, name) {
+        const value = Reflect.get(target, name);
+        if (typeof value !== "function") return value;
+        return async (...args: unknown[]) => {
+          const result = await value.apply(target, args),
+            act = change;
+          if (act && name === "get" && String(args[0]).endsWith("/rendition")) {
+            change = undefined;
+            await act();
+          }
+          return result;
+        };
+      },
+    });
+    const play = async (range?: string, id = ids[0]) => {
       const start = f.chain.blockTags.length,
         response = await f.application.fetch(
-          `/api/media/${ids[0]}/playback`,
+          `/api/media/${id}/playback`,
           range ? { headers: { range } } : undefined,
         ),
         bytes = new Uint8Array(await response.arrayBuffer());
@@ -79,5 +98,34 @@ test(
     const outage = await play();
     f.chain.unavailable(false);
     assert.notEqual(outage.status, 200);
+
+    const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+    await t.test("a clip removed after its bytes are read is refused", async () => {
+      assert.equal((await play(undefined, ids[1])).status, 200);
+      change = () =>
+        f.application.db
+          .prepare(
+            "UPDATE community_media SET state='withdrawn',body=json_set(body,'$.state','withdrawn') WHERE id=?",
+          )
+          .bind(ids[1])
+          .run();
+      const removed = await play(undefined, ids[1]);
+      assert.equal(change, undefined, "the removal ran during the request");
+      assert.deepEqual(
+        [removed.status, JSON.parse(text(removed.bytes)).error],
+        [410, "media_unavailable"],
+      );
+    });
+
+    await t.test("a configuration changed after the bytes are read is refused", async () => {
+      change = () => f.chain.nextRevision();
+      const changed = await play();
+      assert.equal(change, undefined, "the change ran during the request");
+      assert.deepEqual(
+        [changed.status, JSON.parse(text(changed.bytes)).error],
+        [409, "dance_private_configuration_changed"],
+      );
+      assert.equal((await play()).status, 200, "the next request opens on the new configuration");
+    });
   },
 );

@@ -471,40 +471,47 @@ export class CommunityMedia {
       video = this.ports.video;
     if (!record.publicationConsent || record.purpose === "private-review")
       return { record: await this.playbackRecord(id, actor) };
+    // What the community's own records refuse is answered before any proof, so
+    // a failing proof never hides the reason.
     requireMedia(
       !terminal(record) && this.ports.now() < record.expiresAt,
       "media_unavailable",
       410,
     );
-    requireMedia(record.state === "ready", "media_not_ready", 409);
+    await this.actor({ accountId: record.accountId });
+    requireMedia(
+      record.state === "ready" && record.renditionKey && record.rendition,
+      "media_not_ready",
+      409,
+    );
     requireMedia(video, "media_publication_unavailable", 503);
-    let song: PublishedMediaSong | undefined, refusal: unknown;
-    let published: Awaited<ReturnType<typeof verifiedVideo>>;
+    let refusal: unknown;
     try {
-      published = await verifiedVideo(
+      const published = await verifiedVideo(
         record,
         await video.currentConfiguration(),
         video.reads,
         async (_key, _revision, head) => {
           try {
-            return (song = await this.usable(record, head));
+            const song = await this.usable(record, head);
+            requireMedia(
+              (await this.visibility({ accountId: record.accountId }, song))
+                .allowed,
+              "media_unavailable",
+              410,
+            );
+            return song;
           } catch (error) {
             refusal = error;
             throw error;
           }
         },
       );
+      return { record, published };
     } catch (error) {
       // The reader reports any song failure as its own. Keep the real refusal.
       throw refusal ?? error;
     }
-    requireMedia(
-      song &&
-        (await this.visibility({ accountId: record.accountId }, song)).allowed,
-      "media_unavailable",
-      410,
-    );
-    return { record, published };
   }
   async playbackRecord(id: string, actor: MediaActor | null) {
     const record = await this.ports.repository.get(id),

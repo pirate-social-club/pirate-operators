@@ -21,12 +21,12 @@ const frames = (count: number) => {
 
 /** One published song and `clips` published videos behind the real installed
  * routes. Every authority, song and video read reaches the local chain. */
-export async function publishedClips(clips: number) {
+export async function publishedClips(clips: number, allowsDerivatives = true) {
   const audio = frames(1600);
   const f = await web2FirstSongFixture({
     http: true,
     authorizationVersion: 2,
-    allowsDerivatives: true,
+    allowsDerivatives,
     song: { title: "Feed song", audio, instrumental: audio, vocals: audio },
   });
   try {
