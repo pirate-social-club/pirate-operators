@@ -1,6 +1,6 @@
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
-  communityFetch, communityQueue, communityTick, publicResults,
+  communityFetch, communityQueue, communityTick, keptPublicAnswers,
   TelegramSignupFreeStateImplementation,
   web2PublishingActivationEnvironment,
   type CommunityEnv,
@@ -48,7 +48,7 @@ export default {
     }
     try {
       const bound=await installedOriginal(env,deployment);
-      const requestEnv={...bound,PUBLIC_RESULTS:publicResults,
+      const requestEnv={...bound,PUBLIC_RESULTS:keptPublicAnswers,
         ...(ctx?{LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:{})};
       return await communityFetch(request, requestEnv);
     } catch(error) {

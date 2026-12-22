@@ -3799,7 +3799,7 @@ export async function communityQueue(
 
 /** The public answers this process has verified. Both entry points pass it to
  * their requests and their scheduler tick. */
-export const publicResults = createPublicResults();
+export const keptPublicAnswers = createPublicResults();
 /** The scheduler tick of an entry point: maintenance, and warm public answers. */
 export async function communityTick(env: CommunityEnv) {
   const deployment = deploymentProfile(env),
@@ -3808,7 +3808,7 @@ export async function communityTick(env: CommunityEnv) {
           (path, waitUntil) =>
             communityFetch(new Request(deployment.origin + path), {
               ...env,
-              PUBLIC_RESULTS: publicResults,
+              PUBLIC_RESULTS: keptPublicAnswers,
               LIVE_WAIT_UNTIL: waitUntil,
             }),
           ["/api/feed", "/api/media/feed"],
@@ -3823,7 +3823,7 @@ export async function communityTick(env: CommunityEnv) {
 
 export default {
   fetch(request, bound, ctx) {
-    const env = { ...bound, PUBLIC_RESULTS: publicResults };
+    const env = { ...bound, PUBLIC_RESULTS: keptPublicAnswers };
     const requestEnv =
       ctx && !env.LIVE_WAIT_UNTIL
         ? {
