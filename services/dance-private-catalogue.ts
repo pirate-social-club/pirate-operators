@@ -361,6 +361,7 @@ export function createDancePrivateCatalogue(input: {
   async function select(
     actor: DancePrivateActor,
     target: DanceProductionTarget,
+    publication = resources.publication,
   ) {
     insist(
       validDanceTarget(target) && target.communityId === community,
@@ -396,7 +397,7 @@ export function createDancePrivateCatalogue(input: {
       "dance_preparation_target_changed",
       409,
     );
-    const published = await resources.publication(target.songKey, s);
+    const published = await publication(target.songKey, s);
     fences.push(selected.fence, published.fence, ...(await offer(s)));
     let referenceGrant: {
       target: DanceProductionTarget;
@@ -708,6 +709,26 @@ export function createDancePrivateCatalogue(input: {
     const choices = [],
       op = await operator(actor),
       fences = [...op.fences];
+    // Choices on one page share a song, so they share one proof of it. The key
+    // holds every selected field that publication() checks.
+    const proofs = new Map<
+      string,
+      Awaited<ReturnType<typeof resources.publication>>
+    >();
+    const publicationOnce: typeof resources.publication = async (key, s) => {
+      const id = canonical([
+        key,
+        s.postId,
+        s.songRevision,
+        s.manifestSha256,
+        s.audioSha256,
+      ]);
+      const known = proofs.get(id);
+      if (known) return known;
+      const proof = await resources.publication(key, s);
+      proofs.set(id, proof);
+      return proof;
+    };
     for (const row of pageRows) {
       const chosen = await resources.selected(
           normalizedSongKey,
@@ -727,7 +748,7 @@ export function createDancePrivateCatalogue(input: {
       };
       let selected;
       try {
-        selected = await select(actor, target);
+        selected = await select(actor, target, publicationOnce);
       } catch (error) {
         // A stale routine cannot remove other choices or grant a playback lease.
         if (target.reference && error instanceof CommunityError &&
@@ -1112,7 +1133,8 @@ export function createDancePrivateCatalogue(input: {
     operator,
     publicVideoOperator,
     now: input.now,
-    select,
+    select: (actor: DancePrivateActor, target: DanceProductionTarget) =>
+      select(actor, target),
     current,
     mediaAccess,
     releaseSourceFences,
