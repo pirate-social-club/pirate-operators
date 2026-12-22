@@ -11,11 +11,11 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
-export const STATUSES = ["matches", "differs", "no story yet", "waiting for launch", "later"];
+export const STATUSES = ["matches", "differs", "missing feature", "no story yet", "waiting for launch", "later"];
 /** These say something about a story, so they have to name one. */
 const NEEDS_STORY = new Set(["matches", "differs", "waiting for launch"]);
 const NEEDS_NOTE = new Set(["differs", "waiting for launch"]);
-const FIELDS = new Set(["board", "id", "status", "stories", "note"]);
+const FIELDS = new Set(["board", "id", "status", "stories", "missing", "note"]);
 
 const unwrap = (node) =>
   node && (ts.isSatisfiesExpression(node) || ts.isAsExpression(node) || ts.isParenthesizedExpression(node))
@@ -95,7 +95,7 @@ export function checkBoards(boards, { catalog, unreadable = [] }) {
   if (!Array.isArray(boards) || !boards.length) return [...failures, "the board list is empty"];
   const seen = new Set();
   for (const entry of boards) {
-    const { id, board, status, stories = [], note } = entry;
+    const { id, board, status, stories = [], missing, note } = entry;
     const name = board || id || "an entry";
     const fail = (problem) => failures.push(`${name}: ${problem}`);
     for (const field of Object.keys(entry)) if (!FIELDS.has(field)) fail(`unknown field "${field}"`);
@@ -104,6 +104,11 @@ export function checkBoards(boards, { catalog, unreadable = [] }) {
     seen.add(id);
     if (!STATUSES.includes(status)) fail(`unknown status "${status}"`);
     if (NEEDS_NOTE.has(status) && !note?.trim()) fail(`"${status}" needs a note saying what`);
+    if (missing !== undefined) {
+      if (!Array.isArray(missing) || !missing.length || !missing.every((item) => typeof item === "string" && item.trim()))
+        fail("missing is not a list of features");
+      if (status === "matches") fail("a board that draws a missing feature does not match");
+    } else if (status === "missing feature") fail('"missing feature" has to name it in "missing"');
     if (!Array.isArray(stories)) {
       fail("stories is not a list");
       continue;
@@ -142,6 +147,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.exitCode = 1;
   } else {
     const counts = Object.entries(countByStatus(boards)).map(([status, count]) => `${status} ${count}`);
+    const both = boards.filter((item) => item.status === "differs" && item.missing).length;
     console.log(`${boards.length} Paper boards: ${counts.join(", ")}.`);
+    console.log(`${both} of the differs boards also draw something the app does not have.`);
   }
 }

@@ -62,6 +62,18 @@ test("a status that is unknown or lacks what it needs fails", () => {
   assert.match(checkBoards([board(), board()], known).join(), /listed twice/);
 });
 
+test("a missing feature is named, and never on a board that matches", () => {
+  const lacks = { status: "missing feature", missing: ["comments"] };
+  assert.deepEqual(checkBoards([board(lacks)], known), []);
+  assert.deepEqual(checkBoards([board({ ...lacks, stories: [] })], known), []);
+  assert.deepEqual(checkBoards([board({ status: "differs", note: "x", missing: ["comments"] })], known), []);
+  fails(board({ status: "missing feature" }), /has to name it/);
+  fails(board({ ...lacks, missing: [] }), /not a list of features/);
+  fails(board({ ...lacks, missing: "comments" }), /not a list of features/);
+  fails(board({ ...lacks, missing: [" "] }), /not a list of features/);
+  fails(board({ missing: ["comments"] }), /does not match/);
+});
+
 test("a story file that cannot be read fails", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "boards-"));
   t.after(() => rmSync(directory, { recursive: true }));
