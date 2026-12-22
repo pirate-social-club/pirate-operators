@@ -3,8 +3,8 @@
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
-import { canonical, hashJson, insist } from "../packages/community/common.ts";
-import { managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
+import { canonical, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { managedDigest, managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
 import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
 import type { InstallConfig, InstallPorts, SetupConfirmation } from "./managed-install.ts";
@@ -164,14 +164,23 @@ export async function checkCommunity(loaded: LoadedManagedWeb2Package, confirmat
   insist(canonical(current.policies.recognition) === canonical(loaded.recognition.profile), "install_profile_changed", 409);
 }
 
-export function cloud(config: InstallConfig, action: string): InstallPorts {
+/** `reviewed` is the exact pair of a recovery action that changes something. The
+ * launcher put it in the target digest, so this process must derive the same one. */
+export function cloud(config: InstallConfig, action: string, reviewed?: { reservation: string; evidence: string }): InstallPorts {
+  const changesReservation = action === "recognition-resolve" || action === "recognition-adopt";
+  insist(changesReservation ? reviewed !== undefined : reviewed === undefined, "install_cloud_scope_changed", 409);
+  let recovery: typeof reviewed;
+  if (reviewed !== undefined) {
+    exact(object(reviewed), ["reservation", "evidence"]);
+    recovery = { reservation: managedDigest(reviewed.reservation), evidence: managedDigest(reviewed.evidence) };
+  }
   let deadline = 0;
   const active = () => insist(Date.now() < deadline, "install_authority_expired", 409);
   async function login(loaded: LoadedManagedWeb2Package, planDigest?: string) {
     const create = action === "deploy";
     const accountId = required("CLOUDFLARE_ACCOUNT_ID");
     const target = {accountId, prefix: loaded.profile.prefix, profileHash: loaded.profileHash,
-      packageDir: loaded.packageDir, bindingDigest: config.custody.bindingDigest, operation: action};
+      packageDir: loaded.packageDir, bindingDigest: config.custody.bindingDigest, operation: action, ...recovery};
     const now = Date.now();
     const identity = create ? config.bootstrapTokenId : config.cloudTokenId;
     insist(accountId === config.accountId && [config.cloudTokenId, config.bootstrapTokenId].every(id =>

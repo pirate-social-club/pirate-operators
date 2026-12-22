@@ -18,7 +18,7 @@ If the included block changes, stop. Keep the signed plan, transaction hash, rec
 
 1. Supply a private package file with `directory` set to a vacant destination and `inputs` matching the first argument of `managedWeb2ServicesPackage` in `harness/managed-package.ts`. Use the managed Web2 profile, one identical admission in both registries, a new prefix and reviewed migration names. Omit the signing helper. Pin the practice target by community ID if revision 2 is planned.
 2. Run the package command below. Set `packageDir` to the resulting absolute `deployment` directory and retain its encrypted state there. The config follows `InstallConfig` in `harness/managed-install.ts`. Set the separate empty `stateDir`, package profile hash, signed registration digest, provider account ID and distinct reviewed IDs for the bootstrap and existing-resource tokens. Bind installation ID, service issuer trust, host activation trust, managed input trust and the publisher policy document. Use the host's generation 1 plan ID, bare `canonicalDigest` of its plan body as `planDigest` and `hashJson` of its draft as `draftDigest`.
-3. Establish exclusive write custody for the actual ACRCloud project, regional bucket, namespace and index. Check all HTTP deployments, schedules, queue consumers and external principals with catalog access. A different Worker name or an empty bucket proves no exclusivity. Stop if any other writer can reach it. Record the independently reviewed assignment in `stateDir/catalog-custody.json`. Its exact fields are `schema` set to `pirate.managed-catalog-custody/1`, `accountId`, `installationId`, `profileHash`, the full signed configuration's `binding`, `writer` set to the prefix followed by `-recognition`, four empty arrays `httpWriters`, `scheduledWriters`, `queueWriters` and `externalWriters` for competing writers, and `evidenceDigest` pinning the actual evidence. In config set `custody.writers` to the singleton designated writer, `custody.bindingDigest` to the returned binding hash and `custody.inventoryDigest` to the assignment's `hashJson`. Recheck before dispatch and on resume. This is an operator attestation. Live catalog membership checks cannot discover all other credential holders.
+3. Establish exclusive write custody for the actual ACRCloud project, regional bucket, namespace and index. Check all HTTP deployments, schedules, queue consumers and external principals with catalog access. A different Worker name or an empty bucket proves no exclusivity. Stop if any other writer can reach it. Record the independently reviewed assignment in `stateDir/catalog-custody.json`. Its exact fields are `schema` set to `pirate.managed-catalog-custody/1`, `accountId`, `installationId`, `profileHash`, the full signed configuration's `binding`, `writer` set to the prefix followed by `-recognition`, four empty arrays `httpWriters`, `scheduledWriters`, `queueWriters` and `externalWriters` for competing writers, and `evidenceDigest` pinning the actual evidence, made as described in [journal values and evidence digests](journal-values.md#custody-evidence). In config set `custody.writers` to the singleton designated writer, `custody.bindingDigest` to the returned binding hash and `custody.inventoryDigest` to the assignment's `hashJson`. Recheck before dispatch and on resume. This is an operator attestation. Live catalog membership checks cannot discover all other credential holders.
 4. Run intent and review the nine creates in `installation.json`. Preserve the returned `commitment` and cloud `planDigest`. This second digest covers the resource plan. The commitment covers the full config including the host plan digest. Use product `hashJson` for all object commitments, which hash canonical JSON without a trailing newline.
 
 ```sh
@@ -36,6 +36,21 @@ The option applies to `deploy`, `recover`, `init`, `seal`, `attach` and the firs
 
 Inclusion is weaker evidence than safe. If the included block is replaced after `deploy`, the cloud resources already exist and can cost money without a valid registration. Stop and reconcile them. Do not deploy again. Spending, funding and registrar settlement still wait for safe.
 
+### Recognition configuration signer
+
+`harness/managed-recognition-signer-cli.ts` is still marked rehearsal-only. It is the only command in this release that signs the recognition configuration. `harness/launch-key-custody.ts recognition` runs the same command with a key file that exists only in memory-backed storage.
+
+On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`, deployed a signed recognition configuration at release `586a9e81`. The stock readers authenticate the record against the installation's `serviceIssuer` key. The deployed package contains that exact record. `deploy`, `init`, `seal`, `attach` and `health` completed, and the installation published its first song.
+
+The staging launcher called this signer directly and wrote the key to a temporary file on ordinary disk. Keep the rehearsal-only label until these paths have been verified.
+
+- a live run of `launch-key-custody.ts`, including its memory-only key file, cleanup and interruption handling
+- signer custody outside the `staging` environment
+- rotation or replacement of the issuer key, and signing again for a running installation
+- production-grade key isolation, because the operator process holds the private key while it signs
+- a configuration with more than one community
+- live refusals by the signer or by a deployed Worker
+
 ## Dispatch and initialization
 
 Use an approved launcher to inject existing managed bindings in memory. The commands below are its child argv. Keep the Alchemy state password, moderation and recognition signers, ACRCloud access key, access secret and catalog token in the managed workflow. Deploy needs all of them. Later cloud steps need state access and catalog inspection. Never supply values through argv. Require the exact account and token ID, active status, a future dispatch deadline within the provider preflight window and token validity beyond the deadline plus 30 seconds. Renew the operator session independently of owner consent.
@@ -46,7 +61,7 @@ For a fresh deploy the launcher must have distinct create-capable account author
 node "$CLI" --action deploy --config "$CONFIG" --commitment "$COMMITMENT"
 ```
 
-For each subsequent cloud operation use the existing-resource launcher with `PIRATE_M4_SCOPE` set to `existing-only`, `PIRATE_M4_TOKEN_ID` matching `cloudTokenId`, the matching account and injected token, `PIRATE_M4_DEADLINE_MS`, `PIRATE_M4_OPERATION` equal to the action and `PIRATE_M4_TARGET_DIGEST` equal to `hashJson({accountId,prefix,profileHash,packageDir,bindingDigest,operation})`.
+For each subsequent cloud operation use the existing-resource launcher with `PIRATE_M4_SCOPE` set to `existing-only`, `PIRATE_M4_TOKEN_ID` matching `cloudTokenId`, the matching account and injected token, `PIRATE_M4_DEADLINE_MS`, `PIRATE_M4_OPERATION` equal to the action and `PIRATE_M4_TARGET_DIGEST` equal to `hashJson({accountId,prefix,profileHash,packageDir,bindingDigest,operation})`. For `recognition-resolve` and `recognition-adopt` it also includes `reservation` and `evidence`. See [recognition recovery](recognition-recovery.md).
 
 After an uncertain dispatch use `recover` with the same config and commitment. It reads encrypted Alchemy state and serving resources. A repeated verified deploy reports `replayed` from disk. Use recover for fresh readback. Never recreate a partial stack, edit an intent or clear conflicting state. If readback is incomplete, retain the original state, compare provider resources with the reviewed plan and hold for a separately reviewed repair.
 
@@ -55,6 +70,8 @@ node "$CLI" --action recover --config "$CONFIG" --commitment "$COMMITMENT"
 node "$CLI" --action init --config "$CONFIG" --commitment "$COMMITMENT"
 node "$CLI" --action seal --config "$CONFIG" --commitment "$COMMITMENT" --signer "$INPUTS_SIGNER_FILE"
 ```
+
+Before `init`, [prove the journal values](journal-values.md#prove-the-journal-values) against both deployed databases. Stop if that command refuses.
 
 Initialization requires empty fresh tables, tests native batch rollback on both installations and checks the exact registration, window, five counters and journal anchors. Repeat init on the same operation after interruption. Missing counters or a competing original require investigation. Seal uses the approved private Ed25519 PKCS8 DER input signer locally. Preserve `sealed.json` and its returned digest. The packet is signed, not encrypted. Use private authenticated transfer with pinned host identity.
 

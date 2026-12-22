@@ -1,0 +1,97 @@
+"""The operator's choices file, and the provider key that is read once."""
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+
+from web2_host_setup_base import Stop, require
+from web2_host_setup_download import https
+
+FEATURES = ("study", "karaoke", "dance", "live", "rewards")
+KEY_FILE = "recognition-key.json"
+
+
+def closed(value, required, optional=()):
+    require(type(value) is dict and set(required) <= value.keys() <= set(required) | set(optional), "choices_fields_invalid")
+    return value
+
+
+def pinned(value):
+    require(type(value) is str and re.fullmatch("[0-9a-f]{64}", value), "choices_sha256_invalid")
+    return value
+
+
+def absolute(value):
+    require(type(value) is str and re.fullmatch(r"/[^\x00-\x1f\x7f,]+", value) and os.path.normpath(value) == value,
+            "choices_path_invalid")
+    return value
+
+
+def load_choices(path):
+    try:
+        raw = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError):
+        raise Stop("choices_unreadable")
+    c = closed(raw, ("schema", "hostname", "serverIpv4", "shipment", "features"),
+               ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports"))
+    require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
+    label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
+            and re.fullmatch(rf"{label}(?:\.{label})+", c["hostname"]), "choices_hostname_invalid")
+    try:
+        socket.inet_pton(socket.AF_INET, c["serverIpv4"])
+    except (OSError, TypeError):
+        raise Stop("choices_server_ipv4_invalid")
+    # Choosing this public value first lets contract deployment start at once.
+    require("communityKey" not in c or type(c["communityKey"]) is str
+            and re.fullmatch("0x(?!0{64})[0-9a-f]{64}", c["communityKey"]), "choices_community_key_invalid")
+    ship = closed(c["shipment"], ("sha256",), ("directory", "url"))
+    pinned(ship["sha256"])
+    require(("directory" in ship) != ("url" in ship), "choices_shipment_source_invalid")
+    if "directory" in ship:
+        absolute(ship["directory"])
+    else:
+        https(ship["url"])
+    if "services" in c:
+        absolute(closed(c["services"], ("file", "sha256"))["file"])
+        pinned(c["services"]["sha256"])
+    if "recognition" in c:
+        for path in closed(c["recognition"], ("binding", "credentials")).values():
+            absolute(path)
+        # Setup removes this file, so a mistyped path must not name another one.
+        require(os.path.basename(c["recognition"]["credentials"]) == KEY_FILE, "choices_recognition_key_name_invalid")
+    require(type(c["features"]) is list and all(x in FEATURES for x in c["features"])
+            and len(set(c["features"])) == len(c["features"]), "choices_features_invalid")
+    for flag in ("drawingSender", "installDocker"):
+        require(type(c.setdefault(flag, False)) is bool, "choices_flag_invalid")
+    require(not c["drawingSender"] or "rewards" in c["features"], "drawing_sender_requires_rewards")
+    require(re.fullmatch("[a-z_][a-z0-9_-]{0,31}", str(c.setdefault("serviceUser", "pirate")))
+            and c["serviceUser"] != "root", "choices_service_user_invalid")
+    if "caddy" in c:
+        absolute(c["caddy"])
+    ports = {"front": 8789, "inner": 8790, "upstream": 29443, **closed(c.get("ports", {}), (), ("front", "inner", "upstream"))}
+    require(all(type(n) is int and 1024 <= n <= 65535 for n in ports.values()) and len(set(ports.values())) == 3,
+            "choices_ports_invalid")
+    c["ports"] = ports
+    return c
+
+
+def take_key(path, limit=16 * 1024):
+    """Read the provider key once and remove its file, whatever happens."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    try:
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o077 and info.st_size <= limit,
+                "recognition_credentials_not_private")
+        with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as f:
+            require(os.path.samestat(os.fstat(f.fileno()), info), "recognition_credentials_not_private")
+            return f.read(limit)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            raise Stop("recognition_credentials_not_removed")

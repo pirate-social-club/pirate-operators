@@ -88,13 +88,33 @@ repeat it.
 ## Inspect and resolve
 
 Use the reviewed private install config from [managed install](managed-install.md)
-and its commitment. The existing-resource credential launcher must select the
-exact operation: `recognition-inspect`, `recognition-resolve`,
-`recognition-readback` or `recognition-adopt`. Do not reuse a credential session
-issued for another operation.
+and its commitment. Run each command through the existing-resource launcher,
+`harness/managed-machine.ts`. It reads the Cloudflare token, the state password
+and the catalog token from Infisical, and passes them only to the environment of
+the recovery command it starts. They never appear in the arguments or the
+output. The machine login (`INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET`)
+must already be in the launcher's environment.
+
+Each action needs its own approval in the automation folder, such as
+`MANAGED_ACCESS_APPROVAL_RECOGNITION_INSPECT`, with the same fields as the other
+managed actions and the target digest for that exact action. An approval for one
+action does not allow another.
+
+The approvals for `recognition-resolve` and `recognition-adopt` have two more
+fields, `reservation` and `evidence`, with the exact values from the reviewed
+output. Their target digest also includes both:
+`hashJson({accountId,prefix,profileHash,packageDir,bindingDigest,operation,reservation,evidence})`.
+One approval therefore covers one reservation with one evidence hash. Another
+song, or changed evidence, needs a new approval. The two reading actions use the
+digest without these fields.
+
+`--project` is the automation project. For another
+Infisical site or environment add `--infisical-url` and
+`--infisical-environment`.
 
 ```sh
-node harness/recognition-recovery-cli.ts --action recognition-inspect \
+node harness/managed-machine.ts \
+  --project "$AUTOMATION_PROJECT" --action recognition-inspect \
   --config "$INSTALL_CONFIG" --commitment "$INSTALL_COMMITMENT"
 ```
 
@@ -103,7 +123,8 @@ and the timestamps. A second person or the coordinator reviews the saved output.
 Then pass back the exact `reservationId` and `evidenceSha256`:
 
 ```sh
-node harness/recognition-recovery-cli.ts --action recognition-resolve \
+node harness/managed-machine.ts \
+  --project "$AUTOMATION_PROJECT" --action recognition-resolve \
   --config "$INSTALL_CONFIG" --commitment "$INSTALL_COMMITMENT" \
   --reservation "$RESERVATION_ID" --evidence "$EVIDENCE_SHA256"
 ```
@@ -132,7 +153,8 @@ for the one file this recording would have, using the same listing the service
 uses. It uploads nothing, deletes nothing and adds no charge to an allowance.
 
 ```sh
-node harness/recognition-recovery-cli.ts --action recognition-readback \
+node harness/managed-machine.ts \
+  --project "$AUTOMATION_PROJECT" --action recognition-readback \
   --config "$INSTALL_CONFIG" --commitment "$INSTALL_COMMITMENT"
 ```
 
@@ -149,7 +171,8 @@ node harness/recognition-recovery-cli.ts --action recognition-readback \
 After review, pass back the exact values:
 
 ```sh
-node harness/recognition-recovery-cli.ts --action recognition-adopt \
+node harness/managed-machine.ts \
+  --project "$AUTOMATION_PROJECT" --action recognition-adopt \
   --config "$INSTALL_CONFIG" --commitment "$INSTALL_COMMITMENT" \
   --reservation "$RESERVATION_ID" --evidence "$EVIDENCE_SHA256"
 ```
@@ -182,6 +205,8 @@ pending, and nothing is published in either case.
 | --- | --- |
 | `recognition_adoption_not_applicable` | The gate is not held by an uncertain upload, a worker is using the recording, less than ten minutes passed, or the check was answered and failed. Inspect again. |
 | `recognition_adoption_evidence_changed` | The song, its journal or the file changed since the readback. Read back and review again. |
+| `machine_outcome_unknown` | The recovery command gave no clear answer. Inspect again before anything else. For a change, use the same values again as described above. |
+| Any other `machine_` code | The launcher refused before starting the recovery command. Check the inputs, login, approval and token. |
 | `recognition_recovery_catalog_token_required` | The credential session has no catalog token. Start one for this operation. |
 | `recognition_recovery_audit_unavailable` | The recognition database has no history table. Apply the package's recognition migrations first. |
 | `recognition_recovery_evidence_changed` | Something moved since the inspection. Inspect and review again. |

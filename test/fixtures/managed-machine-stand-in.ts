@@ -11,6 +11,7 @@ import { parseArgs } from "node:util";
 const { values } = parseArgs({ options: {
   action: { type: "string" }, config: { type: "string" }, commitment: { type: "string" },
   project: { type: "string" }, signer: { type: "string" },
+  "infisical-url": { type: "string" }, "infisical-environment": { type: "string" },
 } });
 const { mode, log } = JSON.parse(await readFile(values.config!, "utf8")) as { mode: string; log: string };
 const key = await readFile(values.signer!);
@@ -30,6 +31,7 @@ if (mode === "extra") await writeFile(join(dirname(values.signer!), "unexpected"
 
 await writeFile(log + ".partial", JSON.stringify({
   pids: [process.pid, child.pid], escaped, action: values.action, commitment: values.commitment, project: values.project,
+  site: values["infisical-url"], environment: values["infisical-environment"],
   signer: values.signer, env: Object.keys(process.env).sort(), keySha256: createHash("sha256").update(key).digest("hex"),
   fileMode: (await lstat(values.signer!)).mode & 0o777, folderMode: (await lstat(dirname(values.signer!))).mode & 0o777,
 }));

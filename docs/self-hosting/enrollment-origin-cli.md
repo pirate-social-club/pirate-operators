@@ -9,19 +9,28 @@ Coordinate that window with every operator using the stack.
 
 ## Before starting
 
-Use one Linux operator process at a time, a reviewed product checkout with
-the locked dependencies, the existing disarmed output of
-`writeHostedCommunityPackage` and its encrypted Alchemy state at stage
-`managed`. Use the retained managed dependencies verified by
-`verifyManagedDependencies`. The package must contain the stock Worker
-from this checkout, a single broadcast attempt per operation, the current
+Use one Linux operator process at a time. Start in the same unpacked
+[operator tools](operator-tools.md) directory or source checkout that
+planned the package. Keep the disarmed output of `writeHostedCommunityPackage`
+and its encrypted Alchemy state at stage `managed`. A package marked
+`owned-committed-lock` requires the original Wizard dependencies in that
+directory. A package marked `historical-retained` requires the
+preserved installation verified by `verifyManagedDependencies`. Keep either
+one unchanged until `observe` reports `closed`. Every action makes the same
+check, including `disarm` and the `observe-inclusion` and `observe` that can
+follow it. The package must contain the stock Worker
+from this release, a single broadcast attempt per operation, the current
 registrar revision and no funder binding. A previous custom staging wrapper,
 a missing stack or an exhausted registrar needs separate provisioning.
 Never copy an earlier community's approval or change the D1 history.
 
-Use the existing default `cf` login for the reviewed account and the
-Infisical CLI login for staging. The operator reads the state protection
-reference from `/runner`. Only a new arm reads the registrar reference from
+Use the Infisical CLI login for the site, project and environment in the
+reviewed request. The command reads `PIRATE_WIZARD_STATE_PASSWORD` and
+`CLOUDFLARE_API_TOKEN` from `/runner`. The token must be active and owned
+by the reviewed account. `harness/cloudflare-runner-token.ts` checks it
+with the provider. A local `cf` login or a shell token cannot supply this
+access. See the [token permissions](cloudflare-token-permissions.md).
+Only a new arm reads the registrar reference from
 `/services/hosted-enrollment`. The command checks the signer against the
 policy. Keep all credentials, account data and receipts outside Git. Disable
 core dumps and terminal recording. Use a private canonical directory for
@@ -33,7 +42,7 @@ Prepare a private, operator-owned JSON request with these four fields.
 | --- | --- |
 | `deployment` | Absolute path of the installed stock package directory containing `alchemy.run.ts` and `.alchemy/state`. |
 | `journal` | Absolute path of a separate empty directory with mode 0700. Reuse this path on every subsequent invocation. |
-| `target` | Object with `accountId`, `workerId`, `databaseId`, `projectId` for Infisical, `registrarReference` for the existing key name and `packageDigest` for the reviewed package. Use the 0x-prefixed SHA-256 of the exact canonical `managed-web2-package.json` bytes. |
+| `target` | Object with `accountId`, `workerId`, `databaseId`, `projectId` for Infisical, `registrarReference` for the existing key name and `packageDigest` for the reviewed package. Use the 0x-prefixed SHA-256 of the exact canonical `managed-web2-package.json` bytes. Optional `infisicalUrl` (a plain HTTPS origin) and `infisicalEnvironment` (a lowercase slug) default to `https://app.infisical.com` and `staging`. A value given here is part of the review digest. The bootstrap receipt includes them when its request did. |
 | `selection` | Object with `hostInstallationId`, `trust`, `hostPolicy` and `preparation` as described below. |
 
 Use the host provisioning installation ID and its independently trusted
@@ -148,8 +157,28 @@ row needs the original authenticated redeem flow. A status read alone cannot
 send it. The CLI does not retry a broadcast, renew approvals, clear a hold,
 repair inconsistent provider state or provision the stack.
 
+## Live evidence
+
+On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`,
+followed one first registration on testnet 6343 with this command. `plan`
+returned `disarmed`, `arm-service` returned `armed`, `observe` returned `safe`
+and `disarm` returned `closed`. The registration is transaction
+`0x18beba78bcf73e047c0b6930015d41854da91706368ec7e24baaeb11f87554d5` in block
+38179141. The run used release `586a9e81`, live account access, the retained
+dependency installation and native Alchemy changes.
+
+That run waited for `safe` before it disarmed. The following paths have no
+live record in it and remain unqualified.
+
+- `observe-inclusion`, which that release did not have
+- disarm at inclusion, and the `contained` result that normally follows
+- a replaced registration block and an `inclusion-2.json` witness
+- every refusal, an interrupted arm or disarm, and reconciliation after a
+  lost reply
+- disarm while RPC or D1 reads are down
+- a workstation without the retained managed installation
+- an environment other than `staging`, or a chain other than 6343
+
 The focused test uses a disposable Directory, packaged stock Worker and
 persistent D1. It substitutes local Worker restarts for provider changes and
-uses encrypted fixture records. Live account access, the retained dependency
-installation, native Alchemy apply and the installed Wizard journey require
-separate qualification.
+uses encrypted fixture records. It does not qualify any path in this list.

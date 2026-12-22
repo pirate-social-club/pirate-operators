@@ -7,6 +7,7 @@ import { readPrivateText } from "../deploy/linux/installed-records.ts";
 import { canonical, hashText, insist, object } from "../packages/community/common.ts";
 import { hostedCommunityConfiguration } from "../services/hosted-community-runtime.ts";
 import { managedDependencyModules, verifyManagedDependencies } from "./community-dependencies.ts";
+import { ownedManagedPackageDependencies } from "./managed-install-dependencies.ts";
 import { managedFreshStackIdentity, type hostedCommunityPackage, type ManagedPackageDependencyInput } from "./managed-package.ts";
 
 export type StockPackage = Awaited<ReturnType<typeof hostedCommunityPackage>>["profile"];
@@ -47,13 +48,17 @@ export async function verifyStockPackage(directory: string, digest: Hex, rebuild
     canonical(config) === canonical(pkg.configuration) && pkg.compatibilityDate === "2026-08-06",
     "stock_profile_changed");
   const selection = object(pkg.dependencies.selection);
-  const modules = dependencies?.modules ?? managedDependencyModules;
+  // The pinned package names its dependency source. A retained package keeps
+  // its original check. Every other package must equal a fresh reading of the
+  // committed-lock install, so neither source can stand in for the other.
+  const retained = !dependencies && selection.kind === "historical-retained";
+  const locked = retained ? undefined : dependencies ?? await ownedManagedPackageDependencies();
+  const modules = locked?.modules ?? managedDependencyModules;
   insist(selection.modules === modules && await realpath(join(directory, "node_modules")) === await realpath(modules) &&
-    (dependencies ? canonical(selection) === canonical(dependencies.provenance) :
-      selection.kind === "historical-retained" && pkg.dependencies.verifier === selection.kind),
+    pkg.dependencies.verifier === selection.kind && (!locked || canonical(selection) === canonical(locked.provenance)),
     "stock_dependencies_changed");
   if (dependencies) await dependencies.verify();
-  else await verifyManagedDependencies();
+  else if (retained) await verifyManagedDependencies();
   const allowed = ["worker", "migrations", "package.json", "managed-web2-package.json",
     "node_modules", "alchemy.run.ts", "protected-data.ts", "encrypted-state.ts", ".alchemy"];
   const files = await readdir(directory);

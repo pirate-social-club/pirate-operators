@@ -12,6 +12,7 @@ import { preflightManagedInfisicalGate } from "../harness/managed-gate-lifetime.
 import { loadManagedWeb2Package, validateManagedWeb2Plan, type LoadedManagedWeb2Package, type ManagedWeb2PlanSummary } from "../harness/managed-web2-operations.ts";
 import { bytes32, canonical, CommunityError, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
+import { infisicalEnvironment, infisicalUrl } from "../packages/community/infisical-target.ts";
 import { managedDigest, requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
 
 /** The stock child refuses a deadline further away than this. */
@@ -126,23 +127,23 @@ export function parseBootstrapPlan(value: unknown): BootstrapPlan {
     },
     validUntilMs: integer(v.validUntilMs, 1, Number.MAX_SAFE_INTEGER),
     secrets: {
-      siteUrl: text(secrets.siteUrl, 2048),
+      siteUrl: infisicalUrl(secrets.siteUrl),
       projectId: matches(secrets.projectId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/),
       automationProjectId: matches(secrets.automationProjectId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/),
-      environment: matches(secrets.environment, /^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/),
+      environment: infisicalEnvironment(secrets.environment),
       locations: Object.fromEntries(entries) as BootstrapPlan["secrets"]["locations"],
     },
   };
 }
 
 /** The existing-only launcher has fixed locations (harness/managed-machine.ts).
+ * Give it the site and environment of this plan.
  * Deploy must use the same state password and catalog token, or no later action
  * can read the state. The create token must stay out of that launcher's folder. */
 function sharedCustody({ target, secrets }: BootstrapPlan) {
-  const { siteUrl, environment, locations } = secrets;
+  const { locations } = secrets;
   insist(secrets.projectId !== secrets.automationProjectId, codes.target);
   const folder = "/services/" + target.prefix + "/automation";
-  insist(siteUrl === "https://app.infisical.com" && environment === "staging", codes.target);
   for (const role of ["PIRATE_WIZARD_STATE_PASSWORD", "ACRCLOUD_CATALOG_TOKEN"] as const)
     insist(locations[role].secretPath === folder && locations[role].secretName === role, codes.target);
   insist(!(locations.CLOUDFLARE_API_TOKEN.secretPath + "/").startsWith(folder + "/"), codes.target);

@@ -8,13 +8,15 @@ import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { bytes32, CommunityError, exact, hashJson, insist, object, text } from "../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument, policyHash } from "../packages/community/hosted-enrollment.ts";
-import { hostedCommunityPackage, managedFreshStackIdentity, writeHostedCommunityPackage,
-  type ManagedPackageDependencyInput } from "./managed-package.ts";
+import { infisicalEnvironment, infisicalUrl } from "../packages/community/infisical-target.ts";
+import { ownedManagedPackageDependencies } from "./managed-install-dependencies.ts";
+import { hostedCommunityPackage, managedFreshStackIdentity, writeHostedCommunityPackage } from "./managed-package.ts";
 import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts } from "./enrollment-origin.ts";
 import { nativeTransport, requireCreatePlan, type OutputGuards } from "./enrollment-bootstrap-alchemy.ts";
 import { stagingEnrollment } from "./staging-enrollment.ts";
 import { inventory, permission, readback } from "./enrollment-bootstrap-readback.ts";
+import { reviewedNames, reviewedValues } from "./enrollment-bootstrap-review.ts";
 
 export interface Scope {
   directory: string;
@@ -23,6 +25,9 @@ export interface Scope {
   registrarReference: string;
   prefix: string;
   rpcUrl: string;
+  /** Present only when the request names them. */
+  infisicalUrl?: string;
+  infisicalEnvironment?: string;
 }
 export interface BootstrapTransport {
   state: string;
@@ -33,13 +38,19 @@ export interface BootstrapTransport {
   originAbsent(origin: string): Promise<void>;
   create(deployment: string, pkg: StockPackage, authorize: (snapshot: unknown, output: OutputGuards) => Promise<void>): Promise<void>;
   origin(deployment: string, target: Omit<OriginPorts["target"], "prefix"> &
-    Pick<Scope, "projectId" | "registrarReference">): Promise<Pick<OriginPorts, "inspect" | "query">>;
+    Pick<Scope, "projectId" | "registrarReference" | "infisicalUrl" | "infisicalEnvironment">): Promise<Pick<OriginPorts, "inspect" | "query">>;
 }
 
 function parse(input: unknown) {
   const v = object(input);
   const staging = v.profile === "fresh-staging";
-  exact(v, [...(staging ? ["profile"] : []), "directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway"]);
+  // An absent field stays absent, so the plan ID of an earlier request is unchanged.
+  const infisical = {
+    ...("infisicalUrl" in v ? { infisicalUrl: infisicalUrl(v.infisicalUrl) } : {}),
+    ...("infisicalEnvironment" in v ? { infisicalEnvironment: infisicalEnvironment(v.infisicalEnvironment) } : {}),
+  };
+  exact(v, [...(staging ? ["profile"] : []), ...Object.keys(infisical), "directory", "accountId", "projectId", "registrarReference", "prefix", "policy", "rpcUrl", "configurationGateway",
+    ...(staging ? [] : reviewedNames(v))]);
   const directory = text(v.directory), prefix = text(v.prefix);
   const accountId = text(v.accountId), projectId = text(v.projectId), registrarReference = text(v.registrarReference);
   const rpcUrl = text(v.rpcUrl), configurationGateway = text(v.configurationGateway);
@@ -52,9 +63,9 @@ function parse(input: unknown) {
       registrarReference.startsWith("STAGING_") &&
       Object.entries(stagingEnrollment).every(([name, value]) => policy[name as keyof typeof stagingEnrollment] === value),
       "bootstrap_staging_policy_invalid");
-  } else {
-    insist(policy.registrarRevision === "9", "bootstrap_policy_invalid");
   }
+  // Fresh staging pins revision 1, so it does not admit the field.
+  const reviewed = staging ? {} : reviewedValues(v, policy);
   insist(policy.deployment.chainId === 6343 &&
     policy.maxBroadcastAttempts === 1 && policy.controllerInitialWei === "0" && policy.publisherInitialWei === "0" &&
     same(policyDocument(policy), v.policy) && !prefix.endsWith("-") &&
@@ -66,10 +77,10 @@ function parse(input: unknown) {
       !url.search && !url.hash && raw.length <= 2048, "bootstrap_endpoint_invalid");
   }
   insist(configurationGateway.endsWith("/"), "bootstrap_gateway_invalid");
-  const scope = { directory, accountId, projectId, registrarReference, prefix, rpcUrl };
+  const scope = { directory, accountId, projectId, registrarReference, prefix, rpcUrl, ...infisical };
   const identity = managedFreshStackIdentity({ prefix, packageProfile: "hosted-enrollment",
     planId: hashJson({ request: v, stage: "managed" }), state: { stack: prefix, store: "pirate-encrypted-local" } });
-  return { scope, policy, identity, configurationGateway, staging };
+  return { scope, policy, identity, configurationGateway, staging, reviewed };
 }
 
 // Hold both the operation directory and #247's deployment lock. No stale
@@ -85,17 +96,16 @@ async function locked<T>(path: string, run: () => Promise<T>) {
   } finally { await handle.close(); }
 }
 
-interface Simulation { dependencies: ManagedPackageDependencyInput; transport: BootstrapTransport }
+interface Simulation { transport: BootstrapTransport }
 
 export async function bootstrapCommand(args: string[], simulation?: Simulation) {
   const [action, request, reviewed] = args;
   insist(request?.startsWith("/") && (action === "plan" && args.length === 2 ||
     action === "create" && args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(reviewed!)),
     "bootstrap_arguments_invalid");
-  const { scope, policy, identity, configurationGateway, staging } = parse(await readPrivateJSON(request!));
+  const { scope, policy, identity, configurationGateway, staging, reviewed: values } = parse(await readPrivateJSON(request!));
   const { directory, prefix, rpcUrl } = scope;
   const deployment = join(directory, "deployment");
-  const dependencies = simulation?.dependencies;
   const planId = identity.planId;
   return locked(directory, async () => {
     const files = await readdir(directory);
@@ -105,28 +115,36 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
     const read = (name: string) => readPrivateJSON(join(directory, name + ".json"));
     let connection = simulation?.transport;
     if (action === "plan" && !files.length) {
+      // New packages use the Wizard's committed-lock install, as managed-install-stack
+      // does. Find a missing install before opening custody or a provider.
+      const dependencies = await ownedManagedPackageDependencies().catch(error => {
+        throw error instanceof CommunityError ? error : new CommunityError("bootstrap_dependencies_unavailable");
+      });
       const io = connection ??= await nativeTransport(scope);
       const grant = await permission(io, policy, staging);
       await inventory(io, scope, policy);
       const built = await hostedCommunityPackage({ identity, policy, rpcUrl, configurationGateway }, dependencies);
       await writeHostedCommunityPackage(directory, built);
-      await verifyStockPackage(deployment, built.profileHash, true, dependencies);
+      await verifyStockPackage(deployment, built.profileHash, true);
       await createJSON(directory, "plan", { planId, packageDigest: built.profileHash, grant,
         policyHash: policyHash(policy), bundle: built.profile.bundleSha256,
-        dependencies: built.profile.dependencies.verifier, stage: "managed", prefix });
+        dependencies: built.profile.dependencies.verifier, stage: "managed", prefix,
+        // Omitted for a default request, so its plan keeps the original fields.
+        ...(Object.keys(values).length ? { reviewed: values } : {}) });
     }
     const preview = object(await read("plan"));
     const review = hashJson(preview);
     insist(preview.planId === planId && preview.policyHash === policyHash(policy) &&
+      same(preview.reviewed ?? {}, values) &&
       (action === "plan" || review === reviewed), "bootstrap_review_changed");
     const packageDigest = bytes32(preview.packageDigest);
     return locked(deployment, async () => {
       const verify = async (rebuild: boolean) => {
-        const pkg = await verifyStockPackage(deployment, packageDigest, rebuild, dependencies);
+        const pkg = await verifyStockPackage(deployment, packageDigest, rebuild);
         insist(same(pkg.identity, identity) && same(pkg.configuration.policy, policyDocument(policy)) &&
           pkg.configuration.rpcUrl === rpcUrl && pkg.configuration.configurationGateway === configurationGateway &&
-          pkg.bundleSha256 === preview.bundle && pkg.dependencies.verifier === preview.dependencies &&
-          (simulation || pkg.dependencies.verifier === "historical-retained"), "bootstrap_package_changed");
+          pkg.bundleSha256 === preview.bundle && pkg.dependencies.verifier === preview.dependencies,
+          "bootstrap_package_changed");
         return pkg;
       };
       const pkg = await verify(true);

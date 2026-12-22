@@ -208,7 +208,7 @@ async function send(
   const current = () => stillCurrent(launch, operation, readOnlyRpc(rpc), clock);
   await current();
   const signer = await fixed("launch_contract_signer_unavailable", () =>
-    openSigner({ key: inputs.signerKey, rpcUrl: terms.rpcUrl, unsignedHash: operation.unsignedHash }));
+    openSigner({ key: inputs.signerKey, infisicalUrl: inputs.infisicalUrl, rpcUrl: terms.rpcUrl, unsignedHash: operation.unsignedHash }));
   insist(signer.address.toLowerCase() === inputs.sender, "launch_contract_signer_address");
   // Opening the key can be slow, so read again before the claim is spent.
   await current();

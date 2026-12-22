@@ -1,0 +1,129 @@
+{
+  "schema": "pirate.shared-contracts-record/1",
+  "version": 1,
+  "network": "MegaETH testnet",
+  "chainId": 6343,
+  "status": "verified-live-6343",
+  "verification": {
+    "checkedAtUtc": "2026-12-21T23:26:13Z",
+    "safeBlock": 38184649,
+    "safeBlockHash": "0x154f248b8cca141adbdc38cb5ee8cfa512be3b7f10a23175cfcb085b888ca008",
+    "matchedInstallB": true,
+    "readers": [
+      {
+        "role": "coordinator",
+        "observer": "workstation",
+        "rpcOrigin": "https://carrot.megaeth.com"
+      },
+      {
+        "role": "coordinator",
+        "observer": "outside-viewer-host-149.5.178.157",
+        "rpcOrigin": "https://timothy.megaeth.com"
+      }
+    ],
+    "note": "Both endpoints matched on chainId 6343, genesisHash, safe block 38184649, all runtime code hashes, capturePolicy.VERSION() == 2, feeOracle EIP-1967 implementation, exact deployment block code transitions (B-1 empty, B non-empty), and Install B live contract inputs. Note that carrot.megaeth.com and timothy.megaeth.com share MegaETH's Cloudflare frontend; unkeyed public third-party RPCs (thirdweb and routeme) returned HTTP 429."
+  },
+  "genesisHash": {
+    "value": "0x37521b7ab268caffc10a6e23bee0ace6e53f8227b7595fff117b00ac837f29a8",
+    "source": "live-6343-two-reader:eth_getBlockByNumber(0x0)",
+    "liveCheck": "verified identical on both readers and matched Install B"
+  },
+  "directory": {
+    "contract": "CommunityDirectoryV3",
+    "address": {
+      "value": "0x86e98ef27c6a19c9572d23e088272ec3692f00fe",
+      "source": "test/fixtures/pilot-unsigned-parent.json#predicted.directory",
+      "liveCheck": "verified at safe block 38184649 (20171 bytes, sha256 061b08565e1db2fd90670c246a9230d32a073f7109105033108795114632a7a0) and matched Install B"
+    },
+    "runtimeHash": {
+      "value": "0x79e29292b6b6108646c977e795ef2c1670f543e24c3dad0b47d846fe6a4e1973",
+      "source": "packages/community/generated/directory-v3.ts#directoryV3Build.runtimeCodeHash",
+      "liveCheck": "verified keccak256(eth_getCode) at safe block 38184649 on both readers"
+    },
+    "abiSha256": {
+      "value": "0x4fba8e677f4acd83f77151dde8f5cc39900b2b427f809892dfea8369f6972935",
+      "source": "packages/community/generated/directory-v3.ts#directoryV3Build.abiSha256",
+      "liveCheck": "build value, matched Install B enrollment policy"
+    },
+    "sourceCommit": {
+      "value": "30106a358dd13c6319e53a4db9f30bd36a59a110",
+      "source": "test/fixtures/pilot-unsigned-parent.json#source",
+      "liveCheck": "matched Install B enrollment policy deployment.sourceCommit"
+    },
+    "deploymentBlock": {
+      "value": "35319754",
+      "source": "live-6343-two-reader:eth_getCode-transition",
+      "liveCheck": "verified eth_getCode empty at 35319753 and non-empty at 35319754 on both readers, matched Install B"
+    }
+  },
+  "posts": {
+    "contract": "CommunityPostsV1",
+    "address": {
+      "value": "0x45dba0800412fb78ea5cedf7147e924f14d3c890",
+      "source": "test/fixtures/pilot-unsigned-parent.json#predicted.posts",
+      "liveCheck": "verified at safe block 38184649 (4531 bytes, sha256 a28997c5527cbbf081d20eda06cdbbc6227d309099dc1c28c4d4d4bcab25e459) and matched Install B"
+    },
+    "runtimeHash": {
+      "value": "0x4c1c0c269d97d30f059a28865937f401f31a95d9543e708244592b991c76ce69",
+      "source": "test/fixtures/pilot-unsigned-parent.json#steps[1].expectedRuntimeHash",
+      "liveCheck": "verified keccak256(eth_getCode) at safe block 38184649 on both readers"
+    },
+    "deploymentBlock": {
+      "value": "35320117",
+      "source": "live-6343-two-reader:eth_getCode-transition",
+      "liveCheck": "verified eth_getCode empty at 35320116 and non-empty at 35320117 on both readers"
+    }
+  },
+  "capturePolicy": {
+    "contract": "DanceCapturePolicyV2",
+    "address": {
+      "value": "0xfd2ca8319cbed9df74eb2a36b8cdadd391e64054",
+      "source": "live-6343-two-reader:eth_getCode+VERSION",
+      "liveCheck": "verified at safe block 38184649 (6676 bytes, sha256 8ffa29f771584a9cf454ef265a494f84dabfda5d533328e2a25555f005d309a, VERSION() == 2) and matched Install B"
+    },
+    "runtimeHash": {
+      "value": "0x00bf638e1bce708719d0237ca13ed2e5012c641921c6544be5898e5cd828b076",
+      "source": "packages/dance-chain/v2/abi.ts#danceCapturePolicyBuild.runtimeTemplateHash",
+      "liveCheck": "verified keccak256(eth_getCode) at safe block 38184649 on both readers"
+    },
+    "deploymentBlock": {
+      "value": "37060213",
+      "source": "live-6343-two-reader:eth_getCode-transition",
+      "liveCheck": "verified eth_getCode empty at 37060212 and non-empty at 37060213 on both readers"
+    }
+  },
+  "feeOracle": {
+    "address": {
+      "value": "0x420000000000000000000000000000000000000f",
+      "source": "packages/rewards/drawing-sender.ts#feeOracle",
+      "liveCheck": "verified at safe block 38184649 on both readers and matched Install B"
+    },
+    "proxyRuntimeHash": {
+      "value": "0xfa8c9db6c6cab7108dea276f4cd09d575674eb0852c0fa3187e59e98ef977998",
+      "source": "live-6343-two-reader:eth_getCode(feeOracle)",
+      "liveCheck": "verified keccak256(eth_getCode) at safe block 38184649 (2059 bytes) on both readers and matched Install B"
+    },
+    "implementation": {
+      "value": "0xc0d3c0d3c0d3c0d3c0d3c0d3c0d3c0d3c0d3000f",
+      "source": "live-6343-two-reader:EIP-1967-slot",
+      "liveCheck": "verified EIP-1967 slot 0x360894a1...bbc at safe block 38184649 on both readers and matched Install B"
+    },
+    "implementationRuntimeHash": {
+      "value": "0x4d195a9d7caf9fb6d4beaf80de252c626c853afd5868c4f4f8d19c9d301c2679",
+      "source": "live-6343-two-reader:eth_getCode(implementation)",
+      "liveCheck": "verified keccak256(eth_getCode) at safe block 38184649 (7228 bytes) on both readers and matched Install B"
+    }
+  },
+  "runtimeTemplates": {
+    "learning": {
+      "value": "0xd41f9dc386c517a4e4f8795e74dd2955644ef0857207328ed47256629031439c",
+      "source": "packages/protocol/generated/learning-results-v5.ts#learningResultsV5Build.runtimeTemplateHash",
+      "liveCheck": "build value, matched Install B"
+    },
+    "dance": {
+      "value": "0x71b5db0d6f9fc2d85e3cda532ec0ea927d5348f977272997634d4bd1e25d9f80",
+      "source": "packages/dance-chain/v2/abi.ts#danceVerdictsBuild.runtimeTemplateHash",
+      "liveCheck": "build value, matched Install B"
+    }
+  }
+}

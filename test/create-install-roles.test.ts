@@ -49,26 +49,28 @@ class FakeService {
   readonly posts: string[] = [];
   readonly sent: string[] = [];
   reads = 0;
+  site = "https://app.infisical.com";
+  environment = "staging";
   /** Replaces the reply for one secret. The default is a service that refuses duplicates. */
   fail?: { at: string; run(value: string, normal: () => Reply): Reply };
   onRead?: () => Promise<void>;
 
   item(at: RoleLocation) {
     const { value, version } = this.saved.get(key(at))!;
-    return { secretKey: at.secretName, environment: "staging", secretPath: at.secretPath, type: "shared",
+    return { secretKey: at.secretName, environment: this.environment, secretPath: at.secretPath, type: "shared",
       workspace: projectId, secretValue: value, secretValueHidden: false, version };
   }
   readonly sdk: RoleSdk = {
     auth: () => ({ getAccessToken: () => token }),
     secrets: () => ({
       listSecrets: async ({ secretPath, ...rest }) => {
-        assert.deepEqual(rest, { projectId, environment: "staging", viewSecretValue: false, recursive: false,
+        assert.deepEqual(rest, { projectId, environment: this.environment, viewSecretValue: false, recursive: false,
           includeImports: false, expandSecretReferences: false });
         return { secrets: [...this.saved.keys()].filter((name) => name.slice(0, name.lastIndexOf("/")) === secretPath)
           .map((name) => ({ secretKey: name.slice(name.lastIndexOf("/") + 1) })) };
       },
       getSecret: async ({ secretPath, secretName, ...rest }) => {
-        assert.deepEqual(rest, { projectId, environment: "staging", viewSecretValue: true,
+        assert.deepEqual(rest, { projectId, environment: this.environment, viewSecretValue: true,
           includeImports: false, expandSecretReferences: false });
         this.reads++;
         await this.onRead?.();
@@ -78,9 +80,9 @@ class FakeService {
   };
   readonly post: PostOnce = async (url, headers, text) => {
     const { secretPath, secretValue, ...rest } = JSON.parse(text), secretName = url.slice(url.lastIndexOf("/") + 1);
-    assert.equal(url, "https://app.infisical.com/api/v4/secrets/" + secretName);
+    assert.equal(url, this.site + "/api/v4/secrets/" + secretName);
     assert.equal(headers.authorization, "Bearer " + token);
-    assert.deepEqual(rest, { projectId, environment: "staging", type: "shared" });
+    assert.deepEqual(rest, { projectId, environment: this.environment, type: "shared" });
     const at = { secretPath, secretName };
     this.posts.push(key(at));
     this.sent.push(secretValue);
@@ -91,7 +93,11 @@ class FakeService {
     };
     return this.fail?.at === key(at) ? this.fail.run(secretValue, normal) : normal();
   };
-  open = async (id: string) => { assert.equal(id, projectId); return infisicalRoleStore(this.sdk, id, this.post); };
+  open = async (id: string, target?: { siteUrl: string; environment: string }) => {
+    assert.equal(id, projectId);
+    if (target) assert.deepEqual(target, { siteUrl: this.site, environment: this.environment });
+    return infisicalRoleStore(this.sdk, id, this.post, target);
+  };
 }
 
 async function setup(t: TestContext, document: unknown = plan) {
@@ -153,6 +159,19 @@ test("four new keys are stored once and pass the stock key checks", async (t) =>
   assert.deepEqual(await readdir(output), []);
   assert.equal(service.posts.length, 4);
   assert.deepEqual(service.saved, before);
+});
+
+test("the approved plan alone selects another site and environment", async (t) => {
+  const { request } = await setup(t, { ...plan, siteUrl: "https://eu.infisical.com", environment: "production" }), service = new FakeService();
+  service.site = "https://eu.infisical.com";
+  service.environment = "production";
+  await createInstallRoles(request, service.open);
+  assert.equal(service.posts.length, 4);
+  assert.equal((await record(request.output, "role-outcome")).state, "verified");
+  // A plan approved without these fields does not approve the same plan with them.
+  const other = await setup(t, { ...plan, siteUrl: "https://eu.infisical.com" });
+  await assert.rejects(createInstallRoles({ ...other.request, approval: hashJson(plan) }, async () => assert.fail("store opened")),
+    refused("roles_approval_changed"));
 });
 
 test("any existing name stops the run before anything is sent or saved", async (t) => {
@@ -250,6 +269,9 @@ test("an unsafe or changed plan never opens the store", async (t) => {
     ["automation folder", change("serviceIssuer", { secretPath: "/services/" + prefix + "/automation" })],
     ["folder with a similar name", change("serviceIssuer", { secretPath: folder + "-old" })],
     ["another installation", change("moderationSigner", { secretPath: "/services/pirate-other/bootstrap" })],
+    ...["http://eu.infisical.com", "https://user:pass@eu.infisical.com", "https://eu.infisical.com/", "https://eu.infisical.com?x=1", "", null]
+      .map((siteUrl): [string, unknown] => ["site " + siteUrl, { ...plan, siteUrl }]),
+    ...["Production", "prod/other", "", null].map((environment): [string, unknown] => ["environment " + environment, { ...plan, environment }]),
     ["parent folder", change("moderationSigner", { secretPath: "/services/" + prefix })],
   ];
   const closed = async () => assert.fail("store opened");
