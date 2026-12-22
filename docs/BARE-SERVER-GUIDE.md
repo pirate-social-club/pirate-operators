@@ -1578,10 +1578,15 @@ Approval 4 changes the community’s configuration. Immediately before any later
 ```sh
 . "$HOME/server.env"
 release_run web2-host-inspect-cli.ts "$INSTALLATION_FILE" > "$OUT/inspect-removals.json" &&
-jq -e '.publicRemovals.unfinished == 0' "$OUT/inspect-removals.json"
+jq '.publicRemovals' "$OUT/inspect-removals.json" &&
+jq -e '.publicRemovals.pending == 0' "$OUT/inspect-removals.json"
 ```
 
-It must print `true`. After anything else, do not change the configuration. If it prints `false`, look at `publicRemovals` in the file. With a number in `unfinished` and `0` in `outdated`, wait for the next scheduled runs and repeat the command. A removal counted in `outdated` does not finish by waiting. If `publicRemovals` is missing or has `null`, this release or this server cannot answer, which is not the same as zero. If the command prints nothing, read `code` in the file: `unstable_sqlite_snapshot` means that the site was writing at that moment, so repeat the command. If the configuration changes while a removal is unfinished, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
+The last line must be `true`. After anything else, do not change the configuration. If `pending` is a number above 0, wait for the next scheduled runs and repeat the command. If the counts are missing or `null`, this release or this server cannot answer, which is not the same as zero. If nothing is printed, read `code` in the file: `unstable_sqlite_snapshot` means that the site was writing at that moment, so repeat the command.
+
+`outdated` counts videos whose post can only be hidden by a later release. They are gone from the site, and another configuration change makes them no worse, so they do not hold you up. This check does not cover a move to another site address.
+
+If the configuration changes while a removal is pending, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
 
 ### Wait for the network to settle
 

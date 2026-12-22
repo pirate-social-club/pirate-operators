@@ -365,6 +365,24 @@ test("a hide signed before a new revision is never sent again and is named once"
     .prepare("UPDATE community_media SET body=? WHERE id=?")
     .bind(JSON.stringify({ ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, retryAt: null } } }), id)
     .run();
+  // A node behind the chain reports an earlier revision than the signed one.
+  // That proves nothing about the hide, so the run waits and marks nothing.
+  const setHide = async (next: object) => {
+    const row = await recordOf(clips, id);
+    await db
+      .prepare("UPDATE community_media SET body=? WHERE id=?")
+      .bind(JSON.stringify({ ...row, videoPost: { ...row.videoPost, hide: next } }), id)
+      .run();
+  };
+  const request = JSON.parse(hide.request_json),
+    before = f.chain.effects.broadcasts;
+  request.publication.configurationRevision = 9;
+  await setHide({ ...hide, retryAt: null, request_json: JSON.stringify(request) });
+  await assert.rejects(communityScheduled(env));
+  assert.equal((await recordOf(clips, id)).videoPost.hideOutdated, undefined);
+  assert.equal(f.chain.effects.broadcasts, before);
+  await setHide({ ...hide, retryAt: null });
+
   const fees = async () =>
     (await db.prepare("SELECT * FROM spending_reservations ORDER BY reservation_id").all()).results;
   const sent = f.chain.effects.broadcasts,
@@ -380,7 +398,7 @@ test("a hide signed before a new revision is never sent again and is named once"
   assert.equal(JSON.parse(named[0]!).mediaId, id);
   const after = await recordOf(clips, id);
   assert.equal(after.erasePending, true);
-  assert.equal(after.videoPost.hideOutdated, true);
+  assert.equal(after.videoPost.hideOutdated, 2, "the later revision that was seen");
   assert.equal(after.videoPost.hide.prepared_json, hide.prepared_json);
   assert.equal(await env.MEDIA.head(signed.renditionKey), null, "its file is gone all the same");
   assert.deepEqual(await errorOf(await play(clips, id)), removed);

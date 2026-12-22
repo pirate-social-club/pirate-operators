@@ -60,8 +60,9 @@
  *      reporting zero when the community or job table is unknown.
  *
  * 8. Unfinished removals of public videos:
- *    - Missing a withdrawn or revoked public video that is not all gone, or an
- *      outdated one, or counting private, finished, live or foreign rows.
+ *    - Missing a withdrawn or revoked public video that is not all gone, or
+ *      counting private, finished, live or foreign rows.
+ *    - Counting a hide as outdated without proof of a later revision.
  *    - Reporting zero when the community or the media table is unknown, or when
  *      a row cannot be read.
  */
@@ -395,7 +396,7 @@ test("unfinished removals of public videos are counted, and unknown is never zer
         typeof body === "string" ? body : JSON.stringify(body),
       ));
   try {
-    assert.deepEqual((await inspect()).publicRemovals, { unfinished: null, outdated: null }, "no media table");
+    assert.deepEqual((await inspect()).publicRemovals, { pending: null, outdated: null }, "no media table");
 
     // Only the columns that the count reads.
     change((db) => db.exec("CREATE TABLE community_media(id TEXT PRIMARY KEY, community_id TEXT, state TEXT, purpose TEXT, body TEXT)"));
@@ -406,15 +407,24 @@ test("unfinished removals of public videos are counted, and unknown is never zer
     insert("never-public", { erasePending: true });
     insert("foreign", removed, { communityId: "0x" + "ef".repeat(32) });
     const clean = await inspect();
-    assert.deepEqual(clean.publicRemovals, { unfinished: 0, outdated: 0 });
+    assert.deepEqual(clean.publicRemovals, { pending: 0, outdated: 0 });
     assert(!clean.explanations.some((e) => e.stage === "public_removals"));
 
+    const hide = { request_json: JSON.stringify({ publication: { configurationRevision: 2 } }) };
+    const codes = (report: Web2HostInspectionReport) =>
+      report.explanations.filter((e) => e.stage === "public_removals").map((e) => e.code);
+    insert("outdated", { ...removed, videoPost: { hide, hideOutdated: 3 } }, { state: "revoked" });
+    const outdated = await inspect();
+    assert.deepEqual(outdated.publicRemovals, { pending: 0, outdated: 1 }, "one outdated, none else");
+    assert.deepEqual(codes(outdated), ["video_hide_outdated"]);
+
     insert("withdrawn", removed);
-    insert("revoked", { ...removed, videoPost: { hideOutdated: true } }, { state: "revoked" });
+    insert("signed", { ...removed, videoPost: { hide } });
+    insert("bare-flag", { ...removed, videoPost: { hide, hideOutdated: true } });
     const report = await inspect();
     assertNoSecrets(report);
-    assert.deepEqual(report.publicRemovals, { unfinished: 2, outdated: 1 });
-    assert.equal(report.explanations.filter((e) => e.code === "public_video_removal_unfinished").length, 1);
+    assert.deepEqual(report.publicRemovals, { pending: 3, outdated: 1 });
+    assert.deepEqual(codes(report), ["public_video_removal_unfinished", "video_hide_outdated"]);
 
     insert("unreadable", "{");
     await assert.rejects(inspect(), (error: unknown) =>
@@ -424,7 +434,7 @@ test("unfinished removals of public videos are counted, and unknown is never zer
     // Without a signed community the rows cannot be attributed.
     await rm(join(fx.root, "binding", "web2-original.json"));
     await rm(join(fx.root, "admission", "web2-host-admission.json"));
-    assert.deepEqual((await inspect()).publicRemovals, { unfinished: null, outdated: null });
+    assert.deepEqual((await inspect()).publicRemovals, { pending: null, outdated: null });
   } finally {
     await fx.cleanup();
   }
