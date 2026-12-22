@@ -13,7 +13,9 @@ The build reports `web2_release_build_release_path_invalid` or
 `web2_release_build_plan_directory_invalid`. If the packer reports
 `shipment_pack_refused` or the receiver reports `shipment_refused`, check these
 paths against the reviewed build and the host configuration. Those errors
-can also indicate other failed checks. To change an installed path, rebuild
+can also indicate other failed checks. When one of the receiver's own checks
+failed, its message also has a `code`, such as `image_id_mismatch`. Without a
+`code` the failure was unexpected, and the message says nothing more about it. To change an installed path, rebuild
 with the corrected configuration and review the new shipment.
 
 [Set up a new host](host-setup.md) runs the receiver and every later step on this

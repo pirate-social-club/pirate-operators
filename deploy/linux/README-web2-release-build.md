@@ -22,6 +22,60 @@ itself can contain a period.
 5. Verified Web2 OCI recipe and optional build-and-smoke. The tool renders the base recipe with `completeImageRecipe` against the pinned `deploy/linux/backend-pins.json` product digest (`docker.io/library/node:24.18.1-bookworm-slim@sha256:a09aabc645e86e81e23dab78e0c0f2eaa233cab4277c7188232181a1a8bd5d39`), verifies both the candidate `backend-pins.json` and the rendered recipe match that exact pin (including `COPY --chmod=0644` for the CA bundle, `chmod 0755 /etc/ssl /etc/ssl/certs`, and `USER 1000:1000`), and replaces only the default `ENTRYPOINT` line with `ENTRYPOINT ["<installedReleasePath>/toolchain/node"]` and `CMD ["<installedReleasePath>/full-launch.mjs","<planDirectory>/web2-launch.json"]`. In `recipe-only` mode, Docker is never executed and the manifest records `executed: false`, `qualification: "UNRUN"`, and `imageId: null`. In `build-and-smoke` mode (which explicitly requires `oci.imageTag`), the runner stages a dedicated temporary OCI context containing only `Dockerfile` and the verified `release/` tree (never leases, raw logs, or builder inputs), builds with `--network=none` and `--iidfile`, inspects the resulting image ID for `User`, `Entrypoint`, and `Cmd`, and executes the non-root `1000:1000` read-only CA traversal and read smoke check.
 6. Exclusive private outputs. Outputs (`release-primary.tar`, `release-paired.tar`, `Dockerfile`, and `release-build-manifest.json`) are written exclusively (`O_EXCL`, mode `0600`) inside a fresh mode-`0700` `outputs.outputDirectory`.
 
+## Docker image store
+
+`build-and-smoke` needs a Docker daemon with the classic image store. Before the first of the two builds, and before creating any output, the tool runs `docker info` once. `recipe-only` never contacts Docker.
+
+With the containerd image store, `docker build` reports the digest of an OCI manifest or index. A shipment is bound to the digest of the image config, so the receiver would refuse it. The destination host may use either store. This limit applies only to the build.
+
+| Error | Meaning |
+| --- | --- |
+| `web2_release_build_oci_store_unsupported` | The daemon uses the containerd store. |
+| `web2_release_build_oci_store_unrecognized` | The daemon is neither `overlay2` nor the containerd store, or its answer was unreadable. |
+| `web2_release_build_oci_store_check_*` | `docker info` failed. The suffix says how, for example `spawn_failed`, `exit_failed` or `timeout`. |
+
+The first two also print a fixed `guidance` text. By default, use a build machine whose daemon passes this check:
+
+```sh
+docker info --format '{{.Driver}} {{json .DriverStatus}}'
+```
+
+It must print `overlay2` with no `driver-type` row. The tool always uses the local default daemon and ignores `DOCKER_HOST` and Docker contexts. Changing the store of an existing daemon hides the images and containers in the other store, so prefer a separate build machine. Afterwards, run the same configuration again and export with `docker image save` and the manifest's `imageId`, as described in [the shipment guide](../../docs/self-hosting/web2-release-shipment.md#prepare-the-shipment-on-the-build-side).
+
+### Build on a containerd engine with an external classic export
+
+If the build machine must use the containerd store, add `"classicExport": "external"` to `oci`, next to `"mode": "build-and-smoke"`. It is refused on a classic engine, on any unrecognized store and in `recipe-only` mode.
+
+The build and smoke check then run as usual, but the digest Docker reports is for the build only. The tool writes `classic-export-required.json` in place of `release-build-manifest.json`, with `imageId: null` and `qualification: "CLASSIC_EXPORT_REQUIRED"`. Neither the packer nor the receiver accepts that record.
+
+Next, produce a classic export of the same image by a method your operator approves. This tool does not make it. It must be an untagged `docker image save` in the format of a classic daemon, with an OCI index and uncompressed layers. A plain `docker image save` from the containerd store will usually have compressed layers and be refused. Then qualify it:
+
+```json
+{
+  "schema": "pirate.linux-web2-classic-export-request/1",
+  "outputDirectory": "<outputs.outputDirectory>",
+  "recordSha256": "<SHA-256 of classic-export-required.json>",
+  "imageTar": "<absolute path of the export, mode 0600>",
+  "imageSha256": "<SHA-256 of the export>"
+}
+```
+
+```sh
+node deploy/linux/web2-release-build-cli.ts --qualify-classic-export /absolute/path/to/request.json
+```
+
+This never contacts Docker. It hashes every layer and compares the layers, the platform and the whole container configuration with the image that was built and tested. If they match, it writes `release-build-manifest.json` with the config digest as `imageId`, and packing continues as usual with the same `image.tar`. The packer refuses any other file, even one with the same image ID. The smoke check ran on the containerd copy. It is not repeated on the export.
+
+| Error | Meaning |
+| --- | --- |
+| `web2_classic_export_record_mismatch` | `recordSha256` is not the digest of the record. |
+| `web2_classic_export_layers_mismatch` | The export contains other files than the tested image. |
+| `web2_classic_export_platform_mismatch` | The operating system, architecture, variant, OS version or OS features differ. |
+| `web2_classic_export_config_mismatch` | A container setting differs, such as the user, command or stop timeout, or the export has a setting this tool does not know. |
+| `web2_classic_export_record_invalid` | The record is incomplete or was written by an older version of this tool. Build again. |
+| `web2_classic_export_already_qualified` | The manifest exists. It is never replaced. |
+| `oci_tar_*` | The export is not in the required format or does not match `imageSha256`. |
+
 ## CLI Usage
 
 ```sh
