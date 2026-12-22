@@ -57,6 +57,8 @@ export interface ProvedClip {
  * was made with. The community's own database is still asked every time. */
 export interface PublicClipReuse {
   proof(record: MediaRecord): Promise<ProvedClip | undefined>;
+  /** Which authors of one page are active now, asked once for all of them. */
+  activeAuthors?(accountIds: readonly string[]): Promise<ReadonlySet<string>>;
 }
 
 export class CommunityMedia {
@@ -490,13 +492,15 @@ export class CommunityMedia {
   }
   /** What the community's own records refuse. Asked before any proof, so a
    * failing proof never hides the reason. */
-  private async presentable(record: MediaRecord) {
+  private async presentable(record: MediaRecord, activeAuthors?: ReadonlySet<string>) {
     requireMedia(
       !terminal(record) && this.ports.now() < record.expiresAt,
       "media_unavailable",
       410,
     );
-    await this.actor({ accountId: record.accountId });
+    if (activeAuthors)
+      requireMedia(activeAuthors.has(record.accountId), "media_account_inactive", 403);
+    else await this.actor({ accountId: record.accountId });
     requireMedia(
       record.state === "ready" && record.renditionKey && record.rendition,
       "media_not_ready",
@@ -646,11 +650,12 @@ export class CommunityMedia {
   async feed(limit = 20, cursor?: string): Promise<MediaFeedPage> {
     const position = mediaPosition(limit, cursor);
     const rows = await this.ports.repository.feed(limit, position),
+      activeAuthors = await this.reuse?.activeAuthors?.(rows.map((row) => row.accountId)),
       items: MediaFeedPage["items"] = [];
     for (const record of rows) {
       try {
         if (this.reuse) {
-          await this.presentable(record);
+          await this.presentable(record, activeAuthors);
           const proof = await this.reuse.proof(record);
           if (proof) items.push(feedItem(record, proof.title));
           continue;

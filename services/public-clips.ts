@@ -4,6 +4,7 @@ import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/con
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { MediaError, terminal } from "../packages/community-media/validation.ts";
 import type { CommunityMedia, ProvedClip, PublicClipReuse } from "./community-media.ts";
+import { activeCommunityAccounts } from "./dance-private-catalogue.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { reported, watched } from "./public-chain-watch.ts";
 import { localSongs, retireOtherConfigurations, settledSongs } from "./public-result-local.ts";
@@ -95,6 +96,7 @@ export async function publicClipFeed(
   return {
     config: page.config,
     reuse: {
+      activeAuthors: (accountIds) => activeCommunityAccounts(db, accountIds),
       proof: async (record) =>
         [store.peek<Proof>(key.clip(record.id)), own.get(record.id)].find((known) =>
           same(known, record, songs),
