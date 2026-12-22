@@ -22,12 +22,13 @@ import {
   IconMusicNote,
   IconShareNetwork,
   IconVideoCamera,
-  Spinner,
   createMediaQuery,
 } from "../design-system.ts";
+import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLivePostView } from "../api-contract.ts";
 import { livePostCard } from "../shell/live-post-card.tsx";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
+import { FeedSkeleton, frameClass } from "./feed-skeleton.tsx";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
 
 export interface FeedActivity {
@@ -44,10 +45,6 @@ export interface FeedShare {
 
 /** How many pages with nothing to show are read past without being asked. */
 const PAGES = 5;
-
-/** Full screen on a phone, a 9:16 card on a desktop. */
-const frameClass =
-  "relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg";
 
 const activityIcon = {
   study: IconChatCircleDots,
@@ -231,23 +228,6 @@ function FeedLive(props: { live: PublicLivePostView }) {
   );
 }
 
-function FeedMessage(props: {
-  text: string;
-  action: string;
-  onAction: () => void;
-}) {
-  return (
-    <div class="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
-      <p class="text-lg font-semibold text-foreground" role="status">
-        {props.text}
-      </p>
-      <Button variant="secondary" onClick={() => props.onAction()}>
-        {props.action}
-      </Button>
-    </div>
-  );
-}
-
 export function MediaFeed(props: {
   client: Pick<MediaClient, "feed">;
   /** The broadcast that is on now, if there is one. */
@@ -401,23 +381,31 @@ export function MediaFeed(props: {
     >
       <h1 class="sr-only">For You</h1>
       <Show when={state() === "loading"}>
-        <div class="flex h-full items-center justify-center">
-          <Spinner size="lg" label="Loading" />
-        </div>
+        <FeedSkeleton />
       </Show>
       <Show when={state() === "failed" && !shown()}>
-        <FeedMessage
-          text="Couldn’t load the feed."
-          action="Try again"
-          onAction={() => void read()}
-        />
+        <div class="flex h-full items-center">
+          <ErrorState
+            page
+            error
+            tone="failed"
+            title="Couldn’t load the feed"
+            primaryAction={{ label: "Try again", onClick: () => void read() }}
+          />
+        </div>
       </Show>
       <Show when={state() === "ready" && !shown()}>
-        <FeedMessage
-          text="Nothing here yet"
-          action={hasMore() ? "Load more" : "Browse songs"}
-          onAction={() => (hasMore() ? void read() : props.onBrowse())}
-        />
+        <div class="flex h-full items-center">
+          <ErrorState
+            page
+            tone="calm"
+            title="Nothing here yet"
+            primaryAction={{
+              label: hasMore() ? "Load more" : "Browse songs",
+              onClick: () => (hasMore() ? void read() : props.onBrowse()),
+            }}
+          />
+        </div>
       </Show>
       <Show when={shown()}>
         <VerticalFeed
