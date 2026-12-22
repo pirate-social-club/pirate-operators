@@ -19,6 +19,7 @@ import { operatorSigningClosure, operatorSigningClosureSha256, type OperatorSign
 import { runnerCloudflareToken, RUNNER_SECRET_ENVIRONMENT, RUNNER_SECRET_PATH, type RunnerCloudflareTokenPorts, type RunnerInfisicalSdk } from "./cloudflare-runner-token.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import { managedFreshStackIdentity, managedSigningHelperPackage, writeManagedSigningHelperPackage, type ManagedPackageDependencyInput, type OperatorSigningBuildInputs } from "./managed-package.ts";
+import { withPrivateTemporaryFolder } from "./private-temporary-folder.ts";
 
 const ACCOUNT_ID_RE = /^[a-f0-9]{32}$/;
 const PROJECT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -230,7 +231,11 @@ async function preflightAfterDeploy(
   }
 }
 
-export async function runOperatorSigningHelperCli(argv = process.argv.slice(2), ports: SigningHelperCliPorts = {}) {
+export function runOperatorSigningHelperCli(argv = process.argv.slice(2), ports: SigningHelperCliPorts = {}) {
+  return withPrivateTemporaryFolder(() => runAction(argv, ports));
+}
+
+async function runAction(argv: string[], ports: SigningHelperCliPorts) {
   const { values } = parseArgs({
     args: argv, strict: true, allowPositionals: false,
     options: { action: { type: "string" }, config: { type: "string" }, "expected-profile": { type: "string" } },

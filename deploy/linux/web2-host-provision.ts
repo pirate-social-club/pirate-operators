@@ -39,8 +39,9 @@ import {
 import { requireBootParentPath } from "./local-installation.ts";
 import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-channel.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
-import { verifySharedBinding } from "./shared-ingress.ts";
+import { reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import { assertDockerSocketGid, readDockerSocketGid } from "./web2-docker-socket.ts";
+import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import { requireQuicknetPublisher, verifyPaidLiveRelease, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { resolveWeb2ServiceBootCommand } from "./web2-service-boot.ts";
@@ -947,6 +948,29 @@ function requireNativeRuntimeMount(cfg: Web2HostProvisionConfig) {
     mount.target === runtime && mount.readOnly === false, code);
 }
 
+/** Whether an earlier run finished with exactly this signed policy. The receipt
+ * is the last file of a run. A later fault in the file of an optional name then
+ * switches off that name at a start, so it must not stop a repeated run. Any
+ * doubt counts as unfinished, and the commitment is compared in either case. */
+async function provisionedEarlier(cfg: Web2HostProvisionConfig): Promise<boolean> {
+  try {
+    const state = absPath(cfg.directories.provisionStateDirectory);
+    const committed = await readPrivateJSON<CommitmentRecord>(join(state, "commitment.json"));
+    assert(HEX64.test(committed.commitmentDigest));
+    const receipt = await readPrivateJSON<{ commitmentDigest: string; bindingPolicyRecordDigest: string }>(
+      join(state, `provision-receipt-${committed.commitmentDigest}.json`));
+    const { bindingPolicy } = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy> }>(
+      join(absPath(cfg.directories.serviceDirectory), "service-secrets", "backend.json"), 16 * 1024 ** 2);
+    const body = verifyRecord(bindingPolicy, cfg.trust);
+    const { issuedAt = body.issuedAt, expiresAt = body.expiresAt } = cfg.bindingPolicyBody;
+    return receipt.commitmentDigest === committed.commitmentDigest &&
+      receipt.bindingPolicyRecordDigest === canonicalDigest(bindingPolicy) &&
+      canonical(body) === canonical({ ...cfg.bindingPolicyBody, issuedAt, expiresAt });
+  } catch {
+    return false;
+  }
+}
+
 async function preflight(
   cfg: Web2HostProvisionConfig, createDirs: boolean, now: () => number,
   configurationFile: string, options: Web2HostProvisionOptions,
@@ -958,6 +982,32 @@ async function preflight(
   await verifyPaidLiveRelease(cfg.bindingPolicyBody, cfg.bootstrapBody);
   if (cfg.bindingPolicyBody.liveClient?.shipmentSha256)
     await verifyBeeShipment(cfg.bootstrapBody, cfg.bindingPolicyBody.liveClient.shipmentSha256);
+
+  // The commitment covers the signed policy, and the policy names the exact
+  // bytes of the admission. A commitment from before this field had no digest,
+  // and only such a host can repeat its own run without one.
+  const admissionSha256 = cfg.bindingPolicyBody.ensMirrorAdmissionSha256;
+  assert(
+    admissionSha256 === undefined
+      ? cfg.ensMirrorAdmissionFile === undefined ||
+        await readOptionalPrivateJSON(join(absPath(cfg.directories.provisionStateDirectory), "commitment.json")) !== null
+      : cfg.ensMirrorAdmissionFile !== undefined && HEX64.test(admissionSha256),
+    "web2_provision_ens_mirror_admission_digest_required",
+  );
+  const installed = await provisionedEarlier(cfg);
+  // Status only reads, so a fault in the file cannot hide the rest of it.
+  if (cfg.ensMirrorAdmissionFile !== undefined && createDirs && !installed) {
+    try {
+      await readSignedWeb2EnsMirrorAdmission({
+        admissionFile: absPath(cfg.ensMirrorAdmissionFile), optional: false, expectedSha256: admissionSha256,
+        trust: cfg.trust, installationId: cfg.installationId, canonicalOrigin: cfg.bindingPolicyBody.origin,
+      });
+    } catch (error) {
+      const changed = error instanceof Error && error.message === "web2_ens_mirror_admission_digest_mismatch";
+      throw new Error(changed ? "web2_provision_ens_mirror_admission_changed"
+        : "web2_provision_ens_mirror_admission_invalid", { cause: error });
+    }
+  }
 
   // 1. Issuer digest vs prior commitment
   const issuerDigest = canonicalPublicKeyIdentity(cfg.trust);
@@ -1098,7 +1148,11 @@ async function preflight(
     ? publicIngressFrom(cfg.bindingPolicyBody.ingress) : undefined;
   if (sharedIngress) {
     const channel = resolveTemporaryAgentTarget(cfg, options.temporaryAgent);
-    await verifySharedBinding(sharedIngress, cfg.bindingPolicyBody, {
+    // As at a start: an admission path that leads nowhere exposes nothing.
+    const admission = cfg.ensMirrorAdmissionFile;
+    const reachable = admission !== undefined &&
+      (!installed || await realpath(admission).then(() => true, () => false));
+    const reason = await verifySharedBinding(sharedIngress, cfg.bindingPolicyBody, {
       port: cfg.tls.canonicalIngressPort, caFile: absPath(cfg.tls.canonicalIngressCaFile),
     }, [
       ...Object.values(checkedDirs), keyAgentDir, dirname(cfg.keyAuthenticationFile),
@@ -1106,9 +1160,10 @@ async function preflight(
       ...(channel ? [dirname(channel.socket)] : []),
       ...(options.bootstrapSignatureFile ? [options.bootstrapSignatureFile] : []),
       ...(options.bindingPolicySignatureFile ? [options.bindingPolicySignatureFile] : []),
-      ...(cfg.ensMirrorAdmissionFile ? [cfg.ensMirrorAdmissionFile] : []),
+      ...(reachable ? [admission] : []),
       ...(cfg.systemd ? [cfg.systemd.systemDirectory] : []),
-    ]);
+    ], installed ? "restart" : "required");
+    if (reason) reportRedirectDisabled(sharedIngress.hnsRedirect!.hnsHostname, reason);
   }
   const dirStatuses: Record<string, string> = {};
   for (const [name, dirPath] of Object.entries(checkedDirs)) {

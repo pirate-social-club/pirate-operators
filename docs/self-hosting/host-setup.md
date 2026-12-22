@@ -29,9 +29,12 @@ With that key, the contract deployment and the server setup start together.
 | Registration service | At once | The reviewed policy |
 | Account funding | When setup prints `awaiting_services` | Addresses created on the server |
 | Live writer admission | When setup prints `awaiting_services` | The token digest and feed address from the server |
+| ENS listener archive, with `apps/web/scripts/check-listener-publication.ts`. Only for an ENS mirror | At once | The release commit, the hostname and the community key. It needs a clean checkout of that commit, so the release builder can make it beside the shipment |
+| ENS mirror admission, with `deploy/linux/web2-ens-mirror-admission-issuer.ts` | When setup prints `awaiting_services` | The archive, its receipt and the host issuer |
 | Services file | When all of the above that you selected is ready | Dance's verified deployment block and runtime hash |
 | Recognition check | When the services file is ready | The recognition binding and the provider access key |
 | Approval of the commitment | When setup prints `awaiting_review` | The services file and the recognition check |
+| ENS archive pin in the Filebase bucket, and its IPNS record | When the site is live | “Publish listener” in the Wizard, and the storage token on the server. No command above pins it |
 
 No contract depends on a server key, address or certificate. If you leave `communityKey` out of the choices, the server creates one, and the contracts must wait until setup prints it.
 
@@ -77,9 +80,17 @@ Stop if any of the three digests differs.
 | `serviceUser` | The service account. Default `pirate`. It must have user and group ID 1000. If the server already has such an account, name it |
 | `recognition` | Paths of the recognition binding and the private key file. See step 5 |
 | `caddy` | Path of the pinned Caddy program. It must be a regular file, not a link. Without it, setup downloads the pinned release from GitHub |
+| `ensMirrorAdmissionFile` | Path of the signed ENS mirror admission on the server. See [ENS mirror](#ens-mirror-from-the-first-day) |
 | `ports` | `front`, `inner` and `upstream`. Defaults 8789, 8790 and 29443 |
+| `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. See below |
 
 `installDocker` installs the Ubuntu `docker.io` package if Docker is missing. The shipment does not contain Docker, Caddy, OpenSSL or Python.
+
+With `hnsHostname`, setup creates a key and a self-signed certificate for that name alone, valid for 30 years, in the `redirect` folder beside the other server keys. It prints `hnsRecords` at `awaiting_services` and again in the review: one `A` record and one `TLSA 3 1 1` record. Publish both in the signed Handshake zone. Setup never contacts that zone. Back up the folder: a new key needs a new TLSA record and a new signed policy.
+
+The release takes every capability away from Caddy when it serves both names, so ports 80 and 443 must be open to ordinary accounts. Otherwise setup stops with `hns_unprivileged_ports_required`. The floor `net.ipv4.ip_unprivileged_port_start` must be 80 or lower, also after a reboot. It affects every process on the server, so read [Open the low ports for a Handshake name](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) before changing it.
+
+With this name the permanent unit also gets `CAP_NET_BIND_SERVICE`. If the floor is above 80 after a reboot, the site alone uses it to start on ports 80 and 443. A later fault in this certificate or key, or in the start with both names, also disables only the redirect. See [shared ingress](shared-ingress.md).
 
 ## 3. Run it
 
@@ -114,8 +125,41 @@ Everything in it is public. Setup refuses a field that the server decides, and a
 | `dance` | `source`, `captureTtlMs`, `rulesDocument`, `rubricText`, `consent`, `ownerWindow` and optional `reviewerConsent`. A consent has `version`, `text`, `publicityText` and `admission` |
 | `live` | `hostWallet`, `swarmNodeUrl`, `swarmGatewayUrl`, then `postageBatchId`, or `paidOwner` and `gnosisRpcUrls` |
 | `rewards` | `token`, `decimals`, `operatorWallet`, `payoutWallet`, `veryAppId`, `rpcUrl` and `group` |
+| `mirrors` | Optional. The CIDs that the site names as mirrors, 1 to 16, without `ipfs://` |
 
 `group` has `numerator`, `denominator`, `prizeAtomic`, `delayMs` and `sealMarginMs`. Leave at least 20 minutes between the close and the seal.
+
+### ENS mirror from the first day
+
+Leave this out unless the community has an ENS mirror. Without both fields setup behaves as before. With them, the first signed policy already names the archive, so the daily renewal of the IPNS key needs no upgrade first.
+
+At `awaiting_services` the host issuer exists. [The guide](../BARE-SERVER-GUIDE.md#archive-and-admission-for-an-ens-mirror) shows how to build the checked listener archive. Put it and its receipt in a private folder of the service account, outside the issuer folder, and sign the admission as that account. `RELEASE` is the installed release and `KEYS` is `/var/lib/pirate-web2-keys/SITE`.
+
+```sh
+sudo install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$KEYS/ens"
+sudo install -m 600 -o "$SERVICE_USER" -g "$SERVICE_USER" site.car receipt.json "$KEYS/ens/"
+sudo -u "$SERVICE_USER" "$RELEASE/toolchain/node" --import "$RELEASE/toolchain/node_modules/tsx/dist/loader.mjs" \
+  "$RELEASE/source/deploy/linux/web2-ens-mirror-admission-issuer.ts" --issuer-dir "$KEYS/issuer" \
+  --installation-id "$SITE" --canonical-origin "https://$HOSTNAME" --receipt "$KEYS/ens/receipt.json" \
+  --car-file "$KEYS/ens/site.car" --rpc-url "$ENS_RPC" --key-label "$KEY_LABEL" --expected-ipns "$IPNS_KEY" \
+  --allow-create false --out "$KEYS/ens/admission.json"
+```
+
+Put the `rootCid` of the receipt in `mirrors` in the services file, and the path in the choices:
+
+```json
+"ensMirrorAdmissionFile": "/var/lib/pirate-web2-keys/<SITE>/ens/admission.json"
+```
+
+Setup checks the signature, host, origin, community, source commit and archive before anything is signed. It reads the archive again on each run until then. The digest of the exact admission file goes into the signed policy as `ensMirrorAdmissionSha256`, so the commitment covers it. Another file is refused by setup and by provisioning, even with a valid signature of the same host.
+
+Keep the admission and the archive in place and unchanged afterwards. If the admission is missing, exposed, damaged or replaced at a start, or the saved mirror state is unusable, the site still starts and only the mirror is off. Nothing is published then, and the journal has one line with `event: "ens_mirror_disabled"` and a `reason`. The [host inspection](../../deploy/linux/README-web2-host-inspect.md) shows the same under `names.ensMirror`. Restore the approved file with mode `0600`, owned by the service account, and restart the service. The IPNS record expires 7 days after its last renewal. A new admission needs a new signed policy.
+
+The line `ens_mirror_state_created` is normal at the first start. Later it means that the saved mirror state was lost. Nothing is renewed until the operator confirms the publication in the Wizard again.
+
+An ENS name that already points to `ipns://<key>` needs no change and no Ethereum transaction. With `--allow-create false` and `--expected-ipns`, the publisher only changes the CID behind that key. Setup itself publishes nothing. The first publication is an explicit confirmation in the Wizard and needs the storage token that [listener publication](listener-publication.md#optional-ens-mirror-host-setup) describes. Renewal starts after it.
+
+For a rehearsal, never use the IPNS key, key label or storage token of a live name. Use a separate key and a token that cannot reach the live one, or install no token. The program cannot know that a host is a rehearsal. The review in step 6 shows `ensMirror` with `keyLabel` and `expectedIpns`, and the reviewer must compare them with the launch record. The commitment covers `mirrors` and the digest of the admission file, shown as `admissionSha256`. The key label and IPNS key are inside that file.
 
 ## 5. Check the recognition key
 
@@ -218,6 +262,7 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `setup_program_not_from_this_release` | The program or one of its parts is not the one in this shipment. Extract it again |
 | `service_user_must_be_uid_1000` | Another account has ID 1000. Name it in `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Setup changes nothing there |
+| `host_setup_placeholder_in_...` | The services file still has a template marker, such as `<REPLACE...>` or `<UPPER_CASE>`. The code ends with the field in lower case, for example `managed_inputs_trust_key_id`. Fill it in |
 | `host_setup_identities_incomplete` | Key creation was interrupted. Nothing has used these keys yet. Ask before removing them |
 | `host_setup_drawing_sender_unsupported_by_release` | The release was built without the drawing sender's migration. No key was made |
 | `command_failed` | A release command refused. `command` names it and `reason` gives its code |
@@ -230,7 +275,18 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `host_setup_recognition_profile_mismatch`, `host_setup_recognition_policy_mismatch` | The profile to be signed does not name this binding, or the composed file has two profiles |
 | `recognition_credentials_not_private` | The key file must be a regular file with mode 0600. It was removed. If it was a link, remove its target too |
 | `recognition_credentials_not_removed` | Setup could not remove the key file and did not continue. Remove it |
-| `inputs_changed_after_prepare` | The services file changed after review began |
+| `host_setup_mirrors_invalid` | `mirrors` must have 1 to 16 different CIDs without `ipfs://` |
+| `host_setup_ens_mirror_admission_missing` | There is no file at `ensMirrorAdmissionFile` |
+| `host_setup_ens_mirror_admission_unreadable` | `ensMirrorAdmissionFile` is a link, is not a regular file or is over 128 KiB |
+| `web2_ens_mirror_admission_digest_mismatch`, `web2_provision_ens_mirror_admission_changed` | The admission is not the file that setup measured. Restore the approved one |
+| `web2_provision_ens_mirror_admission_invalid` | The admission is missing, not private or not signed for this host |
+| `host_setup_ens_mirror_community_mismatch` | The admission is for another community |
+| `host_setup_ens_mirror_root_not_listed` | `mirrors` lacks the `rootCid` of the admission, so renewal could not run |
+| `host_setup_ens_mirror_source_commit_mismatch` | The archive was built from another commit than this release. Build it again from the `sourceHead` of the release and sign a new admission |
+| `host_setup_ens_mirror_archive_missing` | The archive that the admission names is not there. Restore the same file |
+| `host_setup_ens_mirror_archive_unreadable` | The archive is a link, is not a regular file, is over 64 MiB, or is not private to the service account. It needs mode `0600` |
+| `host_setup_ens_mirror_archive_digest_mismatch` | The archive is not the one in the receipt. Restore the checked file |
+| `inputs_changed_after_prepare` | The services file, the admission path or the admission file changed after review began |
 | `host_not_ready` | The units are not accepted. The reasons are listed |
 | `attended_wizard_starting` | The service runs but has written no code yet. Run again |
 | `attended_service_stopped` | The service ended by itself. Read its journal |

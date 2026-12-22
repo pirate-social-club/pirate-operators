@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import tempfile
 import threading
+import time
 
 from web2_host_setup_base import require
 
@@ -66,8 +67,23 @@ class Record:
     def step(self, name, action):
         if name not in self.done:
             print(json.dumps({"step": name}), flush=True)
+            began = time.monotonic()
             self.save(name, action())
+            self.timing(name, began)
         return self.done[name]
+
+    def timing(self, name, began):
+        """Only a fixed step name and two numbers. Callers parse both output
+        streams, so this has its own file. Its loss never fails a done step."""
+        with self.lock:
+            now = time.monotonic()
+            row = {"step": name, "monotonicMs": round(now * 1000), "elapsedMs": round((now - began) * 1000)}
+            try:
+                fd = os.open(self.root / "timing.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                with open(fd, "wb") as f:
+                    f.write((json.dumps(row) + "\n").encode())
+            except OSError:
+                pass
 
     def save(self, name, result):
         with self.lock:

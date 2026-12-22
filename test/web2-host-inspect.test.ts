@@ -60,783 +60,49 @@
  *      reporting zero when the community or job table is unknown.
  */
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
-import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { chmod, link, lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { canonical, hashJson } from "../packages/community/common.ts";
-import {
-  CATALOG_OWNER_POLICY_HASH,
-  CATALOG_OWNER_POLICY_VERSION,
-  OWNER_POLICY_HASH,
-  OWNER_POLICY_VERSION,
-} from "../packages/community/owner-policy.ts";
+import { canonical } from "../packages/community/common.ts";
+import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { processIdentity } from "../deploy/linux/backend-state.ts";
-import {
-  canonicalDigest,
-  signRecord,
-  type TrustAnchor,
-} from "../deploy/linux/installed-records.ts";
 import {
   inspectWeb2Host,
   Web2HostInspectError,
   type Web2HostInspectionReport,
 } from "../deploy/linux/web2-host-inspect.ts";
+import { lowPortNamespace } from "./fixtures/low-port-namespace.ts";
+import type { CappedNamesOptions } from "./fixtures/web2-capped-names-service.ts";
+import {
+  SECRET_RPC_TOKEN,
+  SECRET_LEASE_TOKEN,
+  SECRET_SIGNED_TX,
+  SECRET_QUEUE_BODY,
+  SECRET_LYRICS,
+  SECRET_KEY_AUTH_CONTENT,
+  CUSTODY_REFERENCE_SENTINEL,
+  RAW_RPC_ERROR,
+  SAMPLE_TX_HASH,
+  SAMPLE_BLOCK_HASH,
+  SAMPLE_SAFE_HASH,
+  SAMPLE_ENROLL_SAFE_HASH,
+  SAMPLE_POST_ID,
+  SAMPLE_COMMUNITY_ID,
+  CUSTODY_PUBLISHER,
+  SAMPLE_CUSTODY,
+  LOW_BALANCE_CODE,
+  sha256Hex,
+  writePrivateJson,
+  createInstalledHostFixture,
+} from "./fixtures/web2-installed-host.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = resolve("deploy/linux/web2-host-inspect-cli.ts");
-
-const SECRET_RPC_TOKEN = "super-secret-rpc-token-998877";
-const SECRET_LEASE_TOKEN = "secret-lease-token-abcdef123456";
-const SECRET_SIGNED_TX = "0x02f870deadbeefcafebabe00112233445566778899aabbccddeeff";
-const SECRET_QUEUE_BODY = "secret-queue-payload-never-emit";
-const SECRET_LYRICS = "secret-unreleased-lyrics-line-one";
-const SECRET_KEY_AUTH_CONTENT = "secret-key-agent-auth-token-xyz";
-const CUSTODY_REFERENCE_SENTINEL = "publisher-key-reference-never-emit";
-const RAW_RPC_ERROR = "raw-provider-error-never-emit";
-
-const SAMPLE_TX_HASH =
-  "0x" + "11".repeat(32);
-const SAMPLE_BLOCK_HASH =
-  "0x" + "22".repeat(32);
-const SAMPLE_SAFE_HASH =
-  "0x" + "33".repeat(32);
-const SAMPLE_ENROLL_SAFE_HASH =
-  "0x" + "44".repeat(32);
-const SAMPLE_POST_ID =
-  "0x" + "55".repeat(32);
-const SAMPLE_COMMUNITY_ID =
-  "0x" + "66".repeat(32);
-const SAMPLE_PUBLISHER = "0x00000000000000000000000000000000000000aa";
-// Differs from the install plan publisher so a wrong source is visible.
-const CUSTODY_PUBLISHER = "0x00000000000000000000000000000000000000Ee";
-const SAMPLE_CUSTODY = { keyReference: CUSTODY_REFERENCE_SENTINEL, generation: 1, publisher: CUSTODY_PUBLISHER };
-const LOW_BALANCE_CODE = "publication_publisher_balance_low";
-const SAMPLE_CONTROLLER = "0x00000000000000000000000000000000000000bb";
-const SAMPLE_POSTS_CONTRACT = "0x00000000000000000000000000000000000000cc";
-const SAMPLE_LEARNING_CONTRACT = "0x00000000000000000000000000000000000000dd";
-
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
-
-async function writePrivateJson(filePath: string, value: unknown) {
-  await writeFile(filePath, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-  await chmod(filePath, 0o600);
-}
-
-interface HostFixtureOptions {
-  installationId?: string;
-  backendInstallationId?: string;
-  pinInstallationId?: string;
-  jobPhase?: string;
-  jobErrorCode?: string | null;
-  jobPolicy?: "catalog" | "owner";
-  jobLeaseUntil?: number;
-  jobDueAt?: number;
-  jobRowRevision?: number;
-  jobConfigRevision?: number;
-  publicationRevision?: number;
-  ownerWindowExpiresAt?: number;
-  includeMaintenanceGuard?: boolean;
-  includeUpgradeJournal?: boolean;
-  includePrivatePractice?: boolean;
-  includeDeadControlLock?: boolean;
-  includeReceiptCheck?: boolean;
-  leaveUncheckpointedWal?: boolean;
-  extraQueuePending?: boolean;
-  publisherCustody?: unknown;
-  /** The first plan was signed on inclusion, before its block was safe. */
-  enrolledOnInclusion?: boolean;
-}
-
-async function createInstalledHostFixture(opts: HostFixtureOptions = {}) {
-  const root = await mkdtemp(join(tmpdir(), "pirate-inspect-test-"));
-  await chmod(root, 0o700);
-
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const trust: TrustAnchor = {
-    keyId: "test-issuer-key-1",
-    spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
-  };
-  const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
-
-  const installationId = opts.installationId ?? "inst-web2-inspect-01";
-  const nowMs = 1_765_000_000_000;
-  const nowSec = Math.floor(nowMs / 1000);
-
-  const releaseRoot = join(root, "release");
-  const configDir = join(root, "config");
-  const secretsDir = join(configDir, "service-secrets");
-  const controlDir = join(root, "control");
-  const wizardDir = join(root, "wizard");
-  const pairingDir = join(root, "pairing");
-  const bindingDir = join(root, "binding");
-  const admissionDir = join(root, "admission");
-  const maintenanceDir = join(root, "maintenance");
-  const stateRoot = join(root, "state");
-  const dbRoot = join(stateRoot, "database");
-  const jobsRoot = join(stateRoot, "jobs");
-  const objectsRoot = join(stateRoot, "objects");
-  const readinessRoot = join(stateRoot, "readiness");
-  const pinJournalDir = join(wizardDir, "community-pin-journal");
-
-  for (const d of [
-    releaseRoot,
-    configDir,
-    secretsDir,
-    controlDir,
-    wizardDir,
-    pairingDir,
-    bindingDir,
-    admissionDir,
-    maintenanceDir,
-    stateRoot,
-    dbRoot,
-    jobsRoot,
-    objectsRoot,
-    readinessRoot,
-    pinJournalDir,
-  ]) {
-    await mkdir(d, { recursive: true, mode: 0o700 });
-    await chmod(d, 0o700);
-  }
-
-  const nodeSha = sha256Hex("fake-node-binary");
-  const releaseFiles: Record<string, string> = {
-    "toolchain/node": nodeSha,
-    "toolchain/node_modules/tsx/dist/loader.mjs": sha256Hex("loader"),
-    "toolchain/node_modules/tsx/package.json": sha256Hex("tsx"),
-    "source/backend.ts": sha256Hex("backend"),
-    "source/package.json": sha256Hex("pkg"),
-    "source/deploy/linux/local-install-main.ts": sha256Hex("a"),
-    "source/deploy/linux/local-installation.ts": sha256Hex("b"),
-    "source/deploy/linux/web2-local-installation.ts": sha256Hex("c"),
-    "source/deploy/linux/web2-launch.ts": sha256Hex("d"),
-    "source/deploy/linux/web2-service.ts": sha256Hex("e"),
-    "source/deploy/linux/web2-runtime-binding.ts": sha256Hex("f"),
-    "source/packages/community/web2-native-business-binding.ts": sha256Hex("g"),
-    "wizard/index.html": sha256Hex("html"),
-  };
-  const sourceHashes = { "backend.ts": releaseFiles["source/backend.ts"]! };
-  const releaseBody = {
-    schema: "pirate.linux-web2-bootstrap-release/1" as const,
-    sourceHead: "a".repeat(40),
-    sourceTree: "b".repeat(40),
-    root: releaseRoot,
-    sourceRoot: join(releaseRoot, "source"),
-    execution: {
-      node: "toolchain/node" as const,
-      nodeSha256: nodeSha,
-      nodeVersion: "v24.18.1" as const,
-      loader: "toolchain/node_modules/tsx/dist/loader.mjs" as const,
-      tsxVersion: "4.20.6" as const,
-      backend: "source/backend.ts" as const,
-    },
-    files: releaseFiles,
-    sourceHashes,
-    artifactDigest: "0x" + canonicalDigest(releaseFiles),
-    sourceDigest: "0x" + canonicalDigest(sourceHashes),
-    imageId: "sha256:" + "c".repeat(64),
-  };
-  const signedRelease = signRecord(releaseBody, trust, pkcs8);
-
-  const runtimeProfileFile = join(configDir, "web2-runtime-profile.json");
-  await writePrivateJson(runtimeProfileFile, {
-    schema: "pirate.linux-web2-runtime/1",
-    installationId,
-    backendConfigurationFile: join(releaseRoot, "source/backend.ts"),
-    wizardDirectory: wizardDir,
-    pairingNonceDirectory: pairingDir,
-    frontPort: 3101,
-    innerPort: 3102,
-  });
-
-  const configFile = join(configDir, "web2-local-installation.json");
-  await writePrivateJson(configFile, {
-    schema: "pirate.web2-local-installation/1",
-    release: signedRelease,
-    trust,
-    runtimeProfileFile,
-  });
-
-  const selfProc = await processIdentity(process.pid);
-  assert(selfProc, "self processIdentity must be available on Linux");
-
-  const durableScope = "d".repeat(64);
-  const hostFingerprint = "e".repeat(64);
-  const currentAdmissionFile = join(admissionDir, "web2-host-admission.json");
-  const bindingPolicyBody = {
-    schema: "pirate.web2-runtime-binding-policy/1" as const,
-    bootstrapArtifactDigest: releaseBody.artifactDigest,
-    bootstrapSourceDigest: releaseBody.sourceDigest,
-    installationId,
-    generation: 2,
-    issuedAt: nowMs - 60_000,
-    expiresAt: nowMs + 86_400_000,
-    origin: "https://community.example.test",
-    hostFingerprint,
-    graph: {
-      installationId,
-      releaseRoot,
-      durableScope,
-      stateRoots: {
-        database: dbRoot,
-        jobs: jobsRoot,
-        objects: objectsRoot,
-        readiness: readinessRoot,
-        configuration: bindingDir,
-      },
-    },
-    target: {
-      installationId,
-      maintenanceDirectory: maintenanceDir,
-      stateRoot,
-      hostWriters: [selfProc],
-    },
-    ingress: { origin: "https://community.example.test" },
-    currentAdmissionFile,
-    bindingDirectory: bindingDir,
-    nativeRuntimeDirectory: join(root, "native-runtime"),
-    ...(opts.includePrivatePractice ? { privatePractice: { enabled: true } } : {}),
-    ...(opts.publisherCustody !== undefined ? { publisherCustody: opts.publisherCustody } : {}),
-  };
-  const signedBindingPolicy = signRecord(bindingPolicyBody, trust, pkcs8);
-
-  const keyAuthFile = join(secretsDir, "key-auth.txt");
-  await writeFile(keyAuthFile, SECRET_KEY_AUTH_CONTENT, { mode: 0o600 });
-
-  const backendFile = join(secretsDir, "backend.json");
-  await writePrivateJson(backendFile, {
-    schema: "pirate.production-web2-bootstrap/1",
-    installationId: opts.backendInstallationId ?? installationId,
-    controlDirectory: controlDir,
-    bootstrap: signedRelease,
-    trust,
-    bindingPolicy: signedBindingPolicy,
-    keyAuthenticationFile: keyAuthFile,
-    keyAgent: {
-      socket: join(secretsDir, "agent.sock"),
-      web2SigningDirectory: join(secretsDir, "signing"),
-    },
-    rpcTransportUrl: `https://rpc.example.test/v1/${SECRET_RPC_TOKEN}`,
-    wizardDirectory: wizardDir,
-  });
-
-  // Signed web2-original.json (install-time enrollment safeBlock = 50)
-  const planId = "plan-01";
-  const installPlanBody = {
-    schema: "pirate.linux-web2-install-plan/1" as const,
-    planId,
-    installationId,
-    durableScope,
-    generation: 2,
-    hostFingerprint,
-    draft: {
-      origin: "https://community.example.test",
-      deployment: { profile: "web2-first-song/1" },
-      enrollment: {
-        enrollmentId: "0x" + "77".repeat(32),
-        communityId: SAMPLE_COMMUNITY_ID,
-      },
-      configuration: {
-        installationId: "0x" + "88".repeat(32),
-        communityId: SAMPLE_COMMUNITY_ID,
-        configurationRevision: 1,
-        publisher: SAMPLE_PUBLISHER,
-        controller: SAMPLE_CONTROLLER,
-        postsContract: SAMPLE_POSTS_CONTRACT,
-        chainId: 6343,
-        app: { origin: "https://community.example.test" },
-      },
-    },
-    enrollment: {
-      schema: "pirate.linux-web2-enrollment-evidence/1" as const,
-      transactionHash: "0x" + "99".repeat(32),
-      registrationBlock: "48",
-      registrationBlockHash: "0x" + "aa".repeat(32),
-      ...(opts.enrolledOnInclusion
-        ? { includedBlock: "50", includedBlockHash: SAMPLE_ENROLL_SAFE_HASH }
-        : { safeBlock: "50", safeBlockHash: SAMPLE_ENROLL_SAFE_HASH }),
-      observedAt: "2026-12-15T10:00:00Z",
-      configurationRevision: 1,
-      configurationSha256: "0x" + "bb".repeat(32),
-    },
-  };
-  await writePrivateJson(
-    join(bindingDir, "web2-original.json"),
-    signRecord(installPlanBody, trust, pkcs8),
-  );
-
-  // Signed currentAdmissionFile
-  await writePrivateJson(
-    currentAdmissionFile,
-    signRecord(
-      {
-        schema: "pirate.linux-web2-host-admission/1",
-        installationId,
-        communityId: SAMPLE_COMMUNITY_ID,
-        generation: 2,
-        issuedAt: nowMs - 30_000,
-        expiresAt: nowMs + 86_400_000,
-        hostFingerprint,
-      },
-      trust,
-      pkcs8,
-    ),
-  );
-
-  // Signed web2-publishing-activation.json with owner window
-  const ownerWindowValidFrom = nowSec - 3600;
-  const ownerWindowExpiresAt = opts.ownerWindowExpiresAt ?? nowSec + 7200;
-  await writePrivateJson(
-    join(admissionDir, "web2-publishing-activation.json"),
-    signRecord(
-      {
-        schema: "pirate.web2-publishing-activation/1",
-        installationId,
-        generation: 2,
-        planId,
-        managedProfileGeneration: 3,
-        attachment: {
-          selection: {
-            grant: {
-              validFrom: ownerWindowValidFrom,
-              expiresAt: ownerWindowExpiresAt,
-            },
-          },
-        },
-      },
-      trust,
-      pkcs8,
-    ),
-  );
-
-  if (opts.includePrivatePractice) {
-    await writePrivateJson(
-      join(admissionDir, "web2-private-practice-activation.json"),
-      signRecord(
-        {
-          schema: "pirate.web2-private-practice-activation/1",
-          installationId,
-          generation: 2,
-          planId,
-          communityId: SAMPLE_COMMUNITY_ID,
-          configurationRevision: 2,
-          learningRecords: SAMPLE_LEARNING_CONTRACT,
-          danceOwnerContextExpiresAtSeconds: nowSec + 315_360_000,
-        },
-        trust,
-        pkcs8,
-      ),
-    );
-  }
-
-  // Control lock + operation lease + optional maintenance guard
-  const holder = opts.includeDeadControlLock
-    ? { ...selfProc, hostPid: 999_999_999, hostStartTicks: "1" }
-    : selfProc;
-  await writePrivateJson(join(controlDir, "active-web2-service.json"), {
-    schema: "pirate.web2-service-control/1",
-    installationId,
-    operationId: "web2-service-op-1",
-    ownerKind: opts.includeDeadControlLock ? "web2-upgrade-cli" : undefined,
-    holder,
-  });
-
-  const bootDir = join(controlDir, "service-boot-abc123");
-  await mkdir(bootDir, { mode: 0o700 });
-  await writePrivateJson(join(bootDir, "active-operation.json"), {
-    operationId: "web2-service-op-1",
-    installationId,
-    intentDigest: "f".repeat(64),
-    holder: selfProc,
-  });
-  await writePrivateJson(join(bootDir, "ingress-evidence.json"), {
-    operationId: "web2-service-op-1",
-    installationId,
-    phase: "public-ingress-process",
-    facts: { identity: selfProc },
-  });
-  const nativeBootDir = join(root, "native-runtime", "boot-001");
-  await mkdir(nativeBootDir, { recursive: true, mode: 0o700 });
-  await chmod(join(root, "native-runtime"), 0o700);
-  await chmod(nativeBootDir, 0o700);
-  await writePrivateJson(join(nativeBootDir, "serve-process.json"), {
-    identity: selfProc,
-  });
-
-  if (opts.includeMaintenanceGuard) {
-    await writePrivateJson(join(maintenanceDir, "maintenance-guard.json"), {
-      schema: "pirate.maintenance-guard/1",
-      installationId,
-      operationId: "maint-op-1",
-      intent: { relativePath: "intent.json", sha256: "1".repeat(64) },
-      holder: selfProc,
-    });
-  }
-
-  if (opts.includeUpgradeJournal) {
-    await writePrivateJson(join(bindingDir, "web2-upgrade-journal.json"), {
-      phase: "starting",
-      rollbackFromPhase: null,
-    });
-  }
-
-  // Wizard recovery original + marker
-  const wizardPolicyHash = "2".repeat(64);
-  await writePrivateJson(join(wizardDir, "web2-wizard-original.json"), {
-    schema: "pirate.web2-wizard-original/1",
-    policyHash: wizardPolicyHash,
-    enrollment: {
-      enrollmentId: "0x" + "77".repeat(32),
-      operations: [
-        {
-          kind: "registration",
-          state: "consumed",
-          transactionHash: "0x" + "99".repeat(32),
-          receipt: { transactionHash: "0x" + "99".repeat(32) },
-        },
-      ],
-    },
-  });
-  await writeFile(
-    join(wizardDir, "web2-wizard-initialized.json"),
-    JSON.stringify({
-      schema: "pirate.web2-wizard-initialized/1",
-      policyHash: wizardPolicyHash,
-    }) + "\n",
-    { mode: 0o600 },
-  );
-
-  // 1) D1 application SQLite DB (nested below stateRoots.database in WAL mode)
-  const nestedDbDir = join(dbRoot, "miniflare-D1DatabaseObject");
-  await mkdir(nestedDbDir, { mode: 0o700 });
-  const d1Path = join(nestedDbDir, "application.sqlite");
-  const d1 = new DatabaseSync(d1Path);
-  d1.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA wal_autocheckpoint = 0;
-    CREATE TABLE media_submissions (
-      submission_id TEXT PRIMARY KEY,
-      post_id TEXT NOT NULL,
-      metadata_json TEXT NOT NULL,
-      upload_state TEXT NOT NULL
-    );
-    CREATE TABLE publication_jobs (
-      job_id TEXT PRIMARY KEY,
-      submission_id TEXT NOT NULL UNIQUE,
-      input_hash TEXT NOT NULL,
-      authority_json TEXT NOT NULL,
-      phase TEXT NOT NULL,
-      progress_json TEXT NOT NULL DEFAULT '{}',
-      revision INTEGER NOT NULL DEFAULT 0,
-      lease_token TEXT,
-      lease_until INTEGER NOT NULL DEFAULT 0,
-      due_at INTEGER NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      error_code TEXT,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-    CREATE TABLE external_operations (
-      operation_id TEXT PRIMARY KEY,
-      job_id TEXT NOT NULL,
-      step TEXT NOT NULL,
-      request_hash TEXT NOT NULL,
-      request_json TEXT NOT NULL,
-      status TEXT NOT NULL,
-      prepared_json TEXT,
-      provider_id TEXT,
-      result_json TEXT,
-      error_code TEXT,
-      started_at INTEGER,
-      completed_at INTEGER,
-      UNIQUE(job_id, step)
-    );
-    CREATE TABLE external_operation_reconciliations (
-      operation_id TEXT NOT NULL,
-      proof_sha256 TEXT NOT NULL,
-      proof_json TEXT NOT NULL,
-      observed_at INTEGER NOT NULL,
-      PRIMARY KEY(operation_id, proof_sha256)
-    );
-    CREATE TABLE publication_catalog_obligations (
-      job_id TEXT PRIMARY KEY,
-      intent_json TEXT NOT NULL,
-      intent_sha256 TEXT NOT NULL,
-      reservation_id TEXT NOT NULL UNIQUE,
-      state TEXT NOT NULL,
-      posting_json TEXT,
-      chain_receipt_json TEXT,
-      promotion_receipt_json TEXT
-    );
-    CREATE TABLE publication_amendments (
-      job_id TEXT PRIMARY KEY,
-      amendment_sha256 TEXT NOT NULL UNIQUE,
-      signed_json TEXT NOT NULL,
-      predecessor_operation_id TEXT NOT NULL,
-      successor_operation_id TEXT NOT NULL UNIQUE,
-      created_at INTEGER NOT NULL
-    );
-  `);
-
-  const jobId = "publication:sub-001";
-  const submissionId = "sub-001";
-  const isCatalog = (opts.jobPolicy ?? "catalog") === "catalog";
-  const policyObj = isCatalog
-    ? { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH }
-    : { version: OWNER_POLICY_VERSION, sha256: OWNER_POLICY_HASH };
-  const jobConfigRevision = opts.jobConfigRevision ?? 2;
-  const pubRevision = opts.publicationRevision ?? 1;
-  const jobRowRevision = opts.jobRowRevision ?? 7;
-  const jobPhase = opts.jobPhase ?? "catalog_confirm";
-  const jobErrorCode = opts.jobErrorCode ?? null;
-  const jobLeaseUntil = opts.jobLeaseUntil ?? nowMs + 120_000;
-  const jobDueAt = opts.jobDueAt ?? nowMs - 5_000;
-
-  const authorityJson = canonical({
-    communityId: SAMPLE_COMMUNITY_ID,
-    configurationRevision: jobConfigRevision,
-    policy: policyObj,
-  });
-
-  const pubResult = {
-    transactionHash: SAMPLE_TX_HASH,
-    blockHash: SAMPLE_BLOCK_HASH,
-    blockNumber: "100",
-    postId: SAMPLE_POST_ID,
-    revision: pubRevision,
-  };
-
-  const progressJson = canonical({
-    ...(isCatalog ? { catalog_reserve: { state: "ready" } } : { admission: { ok: true } }),
-    pin_audio: { cid: "bafyaudio" },
-    pin_lyrics: { cid: "bafylyrics" },
-    pin_manifest: { cid: "bafymanifest" },
-    publication: pubResult,
-    ...(opts.includeReceiptCheck
-      ? {
-          resumePhase: "publication",
-          receiptCheck: {
-            binding: hashJson({ op: "op-pub", req: "r" }),
-            revision: jobRowRevision,
-            until: nowMs + 60_000,
-          },
-        }
-      : {}),
-  });
-
-  d1.prepare(
-    `INSERT INTO media_submissions(submission_id, post_id, metadata_json, upload_state) VALUES(?,?,?,?)`,
-  ).run(
-    submissionId,
-    SAMPLE_POST_ID,
-    JSON.stringify({ title: "Track", lyrics: { sourceText: SECRET_LYRICS } }),
-    "sealed",
-  );
-
-  d1.prepare(
-    `INSERT INTO publication_jobs(job_id, submission_id, input_hash, authority_json, phase, progress_json, revision, lease_token, lease_until, due_at, attempts, error_code, created_at, updated_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(
-    jobId,
-    submissionId,
-    "0x" + "12".repeat(32),
-    authorityJson,
-    jobPhase,
-    progressJson,
-    jobRowRevision,
-    SECRET_LEASE_TOKEN,
-    jobLeaseUntil,
-    jobDueAt,
-    3,
-    jobErrorCode,
-    nowMs - 60_000,
-    nowMs - 1_000,
-  );
-
-  const opPubId = "op-pub-001";
-  const opAudioId = "op-pin-audio-001";
-  d1.prepare(
-    `INSERT INTO external_operations(operation_id, job_id, step, request_hash, request_json, status, prepared_json, provider_id, result_json, error_code, started_at, completed_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(
-    opAudioId,
-    jobId,
-    "pin_audio",
-    "0x" + "21".repeat(32),
-    "{}",
-    "confirmed",
-    "{}",
-    "pin-provider-1",
-    canonical({ cid: "bafyaudio" }),
-    null,
-    nowMs - 50_000,
-    nowMs - 45_000,
-  );
-
-  d1.prepare(
-    `INSERT INTO external_operations(operation_id, job_id, step, request_hash, request_json, status, prepared_json, provider_id, result_json, error_code, started_at, completed_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(
-    opPubId,
-    jobId,
-    "publication",
-    "0x" + "31".repeat(32),
-    "{}",
-    opts.includeReceiptCheck ? "uncertain" : "confirmed",
-    canonical({
-      replay: {
-        kind: "same_signed_transaction",
-        signedTransaction: SECRET_SIGNED_TX,
-        transactionHash: SAMPLE_TX_HASH,
-      },
-    }),
-    SAMPLE_TX_HASH,
-    opts.includeReceiptCheck ? null : canonical(pubResult),
-    opts.includeReceiptCheck ? "reconcile_receipt_not_found" : null,
-    nowMs - 30_000,
-    opts.includeReceiptCheck ? null : nowMs - 20_000,
-  );
-
-  d1.prepare(
-    `INSERT INTO external_operation_reconciliations(operation_id, proof_sha256, proof_json, observed_at) VALUES(?,?,?,?)`,
-  ).run(opPubId, "0x" + "41".repeat(32), "{}", nowMs - 15_000);
-
-  if (isCatalog) {
-    const intentObj = {
-      jobId,
-      submissionId,
-      communityId: SAMPLE_COMMUNITY_ID,
-      postId: SAMPLE_POST_ID,
-      configurationRevision: jobConfigRevision,
-      publicationRevision: pubRevision,
-    };
-    const postingObj = {
-      operationId: opPubId,
-      requestHash: "0x" + "31".repeat(32),
-      signedTransaction: SECRET_SIGNED_TX,
-      transactionHash: SAMPLE_TX_HASH,
-      nonce: 4,
-    };
-    d1.prepare(
-      `INSERT INTO publication_catalog_obligations(job_id, intent_json, intent_sha256, reservation_id, state, posting_json, chain_receipt_json, promotion_receipt_json)
-       VALUES(?,?,?,?,?,?,?,?)`,
-    ).run(
-      jobId,
-      canonical(intentObj),
-      hashJson(intentObj),
-      "res-001",
-      "receipt",
-      canonical(postingObj),
-      canonical(pubResult),
-      null,
-    );
-  }
-
-  // Note: do NOT checkpoint if leaveUncheckpointedWal !== false, so WAL has live frames!
-  if (opts.leaveUncheckpointedWal === false) {
-    d1.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-  }
-  d1.close();
-
-  // 2) Queue SQLite DB in stateRoots.jobs (workerd _cf_KV + _cf_ALARM)
-  const nestedJobsDir = join(jobsRoot, "queue-v1-" + "a".repeat(64));
-  await mkdir(nestedJobsDir, { mode: 0o700 });
-  const queueDbPath = join(nestedJobsDir, "queue.sqlite");
-  const qdb = new DatabaseSync(queueDbPath);
-  qdb.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA wal_autocheckpoint = 0;
-    CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID;
-    CREATE TABLE _cf_ALARM (id INTEGER PRIMARY KEY, time INTEGER);
-  `);
-  qdb.prepare("INSERT INTO _cf_KV(key, value) VALUES(?, ?)").run("identity", Buffer.from("id"));
-  qdb.prepare("INSERT INTO _cf_KV(key, value) VALUES(?, ?)").run(
-    "stats",
-    Buffer.from(JSON.stringify({ pending: opts.extraQueuePending ? 1 : 0, dead: 1 })),
-  );
-  qdb.prepare("INSERT INTO _cf_KV(key, value) VALUES(?, ?)").run(
-    "d:dead-msg-1",
-    Buffer.from(SECRET_QUEUE_BODY),
-  );
-  if (opts.extraQueuePending) {
-    const dueTs = nowMs + 15_000;
-    qdb.prepare("INSERT INTO _cf_KV(key, value) VALUES(?, ?)").run(
-      "m:msg-1",
-      Buffer.from(SECRET_QUEUE_BODY),
-    );
-    qdb.prepare("INSERT INTO _cf_KV(key, value) VALUES(?, ?)").run(
-      `t:${String(dueTs).padStart(16, "0")}:msg-1`,
-      Buffer.from("msg-1"),
-    );
-    qdb.prepare("INSERT INTO _cf_ALARM(id, time) VALUES(1, ?)").run(dueTs);
-  }
-  qdb.close();
-
-  // 3) Pin journal SQLite DB in wizardDirectory/community-pin-journal/pin-journal.sqlite
-  const pinDbPath = join(pinJournalDir, "pin-journal.sqlite");
-  const pdb = new DatabaseSync(pinDbPath);
-  pdb.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA wal_autocheckpoint = 0;
-    CREATE TABLE pin_installation (id INTEGER PRIMARY KEY CHECK(id=1), installation_id TEXT NOT NULL);
-    CREATE TABLE owner_budget_windows (scope TEXT PRIMARY KEY, valid_from INTEGER NOT NULL, expires_at INTEGER NOT NULL, limits_sha256 TEXT NOT NULL);
-    CREATE TABLE owner_releases (job_id TEXT PRIMARY KEY, release_key TEXT NOT NULL UNIQUE, owner_scope TEXT NOT NULL, request_hash TEXT NOT NULL, context_json TEXT NOT NULL, admission_sha256 TEXT NOT NULL, created_at INTEGER NOT NULL);
-    CREATE TABLE funded_pins (operation_id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, grant_hash TEXT NOT NULL, intent_json TEXT NOT NULL, state TEXT NOT NULL, provider_receipt_json TEXT, result_json TEXT, created_at INTEGER NOT NULL);
-    CREATE TABLE spending_budgets (scope TEXT NOT NULL, period TEXT NOT NULL, asset TEXT NOT NULL, ceiling TEXT NOT NULL, reserved TEXT NOT NULL DEFAULT '0', spent TEXT NOT NULL DEFAULT '0', version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,period,asset));
-    CREATE TABLE spending_reservations (reservation_id TEXT NOT NULL, scope TEXT NOT NULL, period TEXT NOT NULL, asset TEXT NOT NULL, request_hash TEXT NOT NULL, amount TEXT NOT NULL, actual TEXT, status TEXT NOT NULL, PRIMARY KEY(reservation_id,scope,period,asset));
-    CREATE TABLE video_pin_removals (operation_id TEXT PRIMARY KEY, completed INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE video_pin_removal_attempts (id INTEGER PRIMARY KEY);
-  `);
-  pdb.prepare("INSERT INTO pin_installation(id, installation_id) VALUES(1, ?)").run(
-    opts.pinInstallationId ?? installationId,
-  );
-  pdb.prepare(
-    "INSERT INTO owner_budget_windows(scope, valid_from, expires_at, limits_sha256) VALUES(?,?,?,?)",
-  ).run("owner-scope-1", ownerWindowValidFrom, ownerWindowExpiresAt, "a".repeat(64));
-  pdb.prepare(
-    "INSERT INTO owner_releases(job_id, release_key, owner_scope, request_hash, context_json, admission_sha256, created_at) VALUES(?,?,?,?,?,?,?)",
-  ).run(jobId, "rel-key-1", "owner-scope-1", "b".repeat(64), "{}", "c".repeat(64), nowMs - 55_000);
-  pdb.prepare(
-    "INSERT INTO funded_pins(operation_id, request_hash, grant_hash, intent_json, state, provider_receipt_json, result_json, created_at) VALUES(?,?,?,?,?,?,?,?)",
-  ).run(
-    opAudioId,
-    "0x" + "21".repeat(32),
-    "d".repeat(64),
-    "{}",
-    "confirmed",
-    JSON.stringify({ secretHeader: "never-leak-provider-receipt" }),
-    canonical({ cid: "bafyaudio" }),
-    nowMs - 49_000,
-  );
-  pdb.prepare(
-    "INSERT INTO spending_budgets(scope, period, asset, ceiling, reserved, spent, version) VALUES(?,?,?,?,?,?,?)",
-  ).run("owner-scope-1", "p1", "pin_adds", "10", "1", "1", 1);
-  pdb.prepare(
-    "INSERT INTO spending_reservations(reservation_id, scope, period, asset, request_hash, amount, actual, status) VALUES(?,?,?,?,?,?,?,?)",
-  ).run("res-hold-1", "owner-scope-1", "p1", "pin_adds", "e".repeat(64), "1", null, "reserved");
-  pdb.close();
-
-  return {
-    root,
-    configFile,
-    runtimeProfileFile,
-    backendFile,
-    d1Path,
-    queueDbPath,
-    pinDbPath,
-    jobId,
-    nowMs,
-    rpcUrl: `https://rpc.example.test/v1/${SECRET_RPC_TOKEN}`,
-    cleanup: () => rm(root, { recursive: true, force: true }),
-  };
-}
 
 function assertNoSecrets(report: unknown) {
   const serialized = JSON.stringify(report);
@@ -2262,5 +1528,208 @@ test("inspection reports a block recorded on inclusion separately, never as safe
       { blockNumber: "50", blockHash: SAMPLE_ENROLL_SAFE_HASH.toLowerCase() });
   } finally {
     await fx.cleanup();
+  }
+});
+
+// Ways the report could mislead about a name that is switched off:
+// 1. It stays silent, or blames a record of an earlier boot or ingress.
+// 2. It calls a name enabled although nothing is running.
+// 3. It prints a path or a secret from a damaged record.
+test("the report says which optional name is off, why, and only for the service that runs now", async () => {
+  const plain = await createInstalledHostFixture();
+  try {
+    const report = await inspectWeb2Host({ configurationFile: plain.configFile, now: () => plain.nowMs });
+    assert.deepEqual(report.names, { hnsRedirect: null, ensMirror: null });
+  } finally { await rm(plain.root, { recursive: true, force: true }); }
+
+  const fx = await createInstalledHostFixture({ names: { hnsRedirect: { hnsHostname: "club.18p" }, ensMirrorAdmissionSha256: "a".repeat(64) } });
+  try {
+    const control = join(fx.root, "control"), boot = join(control, "service-boot-abc123");
+    const alive = await processIdentity(process.pid), dead = { ...alive!, hostStartTicks: "1" };
+    const put = (name: string, phase: string, sequence: number, facts: object, directory = boot) =>
+      writePrivateJson(join(directory, name), { operationId: "web2-service-op-1", phase, sequence, facts });
+    const names = async () => {
+      const report = await inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+      return { ...report.names, codes: report.explanations.filter(row => row.stage === "names").map(row => row.code),
+        text: JSON.stringify(report) };
+    };
+    const enabled = { status: "enabled", reason: null };
+    await tagLock(fx.root, "web2-service");
+    await put("e0.json", "ens-mirror-enabled", 2, {});
+    // An earlier boot had a fault. Its process is gone.
+    const old = join(control, "service-boot-old");
+    await mkdir(old, { mode: 0o700 });
+    await writePrivateJson(join(old, "active-operation.json"), { operationId: "old", installationId: "x", holder: dead });
+    await put("a.json", "public-ingress-redirect-disabled", 1, { reason: "ENOENT" }, old);
+    await put("b.json", "ens-mirror-disabled", 2, { reason: "ENOENT" }, old);
+    await put("ingress-evidence.json", "public-ingress-process", 1, { identity: alive, hnsHostname: "club.18p" });
+    let seen = await names();
+    assert.deepEqual([seen.hnsRedirect, seen.ensMirror, seen.codes], [{ hnsHostname: "club.18p", ...enabled }, enabled, []]);
+
+    // This boot left both out. The second record of the ingress is the later one.
+    await put("r1.json", "public-ingress-redirect-disabled", 10, { reason: "shared_ingress_unprivileged_port_start" });
+    await put("r2.json", "public-ingress-redirect-disabled", 9, { reason: "ENOENT" });
+    await put("e1.json", "ens-mirror-disabled", 3, { reason: "web2_ens_mirror_admission_digest_mismatch" });
+    await put("ingress-evidence.json", "public-ingress-process", 11, { identity: alive });
+    seen = await names();
+    assert.deepEqual([seen.hnsRedirect, seen.ensMirror, seen.codes], [
+      { hnsHostname: "club.18p", status: "disabled", reason: "shared_ingress_unprivileged_port_start" },
+      { status: "disabled", reason: "web2_ens_mirror_admission_digest_mismatch" }, ["hns_redirect_disabled", "ens_mirror_disabled"]]);
+
+    // The same service started its ingress again, now with the redirect.
+    await put("ingress-evidence.json", "public-ingress-process", 12, { identity: alive, hnsHostname: "club.18p" });
+    assert.deepEqual((await names()).hnsRedirect, { hnsHostname: "club.18p", ...enabled });
+
+    await put("ingress-evidence.json", "public-ingress-process", 13, { identity: alive });
+    await put("r1.json", "public-ingress-redirect-disabled", 10, { reason: "/private/leaf.key never-emit" });
+    seen = await names();
+    assert.equal(seen.hnsRedirect?.reason, "redacted_unrecognized_reason");
+    assert(!seen.text.includes("never-emit"));
+    // A stopped wait has the one Node code without a leading E. No other text in capitals is shown.
+    for (const [reason, shown] of [["ABORT_ERR", "ABORT_ERR"], ["SECRET_TOKEN", "redacted_unrecognized_reason"],
+      ["ABORT_ERR_SECRET_TOKEN", "redacted_unrecognized_reason"], ["ABORT", "redacted_unrecognized_reason"]] as const) {
+      await put("r1.json", "public-ingress-redirect-disabled", 10, { reason });
+      seen = await names();
+      assert.equal(seen.hnsRedirect?.reason, shown);
+      assert(!seen.text.includes("SECRET_TOKEN"));
+    }
+
+    await put("ingress-evidence.json", "public-ingress-process", 13, { identity: dead });
+    assert.deepEqual((await names()).hnsRedirect, { hnsHostname: "club.18p", status: "not_running", reason: null });
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+const NAMED_HOST = { names: { hnsRedirect: { hnsHostname: "club.18p" }, ensMirrorAdmissionSha256: "a".repeat(64) } };
+async function tagLock(root: string, ownerKind: string | undefined, holder?: object) {
+  const path = join(root, "control/active-web2-service.json");
+  await writePrivateJson(path, { ...JSON.parse(await readFile(path, "utf8")), ownerKind, ...(holder ? { holder } : {}) });
+}
+async function nameStates(fx: Awaited<ReturnType<typeof createInstalledHostFixture>>) {
+  const { names } = await inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+  return { redirect: [names.hnsRedirect?.status, names.hnsRedirect?.reason], mirror: [names.ensMirror?.status, names.ensMirror?.reason] };
+}
+const NOT_RUNNING = { redirect: ["not_running", null], mirror: ["not_running", null] };
+
+// The lock alone does not mean that the site runs: an upgrade, a restore and the
+// other offline tools hold the same lock while the site is stopped.
+test("a tool that holds the lock of a stopped site leaves both names not running", async () => {
+  const fx = await createInstalledHostFixture(NAMED_HOST);
+  try {
+    const boot = join(fx.root, "control/service-boot-abc123");
+    // A restore takes the lock as an offline tool. A host agent is no web server either.
+    for (const hnsHostname of ["club.18p", undefined]) {
+      await writePrivateJson(join(boot, "ingress-evidence.json"), { phase: "public-ingress-process", sequence: 1,
+        facts: { identity: await processIdentity(process.pid), hnsHostname } });
+      for (const kind of ["web2-upgrade-cli", "web2-offline-tool", "web2-host-agent"]) {
+        await tagLock(fx.root, kind);
+        assert.deepEqual(await nameStates(fx), NOT_RUNNING, kind);
+      }
+    }
+    await rm(boot, { recursive: true });
+    assert.deepEqual(await nameStates(fx), NOT_RUNNING, "a tool without a boot folder yet");
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+// This inspector can read the whole identity of the holder, as root can.
+test("a readable running service without its records shows unknown names, never enabled", async () => {
+  const fx = await createInstalledHostFixture(NAMED_HOST);
+  try {
+    const boot = join(fx.root, "control/service-boot-abc123");
+    await writePrivateJson(join(boot, "ingress-evidence.json"), { phase: "public-ingress-process", sequence: 1,
+      facts: { identity: await processIdentity(process.pid), hnsHostname: "club.18p" } });
+    await tagLock(fx.root, "web2-service");
+    const enabled = ["enabled", null];
+    assert.deepEqual(await nameStates(fx), { redirect: enabled, mirror: ["unknown", "ens_mirror_state_not_recorded"] });
+    await writePrivateJson(join(boot, "mirror.json"), { phase: "ens-mirror-enabled", sequence: 2, facts: {} });
+    assert.deepEqual(await nameStates(fx), { redirect: enabled, mirror: enabled });
+    // A lock of an older release names no kind, so nothing proves a web service.
+    await tagLock(fx.root, undefined);
+    const unproven = ["unknown", "service_process_unverified"];
+    assert.deepEqual(await nameStates(fx), { redirect: unproven, mirror: unproven });
+    await tagLock(fx.root, "web2-service");
+    await rm(join(boot, "ingress-evidence.json"));
+    assert.deepEqual(await nameStates(fx), { redirect: ["unknown", "ingress_state_not_recorded"], mirror: enabled });
+    await rm(boot, { recursive: true });
+    assert.deepEqual(await nameStates(fx), { redirect: unproven, mirror: unproven }, "the lock comes before the boot folder");
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+test("a leftover redirect notice without a running web server is not reported as disabled", async () => {
+  const fx = await createInstalledHostFixture(NAMED_HOST);
+  try {
+    const control = join(fx.root, "control");
+    await writePrivateJson(join(control, "service-boot-abc123/notice.json"),
+      { phase: "public-ingress-redirect-disabled", sequence: 1, facts: { reason: "ENOENT" } });
+    await tagLock(fx.root, "web2-service");
+    assert.deepEqual((await nameStates(fx)).redirect, ["disabled", "ENOENT"], "the service still runs");
+    await tagLock(fx.root, "web2-upgrade-cli");
+    assert.deepEqual(await nameStates(fx), NOT_RUNNING, "a tool holds the lock");
+    await tagLock(fx.root, "web2-service", { ...await processIdentity(process.pid), hostStartTicks: "1" });
+    assert.deepEqual(await nameStates(fx), NOT_RUNNING, "the holder of the lock is dead");
+    await rm(join(control, "active-web2-service.json"));
+    assert.deepEqual(await nameStates(fx), NOT_RUNNING, "the lock was released");
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+// The installed unit holds CAP_NET_BIND_SERVICE, so Linux refuses its namespace
+// links to the inspector, which runs as the same user without capabilities.
+// 1. A running service is called stopped, and its fault notice disappears.
+// 2. A name is called enabled although the service recorded nothing about it.
+// 3. A released, killed or earlier service is called running.
+// 4. The inspector needs a capability, or a takeover accepts the unreadable owner.
+test("an inspector without capabilities reads the names of a running service that holds one", { timeout: 120000 }, async t => {
+  const run = await lowPortNamespace(t, 60000);
+  if (!run) return t.skip("this host does not allow a private network namespace");
+  const observe = async (floor: number, options: CappedNamesOptions = {}) => {
+    const seen = await run(floor, resolve("test/fixtures/web2-capped-names-service.ts"), "observe", JSON.stringify(options));
+    t.diagnostic(`floor ${floor} ${JSON.stringify(options)}: ${JSON.stringify(seen)}`);
+    return seen;
+  };
+  const names = (redirect: [string, string | null], mirror: [string, string | null], holder: string | null, notices: string[] = []) => ({
+    hnsRedirect: { hnsHostname: "club.18p", status: redirect[0], reason: redirect[1] },
+    ensMirror: { status: mirror[0], reason: mirror[1] }, holder, notices,
+  });
+  const stopped = (holder: string | null) => names(["not_running", null], ["not_running", null], holder);
+  const unknown = ["hns_redirect_state_unknown", "ens_mirror_state_unknown"];
+  const always = {
+    // The refusal is real, and neither takeover path treats it as a dead owner.
+    serviceStart: { identity: "EACCES", takeover: "web2_service_control_owner_still_active" },
+    upgradeStart: { identity: "EACCES", takeover: "EACCES" }, lockKept: true,
+    otherBoot: stopped("uncertain"), noLock: stopped(null), killed: stopped("dead"), released: stopped(null),
+    otherNamespace: names(["unknown", "service_process_unverified"], ["unknown", "service_process_unverified"], "uncertain", unknown),
+    unrecorded: names(["unknown", "ingress_state_not_recorded"], ["unknown", "ens_mirror_state_not_recorded"], "uncertain", unknown),
+    noBoot: names(["unknown", "service_process_unverified"], ["unknown", "service_process_unverified"], "uncertain", unknown),
+  };
+  const [healthy, raised, leaf] = await Promise.all([
+    observe(80), observe(1024, { badAdmission: true }), observe(80, { badLeaf: true })]);
+  assert.deepEqual(healthy, { ...always, mirrorOpened: true,
+    running: names(["enabled", null], ["enabled", null], "uncertain") });
+  assert.deepEqual(raised, { ...always, mirrorOpened: false,
+    running: names(["disabled", "shared_ingress_unprivileged_port_start"],
+      ["disabled", "web2_ens_mirror_admission_digest_mismatch"], "uncertain", ["hns_redirect_disabled", "ens_mirror_disabled"]) });
+  assert.deepEqual(leaf, { ...always, mirrorOpened: true,
+    running: names(["disabled", "ENOENT"], ["enabled", null], "uncertain", ["hns_redirect_disabled"]) });
+});
+
+// An exited owner that nobody has reaped also refuses its namespace links.
+test("an unreaped service is stopped, not unknown", async () => {
+  const fx = await createInstalledHostFixture({ names: { hnsRedirect: { hnsHostname: "club.18p" }, ensMirrorAdmissionSha256: "a".repeat(64) } });
+  const parent = spawn("/bin/sh", ["-c", "sleep 0.2 & echo $!; exec sleep 60"], { stdio: ["ignore", "pipe", "inherit"] });
+  try {
+    const pid = Number(String((await once(parent.stdout!, "data"))[0]));
+    const holder = await processIdentity(pid);
+    for (const file of ["active-web2-service.json", "service-boot-abc123/active-operation.json"]) {
+      const path = join(fx.root, "control", file);
+      await writePrivateJson(path, { ...JSON.parse(await readFile(path, "utf8")), holder });
+    }
+    const deadline = AbortSignal.timeout(5000);
+    while (!/\) Z /.test(await readFile(`/proc/${pid}/stat`, "utf8"))) await delay(20, undefined, { signal: deadline });
+    const report = await inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+    assert.equal(report.leases.controlLock.holder?.lifetime, "uncertain");
+    assert.deepEqual(report.names, { hnsRedirect: { hnsHostname: "club.18p", status: "not_running", reason: null },
+      ensMirror: { status: "not_running", reason: null } });
+  } finally {
+    parent.kill("SIGKILL");
+    await rm(fx.root, { recursive: true, force: true });
   }
 });

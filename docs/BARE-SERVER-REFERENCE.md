@@ -674,7 +674,7 @@ The repository has no command that writes these files for you. The operator writ
 | `bootstrapBody`, `bindingPolicyBody` | The unsigned release and policy. The policy holds the `live` and private practice selections, the target and the whole `graph`. |
 | `systemd` | `unitName`, `systemDirectory` and `serviceUser`, with optional `keyAgentUnit` and `requireEnabled`. |
 
-`priorCommitment` and `ensMirrorAdmissionFile` are optional. So is `temporaryAgent`, which holds the `socket` of the temporary agent.
+`priorCommitment` and `ensMirrorAdmissionFile` are optional. With `ensMirrorAdmissionFile`, `bindingPolicyBody` must have `ensMirrorAdmissionSha256`, the SHA-256 of the exact file. Provisioning refuses another file. Also optional is `temporaryAgent`, which holds the `socket` of the temporary agent.
 
 `bootstrapBody` is the whole of `bootstrap-body.json`, unchanged. `roles.requiredRoles` is the same list as `graph.requiredRoles`. `managedInputsFile` is `<serviceDirectory>/service-secrets/managed-inputs.json`. `requireEnabled` is `false`, because the unit is enabled later. `canonicalIngressCaFile` is the server’s public CA bundle, `/etc/ssl/certs/ca-certificates.crt` on Ubuntu, as its real path.
 
@@ -687,8 +687,8 @@ The next example is a complete `bindingPolicyBody` for a site with paid Live, St
   "generation": 1,
   "bootstrapArtifactDigest": "<artifactDigest from bootstrap-body.json>",
   "bootstrapSourceDigest": "<sourceDigest from bootstrap-body.json>",
-  "issuedAt": 1800000000000,
-  "expiresAt": 2115360000000,
+  "issuedAt": 1797900000000,
+  "expiresAt": 2113260000000,
   "origin": "https://<hostname>",
   "hostFingerprint": "<measured>",
   "preassignedCommunityKey": "<community key>",
@@ -812,9 +812,9 @@ The next example is a complete `bindingPolicyBody` for a site with paid Live, St
         "signatureChainId": 6343,
         "rpcUrl": "<chain RPC address>",
         "realtimeSpeechUrl": "wss://api.elevenlabs.io/v1/speech-to-text/realtime",
-        "quoteValidFrom": 1800000000,
-        "quoteValidUntil": 2115360000,
-        "cutoff": 2115360000
+        "quoteValidFrom": 1797900000,
+        "quoteValidUntil": 2113260000,
+        "cutoff": 2113260000
       }
     },
     "dance": {
@@ -1279,7 +1279,7 @@ sudo install -m 0644 "$AGENT_FILE" "/etc/systemd/system/$AGENT_UNIT"
 sudo install -m 0644 "$WEB_FILE" "/etc/systemd/system/$WEB_UNIT"
 ```
 
-For this dedicated HTTPS site, check the signed configuration has no shared HNS redirect. Check that Caddy runs as the service user, that 80 and 443 are free and that [the firewall permits them](#open-the-firewall). Read the port limit with `cat /proc/sys/net/ipv4/ip_unprivileged_port_start`. If it exceeds 80, the administrator must allow the service to bind low ports. The settings below grant that capability to the control process and its children. Stop here for shared HNS redirect. That route requires a separate network setup with an unprivileged port floor of 80 or lower and zero Caddy capabilities.
+For this dedicated HTTPS site, check the signed configuration has no shared HNS redirect. Check that Caddy runs as the service user, that 80 and 443 are free and that [the firewall permits them](#open-the-firewall). Read the port limit with `cat /proc/sys/net/ipv4/ip_unprivileged_port_start`. If it exceeds 80, the administrator must allow the service to bind low ports. The settings below grant that capability to the control process and its children. Stop here for shared HNS redirect. That route needs a port floor of 80 or lower first, and the release then takes the capability away from Caddy. The setup program does both checks, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name).
 
 Keep the generated units unchanged. For the permanent web service, the administrator creates the root-owned directory `/etc/systemd/system/<web-unit>.d` and a root-owned `0644` file named `site.conf` inside it. Substitute the complete web unit name including `.service` and the exact signed home path. If both ports already allow unprivileged listeners, omit the two capability lines here and both capability flags from the attended command below. Leave the key agent unchanged.
 
@@ -1501,8 +1501,12 @@ The guide builds these files with commands. The tables say what each field means
 | `serviceUser` | The account with ID `1000`, by default `pirate` |
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |
 | `caddy`, `ports` | A local copy of Caddy, and `front`, `inner` and `upstream` |
+| `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
+| `ensMirrorAdmissionFile` | Path of the host-signed ENS mirror admission, a private file of the service account. Needs `mirrors` in `services.json`, 1 to 16 CIDs with the `rootCid` of the admission |
 
-After the first run, only `services`, `recognition` and `caddy` may change. Any other change stops with `choices_changed`.
+The commitment covers the exact bytes of the admission. A fault in the redirect or in the admission at a later start switches off only that name. The journal says `hns_redirect_disabled` or `ens_mirror_disabled` with a reason, the host inspection shows the same under `names`, and the site itself still starts. `ingress_port_in_use` in the journal means that another program holds port 80 or 443.
+
+After the first run, only `services`, `recognition`, `caddy` and, until the review, `ensMirrorAdmissionFile` may change. Any other change stops with `choices_changed`.
 
 | Setup code | Meaning |
 | --- | --- |

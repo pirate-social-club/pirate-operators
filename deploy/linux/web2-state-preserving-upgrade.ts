@@ -152,7 +152,7 @@ import {
   optionalWeb2Record,
   retainWeb2Record,
   requireLiveLedger,
-  validateWeb2PolicyFeatures,
+  validateWeb2SuccessorFeatures,
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "./web2-runtime-binding.ts";
@@ -2824,7 +2824,7 @@ async function runWeb2StatePreservingUpgrade(
     bootstrap,
     lease.installationId,
   );
-  await validateWeb2PolicyFeatures(successorPolicy, bootstrap);
+  await validateWeb2SuccessorFeatures(priorPolicy, successorPolicy, bootstrap);
   await verifyOperatorSigner(priorPolicy, successorPolicy);
   await verifyWeb2DrawingKeySelection(
     successorPolicy.graph,

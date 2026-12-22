@@ -819,3 +819,54 @@ test("deploy and read-only verify succeed with real encrypted state readback and
     (e: unknown) => e instanceof CommunityError && e.code === "operator_signing_purpose_unsupported",
   );
 });
+
+test("deploy without TMPDIR gives Alchemy a private folder and removes it, and uses a chosen TMPDIR unchanged", async (t) => {
+  const outer = process.env.TMPDIR;
+  t.after(() => { if (outer === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = outer; });
+  for (const { label, chosen, fails } of [
+    { label: "unset", chosen: undefined, fails: false },
+    { label: "unset, failed deploy", chosen: undefined, fails: true },
+    { label: "blank", chosen: "", fails: false },
+    { label: "set", chosen: "chosen", fails: false },
+  ]) {
+    const f = await createFixture(t);
+    const pkgOut = await runOperatorSigningHelperCli(["--action", "package", "--config", f.configPath], {
+      packageHelper: f.mockPackageHelper,
+    });
+    const folder = chosen && join(f.root, chosen);
+    if (folder) await mkdir(folder, { mode: 0o700 });
+    if (folder === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = folder;
+    let used: string | undefined;
+    const res = await captureOutput(() =>
+      // No env port: like the real command, this reads the environment of the process.
+      runOperatorSigningHelperCli(["--action", "deploy", "--config", f.configPath, "--expected-profile", pkgOut.profileHash], {
+        openSdk: async () => f.makeMockSdk({ cfCred: MOCK_CF_CRED, statePw: MOCK_STATE_PW }).sdk,
+        tokenPorts: { verify: f.makeVerifyTokenFetch(200), now: () => FIXED_NOW_MS },
+        fetch: f.makeLiveHelperFetch({ deployed: () => used !== undefined, requestedUrls: [] }),
+        runAlchemy: async ({ cwd, env }) => {
+          used = env.TMPDIR!;
+          const info = await lstat(used);
+          assert.ok(info.isDirectory(), label);
+          assert.deepEqual([info.mode & 0o777, info.uid], [0o700, process.getuid!()], label);
+          await writeFile(join(used, "left-behind"), "");
+          if (fails) throw new Error("synthetic Alchemy failure");
+          await f.sealAlchemyState(cwd, env.PIRATE_WIZARD_STATE_PASSWORD!);
+        },
+        now: () => FIXED_NOW_MS,
+      }),
+    );
+    if (fails) {
+      assert.ok(res.error instanceof CommunityError && res.error.code === "operator_signing_deploy_uncertain_preserve_intent", String(res.error));
+    } else assert.equal(res.ok, true, `${label}: ${String(res.error)}`);
+    assert.ok(used, label);
+    if (folder) {
+      assert.equal(used, folder);
+      await lstat(join(folder, "left-behind"));
+      assert.equal(process.env.TMPDIR, folder);
+    } else {
+      assert.match(used, /^\/tmp\/[^/]+$/, label);
+      await assert.rejects(lstat(used), { code: "ENOENT" }, label);
+      assert.equal(process.env.TMPDIR, undefined, label);
+    }
+  }
+});

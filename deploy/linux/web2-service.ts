@@ -126,7 +126,8 @@ export interface Web2BootstrapInputs {
     mediaStorage?: CommunityMediaStorage;
     speechCredential?: CommunitySpeechCredential;
     telegram?: Web2TelegramSetup;
-    ensMirror?: Web2EnsMirrorSetup;
+    /** Null when the service found no usable mirror, so it is not opened again. */
+    ensMirror?: Web2EnsMirrorSetup | null;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
@@ -803,7 +804,7 @@ export async function launchWeb2LocalInstallation(
           ...(storage ? {mediaStorage:storage.vault} : {}),
           ...(speech ? {speechCredential:speech.vault} : {}),
           ...(telegram ? {telegram:telegram.setup} : {}),
-          ...(ensMirror ? {ensMirror:ensMirror.setup} : {}),
+          ...(inputs.communityEnsMirror ? {ensMirror:ensMirror?.setup ?? null} : {}),
         }),
     });
     // Start unattended IPNS renewal only after paired operator + runtime resume succeed.

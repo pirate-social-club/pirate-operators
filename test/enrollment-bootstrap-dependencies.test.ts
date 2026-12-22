@@ -3,7 +3,7 @@
 // writer, dependency reader, verifier and both commands are the real ones.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -135,6 +135,58 @@ test("enrollment uses only the dependencies its package records", async t => {
     assert(!(await readdir(operation)).includes("intent.json"));
     assert.deepEqual(commands(), all("managed_infisical_login_failed"));
     assert.deepEqual(await readdir(home), []);
+  });
+
+  await t.test("without TMPDIR both commands make, use and remove a private folder of their own", async () => {
+    // The first program that the login starts records the folder it was given.
+    const programs = join(root, "programs"), seen = join(root, "seen"), chosen = join(root, "chosen");
+    await mkdir(programs, { mode: 0o700 });
+    await mkdir(chosen, { mode: 0o700 });
+    await writeFile(join(programs, "infisical"),
+      `#!/bin/sh\n/usr/bin/stat -c '%a %u %n' "$TMPDIR" >> '${seen}'\n: > "$TMPDIR/left-behind"\nexit 1\n`);
+    await chmod(join(programs, "infisical"), 0o700);
+    const bootstrap = ["enrollment-bootstrap.ts", "create", file, planned.review];
+    const origin = ["arm-service", "disarm"].map(action => ["enrollment-origin-cli.ts", action, request, hashText("review")]);
+    const invoke = ([script, ...args]: string[], env: Record<string, string>) => {
+      const result = spawnSync(process.execPath, [join(repository, "harness", script!), ...args],
+        { cwd: checkout, encoding: "utf8", env: { PATH: programs, HOME: home, ...env } });
+      return [result.status, result.stdout];
+    };
+    const leftovers = async () => (await readdir("/tmp")).filter(name => name.startsWith("pirate-enrollment-"));
+    const before = await leftovers(), refused = [2, '{"error":"managed_infisical_login_failed"}\n'];
+    for (const command of [bootstrap, ...origin]) {
+      await writeFile(seen, "");
+      assert.deepEqual(invoke(command, {}), refused);
+      const [mode, owner, folder] = (await readFile(seen, "utf8")).trim().split("\n")[0]!.split(" ");
+      assert.deepEqual([mode, owner], ["700", String(process.getuid!())], command[1]);
+      assert.match(folder!, /^\/tmp\/pirate-enrollment-[^/]+$/);
+      assert.deepEqual(await leftovers(), before);
+      // A folder that the operator chose is used as it is and kept.
+      await writeFile(seen, "");
+      assert.deepEqual(invoke(command, { TMPDIR: chosen }), refused);
+      assert.equal((await readFile(seen, "utf8")).trim().split("\n")[0], `700 ${owner} ${chosen}`);
+      assert.deepEqual(await readdir(chosen), ["left-behind"]);
+      assert.deepEqual(await leftovers(), before);
+    }
+    // Past the login, the registrar change has its own environment check. The
+    // synthetic install has no Alchemy program, so passing it ends at that import.
+    const { changeRegistrar } = await import("../harness/enrollment-origin-alchemy.ts");
+    const { operatorEnvironment } = await import("../apps/community-wizard/server/operator.ts");
+    const { withPrivateTemporaryFolder } = await import("../harness/private-temporary-folder.ts");
+    const pkg = await verifyStockPackage(planned.deployment, planned.packageDigest, false);
+    const change = () => changeRegistrar({ directory: planned.deployment, pkg, armed: false, access: "synthetic",
+      target: { ...ids, prefix, workerId: "b".repeat(32), databaseId: ids.projectId, packageDigest: planned.packageDigest },
+      clean: operatorEnvironment(process.env), custody: { state: "synthetic" },
+    } as unknown as Parameters<typeof changeRegistrar>[0]);
+    const outer = process.env.TMPDIR;
+    delete process.env.TMPDIR;
+    try {
+      await assert.rejects(change(), { message: "operator_environment_required" });
+      await assert.rejects(withPrivateTemporaryFolder(change), { code: "ERR_MODULE_NOT_FOUND" });
+      assert.equal(process.env.TMPDIR, undefined);
+    } finally { if (outer !== undefined) process.env.TMPDIR = outer; }
+    assert.deepEqual(await leftovers(), before);
+    assert(!(await readdir(operation)).includes("intent.json"));
   });
 
   await t.test("changed, unlocked, shadowed or relocated dependencies are refused until restored", async () => {

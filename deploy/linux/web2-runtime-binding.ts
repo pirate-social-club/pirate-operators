@@ -57,7 +57,7 @@ import {
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
-import { verifySharedBinding } from "./shared-ingress.ts";
+import { reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import {
   readVerifiedCompletedWeb2Upgrade,
   type VerifiedCompletedWeb2Upgrade,
@@ -152,6 +152,9 @@ export interface Web2RuntimeBindingPolicy {
   liveClient?: Web2BeeSelection;
   /** Optional opt-in same-origin `.pirate` names claim proxy policy. */
   pirateNames?: Web2PirateNamesPolicySelection;
+  /** Optional SHA-256 of the exact ENS mirror admission file. A file with other
+   * bytes is refused by provisioning and switches the mirror off at a start. */
+  ensMirrorAdmissionSha256?: string;
   nativeRuntimeDirectory: string;
 }
 export interface Web2RuntimeBindingInputs {
@@ -328,14 +331,18 @@ export function requireQuicknetPublisher(
 
 /** Refuse a signed host policy whose opt-in features this release cannot run.
  * An in-place upgrade checks this before stopping the running generation, so
- * its control service cannot refuse the same policy afterwards. */
+ * its control service cannot refuse the same policy afterwards. Only a start of
+ * an installed policy passes "restart", because a faulty redirect leaf must
+ * not stop the site then. */
 export async function validateWeb2PolicyFeatures(
   policy: Web2RuntimeBindingPolicy,
   bootstrap: Web2BootstrapRelease,
   archivePlan?: Buffer,
-) {
+  redirectLeaf: "required" | "restart" = "required",
+): Promise<string | undefined> {
+  let redirectFault: string | undefined;
   if (policy.ingress && Object.hasOwn(policy.ingress, "hnsRedirect")) {
-    await verifySharedBinding(publicIngressFrom(policy.ingress), policy);
+    redirectFault = await verifySharedBinding(publicIngressFrom(policy.ingress), policy, undefined, [], redirectLeaf);
   }
   policyMaintenance(policy);
   validateLiveTarget(policy);
@@ -438,6 +445,23 @@ export async function validateWeb2PolicyFeatures(
       }
     }
   }
+  return redirectFault;
+}
+
+/** An upgrade keeps the redirect that the installed policy already names, so a
+ * faulty leaf switches off only that name, as at a restart. A redirect that the
+ * upgrade adds or changes is a new selection and still needs a sound leaf. */
+export async function validateWeb2SuccessorFeatures(
+  prior: Web2RuntimeBindingPolicy,
+  successor: Web2RuntimeBindingPolicy,
+  bootstrap: Web2BootstrapRelease,
+  archivePlan?: Buffer,
+) {
+  const redirect = successor.ingress?.hnsRedirect;
+  const kept = redirect !== undefined && prior.ingress?.hnsRedirect !== undefined &&
+    canonical(redirect) === canonical(prior.ingress.hnsRedirect);
+  const reason = await validateWeb2PolicyFeatures(successor, bootstrap, archivePlan, kept ? "restart" : "required");
+  if (redirect && reason) reportRedirectDisabled(redirect.hnsHostname, reason);
 }
 /** Apply every opt-in feature the signed policy selects. A fresh binding, an
  * in-place upgrade and the completed-upgrade check share this, so none of them
@@ -644,7 +668,7 @@ export async function createWeb2RuntimeBinder(
   );
   assert(!policy.graph.secretBindings.some(x=>ownerBindingNames.includes(x.name)) &&
     !policy.graph.actors.some(actor=>actor.bindings.some(x=>ownerBindingNames.includes(x.name))),"bootstrap_owner_binding_refused");
-  await validateWeb2PolicyFeatures(policy, bootstrap);
+  await validateWeb2PolicyFeatures(policy, bootstrap, undefined, "restart");
   await privateDirectory(policy.bindingDirectory);
   const intentPath = join(policy.bindingDirectory, "web2-binding-intent.json"),
     boundPath = join(policy.bindingDirectory, "web2-bound-runtime.json");

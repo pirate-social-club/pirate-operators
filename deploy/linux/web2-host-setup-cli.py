@@ -29,13 +29,13 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "choices": "5f80dae02d57b67ae57e315999b46b78a5e277fe01e1d552555c6a780fde331e",
+    "choices": "7ca2e350d990635c045bcda931a6c42a1abc76efa9b69090497cba50fb721ee2",
     "host": "a04e69a976564d972156032e7c1672b6c5cfab929c2f1a1d50af9e5a38a0c432",
-    "record": "d10d9cfe657bc372b9a232f9052f273ef1862a10d287530c399a6041f5f9cb16",
-    "release": "c5550b29f2682bb06261f031d5406b27c0b6c44aa370a510e010fdc63ad0459f",
-    "compose": "a60ce1db72d44f2e09fa10b73ae41050c5eb32d1fb769d178049148685d64078",
+    "record": "c81d7b0aec533b9fd529aeb95c42ad045ea914e0c2e58fc7b6a5ad6e8ca1b201",
+    "release": "df9f8cb534dd630d9e0653230a21a66a406af8ff8af46b0aeef35f7d6b8f134b",
+    "compose": "9ee1b0455fe330596be9411a7b74d3ec1d989f38fcaf14b395a7d9b46948a3c3",
     "approval": "b9778c390b6b42af72dbb12e805f393c971d8d762dc7c4f1ba9fea619b32c275",
-    "units": "6b5fd36547f205669d0b99ae1184e29ca1ad38ae03cc550a75ed67bd3c137d3b",
+    "units": "ec965a0874dc8e43c92b762034712a58b37ea3470706dc46b3c805eca0750d2f",
     "attended": "0f16d47590d7ca93789a7834e30ac5679a2556379fe12c5fe3869f592bb098d6",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -97,6 +97,8 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
         # These decide every path and key, so a second value needs a new host.
         fixed = {k: self.c[k] for k in ("hostname", "serverIpv4", "features", "drawingSender", "serviceUser", "ports")}
         fixed.update(shipment=self.c["shipment"]["sha256"], communityKey=self.c.get("communityKey"))
+        if "hnsHostname" in self.c:
+            fixed["hnsHostname"] = self.c["hnsHostname"]
         self.fixed = fixed
         require(self.done.get("choices", fixed) == fixed, "choices_changed")
         if "verify" in self.done:
@@ -127,6 +129,8 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
             shown = {**public["identities"], "issuer": self.done["issuer"]}
             if "drawing" in public:
                 shown["drawingWallet"] = public["drawing"]["drawingWallet"]
+            if "redirect" in public:
+                shown["hnsRecords"] = public["redirect"]["records"]
             raise Stop("awaiting_services", 3, public=shown)
         self.saved = self.compose()  # Rechecked on every run.
         if "signed" not in self.done:

@@ -11,10 +11,53 @@ import {
 } from "../../packages/community-names/hns-entrance-records.ts";
 import { hash, privateDirectory, privateFile } from "./backend-state.ts";
 import {
-  hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, type HnsRedirectTls,
+  hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, validateHnsHostname, type HnsRedirectTls,
 } from "./hns-redirect-entrance.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+
+/** The start with the redirect failed and left no child behind. The cause is
+ * its certificate, its key, the port floor or anything after the child began.
+ * A start then serves Web2 without the redirect. */
+export class HnsRedirectFault extends Error {
+  readonly code?: string;
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : "hns_redirect_unavailable", { cause });
+    this.name = "HnsRedirectFault";
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+    if (typeof code === "string") this.code = code;
+  }
+}
+
+async function redirectOnly<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (cause) {
+    throw new HnsRedirectFault(cause);
+  }
+}
+
+/** A fault's text can contain a path, so only a fixed code is reported. */
+export function redirectFaultReason(fault: HnsRedirectFault): string {
+  return /^[a-z][a-z0-9]*_[a-z0-9_]+(?=[:\s]|$)/.exec(fault.message)?.[0] ??
+    (fault.code && /^[A-Z][A-Z0-9_]+$/.test(fault.code) ? fault.code : "hns_redirect_unavailable");
+}
+
+/** One line for the service journal. */
+export const reportRedirectDisabled = (hnsHostname: string, reason: string) =>
+  process.stderr.write(JSON.stringify({ level: "error", event: "hns_redirect_disabled", hnsHostname, reason,
+    action: "continue_without_redirect" }) + "\n");
+
+/** The exact names that the entrance, URL parsing and DNS all read alike. */
+export function requireRedirectName(value: unknown): string {
+  const name = validateHnsHostname(value);
+  assert(
+    parseEntranceHostname(name).hostname === name && new URL("https://" + name).hostname === name &&
+      !isIP(name) && !name.endsWith(".localhost"),
+    "shared_ingress_address_invalid",
+  );
+  return name;
+}
 
 export function sharedRedirectFrom(value: unknown, p: PublicIngress): HnsRedirectTls {
   const h = hnsRedirectTlsFrom(value, p.origin);
@@ -24,9 +67,7 @@ export function sharedRedirectFrom(value: unknown, p: PublicIngress): HnsRedirec
     normalizeHostname(web.hostname) === web.hostname && !isIP(web.hostname) &&
       !web.hostname.endsWith(".localhost") &&
       Number(web.port || 443) === p.httpsPort &&
-      parseEntranceHostname(name).hostname === name &&
-      new URL("https://" + name).hostname === name &&
-      !isIP(name) && !name.endsWith(".localhost") && name !== p.upstreamServerName,
+      requireRedirectName(name) !== p.upstreamServerName,
     "shared_ingress_address_invalid",
   );
 
@@ -55,8 +96,12 @@ export function sharedRedirectFrom(value: unknown, p: PublicIngress): HnsRedirec
 }
 
 const limit = 65536;
+/** One slow host must not lose the redirect while Web2 alone would still wait. */
+export const INGRESS_START_MS = 30_000;
 
-async function openLeaf(h: HnsRedirectTls, files: FileHandle[]) {
+const openLeaf = (h: HnsRedirectTls, files: FileHandle[]) => redirectOnly(readLeaf(h, files));
+
+async function readLeaf(h: HnsRedirectTls, files: FileHandle[]) {
   await privateDirectory(dirname(h.tlsKeyFile));
   await privateDirectory(dirname(h.tlsCertFile));
   const certFile = await openRegularNoSymlinkFile(h.tlsCertFile, limit, "hns_tls_cert_file_invalid");
@@ -101,6 +146,15 @@ async function openUpstreamTrust(p: PublicIngress, files: FileHandle[]) {
   assert.equal(hash(await ca.readFile()), p.upstreamCaSha256, "ingress_upstream_trust_changed");
 }
 
+export async function verifyRedirectLeaf(h: HnsRedirectTls) {
+  const files: FileHandle[] = [];
+  try {
+    await openLeaf(h, files);
+  } finally {
+    await Promise.all(files.map(file => file.close()));
+  }
+}
+
 export async function verifySharedInputs(p: PublicIngress) {
   const files: FileHandle[] = [];
   try {
@@ -134,9 +188,10 @@ async function physicalPath(path: string) {
   }
 }
 
+/** Separation only. Opening the leaf proves that its folders are private and
+ * canonical, so a damaged folder disables the redirect and nothing else. */
 export async function assertSharedDirectories(h: HnsRedirectTls, roots: readonly (string | undefined)[]) {
   const dirs = new Set([dirname(h.tlsCertFile), dirname(h.tlsKeyFile)]);
-  for (const dir of dirs) await privateDirectory(dir);
   for (const path of new Set(roots)) {
     if (path === undefined) continue;
     assert(isAbsolute(path) && resolve(path) === path, "shared_ingress_protected_path_invalid");
@@ -146,15 +201,18 @@ export async function assertSharedDirectories(h: HnsRedirectTls, roots: readonly
   }
 }
 
-/** The policy is available before the issuer supplies its validity window. */
+/** The policy is available before the issuer supplies its validity window. A
+ * new selection needs a sound leaf. An installed one ("restart") passes with a
+ * faulty leaf, because Web2 must still start. The caller gets the reason. */
 export async function verifySharedBinding(
   p: PublicIngress,
   policy: Omit<Web2RuntimeBindingPolicy, "issuedAt" | "expiresAt">,
   canonical?: { port: number; caFile: string },
   hostRoots: readonly string[] = [],
-) {
+  leaf: "required" | "restart" = "required",
+): Promise<string | undefined> {
   const h = p.hnsRedirect;
-  if (!h) return;
+  if (!h) return undefined;
   assert(
     p.origin === policy.origin && (!canonical ||
       (canonical.port === p.httpsPort && p.tls.kind === "public-acme")),
@@ -197,7 +255,13 @@ export async function verifySharedBinding(
       telegram.stateRoot, telegram.selectedPostFile, telegram.referenceAudioFile,
     ] : []),
   ]);
-  await verifySharedInputs(p);
+  try {
+    await verifySharedInputs(p);
+    return undefined;
+  } catch (error) {
+    if (leaf === "required" || !(error instanceof HnsRedirectFault)) throw error;
+    return redirectFaultReason(error);
+  }
 }
 
 /** Inherit the verified open files as Linux fds 3 through 7. A pathname
@@ -223,19 +287,29 @@ export async function openSharedIngressFiles(p: PublicIngress, configuration: st
 
 export async function requireSharedPortAccess() {
   const floor = (await readFile("/proc/sys/net/ipv4/ip_unprivileged_port_start", "utf8")).trim();
-  assert(/^\d+$/.test(floor) && Number(floor) <= 80, "shared_ingress_unprivileged_port_start");
   assert(process.geteuid!() !== 0, "shared_ingress_nonroot_required");
+  // The floor can rise at a reboot. Web2 alone still starts then, with the
+  // capability that its unit has for this case.
+  if (!/^\d+$/.test(floor) || Number(floor) > 80)
+    throw new HnsRedirectFault(Error("shared_ingress_unprivileged_port_start"));
 }
+
+/** The service can hold CAP_NET_BIND_SERVICE for a start without the redirect.
+ * The shared Caddy must not. Clearing the inheritable and ambient sets leaves
+ * an ordinary account with no capability at all after the exec. */
+export const withoutCapabilities = (command: string, args: readonly string[]) =>
+  ["/usr/bin/setpriv", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--", command, ...args] as const;
 
 /** A successful loopback response can come from a different process.
  * Intersect the child's live socket descriptors with its namespace's TCP listeners. */
 export async function verifySharedListeners(p: PublicIngress, pid: number) {
   const proc = "/proc/" + pid;
-  if (p.tls.kind === "public-acme") {
+  // A local fixture may run as root. The public path never does.
+  if (p.tls.kind === "public-acme" || process.geteuid!() !== 0) {
     const status = await readFile(proc + "/status", "utf8");
     const uid = /^Uid:\s+\d+\s+(\d+)/m.exec(status);
     assert(uid && Number(uid[1]) === process.geteuid!(), "shared_ingress_child_uid_changed");
-    assert(/^CapPrm:\s*0+$/m.test(status) && /^CapEff:\s*0+$/m.test(status),
+    assert(["CapInh", "CapPrm", "CapEff", "CapAmb"].every(set => new RegExp(`^${set}:\\s*0+$`, "m").test(status)),
       "shared_ingress_child_capabilities_refused");
   }
   assert(await ownsIngressListeners(p, pid, [p.httpPort, p.httpsPort]), "shared_ingress_listener_not_owned");
@@ -252,12 +326,13 @@ export async function ownsIngressListeners(p: PublicIngress, pid: number, ports:
   }
 }
 
-async function checkListeners(p: PublicIngress, pid: number, ports: readonly number[]) {
-  const proc = "/proc/" + pid;
-  const pending = new Set(ports);
-  // Snapshot listeners first. Otherwise a new socket opened after the fd scan
-  // could appear to belong to another process during a normal startup.
-  const listeners: { port: number; socket: string }[] = [];
+/** Only after our own child is gone. A listener that remains is a foreign one. */
+export async function ingressPortsInUse(p: PublicIngress) {
+  return (await portListeners("/proc/self", [p.httpPort, p.httpsPort])).length > 0;
+}
+
+async function portListeners(proc: string, ports: readonly number[]) {
+  const listeners: { address: string; port: number; socket: string }[] = [];
   for (const family of ["tcp", "tcp6"]) {
     const table = await readFile(proc + "/net/" + family, "utf8").catch((error: NodeJS.ErrnoException) => {
       if (family === "tcp6" && error.code === "ENOENT") return "";
@@ -268,11 +343,20 @@ async function checkListeners(p: PublicIngress, pid: number, ports: readonly num
       if (fields[3] !== "0A") continue;
       const [address, rawPort] = fields[1].split(":");
       const port = Number.parseInt(rawPort, 16);
-      if (!ports.includes(port)) continue;
-      listeners.push({ port, socket: "socket:[" + fields[9] + "]" });
-      if (p.tls.kind !== "public-acme" || /^0+$/.test(address)) pending.delete(port);
+      if (ports.includes(port)) listeners.push({ address, port, socket: "socket:[" + fields[9] + "]" });
     }
   }
+  return listeners;
+}
+
+async function checkListeners(p: PublicIngress, pid: number, ports: readonly number[]) {
+  const proc = "/proc/" + pid;
+  const pending = new Set(ports);
+  // Snapshot listeners first. Otherwise a new socket opened after the fd scan
+  // could appear to belong to another process during a normal startup.
+  const listeners = await portListeners(proc, ports);
+  for (const { address, port } of listeners)
+    if (p.tls.kind !== "public-acme" || /^0+$/.test(address)) pending.delete(port);
   if (!listeners.length) return false;
   const sockets = new Set<string>();
   for (const fd of await readdir(proc + "/fd")) {
@@ -291,16 +375,19 @@ async function checkListeners(p: PublicIngress, pid: number, ports: readonly num
 
 /** Process creation alone does not prove which leaf Caddy actually selected.
  * Only retry while the loopback listener has yet to bind. */
-export async function confirmSharedRedirect(p: PublicIngress, peerCertSha256: string, exit: AbortSignal) {
+export const confirmSharedRedirect = (p: PublicIngress, peerCertSha256: string, exit: AbortSignal) =>
+  redirectOnly(readbackRedirect(p, peerCertSha256, exit));
+
+async function readbackRedirect(p: PublicIngress, peerCertSha256: string, exit: AbortSignal) {
   const h = p.hnsRedirect;
   assert(h);
-  const signal = AbortSignal.any([exit, AbortSignal.timeout(5000)]);
+  const late = AbortSignal.timeout(INGRESS_START_MS), signal = AbortSignal.any([exit, late]);
   const host = h.hnsHostname + (p.httpsPort === 443 ? "" : ":" + p.httpsPort);
   for (;;) {
     try {
       const result = await probeEntranceHttps({
         connectHost: "127.0.0.1", connectPort: p.httpsPort, servername: h.hnsHostname,
-        hostHeader: host, path: "/_operator/shared-ingress?probe=1", timeoutMs: 2000, signal,
+        hostHeader: host, path: "/_operator/shared-ingress?probe=1", timeoutMs: INGRESS_START_MS, signal,
         enforceTls13AndPin: { expectedSan: h.hnsHostname, allowedSpkiPins: h.allowedSpkiSha256 },
       });
       assert(
@@ -312,11 +399,9 @@ export async function confirmSharedRedirect(p: PublicIngress, peerCertSha256: st
       return;
     } catch (error) {
       exit.throwIfAborted();
+      if (late.aborted) throw Error("shared_ingress_start_timed_out");
       if ((error as NodeJS.ErrnoException).code !== "ECONNREFUSED") throw error;
-      await delay(50, undefined, { signal }).catch(error => {
-        exit.throwIfAborted();
-        throw error;
-      });
+      await delay(50, undefined, { signal: exit }).catch(() => exit.throwIfAborted());
     }
   }
 }

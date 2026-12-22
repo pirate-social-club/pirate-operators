@@ -160,7 +160,7 @@ The command refuses a plan that does not match both values. `planDigest` has no 
 
 ## Launch terms
 
-Write one private terms record when the owner and reviewer have accepted the values. It has exactly these fields. The numbers below are examples, not launch values.
+Write one private terms record when the owner and reviewer have accepted the values. It has exactly these fields. The numbers below are examples, not launch values. `validFrom` is a time in seconds that must be in the past when you prepare the registration, or it is refused with `owner_grant_future_valid_from`. `date +%s` prints the current time.
 
 ```json
 {
@@ -172,8 +172,8 @@ Write one private terms record when the owner and reviewer have accepted the val
     "recognitionRequests": 50,
     "postFeeWei": "10000000000000000"
   },
-  "validFrom": 1800000000,
-  "expiresAt": 2115360000,
+  "validFrom": 1797900000,
+  "expiresAt": 2113260000,
   "requestCap": 25,
   "quotas": { "service": 1000, "community": 1000 }
 }

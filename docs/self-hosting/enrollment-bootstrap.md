@@ -46,8 +46,9 @@ by the reviewed account. `harness/cloudflare-runner-token.ts` checks it
 with the provider. A local `cf` login or a shell token cannot supply this
 access. See the [token permissions](cloudflare-token-permissions.md).
 
-Disable core dumps and terminal recording. Set a private `TMPDIR` and keep all
-requests, output and state outside Git. Never supply credentials in a
+Disable core dumps and terminal recording. Without a
+`TMPDIR` the command makes a private folder in `/tmp` and removes it at the end.
+Keep all requests, output and state outside Git. Never supply credentials in a
 request, endpoint or command argument.
 
 Reserve the prefix and its D1 name exclusively across operators, including

@@ -79,7 +79,10 @@ and pin `installationId`, `canonicalOrigin`, the checked
 SHA-256 matches `carSha256`, and explicit server `ensConfig` (HTTPS `rpcUrl`,
 `keyLabel`, and either a canonical bare IPNS libp2p-key `expectedIpns` such as
 `k51...` or `k2k4...`, or opt-in `allowCreate: true`). Unsigned local receipts
-never authorize mirror publication or release bindings, and explicit ENS mirror
+never authorize mirror publication or release bindings. If the signed host
+policy has `ensMirrorAdmissionSha256`, only the file with exactly those bytes
+is accepted, and a new admission needs a new signed policy. A missing or
+refused file switches off only the mirror. Explicit ENS mirror
 admission is refused in exclusive hosted-origin named mode.
 
 The operator confirms the ENS name and archive in the Wizard. The installed
@@ -137,7 +140,10 @@ without confirmation (or 48 hours for pre-upgrade entries before their first
 168-hour refresh), the Wizard shows “Refresh overdue”. Check again only
 reads ENS and the site's mirror configuration.
 
-The Wizard never modifies signed releases. To enable the immutable `rootCid` in
+A new host can name the `rootCid` in its first signed policy. See
+[ENS mirror from the first day](host-setup.md#ens-mirror-from-the-first-day).
+
+The Wizard never modifies signed releases. On an installed host, to enable the immutable `rootCid` in
 `COMMUNITY_MIRRORS_JSON` while preserving existing mirrors, derive the next
 signed release inputs through `deriveWeb2EnsMirrorSuccessorInputs` (which wraps
 `deriveWeb2SuccessorInputs` and checks `installationId`, `origin`, and

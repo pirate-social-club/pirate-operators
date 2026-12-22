@@ -156,6 +156,7 @@ import linuxApplication from "../services/linux-community.ts";
 import { Miniflare } from "miniflare";
 import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import {
   DISPOSABLE_CONTAINER_SCRIPT,
   GEN1_SOURCE_HEAD,
@@ -1073,6 +1074,48 @@ async function runInstalledTwoHopUpgrade(
   } finally {
     await restoreWritable(root);
   }
+}
+
+for (const lost of ["before the upgrade", "after an interruption"] as const) {
+  test(`installed CLI upgrades without the Handshake leaf when it was lost ${lost}, and refuses a changed redirect`, async (t) => {
+    const outside = await mkdtemp(join(tmpdir(), "redirect-leaf-"));
+    t.after(() => rm(outside, { recursive: true, force: true }));
+    const hnsRedirect = await sharedLeaf(outside);
+    const f = await createDisposableInstallationFixture(t, { hnsRedirect });
+    const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+    const notices = (stderr: string) => stderr.split("\n").filter(line => line.includes("hns_redirect_disabled")).map(line => JSON.parse(line));
+
+    // A redirect that the installed policy does not name is a new selection.
+    const other = { ...await sharedLeaf(outside), tlsCertSha256: "0".repeat(64) };
+    const changed = await f.writeCliConfig({ successorPolicy: signRecord({
+      ...f.successorPolicy.body, ingress: { ...f.successorPolicy.body.ingress, hnsRedirect: other },
+    }, f.trust, f.signingKey) }, join(f.root, "changed-redirect.json"));
+    const refused = await runOperatorCli(changed, "upgrade");
+    assert.notEqual(refused.exitCode, 0);
+    assert.match(refused.stderr, /hns_tls_cert_changed/);
+    assert.equal((await f.docker.readState()).counts.stop, 0);
+    await assert.rejects(lstat(journalPath), { code: "ENOENT" });
+
+    if (lost === "after an interruption") {
+      const state = await f.docker.readState();
+      state.injectLostReply = "stop";
+      await f.docker.writeState(state);
+      await assertInjectedDockerFailureReached({
+        label: "redirect-lost-stop", result: await runOperatorCli(f.cliConfigPath, "upgrade"), docker: f.docker,
+        injectedField: "injectLostReply", journalPath, expectedJournalPhase: "stopping",
+      });
+    }
+    await rm(hnsRedirect.tlsCertFile);
+    const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
+    assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+    assert.deepEqual(notices(upgraded.stderr), [{ level: "error", event: "hns_redirect_disabled",
+      hnsHostname: hnsRedirect.hnsHostname, reason: "ENOENT", action: "continue_without_redirect" }]);
+    assert.equal((await f.docker.readState()).counts.stop, 1);
+    const completed = await readVerifiedCompletedWeb2Upgrade({
+      policy: f.successorPolicy, bootstrap: f.gen2Bootstrap, trust: f.trust,
+    });
+    assert.equal(completed?.upgradePlan.generation, 2);
+  });
 }
 
 test("operator CLI reconciles interrupted upgrades, completion-tail file-write boundaries, and durable rollback across failures", async (t) => {

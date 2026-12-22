@@ -13,7 +13,8 @@ import { privateKeyToAccount } from "viem/accounts";
 import type { Hex } from "viem";
 import { hash } from "../deploy/linux/backend-state.ts";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
-import { composeHost, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import { composeHost, refusePlaceholders, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import { hostComposeError } from "../deploy/linux/web2-host-compose-cli.ts";
 import { evaluateProvisioningInputsPreflight, type ProvisioningInputsBundle } from "../deploy/linux/web2-provisioning-preflight.ts";
 import { createDrawingSender, createHostIdentities, createServiceCredential } from "../deploy/linux/web2-host-keys.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
@@ -237,6 +238,74 @@ test("a drawing sender composes with its key outside every state root", { skip: 
   const inside = join(base, "state/data/db/drawing.hex");
   await writeFile(inside, await readFile(drawing.drawingKeyFile), { mode: 0o600 });
   await assert.rejects(compose({ funding }, { drawing: { ...drawing, drawingKeyFile: inside } }), /drawing_key/);
+});
+
+// Ways this check can fail:
+// 1. A forgotten marker passes, because the field's own check allows any text.
+// 2. The refusal quotes the text, which can hold something private.
+// 3. Ordinary markup or a comparison sign is taken for a marker.
+test("a template marker that nobody filled in is refused by field name before anything is composed", async t => {
+  const { base, compose, services } = await composed(t, ["study", "karaoke", "dance", "rewards"]);
+  type Row = Record<string, unknown>;
+  /** The services file with one field replaced. */
+  const put = (path: string, value: string) => {
+    const changed = structuredClone(services) as unknown as Row, names = path.split(".");
+    const last = names.pop()!;
+    (names.reduce((row, name) => row[name] as Row, changed))[last] = value;
+    return changed;
+  };
+  const before = await readdir(join(base, "state"), { recursive: true });
+  const fields = {
+    "managedInputsTrust.keyId": "managed_inputs_trust_key_id", "managedInputsTrust.spki": "managed_inputs_trust_spki",
+    "publishingWindow.validFrom": "publishing_window_valid_from", "publishingWindow.expiresAt": "publishing_window_expires_at",
+    "signing.closureSha256": "signing_closure_sha256", "dance.rulesDocument": "dance_rules_document",
+    "dance.rubricText": "dance_rubric_text", "dance.consent.text": "dance_consent_text",
+    "dance.consent.publicityText": "dance_consent_publicity_text", "dance.consent.version": "dance_consent_version",
+    "dance.ownerWindow.validFromSeconds": "dance_owner_window_valid_from_seconds",
+    "dance.ownerWindow.expiresAtSeconds": "dance_owner_window_expires_at_seconds",
+    "deployment.ipfsGateways.1": "deployment_ipfs_gateways_1",
+  };
+  for (const [path, name] of Object.entries(fields))
+    await assert.rejects(compose(put(path, "<SECRET_VALUE>")), { message: "host_setup_placeholder_in_" + name }, path);
+  for (const marker of ["<REPLACE>", "<REPLACE with the reviewed text>", "Rules: <REPLACE_ME", "<KEY_ID>", "<KEY-ID>", "<A|B>",
+    "<MADE_BY_STEP|STRING|the key id from step 4>", "<X|a b>", "Stay on rhythm. <RUBRIC_TEXT> Smile."])
+    await assert.rejects(compose(put("dance.rubricText", marker)), { message: "host_setup_placeholder_in_dance_rubric_text" }, marker);
+  assert.deepEqual(await readdir(join(base, "state"), { recursive: true }), before);
+
+  for (const text of ["<b>Stay</b> on <p>rhythm</p>", '<a href="https://example.org/RULES">rules</a>', "<br/> <h1>One</h1>", "<!-- note -->",
+    "a < b", "A < B and B > A", "<= 80", "< 5", "score <5 or >9", "A<B", "x <- y", "I <3 dance", "<", "<>", "MADE_BY_STEP|STRING"]) {
+    const files = await compose(put("dance.rubricText", text));
+    const template = files.provision.bindingPolicyBody.privatePracticeTemplate as unknown as { dance: { policy: { rubricText: string } } };
+    assert.equal(template.dance.policy.rubricText, text);
+  }
+
+  // Every code is one that the command and setup can show.
+  for (const [input, code] of [["<KEY_ID>", "services"], [{ "<KEY_ID>": 1 }, "services"], [{ a: { "<KEY_ID>": 1 } }, "a"],
+    [{ a: { "Odd name": "<KEY_ID>" } }, "a"], [{ ["n".repeat(41)]: "<KEY_ID>" }, "services"],
+    [{ ["a".repeat(40)]: { ["b".repeat(40)]: "<KEY_ID>" } }, "a".repeat(40)]] as const)
+    assert.throws(() => refusePlaceholders(input), (error: Error) =>
+      hostComposeError(error) === "host_setup_placeholder_in_" + code);
+  refusePlaceholders(services);
+});
+
+test("a drawing sender that is also the controller is refused before anything is signed", { skip: !supportsDrawing && "this release has no drawing sender" }, async t => {
+  const { base, compose, services } = await composed(t, ["study", "karaoke", "rewards"]);
+  await folders(base, "keys/drawing");
+  const drawing = await createDrawingSender(join(base, "keys/drawing"), [join(base, "state")]);
+  const funding = { ...services.funding, drawingMinimumWei: "10000000000000000" };
+  const lower = drawing.drawingWallet, mixed = privateKeyToAccount(await readFile(drawing.drawingKeyFile, "latin1") as Hex).address;
+  assert.notEqual(mixed, lower);
+  await t.test("a different controller composes", async () => {
+    const files = await compose({ funding }, { drawing });
+    assert.equal(files.provision.bindingPolicyBody.privatePracticeTemplate!.rewards!.profile.drawingWallet, lower);
+  });
+  for (const [name, controller, drawingWallet] of [["both lowercase", lower, lower],
+    ["checksummed controller", mixed, lower], ["checksummed drawing wallet", lower, mixed]] as const)
+    await t.test(name, () => assert.rejects(compose({ funding, controller }, { drawing: { ...drawing, drawingWallet } }), error => {
+      // The code that the setup command prints.
+      assert.equal(hostComposeError(error), "reward_drawing_wallet_role");
+      return true;
+    }));
 });
 
 test("a services file for another community or feature selection is refused", async t => {

@@ -8,7 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { createPublicClient, http, type Hex } from "viem";
 import { readRetryingFetch } from "../../packages/community/chain.ts";
 import { canonical, CommunityError, hashJson, insist } from "../../packages/community/common.ts";
@@ -38,11 +38,11 @@ import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
 import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
-import { openProductionWeb2EnsMirror } from "./web2-ens-mirror.ts";
+import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
-import { verifySharedBinding } from "./shared-ingress.ts";
+import { reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import { verifyPaidLiveRelease, web2TargetDigest } from "./web2-runtime-binding.ts";
 import {
   validateWeb2TelegramPolicy,
@@ -211,11 +211,17 @@ export async function validateProductionWeb2BootstrapConfiguration(
     "production_install_binding_changed");
   if (bindingPolicy.ingress && Object.hasOwn(bindingPolicy.ingress, "hnsRedirect")) {
     assert(cfg.canonicalIngress, "shared_ingress_binding_changed");
-    await verifySharedBinding(publicIngressFrom(bindingPolicy.ingress), bindingPolicy, cfg.canonicalIngress, [
+    // An admission path that leads nowhere exposes nothing. It switches the
+    // mirror off later and must not stop the site here.
+    const admission = cfg.ensMirrorAdmissionFile;
+    const reachable = admission !== undefined && await realpath(admission).then(() => true, () => false);
+    const ingress = publicIngressFrom(bindingPolicy.ingress);
+    const reason = await verifySharedBinding(ingress, bindingPolicy, cfg.canonicalIngress, [
       cfg.controlDirectory, cfg.wizardDirectory, cfg.keyAgent.web2SigningDirectory,
       dirname(cfg.keyAgent.socket), dirname(cfg.keyAuthenticationFile), dirname(cfg.managedInputsFile),
-      ...(cfg.ensMirrorAdmissionFile ? [cfg.ensMirrorAdmissionFile] : []),
-    ]);
+      ...(reachable ? [admission] : []),
+    ], "restart");
+    if (reason) reportRedirectDisabled(ingress.hnsRedirect!.hnsHostname, reason);
   }
   policyMaintenance(bindingPolicy);
   validateLiveTarget(bindingPolicy);
@@ -996,8 +1002,8 @@ export async function createProductionWeb2BootstrapInputs(
             }))
           : undefined;
         const ensMirror = !named
-          ? (input.ensMirror ??
-            await openProductionWeb2EnsMirror({
+          ? (input.ensMirror !== undefined ? input.ensMirror :
+            await openWeb2EnsMirrorOrDisable({
               wizardDirectory: input.directory,
               ...(cfg.ensMirrorAdmissionFile
                 ? { admissionFile: cfg.ensMirrorAdmissionFile }
@@ -1023,7 +1029,7 @@ export async function createProductionWeb2BootstrapInputs(
           : undefined;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
-          ...(ensMirror ? { ensMirror } : {}),
+          ensMirror: ensMirror ?? undefined,
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           ...(bindingPolicy.preassignedCommunityKey
             ? { preassignedCommunityKey: bindingPolicy.preassignedCommunityKey }

@@ -40,6 +40,7 @@ import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
 import type { InstalledTarget } from "../deploy/linux/local-target-controller.ts";
 import type { Web2SigningAdmission } from "../deploy/linux/managed-key-channel.ts";
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { reviewWeb2Successor } from "../deploy/linux/web2-host-successor-issuer.ts";
 import type { Web2LivePolicySelection } from "../deploy/linux/web2-live-release.ts";
 import {
@@ -392,6 +393,8 @@ async function stageUpgradeBee(boot: Web2BootstrapRelease, source: string, archi
 }
 
 interface SyntheticFixtureOptions {
+  /** The installed policy names this redirect. Its folder is outside the fixture. */
+  hnsRedirect?: PublicIngress["hnsRedirect"];
   bee?: { source?: string };
   priorGeneration?: number;
   priorMaintenance?: NativeGraph["maintenanceConfiguration"];
@@ -540,8 +543,9 @@ async function createSyntheticFixture(
     configurationFile: join(bindingDir, "ingress.caddyfile"),
     dataDirectory: caddyDataDir,
     httpPort: 18080,
-    httpsPort: 19443,
+    httpsPort: opts.hnsRedirect ? 443 : 19443,
     tls: { kind: "local-fixture-ca" },
+    ...(opts.hnsRedirect ? { hnsRedirect: opts.hnsRedirect } : {}),
   };
 
   const priorBootstrapBody: Web2BootstrapRelease = {
@@ -1876,6 +1880,22 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     await chmod(payload, 0o500);
     await assert.rejects(verifyBeeSuccessor(prior, next, boot), /web2_bee_shipment_unverified/);
     t.diagnostic(JSON.stringify({ beeSuccessor: pin, planDigest: result.planDigest }));
+  });
+
+  it("prepares an upgrade of a site whose Handshake leaf is missing, and says that the redirect is off", async (t) => {
+    const outside = await mkdtemp(join(tmpdir(), "redirect-leaf-"));
+    t.after(() => rm(outside, { recursive: true, force: true }));
+    const hnsRedirect = await sharedLeaf(outside);
+    const fx = await createSyntheticFixture({ hnsRedirect });
+    t.after(() => fx.cleanup());
+    await rm(hnsRedirect.tlsCertFile);
+    const report = t.mock.method(process.stderr, "write", () => true);
+    const outcome = await prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME })
+      .finally(() => report.mock.restore());
+    const lines = report.mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes("hns_redirect_disabled"));
+    assert.deepEqual(lines.map(line => JSON.parse(line)), [{ level: "error",
+      event: "hns_redirect_disabled", hnsHostname: hnsRedirect.hnsHostname, reason: "ENOENT", action: "continue_without_redirect" }]);
+    assert.match(outcome.planDigest, /^[a-f0-9]{64}$/);
   });
 
   it("prepares an unsigned candidate via API and CLI, differentiates legacy activation lineage from successor admissions, and refuses unapproved execution", async (t) => {

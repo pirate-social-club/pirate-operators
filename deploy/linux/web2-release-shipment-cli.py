@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import sys
 import tarfile
@@ -31,6 +32,24 @@ OCI_LAYER = "application/vnd.oci.image.layer.v1.tar"
 SNAPSHOTTER_TYPE = "io.containerd.snapshotter.v1"
 DIGEST_RE = re.compile("sha256:[0-9a-f]{64}")
 INSPECT_BASE = {"Id", "Os", "Architecture", "User", "Entrypoint", "Cmd"}
+# The only codes a refusal may print. Each is a literal at a require() call.
+SAFE_CODES = frozenset("""
+    archive_end_invalid bee_digest_mismatch bee_install_changed bee_inventory bee_policy_mismatch
+    bee_promotion_refused bee_shipment_changed bee_shipment_missing bootstrap_mismatch build_unqualified
+    checkout_refused checksum_mismatch configuration_mount_missing destination_exists directory_changed
+    directory_invalid docker_store_mode_ambiguous file_changed file_invalid file_unexpected
+    filesystem_sync_unsupported image_config_mismatch image_id_mismatch image_index_mismatch
+    image_layer_digest_mismatch image_layout_invalid image_member_invalid image_rootfs_invalid
+    image_tag_refused inspect_mismatch member_invalid member_order_invalid non_root_required
+    oci_binding_conflict oci_binding_readback_mismatch owner_changed pair_mismatch path_invalid pin_mismatch
+    promotion_refused release_bytes_mismatch release_map_mismatch resource_dir_invalid resource_dir_required
+    runtime_mount_invalid runtime_mount_missing runtime_path_invalid shipment_incomplete shipment_invalid
+    target_image_mismatch target_paths_mismatch target_port_mismatch tree_bytes_mismatch tree_incomplete
+""".split())
+
+
+class Refused(ValueError):
+    """A failed require(). Other exceptions can carry paths or input text."""
 
 
 def same(actual, expected):
@@ -63,7 +82,7 @@ def classify_store_mode(driver, driver_status):
 
 def require(condition, code="shipment_invalid"):
     if not condition:
-        raise ValueError(code)
+        raise Refused(code)
 
 
 def unique(pairs):
@@ -588,9 +607,34 @@ def main():
     print(json.dumps(receipt, separators=(",", ":")))
 
 
-if __name__ == "__main__":
+def refusal(error):
+    # "error" never changes, so callers can keep matching it. "code" is optional.
+    report = {"error": "shipment_refused"}
+    if type(error) is Refused and len(error.args) == 1:
+        code, = error.args
+        if type(code) is str and code in SAFE_CODES:
+            report["code"] = code
+    return json.dumps(report, separators=(",", ":"))
+
+
+def entry():
     try:
         main()
-    except Exception:
-        print('{"error":"shipment_refused"}', file=sys.stderr)
-        sys.exit(1)
+        # Flush here, or a full disk gets an interpreter message at exit.
+        sys.stdout.flush()
+        return
+    except BaseException as error:
+        interrupted = isinstance(error, KeyboardInterrupt)
+        try:
+            os.write(2, (refusal(error) + "\n").encode())
+        except OSError:
+            pass
+    if interrupted:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGINT)
+    # Skip interpreter shutdown, which would retry the flush and print its error.
+    os._exit(1)
+
+
+if __name__ == "__main__":
+    entry()

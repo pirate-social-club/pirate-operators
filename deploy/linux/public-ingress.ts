@@ -18,8 +18,9 @@ import {
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import {
-  assertSharedDirectories, authorityGuard, confirmSharedRedirect, openSharedIngressFiles, ownsIngressListeners,
-  redirectSites, requireSharedPortAccess, sharedRedirectFrom, verifySharedInputs, verifySharedListeners,
+  assertSharedDirectories, authorityGuard, confirmSharedRedirect, HnsRedirectFault, INGRESS_START_MS,
+  ingressPortsInUse, openSharedIngressFiles, ownsIngressListeners, redirectFaultReason, redirectSites,
+  reportRedirectDisabled, requireSharedPortAccess, sharedRedirectFrom, verifySharedListeners, withoutCapabilities,
 } from "./shared-ingress.ts";
 import {
   hash,
@@ -274,16 +275,15 @@ export async function retainPublicIngress(
   await lease.assertHeld();
   await privateDirectory(p.dataDirectory);
   await privateDirectory(dirname(p.configurationFile));
-  if (p.hnsRedirect) {
+  // The bytes depend on the signed pins and not on the leaf, which each start
+  // checks. A leaf fault therefore never blocks this step.
+  if (p.hnsRedirect)
     await assertSharedDirectories(p.hnsRedirect, [lease.directory, dirname(p.configurationFile)]);
-    await verifySharedInputs(p);
-  } else {
-    assert(
-      (await realpath(p.upstreamCaFile)) === p.upstreamCaFile &&
-        hash(await readFile(p.upstreamCaFile)) === p.upstreamCaSha256,
-      "ingress_upstream_trust_changed",
-    );
-  }
+  assert(
+    (await realpath(p.upstreamCaFile)) === p.upstreamCaFile &&
+      hash(await readFile(p.upstreamCaFile)) === p.upstreamCaSha256,
+    "ingress_upstream_trust_changed",
+  );
   let file;
   try {
     file = await open(
@@ -331,9 +331,46 @@ export async function retainPublicIngress(
   return { configurationFile: p.configurationFile, sha256: hash(bytes) };
 }
 
+/** Web2 alone, from the same signed selection. Its configuration is a second
+ * file, named by the whole selection, so the signed one is never replaced and
+ * a later selection never meets an older copy. */
+function withoutRedirect({ hnsRedirect: _, ...web }: PublicIngress): PublicIngress {
+  const selection = hash(canonical({ ...web, hnsRedirect: _ })).slice(0, 16);
+  return { ...web, configurationFile: `${web.configurationFile}.web2-only-${selection}` };
+}
+
+/** A start that fails with the redirect never stops Web2. It is cleaned up and
+ * tried once more without the redirect. The next start tries both again. The
+ * retained record lets the host inspection show which one is running. */
+export async function startPublicIngress(
+  value: unknown,
+  lease: OperationLease,
+  assertCurrent: () => Promise<void>,
+) {
+  const p = publicIngressFrom(value);
+  try {
+    return await launchPublicIngress(p, lease, assertCurrent);
+  } catch (error) {
+    // This type also means that no child remains. Uncertain custody has its own.
+    if (!p.hnsRedirect || !(error instanceof HnsRedirectFault)) throw error;
+    await assertCurrent();
+    await lease.assertHeld();
+    const { hnsHostname } = p.hnsRedirect;
+    // An occupied port is no fault of the name, and Web2 alone needs it too.
+    const inUse = await ingressPortsInUse(p);
+    const reason = inUse ? "ingress_port_in_use" : redirectFaultReason(error);
+    if (inUse) process.stderr.write(JSON.stringify({ level: "error", event: reason, hnsHostname, reason,
+      action: "retry_without_redirect" }) + "\n");
+    await lease.record("public-ingress-redirect-disabled", { hnsHostname, reason });
+    const web = await launchPublicIngress(withoutRedirect(p), lease, assertCurrent);
+    if (!inUse) reportRedirectDisabled(hnsHostname, reason);
+    return web;
+  }
+}
+
 /** Foreground child of the actual installer/service owner. No detached daemon,
  * systemd mutation, root privilege change or automatic restart is performed. */
-export async function startPublicIngress(
+async function launchPublicIngress(
   value: unknown,
   lease: OperationLease,
   assertCurrent: () => Promise<void>,
@@ -363,9 +400,12 @@ export async function startPublicIngress(
   const shared = p.hnsRedirect ? await openSharedIngressFiles(p, renderPublicIngress(p)) : undefined;
   const files = shared?.files ?? [];
   const closeFiles = () => Promise.all(files.map(file => file.close()));
+  const [command, ...args] = shared
+    ? withoutCapabilities("/proc/self/fd/7", ["run", "--config", "/proc/self/fd/6", "--adapter", "caddyfile"])
+    : [p.executable, "run", "--config", p.configurationFile, "--adapter", "caddyfile"] as const;
   const launch = () => spawn(
-    shared ? "/proc/self/fd/7" : p.executable,
-    ["run", "--config", shared ? "/proc/self/fd/6" : p.configurationFile, "--adapter", "caddyfile"],
+    command,
+    args,
     {
       cwd: p.dataDirectory,
       env: {
@@ -383,7 +423,7 @@ export async function startPublicIngress(
     child = launch();
   } catch (error) {
     await closeFiles();
-    throw error;
+    throw shared ? new HnsRedirectFault(error) : error;
   }
   // Capture errors without an unhandled rejection while startup is journalling.
   const terminal = new Promise<IngressTerminal>((resolve) => {
@@ -431,6 +471,13 @@ export async function startPublicIngress(
     assert(killed, "ingress_terminal_unavailable_custody_retained");
     return killed;
   }
+  // A refused authority check must not start a second child.
+  let refused = false;
+  const authority = async (check: Promise<unknown>) => {
+    refused = true;
+    await check;
+    refused = false;
+  };
   try {
     try {
       await once(child, "spawn");
@@ -445,10 +492,11 @@ export async function startPublicIngress(
     assert(identity, "ingress_child_identity_unavailable_custody_retained");
     assert.equal(identity.hostStartTicks, birth.start);
     assertOwnedChild();
-    await lease.record("public-ingress-process", {
+    await authority(lease.record("public-ingress-process", {
       identity,
       configurationSha256: hash(renderPublicIngress(p)),
-    });
+      ...(p.hnsRedirect ? { hnsHostname: p.hnsRedirect.hnsHostname } : {}),
+    }));
     if (shared) {
       const exit = new AbortController();
       void terminal.then(() => exit.abort(new Error("ingress_start_failed")));
@@ -460,7 +508,7 @@ export async function startPublicIngress(
       // A previous supervisor's ingress can still serve a valid HTTPS reply.
       // Check the listener of this child while it starts, before reporting ready.
       const ports = p.tls.kind === "public-acme" ? [p.httpsPort, p.httpPort] : [p.httpsPort];
-      const deadline = performance.now() + 30_000;
+      const deadline = performance.now() + INGRESS_START_MS;
       for (;;) {
         assert(child.exitCode === null && child.signalCode === null, "ingress_start_failed");
         assertOwnedChild();
@@ -470,8 +518,8 @@ export async function startPublicIngress(
       }
       assertOwnedChild();
     }
-    await assertCurrent();
-    await lease.assertHeld();
+    await authority(assertCurrent());
+    await authority(lease.assertHeld());
     assert(
       child.exitCode === null && child.signalCode === null,
       "ingress_start_failed",
@@ -493,6 +541,7 @@ export async function startPublicIngress(
         stop: stopOwned,
       });
     }
+    if (shared && !refused && !(error instanceof HnsRedirectFault)) throw new HnsRedirectFault(error);
     throw error;
   }
   const captured = identity;

@@ -1862,6 +1862,8 @@ export async function createDisposableInstallationFixture(
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
     recognitionProfile?: RecognitionProfile;
+    /** Both generations carry this redirect. Its folder is outside the installation. */
+    hnsRedirect?: PublicIngress["hnsRedirect"];
   } = {},
 ) {
   const seedPost = options.seedPost ?? true;
@@ -2104,8 +2106,10 @@ export async function createDisposableInstallationFixture(
     configurationFile: join(dirs.ingressConfig, "Caddyfile"),
     dataDirectory: dirs.ingressData,
     httpPort: ingressHttpPort,
-    httpsPort: ingressHttpsPort,
+    // A redirect needs the port of the origin. An upgrade never opens it.
+    httpsPort: options.hnsRedirect ? 443 : ingressHttpsPort,
     tls: { kind: "local-fixture-ca" },
+    ...(options.hnsRedirect ? { hnsRedirect: options.hnsRedirect } : {}),
   };
 
   const makeTarget = (container: InstalledContainer): InstalledTarget => ({

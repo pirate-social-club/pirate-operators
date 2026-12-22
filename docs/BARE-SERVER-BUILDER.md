@@ -11,6 +11,7 @@ Text under a heading that ends in “for the earlier release” was written for 
 | The six release files | Administrator, operator | `shipmentSha256`, `receiverSha256` and `setupSha256` |
 | `operator-tools.tar.gz` and `operator-tools.json` | Operator | The archive’s SHA-256 |
 | The Worker file | Operator | Its SHA-256, as `WORKERS_SHA256` |
+| For an ENS mirror only, `site.car` and `receipt.json` | Operator | The `rootCid` and `carSha256` of the receipt. Build them from the release commit with [the archive command](BARE-SERVER-GUIDE.md#archive-and-admission-for-an-ens-mirror) and the operator’s hostname and community ID. Keep them outside the shipment folder |
 | The settings the release was built with | Owner, operator | None. Say which of Study, Karaoke, Dance, Live, paid Live and Rewards it holds |
 
 `setupSha256` is the SHA-256 of `deploy/linux/web2-host-setup-cli.py`. That program checks its own parts.
@@ -156,6 +157,7 @@ node deploy/linux/web2-release-build-cli.ts --config "$BUILD_CONFIG"
 
 | Error | Cause |
 | --- | --- |
+| `web2_release_build_oci_store_unsupported` | The build machine's Docker uses the containerd image store. Nothing was built. See [Docker image store](../deploy/linux/README-web2-release-build.md#docker-image-store). |
 | `web2_live_migrations_required` | `live` is set without `liveSwarm`. |
 | `explicit_live_paid_schema_required` | `livePaid` is set without `live` and `liveSwarm`. |
 | `explicit_drawing_sender_schema_required` | `drawingSender` is set without `quicknet`. |

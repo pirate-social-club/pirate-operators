@@ -14,6 +14,7 @@ import { hostedCommunityPackage, managedFreshStackIdentity, writeHostedCommunity
 import { verifyStockPackage, type StockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts } from "./enrollment-origin.ts";
 import { nativeTransport, requireCreatePlan, type OutputGuards } from "./enrollment-bootstrap-alchemy.ts";
+import { withPrivateTemporaryFolder } from "./private-temporary-folder.ts";
 import { stagingEnrollment } from "./staging-enrollment.ts";
 import { inventory, permission, readback } from "./enrollment-bootstrap-readback.ts";
 import { reviewedNames, reviewedValues } from "./enrollment-bootstrap-review.ts";
@@ -107,7 +108,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
   const { directory, prefix, rpcUrl } = scope;
   const deployment = join(directory, "deployment");
   const planId = identity.planId;
-  return locked(directory, async () => {
+  return withPrivateTemporaryFolder(() => locked(directory, async () => {
     const files = await readdir(directory);
     const started = files.includes("intent.json"), completed = files.includes("complete.json");
     insist(files.every(file => ["plan.json", "deployment", "intent.json", "complete.json"].includes(file)) &&
@@ -177,7 +178,7 @@ export async function bootstrapCommand(args: string[], simulation?: Simulation) 
       else await createJSON(directory, "complete", result);
       return result;
     });
-  });
+  }));
 }
 
 if (import.meta.main) {

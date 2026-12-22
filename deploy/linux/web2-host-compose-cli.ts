@@ -4,7 +4,7 @@
  * line of public JSON. Errors are fixed codes without paths or contents. */
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createPublicClient, http, type Address } from "viem";
@@ -12,7 +12,10 @@ import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { readPrivateJSON, readPrivateText } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { composeHost, composeLayout, drawingRelease, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
-import { createDrawingSender, createHostIdentities, createServiceCredential, type HostIdentities } from "./web2-host-keys.ts";
+import {
+  createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, redirectRecords, type HostIdentities,
+} from "./web2-host-keys.ts";
+import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
@@ -33,6 +36,25 @@ async function write(path: string, value: unknown) {
 export interface ComposeRequest {
   facts: HostFacts; services: string; servicesSha256: string; identities: string; issuer: HostIssuer;
   bootstrap: string; output: string;
+  /** Set once the host is provisioned. Only the approved files count then. */
+  approved?: true;
+}
+
+interface ComposeReview {
+  installationId: string; origin: string; communityId: string; sourceHead: string; ensMirror?: HostEnsMirror;
+}
+
+/** Review can take hours, so the archive is checked again until the policy is
+ * signed. From then on a fault in it costs only the mirror, never this program.
+ * A provisioned host has a signed policy, so only its approved files count. */
+async function recheckMirror({ facts, issuer, approved }: ComposeRequest, review: ComposeReview) {
+  if (approved || !review.ensMirror) return;
+  try {
+    await lstat(join(facts.paths.signed, "binding-policy.json"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    await hostEnsMirror({ ...review.ensMirror, ...review, trust: issuer.trust });
+  }
 }
 
 /** A finished set is checked and reused, so its approval window cannot move. */
@@ -41,13 +63,15 @@ async function compose(request: ComposeRequest) {
   await privateDirectory(dirname(output));
   const receipt = join(output, "receipt.json");
   try {
-    const saved = await readPrivateJSON<{ files: Record<string, string>; review: unknown }>(receipt);
+    const saved = await readPrivateJSON<{ files: Record<string, string>; review: ComposeReview }>(receipt);
     for (const [name, sha256] of Object.entries(saved.files))
       assert(hash(await readPrivateText(join(output, name), LIMIT)) === sha256, "host_setup_composed_files_changed");
+    await recheckMirror(request, saved.review);
     return saved;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  assert(!request.approved, "host_setup_approved_files_missing");
   const text = await readPrivateText(request.services, LIMIT);
   assert(hash(text) === request.servicesSha256, "host_setup_services_changed");
   const identities = await readPrivateJSON<HostIdentities>(request.identities);
@@ -71,6 +95,8 @@ async function compose(request: ComposeRequest) {
     installationId: facts.installationId, origin: policy.origin, serverIpv4: facts.serverIpv4, features: facts.features,
     communityId: identities.communityId, addresses: identities.addresses,
     ...(facts.drawing ? { drawingWallet: facts.drawing.drawingWallet } : {}),
+    ...(files.ensMirror ? { ensMirror: files.ensMirror } : {}),
+    ...(facts.redirect ? { hnsRecords: redirectRecords(facts.redirect, facts.serverIpv4) } : {}),
     sourceHead: bootstrap.sourceHead, artifactDigest: bootstrap.artifactDigest, imageId: bootstrap.imageId,
     issuerDigest: request.issuer.issuerDigest, registrar: files.agent.registrationAuthority.registrar,
     funding: files.funding.accounts, signingOrigin: files.provision.signingOrigin, allowedOrigins: policy.graph.allowedOrigins,
@@ -101,11 +127,14 @@ async function fundingStatus({ rpcUrl, accounts }: Funding) {
 export async function runHostCompose(action: string, requestFile: string): Promise<unknown> {
   assert(requestFile.startsWith("/"), "host_setup_arguments_invalid");
   if (action === "identities") {
-    const { drawing, ...request } = await readPrivateJSON<Parameters<typeof createHostIdentities>[0] &
-      { drawing?: { directory: string; stateRoots: string[] } }>(requestFile);
+    const { drawing, redirect, ...request } = await readPrivateJSON<Parameters<typeof createHostIdentities>[0] &
+      { drawing?: { directory: string; stateRoots: string[] };
+        redirect?: { directory: string; hnsHostname: string; serverIpv4: string } }>(requestFile);
     if (drawing) await drawingRelease(); // Before any key exists.
     const identities = await createHostIdentities(request);
-    return { identities, ...(drawing ? { drawing: await createDrawingSender(drawing.directory, drawing.stateRoots) } : {}) };
+    const tls = redirect && await createRedirectLeaf(redirect.directory, redirect.hnsHostname);
+    return { identities, ...(drawing ? { drawing: await createDrawingSender(drawing.directory, drawing.stateRoots) } : {}),
+      ...(redirect && tls ? { redirect: { tls, records: redirectRecords(tls, redirect.serverIpv4) } } : {}) };
   }
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
   if (action === "recognition") return hostRecognitionCheck(await readPrivateJSON<RecognitionRequest>(requestFile));

@@ -39,6 +39,7 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import { installedExecutionPaths, type Web2BootstrapRelease } from "./installed-release.ts";
+import { inspectOptionalNames, isNameRecordPhase, recordedProcess, type BootNameRecords } from "./web2-host-inspect-names.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
 import {
@@ -419,6 +420,7 @@ async function loadBootstrapChain(configurationFile: string) {
     schema?: string; installationId?: string; controlDirectory?: string;
     bootstrap?: SignedRecord<Web2BootstrapRelease>; trust?: TrustAnchor;
     bindingPolicy?: SignedRecord<Web2RuntimeBindingPolicy>; rpcTransportUrl?: string; wizardDirectory?: string;
+    ensMirrorAdmissionFile?: string;
   }>(backendFile, "bootstrap", "service-secrets/backend.json", 16 * 1024 ** 2);
 
   if (backend.schema !== "pirate.production-web2-bootstrap/1" || !backend.bootstrap || !backend.trust || !backend.bindingPolicy || typeof backend.controlDirectory !== "string") {
@@ -562,6 +564,19 @@ async function inspectLeasesAndProcesses(
 
   const operationLeases = [];
   const publicIngressProcesses = [];
+  const nameRecords: BootNameRecords[] = [];
+  let lockMatched = false;
+  // An upgrade, a restore and other offline tools take the same lock while the
+  // site is stopped. A lock without a kind does not prove a web service.
+  const lockKind = controlLockRaw?.ownerKind;
+  const lockState = async (raw: unknown, lifetime: string | undefined): Promise<BootNameRecords["service"]> => {
+    if (!controlLockRaw || controlHolder?.lifetime === "dead" ||
+        (lockKind !== undefined && lockKind !== "web2-service")) return "stopped";
+    const found = lifetime === "alive" ? "present" : lifetime === "uncertain"
+      ? await recordedProcess(raw as ProcessIdentity, controlLockRaw.bootId) : "gone";
+    if (found === "gone") return "stopped";
+    return found === "present" && lockKind === "web2-service" ? "running" : "unverified";
+  };
   for (const entry of controlEntries) {
     if (!entry.isDirectory() || !entry.name.startsWith("service-boot-")) continue;
     const bootDir = join(controlDirectory, entry.name);
@@ -569,11 +584,19 @@ async function inspectLeasesAndProcesses(
     const opRaw = await readOptionalPrivateJson<Record<string, unknown>>(
       join(bootDir, "active-operation.json"), "leases", "active-operation.json",
     );
+    const names: BootNameRecords = { service: "stopped", ingress: [], names: [] };
+    nameRecords.push(names);
     if (opRaw) {
+      const holder = await inspectLifetime(opRaw.holder);
+      // A released lock, or one of another start, means that this boot ended.
+      if (controlLockRaw && opRaw.operationId === controlLockRaw.operationId) {
+        names.service = await lockState(opRaw.holder, holder?.lifetime);
+        lockMatched = true;
+      }
       operationLeases.push({
         operationId: sanitizeId(opRaw.operationId),
         installationIdMatch: opRaw.installationId === installationId,
-        holder: await inspectLifetime(opRaw.holder),
+        holder,
       });
     }
     for (const ev of await readdir(bootDir, { withFileTypes: true })) {
@@ -581,12 +604,23 @@ async function inspectLeasesAndProcesses(
       const evRaw = await readOptionalPrivateJson<Record<string, unknown>>(join(bootDir, ev.name), "leases", "boot-evidence");
       if (evRaw?.phase === "public-ingress-process") {
         const facts = evRaw.facts as Record<string, unknown> | undefined;
-        publicIngressProcesses.push({
-          phase: "public-ingress-process" as const,
-          holder: await inspectLifetime(facts?.identity ?? facts?.holder),
+        const identity = facts?.identity ?? facts?.holder;
+        const holder = await inspectLifetime(identity);
+        // Without the redirect the ingress inherits the capability of the unit.
+        if (holder) names.ingress.push({
+          process: holder.lifetime === "alive" ? "present" : holder.lifetime === "dead" ? "gone"
+            : await recordedProcess(identity as ProcessIdentity),
+          redirectServed: facts?.hnsHostname !== undefined,
         });
+        publicIngressProcesses.push({ phase: "public-ingress-process" as const, holder });
+      } else if (isNameRecordPhase(evRaw?.phase)) {
+        names.names.push({ phase: evRaw.phase, sequence: evRaw.sequence, facts: evRaw.facts });
       }
     }
+  }
+  // The lock is written before the boot folder, so a start can be this early.
+  if (!lockMatched && await lockState(controlLockRaw?.holder, controlHolder?.lifetime) !== "stopped") {
+    nameRecords.push({ service: "unverified", ingress: [], names: [] });
   }
 
   const nativeProcesses = [];
@@ -644,6 +678,7 @@ async function inspectLeasesAndProcesses(
     hostWriters,
     publicIngressProcesses,
     nativeProcesses,
+    nameRecords,
   };
 }
 
@@ -1349,7 +1384,8 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
   const { originalPlan, admissionBody, pubActBody, ppActBody } = await loadSignedHostRecords(
     config.trust, runtime.installationId, policy, nowMs, explanations,
   );
-  const leases = await inspectLeasesAndProcesses(backend.controlDirectory!, runtime.installationId, policy, explanations);
+  const { nameRecords, ...leases } = await inspectLeasesAndProcesses(backend.controlDirectory!, runtime.installationId, policy, explanations);
+  const names = inspectOptionalNames(policy, backend.ensMirrorAdmissionFile, nameRecords, explanations);
   const hostJournals = await inspectHostJournals(policy, runtime.wizardDirectory, explanations);
   const { pinJournal, pinWindows, fundedPinStates } = await inspectPinJournal(
     runtime.wizardDirectory, runtime.installationId, nowSec, explanations, options.afterSnapshotCopyHook,
@@ -1483,6 +1519,7 @@ export async function inspectWeb2Host(options: InspectWeb2HostOptions) {
       },
     },
     leases,
+    names,
     journals: { ...hostJournals, pinJournal },
     ownerWindow: {
       activationGrant: {

@@ -28,7 +28,10 @@ class UnitSteps(Record):
                     "unit_name_in_use", unit=name)
             self.write(target, data, 0o644)
         lines = ["[Service]", f"Environment=HOME={self.state}"]
-        if self.h.low_ports_restricted():
+        # With a Handshake name the floor is low now, but it can rise again at a
+        # reboot. The site alone then needs this. The release takes it away from
+        # Caddy whenever it serves both names.
+        if "hnsHostname" in self.c or self.h.low_ports_restricted():
             lines += ["AmbientCapabilities=CAP_NET_BIND_SERVICE", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE"]
         self.write(self.directory(self.h.system / (self.units["web"] + ".d"), private=False) / "site.conf", "\n".join(lines) + "\n", 0o644)
         self.h.root(["/usr/bin/systemctl", "daemon-reload"])
