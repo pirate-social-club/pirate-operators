@@ -13,7 +13,7 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 const back = () => {};
-const name = "club.18p";
+const name = "club.example-name";
 const longName = `${"harbor-lights-listening-club".repeat(2)}.${"harborlights".repeat(5)}`;
 const recordsFor = (host: string): HandshakeRecord[] => [
   { type: "A", at: host, value: "203.0.113.10" },

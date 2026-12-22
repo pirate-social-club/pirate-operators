@@ -38,7 +38,7 @@ export const AddressesDomainAdded: Story = {
 };
 export const AddressesHandshakeName: Story = {
   name: "addresses-handshake-name",
-  render: () => <AddressesPage domain={domain} handshakeName="club.18p" />,
+  render: () => <AddressesPage domain={domain} handshakeName="club.example-name" />,
 };
 export const AddressesNoHandshakeName: Story = {
   name: "addresses-no-handshake-name",
