@@ -14,6 +14,7 @@
     "check:reproducible": "node scripts/reproducible.ts",
     "check": "npm run typecheck && npm test && npm run test:components && npm run test:ui:tokens && npm run check:ui:tokens && npm run test:ui:stories && npm run check:ui:stories && npm run build && npm run build:live && npm run test:e2e && npm run test:e2e:live && npm run test:e2e:wallet && npm run test:e2e:owner-ui",
     "build:listener": "node scripts/build-listener.ts",
+    "build:listener-bundle": "node scripts/build-listener-bundle.ts",
     "test:e2e:listener": "playwright test --config playwright.listener.config.ts",
     "build:live": "vite build --config vite.live.config.ts",
     "test:e2e:live": "playwright test --config playwright.live.config.ts",

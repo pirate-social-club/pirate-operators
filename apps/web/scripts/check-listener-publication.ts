@@ -2,21 +2,14 @@
 import { execFileSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import { parseListenerConfig } from "../src/listener/model.ts";
+import {
+  checkSource,
+  refuseInheritedSource,
+  sourceEnv,
+} from "./lib/clean-source.ts";
 import { verifyListenerArchive } from "./lib/listener-archive.ts";
 
-for (const key of [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_COMMON_DIR",
-  "GIT_CONFIG_COUNT",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_GLOBAL",
-  "LISTENER_SITE_TITLE",
-]) {
-  if (process.env[key] !== undefined)
-    throw new Error(`publication_environment_refused:${key}`);
-}
+refuseInheritedSource();
 
 const { values, tokens } = parseArgs({
   tokens: true,
@@ -47,50 +40,7 @@ const { canonicalOrigin, expectedCommunityId } = parseListenerConfig({
 
 if (!expectedCommunityId) throw new Error("community_id_required");
 
-const env = { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" };
-
-function git(...args: string[]) {
-  try {
-    return execFileSync("git", args, {
-      env,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch {
-    throw new Error("git_unavailable");
-  }
-}
-
-function checkSource() {
-  if (git("rev-parse", "--show-prefix") !== "apps/web/")
-    throw new Error("run_from_apps_web");
-  if (git("rev-parse", "HEAD") !== sourceCommit)
-    throw new Error("head_mismatch");
-  // Git status alone can omit flagged tracked files and local excludes.
-  const tracked = git("ls-files", "-v", "-z", "--", ":/").split("\0");
-  if (tracked.some((row) => row && !row.startsWith("H ")))
-    throw new Error("unverified_index_flags");
-  if (
-    git(
-      "ls-files",
-      "--others",
-      "--exclude-per-directory=.gitignore",
-      "--exclude=node_modules",
-      "-z",
-      "--",
-      ":/",
-    ) ||
-    git(
-      "status",
-      "--porcelain",
-      "--untracked-files=all",
-      "--ignore-submodules=none",
-    )
-  )
-    throw new Error("dirty_source");
-}
-
-checkSource();
+checkSource(sourceCommit);
 // Use the checkout's builder. It allocates an exclusive new directory.
 execFileSync(
   process.execPath,
@@ -105,14 +55,14 @@ execFileSync(
     "--out-dir",
     outDir,
   ],
-  { stdio: ["ignore", "ignore", "inherit"], env },
+  { stdio: ["ignore", "ignore", "inherit"], env: sourceEnv },
 );
 const verified = await verifyListenerArchive(outDir, {
   canonicalOrigin,
   expectedCommunityId,
   sourceCommit,
 });
-checkSource();
+checkSource(sourceCommit);
 console.log(
   JSON.stringify({
     schema: "pirate.listener-offline-check/1",
