@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { CommunityError, insist } from "../../packages/community/common.ts";
 import { pathToFileURL } from "node:url";
+import { fstatSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { relative, isAbsolute, join, dirname } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -33,7 +34,11 @@ import {
   type PairedOperatorRuntime,
   type PairedOperatorInputs,
 } from "./bootstrap-local-target.ts";
-import { attachInteractivePairingTerminal } from "./paired-operator-session.ts";
+import {
+  attachInteractivePairingTerminal,
+  type PairingRenewalState,
+  type ReissuedPairingCode,
+} from "./paired-operator-session.ts";
 import {
   forwardingOutput,
   sshForwardingHint,
@@ -96,6 +101,11 @@ export interface Web2LocalInstallationConfiguration {
   release: SignedRecord<Web2BootstrapRelease>;
   trust: TrustAnchor;
   runtimeProfileFile: string;
+}
+/** Only a service start may take over the control lock of a dead service. An
+ * offline tool that opens the same inputs refuses any existing lock. */
+export interface Web2BootstrapStart {
+  serviceStart: boolean;
 }
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
@@ -571,22 +581,23 @@ export async function openWeb2ServiceInputs(
   assert(isAbsolute(configurationFile), "installed_web2_service_configuration_required");
   const backendFile = join(dirname(configurationFile), "service-secrets/backend.json");
   const loaded: {
-    createWeb2BootstrapInputs(backendFile: string): Promise<Web2BootstrapInputs>;
-    createHostedWeb2BootstrapInputs?(backendFile: string, select: SelectWeb2HostedOrigin): Promise<Web2BootstrapInputs>;
+    createWeb2BootstrapInputs(backendFile: string, start?: Web2BootstrapStart): Promise<Web2BootstrapInputs>;
+    createHostedWeb2BootstrapInputs?(backendFile: string, select: SelectWeb2HostedOrigin, start?: Web2BootstrapStart): Promise<Web2BootstrapInputs>;
   } = await import(pathToFileURL(execution.backend).href);
   assert(
     typeof loaded.createWeb2BootstrapInputs === "function",
     "genuine_web2_installed_backend_required",
   );
+  const start = { serviceStart: guardedPolicyDigest !== undefined };
   let inputs: Web2BootstrapInputs;
   if (selectHostedOrigin === undefined) {
-    inputs = await loaded.createWeb2BootstrapInputs(backendFile);
+    inputs = await loaded.createWeb2BootstrapInputs(backendFile, start);
   } else {
     assert(typeof loaded.createHostedWeb2BootstrapInputs === "function", "web2_hosted_backend_required");
     inputs = await loaded.createHostedWeb2BootstrapInputs(backendFile, (installationId) => {
       assert.equal(installationId, runtime.installationId, "installed_web2_backend_changed");
       return selectHostedOrigin(installationId);
-    });
+    }, start);
   }
   try {
     assert(
@@ -812,6 +823,9 @@ export async function launchWeb2LocalInstallation(
       origin: paired.origin + "/?setup=linux-web2",
       pairingCode,
       reissuePairing: () => paired.reissuePairing(),
+      pairingRenewal: () => paired.pairingRenewal(),
+      renewExpiredPairing: (canIssue: () => boolean) =>
+        paired.renewExpiredPairing(canIssue),
       ...(speech ? { speechCredential: speech.vault } : {}),
       ...(telegram ? { telegramSetup: telegram.setup } : {}),
       runtime: { close: closeSetup },
@@ -853,9 +867,83 @@ export async function launchWeb2LocalInstallation(
   }
 }
 
+const PAIRING_RENEWAL_CHECK_MS = 15_000;
+
+/** A replacement code may go only to a file that this service user alone can
+ * read. This refuses the journal, pipes, terminals and /dev/null, which the
+ * permanent units use, and a file that is shared, linked twice or deleted. */
+function isPrivateOutputFile(fd: number): boolean {
+  try {
+    const info = fstatSync(fd);
+    return (
+      info.isFile() &&
+      info.uid === process.getuid?.() &&
+      (info.mode & 0o7777) === 0o600 &&
+      info.nlink === 1
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Without a terminal nobody can type `pair`, so replace a code that expired
+ * unused. This polls because a request can clear an expired code and cancel
+ * its timer. It ends for good after the first pairing. The file is only ever
+ * appended to: systemd's StandardOutput=file: is not opened with O_APPEND, so
+ * truncating or renaming it would lose later output. The last line is current. */
+export function startUnattendedPairingRenewal(options: {
+  session: {
+    pairingRenewal(): PairingRenewalState;
+    renewExpiredPairing(canIssue: () => boolean): Promise<ReissuedPairingCode | null>;
+  };
+  writeError(text: string): void;
+  intervalMs?: number;
+  fd?: number;
+}): () => void {
+  const { session, writeError, intervalMs = PAIRING_RENEWAL_CHECK_MS, fd = 1 } = options;
+  if (!isPrivateOutputFile(fd)) return () => {};
+  let stopped = false,
+    inFlight = false,
+    failing = false,
+    tornLine = false;
+  const stop = () => {
+    stopped = true;
+    clearInterval(interval);
+  };
+  const canIssue = () => !stopped && isPrivateOutputFile(fd);
+  const check = async () => {
+    const state = session.pairingRenewal();
+    if (state === "finished" || !canIssue()) return stop();
+    if (state !== "due" || inFlight) return;
+    inFlight = true;
+    try {
+      const issued = await session.renewExpiredPairing(canIssue);
+      if (issued) {
+        const line = `Private pairing code (expires ${new Date(issued.expiresAt).toISOString()}): ${issued.pairingCode}\n`;
+        const start = tornLine ? "\n" : "";
+        tornLine = true; // Until the whole line is written.
+        // Not process.stdout: a full disk there is an unhandled stream error.
+        writeFileSync(fd, start + line);
+        tornLine = false;
+      }
+      failing = false;
+    } catch {
+      // The error itself is never printed, and a repeated failure is not repeated.
+      if (!stopped && !failing)
+        writeError("Could not renew the expired pairing code; check service custody and its output file.\n");
+      failing = true;
+    } finally {
+      inFlight = false;
+    }
+  };
+  const interval = setInterval(() => void check(), intervalMs);
+  return stop;
+}
+
 export async function runWeb2Service(
   configurationFile: string,
   selectHostedOrigin?: SelectWeb2HostedOrigin,
+  pairingRenewalCheckMs = PAIRING_RENEWAL_CHECK_MS,
 ) {
   const cancellation = new AbortController();
   let owner: { shutdownService(): Promise<void> } | undefined,
@@ -872,9 +960,17 @@ export async function runWeb2Service(
     );
   };
   let detachTerminal: (() => void) | undefined;
+  const ignoreLostTerminal = () => {};
+  let stopRenewal: (() => void) | undefined;
   const stop = () => {
+    // The terminal may be gone. A failed status write must not abort cleanup.
+    for (const stream of [process.stdout, process.stderr])
+      if (!stream.listeners("error").includes(ignoreLostTerminal))
+        stream.on("error", ignoreLostTerminal);
     detachTerminal?.();
     detachTerminal = undefined;
+    stopRenewal?.();
+    stopRenewal = undefined;
     cancellation.abort(Error("installed_service_shutdown"));
     if (!owner || stopping) return;
     stopping = true;
@@ -891,6 +987,7 @@ export async function runWeb2Service(
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  process.on("SIGHUP", stop);
   try {
     const config = await readPrivateJSON<Web2LocalInstallationConfiguration>(
       configurationFile,
@@ -928,6 +1025,12 @@ export async function runWeb2Service(
               );
             },
           });
+        } else {
+          stopRenewal = startUnattendedPairingRenewal({
+            session,
+            writeError: (text) => process.stderr.write(text),
+            intervalMs: pairingRenewalCheckMs,
+          });
         }
       }
     } catch (error) {
@@ -941,8 +1044,11 @@ export async function runWeb2Service(
   } finally {
     detachTerminal?.();
     detachTerminal = undefined;
+    stopRenewal?.();
+    stopRenewal = undefined;
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
+    process.removeListener("SIGHUP", stop);
   }
 }
 export async function runWeb2ServiceCli(

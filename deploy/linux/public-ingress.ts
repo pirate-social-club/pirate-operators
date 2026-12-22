@@ -18,7 +18,7 @@ import {
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import {
-  assertSharedDirectories, authorityGuard, confirmSharedRedirect, openSharedIngressFiles,
+  assertSharedDirectories, authorityGuard, confirmSharedRedirect, openSharedIngressFiles, ownsIngressListeners,
   redirectSites, requireSharedPortAccess, sharedRedirectFrom, verifySharedInputs, verifySharedListeners,
 } from "./shared-ingress.ts";
 import {
@@ -455,6 +455,19 @@ export async function startPublicIngress(
       await confirmSharedRedirect(p, shared.peerCertSha256, exit.signal);
       assertOwnedChild();
       await verifySharedListeners(p, birth.pid);
+      assertOwnedChild();
+    } else {
+      // A previous supervisor's ingress can still serve a valid HTTPS reply.
+      // Check the listener of this child while it starts, before reporting ready.
+      const ports = p.tls.kind === "public-acme" ? [p.httpsPort, p.httpPort] : [p.httpsPort];
+      const deadline = performance.now() + 30_000;
+      for (;;) {
+        assert(child.exitCode === null && child.signalCode === null, "ingress_start_failed");
+        assertOwnedChild();
+        if (await ownsIngressListeners(p, birth.pid, ports)) break;
+        assert(performance.now() < deadline, "ingress_listener_not_owned");
+        await delay(100);
+      }
       assertOwnedChild();
     }
     await assertCurrent();

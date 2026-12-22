@@ -1301,6 +1301,9 @@ export async function assertCliRefusal(input: {
 export async function createDisposableCommunityHost(
   options: {
     rootPrefix?: string;
+    /** An existing private directory under `/run`. The real service entry
+     * refuses any other native runtime directory. The caller removes it. */
+    runtimeDirectory?: string;
     lowFeeQuote?: boolean;
     recognitionProfile?: RecognitionProfile;
   } = {},
@@ -1356,7 +1359,7 @@ export async function createDisposableCommunityHost(
     jobs: join(root, "state/jobs"),
     scheduler: join(root, "state/scheduler"),
     readiness: join(root, "state/readiness"),
-    runtime: join(root, "runtime"),
+    runtime: options.runtimeDirectory ?? join(root, "runtime"),
     maintenance: join(root, "maintenance"),
     resources: join(root, "resources"),
     output: join(root, "output"),

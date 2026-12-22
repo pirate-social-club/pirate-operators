@@ -1,6 +1,8 @@
 /** Foreground installation-control ownership only. Persistent app containers
  * and data survive a clean stop. This never clears a backup/writer barrier.
- * A crash retains the lock and requires explicit reconciliation, never stealing. */
+ * A crash retains the lock. A service start or the upgrade CLI may take it
+ * over, each from a proven-dead owner of its own kind. A host agent may do the
+ * same in its own control directory. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
@@ -18,15 +20,21 @@ import {
   type OperationLease,
   type ProcessIdentity,
 } from "./backend-state.ts";
+import { assertStartAllowed } from "./maintenance-guard.ts";
+import { assertDeadServiceLock, serviceBootId } from "./web2-service-takeover.ts";
 
 export interface AcquireWeb2ServiceControlOptions {
-  ownerKind?: "web2-upgrade-cli";
+  ownerKind?: "web2-upgrade-cli" | "web2-service" | "web2-host-agent" | "web2-offline-tool";
   reclaimDeadOwnerKind?: "web2-upgrade-cli";
+  /** Service or host agent start only. Take over from a dead owner of the same
+   * ownerKind, or from the untagged lock an older release left, unless this
+   * directory holds a guard. Only a host agent may pass null for no guard. */
+  reclaimDeadService?: { maintenanceDirectory: string | null };
   /** Optional directory-sync override for failure-injection testing. */
   syncDirectory?: (dir: string) => Promise<void>;
 }
 
-/** Serialize dead-CLI control-lock reclamation across competing OS processes
+/** Serialize dead-owner control-lock reclamation across competing OS processes
  * using a kernel-managed exclusive flock(2) on a private sibling mutex file.
  * If the holder is SIGKILLed at any point, the OS immediately closes the pipe
  * and releases flock(2) with zero stale mutex files left behind. */
@@ -143,6 +151,17 @@ async function withExclusiveReclaimLock<T>(
   }
 }
 
+export function acquireWeb2BootstrapControl(
+  directory: string,
+  installationId: string,
+  maintenanceDirectory: string,
+  start?: { serviceStart: boolean },
+) {
+  return acquireWeb2ServiceControl(directory, installationId, start?.serviceStart
+    ? { ownerKind: "web2-service", reclaimDeadService: { maintenanceDirectory } }
+    : { ownerKind: "web2-offline-tool" });
+}
+
 export async function acquireWeb2ServiceControl(
   directory: string,
   installationId: string,
@@ -152,6 +171,12 @@ export async function acquireWeb2ServiceControl(
   assert(installationReference(installationId));
   const holder = await processIdentity(process.pid);
   assert(holder, "web2_service_holder_unavailable");
+  const bootOwner = options?.ownerKind === "web2-service" || options?.ownerKind === "web2-host-agent"
+    ? options.ownerKind : undefined;
+  const bootId = bootOwner ? await serviceBootId() : undefined;
+  const reclaimService = options?.reclaimDeadService;
+  assert(!reclaimService || (bootOwner && !options?.reclaimDeadOwnerKind &&
+    (bootOwner === "web2-host-agent" || reclaimService.maintenanceDirectory)), "web2_service_control_options_invalid");
   const operationId = "web2-service-" + randomUUID();
   const path = join(directory, "active-web2-service.json");
   const bytes = Buffer.from(
@@ -160,13 +185,15 @@ export async function acquireWeb2ServiceControl(
       installationId,
       operationId,
       ...(options?.ownerKind ? { ownerKind: options.ownerKind } : {}),
+      ...(bootId ? { bootId } : {}),
       holder,
     }) + "\n",
   );
   let reclaimedPrior: {
     previousOperationId: string | null;
-    previousOwnerKind: string;
+    previousOwnerKind: string | null;
     previousHostPid: number;
+    proof?: "reboot" | "process-absent";
   } | null = null;
   /** Publish the complete, fsynced owner record atomically with exclusive-create
    * semantics (`link(2)` fails with `EEXIST` if `path` exists), so process loss
@@ -267,7 +294,7 @@ export async function acquireWeb2ServiceControl(
     } catch (err) {
       if (
         (err as NodeJS.ErrnoException)?.code !== "EEXIST" ||
-        !options?.reclaimDeadOwnerKind
+        (!options?.reclaimDeadOwnerKind && !reclaimService)
       ) {
         throw err;
       }
@@ -296,23 +323,31 @@ export async function acquireWeb2ServiceControl(
       } finally {
         await existingFile.close();
       }
-      assert(
-        prior.schema === "pirate.web2-service-control/1" &&
-          prior.installationId === installationId &&
-          prior.ownerKind === options.reclaimDeadOwnerKind &&
-          prior.holder !== undefined &&
-          prior.holder.pidNamespace === holder.pidNamespace,
-        "web2_service_control_lock_not_reclaimable",
-      );
-      assert(
-        !sameProcess(prior.holder, holder),
-        "web2_service_control_owner_still_active",
-      );
-      const live = await processIdentity(prior.holder.hostPid);
-      assert(
-        !sameProcess(prior.holder, live),
-        "web2_service_control_owner_still_active",
-      );
+      let proof: "reboot" | "process-absent" | undefined;
+      if (reclaimService) {
+        proof = await assertDeadServiceLock({ directory, installationId, lock: prior, holder,
+          ownerKind: bootOwner!, bootId: bootId! });
+        if (reclaimService.maintenanceDirectory !== null)
+          await assertStartAllowed(reclaimService.maintenanceDirectory);
+      } else {
+        assert(
+          prior.schema === "pirate.web2-service-control/1" &&
+            prior.installationId === installationId &&
+            prior.ownerKind === options.reclaimDeadOwnerKind &&
+            prior.holder !== undefined &&
+            prior.holder.pidNamespace === holder.pidNamespace,
+          "web2_service_control_lock_not_reclaimable",
+        );
+        assert(
+          !sameProcess(prior.holder, holder),
+          "web2_service_control_owner_still_active",
+        );
+        const live = await processIdentity(prior.holder.hostPid);
+        assert(
+          !sameProcess(prior.holder, live),
+          "web2_service_control_owner_still_active",
+        );
+      }
       assertMutexHeld();
       const current = await lstat(path);
       assert(
@@ -325,8 +360,9 @@ export async function acquireWeb2ServiceControl(
       await syncDirectory(directory);
       reclaimedPrior = {
         previousOperationId: prior.operationId ?? null,
-        previousOwnerKind: prior.ownerKind,
-        previousHostPid: prior.holder.hostPid,
+        previousOwnerKind: prior.ownerKind ?? null,
+        previousHostPid: prior.holder!.hostPid,
+        ...(proof ? { proof } : {}),
       };
       return await publishLockFileAtomically(assertMutexHeld);
     }
@@ -350,7 +386,9 @@ export async function acquireWeb2ServiceControl(
     );
     if (reclaimedPrior) {
       await original.record(
-        "web2-service-control-dead-cli-lock-reclaimed",
+        reclaimService
+          ? "web2-service-control-dead-service-lock-reclaimed"
+          : "web2-service-control-dead-cli-lock-reclaimed",
         reclaimedPrior,
       );
     }

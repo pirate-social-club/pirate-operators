@@ -21,14 +21,24 @@
  *    dirs/files, or broken enablement symlink; proves staged vs live without
  *    executing systemd.
  * 7. CLI: rejects duplicate or incompatible flags and redacts top-level errors.
+ * 8. Killed agent: SIGKILL or a power loss leaves its lock and socket, and every
+ *    later start refuses. A start may clear both only when the owner is proven
+ *    dead; a running or stopped agent, a lock of another kind and anything else
+ *    at the socket path stay as they were.
+ * 9. Hangup: a closed terminal ends the agent without cleanup.
  */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { constants } from "node:fs";
 import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
+import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { canonical } from "../packages/community/common.ts";
 import {
   canonicalDigest,
@@ -62,7 +72,7 @@ import {
 
 // Root-only Linux CI shards (harness/ci/run-root-tests.mjs with isolation:"process")
 // execute each test file as uid=0. Drop privileges permanently to a real non-root
-// fixture identity (65534/nobody) before any fixtures run so production's non-root
+// fixture identity before any fixtures run so production's non-root
 // systemd guard stays unweakened and every test runs genuinely as non-root.
 let fixtureTempParent: string | undefined;
 if (process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0) {
@@ -72,9 +82,18 @@ if (process.platform === "linux" && typeof process.getuid === "function" && proc
       typeof process.setuid === "function",
     "expected POSIX privilege drop primitives in root test worker",
   );
+  // Match the fresh-host CLI fixture. The child needs to read this private
+  // checkout after the drop, so prefer the non-root caller or checkout owner.
+  const caller = { uid: Number(process.env.SUDO_UID), gid: Number(process.env.SUDO_GID) };
+  const checkout = await lstat(dirname(import.meta.dirname));
+  const account = [caller, checkout].find(({ uid, gid }) =>
+    Number.isSafeInteger(uid) && uid > 0 && Number.isSafeInteger(gid) && gid > 0
+  ) ?? { uid: 65534, gid: 65534 };
   process.setgroups([]);
-  process.setgid(65534);
-  process.setuid(65534);
+  process.setgid(account.gid);
+  process.setuid(account.uid);
+  assert.equal(process.getegid?.(), account.gid);
+  assert.equal(process.geteuid?.(), account.uid);
   assert.notEqual(process.getuid(), 0, "expected non-root uid after privilege drop");
   assert.notEqual(process.geteuid?.(), 0, "expected non-root euid after privilege drop");
   const droppedUser = userInfo().username;
@@ -821,4 +840,165 @@ test("systemd unit emit-unit, staged enablement verify-unit, Type=notify, mismat
   });
   assert.equal(badCli.ok, false);
   assert(!errLines.join("").includes("/nonexistent/secret.json"));
+});
+
+const AGENT_CLI = fileURLToPath(new URL("../deploy/linux/web2-host-agent-cli.ts", import.meta.url));
+await access(AGENT_CLI, constants.R_OK);
+await access(process.execPath, constants.X_OK);
+type AgentFixture = Awaited<ReturnType<typeof createAgentFixture>>;
+const lockFile = (f: AgentFixture) => join(f.agentControlDir, "active-web2-service.json");
+
+function launchAgent(t: test.TestContext, f: AgentFixture) {
+  const child = spawn(
+    process.execPath,
+    [AGENT_CLI, "--action", "serve", "--config", f.configFile],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  t.after(() => child.kill("SIGKILL"));
+  let errors = "";
+  child.stderr!.on("data", (chunk) => (errors += chunk));
+  const exited = once(child, "exit");
+  return { child, exited, errors: () => errors };
+}
+
+/** Only probe a socket if this start is expected to serve. */
+async function serve(t: test.TestContext, f: AgentFixture) {
+  const processHandle = launchAgent(t, f);
+  const { child, exited } = processHandle;
+  while (child.exitCode === null && child.signalCode === null) {
+    const owner = await readFile(lockFile(f), "utf8").then(JSON.parse).catch(() => null);
+    if (owner?.holder.hostPid === child.pid && (await mediaKey(f).catch(() => null))) break;
+    await delay(20);
+  }
+  return {
+    ...processHandle,
+    async end(signal: NodeJS.Signals) {
+      child.kill(signal);
+      return exited;
+    },
+  };
+}
+async function mediaKey(f: AgentFixture) {
+  const client = await createManagedKeyClient({
+    socket: f.config.socket,
+    installationId: f.config.installationId,
+    authenticationKey: f.authKeyBytes,
+    lease: { assertHeld: async () => {} } as never,
+  });
+  try {
+    return await client.withSecret("media-vault-key", 1, async (secret) => Buffer.from(secret));
+  } finally {
+    client.dispose();
+  }
+}
+async function refusesToServe(t: test.TestContext, f: AgentFixture, expected: string) {
+  // The socket may belong to the other listener. Never send it a key request.
+  const { child, exited, errors } = launchAgent(t, f);
+  const timeout = setTimeout(() => child.kill("SIGKILL"), 20_000);
+  try {
+    await exited;
+  } finally {
+    clearTimeout(timeout);
+  }
+  assert.equal(child.exitCode, 1);
+  assert(errors().includes(JSON.stringify({ error: expected })), errors());
+}
+const identity = async (path: string) => {
+  const { dev, ino, mode, ctimeMs } = await lstat(path);
+  return { dev, ino, mode, ctimeMs };
+};
+
+test("a killed agent serves again, whichever part of its start or release left the lock", async (t) => {
+  const f = await createAgentFixture(t);
+  const left: Record<string, () => Promise<unknown>> = {
+    "lock and socket": async () => {},
+    "lock before the socket": () => rm(f.config.socket),
+    // Releases before the owner kind wrote neither of these two fields.
+    "untagged lock from an older release": async () => {
+      const { ownerKind, bootId, ...older } = JSON.parse(await readFile(lockFile(f), "utf8"));
+      assert.equal(ownerKind, "web2-host-agent");
+      assert(bootId);
+      await writeFile(lockFile(f), JSON.stringify(older) + "\n");
+    },
+    "lock from before a reboot": async () => {
+      const lock = JSON.parse(await readFile(lockFile(f), "utf8"));
+      await writeFile(lockFile(f), JSON.stringify({ ...lock, bootId: crypto.randomUUID() }) + "\n");
+    },
+  };
+  let agent = await serve(t, f);
+  for (const [what, change] of Object.entries(left)) {
+    assert.equal(agent.child.exitCode, null, agent.errors());
+    assert.deepEqual(await agent.end("SIGKILL"), [null, "SIGKILL"]);
+    assert((await lstat(f.config.socket)).isSocket());
+    await change();
+    agent = await serve(t, f);
+    assert.equal(agent.child.exitCode, null, what + "\n" + agent.errors());
+    assert((await mediaKey(f)).equals(f.mediaKeyBytes), what);
+  }
+  // Every killed start keeps its own journal.
+  const journals = (await readdir(f.agentControlDir)).filter((name) => name.startsWith("service-boot-"));
+  assert.equal(journals.length, 5);
+  assert.deepEqual(await agent.end("SIGTERM"), [0, null]);
+  for (const path of [lockFile(f), f.config.socket]) await assert.rejects(lstat(path), { code: "ENOENT" });
+});
+
+test("a second agent leaves a running or stopped agent alone", async (t) => {
+  const f = await createAgentFixture(t);
+  const agent = await serve(t, f);
+  const before = [await identity(lockFile(f)), await identity(f.config.socket)];
+  await refusesToServe(t, f, "web2_service_control_owner_still_active");
+  agent.child.kill("SIGSTOP");
+  await refusesToServe(t, f, "web2_service_control_owner_still_active");
+  agent.child.kill("SIGCONT");
+  assert.deepEqual([await identity(lockFile(f)), await identity(f.config.socket)], before);
+  assert((await mediaKey(f)).equals(f.mediaKeyBytes));
+});
+
+test("an agent start keeps a dead lock of another kind and anything but its dead socket", async (t) => {
+  const f = await createAgentFixture(t);
+  const socket = f.config.socket;
+  await (await serve(t, f)).end("SIGKILL");
+  const lock = await readFile(lockFile(f), "utf8");
+  await writeFile(lockFile(f), JSON.stringify({ ...JSON.parse(lock), ownerKind: "web2-service" }) + "\n");
+  let before = await identity(socket);
+  await refusesToServe(t, f, "web2_service_control_lock_not_reclaimable");
+  assert.deepEqual(await identity(socket), before);
+  await writeFile(lockFile(f), lock);
+
+  const refusesSocket = async () => {
+    before = await identity(socket);
+    await refusesToServe(t, f, "web2_agent_socket_exists");
+    assert.deepEqual(await identity(socket), before);
+    // The refused start gives its own lock back.
+    await assert.rejects(lstat(lockFile(f)), { code: "ENOENT" });
+  };
+  await link(socket, join(f.agentDir, "second-name"));
+  await refusesSocket();
+  await rm(socket);
+  await symlink(join(f.agentDir, "second-name"), socket);
+  await refusesSocket();
+  await rm(socket);
+  const other = createServer((connection) => connection.destroy());
+  other.listen(socket);
+  await once(other, "listening");
+  try {
+    await refusesSocket();
+  } finally {
+    other.close();
+    await once(other, "close");
+  }
+  // The last one was closed by its owner, so nothing is in the way any more.
+  const agent = await serve(t, f);
+  assert.equal(agent.child.exitCode, null, agent.errors());
+});
+
+test("SIGHUP stops the agent as SIGTERM does, even when the terminal is gone", async (t) => {
+  const f = await createAgentFixture(t);
+  for (const [signal, terminalLost] of [["SIGTERM", true], ["SIGHUP", false], ["SIGHUP", true]] as const) {
+    const agent = await serve(t, f);
+    assert.equal(agent.child.exitCode, null, agent.errors());
+    if (terminalLost) for (const stream of [agent.child.stdout!, agent.child.stderr!]) stream.destroy();
+    assert.deepEqual(await agent.end(signal), [0, null], signal);
+    for (const path of [lockFile(f), f.config.socket]) await assert.rejects(lstat(path), { code: "ENOENT" });
+  }
 });

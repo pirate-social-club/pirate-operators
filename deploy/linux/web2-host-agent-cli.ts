@@ -7,8 +7,7 @@
  * Zero side effects on module import. Never prints secret material or untrusted
  * paths on error. Under systemd Type=notify (NOTIFY_SOCKET set), signals
  * readiness via systemd-notify --ready after the Unix socket is listening.
- * If this agent restarts, restart the dependent Web2 host service because
- * createManagedKeyClient pins the socket (dev, ino). */
+ * If this agent restarts, the running Web2 host service reattaches by itself. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -32,7 +31,9 @@ const execFileAsync = promisify(execFile);
 
 export function redactAgentCliError(error: unknown): string {
   if (error instanceof Error) {
-    if (SAFE_ERROR_CODE.test(error.message)) return error.message;
+    // assert.equal() adds the compared values on the lines after its code.
+    const code = error.message.split("\n", 1)[0]!;
+    if (SAFE_ERROR_CODE.test(code)) return code;
     const errno = (error as NodeJS.ErrnoException).code;
     if (typeof errno === "string" && /^[A-Z0-9_]{2,32}$/.test(errno)) {
       return `web2_agent_fs_${errno.toLowerCase()}`;
@@ -108,12 +109,18 @@ export async function runWeb2HostAgentCli(
       stopping = true;
       void running.close().then(finish, fail);
     };
+    const ignoreLostTerminal = () => {};
     const onSignal = () => {
+      // The terminal may be gone. A failed status write must not abort cleanup.
+      for (const stream of [process.stdout, process.stderr])
+        if (!stream.listeners("error").includes(ignoreLostTerminal))
+          stream.on("error", ignoreLostTerminal);
       stopRequested = true;
       triggerClose();
     };
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
+    process.on("SIGHUP", onSignal);
     try {
       running = await startWeb2HostAgent(parsed.configFile, {
         notifyReady: async () => {
@@ -126,6 +133,7 @@ export async function runWeb2HostAgentCli(
     } finally {
       process.removeListener("SIGINT", onSignal);
       process.removeListener("SIGTERM", onSignal);
+      process.removeListener("SIGHUP", onSignal);
     }
     return { ok: true as const, result: { stopped: true, installationId: running.installationId } };
   } catch (error) {
