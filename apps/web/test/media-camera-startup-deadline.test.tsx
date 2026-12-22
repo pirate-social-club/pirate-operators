@@ -160,6 +160,7 @@ interface HarnessOptions {
   /** A computer: the composer takes a file and cannot record. */
   readonly computer?: boolean;
   readonly inspectFile?: NonNullable<VideoComposerPorts["device"]>["inspectFile"];
+  readonly openPreview?: NonNullable<VideoComposerPorts["device"]>["openPreview"];
 }
 
 async function settleAsync(cycles = 6) {
@@ -395,6 +396,7 @@ async function mountCaptureHarness(options: HarnessOptions) {
     device: {
       createGuideAudio,
       ...(options.inspectFile ? { inspectFile: options.inspectFile } : {}),
+      ...(options.openPreview ? { openPreview: options.openPreview } : {}),
     },
   };
 
@@ -510,6 +512,8 @@ async function mountCaptureHarness(options: HarnessOptions) {
     await waitUntil(() => Boolean(findButton(host, "Choose a video")), "upload screen");
     return harness;
   }
+  // A preview that cannot open leaves no stream to wait for.
+  if (options.openPreview) return harness;
   await waitUntil(
     () => Boolean(findButton(host, "Start recording")) && streams.length === 1,
     "capture screen and preview stream",
@@ -759,9 +763,11 @@ test.each(["changed", "expired", "error"] as const)(
 // A refused file must not tell the viewer to record on a screen that only takes
 // a file. Phones record on the composer screen; computers cannot.
 test.each([
-  ["a phone", false, "This video’s format isn’t supported. Record it here or choose another."],
-  ["a computer", true, "This video’s format isn’t supported. Choose another."],
-] as const)("a refused video format on %s offers only what the screen can do", async (_device, computer, copy) => {
+  ["a phone", "records", "This video’s format isn’t supported. Record it here or choose another."],
+  ["a computer", "takes files", "This video’s format isn’t supported. Choose another."],
+  ["a phone whose browser cannot record", "cannot record", "This video’s format isn’t supported. Choose another."],
+] as const)("a refused video format on %s offers only what the screen can do", async (_device, kind, copy) => {
+  const computer = kind === "takes files";
   if (computer) {
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: false,
@@ -772,6 +778,13 @@ test.each([
   }
   const harness = await mountCaptureHarness({
     computer,
+    ...(kind === "cannot record"
+      ? {
+          openPreview: async () => {
+            throw new VideoCaptureError("capability_unavailable", "This browser can’t record video. Upload a video instead.");
+          },
+        }
+      : {}),
     onVideoPlay: (attempt) => attempt.playDeferred.resolve(),
     inspectFile: async (_file, inspectOptions) => {
       throw new VideoCaptureError("invalid_media", videoAdmissionProblem({
@@ -789,6 +802,9 @@ test.each([
       })!);
     },
   });
+  if (kind === "cannot record") {
+    await waitUntil(() => /can’t record video/.test(harness.host.textContent!), "recording unavailable");
+  }
   const picker = harness.host.querySelector<HTMLInputElement>('input[type="file"][accept*="quicktime"]')!;
   Object.defineProperty(picker, "files", {
     configurable: true,
@@ -796,5 +812,7 @@ test.each([
   });
   picker.dispatchEvent(new Event("change", { bubbles: true }));
   await waitUntil(() => /video format|video’s format/i.test(harness.host.textContent!), "refusal notice");
+  // The refusal stays readable after the composer looks for a camera again.
+  await settleAsync(30);
   expect(harness.host.textContent).toContain(copy);
 });

@@ -39,6 +39,8 @@ export interface OriginalVideoCaptureSurfaceProps {
   readonly recordDisabled?: boolean;
   readonly recordActionLabel?: string;
   readonly allowUpload?: boolean;
+  /** Where recording is unavailable, why the last chosen file was refused. */
+  readonly unavailableReason?: string;
   readonly timerClass?: string;
   readonly onClose?: () => void;
   readonly onBack?: () => void;
@@ -94,7 +96,7 @@ export function OriginalVideoCaptureSurface(
                 <Match when={status() === "capability_unavailable"}>
                   <CaptureMessage
                     action="Upload a video"
-                    body="This browser can’t record video. You can upload a video from your device instead."
+                    body={props.unavailableReason || "This browser can’t record video. You can upload a video from your device instead."}
                     icon={<IconWarningCircle class="size-7" />}
                     title="Recording isn’t available here"
                     onAction={props.onUpload}

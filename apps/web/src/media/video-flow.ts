@@ -36,6 +36,7 @@ import {
   clipFitMessage,
   fitClipToExcerpt,
 } from "./reference/src/features/posts/video-submission/clip-duration.ts";
+import { VideoCaptureError } from "./reference/src/features/posts/video-submission/capture-failure.ts";
 
 export interface VideoComposerPorts {
   readonly storage: MediaAttemptStorage;
@@ -159,6 +160,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const [stream, setStream] = createSignal<MediaStream | null>(null, {
     ownedWrite: true,
   });
+  // Why the last chosen file was refused, when recording cannot replace it.
+  const [fileRefusal, setFileRefusal] = createSignal("", { ownedWrite: true });
+  let recordingUnavailable = false;
   const [viewfinderStalled, setViewfinderStalled] = createSignal(false);
   let disposed = false;
   let previewEligibility: boolean | undefined;
@@ -227,8 +231,10 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       if (originalPreview()) URL.revokeObjectURL(originalPreview()!);
       setOriginalPreview(URL.createObjectURL(file));
     },
-    onFailure: (reason, issue) =>
-      send({ type: "CAPTURE_FAILURE", reason, issue }),
+    onFailure: (reason, issue) => {
+      if (issue === "capability_unavailable") recordingUnavailable = true;
+      send({ type: "CAPTURE_FAILURE", reason, issue });
+    },
     onLimit: () => send({ type: "CAPTURE_LIMIT" }),
     onInterrupted: () => send({ type: "INTERRUPT" }),
   });
@@ -290,8 +296,15 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       if (mobile) await media.checkPlayback(selection, signal);
     },
     inspectFile: async (file, signal) => {
-      // Only a phone's composer can record; elsewhere it just takes a file.
-      const take = await media.inspectFile(file, signal, mobile);
+      setFileRefusal("");
+      // Only offer recording where it works: a phone whose browser can record.
+      const take = await media
+        .inspectFile(file, signal, mobile && !recordingUnavailable)
+        .catch((error: unknown) => {
+          if (!signal.aborted && error instanceof VideoCaptureError)
+            setFileRefusal(error.message);
+          throw error;
+        });
       if (!signal.aborted) showFile(take.file);
       return take;
     },
@@ -518,6 +531,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     originalPreview,
     stream,
     viewfinderStalled,
+    fileRefusal,
     bindViewfinder,
     playLive,
     record,
