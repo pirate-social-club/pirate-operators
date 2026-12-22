@@ -857,6 +857,180 @@ test("an open page reads its songs again only once they are 15 seconds old", asy
   }
 });
 
+test("a broadcast shows without a song read, and no late answer of either takes back the other", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  const live = {
+    schema: "pirate.community-live-post/1",
+    postId: "0x" + "7".repeat(64),
+    slug: "on-now",
+    title: "On now",
+    state: "live",
+    postUrl: "/posts/on-now/",
+    startedAtMs: 1,
+    replayUntilMs: 2,
+  };
+  let on = false;
+  let liveReads = 0;
+  let liveOpen = 0;
+  let mostOpen = 0;
+  let songReads = 0;
+  let holdLive: Promise<void> | undefined;
+  let holdSongs: Promise<void> | undefined;
+  try {
+    await page.route("**/api/live/posts", async (route) => {
+      liveReads++;
+      mostOpen = Math.max(mostOpen, ++liveOpen);
+      const livePosts = on ? [live] : [];
+      await holdLive;
+      liveOpen--;
+      await route.fulfill({
+        json: {
+          schema: "pirate.community-live-posts/1",
+          communityId: COMMUNITY_ID,
+          livePosts,
+        },
+      });
+    });
+    await page.route("**/api/feed", async (route) => {
+      songReads++;
+      const response = await route.fetch();
+      const json = { ...(await response.json()), livePosts: on ? [live] : [] };
+      await holdSongs;
+      await route.fulfill({ response, json });
+    });
+    const card = page.getByRole("link", { name: "Live On now", exact: true });
+    // A second at a time: a read still on its way holds back the next one.
+    const nextLive = async () => {
+      const before = liveReads;
+      await expect.poll(async () => {
+        await page.clock.runFor(1_000);
+        return liveReads;
+      }).toBeGreaterThan(before);
+    };
+    await page.clock.install();
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await expect(card).toHaveCount(0);
+
+    on = true;
+    await nextLive();
+    await expect(card).toBeVisible();
+    expect(songReads).toBe(0);
+
+    // A song read that began while it was on answers after it has ended.
+    let answer!: () => void;
+    holdSongs = new Promise((done) => (answer = done));
+    await page.clock.runFor(15_000);
+    await expect.poll(() => songReads).toBe(1);
+    on = false;
+    await nextLive();
+    await expect(card).toHaveCount(0);
+    const answered = page.waitForResponse("**/api/feed");
+    answer();
+    await answered;
+    await page.waitForTimeout(300);
+    await expect(card).toHaveCount(0);
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+
+    // One that is slow to answer is waited for, not asked again.
+    let release!: () => void;
+    holdLive = new Promise((done) => (release = done));
+    await nextLive();
+    const waiting = liveReads;
+    await page.clock.runFor(6_000);
+    expect(liveReads).toBe(waiting);
+    release();
+    holdLive = undefined;
+    await nextLive();
+    expect(mostOpen).toBe(1);
+
+    // Out of sight nothing is read; coming back reads at once.
+    await page.evaluate(() => {
+      location.hash = "#/settings";
+    });
+    await page.clock.runFor(2_000);
+    await expect.poll(() => liveOpen).toBe(0);
+    const away = liveReads;
+    await page.clock.runFor(9_000);
+    expect(liveReads).toBe(away);
+    on = true;
+    await page.evaluate(() => {
+      location.hash = "#/";
+    });
+    await page.clock.runFor(1_100);
+    await expect(card).toBeVisible();
+  } finally {
+    await page.unrouteAll({ behavior: "wait" });
+    await srv.close();
+  }
+});
+
+test("a server without the broadcast read is asked once a minute, and its broadcasts come with the songs", async ({
+  page,
+}) => {
+  const srv = await startFirstListenServer();
+  let liveReads = 0;
+  const failures: string[] = [];
+  page.on("pageerror", (error) => failures.push(error.message));
+  try {
+    await page.route("**/api/live/posts", async (route) => {
+      liveReads++;
+      await route.fulfill({ status: 405, json: { error: "method_not_allowed" } });
+    });
+    await page.route("**/api/feed", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: {
+          ...(await response.json()),
+          livePosts: [{
+            schema: "pirate.community-live-post/1",
+            postId: "0x" + "7".repeat(64),
+            slug: "on-now",
+            title: "On now",
+            state: "live",
+            postUrl: "/posts/on-now/",
+            startedAtMs: 1,
+            replayUntilMs: 2,
+          }],
+        },
+      });
+    });
+    await page.clock.install();
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("[data-community-post]")).toHaveCount(1);
+    await page.clock.runFor(1_100);
+    await expect.poll(() => liveReads).toBe(1);
+    await page.waitForTimeout(300);
+
+    await page.clock.runFor(16_000);
+    await expect(
+      page.getByRole("link", { name: "Live On now", exact: true }),
+    ).toBeVisible();
+    // Leaving and coming back does not ask such a server any sooner.
+    await page.evaluate(() => {
+      location.hash = "#/settings";
+    });
+    await page.clock.runFor(2_000);
+    await page.evaluate(() => {
+      location.hash = "#/";
+    });
+    await page.clock.runFor(10_000);
+    expect(liveReads).toBe(1);
+    await expect(page.locator("[data-community-post]")).not.toHaveCount(0);
+    await expect(page.getByText(/unavailable|try again/i)).toHaveCount(0);
+    expect(failures).toEqual([]);
+
+    await page.clock.runFor(40_000);
+    await expect.poll(() => liveReads).toBe(2);
+  } finally {
+    await page.unrouteAll({ behavior: "wait" });
+    await srv.close();
+  }
+});
+
 test("a song keeps playing under its own controls while the feed is read again", async ({
   page,
 }) => {

@@ -142,6 +142,12 @@ export interface CommunityFeed {
   posts: PublicSongView[];
   livePosts?: PublicLivePostView[];
 }
+/** Broadcasts alone, as the feed lists them. */
+export interface CommunityLivePosts {
+  schema: "pirate.community-live-posts/1";
+  communityId: string;
+  livePosts: PublicLivePostView[];
+}
 export interface CommunityUploadView {
   submissionId: string;
   postId: string;

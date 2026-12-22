@@ -1234,6 +1234,7 @@ async function communityFetchBusiness(
       (request.method === "GET" &&
         (url.pathname === "/.well-known/pirate-client.json" ||
           url.pathname === "/api/public/community" ||
+          url.pathname === "/api/live/posts" ||
           url.pathname === "/api/feed")) ||
       ((request.method === "GET" || request.method === "HEAD") &&
         /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof)$/.test(
@@ -1310,6 +1311,17 @@ async function communityFetchBusiness(
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
       );
+    // The broadcasts of /api/feed alone. An open page asks every few seconds,
+    // and they are this server's own records, so no chain is read for them.
+    if (url.pathname === "/api/live/posts") {
+      insist(request.method === "GET", "method_not_allowed", 405);
+      insist(!url.search, "invalid_request", 400);
+      return reply({
+        schema: "pirate.community-live-posts/1",
+        communityId: context.communityId,
+        livePosts: await liveFeedPosts(env.DB, env.MEDIA, context.communityId, ports.now?.()),
+      });
+    }
     if (url.pathname === canonicalPath || url.pathname === communityPinSourcePath) {
       const local = url.pathname === communityPinSourcePath;
       insist(!local || env.COMMUNITY_PIN_SERVICE, "not_found", 404);

@@ -38,6 +38,7 @@ import {
   type CommunityCapabilities,
   type CommunityClientConfig,
   type CommunityFeed,
+  type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
 import { openingFeed } from "./opening-feed.ts";
@@ -933,9 +934,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   // Reads of the feed overlap. One that began before the one on show is the
-  // older, and would bring back what that replaced.
+  // older, and would bring back what that replaced. Songs and broadcasts are
+  // also read apart, so each keeps its own place in the one count of reads.
   let feedReads = 0,
     feedShown = 0,
+    liveShown = 0,
+    liveReadOpen = false,
+    liveDueAt = 0,
+    liveMissingUntil = 0,
     feedReadsOpen = 0,
     feedDueAt = 0;
   // Set while the songs are out of sight, so whoever comes back to them does
@@ -954,14 +960,61 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   function showFeed(read: number, next: CommunityFeed): CommunityFeed {
-    const before = feed();
-    if (before?.communityId === next.communityId && read < feedShown)
-      return before;
-    feedShown = read;
-    feedDueAt = performance.now() + FEED_FRESH_MS;
-    const shown = renewFeed(before, next);
+    const found = feed();
+    const before = found?.communityId === next.communityId ? found : null;
+    const songs = !before || read >= feedShown;
+    // An answer without broadcasts could not read them, and says nothing.
+    const live = !before || (!!next.livePosts && read >= liveShown);
+    if (before && !songs && !live) return before;
+    if (songs) {
+      feedShown = read;
+      feedDueAt = performance.now() + FEED_FRESH_MS;
+    }
+    if (live) liveShown = read;
+    const { livePosts, ...rest } = next;
+    const broadcasts = live ? livePosts : before?.livePosts;
+    const shown = renewFeed(found, {
+      ...rest,
+      posts: songs || !before ? next.posts : before.posts,
+      ...(broadcasts ? { livePosts: broadcasts } : {}),
+    });
     setFeed(shown);
     return shown;
+  }
+  /** Broadcasts alone: a small read that waits for no chain. */
+  async function readLive() {
+    const read = ++feedReads;
+    liveReadOpen = true;
+    // Due on the third tick of the timer below, however early that one is.
+    liveDueAt = performance.now() + 2_500;
+    try {
+      const response = await fetch("/api/live/posts", {
+        credentials: "same-origin",
+        headers: { accept: "application/json" },
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+      // A server from before this read refuses it, and reads the chain first.
+      // Its broadcasts still come with the songs.
+      if (response.status === 404 || response.status === 405)
+        liveDueAt = liveMissingUntil = performance.now() + 60_000;
+      if (!response.ok) return;
+      const answer = (await response.json()) as CommunityLivePosts;
+      const before = feed();
+      if (
+        !before || read < liveShown ||
+        answer.schema !== "pirate.community-live-posts/1" ||
+        answer.communityId !== before.communityId ||
+        answer.communityId !== boot()?.communityId ||
+        !Array.isArray(answer.livePosts)
+      ) return;
+      liveShown = read;
+      setFeed(renewFeed(before, { ...before, livePosts: answer.livePosts }));
+    } catch {
+      // What is on show stays until the next read.
+    } finally {
+      liveReadOpen = false;
+    }
   }
   function commitCapabilities(
     gen: number,
@@ -1320,8 +1373,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !["home", "community", "songs"].includes(view())
     ) {
       feedLeft = true;
+      liveDueAt = liveMissingUntil;
       return;
     }
+    if (!liveReadOpen && performance.now() >= liveDueAt) void readLive();
     if (
       feedReadsOpen > 0 ||
       (!feedLeft && (bootPending() || performance.now() < feedDueAt))
