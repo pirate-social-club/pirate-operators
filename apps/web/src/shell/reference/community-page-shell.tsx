@@ -555,12 +555,6 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                         · {formatCount(community().members!)} members
                       </span>
                     </Show>
-                    <Show when={community().followers !== undefined}>
-                      <span class="hidden md:inline">
-                        {" "}
-                        · {formatCount(community().followers!)} followers
-                      </span>
-                    </Show>
                   </Type>
                 </div>
               </div>
