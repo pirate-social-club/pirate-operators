@@ -677,7 +677,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await using site = await home({ down });
       await page.goto(site.origin);
       await expect(
-        page.getByRole("heading", { name: "Couldn’t load this community" }),
+        page.getByRole("heading", { name: "Couldn’t load the feed" }),
       ).toBeVisible();
       down.clear();
       await page.getByRole("button", { name: "Try again" }).click();

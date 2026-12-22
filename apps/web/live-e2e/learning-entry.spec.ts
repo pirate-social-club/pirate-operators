@@ -132,7 +132,7 @@ test("Web2 without private Karaoke hides the song action and refuses a direct li
   await expect(activityLink(page, "Study")).toBeVisible();
   await expect(activityLink(page, "Karaoke")).toHaveCount(0);
   await page.goto(`${origin}/?sing=${fixture.postId}`);
-  await expect(page.getByRole("status").filter({ hasText: "Karaoke is unavailable in this community. You can still play this song." })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Not available here" })).toBeVisible();
   await expect(karaoke(page)).toHaveCount(0);
   expect(fixture.attemptReads()).toBe(0);
 });

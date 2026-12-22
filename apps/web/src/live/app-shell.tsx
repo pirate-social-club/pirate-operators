@@ -215,7 +215,7 @@ export function CommunityAppShell(props: {
     />
   );
   return (
-    <Show when={policy().mode !== "bare"} fallback={props.children}>
+    <Show when={policy().mode !== "bare"} fallback={<>{props.children}<Toaster /></>}>
       <div
         class="min-h-screen bg-background text-foreground"
         data-application-chrome

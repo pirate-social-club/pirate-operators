@@ -244,7 +244,7 @@ for (const width of [1440, 390])
             .first()
             .click();
         }
-        const retry = page.locator(".live-status.live-error + button");
+        const retry = page.locator("[data-refresh-notice] button");
         await expect(retry).toHaveText("Try again");
         await expect(retry).toBeEnabled();
         await expect(

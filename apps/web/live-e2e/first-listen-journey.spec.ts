@@ -1632,15 +1632,15 @@ for (const viewport of [
 
     try {
       // 1. Settled initial failure: ONE actionable error card (h1), zero duplicate
-      // .live-status banners, and zero unresolved header skeleton / banner / tabs.
+      // refresh notices, and zero unresolved header skeleton / banner / tabs.
       await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
       await expect(
         page.getByRole("heading", {
           level: 1,
-          name: "Couldn’t load this community",
+          name: "Couldn’t load the feed",
         }),
       ).toBeVisible({ timeout: 5000 });
-      await expect(page.locator(".live-status")).toHaveCount(0);
+      await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
       await expect(page.locator("[data-community-avatar-loading]")).toHaveCount(
         0,
       );
@@ -1660,9 +1660,9 @@ for (const viewport of [
         timeout: 5000,
       });
       await expect(
-        page.getByRole("heading", { name: "Couldn’t load this community" }),
+        page.getByRole("heading", { name: "Couldn’t load the feed" }),
       ).toHaveCount(0);
-      await expect(page.locator(".live-status")).toHaveCount(0);
+      await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
 
       // 3. Recovered: releasing retry renders the full resolved community header,
       // tabs, and playable song card with zero error banners.
@@ -1673,7 +1673,7 @@ for (const viewport of [
       await expect(page.locator("[data-community-banner]")).toBeVisible();
       await expect(page.locator("[data-community-tabs]")).toBeVisible();
       await expect(page.locator("[data-community-post]")).toHaveCount(1);
-      await expect(page.locator(".live-status")).toHaveCount(0);
+      await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
     } finally {
       await srv.close();
     }

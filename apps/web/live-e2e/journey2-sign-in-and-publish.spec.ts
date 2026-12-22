@@ -595,7 +595,7 @@ for (const viewport of [
           await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
           await expect(signInButton).toBeDisabled();
           await expect(signInButton).toHaveAttribute("aria-busy", "true");
-          await expect(page.locator(".live-status")).toHaveCount(0);
+          await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
           const headingDuringWait = await page.locator("h1").first().boundingBox();
           expect(headingDuringWait?.y).toBe(headingBefore!.y);
 
@@ -642,7 +642,7 @@ for (const viewport of [
               .filter({ hasText: "Signed in. Choose a song to study or sing." }),
           ).toHaveText("Signed in. Choose a song to study or sing.");
           expect(state.verifiedChallengeIds).toEqual(["challenge-2"]);
-          await expect(page.locator(".live-status")).toHaveCount(0);
+          await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
           const headingAfterSignIn = await page.locator("h1").first().boundingBox();
           expect(headingAfterSignIn?.y).toBe(headingBefore!.y);
         });

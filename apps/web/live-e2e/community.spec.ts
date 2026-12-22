@@ -326,9 +326,9 @@ test("an existing session can sign out after a reload during a directory outage"
   await serve(page, true, true);
   await page.goto(origin + "/#/account");
   await page.getByRole("link", { name: "Settings", exact: true }).click();
-  await expect(page.locator(".live-status")).toContainText(
-    "temporarily unavailable",
-  );
+  await expect(
+    page.getByRole("heading", { name: "Couldn’t load your settings" }),
+  ).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeEnabled();
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(
@@ -1152,7 +1152,7 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
   await expect(
     page
       .locator(".live-study-overlay")
-      .getByRole("heading", { name: "Sign in to study", exact: true }),
+      .getByRole("button", { name: "Sign in to study", exact: true }),
   ).toBeVisible();
   await expect(
     page
@@ -1162,26 +1162,22 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
   expect(new URL(page.url()).searchParams.get("study")).toBe(savedLink);
   await page
     .locator(".live-study-overlay")
-    .getByRole("button", { name: "Sign in", exact: true })
+    .getByRole("button", { name: "Sign in to study", exact: true })
     .click();
   await readyStudy(page);
   expect(new URL(page.url()).searchParams.get("study")).toBe(savedLink);
   expect(state.counts.starts).toBe(1);
   await page.goto(new URL(state.url).origin + "/?study=missing");
   await expect(
-    page.getByText("This song is unavailable in this community.", {
-      exact: false,
-    }),
+    page.getByRole("heading", { name: "This isn’t here" }),
   ).toBeVisible();
   await page.goto(new URL(state.url).origin + "/?study=a&sing=b");
   await expect(
-    page.getByText("This practice link is invalid.", { exact: false }),
+    page.getByRole("heading", { name: "This isn’t here" }),
   ).toBeVisible();
   await page.goto(new URL(state.url).origin + "/#song-missing");
   await expect(
-    page.getByText("This song is unavailable in this community.", {
-      exact: false,
-    }),
+    page.getByRole("heading", { name: "This post is gone" }),
   ).toBeVisible();
 });
 
@@ -1331,7 +1327,7 @@ for (const policy of ["same-origin", "strict-origin"]) {
       await expect(signInButton).toBeDisabled();
       await expect(signInButton).toHaveAttribute("aria-busy", "true");
     }
-    await expect(page.locator(".live-status")).toHaveCount(0);
+    await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Connect creator wallet" }),
     ).toHaveCount(0);

@@ -15,9 +15,13 @@ import {
   runWithOwner,
   Show,
 } from "solid-js";
-import { Button, toast } from "../design-system.ts";
+import { toast } from "../design-system.ts";
 import { pauseMedia } from "../shell/player/media-state.ts";
 import { ErrorState } from "../ui/error-state.tsx";
+import { CouldNotLoad, CouldNotRefresh, NotOpenYet } from "../ui/page-states.tsx";
+import { GateState } from "./gate-state.tsx";
+import { pageGate, type PageRoute } from "./page-state.ts";
+import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { isWalletPage, WalletPage } from "./wallet-page.tsx";
 import {
@@ -49,7 +53,7 @@ import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal } from "./practice-read.ts";
-import { StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
+import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
 import type { KaraokeWallet } from "../karaoke/page.tsx";
@@ -83,6 +87,9 @@ import type {
   ShellFeatureContext,
   ShellIntegrations,
 } from "../shell/interfaces.ts";
+
+/** The server's code while a new community waits to open. */
+const NOT_OPEN = "community_registration_confirming";
 
 const LazyLearningPageMount = lazy(() => import("./learning-pages.tsx"), {
   export: "LearningPageMount",
@@ -198,8 +205,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       postId: string;
       title: string;
     } | null>(null),
-    [status, setStatus] = createSignal(""),
-    [statusError, setStatusError] = createSignal(false),
+    [notOpen, setNotOpen] = createSignal(false),
+    [notOpenSlow, setNotOpenSlow] = createSignal(false),
+    [offline, setOffline] = createSignal(false),
+    [identityProblem, setIdentityProblem] = createSignal<string>(),
+    // Signed in a moment ago: the words differ, and an activity in progress stays.
+    [sessionEnded, setSessionEnded] = createSignal(false),
     [loadError, setLoadError] = createSignal<string | null>(null),
     [error, setError] = createSignal(false),
     [bootPending, setBootPending] = createSignal(true);
@@ -208,7 +219,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [opening, setOpening] = createSignal(
     !walletPage && initialPractice.kind !== "none" && initialDance.kind === "none",
   );
-  const firstRead = opening() ? { signal: practiceReadSignal() } : undefined;
+  let firstRead = opening() ? { signal: practiceReadSignal() } : undefined;
   const openingFailed = () => error() || sessionStatus() === "unavailable" ||
     (capabilitiesReady() && !capabilities());
   const [studyLesson, setStudyLesson] = createSignal<string | undefined>();
@@ -542,8 +553,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setHistoryGeneration(value => value + 1);
     setSession(null);
     joinIntent++; membership.sync();
-    setStatusError(false);
-    setStatus("Sign in to do this dance.");
+    sessionLost();
+  }
+  /** A personal page or an activity says so itself; elsewhere it is a toast. */
+  function sessionLost() {
+    setSessionEnded(true);
+    queueMicrotask(() => {
+      if (gate().kind !== "signed-out" && !practiceOpen()) toast.info("You were signed out");
+    });
   }
   function pauseFeed() {
     for (const media of document.querySelectorAll<HTMLMediaElement>(
@@ -643,39 +660,25 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setSinging(null);
       if (location.hash.startsWith("#song-")) {
         const postId = location.hash.slice(6);
-        if (!posts?.posts.some((song) => song.manifest.postId === postId))
-          setRouteNotice(
-            "This song is unavailable in this community. Choose another song.",
-          );
-        else requestAnimationFrame(() => window.scrollTo({ top: 0, left: 0 }));
+        // A song that is not there has its own page state.
+        if (posts?.posts.some((song) => song.manifest.postId === postId))
+          requestAnimationFrame(() => window.scrollTo({ top: 0, left: 0 }));
       }
       return;
     }
     if (requested.kind === "invalid") {
-      setRouteNotice(
-        "This practice link is invalid. Choose a song to continue.",
-      );
+      setRouteNotice("This isn’t here");
       return;
     }
     const song = posts?.posts.find(
       (post) => post.manifest.postId === requested.postId,
     );
     if (!song) {
-      setRouteNotice(
-        "This song is unavailable in this community. Choose another song.",
-      );
+      setRouteNotice("This isn’t here");
       return;
     }
-    if (requested.kind === "study" && !caps?.study) {
-      setRouteNotice(
-        "Study is unavailable in this community. You can still play this song.",
-      );
-      return;
-    }
-    if (requested.kind === "sing" && !karaokeAvailable(caps)) {
-      setRouteNotice(
-        "Karaoke is unavailable in this community. You can still play this song.",
-      );
+    if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps))) {
+      setRouteNotice("Not available here");
       return;
     }
     const selected = {
@@ -847,6 +850,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
     setSession(next);
+    if (next) setSessionEnded(false);
+    else if (before && confirmedAnonymous) sessionLost();
     setSessionStatus(ready ? "ready" : "unavailable");
     membership.sync();
     if (next && capabilities()?.rewards && !walletPage) void loadRewardOffers();
@@ -1076,23 +1081,34 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
   }
-  async function refresh(options: { clearStatusOnSuccess?: boolean } = {}) {
+  async function refresh() {
     const gen = ++bootGeneration;
     stagedCapabilities = { gen, caps: null, ready: false };
     setBootPending(true);
     setPublicRefreshing(true);
     setError(false);
     setLoadError(null);
+    if (!capabilities()) setCapabilitiesReady(false);
     const sessionTask = refreshSession();
     void refreshCapabilities(gen);
     try {
       await loadPublicCommunity(gen);
-      if (gen === bootGeneration && options.clearStatusOnSuccess) {
-        setStatus("");
-        setStatusError(false);
+      if (gen === bootGeneration) {
+        setNotOpen(false);
+        setOffline(false);
+        setIdentityProblem(undefined);
+        forgetNotOpen();
       }
     } catch (failure) {
-      if (gen === bootGeneration) {
+      if (gen === bootGeneration && !boot() && failure instanceof CommunityRequestError && failure.code === NOT_OPEN) {
+        // Not a fault: one calm page, and the watch below asks again. The
+        // opening deadline will have passed by the time it answers.
+        firstRead = undefined;
+        setNotOpen(true);
+      } else if (gen === bootGeneration) {
+        setNotOpen(false);
+        setOffline(failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError"));
+        setIdentityProblem(failure instanceof IdentityValidationError ? failure.message : undefined);
         if (failure instanceof IdentityValidationError) {
           stagedCapabilities = null;
           clearScopedState({ clearPublic: true, clearCapabilities: true });
@@ -1125,12 +1141,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function run(action: () => Promise<void>, fallback = sessionRetryMessage) {
     if (busy()) return;
     setBusy(true);
-    setStatusError(false);
     try {
       await action();
     } catch (failure) {
-      setStatusError(true);
-      setStatus(failure instanceof CommunityRequestError ? failure.message : fallback);
+      toast.error(failure instanceof CommunityRequestError ? failure.message : fallback);
     } finally {
       setBusy(false);
     }
@@ -1288,7 +1302,47 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
-  void refresh({ clearStatusOnSuccess: true });
+  // It starts once the page is built: a read writes state as it begins.
+  queueMicrotask(() => void refresh());
+  createEffect(
+    () => notOpen(),
+    (closed) => {
+      if (!closed) return;
+      setNotOpenSlow(false);
+      return watchForOpening({
+        isOpen: () => get("/.well-known/pirate-client.json", { timeoutMs: 10_000 }).then(() => true, () => false),
+        opened: () => refresh(),
+        slow: () => setNotOpenSlow(true),
+      });
+    },
+  );
+  const viewer = () => (settling() ? null : session());
+  const gateRoute = (): PageRoute => {
+    if (walletPage) return "wallet";
+    if (publicProfileAuthor(fragment())) return "author";
+    if (/^#\/live-(?:invite|payment)\//.test(fragment())) return "order";
+    switch (view()) {
+      case "home": return "home";
+      case "community": return "community";
+      case "song": return "song";
+      case "songs": return "songs";
+      case "account": return "profile";
+      case "settings": return "settings";
+      case "notifications": return "notifications";
+      case "publish": return "post";
+      default: return "other";
+    }
+  };
+  const gate = createMemo(() =>
+    pageGate({
+      notOpen: notOpen(),
+      community: boot() ? "ready" : error() ? "failed" : "loading",
+      route: gateRoute(),
+      // An order is drawn only once sign-in has settled.
+      session: settling() && gateRoute() === "order" ? "pending" : sessionStatus(),
+      signedIn: !!viewer(),
+    }));
+  const showsPage = () => gate().kind === "page";
   let feedRefreshInFlight = false;
   const feedRefreshTimer = setInterval(() => {
     if (
@@ -1442,33 +1496,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         title: "Couldn’t load this community",
         description:
           loadError() ||
-          status() ||
           "The community is temporarily unavailable. Please try again.",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),
         onAction: () => {
           setLoadError(null);
-          setStatus("");
-          setStatusError(false);
-          void refresh({ clearStatusOnSuccess: true });
+          void refresh();
         },
-      };
-    }
-    if (
-      !bootPending() &&
-      sessionReady() &&
-      capabilitiesReady() &&
-      boot() &&
-      !session()
-    ) {
-      return {
-        tone: "blocked",
-        title: "Sign in to post a song",
-        description: "Sign in to open the song composer.",
-        actionLabel: capabilities()?.signIn === true ? "Sign in" : undefined,
-        actionDisabled: busy() || settling(),
-        onAction:
-          capabilities()?.signIn === true ? () => void startFreshSignIn() : undefined,
       };
     }
     if (
@@ -1486,10 +1520,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           "Song publishing is currently unavailable in this community.",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),
-        onAction: () => {
-          setStatus("");
-          void refresh({ clearStatusOnSuccess: true });
-        },
+        onAction: () => void refresh(),
       };
     }
     if (
@@ -1516,9 +1547,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
       if (profileView.kind === "anonymous") {
         return {
-          tone: "blocked",
-          title: "Sign in required",
-          description: "Sign in again to open the song composer.",
+          tone: "calm",
+          title: "You were signed out",
+          description: "",
           actionLabel: capabilities()?.signIn === true ? "Sign in" : undefined,
           actionDisabled: busy() || settling(),
           onAction:
@@ -1639,7 +1670,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       invalidateDance(); composerRuntime.invalidate(); actionOwner.clear();
       profileIntegration.controller()?.clear(); handleDisplayNameSync.reset(); savedKaraokeHistory.clear();
       setHistoryGeneration(value => value + 1);
-      setSession(null); setStatus("Sign in again to check your membership.");
+      setSession(null); sessionLost();
     },
   });
   const memberView = () => {
@@ -1652,7 +1683,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!membershipSupported() || walletPage || busy() || settling() || practiceOpen() || !boot()) return;
     const community = boot()!.communityId, intent = ++joinIntent;
     if (!session()) {
-      if (capabilities()?.signIn !== true) { setStatus("Sign in is unavailable."); return; }
+      if (capabilities()?.signIn !== true) return;
       await startFreshSignIn();
     }
     if (intent !== joinIntent || boot()?.communityId !== community || !session()) return;
@@ -1660,16 +1691,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     await membership.join();
   }
   const shellMembership = () => {
-    if (!membershipSupported()) return undefined;
+    // Without a way to sign in there is no Join to press.
+    if (!membershipSupported() || (!session() && capabilities()?.signIn !== true)) return undefined;
     const current = memberView(), joined = acceptedJoin(current);
     const blocked = current.join?.state === "blocked" ? current.join : undefined;
     return {
       joined,
       checking: current.joining || settling(),
       unknown: !joined && (current.joinUncertain || (!!session() && !current.join)),
-      blocked: !session() && capabilities()?.signIn !== true,
-      label: !session() && capabilities()?.signIn !== true ? "Unavailable" :
-        blocked || current.joinUncertain ? "Check membership" : "Join",
+      blocked: false,
+      label: blocked || current.joinUncertain ? "Check membership" : "Join",
       notice: current.error ?? blocked?.correction,
       join: () => {
         if (session() && (blocked || current.joinUncertain || !current.join))
@@ -1776,6 +1807,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       toast.clear();
       await post("/api/logout", {}, current.csrf);
       setSession(null);
+      setSessionEnded(false);
       actionOwner.clear();
       toast.info("Signed out.");
     } finally {
@@ -1942,7 +1974,40 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       )}
     </Show>
   );
-  return (
+  /** Study, Karaoke or Dance opened signed out: the song and one button. */
+  const practiceSignIn = createMemo(() => {
+    if (!boot() || !capabilitiesReady() || sessionStatus() !== "ready" || viewer() || sessionEnded()) return null;
+    const art = (postId: string) => {
+      const song = feed()?.posts.find((post) => post.manifest.postId === postId);
+      return song ? { title: song.manifest.title, src: songArtworkSrc(song) } : undefined;
+    };
+    const learning = learningRoute();
+    if (learning)
+      return learning.kind === "sing"
+        ? { heading: "Karaoke", exitLabel: "Exit karaoke", exit: closeStudy, title: learning.title, button: "Sign in to sing", art: art(learning.postId) ?? { title: learning.title, src: undefined } }
+        : { heading: "Study", exitLabel: "Exit study", exit: closeStudy, title: learning.title, button: "Sign in to study", art: art(learning.postId) ?? { title: learning.title, src: undefined } };
+    const dance = dancing();
+    if (dance.kind !== "dance" || !selectedDanceCapability(capabilities(), boot()!.communityId) ||
+      (dance.communityId !== undefined && dance.communityId !== boot()!.communityId)) return null;
+    const screen = { heading: "Dance", exitLabel: "Back to song", exit: closeDance };
+    if (dance.route.kind === "post" || dance.route.kind === "song") {
+      const song = dance.route.kind === "post" ? art(dance.route.postId) : undefined;
+      return { ...screen, title: song?.title ?? "Dance", button: "Sign in to dance", art: song };
+    }
+    return {
+      ...screen,
+      title: dance.route.kind === "queue" ? "Sign in to review"
+        : dance.route.kind === "result" ? "Sign in to see your result" : "Sign in to see your recording",
+      button: "Sign in",
+      art: undefined,
+    };
+  });
+  /** One Sign in per page: where the page asks, or offers Try again, the shell stays quiet. */
+  const pageAsksToSignIn = () =>
+    gate().kind === "signed-out" || practiceSignIn() !== null ||
+    (gate().kind === "failed" && sessionStatus() === "unavailable") ||
+    (sessionStatus() === "ready" && !viewer() && (gateRoute() === "songs" || gateRoute() === "order"));
+  const appShell = () => (
     <CommunityAppShell
       storeComingSoon
       communityAvatarSrc={communityAvatar()}
@@ -1955,12 +2020,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       walletPage={walletPage}
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
-      ready={!!boot()}
+      // A failed load is a finished page: its own button must work.
+      ready={!!boot() || gate().kind === "failed"}
       busy={busy() || settling()}
-      canSignIn={signInAvailable() && !liveWatchPostId()}
+      canSignIn={signInAvailable() && !liveWatchPostId() && !pageAsksToSignIn()}
       accountHandle={accountHandle()}
       accountAvatarSrc={accountAvatarSrc()}
-      composing={view() === "publish" && (canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
+      composing={view() === "publish" && (gate().kind === "signed-out" || canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
       onSignIn={() => void startFreshSignIn()}
     >
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
@@ -1983,20 +2049,40 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           />
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={walletPage}>
+      <Show when={!practiceOpen() && !showsPage()}>
+        <GateState
+          gate={gate()}
+          offline={offline()}
+          detail={identityProblem()}
+          busy={publicRefreshing() || busy() || settling()}
+          ended={sessionEnded()}
+          titleInHeader={!walletPage || location.pathname === "/wallet"}
+          onRetry={() => void refresh()}
+          onSignIn={signInAvailable() ? () => void startFreshSignIn() : undefined}
+          onSignOut={(gateRoute() === "settings" || gateRoute() === "profile") && viewer()
+            ? () => void profileLogout().catch(() => toast.error("Sign out failed. Please try again."))
+            : undefined}
+          onClose={() => navigateInApp("/#/community")}
+        />
+      </Show>
+      <Show when={walletPage && showsPage()}>
         <WalletPage
           pathname={location.pathname}
           session={settling() ? null : session()}
           ready={sessionReady()}
           rewards={capabilities()?.rewards ?? (capabilities() ? false : null)}
           rewardsReady={capabilitiesReady()}
-          status={status()}
           canSignIn={signInAvailable()}
           busy={busy() || settling()}
           onSignIn={() => void startFreshSignIn()}
         />
       </Show>
-      <Show when={dancing().kind !== "none"}>
+      <Show when={dancing().kind !== "none" && !boot() && error()}>
+        <div class="live-study-overlay">
+          <CouldNotLoad thing="this dance" offline={offline()} busy={publicRefreshing()} onRetry={() => void refresh()} />
+        </div>
+      </Show>
+      <Show when={dancing().kind !== "none" && !practiceSignIn() && (boot() || !error())}>
         <DeferredFeatureBoundary
           feature="Dance"
           asMain
@@ -2013,7 +2099,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 capabilities(),
                 boot()?.communityId ?? "",
               )}
-              loading={!boot() || !capabilitiesReady()}
+              loading={!boot() || !capabilitiesReady() || sessionStatus() === "pending"}
               onCreateDance={
                 videoPublishing() ? openNewDanceComposer : undefined
               }
@@ -2029,7 +2115,24 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           </DancePublicationAvailable>
         </DeferredFeatureBoundary>
       </Show>
-      <Show when={learningRoute()}>
+      <Show when={practiceSignIn()}>
+        {(screen) => (
+          <div class="live-study-overlay">
+            <StudyAuthRequiredState
+              heading={screen().heading}
+              exitLabel={screen().exitLabel}
+              onExit={screen().exit}
+              art={screen().art !== undefined}
+              artworkSrc={screen().art?.src}
+              title={screen().title}
+              ctaLabel={screen().button}
+              busy={busy() || settling()}
+              onConnect={signInAvailable() ? () => void startFreshSignIn() : undefined}
+            />
+          </div>
+        )}
+      </Show>
+      <Show when={learningRoute() && !practiceSignIn()}>
         <DeferredFeatureBoundary
           feature={learningRoute()?.kind === "sing" ? "Karaoke" : "Study"}
           asMain
@@ -2111,63 +2214,33 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           <PracticeOpening
             karaoke={initialPractice.kind === "sing"}
             failed={openingFailed()}
+            offline={offline()}
             onExit={closeStudy}
           />
         </div>
       </Show>
-      <Show when={!walletPage && !practiceOpen() && paymentPage()} keyed>
+      <Show when={!walletPage && !practiceOpen() && showsPage() && paymentPage()} keyed>
         {page => <DeferredFeatureBoundary feature="Live storage" loadingFallback={null}
             exitLabel="Back to community" onExit={() => navigateInApp("/#/community")}>
           <LazyLivePaymentPage route={page.route} community={page.community} session={session()}
             signIn={() => void startFreshSignIn()} leave={() => navigateInApp("/#/community")} />
         </DeferredFeatureBoundary>}
       </Show>
-      <Show when={!walletPage && !practiceOpen() && !paymentPage()}>
-        <Show when={status()}>
-          <p
-            class={`live-status${statusError() ? " live-error" : ""}${fullScreenHome() ? " live-status-over" : ""}`}
-            role="status"
-            aria-live="polite"
-          >
-            {status()}
-          </p>
-        </Show>
-        <Show
-          when={
-            loadError() &&
-            !fullScreenHome() &&
-            !(["home", "community"].includes(view()) && !feed() && !bootPending()) &&
-            !(view() === "publish" && composerBootstrapFailed())
-          }
-        >
-          <p
-            class="live-status live-error"
-            role="status"
-            aria-live="polite"
-          >
-            {loadError()}
-          </p>
-          <Show when={feed()}>
-            <Button
-              variant="outline"
-              disabled={publicRefreshing() || busy()}
-              onClick={() => void refresh({ clearStatusOnSuccess: true })}
-            >
-              Try again
-            </Button>
-          </Show>
-        </Show>
-        <Show when={routeNotice()}>
-          <p
-            role="status"
-            class={`px-5 py-3 text-sm${fullScreenHome() ? " live-status-over" : ""}`}
-          >
-            {routeNotice()}{" "}
-            <a href="/#/songs" onClick={closeStudy}>
-              Browse songs
-            </a>
-          </p>
-        </Show>
+      <Show when={error() && boot() && !practiceOpen()}>
+        <CouldNotRefresh busy={publicRefreshing() || busy()} onRetry={() => void refresh()} />
+      </Show>
+      <Show when={!walletPage && !practiceOpen() && !paymentPage() && showsPage()}>
+        <Show when={!routeNotice()} fallback={
+          <main class="mx-auto w-full max-w-[560px] px-4">
+            <ErrorState
+              page
+              tone="calm"
+              headingLevel="h1"
+              title={routeNotice()}
+              primaryAction={{ label: "Browse songs", onClick: () => { closeStudy(); navigateInApp("/#/songs"); } }}
+            />
+          </main>
+        }>
         <MountedCommunityProfiles
           integration={profileIntegration}
           session={settling() ? null : session()}
@@ -2280,10 +2353,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();
+                  setSessionEnded(false);
                   toast.info("Signed out.");
                 }, "Couldn’t confirm sign-out. Check your connection and try again.")
               }
-              onRefresh={() => void refresh({ clearStatusOnSuccess: true })}
+              onRefresh={() => void refresh()}
               onDownload={
                 learningActions()
                   ? () =>
@@ -2292,7 +2366,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                         if (!actions) return;
                         await actions.download();
                         if (actionOwner.current() === actions)
-                          setStatus("Private history downloaded.");
+                          toast.success("Private history downloaded.");
                       }, "Couldn’t download your history. Try again.")
                   : undefined
               }
@@ -2342,11 +2416,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                           {(failure) => (
                             <div class="mx-auto max-w-xl px-5 py-8">
                               <ErrorState
-                                error
+                                error={failure().tone !== "calm"}
                                 headingLevel="h1"
                                 tone={failure().tone}
                                 title={failure().title}
-                                description={failure().description}
+                                description={failure().description || undefined}
                                 primaryAction={
                                   failure().actionLabel && failure().onAction
                                     ? {
@@ -2406,6 +2480,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             />
           )}
         </MountedCommunityProfiles>
+        </Show>
       </Show>
       <Show when={liveWatchPostId()}>
         {(postId) => (
@@ -2433,6 +2508,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         }}
       />
     </CommunityAppShell>
+  );
+  return (
+    <Show when={!notOpen()} fallback={
+      <NotOpenYet slow={notOpenSlow()} checking={publicRefreshing()} onCheck={() => void refresh()} />
+    }>
+      {appShell()}
+    </Show>
   );
 }
 export const disposeApplication = render(() => <App />, document.getElementById("app")!);

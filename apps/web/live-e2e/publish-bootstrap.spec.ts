@@ -170,8 +170,8 @@ test("publish route surfaces single actionable retry on failed first load, clear
     const retry = page.getByRole("button", { name: "Try again", exact: true });
     await expect(retry).toBeVisible({ timeout: 5000 });
     await expect(page.getByRole("alert")).toHaveCount(1);
-    await expect(page.getByRole("alert")).toContainText("temporarily unavailable");
-    await expect(page.locator(".live-status")).toHaveCount(0);
+    await expect(page.getByRole("alert")).toContainText("Couldn’t load this page");
+    await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
     await expect(page.getByText("Loading composer")).toHaveCount(0);
     await expect(
       page.getByText("Reconnect your private community profile"),
@@ -186,8 +186,8 @@ test("publish route surfaces single actionable retry on failed first load, clear
     state.delayProfileMs = 400;
     await retry.click();
     await expect(page.getByText("Loading composer")).toBeVisible({ timeout: 3000 });
-    await expect(page.locator(".live-status")).toHaveCount(0);
-    await expect(page.getByText("temporarily unavailable")).toHaveCount(0);
+    await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
+    await expect(page.getByText("Couldn’t load this page")).toHaveCount(0);
     await expect(
       page.getByText("Reconnect your private community profile"),
     ).toHaveCount(0);
@@ -221,13 +221,14 @@ test("publish route surfaces single actionable retry on failed first load, clear
       page.locator('input[type="file"][aria-label="Upload audio"]'),
     ).toBeAttached({ timeout: 5000 });
 
-    // 4. Authority loss (HTTP 401 on /api/profile/owner) renders a distinct Sign in required
-    // ErrorState with a Sign in action and no Try again button.
+    // 4. Authority loss (HTTP 401 on /api/profile/owner) says so calmly, with a
+    // Sign in action and no Try again button.
     state.profileStatus = 401;
     await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(page.getByRole("alert")).toContainText("Sign in required", {
+    await expect(page.getByRole("heading", { name: "You were signed out" })).toBeVisible({
       timeout: 5000,
     });
+    await expect(page.getByRole("alert")).toHaveCount(0);
     await expect(page.getByText("Loading composer")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Try again", exact: true }),
