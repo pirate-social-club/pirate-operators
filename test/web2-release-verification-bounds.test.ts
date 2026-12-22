@@ -1127,6 +1127,11 @@ const server = createServer({ key, cert }, (req, res) => {
   });
   req.pipe(upstreamReq);
 });
+// The listener is up before the public address can complete TLS.
+let unready = 3;
+server.prependListener("connection", (socket) => {
+  if (unready-- > 0) socket.destroy();
+});
 server.listen(${publicHttpsPort}, "127.0.0.1");
 const stop = () => server.close(() => process.exit(0));
 process.on("SIGTERM", stop);
@@ -1551,7 +1556,7 @@ fi
     const freshApplyMs = performance.now() - freshApplyStart;
     const freshApplyScans = capture.count();
     const freshApplyRpc = rpc.blockQueries();
-    assert.equal(freshObs.state, "running");
+    assert.equal(freshObs.state, "running", "the first start waits for its public address");
     assert.ok(upstreamRequests >= 6, `expected >= 6 upstream probes, saw ${upstreamRequests}`);
     assert.ok(freshApplyRpc >= 10, `mutable auth must still run per probe (saw ${freshApplyRpc})`);
     console.error(
