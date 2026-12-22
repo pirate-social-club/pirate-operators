@@ -50,7 +50,7 @@ const checks = [
   // Planned discussion and joining use local fixtures.
   ["community-screens-song-detail--signed-in", 390],
   ["community-screens-song-detail--visitor", 390],
-  ["community-screens-song-detail--palm-join", 1280],
+  ["community-screens-song-detail--join-check", 1280],
   ["community-flows-song-composer--cover-from-audio-file", 390],
   ["community-flows-song-composer--own-cover", 1440],
   ["wallet-screens-portfolio--claim-failure-retry", 390],
@@ -200,6 +200,7 @@ async function verifyVisitorVote(page) {
   const dialog = page.getByRole("dialog");
   await up.click();
   await dialog.getByRole("button", { name: "Continue" }).click();
+  await dialog.getByRole("button", { name: "Scan your palm" }).click();
   await dialog.getByRole("button", { name: "Open Very" }).click();
   const cancel = dialog.getByRole("button", { name: "Cancel" });
   await expect(cancel).toBeFocused();
@@ -207,6 +208,7 @@ async function verifyVisitorVote(page) {
   await expect(up).toBeFocused();
   await expect(votes).toHaveText("18");
   await up.press("Enter");
+  await dialog.getByRole("button", { name: "Scan your palm" }).click();
   await dialog.getByRole("button", { name: "Open Very" }).click();
   await expect(up).toHaveAttribute("aria-pressed", "true");
   await expect(votes).toHaveText("19");
@@ -216,11 +218,12 @@ async function verifyVisitorVote(page) {
 
 async function verifyJoinToReply(page) {
   const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Scan your palm" }).click();
   await expect.poll(() => dialog.getByRole("img").evaluate(img => img.naturalWidth)).toBeGreaterThan(0);
-  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.getByRole("button", { name: "Close" }).click();
   await expect(page.getByRole("button", { name: "Join to comment" })).toBeFocused();
   await page.getByRole("button", { name: "Reply", exact: true }).first().click();
-  await dialog.getByRole("button", { name: "Simulate scan" }).click();
+  await dialog.getByRole("button", { name: "Scan your palm" }).click();
   const reply = page.getByRole("textbox", { name: "Add a reply" });
   await expect(reply).toBeFocused();
   await reply.fill("Thanks for listening.");
@@ -311,7 +314,7 @@ try {
       if (trigger) await verifyOverlay(page, trigger);
       if (id === "community-screens-home-feed--with-songs") await verifyCommunityLayout(page);
       if (id === "community-screens-song-detail--visitor") await verifyVisitorVote(page);
-      if (id === "community-screens-song-detail--palm-join") await verifyJoinToReply(page);
+      if (id === "community-screens-song-detail--join-check") await verifyJoinToReply(page);
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
       if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
       if (id === "shell-flows-nowplayingbar-planned--playback-failure") await verifyPlayerRecovery(page);

@@ -1,9 +1,9 @@
-import { createSignal, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { ShellCompositionPreview, songEarnActivities, songPostComment } from "../../test/shell-composition-inputs.tsx";
 import { createDiscussion, PlannedSong, type PostComment } from "../../test/song-engagement.tsx";
-import { VerifySheet } from "../../test/verify-sheet.tsx";
+import { VerifySheet, type VerifyDevice, type VerifyState } from "../verification/verify-sheet.tsx";
 import { SignInSheet } from "../live/sign-in-sheet.tsx";
 import { CommunityAppShell } from "../live/app-shell.tsx";
 import { publicPlaybackAccess } from "./playback-access.ts";
@@ -79,6 +79,48 @@ interface SongPostStoryProps extends SongDetailScreenProps {
   readonly comments?: readonly PostComment[];
 }
 
+// Stands in for the check a phone or scanner completes elsewhere. Nothing is sent.
+function StoryVerification(props: { onCancel: () => void; onVerified: () => void }) {
+  const device: VerifyDevice = window.matchMedia("(max-width: 767px)").matches ? "iphone" : "desktop";
+  const [state, setState] = createSignal<VerifyState>({ step: "start" });
+  let timer: number | undefined;
+  const stop = () => window.clearTimeout(timer);
+  const complete = () => {
+    stop();
+    timer = window.setTimeout(props.onVerified, 2500);
+  };
+  const back = () => {
+    stop();
+    setState({ step: "start" });
+  };
+  const cancel = () => {
+    stop();
+    props.onCancel();
+  };
+  onCleanup(stop);
+  return (
+    <VerifySheet
+      state={state()}
+      device={device}
+      qrSrc="/storybook/sample-scan.svg"
+      onCloseAutoFocus={event => event.preventDefault()}
+      onChoose={method => {
+        setState({ step: "scan", method });
+        // A computer has nothing to press: the phone that scans the code finishes.
+        if (device === "desktop") complete();
+      }}
+      onOpenApp={method => {
+        setState({ step: "waiting", method });
+        complete();
+      }}
+      onBack={back}
+      onRetry={back}
+      onCancel={cancel}
+      onClose={cancel}
+    />
+  );
+}
+
 function SongPostStoryFrame(props: SongPostStoryProps) {
   const [signedIn, setSignedIn] = createSignal(props.signedIn ?? true);
   const [joined, setJoined] = createSignal(props.signedIn !== false && props.member === true);
@@ -134,7 +176,7 @@ function SongPostStoryFrame(props: SongPostStoryProps) {
             onOpenChange={open => { if (!open) finish(false); }} />
         </Show>
         <Show when={dialog() === "verify"}>
-          <VerifySheet community={props.communityName} onCancel={() => finish(false)} onVerified={() => finish(true)} />
+          <StoryVerification onCancel={() => finish(false)} onVerified={() => finish(true)} />
         </Show>
       </CommunityAppShell>
     </SongPlaybackProvider>
@@ -162,7 +204,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "The app route uses CommunityPages. Planned engagement examples supply optional inputs to SongDetailScreen for Paper’s Screens/Posts/Post and Parts/Rewards/SongEarnSheet. The planned examples use the kit pills. Continue simulates sign-in with a handle. Reading and listening stay open. Joining gates votes, comments and replies. The palm scan uses a sample code and a local timer. No identity or comment leaves this story.",
+          "The app route uses CommunityPages. Planned engagement examples supply optional inputs to SongDetailScreen for Paper’s Screens/Posts/Post and Parts/Rewards/SongEarnSheet. The planned examples use the kit pills. Continue simulates sign-in with a handle. Reading and listening stay open. Joining gates votes, comments and replies and opens the shared VerifySheet, where a story-only timer stands in for the check. No identity or comment leaves this story.",
       },
     },
   },
@@ -228,13 +270,13 @@ export const Visitor: Story = {
   },
 };
 
-export const PalmJoin: Story = {
-  name: "Join with a palm scan (planned)",
+export const JoinCheck: Story = {
+  name: "Join after proving you're human (planned)",
   args: { signedIn: true, member: false, comments: THREAD_COMMENTS },
   play: async ({ canvasElement }) => {
     await userEvent.click(within(canvasElement).getByRole("button", { name: "Join to comment" }));
     const dialog = await within(document.body).findByRole("dialog");
-    await expect(within(dialog).getByText("Join Harbor Collective")).toBeVisible();
+    await expect(within(dialog).getByText("Prove you're human")).toBeVisible();
   },
 };
 

@@ -3,7 +3,7 @@
 @source "../node_modules/@pirate/web-solid-ui/src/patterns/forms/copy-field/";
 @source "../node_modules/@pirate/web-solid-ui/src/patterns/layout/layout-shell/";
 @source "../test/song-engagement.tsx";
-@source "../test/verify-sheet.tsx";
+@source "../src/verification/";
 @source "../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vote-pill/";
 @source "../node_modules/@pirate/web-solid-ui/src/patterns/engagement/comment-pill/";
 @source "../node_modules/@pirate/web-solid-ui/src/patterns/engagement/reward-pill/";

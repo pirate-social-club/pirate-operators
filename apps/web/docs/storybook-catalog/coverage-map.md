@@ -45,7 +45,7 @@ In `Community/Screens/Song detail`, open App route with activities to see `Commu
 
 The planned song and community examples use the linked kit controls. `VotePill` lets a member change or clear a vote. `CommentPill` opens the thread. `RewardPill` counts activities and opens the rewards sheet. The published song route keeps its own activity links. Text post uses the shared card.
 
-Anyone can read or listen. Upvotes, downvotes, comments and replies require joining with a palm scan. In Visitor thread, select an action and choose Continue to simulate signing in with an existing handle. Join with a palm scan opens the same prompt for a signed-in visitor. It follows Paper `Parts/Verification/VerifySheet`, with a desktop dialog and a phone bottom sheet. The sample code and timer simulate the check locally. Cancel leaves the post unchanged. Joining applies the selected vote once or focuses the selected field.
+Anyone can read or listen. Upvotes, downvotes, comments and replies require joining after proving you're human. In Visitor thread, select an action and choose Continue to simulate signing in with an existing handle. Join after proving you're human opens the same sheet for a signed-in visitor. The sheet is the planned `VerifySheet` display component, which follows Paper `Parts/Verification/VerifySheet` with a desktop dialog and a phone bottom sheet and has its own stories under Shell. A story-only timer simulates the check. Closing or cancelling leaves the post unchanged. Joining applies the selected vote once or focuses the selected field.
 
 These fixtures run in the catalog only. The app still needs server-side membership checks, public handles, write endpoints and failure recovery. Keep drafts in the open tab until a send succeeds. Handle selection has its own stories. The reward claim route is a separate flow.
 
@@ -63,7 +63,7 @@ The library, community feed, For You and the player title open the planned membe
 
 ## Paper links
 
-Review the design in Paper first, then the story, then the app. For the five-tab footer open Shell → Parts → Navigation → Community Footer. That story starts with no tab selected. Notifications exercises the unread state. The installed community sidebar and drawer show known communities. Paper’s default sidebar also offers Create community. Whether that action belongs inside an installed community is open. The four-tab footer and the VerticalFeed demo belong to the kit.
+Review the design in Paper first, then the story, then the app. For the five-tab footer open Shell → Parts → Navigation → Community Footer. That story starts with no tab selected. Notifications exercises the unread state. The installed community sidebar and drawer show known communities. Neither offers to create a community: creation happens in the setup wizard. The four-tab footer and the VerticalFeed demo belong to the kit.
 
 [The link map](../../scripts/storybook/paper-links.json) records the 40 linked exports in the Pirate file reviewed on 2026-12-21. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The remaining 27 definitions have no production link, including the proposed player and VerifySheet.
 

@@ -37,7 +37,11 @@ const supportPaths = [
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
   "test/song-engagement.tsx",
-  "test/verify-sheet.tsx",
+  // Planned display components the app does not import yet. Listed so their
+  // stories are allowed; the check fails once production imports one, which
+  // is when its line goes.
+  "src/verification/verify-sheet.tsx",
+  "src/verification/verify-sheet-locale.ts",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {
