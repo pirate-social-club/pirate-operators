@@ -217,6 +217,39 @@ async function seedBroadcastRow(
   return broadcast;
 }
 
+test("lost replay media stays expired after a clock correction and pending media expires on time", async () => {
+  const f = await setupCommunityFixture();
+  try {
+    const postId = "0x" + "5".repeat(64), until = f.now() + REPLAY_WINDOW_MS;
+    const broadcastId = crypto.randomUUID(), communityId = f.configuration.communityId;
+    await seedBroadcastRow(f.community.db, {
+      communityId, broadcastId, setupId: crypto.randomUUID(), accountId: f.accountId, postId, slug: "set-5",
+      admissionState: "ended", title: "Missing close", state: "ended", startedAtMs: f.now() - 10_000,
+      endedAtMs: f.now() - 5_000, replayUntilMs: until, replayPending: true,
+    });
+    const media = () => f.call(`/api/public/live/${postId}/segment-1.m4s`);
+    assert.equal((await media()).status, 503);
+    f.setNow(until);
+    assert.equal((await media()).status, 410);
+    await f.community.db.prepare(
+      "UPDATE live_broadcasts SET broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.replayLostAtMs',?) " +
+      "WHERE community_id=? AND broadcast_id=?",
+    ).bind(until, communityId, broadcastId).run();
+    f.setNow(until - 60_000);
+    const response = await media();
+    assert.equal(response.status, 410);
+    assert.deepEqual(await response.json(), { error: "live_replay_expired" });
+    for (const path of ["/api/feed", "/api/public/community"]) {
+      const page = await f.call(path);
+      assert.equal(page.status, 200);
+      const body = await page.json() as { livePosts: { postId: string }[] };
+      assert(!body.livePosts.some(row => row.postId === postId), path);
+    }
+  } finally {
+    await f.community.dispose();
+  }
+});
+
 test("the first community read lists the same Live posts as the feed", async () => {
   const f = await setupCommunityFixture();
   try {

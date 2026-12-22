@@ -124,11 +124,15 @@ test("workerd reads Bee and both quote providers without following redirects or 
     },
   });
   try {
-    const get = (path: string) => mf.dispatchFetch("https://local.invalid/" + path);
+    // Consume each Miniflare body before waiting for the other request.
+    const get = async (path: string) => {
+      const response = await mf.dispatchFetch("https://local.invalid/" + path);
+      return { status: response.status, body: await response.text() };
+    };
     const [issuer, quote] = await Promise.all([get("issuer"), get("quote")]);
     assert.deepEqual([issuer.status, quote.status], [200, 200]);
-    assert.deepEqual(await issuer.json(), healthy());
-    const quoted = await quote.json() as { pricePerBlock: string };
+    assert.deepEqual(JSON.parse(issuer.body), healthy());
+    const quoted = JSON.parse(quote.body) as { pricePerBlock: string };
     assert.equal(quoted.pricePerBlock, order.pricePerBlock);
     assert.ok(calls.includes(left) && calls.includes(right));
     for (redirect of [nodeUrl + "/addresses", left, right]) {
