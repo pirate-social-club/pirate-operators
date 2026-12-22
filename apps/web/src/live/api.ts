@@ -140,7 +140,7 @@ const messages: Record<string, string> = {
   web2_safe_block_stale: WAITING_NETWORK_CONFIRMATION,
   web2_waiting_network_confirmation: WAITING_NETWORK_CONFIRMATION,
   study_account_changed:
-    "This changed. Reload to continue.",
+    "You’re signed in to another account. Reload to continue.",
   karaoke_authorization_pending:
     "Still working. Try again in a moment.",
   karaoke_authorization_required: "Sign out, then sign in again to continue.",

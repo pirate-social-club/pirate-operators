@@ -60,7 +60,7 @@ export function danceError(e: unknown) {
   if (code === "dance_original_command_recovered")
     return "The original command was recovered. Check its current result before continuing.";
   if (/account_changed|forbidden|unavailable|revoked/.test(code))
-    return "You can’t do this.";
+    return "This recording isn’t available to you.";
   if (
     code === "dance_chain_time_pending" ||
     code === "dance_canonical_tx_pending" ||

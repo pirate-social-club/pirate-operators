@@ -41,7 +41,7 @@ export function ChooseHandle(props: ChooseHandleProps) {
       case "invalid": return props.state.invalid === "hyphens"
         ? "No hyphen first, last, or third and fourth."
         : "Use lowercase letters, numbers and hyphens.";
-      case "failed": return "Try later from your profile.";
+      case "failed": return "Couldn’t get it. Try later from your profile.";
       default: return "8–63 characters.";
     }
   };

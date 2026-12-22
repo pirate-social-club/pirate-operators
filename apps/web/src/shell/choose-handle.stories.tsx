@@ -183,7 +183,7 @@ export const StillConfirming: Story = {
     await dialog.findByText("Available.");
     await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
     await expect(await dialog.findByText("Still confirming your handle…", undefined, { timeout: 3000 })).toBeVisible();
-    await expect(dialog.queryByText("Try later from your profile.")).toBeNull();
+    await expect(dialog.queryByText("Couldn’t get it. Try later from your profile.")).toBeNull();
     await userEvent.click(dialog.getByRole("button", { name: "Continue without waiting" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
   },
@@ -224,7 +224,7 @@ export const CouldNotGetIt: Story = {
   ),
   play: async ({ canvasElement }) => {
     const dialog = await sheet(canvasElement);
-    await expect(await dialog.findByText("Try later from your profile.")).toBeVisible();
+    await expect(await dialog.findByText("Couldn’t get it. Try later from your profile.")).toBeVisible();
     await userEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
   },
@@ -259,7 +259,7 @@ export const RequiredFallback: Story = {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
     await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
-    await expect(await dialog.findByText("Try later from your profile.")).toBeVisible();
+    await expect(await dialog.findByText("Couldn’t get it. Try later from your profile.")).toBeVisible();
     await userEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
     await expect(within(canvasElement).getByText("Posting continues without a handle")).toBeVisible();
