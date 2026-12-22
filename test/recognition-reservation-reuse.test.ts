@@ -459,7 +459,7 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     await h.f.runRecording(String(recording.recording_id));
     await h.f.runRecording(String(recording.recording_id));
 
-    // 4. Ready status: exactly 2 uncached config reads (opening + receipt fence), 2 host reads (down from 14!).
+    // 4. Ready status: exactly 2 uncached config reads (opening + receipt fence) and 1 host read, the one in the receipt fence.
     h.resetCounters();
     const readyResp = await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"));
     assert.equal(readyResp.status, 200, await readyResp.clone().text());
@@ -468,10 +468,10 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     assert.equal(readyBody.receipt.payload.recordingState, "ready");
     assert.equal(h.configReads, 2);
     assert.equal(h.admissionChecks, 4);
-    assert.deepEqual(h.hostActions, ["read", "read"]);
+    assert.deepEqual(h.hostActions, ["read"]);
     assertAllowlistedReservationTiming(h.timings[0]!);
     assert.equal(h.timings[0]!.configReads, 2);
-    assert.equal(h.timings[0]!.hostCalls, 2);
+    assert.equal(h.timings[0]!.hostCalls, 1);
 
     // Drive community job up to prepared posting (before bind completes on host).
     const app = h.f.apps[0]!;
@@ -547,10 +547,10 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     assert.equal(committedStatus.status, 200, await committedStatus.clone().text());
     assert.equal(h.configReads, 2);
     assert.equal(h.admissionChecks, 4);
-    assert.deepEqual(h.hostActions, ["read", "publication", "read"]);
+    assert.deepEqual(h.hostActions, ["publication", "read"]);
     assertAllowlistedReservationTiming(h.timings[0]!);
     assert.equal(h.timings[0]!.configReads, 2);
-    assert.equal(h.timings[0]!.hostCalls, 3);
+    assert.equal(h.timings[0]!.hostCalls, 2);
   } finally {
     await h.f.dispose();
   }

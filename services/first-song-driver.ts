@@ -376,6 +376,11 @@ export function firstSongDriver(
   // Pinned bytes are named by their own digest, so bytes proved public while
   // preparing a posting need no second download to broadcast it.
   const mediaPublic = onceUnderLease(validateMedia);
+  /** Signed "ready" answers this delivery has just asked for and checked. The
+   * key is the answer itself: a result read back from the journal is never here. */
+  const justAnswered = new WeakMap<object, string>();
+  const askedUnder = (operation: ExternalOperation, job: PublicationJob | undefined) =>
+    job?.lease_token ? `${job.lease_token}:${operation.operation_id}` : null;
   return {
     async request(job: PublicationJob, step: PublicationStep) {
       const input = await publicationInput(
@@ -506,7 +511,10 @@ export function firstSongDriver(
         await authorizeExpiredCatalogConfirm(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         const c=await catalogStep(operation,job);
-        return operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile");
+        if (operation.step === "catalog_confirm") return c.commit("reconcile");
+        const answer = await c.reserve("reconcile"), under = askedUnder(operation, job);
+        if (answer.kind === "confirmed" && under) justAnswered.set(answer, under);
+        return answer;
       }
       if (operation.step === "admission")
         return reconcileAdmission(input, ports.managed, ports.acrEndpoint);
@@ -526,7 +534,17 @@ export function firstSongDriver(
       if (operation.step === "catalog_confirm")
         await authorizeExpiredCatalogConfirm(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
-        const c=await catalogStep(operation,job),fresh=await (operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile"));
+        // Asking the same question again, with nothing in between, proves nothing
+        // more. Anything else is asked for anew, and a commit always is.
+        const under = askedUnder(operation, job);
+        let fresh: Reconciliation;
+        if (operation.step === "catalog_reserve" && under && justAnswered.get(result) === under) {
+          justAnswered.delete(result);
+          fresh = result;
+        } else {
+          const c=await catalogStep(operation,job);
+          fresh=await (operation.step === "catalog_reserve" ? c.reserve("reconcile") : c.commit("reconcile"));
+        }
         insist(canonical(fresh)===canonical(result),"catalog_receipt_changed",503);
         if (operation.step === "catalog_reserve" && (fresh.kind === "confirmed" || fresh.kind === "rejected")) {
           // Only a reverified original decision proves that the lookup ran.

@@ -1,0 +1,208 @@
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import type { PublicClient } from "viem";
+import { CommunityError, hashJson } from "../packages/community/common.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { verifyOwnerTypedAuthorization } from "../packages/community/owner-authorization-verifier.ts";
+import type { SignedOwnerAuthorization } from "../packages/community/owner-authorization-typed-data.ts";
+import type { ExternalOperation } from "../packages/community/publication-store.ts";
+import { leaseJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
+import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
+import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
+import { isHostTimeout, markHostTimeout, recognitionFailureCode } from "../packages/recognition/failure-diagnostics.ts";
+import { originalOperationId, reservationId } from "../packages/recognition/intent.ts";
+import { ownerBudgetKey, settleOwnerBudget } from "../packages/release/owner-grant.ts";
+import { communityCanonicalFetch } from "../services/community-canonical.ts";
+import { firstSongDriver } from "../services/first-song-driver.ts";
+import { reservationFixture, reservationSigner, type ReservationFixture } from "./recognition-reservation-fixture.ts";
+import { rows, submit } from "./recognition-reservation-helpers.ts";
+
+// Failure cases: a hanging question that is never repeated, or repeated after
+// an answer; an abandoned question that charges a second time; a long wait
+// after mere silence, or a short one after a refusal; a signed answer reused
+// outside the delivery that checked it. Real handlers and D1; ACRCloud, IPFS
+// and the chain are simulated.
+
+const silent = (request: Request) => new Promise<Response>((_, reject) =>
+  request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true }));
+interface Wire { payload: { action: string; nonce: string } }
+const wireOf = async (request: Request) => JSON.parse(await request.clone().text()) as Wire;
+
+/** Cuts the next `cut` question limits short; every other limit keeps its real
+ * length, so an answer from the real site is never late because of the test. */
+function shortLimits(t: TestContext) {
+  const real = AbortSignal.timeout.bind(AbortSignal), limits: number[] = [], lines: Record<string, unknown>[] = [], state = { cut: 0 };
+  const awake = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(awake));
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms !== 10000 && ms !== 30000) return real(ms);
+    limits.push(ms);
+    return real(state.cut-- > 0 ? 150 : ms);
+  });
+  t.mock.method(console, "error", (line: string) => {
+    if (line.includes("recognition_host_timeout")) lines.push(JSON.parse(line));
+  });
+  return { limits, lines, cut: (next: number) => { state.cut = next; } };
+}
+function site(f: ReservationFixture, transport: (request: Request) => Promise<Response>) {
+  const { f: app } = f.apps[0]!, ports = app.ports.catalog!;
+  return {
+    answer: (request: Request) => communityCanonicalFetch(request, ports),
+    client: canonicalCommunityClient({ signer: reservationSigner, currentConfiguration: app.current, transport,
+      chain: { client: app.posts.client, posts: { ...app.posts.profile }, ipfs: app.managed.service.pinTransport } }),
+  };
+}
+
+test("a question that hangs is asked once more with a new signature; any answer, long question or departed caller is not", { timeout: 180000 }, async (t) => {
+  const f = await reservationFixture();
+  t.after(f.dispose);
+  const song = await submit(f), asked: Wire[] = [];
+  let reply: (request: Request, n: number) => Promise<Response> = silent;
+  const { client, answer } = site(f, async (request) => {
+    asked.push(await wireOf(request));
+    return reply(request, asked.length);
+  });
+  const { limits, lines, cut } = shortLimits(t);
+  const start = (hanging: number) => { asked.length = limits.length = lines.length = 0; cut(hanging); };
+
+  start(1); reply = (request, n) => n === 1 ? silent(request) : answer(request);
+  assert.equal((await client.read(song.jobId)).intent.jobId, song.jobId);
+  assert.deepEqual(asked.map((wire) => wire.payload.action), ["read", "read"]);
+  assert.notEqual(asked[0]!.payload.nonce, asked[1]!.payload.nonce);
+  assert.deepEqual(lines.map(({ waitedMs, ...line }) => (assert.ok(Number(waitedMs) >= 100), line)),
+    [{ event: "recognition_host_timeout", action: "read", attempt: 1, repeated: true, limitMs: 10000 }]);
+
+  start(2); reply = silent;
+  const lost = await client.read(song.jobId).then(() => null, (error: unknown) => error);
+  assert.equal(asked.length, 2);
+  assert.equal(isHostTimeout(lost), true);
+  assert.equal(recognitionFailureCode(lost), "deadline_exceeded");
+  assert.deepEqual(lines.map((line) => line.repeated), [true, false]);
+
+  start(0); reply = async () => Response.json({ error: "refused" }, { status: 403 });
+  const refused = await client.read(song.jobId).then(() => null, (error: unknown) => error);
+  assert.ok(refused instanceof CommunityError);
+  assert.equal(isHostTimeout(refused), false);
+  assert.equal(asked.length, 1);
+
+  start(1); reply = silent;
+  await assert.rejects(client.audio(song.intent));
+  assert.equal(asked.length, 1, "a whole file is not asked for twice");
+  assert.deepEqual(limits, [30000]);
+
+  start(0);
+  const caller = new AbortController(), left = client.audio(song.intent, caller.signal).then(() => null, (error: unknown) => error);
+  caller.abort(new Error("caller_left"));
+  assert.match(String(await left), /caller_left/);
+  assert.deepEqual(lines, []);
+});
+
+test("an abandoned authorization and its repeat reserve and settle one request, whichever finishes first", { timeout: 180000 }, async (t) => {
+  for (const abandonedFirst of [true, false]) await t.test(abandonedFirst ? "abandoned first" : "repeat first", async (t) => {
+    const f = await reservationFixture();
+    t.after(f.dispose);
+    const song = await submit(f), { f: app } = f.apps[0]!, operation = originalOperationId(reservationId(song.intent)), order: string[] = [];
+    let abandoned: Promise<unknown> | undefined, n = 0, repeatDone = () => {};
+    const repeated = new Promise<void>((resolve) => { repeatDone = resolve; });
+    const { client, answer } = site(f, async (request) => {
+      if (++n === 1) {
+        // The site goes on working on a question nobody waits for any more.
+        const own = new Request(request.url, { method: "POST", headers: request.headers, body: await request.clone().text() });
+        abandoned = (async () => {
+          if (!abandonedFirst) await repeated;
+          const response = await answer(own);
+          order.push("abandoned");
+          return response.status;
+        })();
+        return silent(request);
+      }
+      if (abandonedFirst) await abandoned;
+      const response = await answer(request);
+      order.push("repeat");
+      return response;
+    });
+    const { limits, cut } = shortLimits(t);
+    cut(1);
+    const window = await client.authorize(song.intent, operation);
+    repeatDone();
+    assert.equal(await abandoned, 200);
+    assert.ok(window.expiresAt > window.validFrom && limits.length === 2);
+    assert.deepEqual(order, abandonedFirst ? ["abandoned", "repeat"] : ["repeat", "abandoned"]);
+
+    const key = ownerBudgetKey(app.grant, "recognition_requests");
+    const reservations = async () => (await rows(app.community.db, "spending_reservations")).filter((row) => row.asset === key.asset && row.scope === key.scope);
+    const budget = async () => (await rows(app.community.db, "spending_budgets")).find((row) => row.asset === key.asset && row.scope === key.scope && row.period === key.period)!;
+    assert.deepEqual((await reservations()).map((row) => [row.reservation_id, row.request_hash, row.amount]), [[operation, hashJson(song.intent), "1"]]);
+    assert.equal((await budget()).reserved, "1");
+    await settleOwnerBudget(app.community.db, app.grant, "recognition_requests", operation, "1");
+    await settleOwnerBudget(app.community.db, app.grant, "recognition_requests", operation, "1");
+    assert.deepEqual([(await budget()).reserved, (await budget()).spent], ["0", "1"]);
+  });
+});
+
+test("only a community's silence shortens the wait before the next try", { timeout: 180000 }, async (t) => {
+  const f = await reservationFixture({ diagnostics: () => {} });
+  t.after(f.dispose);
+  const song = await submit(f), id = reservationId(song.intent), waits: Array<number | undefined> = [];
+  assert.equal(await song.app.deliver(song.jobId), "ack");
+  let failure: unknown;
+  f.communityOverrides.set(song.intent.communityId, { currentConfiguration: async () => { throw failure; } } as unknown as CanonicalCommunity);
+  const run = (attempts: number) => f.runShared(id, { attempts, retry: (options?: QueueRetryOptions) => { waits.push(options?.delaySeconds); } });
+  failure = markHostTimeout(new DOMException("no answer", "TimeoutError"));
+  for (const attempts of [1, 2, 3, 4]) await run(attempts);
+  failure = new DOMException("another limit", "TimeoutError");
+  await run(1);
+  failure = new CommunityError("recognition_pairing_changed", 403);
+  await run(1);
+  assert.deepEqual(waits, [5, 15, 60, 60, 60, 60]);
+});
+
+test("the owner proof asks for chain and safe block together and still refuses a wrong chain before it checks a signature", async () => {
+  const asked: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const client = {
+    getChainId: async () => { asked.push("chain"); await held; return 1; },
+    getBlock: async () => { asked.push("safe"); await held; throw new Error("no safe block"); },
+    call: async () => { asked.push("signature"); return { data: "0x01" }; },
+  } as unknown as PublicClient;
+  const config = { chainId: 6343 } as CommunityConfig, proof = verifyOwnerTypedAuthorization({} as SignedOwnerAuthorization, config,
+    { client, currentConfiguration: async () => config, now: () => 1, maxSafeBlockAgeSeconds: 600n });
+  assert.deepEqual(asked, ["chain", "safe"]);
+  release();
+  await assert.rejects(proof, (error: unknown) => error instanceof CommunityError &&
+    error.code === "owner_authorization_verification_unavailable" && error.status === 503);
+  assert.deepEqual(asked, ["chain", "safe"]);
+});
+
+test("a ready answer stands for its own delivery once; a copy, another delivery or another lease asks again", { timeout: 180000 }, async (t) => {
+  const f = await reservationFixture();
+  t.after(f.dispose);
+  const song = await submit(f), { f: app } = song.app, { db } = app.community;
+  await song.app.deliver(song.jobId);
+  for (let n = 0; n < 12; n++) { await f.recoverShared(); await f.deliverShared(); }
+  assert.equal((await rows(f.db, "shared_recognition_reservations"))[0]!.state, "ready");
+  const { account_id: account } = (await db.prepare("SELECT account_id FROM media_submissions WHERE submission_id=?").bind(song.submissionId).first<{ account_id: string }>())!;
+  await resumeUncertainJob(db, song.jobId, account);
+  const job = (await leaseJob(db, song.jobId, Date.now()))!;
+  const operation = (await db.prepare("SELECT * FROM external_operations WHERE job_id=? AND step='catalog_reserve'").bind(song.jobId).first<ExternalOperation>())!;
+  const questions = () => f.requests.filter((request) => new URL(request.url).pathname === "/v1/reservations/status").length;
+  const driver = firstSongDriver(app.ports);
+  const ready = async () => {
+    const answer = await driver.reconcile(operation, job);
+    assert.ok(answer.kind === "confirmed");
+    return answer;
+  };
+  const cost = async (run: () => Promise<unknown>) => { const before = questions(); await run(); return questions() - before; };
+
+  let answer!: Awaited<ReturnType<typeof ready>>;
+  assert.equal(await cost(async () => { answer = await ready(); }), 1);
+  assert.equal(await cost(() => driver.validate(operation, answer, job)), 0);
+  assert.equal(await cost(() => driver.validate(operation, answer, job)), 1, "it stands once");
+  answer = await ready();
+  assert.equal(await cost(() => driver.validate(operation, structuredClone(answer), job)), 1, "a stored result is not the answer itself");
+  assert.equal(await cost(() => firstSongDriver(app.ports).validate(operation, answer, job)), 1, "another delivery");
+  await assert.rejects(driver.validate(operation, answer, { ...job, lease_token: "another-lease" }), /publication_lease_lost/);
+  const key = ownerBudgetKey(app.grant, "recognition_requests");
+  assert.deepEqual((await rows(db, "spending_reservations")).filter((row) => row.asset === key.asset).map((row) => [row.status, row.actual]), [["settled", "1"]]);
+});

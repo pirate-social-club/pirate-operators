@@ -27,6 +27,12 @@ export function recognitionWake(value: unknown): RecognitionWake {
   return body as unknown as RecognitionWake;
 }
 
+/** Seconds until a run is tried again when a community merely did not answer in
+ * time. `attempts` counts deliveries of this message, starting at one. */
+export function hostTimeoutRetryDelay(attempts: number): number {
+  return attempts === 1 ? 5 : attempts === 2 ? 15 : 60;
+}
+
 /** Every Console lookup is charged to a finite allowance, so one recording gets
  * this many quick runs in its lifetime and then waits for the minute cron. */
 const QUICK_RUNS = 18;

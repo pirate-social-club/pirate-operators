@@ -244,10 +244,15 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         };
         exact(body,["jobId",...(action==='intent_bind'||action==='intent_commit'?["posting"]:[])]);
         stage='intent_read';
-        const p=acceptedIntent(await measure('intentMs',()=>readIntent(text(body.jobId,128))));
+        // Once a song is ready, its stored intent stands in for the first of two
+        // equal questions to the community. The receipt fence still asks the last
+        // one, for exactly this intent, and until then nothing is written.
+        const jobId=text(body.jobId,128),past=action==='intent_status'?await s.pastRecognition(a.communityId,jobId):null;
+        const p=acceptedIntent(past?JSON.parse(past.intent_json):await measure('intentMs',()=>readIntent(jobId)));
         insist(p.communityId===a.communityId&&p.communityOrigin===a.communityOrigin&&p.configurationRevision===a.configurationRevision&&
           p.namespace===profile.namespace&&p.profileSha256===profile.sha256,"recognition_intent_scope_mismatch",403);
         const id=reservationId(p);reservation=id;
+        insist(!past||(past.reservation_id===id&&p.jobId===jobId),"recognition_reservation_conflict",409);
         let r:ReservationSnapshot|null, freshlyPromoted=false;
         if(action==='intent_reserve') {
           stage='freshness';
@@ -318,7 +323,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             if(next?.recording_id) await ports.wakeRecording(next.recording_id);
             return next;
           });
-        } else {stage='reservation_read';r=await s.refreshReady(id,a.communityId);}
+        } else if(!past) {stage='reservation_read';r=await s.refreshReady(id,a.communityId);}
         insist(r,"recognition_reservation_not_found",404);
         const state=await s.receiptState(p,r);
         // An operator refusal names no recording: this song never gained one, and
