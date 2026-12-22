@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { onCleanup } from "solid-js";
 import { expect, fn, userEvent, within } from "storybook/test";
+import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { LiveRewardWallet } from "../live/rewards.tsx";
 import { WalletPage, type WalletPageProps } from "../live/wallet-page.tsx";
 import { VerifySheet } from "../verification/verify-sheet.tsx";
@@ -250,17 +251,21 @@ export const ClaimExpired: Story = {
   },
 };
 
+// A phone waits for this tap. A computer asks for the code on the Claim click.
+async function tapScanPalmOnPhone(canvasElement: HTMLElement) {
+  if (!deviceRunsVerifierApp()) return;
+  const body = within(canvasElement.ownerDocument.body);
+  await userEvent.click(await body.findByRole("button", { name: "Scan palm" }));
+}
+
 export const ClaimSubjectConflict: Story = {
   args: { scenario: "claim-conflict" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const body = within(canvasElement.ownerDocument.body);
     await userEvent.click(
       await canvas.findByRole("button", { name: "Claim" }),
     );
-    await userEvent.click(
-      await body.findByRole("button", { name: "Scan palm" }),
-    );
+    await tapScanPalmOnPhone(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
       "This palm is linked to another account. Your winnings are held. Contact support.",
     );
@@ -272,13 +277,10 @@ export const ClaimOpeningRecovery: Story = {
   args: { scenario: "claim-opening" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const body = within(canvasElement.ownerDocument.body);
     await userEvent.click(
       await canvas.findByRole("button", { name: "Claim" }),
     );
-    await userEvent.click(
-      await body.findByRole("button", { name: "Scan palm" }),
-    );
+    await tapScanPalmOnPhone(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
       "Didn’t open. Press Claim again.",
     );
