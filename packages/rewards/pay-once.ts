@@ -13,9 +13,9 @@ export interface PayOncePin {
 // While either value is zero, no payment can be prepared, signed or read.
 // ---------------------------------------------------------------------------
 export const PAY_ONCE: PayOncePin = {
-  address: "0x0000000000000000000000000000000000000000",
+  address: "0xeac888d22161a80ae48ff7b900c1aef37499e12d",
   runtimeHash:
-    "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "0xf2d4bad2a46a0deda7c5143764b00df87914b291753210f4ff9c146768790463",
 };
 
 export const payOnceReady = (pin: PayOncePin) =>
