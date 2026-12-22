@@ -5,6 +5,7 @@
 import { createEffect, createSignal, Show } from "solid-js";
 
 import {
+  IconButton,
   IconFileText,
   IconImage,
   IconMusicNote,
@@ -145,17 +146,17 @@ function VideoAttachmentPreview(props: {
           </Show>
         </span>
       </button>
-      <button
+      <IconButton
         aria-label="Remove video"
-        class="absolute right-3 top-3 grid size-10 cursor-pointer place-items-center rounded-full bg-background/85 text-foreground shadow-sm backdrop-blur transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        class="absolute right-3 top-3 size-10 bg-background/85 shadow-sm backdrop-blur"
         onClick={(event) => {
           event.stopPropagation();
           props.onRemove();
         }}
-        type="button"
+        variant="ghost"
       >
         <IconX class="size-5" />
-      </button>
+      </IconButton>
     </div>
   );
 }
@@ -247,14 +248,14 @@ export function PostComposerAttachmentCard(props: {
                     />
                   )}
                 </Show>
-                <button
+                <IconButton
                   aria-label="Remove image"
-                  class="absolute right-3 top-3 grid size-10 cursor-pointer place-items-center rounded-full bg-background/85 text-foreground shadow-sm backdrop-blur transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  class="absolute right-3 top-3 size-10 bg-background/85 shadow-sm backdrop-blur"
                   onClick={props.onRemove}
-                  type="button"
+                  variant="ghost"
                 >
                   <IconX class="size-5" />
-                </button>
+                </IconButton>
               </div>
             )}
           </Show>

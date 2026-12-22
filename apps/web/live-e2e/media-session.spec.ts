@@ -295,7 +295,7 @@ for (const width of [1440, 390])
         }
         await expect(
           page.getByText(
-            "Couldn’t upload. Your files are saved.",
+            "Posting is unavailable right now. Your song is saved. Try again.",
             { exact: true },
           ),
         ).toHaveCount(1);

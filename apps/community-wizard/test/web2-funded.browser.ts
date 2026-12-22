@@ -19,7 +19,7 @@ test("funded enrollment observes registration and top-up to completion without a
   const previous = process.cwd();
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const signingOrigin="https://signing.fixture.example";
-  const f = await hostedWizardFixture({ publishing: true, signingOrigin, scriptedInstallation: true, fundedEnrollment: true });
+  const f = await hostedWizardFixture({ holdRegistration: true, publishing: true, signingOrigin, scriptedInstallation: true, fundedEnrollment: true });
   try {
     await context.addCookies([
       { name: "wizard_fixture", value: "paired", url: f.origin },
@@ -182,7 +182,18 @@ test("funded enrollment observes registration and top-up to completion without a
       await route.fulfill({ response });
     });
     f.dropTopupReply();
+    // Inclusion lets setup read its registration. The paid step must
+    // keep observing until safe without attempting a top-up prematurely.
+    await f.holdSafe();
     await f.mine();
+    await expect.poll(async () => (await f.state()).enrollment?.operations[0]?.state, { timeout: 15000 }).toBe("consumed");
+    await expect(heading("Registering your community")).toBeVisible();
+    const settlementReads = () => statusReads() + posts("reconcile");
+    const confirming = settlementReads();
+    await expect.poll(settlementReads, { timeout: 15000 }).toBeGreaterThan(confirming);
+    expect(posts("topup")).toBe(0);
+    expect(f.broadcasts()).toBe(before + 1);
+    f.releaseSafe();
     // One top-up request funds each recipient with its own transaction.
     const recipients = (await f.state()).recipients.length;
     expect(recipients).toBeGreaterThan(0);
@@ -219,6 +230,8 @@ test("funded enrollment observes registration and top-up to completion without a
     // Only the page's first state read is rewritten; its mutations reach the
     // real server, which resumes each operation and skips consumed ones.
     type Op = { kind: string; state: string };
+    // Without a registration row the server also says whether the registrar is
+    // open, so a reply that hides the row must say it too.
     const rewriteNextState = (change: (ops: Op[]) => Op[], times = 1) =>
       page.route(
         "**/api/web2/state",
@@ -226,6 +239,8 @@ test("funded enrollment observes registration and top-up to completion without a
           const reply = await route.fetch();
           const body = await reply.json();
           body.view.enrollment.operations = change(body.view.enrollment.operations);
+          if (!body.view.enrollment.operations.some((op: Op) => op.kind === "registration"))
+            body.view.registrationService = "open";
           await route.fulfill({ response: reply, json: body });
         },
         { times },
@@ -424,6 +439,7 @@ test("funded enrollment observes registration and top-up to completion without a
         const body = await reply.json();
         body.view.phase = "unknown";
         body.view.enrollment.operations = [];
+        body.view.registrationService = "open";
         await route.fulfill({ response: reply, json: body });
       },
       { times: 1 },

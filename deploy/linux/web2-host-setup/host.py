@@ -1,0 +1,111 @@
+"""Every effect on the machine."""
+import errno
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+from web2_host_setup_base import ID, Stop, require
+
+
+class Host:
+    """Every effect on the machine is here, so a test can stand in for one."""
+    system = Path("/etc/systemd/system")
+    tmpfiles = Path("/etc/tmpfiles.d")
+    runtime = Path("/run")
+    setup = Path("/var/lib/pirate-web2-setup")
+    keys = Path("/var/lib/pirate-web2-keys")
+    library = Path("/usr/local/lib/pirate-web2")
+    docker = "/usr/bin/docker"
+    socket = "/run/docker.sock"
+    docker_data, containerd_data = "/var/lib/docker", "/var/lib/containerd"
+    # Roots of the one certificate authority that the policy selects. The whole
+    # system bundle fails the lifetime check on an unrelated expiring root.
+    roots = tuple(f"/usr/share/ca-certificates/mozilla/ISRG_Root_{name}.crt" for name in ("X1", "X2"))
+
+    def __init__(self):
+        self.home = "/"
+
+    def check(self):
+        require(os.geteuid() == 0 and os.getuid() == 0, "root_required")
+        require(sys.version_info >= (3, 11) and platform.system() == "Linux" and platform.machine() == "x86_64", "host_unsupported")
+        require(os.path.isdir("/run/systemd/system"), "systemd_required")
+        for tool in ("/usr/bin/openssl", "/usr/bin/tar", "/usr/bin/systemd-run", *self.roots):
+            require(os.path.exists(tool), "host_tool_missing", path=tool)
+
+    def account(self, name, home):
+        self.home = str(home)
+        try:
+            row = pwd.getpwuid(ID)
+        except KeyError:
+            self.root(["/usr/sbin/groupadd", "--gid", str(ID), name])
+            self.root(["/usr/sbin/useradd", "--uid", str(ID), "--gid", str(ID), "--home-dir", str(home),
+                       "--no-create-home", "--shell", "/usr/sbin/nologin", name])
+            row = pwd.getpwuid(ID)
+        # Many images already have an account 1000. Name it in the choices.
+        require(row.pw_name == name and row.pw_gid == ID, "service_user_must_be_uid_1000", existing=row.pw_name)
+
+    def space(self, path):
+        """The filesystem that would hold this path, and its free bytes."""
+        path = Path(path)
+        while not path.exists():
+            path = path.parent
+        return path.stat().st_dev, shutil.disk_usage(path).free
+
+    def own(self, path):
+        os.chown(path, ID, ID, follow_symlinks=False)
+
+    def identity(self):
+        return {"user": ID, "group": ID, "extra_groups": []}
+
+    def tools(self, release):
+        base = release / "toolchain"
+        return [str(base / "node"), "--import", str(base / "node_modules/tsx/dist/loader.mjs")], release / "source/deploy/linux"
+
+    def environment(self, home):
+        return {"HOME": home, "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+
+    def run(self, argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None):
+        # `feed` reaches the command only through a pipe.
+        given = {"stdin": subprocess.DEVNULL} if feed is None else {"input": feed}
+        done = subprocess.run(argv, **given, stdout=out or subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds,
+                              cwd="/", env=self.environment(self.home if user else "/root"), umask=0o077 if user else 0o022,
+                              **(self.identity() if user else {}))
+        if done.returncode not in allow:
+            # Forward only a fixed code. Other output can contain host details.
+            code = re.search(rb'"error":"([a-z][a-z0-9_]{2,96})"', done.stderr or b"")
+            raise Stop("command_failed", command=os.path.basename(next((a for a in argv if a.endswith((".ts", ".py"))), argv[0])),
+                       exit=done.returncode, **({"reason": code[1].decode()} if code else {}))
+        return done.returncode, (done.stdout or b"").decode()
+
+    def root(self, argv, **options):
+        return self.run(argv, **options)
+
+    def spawn(self, argv):
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd="/",
+                                env=self.environment(self.home), umask=0o077, **self.identity())
+
+    def low_ports_restricted(self):
+        return int(Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text()) > 80
+
+    def port_free(self, port):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("0.0.0.0", port))
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    return False
+                raise
+        return True
+
+    def interactive(self):
+        return sys.stdin.isatty() and sys.stdout.isatty()
+
+    def ask(self, prompt):
+        return input(prompt).strip()

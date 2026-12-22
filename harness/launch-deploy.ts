@@ -12,6 +12,7 @@ import { preflightManagedInfisicalGate } from "../harness/managed-gate-lifetime.
 import { loadManagedWeb2Package, validateManagedWeb2Plan, type LoadedManagedWeb2Package, type ManagedWeb2PlanSummary } from "../harness/managed-web2-operations.ts";
 import { bytes32, canonical, CommunityError, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
+import { infisicalEnvironment, infisicalUrl } from "../packages/community/infisical-target.ts";
 import { managedDigest, requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
 
 /** The stock child refuses a deadline further away than this. */
@@ -126,23 +127,23 @@ export function parseBootstrapPlan(value: unknown): BootstrapPlan {
     },
     validUntilMs: integer(v.validUntilMs, 1, Number.MAX_SAFE_INTEGER),
     secrets: {
-      siteUrl: text(secrets.siteUrl, 2048),
+      siteUrl: infisicalUrl(secrets.siteUrl),
       projectId: matches(secrets.projectId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/),
       automationProjectId: matches(secrets.automationProjectId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/),
-      environment: matches(secrets.environment, /^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/),
+      environment: infisicalEnvironment(secrets.environment),
       locations: Object.fromEntries(entries) as BootstrapPlan["secrets"]["locations"],
     },
   };
 }
 
 /** The existing-only launcher has fixed locations (harness/managed-machine.ts).
+ * Give it the site and environment of this plan.
  * Deploy must use the same state password and catalog token, or no later action
  * can read the state. The create token must stay out of that launcher's folder. */
 function sharedCustody({ target, secrets }: BootstrapPlan) {
-  const { siteUrl, environment, locations } = secrets;
+  const { locations } = secrets;
   insist(secrets.projectId !== secrets.automationProjectId, codes.target);
   const folder = "/services/" + target.prefix + "/automation";
-  insist(siteUrl === "https://app.infisical.com" && environment === "staging", codes.target);
   for (const role of ["PIRATE_WIZARD_STATE_PASSWORD", "ACRCLOUD_CATALOG_TOKEN"] as const)
     insist(locations[role].secretPath === folder && locations[role].secretName === role, codes.target);
   insist(!(locations.CLOUDFLARE_API_TOKEN.secretPath + "/").startsWith(folder + "/"), codes.target);
@@ -258,6 +259,24 @@ function stockCode(stderr: string) {
   } catch { return null; }
 }
 
+export type RefusalReason = "child_killed" | "nonzero_exit" | "stderr_not_empty" |
+  "stdout_not_single_json_line" | "receipt_mismatch";
+
+/** Null only for the exact receipt. Otherwise the first structural check that
+ * failed, as a fixed code that never includes any child output. */
+export function refusalReason(child: ChildResult, commitment: Hex): RefusalReason | null {
+  if (!child.exited) return "child_killed";
+  if (!child.ok) return "nonzero_exit";
+  if (child.stderr) return "stderr_not_empty";
+  let value: unknown;
+  try { value = JSON.parse(child.stdout); } catch { return "stdout_not_single_json_line"; }
+  try {
+    const receipt = object(value);
+    exact(receipt, ["action", "commitment"]);
+    return receipt.action === "deploy" && receipt.commitment === commitment ? null : "receipt_mismatch";
+  } catch { return "receipt_mismatch"; }
+}
+
 export async function launchBootstrapDeploy(request: BootstrapRequest, ports: BootstrapPorts) {
   const { plan, loaded } = await reviewed(request);
   const { target, commitment, planDigest } = plan;
@@ -299,17 +318,11 @@ export async function launchBootstrapDeploy(request: BootstrapRequest, ports: Bo
     const remaining = deadline - ports.now();
     insist(remaining > 0, codes.unknown);
     const child = await ports.dispatch(plan.config, commitment, env, remaining + CHILD_GRACE_MS);
-    let verified = false;
-    if (child.ok && child.exited && !child.stderr) {
-      try {
-        const receipt = object(JSON.parse(child.stdout));
-        exact(receipt, ["action", "commitment"]);
-        verified = receipt.action === "deploy" && receipt.commitment === commitment;
-      } catch { /* Recorded below as unknown. */ }
-    }
+    const refusal = refusalReason(child, commitment), verified = refusal === null;
     await createJSON(target.stateDir, OUTCOME, {
       schema: "pirate.managed-bootstrap-outcome/1", approval: request.approval, commitment,
       state: verified ? "verified" : "unknown", childExited: child.exited, stockCode: stockCode(child.stderr),
+      ...(refusal ? { refusal } : {}),
       // The stock journal writes this before it can create anything.
       deployIntentPresent: await exists(join(target.stateDir, "deploy-intent.json")), recordedAt: ports.now(),
     });

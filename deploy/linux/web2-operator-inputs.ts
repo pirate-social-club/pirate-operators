@@ -18,6 +18,9 @@ export interface Web2ActivationBatchData {
 }
 export interface Web2Wallet {
   connect(): Promise<{ address: Address; network: "testnet" }>;
+  /** Sign out of the current account first, so the owner can choose another.
+   * `before` runs once the window is open; if it fails, nothing is signed out. */
+  connectAnother?(before?: () => Promise<void>): Promise<{ address: Address; network: "testnet" }>;
   signTypedData(request: {
     expectedController: Address;
     requestDigest: Hex;

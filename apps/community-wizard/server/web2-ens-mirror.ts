@@ -179,6 +179,8 @@ export interface Web2EnsMirrorInputs {
   fetcher?: typeof fetch;
   clock?: () => number;
   renewal?: EnsMirrorRenewalSchedulerOptions;
+  /** Called when no saved state exists, on a first start or after a loss. */
+  onEmptyState?: () => void;
 }
 
 const MAX_JOURNAL_BYTES = 65_536;
@@ -290,6 +292,9 @@ function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
   };
 }
 
+/** Throws a fixed code when its own directory or saved state is unusable. The
+ * host then runs without the mirror, so nothing is published. The damaged file
+ * stays as it is for the operator. */
 export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   const receipt = parseCheckedListenerReceipt(input.checkedListener.receipt);
   const ensConfig = validateEnsMirrorConfig(input.ensConfig);
@@ -369,9 +374,15 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       "web2_ens_mirror_original_unreadable",
       503,
     );
-    state = validateJournal(JSON.parse(await readFile(journalPath, "utf8")));
+    const text = await readFile(journalPath, "utf8");
+    try {
+      state = validateJournal(JSON.parse(text));
+    } catch {
+      throw new CommunityError("web2_ens_mirror_original_changed", 503);
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    input.onEmptyState?.();
     state = {
       schema: "pirate.web2-ens-mirror-original/1",
       revision: 0,

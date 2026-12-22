@@ -32,6 +32,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
 import { privateDirectories } from "./private-directories.ts";
+import { deriveDockerBinaryTransition } from "../../deploy/linux/web2-docker-transition.ts";
 import { applyWeb2LiveToGraph, type Web2LivePolicySelection } from "../../deploy/linux/web2-live-release.ts";
 import {
   acquireOperation,
@@ -632,7 +633,7 @@ if (args[0] === "container" && args[1] === "create") {
   let i = 2;
   for (; i < args.length; i++) {
     const a = args[i];
-    if (a === "--pull=never" || a === "--read-only" || a === "--cap-drop=ALL" || a === "--security-opt=no-new-privileges" || a === "--restart=no") continue;
+    if (a === "--pull=never" || a === "--read-only" || a === "--cap-drop=ALL" || a === "--security-opt=no-new-privileges" || a === "--restart=no" || a.startsWith("--log-driver=") || a.startsWith("--log-opt=")) continue;
     if (a === "--name") { name = args[++i]; continue; }
     if (a === "--hostname") { hostname = args[++i]; continue; }
     if (a === "--user") { user = args[++i]; continue; }
@@ -1026,7 +1027,8 @@ export async function runOperatorCli(
       ],
       {
         maxBuffer: 4 * 1024 * 1024,
-        timeout: 90_000,
+        // Longer than the product's 120 s readback window, so its own error is reported.
+        timeout: 180_000,
         env: process.env,
       },
     );
@@ -1064,6 +1066,9 @@ export const SUPPORTED_NODE_ERRNOS: ReadonlySet<string> = new Set([
 ]);
 
 export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
+  "web2_upgrade_container_stopped",
+  "web2_upgrade_initialize_receipt_missing",
+  "web2_upgrade_initialize_receipt_mismatch",
   "community_dance_renderer_ownership_uncertain",
   "backend_command_failed_or_custody_uncertain",
   "backend_live_child_identity_unproved",
@@ -1096,6 +1101,14 @@ export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
   "web2_service_control_lock_not_reclaimable",
   "web2_service_control_owner_still_active",
   "web2_service_control_reclaim_mutex_failed",
+  "web2_docker_binary_changed_without_transition",
+  "web2_docker_binary_transition_invalid",
+  "web2_upgrade_docker_binary_not_rotated",
+  "web2_upgrade_rollback_prior_docker_binary_required",
+  "web2_restore_prior_docker_binary_required",
+  "web2_restore_abort_successor_docker_binary_required",
+  "web2_upgrade_journal_missing",
+  "deployment_in_maintenance_reconcile_original_operation",
   "web2_upgrade_dance_policy_changed",
   "web2_upgrade_dance_renderer_required",
   "web2_upgrade_dance_renderer_socket_changed",
@@ -1199,7 +1212,7 @@ export async function assertInjectedDockerFailureReached(input: {
     const signal = input.result.signal;
     const stoppedBy = !signal ? "none" :
       ["SIGTERM", "SIGKILL", "SIGABRT", "SIGSEGV"].includes(signal) ? signal : "other";
-    const phases = new Set(["prepared", "staged", "stopping", "stopped", "backing_up",
+    const phases = new Set(["starting_predecessor", "prepared", "staged", "stopping", "stopped", "backing_up",
       "backed_up", "rolling_back", "retiring_prior", "retired_prior", "committed",
       "creating", "created", "starting", "completed"]);
     const phase = await readPrivateJSON<Web2UpgradeJournal>(input.journalPath).then(
@@ -1301,6 +1314,9 @@ export async function assertCliRefusal(input: {
 export async function createDisposableCommunityHost(
   options: {
     rootPrefix?: string;
+    /** An existing private directory under `/run`. The real service entry
+     * refuses any other native runtime directory. The caller removes it. */
+    runtimeDirectory?: string;
     lowFeeQuote?: boolean;
     recognitionProfile?: RecognitionProfile;
   } = {},
@@ -1356,7 +1372,7 @@ export async function createDisposableCommunityHost(
     jobs: join(root, "state/jobs"),
     scheduler: join(root, "state/scheduler"),
     readiness: join(root, "state/readiness"),
-    runtime: join(root, "runtime"),
+    runtime: options.runtimeDirectory ?? join(root, "runtime"),
     maintenance: join(root, "maintenance"),
     resources: join(root, "resources"),
     output: join(root, "output"),
@@ -1859,6 +1875,10 @@ export async function createDisposableInstallationFixture(
     fixtureTransport?: NativeGraph["fixtureTransport"];
     lowFeeQuote?: boolean;
     recognitionProfile?: RecognitionProfile;
+    /** Both generations carry this redirect. Its folder is outside the installation. */
+    hnsRedirect?: PublicIngress["hnsRedirect"];
+    /** Generation two is signed for a Docker client with this digest. */
+    rotatedDocker?: (installed: Buffer) => string;
   } = {},
 ) {
   const seedPost = options.seedPost ?? true;
@@ -2101,8 +2121,10 @@ export async function createDisposableInstallationFixture(
     configurationFile: join(dirs.ingressConfig, "Caddyfile"),
     dataDirectory: dirs.ingressData,
     httpPort: ingressHttpPort,
-    httpsPort: ingressHttpsPort,
+    // A redirect needs the port of the origin. An upgrade never opens it.
+    httpsPort: options.hnsRedirect ? 443 : ingressHttpsPort,
     tls: { kind: "local-fixture-ca" },
+    ...(options.hnsRedirect ? { hnsRedirect: options.hnsRedirect } : {}),
   };
 
   const makeTarget = (container: InstalledContainer): InstalledTarget => ({
@@ -2212,6 +2234,11 @@ export async function createDisposableInstallationFixture(
     graph: makeBaseGraph(dirs.gen1Release, []),
     ...(paidLive ? { live: paidLive } : {}),
   };
+  if (options.rotatedDocker) {
+    const dockerSha256 = options.rotatedDocker(await readFile(docker.docker));
+    Object.assign(gen2Target, { dockerSha256, dockerBinaryTransition:
+      deriveDockerBinaryTransition(priorPolicyBody, gen2Bootstrap.body.artifactDigest, dockerSha256) });
+  }
   const successorPolicyBody: Web2RuntimeBindingPolicy = {
     ...priorPolicyBody,
     generation: 2,

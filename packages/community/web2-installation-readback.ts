@@ -57,10 +57,12 @@ export function installationReadbackMessage(input: {
 export function installationReadbackTypedData(
   config: Pick<Web2CommunityConfig, "chainId" | "directory">,
   message: Web2InstallationReadbackMessage,
+  confirming = false,
 ) {
   return {
     domain: {
-      name: "Pirate Web2 installation readback",
+      // A local restart proof cannot stand in for a registration readback.
+      name: confirming ? "Pirate Web2 confirming startup" : "Pirate Web2 installation readback",
       version: "1",
       chainId: config.chainId,
       verifyingContract: config.directory,

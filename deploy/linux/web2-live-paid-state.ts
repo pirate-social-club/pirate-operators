@@ -12,6 +12,7 @@ import { readPrivateSecretText, selectsPaidLive, type Web2PaidLive } from "./web
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const UNAVAILABLE = "web2_live_paid_state_unavailable";
+const UNSETTLED = "web2_live_paid_replay_unsettled";
 const APPLICATION_TABLES = ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"];
 
 function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: number) {
@@ -31,13 +32,26 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
     return refuse("web2_live_paid_capture_active");
   // A final sequence closes intake and nothing resumes an unpublished broadcast,
   // so events left behind by either are inert.
-  if (any("SELECT 1 FROM live_broadcasts WHERE COALESCE(json_extract(broadcast_json,'$.replayPending'),0)<>0") ||
-    any(`SELECT 1 FROM live_swarm_publication_events e
+  if (any(`SELECT 1 FROM live_swarm_publication_events e
       LEFT JOIN live_swarm_publications p ON p.community_id=e.community_id AND p.broadcast_id=e.broadcast_id
       LEFT JOIN live_broadcasts b ON b.community_id=e.community_id AND b.broadcast_id=e.broadcast_id
       WHERE e.status IN ('pending','uploading') AND p.final_sequence IS NULL
         AND COALESCE(b.admission_state,'')<>'unpublished'`))
-    return refuse("web2_live_paid_replay_unsettled");
+    return refuse(UNSETTLED);
+  // Older releases leave expired replays pending. A stopped service cannot
+  // run recovery between upgrade checks. Leave the database unchanged here.
+  const replays = db.prepare(`SELECT CASE WHEN admission_state='ended'
+      AND json_type(broadcast_json,'$.replayUntilMs') IN ('integer','real')
+      THEN json_extract(broadcast_json,'$.replayUntilMs') END AS until FROM live_broadcasts
+    WHERE COALESCE(json_extract(broadcast_json,'$.replayPending'),0)<>0`).all().map(row => row.until);
+  if (replays.length) {
+    // Never repeat a stored value that is not a valid time.
+    const valid = replays.every((until): until is number =>
+      typeof until === "number" && Number.isSafeInteger(until) && until > 0 && until <= 8_640_000_000_000_000);
+    if (!valid) return refuse(UNSETTLED);
+    const until = replays.reduce((latest, next) => Math.max(latest, next), 0);
+    if (until > now) return refuse(`${UNSETTLED}: replay pending until ${new Date(until).toISOString()} (replayUntilMs ${until})`);
+  }
   const unused = `FROM live_paid_orders o WHERE NOT EXISTS (SELECT 1 FROM live_broadcasts b
     WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)`;
   const purchases = db.prepare(`SELECT o.community_id AS communityId, o.setup_id AS setupId, o.nonce AS "order", o.tx

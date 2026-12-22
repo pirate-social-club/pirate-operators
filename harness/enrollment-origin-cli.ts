@@ -7,10 +7,11 @@ import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { CommunityError, exact, insist, object, text } from "../packages/community/common.ts";
 import { runOrigin } from "./enrollment-origin.ts";
+import { withPrivateTemporaryFolder } from "./private-temporary-folder.ts";
 
 async function main(args: string[]) {
   const [action, request, review] = args;
-  insist(["plan", "arm-service", "observe", "disarm"].includes(action!) && request?.startsWith("/") &&
+  insist(["plan", "arm-service", "observe", "observe-inclusion", "disarm"].includes(action!) && request?.startsWith("/") &&
     (action === "plan" ? args.length === 2 : args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(review!)),
     "origin_arguments_invalid");
   const input = object(await readPrivateJSON(request!));
@@ -35,7 +36,7 @@ if (import.meta.main) {
   // Never relay SDK diagnostics, exception messages, signing data or raw SQL.
   process.stdout.write = process.stderr.write = () => true;
   try {
-    const result = await main(process.argv.slice(2));
+    const result = await withPrivateTemporaryFolder(() => main(process.argv.slice(2)));
     write(JSON.stringify(result) + "\n");
   } catch (error) {
     const code = error instanceof CommunityError && /^[a-z0-9_]{1,96}$/.test(error.code)

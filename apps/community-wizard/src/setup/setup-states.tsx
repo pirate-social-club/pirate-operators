@@ -16,16 +16,28 @@ import {
 import type { JSX } from "@solidjs/web";
 import { stoppedStatusPresentation } from "./setup-failure.ts";
 import { formatWaitElapsed, type WaitKind, type WaitProgress } from "./setup-progress.ts";
-import { SetupErrorCode, SetupShell } from "./setup-shell.tsx";
+import { SetupShell } from "./setup-shell.tsx";
 
 const WAITS: Record<WaitKind, { title: string; line: string }> = {
   preparing: { title: "Getting your install ready", line: "This can take a few minutes." },
   installing: { title: "Installing your community", line: "This can take a few minutes." },
-  registering: { title: "Registering your community", line: "This can take up to 10 minutes." },
+  "approval-renewal": {
+    title: "Waiting for a new approval",
+    line: "Leave this page open. Setup continues by itself.",
+  },
+  "registration-closed": {
+    title: "Waiting for registration to open",
+    line: "Leave this page open. Setup continues by itself.",
+  },
+  "registration-outdated": {
+    title: "The registration service needs an update",
+    line: "Tell the person who runs it. Setup continues by itself after the update.",
+  },
+  registering: { title: "Registering your community", line: "This can take several minutes." },
   activating: { title: "Turning on publishing", line: "This can take a few minutes." },
   "activating-activities": {
     title: "Turning on Study, Karaoke, and Dance",
-    line: "This can take up to 15 minutes.",
+    line: "This can take a few minutes.",
   },
   resuming: { title: "Picking up where setup stopped", line: "This takes a moment." },
 };
@@ -117,6 +129,21 @@ export function WaitPage(props: WaitPageProps) {
   );
 }
 
+/** The owner's break before approval 3, while the operator delivers publishing. */
+export function PublishingGapPage(props: { reconnecting?: boolean }) {
+  return (
+    <SetupShell>
+      <section aria-live="polite" class="flex flex-col items-center gap-5">
+        <IconCheckCircle class="size-14 text-success" />
+        <StateText line="We’ll need you for approval 3. Come back in this browser." title="You can leave now" />
+        <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
+          {props.reconnecting ? "Reconnecting. Your setup is saved." : "Preparing publishing"}
+        </Type>
+      </section>
+    </SetupShell>
+  );
+}
+
 type StatusKind = "live" | "stopped" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
 
 const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: string; detail?: string; action?: string }> = {
@@ -132,7 +159,7 @@ const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: strin
   "session-ended": {
     title: "Setup session ended",
     line: "Your community keeps running.",
-    detail: "Type pair then Enter in the private foreground terminal, then reload this page and use the fresh code.",
+    detail: "You’re signed out of setup. Contact your operator to continue.",
     action: "Reload",
   },
 };
@@ -143,7 +170,7 @@ export interface StatusPageProps {
   domain?: string;
   /** Live only: where "Open community" goes. */
   href?: string;
-  /** Stopped only: validated snake-case error code from the runner. */
+  /** Stopped only: validated runner code. Kept as an attribute, never printed. */
   code?: string;
   /** Stopped only: runner correction or pending-step message. */
   detail?: string;
@@ -159,7 +186,11 @@ export function StatusPage(props: StatusPageProps) {
       : undefined;
   return (
     <SetupShell>
-      <section class="flex flex-col items-center gap-5" role={props.kind === "live" ? "status" : "alert"}>
+      <section
+        class="flex flex-col items-center gap-5"
+        data-error-code={stopped()?.code}
+        role={props.kind === "live" ? "status" : "alert"}
+      >
         <Show
           when={props.kind !== "live" && STATUSES[props.kind as Exclude<StatusKind, "live">]}
           fallback={
@@ -184,9 +215,6 @@ export function StatusPage(props: StatusPageProps) {
                     {detail()}
                   </Type>
                 )}
-              </Show>
-              <Show when={stopped()?.code}>
-                {(code) => <SetupErrorCode class="text-center" code={code()} />}
               </Show>
               <Show when={status().action}>
                 {(action) => (

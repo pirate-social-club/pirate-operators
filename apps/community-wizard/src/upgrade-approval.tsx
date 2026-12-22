@@ -1,0 +1,220 @@
+// The owner's one approval of an upgrade. The runner writes every sentence
+// about the change; this page only shows it, opens the wallet and returns the
+// signature. It never builds or alters what is signed.
+import { createSignal, For, onSettled, Show } from "solid-js";
+import type { Address, Hex } from "viem";
+import type { UpgradeRow, Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
+import { IconCheckCircle, Type } from "./design-system.ts";
+import { isWeb2SessionEnded, safeErrorCode } from "./setup/setup-failure.ts";
+import { SetupAction, SetupAlert, SetupErrorCode, SetupHeading, SetupShell } from "./setup/setup-shell.tsx";
+import { createWeb2SigningWindow } from "./web2-signing-window.ts";
+
+interface Snapshot {
+  csrf: string;
+  view: Web2UpgradeApprovalView;
+}
+interface Failure {
+  text: string;
+  code?: string;
+}
+
+const MESSAGES: Record<string, string> = {
+  web2_upgrade_approval_expired: "The time to approve this upgrade has passed. Nothing changed.",
+  web2_upgrade_approval_review_changed: "This upgrade changed since you opened the page. Nothing was approved. Run the upgrade command again.",
+  web2_upgrade_approval_signature_invalid: "That signature is not from the account that owns this community. Nothing was approved.",
+  web2_upgrade_approval_note_invalid: "The release note does not match the approved release. Nothing was approved.",
+  web2_upgrade_approval_chain_late: "The network has not confirmed a recent state yet. Wait a few minutes, then approve again.",
+  web2_wallet_account_changed: "Choose the account that owns this community in MOSS, then approve again.",
+  web2_wallet_popup_blocked_retry: "Your browser blocked the MOSS window. Allow it, then approve again.",
+};
+
+function failure(error: unknown): Failure {
+  const code = safeErrorCode((error as { code?: unknown } | null)?.code);
+  if (code) return { text: MESSAGES[code] ?? "The approval was not saved. Try again.", code };
+  if (isWeb2SessionEnded(error)) return { text: "This session ended. Open the page again with a new code." };
+  return { text: "Lost connection to your server. Reconnect, then reload this page." };
+}
+
+async function call(path: "state" | "approve", csrf?: string, body?: unknown): Promise<Snapshot> {
+  const response = await fetch("/api/upgrade/" + path, {
+    method: body ? "POST" : "GET",
+    credentials: "same-origin",
+    cache: "no-store",
+    signal: AbortSignal.timeout(30_000),
+    ...(body
+      ? { headers: { "Content-Type": "application/json", "X-Wizard-Token": csrf! }, body: JSON.stringify(body) }
+      : {}),
+  });
+  const value = await response.json();
+  if (!response.ok) throw Object.assign(new Error(String(value?.error)), { status: response.status, code: value?.code });
+  if (value?.view?.schema !== "pirate.web2-upgrade-approval-view/1") throw new Error("incompatible upgrade view");
+  return value;
+}
+
+function Rows(props: { rows: UpgradeRow[]; mono?: boolean }) {
+  return (
+    <dl class="flex flex-col divide-y divide-border-soft rounded-2xl border border-border px-5">
+      <For each={props.rows}>
+        {(row) => (
+          <div class="flex flex-col gap-1 py-3 sm:flex-row sm:gap-4">
+            <dt class="shrink-0 text-sm leading-6 text-muted-foreground sm:w-40">{row.label}</dt>
+            <dd class={props.mono ? "min-w-0 break-all font-mono text-xs leading-6" : "min-w-0 break-words text-base leading-6"}>
+              {row.text}
+            </dd>
+          </div>
+        )}
+      </For>
+    </dl>
+  );
+}
+
+function Lines(props: { title: string; lines: string[] }) {
+  return (
+    <section class="flex flex-col gap-2">
+      <Type as="h2" class="text-lg leading-6" variant="h2">
+        {props.title}
+      </Type>
+      <ul class="flex list-disc flex-col gap-1 ps-5 text-base leading-6">
+        <For each={props.lines}>{(line) => <li>{line}</li>}</For>
+      </ul>
+    </section>
+  );
+}
+
+/** Plain props only, so a story can render every state. */
+export function UpgradeApprovalPage(props: {
+  view: Web2UpgradeApprovalView;
+  busy?: boolean;
+  failure?: Failure;
+  onApprove?: () => void;
+}) {
+  const title = () =>
+    props.view.state === "approved"
+      ? "Upgrade approved"
+      : props.view.state === "expired"
+        ? "This upgrade can no longer be approved"
+        : props.view.kind === "docker"
+          ? "Approve this Docker change"
+          : "Approve this upgrade";
+  // The approver's signed deadline, to the second, here and in UTC.
+  const deadline = () => {
+    const at = new Date(props.view.approveBeforeMs);
+    const local = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeStyle: "long" }).format(at);
+    return `${local} (${at.toISOString().slice(0, 19).replace("T", " ")} UTC)`;
+  };
+  return (
+    <SetupShell>
+      <SetupHeading line={props.view.address} title={title()} />
+      <Show when={props.view.state === "approved"}>
+        <p class="flex items-center gap-2 text-base leading-6" role="status">
+          <IconCheckCircle class="size-5 text-success" />
+          The server continues by itself. You can close this page.
+        </p>
+      </Show>
+      <Show when={props.failure}>
+        {(shown) => (
+          <div class="flex flex-col gap-2">
+            <SetupAlert>{shown().text}</SetupAlert>
+            <Show when={shown().code}>{(code) => <SetupErrorCode code={code()} />}</Show>
+          </div>
+        )}
+      </Show>
+      <section class="flex flex-col gap-2">
+        <Type as="h2" class="text-lg leading-6" variant="h2">
+          Release note
+        </Type>
+        <Show
+          when={props.view.note}
+          fallback={<p class="text-base leading-6 text-muted-foreground">No release note was included.</p>}
+        >
+          {(lines) => <For each={lines()}>{(line) => <p class="text-base leading-6">{line}</p>}</For>}
+        </Show>
+      </section>
+      <section class="flex flex-col gap-2">
+        <Type as="h2" class="text-lg leading-6" variant="h2">
+          What changes
+        </Type>
+        <Rows rows={props.view.changes} />
+      </section>
+      <Lines lines={props.view.unchanged} title="What stays the same" />
+      <Lines lines={props.view.during} title="While it runs" />
+      <section class="flex flex-col gap-2">
+        <Type as="h2" class="text-lg leading-6" variant="h2">
+          Deadline and release approver
+        </Type>
+        <p class="text-base leading-6">
+          This upgrade must be approved and started before {deadline()}.
+        </p>
+        <p class="text-base leading-6">
+          Signature checked for release {props.view.reviewer.releaseId}, key {props.view.reviewer.keySha256.slice(0, 12)}.
+        </p>
+      </section>
+      <details>
+        <summary class="cursor-pointer text-base font-semibold leading-6">Details</summary>
+        <div class="pt-3">
+          <Rows mono rows={props.view.details} />
+        </div>
+      </details>
+      <Show when={props.view.state === "review"}>
+        <SetupAction label="Approve with MOSS" loading={props.busy} onClick={props.onApprove} />
+      </Show>
+    </SetupShell>
+  );
+}
+
+export function UpgradeApproval() {
+  const [snapshot, setSnapshot] = createSignal<Snapshot>();
+  const [shown, setShown] = createSignal<Failure>();
+  const [busy, setBusy] = createSignal(false);
+  onSettled(() => {
+    void call("state").then(setSnapshot, (error) => setShown(failure(error)));
+  });
+  const approve = () => {
+    const current = snapshot();
+    if (!current || busy()) return;
+    const { signing, planDigest } = current.view;
+    setBusy(true);
+    setShown(undefined);
+    void (async () => {
+      try {
+        // This runs up to window.open before the first await, so the browser
+        // still counts it as the owner's click.
+        const signed = await createWeb2SigningWindow({ signingOrigin: signing.origin }).signTypedData({
+          data: signing.data,
+          expectedController: signing.controller as Address,
+          requestDigest: signing.requestDigest as Hex,
+        });
+        if (signed.status === "cancelled") return;
+        if (signed.status === "error") throw Object.assign(new Error(signed.code), { code: signed.code });
+        setSnapshot(
+          await call("approve", current.csrf, { planDigest, requestDigest: signing.requestDigest, signature: signed.signature }),
+        );
+      } catch (error) {
+        setShown(failure(error));
+        // The server's saved state decides, also when only its reply was lost.
+        await call("state").then(setSnapshot, () => {});
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+  return (
+    <Show
+      when={snapshot()}
+      fallback={
+        <SetupShell>
+          <Show when={shown()} fallback={<p role="status">Opening the upgrade…</p>}>
+            {(error) => (
+              <>
+                <SetupAlert>{error().text}</SetupAlert>
+                <Show when={error().code}>{(code) => <SetupErrorCode code={code()} />}</Show>
+              </>
+            )}
+          </Show>
+        </SetupShell>
+      }
+    >
+      {(current) => <UpgradeApprovalPage busy={busy()} failure={shown()} onApprove={approve} view={current().view} />}
+    </Show>
+  );
+}

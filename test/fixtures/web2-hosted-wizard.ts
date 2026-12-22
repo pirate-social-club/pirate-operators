@@ -105,8 +105,16 @@ export async function hostedWizardFixture(
     /** Seed only the service-admitted funding enrollment preparation. The test
      * still uses the Wizard's real authorize/install/registration sequence. */
     fundedEnrollment?: boolean;
+    /** Seconds that an enrollment approval lasts. */
+    challengeSeconds?: number;
+    /** Keep the submitted registration in the mempool until the test calls mine(). */
+    holdRegistration?: boolean;
     invalidDeployment?: boolean;
     publishing?: boolean;
+    ordinaryPublishing?: boolean;
+    /** The host's check of the operator's delivery. Absent where none is needed. */
+    publishingDelivery?: Web2SetupInputs["publishingDelivery"];
+    settlementReadMs?: number;
     grantWindowSeconds?:number;
     grantPostFeeWei?:string;
     signingOrigin?:string;
@@ -118,6 +126,8 @@ export async function hostedWizardFixture(
     /** The scripted host refuses an expired approval before it plans an install. */
     scriptedApprovalExpiry?: boolean;
     failFirstApply?: boolean;
+    /** Reads the public address as the scripted start replies. */
+    observeStart?(communityId: Hex): Promise<"running" | "unavailable">;
     missingCustody?: boolean;
     /** False only to test fail-closed refusal when no speech vault is configured. */
     speech?: boolean;
@@ -251,8 +261,8 @@ export async function hostedWizardFixture(
       funder: web2Other.address.toLowerCase() as Address,
       registrarRevision: "1",
       noticeSha256: hashText(notice),
-      inviteMaxSeconds: 3600,
-      challengeSeconds: 1800,
+      inviteMaxSeconds: Math.max(3600, options.challengeSeconds ?? 0),
+      challengeSeconds: options.challengeSeconds ?? 1800,
       maxSafeBlockAgeSeconds: 600,
       broadcastRetrySeconds: 10,
       maxBroadcastAttempts: 3,
@@ -279,6 +289,11 @@ export async function hostedWizardFixture(
       pollingInterval: 20,
     });
     let retainedInstallSummary: LinuxWeb2PlanSummary | undefined;
+    let registrarClosed = false;
+    // The deployed Worker's refusal without its registrar key.
+    const registrarUsable = () => {
+      if (registrarClosed) throw new CommunityError("hosted_effect_key_unavailable", 503);
+    };
     const runtime: HostedRuntime = {
       db,
       policy,
@@ -286,7 +301,11 @@ export async function hostedWizardFixture(
       now: () => Math.floor(Date.now() / 1000),
       registrar: {
         address: policy.registrar,
-        signTransaction: (tx) => web2Controller.signTransaction(tx),
+        async assertCanSign() { registrarUsable(); },
+        async signTransaction(tx) {
+          registrarUsable();
+          return web2Controller.signTransaction(tx);
+        },
       },
       funder: {
         address: policy.funder,
@@ -655,7 +674,7 @@ export async function hostedWizardFixture(
       return {
         async checkRegisteredApproval(selection, commitment) {
           assert(retainedDraft && plan && selection.planId === plan.planId && selection.planDigest === plan.planDigest);
-          const evidence = await authenticateWeb2Enrollment(scriptedChain, retainedDraft);
+          const evidence = await authenticateWeb2Enrollment({ ...scriptedChain, initialSetup: true }, retainedDraft);
           await checkRegisteredInstallApproval(scriptedChain, retainedDraft, plan, commitment, evidence);
         },
         async checkReselection(draft, prior, commitment) {
@@ -723,6 +742,8 @@ export async function hostedWizardFixture(
           scriptedStatusUnavailable=false;
           running=true;
           if(scriptedLoseApplyReply){scriptedLoseApplyReply=false;throw Error("scripted installation apply reply lost");}
+          if(options.observeStart)
+            return {...selection,installationId:plan.installationId,state:await options.observeStart(plan.summary.communityId as Hex)};
           return {...selection,installationId:plan.installationId,state:scriptedStartingReads>0?"starting" as const:"running" as const};
         },
         async status(selection:{planId:string;planDigest:string}) {
@@ -744,6 +765,7 @@ export async function hostedWizardFixture(
     const scriptedPort=options.scriptedInstallation?scripted():undefined;
     const inputs = {
       policy,
+      ...(options.settlementReadMs ? { settlementReadMs: options.settlementReadMs } : {}),
       ...(options.observeInstallationAttempts ? {installation:{prepare:installationUnavailable,apply:installationUnavailable,status:installationUnavailable,close:async()=>{}}} : scriptedPort ? {installation:scriptedPort} : {}),
       ...(options.signingOrigin ? {signingOrigin:options.signingOrigin} : {}),
       ...(options.signingClosureSha256 !== undefined ? { signingClosureSha256: options.signingClosureSha256 } : {}),
@@ -751,8 +773,9 @@ export async function hostedWizardFixture(
       ...(options.signingPreflightTransport ? {} : { checkSigningOrigin: options.checkSigningOrigin ?? (async () => {}) }),
       notice,
       hostInstallationId:hostInstallationId,
+      ...(options.publishingDelivery ? { publishingDelivery: options.publishingDelivery } : {}),
       ...(signing && !options.missingCustody ? {publisherProof:signing.publisher} : {}),
-      ...(signing && options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
+      ...(signing && options.publishing ? {publishing:{grants:signing.grants,...(options.activation?{activate:options.activation}:{}),chain:{client,...(options.ordinaryPublishing ? {} : {initialSetup:true}),send:communityIpfsTransport(chain.deployment),now:()=>BigInt(Math.floor(Date.now()/1000)),
         maxSafeBlockAgeSeconds:600n,deployment:{...policy.deployment,deploymentBlock:String(policy.deployment.deploymentBlock)},registrar:policy.registrar,registrarRevision:1n}}} : {}),
       deployment: options.invalidDeployment
         ? { ...hostDeployment, ipfsGateways: [] }
@@ -1133,6 +1156,8 @@ export async function hostedWizardFixture(
         );
       }
     };
+    let miningPaused = options.holdRegistration;
+    if (miningPaused) await chain.rpc("evm_setAutomine", [false]);
     return {
       get origin() {
         return origin;
@@ -1141,6 +1166,9 @@ export async function hostedWizardFixture(
       installationAttempts:()=>installationAttempts,
       hostedCalls:()=>hostedCalls,
       refuseHostedStatus:()=>{refuseHostedStatus=true;},
+      /** Removes the registrar's key, as disarming does, and returns it. */
+      closeRegistrar:()=>{registrarClosed=true;},
+      openRegistrar:()=>{registrarClosed=false;},
       /** Wraps each request to the hosted service; `forward` delivers it. */
       interceptHosted:(hook: typeof interceptHosted)=>{interceptHosted=hook;},
       reportInstallationUnavailable:(value:boolean)=>{scriptedStatusUnavailable=value;},
@@ -1222,6 +1250,14 @@ export async function hostedWizardFixture(
       broadcasts: () => chain.effects.broadcasts - before,
       /** The next transaction is accepted but never reaches the chain. */
       dropNextBroadcast: () => chain.dropNextBroadcast(),
+      holdSafe: chain.holdSafe,
+      releaseSafe: chain.releaseSafe,
+      fork: async () => {
+        const snapshot = await chain.rpc("evm_snapshot");
+        return async () => assert.equal(await chain.rpc("evm_revert", [snapshot]), true);
+      },
+      registrationLedger: () => db.prepare("SELECT state, tx_hash FROM hosted_operations WHERE kind='registration'")
+        .first<{state: string; tx_hash: string}>(),
       preparationOriginal: () => db.prepare("SELECT id,request_hash,body FROM hosted_preparations").first<{
         id: string; request_hash: string; body: string;
       }>(),
@@ -1229,7 +1265,13 @@ export async function hostedWizardFixture(
         (await db
           .prepare("SELECT COUNT(*) AS n FROM hosted_preparations")
           .first<{ n: number }>())!.n,
-      mine: () => chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] }),
+      mine: async () => {
+        if (miningPaused) {
+          await chain.rpc("evm_setAutomine", [true]);
+          miningPaused = false;
+        }
+        return chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+      },
       recipientProofs: async (view: Web2WizardView) =>
         Promise.all(
           view.recipients.map(async (r) => ({

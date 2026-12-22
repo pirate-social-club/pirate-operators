@@ -1,5 +1,6 @@
 // Keep kit imports granular so the installed wizard only bundles the modules it uses.
 export { Button, buttonVariants } from "@/components/actions/button/button";
+export { IconButton } from "@/components/actions/icon-button/icon-button";
 export { Type } from "@/components/data-display/type/type";
 export { Spinner } from "@/components/feedback/spinner/spinner";
 export {

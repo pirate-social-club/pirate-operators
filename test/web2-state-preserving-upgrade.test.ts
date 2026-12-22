@@ -6,6 +6,7 @@
 // fail-closed negative controls.
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { deriveDockerBinaryTransition } from "../deploy/linux/web2-docker-transition.ts";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -156,6 +157,7 @@ import linuxApplication from "../services/linux-community.ts";
 import { Miniflare } from "miniflare";
 import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import {
   DISPOSABLE_CONTAINER_SCRIPT,
   GEN1_SOURCE_HEAD,
@@ -509,6 +511,10 @@ test("installed CLI restores the generation 2 service boot files after upgrading
   await runInstalledTwoHopUpgrade(t, "restore-backup");
 });
 
+test("installed CLI journals the start of a stopped generation 2 when a Docker update precedes upgrading to 3", async (t) => {
+  await runInstalledTwoHopUpgrade(t, "stopped-predecessor");
+});
+
 test("installed CLI retries the 300 to 60 second change on hop two and refuses restore before writes", async (t) => {
   await runInstalledTwoHopUpgrade(t, "lost-start", 60);
 });
@@ -519,7 +525,7 @@ test("installed CLI retries first Live opt-in at generation 3 with a 300 to 60 s
 
 async function runInstalledTwoHopUpgrade(
   t: TestContext,
-  mode: "clean" | "lost-start" | "restore-backup",
+  mode: "clean" | "lost-start" | "restore-backup" | "stopped-predecessor",
   maintenanceIntervalSeconds?: 60,
   optIn?: "live",
 ) {
@@ -670,12 +676,17 @@ async function runInstalledTwoHopUpgrade(
     }
   };
 
+  // The product waits 120 s for a started generation. Shorter test windows of 25
+  // and 30 s each expired once on a busy disk, and the cause was not reproduced:
+  // a slow start is possible but not proven. Both hops use the product's window,
+  // and the error now says whether the container ended or was still starting.
+  const readback = { expectedPostId: f.postId, timeoutMs: 120_000 };
   assert.equal((await resolveWeb2ServiceBootCommand(boot.serviceConfigPath)).releaseRoot, f.dirs.gen1Release);
   const first = await withHopAgent(
     f.successorPolicy.body, f.gen2Bootstrap, f.gen1OriginalPlanBody,
     async (agentConfig) => {
       const config = await f.writeCliConfig({
-        ...agentConfig, serviceConfigurationFile: boot.serviceConfigPath, serviceSpeech,
+        ...agentConfig, serviceConfigurationFile: boot.serviceConfigPath, serviceSpeech, readback,
         ...(clock ? { priorPolicy: f.priorPolicy, successorPolicy: f.successorPolicy } : {}),
       }, join(f.root, "two-hop-gen2.json"));
       return runOperatorCli(config, "upgrade");
@@ -760,8 +771,14 @@ async function runInstalledTwoHopUpgrade(
     assert.equal(running.State.Running, true);
     const name = "pirate-web2-gen3";
     const argv = spec.argv.map(rebase);
+    const oldClient = await readFile(f.docker.docker);
+    const newClient = Buffer.concat([oldClient, Buffer.from("// security update\n")]);
     const target = {
       ...prior.target,
+      ...(mode === "stopped-predecessor" ? {
+        dockerSha256: hash(newClient),
+        dockerBinaryTransition: deriveDockerBinaryTransition(prior, bootstrap.body.artifactDigest, hash(newClient)),
+      } : {}),
       allowedReadOnlyRoots: prior.target.allowedReadOnlyRoots.map(rebase),
       containers: [{
         ...spec, name, argv,
@@ -824,7 +841,7 @@ async function runInstalledTwoHopUpgrade(
       const config = await f.writeCliConfig({
         ...agentConfig, serviceConfigurationFile: boot.serviceConfigPath,
         priorPolicy: f.successorPolicy, successorBootstrap: bootstrap, successorPolicy: policy,
-        controllerApproval, readback: { expectedPostId: f.postId, timeoutMs: 30_000 },
+        controllerApproval, readback,
       }, join(f.root, "upgrade-gen3.json"));
       const runGen3 = () => runOperatorCli(config, "upgrade");
       const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
@@ -930,6 +947,38 @@ async function runInstalledTwoHopUpgrade(
         assert.equal(initialized.upgradeDigest, journal.upgradeDigest);
         return { journal, manifestHash, counts: started.counts, id: started.containers[0]!.Id };
       };
+
+      if (mode === "stopped-predecessor") {
+        const program = f.docker.docker, { Id } = running;
+        const completedPath = join(f.dirs.plan, "web2-upgrade-completed.json");
+        const failStart = async () => {
+          await execFileAsync(program, ["container", "stop", Id]);
+          await writeFile(program, newClient);
+          await f.docker.writeState({ ...await f.docker.readState(), injectStartFailure: true });
+          const journal = await assertInjectedDockerFailureReached({
+            label: "gen2-failed-start", result: await runGen3(), docker: f.docker,
+            injectedField: "injectStartFailure", journalPath, expectedJournalPhase: "starting_predecessor",
+          });
+          // Rollback reads the generation 2 record that the journal names.
+          assert(journal?.predecessorDigest);
+          const saved = await readPrivateJSON<{ receipt: CompletedWeb2UpgradeReceipt; upgrade: Web2NativeUpgrade }>(
+            join(f.dirs.plan, "web2-upgrade-predecessor-" + journal.predecessorDigest + ".json"), 16 * 1024 ** 2,
+          );
+          assert.equal(canonicalDigest(saved), journal.predecessorDigest);
+          assert.deepEqual(saved.receipt, gen2.completed);
+          assert.equal(nativeDigest(saved.upgrade), gen2.upgradeDigest);
+        };
+        await failStart();
+        await writeFile(program, oldClient);
+        const back = await runOperatorCli(config, "rollback");
+        assert.equal(back.exitCode, 0, back.stderr);
+        assert.deepEqual((await f.docker.readState()).containers.map((c) => [c.Id, c.State.Running]), [[Id, true]]);
+        await assert.rejects(lstat(journalPath), { code: "ENOENT" });
+        assert.deepEqual(await readPrivateJSON(completedPath), gen2.completed);
+        for (const { path, sha256 } of gen2Files) assert.equal(hash(await readFile(path)), sha256, path);
+        // The same upgrade then finishes from the journaled phase, below.
+        await failStart();
+      }
 
       const interrupted = mode === "lost-start" ? await loseStartReply() : undefined;
       const second = await runGen3();
@@ -1073,6 +1122,48 @@ async function runInstalledTwoHopUpgrade(
   } finally {
     await restoreWritable(root);
   }
+}
+
+for (const lost of ["before the upgrade", "after an interruption"] as const) {
+  test(`installed CLI upgrades without the Handshake leaf when it was lost ${lost}, and refuses a changed redirect`, async (t) => {
+    const outside = await mkdtemp(join(tmpdir(), "redirect-leaf-"));
+    t.after(() => rm(outside, { recursive: true, force: true }));
+    const hnsRedirect = await sharedLeaf(outside);
+    const f = await createDisposableInstallationFixture(t, { hnsRedirect });
+    const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+    const notices = (stderr: string) => stderr.split("\n").filter(line => line.includes("hns_redirect_disabled")).map(line => JSON.parse(line));
+
+    // A redirect that the installed policy does not name is a new selection.
+    const other = { ...await sharedLeaf(outside), tlsCertSha256: "0".repeat(64) };
+    const changed = await f.writeCliConfig({ successorPolicy: signRecord({
+      ...f.successorPolicy.body, ingress: { ...f.successorPolicy.body.ingress, hnsRedirect: other },
+    }, f.trust, f.signingKey) }, join(f.root, "changed-redirect.json"));
+    const refused = await runOperatorCli(changed, "upgrade");
+    assert.notEqual(refused.exitCode, 0);
+    assert.match(refused.stderr, /hns_tls_cert_changed/);
+    assert.equal((await f.docker.readState()).counts.stop, 0);
+    await assert.rejects(lstat(journalPath), { code: "ENOENT" });
+
+    if (lost === "after an interruption") {
+      const state = await f.docker.readState();
+      state.injectLostReply = "stop";
+      await f.docker.writeState(state);
+      await assertInjectedDockerFailureReached({
+        label: "redirect-lost-stop", result: await runOperatorCli(f.cliConfigPath, "upgrade"), docker: f.docker,
+        injectedField: "injectLostReply", journalPath, expectedJournalPhase: "stopping",
+      });
+    }
+    await rm(hnsRedirect.tlsCertFile);
+    const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
+    assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+    assert.deepEqual(notices(upgraded.stderr), [{ level: "error", event: "hns_redirect_disabled",
+      hnsHostname: hnsRedirect.hnsHostname, reason: "ENOENT", action: "continue_without_redirect" }]);
+    assert.equal((await f.docker.readState()).counts.stop, 1);
+    const completed = await readVerifiedCompletedWeb2Upgrade({
+      policy: f.successorPolicy, bootstrap: f.gen2Bootstrap, trust: f.trust,
+    });
+    assert.equal(completed?.upgradePlan.generation, 2);
+  });
 }
 
 test("operator CLI reconciles interrupted upgrades, completion-tail file-write boundaries, and durable rollback across failures", async (t) => {
@@ -3789,6 +3880,333 @@ test("S4 partial rollback requires rollback completion before forward retry", as
 
 });
 
+/** Generation two is signed for an updated Docker client. The old one is still installed. */
+async function rotatedInstallation(t: TestContext) {
+  const updatedFrom = (installed: Buffer) => Buffer.concat([installed, Buffer.from("// security update\n")]);
+  const f = await createDisposableInstallationFixture(t, { rotatedDocker: (installed) => hash(updatedFrom(installed)) });
+  const program = f.docker.docker, installed = await readFile(program), updated = updatedFrom(installed);
+  const { dockerBinaryTransition, ...bare } = f.successorPolicy.body.target;
+  assert(dockerBinaryTransition);
+  return {
+    f, program, installed, updated, dockerBinaryTransition, bare,
+    unreviewed: Buffer.concat([updated, Buffer.from("// not reviewed\n")]),
+    journalPath: join(f.dirs.plan, "web2-upgrade-journal.json"),
+    /** Every command that changes Docker, each container, and the signed control files. */
+    evidence: async () => {
+      const { counts, containers } = await f.docker.readState();
+      return { counts, containers, plan: await hashTree(f.dirs.plan), admission: await hashTree(f.dirs.admission),
+        maintenance: await hashTree(f.dirs.maintenance) };
+    },
+  };
+}
+
+test("a reviewed Docker client replaces the installed one, and only the signed bytes ever run", async (t) => {
+  const { f, program, installed, updated, unreviewed, dockerBinaryTransition, bare, journalPath } = await rotatedInstallation(t);
+  const refused = async (label: string, expectedErrorId: string, config = f.cliConfigPath) => {
+    const before = await f.docker.readState();
+    await assertCliRefusal({ label, result: await runOperatorCli(config, "upgrade"),
+      expectedErrorId, journalPath, expectedJournalPhase: null });
+    const after = await f.docker.readState();
+    assert.deepEqual([after.counts, after.containers], [before.counts, before.containers], label);
+  };
+
+  // The old client, and any third one, are refused before anything stops.
+  await refused("old client", "web2_upgrade_docker_binary_not_rotated");
+  await writeFile(program, unreviewed);
+  await refused("unreviewed client", "web2_upgrade_docker_binary_not_rotated");
+  await writeFile(program, updated);
+
+  // A valid issuer signature does not replace the transition, or widen it.
+  for (const [target, code] of [
+    [bare, "web2_docker_binary_changed_without_transition"],
+    [{ ...bare, dockerBinaryTransition: { ...dockerBinaryTransition, priorSha256: "0".repeat(64) } },
+      "web2_docker_binary_transition_invalid"],
+    [{ ...bare, dockerBinaryTransition: { ...dockerBinaryTransition, releaseArtifactDigest: "0x" + "0".repeat(64) } },
+      "web2_docker_binary_transition_invalid"],
+    [{ ...bare, dockerBinaryTransition, cwd: f.dirs.plan }, "web2_docker_binary_transition_invalid"],
+  ] as const) {
+    const successorPolicy = signRecord({ ...f.successorPolicy.body, target }, f.trust, f.signingKey);
+    await refused(code, code, await f.writeCliConfig({ successorPolicy }, join(f.root, "tampered.json")));
+  }
+
+  // The update restarted the Docker daemon, which ended generation one. Its own
+  // service refuses the new client, so the upgrade starts it for the baseline.
+  await execFileAsync(program, ["container", "stop", f.gen1ContainerId]);
+  const state = await f.docker.readState(), before = state.counts;
+  await f.docker.writeState({ ...state, injectLostReply: "create" });
+  await assertInjectedDockerFailureReached({
+    label: "rotated create", result: await runOperatorCli(f.cliConfigPath, "upgrade"), docker: f.docker,
+    injectedField: "injectLostReply", journalPath, expectedJournalPhase: "creating",
+  });
+  assert.equal((await f.docker.readState()).counts.start, before.start + 1);
+
+  // Rollback needs the old client. Its refusal leaves the journal as it was.
+  const journal = await readFile(journalPath, "utf8");
+  await assertCliRefusal({ label: "rollback with the new client", result: await runOperatorCli(f.cliConfigPath, "rollback"),
+    expectedErrorId: "web2_upgrade_rollback_prior_docker_binary_required", journalPath, expectedJournalPhase: "creating" });
+  assert.equal(await readFile(journalPath, "utf8"), journal);
+  await writeFile(program, installed);
+  const back = await runOperatorCli(f.cliConfigPath, "rollback");
+  assert.equal(back.exitCode, 0, back.stderr);
+  const restored = (await f.docker.readState()).containers;
+  assert.deepEqual(restored.map((c) => [c.Name, c.State.Running]), [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
+
+  // With the reviewed client back in place the same signed operation completes.
+  await writeFile(program, updated);
+  const done = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(done.exitCode, 0, done.stderr);
+  const receipt = await readPrivateJSON<CompletedWeb2UpgradeReceipt>(join(f.dirs.plan, "web2-upgrade-completed.json"));
+  assert.equal(receipt.targetDigest, web2TargetDigest(f.successorPolicy.body.target, f.ingress, f.dirs.runtime));
+  assert.deepEqual((await f.docker.readState()).containers.map((c) => c.State.Running), [true]);
+});
+
+test("restore needs the old Docker client and its abort needs the new one", async (t) => {
+  const { f, program, installed, updated, unreviewed, bare, journalPath, evidence } = await rotatedInstallation(t);
+  const restoreJournalPath = join(f.dirs.plan, "web2-restore-journal.json");
+  type Action = Parameters<typeof runOperatorCli>[1];
+  const refused = async (label: string, action: Action, client: Buffer, expectedErrorId: string, config = f.cliConfigPath) => {
+    await writeFile(program, client);
+    const before = await evidence();
+    await assertCliRefusal({ label, result: await runOperatorCli(config, action), expectedErrorId, journalPath, expectedJournalPhase: null });
+    assert.deepEqual(await evidence(), before, label);
+  };
+  const running = async () => (await f.docker.readState()).containers.map((c) => [c.Name, c.State.Running]);
+  const generation = (policy: typeof f.priorPolicy, up: boolean) => [["/" + policy.body.target.containers[0]!.name, up]];
+  await writeFile(program, updated);
+  const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+
+  // The new generation keeps serving under its own client while restore refuses.
+  await refused("restore, current client", "restore-backup", updated, "web2_restore_prior_docker_binary_required");
+  await refused("restore, unreviewed client", "restore-backup", unreviewed, "web2_restore_prior_docker_binary_required");
+  await refused("abort, old client", "abort-restore-pre-swap", installed, "web2_restore_abort_successor_docker_binary_required");
+  // The right client does not excuse a signed policy without the transition.
+  const unexplained = await f.writeCliConfig({
+    successorPolicy: signRecord({ ...f.successorPolicy.body, target: bare }, f.trust, f.signingKey),
+  }, join(f.root, "unexplained.json"));
+  for (const [action, client] of [["restore-backup", installed], ["abort-restore-pre-swap", updated]] as const)
+    await refused(action + " without the transition", action, client, "web2_docker_binary_changed_without_transition", unexplained);
+  assert.deepEqual(await running(), generation(f.successorPolicy, true));
+
+  // Interrupt a real restore at its stop. A lost reply would not do: restore
+  // goes on when the container did stop. So Docker refuses, and the new
+  // generation then ends by itself.
+  await writeFile(program, installed);
+  await f.docker.writeState({ ...await f.docker.readState(), injectRefusalNoEffect: "stop" });
+  await assertInjectedDockerFailureReached({
+    label: "restore stop", result: await runOperatorCli(f.cliConfigPath, "restore-backup"), docker: f.docker,
+    injectedField: "injectRefusalNoEffect", journalPath, expectedJournalPhase: null,
+  });
+  assert.equal((await readPrivateJSON<{ phase: string }>(restoreJournalPath)).phase, "stopping_successor");
+  await execFileAsync(program, ["container", "stop", (await f.docker.readState()).containers[0]!.Id]);
+  await refused("interrupted restore, new client", "restore-backup", updated, "web2_restore_prior_docker_binary_required");
+  for (const client of [installed, unreviewed])
+    await refused("interrupted abort", "abort-restore-pre-swap", client, "web2_restore_abort_successor_docker_binary_required");
+  assert.deepEqual(await running(), generation(f.successorPolicy, false));
+
+  // Each command completes with its own client, from the same records.
+  await writeFile(program, updated);
+  const aborted = await runOperatorCli(f.cliConfigPath, "abort-restore-pre-swap");
+  assert.equal(aborted.exitCode, 0, aborted.stderr);
+  assert.deepEqual(await running(), generation(f.successorPolicy, true));
+  await assert.rejects(lstat(restoreJournalPath), { code: "ENOENT" });
+  await waitForUpstreamReady(f.upstreamPort, f.upstreamCa, f.upstreamServerName, f.originHost, 60_000);
+  await writeFile(program, installed);
+  const restored = await runOperatorCli(f.cliConfigPath, "restore-backup");
+  assert.equal(restored.exitCode, 0, restored.stderr);
+  assert.deepEqual(await running(), generation(f.priorPolicy, true));
+});
+
+test("an upgrade that is never ready says whether its container ended, is still starting or answered wrongly", async (t) => {
+  const f = await createDisposableInstallationFixture(t);
+  const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+  const receiptPath = join(f.dirs.readiness, "web2-initialize-receipt.json");
+  const { containerScript } = await f.docker.readState();
+  const program = async (name: string, source: string) => {
+    const path = join(f.root, name);
+    await writeFile(path, source, { mode: 0o600 });
+    await f.docker.writeState({ ...await f.docker.readState(), containerScript: path });
+  };
+  const refused = async (label: string, expectedErrorId: string, state: RegExp, timeoutMs = 1_500) => {
+    const config = await f.writeCliConfig({ readback: { expectedPostId: f.postId, timeoutMs } },
+      join(f.root, "never-ready-" + timeoutMs + ".json"));
+    const result = await runOperatorCli(config, "upgrade");
+    await assertCliRefusal({ label, result, expectedErrorId, journalPath, expectedJournalPhase: "starting" });
+    assert.match(result.stderr, state, label);
+  };
+
+  // It has to outlive the start itself, which refuses a container that ends at
+  // once with required_service_not_running, and then end inside the wait.
+  await program("ends.mjs", "setTimeout(() => process.exit(7), 8_000);\n");
+  await refused("ended", "web2_upgrade_container_stopped", /containers: '\S+ exited, exit code 1'/, 15_000);
+  // The next attempt starts it again. Generation 1 left its own receipt or none.
+  await program("waits.mjs", "setInterval(() => {}, 1_000);\n");
+  await refused("starting", "web2_upgrade_initialize_receipt_missing", /containers: '\S+ running'/);
+  await writeFile(receiptPath, JSON.stringify({ generation: 2 }), { mode: 0o600 });
+  await refused("wrong receipt", "web2_upgrade_initialize_receipt_mismatch", /containers: '\S+ running'/);
+
+  // Nothing was lost: with the real program the same upgrade finishes.
+  await rm(receiptPath);
+  const waiting = (await f.docker.readState()).containers[0]!;
+  await execFileAsync(f.docker.docker, ["container", "stop", waiting.Id]);
+  await f.docker.writeState({ ...await f.docker.readState(), containerScript });
+  const done = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(done.exitCode, 0, done.stderr);
+});
+
+test("a stopped predecessor starts only under a signed Docker change, after the journal records it", async (t) => {
+  const { f, program, installed, updated, unreviewed, bare, dockerBinaryTransition, journalPath, evidence } = await rotatedInstallation(t);
+  await execFileAsync(program, ["container", "stop", f.gen1ContainerId]);
+  const stopped = await evidence();
+  const readback = { expectedPostId: f.postId, timeoutMs: 5_000 };
+
+  // The signed change does not start it with the old client, and there is
+  // nothing to roll back with either one.
+  await assertCliRefusal({ label: "old client", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    expectedErrorId: "web2_upgrade_docker_binary_not_rotated", journalPath, expectedJournalPhase: null });
+  for (const client of [updated, installed]) {
+    await writeFile(program, client);
+    await assertCliRefusal({ label: "rollback", result: await runOperatorCli(f.cliConfigPath, "rollback"),
+      expectedErrorId: "web2_upgrade_journal_missing", journalPath, expectedJournalPhase: null });
+  }
+  assert.deepEqual(await evidence(), stopped);
+
+  // An ordinary upgrade leaves a stopped predecessor to its own service.
+  const target = { ...bare, dockerSha256: dockerBinaryTransition.priorSha256 };
+  const { artifactDigest, sourceDigest } = f.gen2Bootstrap.body;
+  const ordinary = await f.writeCliConfig({
+    readback, successorPolicy: signRecord({ ...f.successorPolicy.body, target }, f.trust, f.signingKey),
+    controllerApproval: await f.signControllerApproval(2, artifactDigest as Hex, sourceDigest as Hex,
+      web2TargetDigest(target, f.ingress, f.dirs.runtime)),
+  }, join(f.root, "ordinary.json"));
+  const unavailable = /^(ECONNREFUSED|web2_upgrade_baseline_capture_failed)$/;
+  await assertCliRefusal({ label: "no transition", result: await runOperatorCli(ordinary, "upgrade"),
+    expectedErrorId: unavailable, journalPath, expectedJournalPhase: null });
+  assert.deepEqual(await evidence(), stopped);
+  // Without a signed change, the command check refuses the other client.
+  await writeFile(program, updated);
+  const swapped = await runOperatorCli(ordinary, "upgrade");
+  assert.notEqual(swapped.exitCode, 0);
+  for (const digest of [hash(updated), dockerBinaryTransition.priorSha256]) assert(swapped.stderr.includes(digest), swapped.stderr);
+  assert.deepEqual(await evidence(), stopped);
+
+  // A signed change starts the existing container. It never creates one.
+  await writeFile(program, updated);
+  const state = await f.docker.readState();
+  await f.docker.writeState({ ...state, containers: [] });
+  await assertCliRefusal({ label: "missing predecessor",
+    result: await runOperatorCli(await f.writeCliConfig({ readback }, join(f.root, "missing.json")), "upgrade"),
+    expectedErrorId: unavailable, journalPath, expectedJournalPhase: null });
+  assert.deepEqual((await f.docker.readState()).containers, []);
+
+  // Another operation's guard forbids the start. The refusal leaves the guard
+  // as it is and writes no journal, whose rollback would remove it.
+  await f.docker.writeState(state);
+  const guardPath = join(f.dirs.maintenance, "maintenance-guard.json");
+  const guard = JSON.stringify({ schema: "pirate.maintenance-guard/1", installationId: f.installationId,
+    operationId: "unrelated-operation" }) + "\n";
+  await writeFile(guardPath, guard, { mode: 0o600, flag: "wx" });
+  const guarded = await evidence();
+  await assertCliRefusal({ label: "unrelated guard", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    expectedErrorId: "deployment_in_maintenance_reconcile_original_operation", journalPath, expectedJournalPhase: null });
+  assert.deepEqual(await evidence(), guarded);
+  assert.equal(await readFile(guardPath, "utf8"), guard);
+  await rm(guardPath);
+
+  // The start fails here, and the journal is already on disk.
+  await f.docker.writeState({ ...state, injectStartFailure: true });
+  await assertInjectedDockerFailureReached({
+    label: "failed start", result: await runOperatorCli(f.cliConfigPath, "upgrade"), docker: f.docker,
+    injectedField: "injectStartFailure", journalPath, expectedJournalPhase: "starting_predecessor",
+  });
+  assert.deepEqual((await evidence()).containers, stopped.containers);
+  await assert.rejects(assertNoInProgressWeb2Upgrade(f.dirs.plan), /web2_upgrade_in_progress_control_service_refused/);
+
+  const starts = async () => (await f.docker.readState()).counts.start - stopped.counts.start;
+  const refused = async (phase: Web2UpgradeJournal["phase"], action: "upgrade" | "rollback", client: Buffer, expectedErrorId: string) => {
+    await writeFile(program, client);
+    const before = await evidence();
+    await assertCliRefusal({ label: action + " at " + phase, result: await runOperatorCli(f.cliConfigPath, action),
+      expectedErrorId, journalPath, expectedJournalPhase: phase });
+    assert.deepEqual(await evidence(), before);
+  };
+  // Neither command accepts a client that its signed policy does not name.
+  const refuseSwaps = async (phase: Web2UpgradeJournal["phase"]) => {
+    for (const client of [installed, unreviewed]) await refused(phase, "upgrade", client, "web2_upgrade_docker_binary_not_rotated");
+    for (const client of [updated, unreviewed]) await refused(phase, "rollback", client, "web2_upgrade_rollback_prior_docker_binary_required");
+  };
+  // Rollback with the old client restores the same, untouched container.
+  const rollBack = async () => {
+    await writeFile(program, installed);
+    const back = await runOperatorCli(f.cliConfigPath, "rollback");
+    assert.equal(back.exitCode, 0, back.stderr);
+    await assert.rejects(lstat(journalPath), { code: "ENOENT" });
+    const { containers, counts } = await f.docker.readState();
+    assert.deepEqual(containers.map((c) => [c.Id, c.State.Running]), [[f.gen1ContainerId, true]]);
+    assert.deepEqual([counts.create, counts.rm], [stopped.counts.create, stopped.counts.rm]);
+    await waitForUpstreamReady(f.upstreamPort, f.upstreamCa, f.upstreamServerName, f.originHost, 60_000);
+  };
+  await refuseSwaps("starting_predecessor");
+  assert.equal(await starts(), 0);
+  await rollBack();
+  assert.equal(await starts(), 1);
+
+  // Again, from an update that stopped it to just before the cutover.
+  await execFileAsync(program, ["container", "stop", f.gen1ContainerId]);
+  await writeFile(program, updated);
+  await f.docker.writeState({ ...await f.docker.readState(), injectStartFailure: true });
+  await assertInjectedDockerFailureReached({
+    label: "second failed start", result: await runOperatorCli(f.cliConfigPath, "upgrade"), docker: f.docker,
+    injectedField: "injectStartFailure", journalPath, expectedJournalPhase: "starting_predecessor",
+  });
+  await f.docker.writeState({ ...await f.docker.readState(), injectLostReply: "stop" });
+  await assertInjectedDockerFailureReached({
+    label: "retry", result: await runOperatorCli(f.cliConfigPath, "upgrade"), docker: f.docker,
+    injectedField: "injectLostReply", journalPath, expectedJournalPhase: "stopping",
+  });
+  assert.equal(await starts(), 2);
+  await refuseSwaps("stopping");
+  await rollBack();
+  assert.equal(await starts(), 3);
+});
+
+test("rollback refuses a started successor whichever Docker client is installed", async (t) => {
+  const { f, program, installed, updated, unreviewed, journalPath, evidence } = await rotatedInstallation(t);
+  await writeFile(program, updated);
+  await f.docker.writeState({ ...await f.docker.readState(), injectLostReply: "create" });
+  await assertInjectedDockerFailureReached({
+    label: "create", result: await runOperatorCli(f.cliConfigPath, "upgrade"), docker: f.docker,
+    injectedField: "injectLostReply", journalPath, expectedJournalPhase: "creating",
+  });
+  // The signed client starts the signed runtime, outside the upgrade.
+  const id = (await f.docker.readState()).containers[0]!.Id;
+  await execFileAsync(program, ["container", "start", id]);
+  await waitForUpstreamReady(f.upstreamPort, f.upstreamCa, f.upstreamServerName, f.originHost, 60_000);
+  const refused = async (label: string, client: Buffer, expectedErrorId: string) => {
+    await writeFile(program, client);
+    const before = await evidence();
+    await assertCliRefusal({ label, result: await runOperatorCli(f.cliConfigPath, "rollback"),
+      expectedErrorId, journalPath, expectedJournalPhase: "creating" });
+    assert.deepEqual(await evidence(), before, label);
+  };
+  for (const client of [updated, installed])
+    await refused("initialized successor", client, "web2_upgrade_rollback_past_start_boundary");
+
+  // Without the receipt, the container itself still shows that it started.
+  await rm(join(f.dirs.readiness, "web2-initialize-receipt.json"));
+  for (const client of [updated, unreviewed])
+    await refused("wrong client", client, "web2_upgrade_rollback_prior_docker_binary_required");
+  await refused("running successor", installed, "web2_upgrade_rollback_successor_already_started");
+  assert.deepEqual((await f.docker.readState()).containers.map((c) => [c.Id, c.State.Running]), [[id, true]]);
+
+  // Forward recovery is still open with the signed client.
+  await writeFile(program, updated);
+  await execFileAsync(program, ["container", "stop", id]);
+  const done = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(done.exitCode, 0, done.stderr);
+  assert.deepEqual((await f.docker.readState()).containers.map((c) => [c.Id, c.State.Running]), [[id, true]]);
+});
+
 test("S4 a start racing rollback prevents removal but allows forward recovery", async (t) => {
   // Part E: S4 racing start BETWEEN pre-write read-only inspect and removeUnstartedOrStoppedForRollback!
   // Rollback sees Status="created" on pre-write inspect, writes rolling_back(rollbackEffectsApplied=false),
@@ -5736,6 +6154,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
       },
       Mounts: [
         {
+          Type: "bind",
           Source: f.dirs.database,
           Destination: "/var/lib/pirate/database",
           RW: true,

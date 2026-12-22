@@ -161,8 +161,10 @@ export async function serveCommunity(
     getDanceCapability?: () => Record<string, unknown> | null | undefined;
     /** Optional override for GET /api/capabilities HTTP status/body. */
     capabilitiesUnavailable?: () => boolean;
-    /** Optional handler for POST /api/dance/songs/:postId. */
-    onDanceSongBootstrap?: (input: {
+    /** Songs that do not offer Dance, as GET /api/capabilities reports them. */
+    getDanceSongs?: () => { off: string[]; unsupported: string[] } | undefined;
+    /** Optional handler for POST /api/dance/songs/:postId/switch. */
+    onDanceSongSwitch?: (input: {
       postId: string;
       csrfToken: string | undefined;
       body: string | null;
@@ -364,7 +366,8 @@ export async function serveCommunity(
     if (path === "/api/capabilities") {
       if (options.capabilitiesUnavailable?.())
         return json({ error: "capabilities_unavailable" }, 503);
-      const dance = options.getDanceCapability?.();
+      const dance = options.getDanceCapability?.(),
+        danceSongs = options.getDanceSongs?.();
       return json({
         schema: "pirate.community-capabilities/1",
         signIn: true,
@@ -375,6 +378,7 @@ export async function serveCommunity(
         rewards: !!options.rewards,
         study: false,
         ...(dance ? { dance } : {}),
+        ...(danceSongs ? { danceSongs } : {}),
         ...(options.membership === undefined ? {} : {membership: options.membership}),
       });
     }
@@ -508,9 +512,9 @@ export async function serveCommunity(
       !authenticated
     )
       return json({ error: "session_required" }, 401);
-    const danceSongMatch = /^\/api\/dance\/songs\/(0x[0-9a-f]{64})$/.exec(path);
-    if (danceSongMatch && options.onDanceSongBootstrap) {
-      const result = await options.onDanceSongBootstrap({
+    const danceSongMatch = /^\/api\/dance\/songs\/(0x[0-9a-f]{64})\/switch$/.exec(path);
+    if (danceSongMatch && options.onDanceSongSwitch) {
+      const result = await options.onDanceSongSwitch({
         postId: danceSongMatch[1]!,
         csrfToken: request.headers()["x-csrf-token"],
         body: request.postData(),

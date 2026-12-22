@@ -12,6 +12,7 @@ import { address } from "./manifest-core.ts";
 import { directoryV3Abi } from "./web2-directory.ts";
 import {
   safeView,
+  setupView,
   assertFreshBlock,
   wei,
   type Enrollment,
@@ -28,6 +29,7 @@ import {
   getOperation,
   persistSigned,
   reserveOperation,
+  reviseRegistration,
   settleOperation,
   requireActive,
   type HostedOperation,
@@ -49,6 +51,9 @@ export interface HostedSigner {
   address: Address;
   /** Signing only. Must not broadcast, allocate a nonce, or adjust any field. */
   signTransaction(transaction: HostedUnsignedTransaction): Promise<Hex>;
+  /** Rejects when signTransaction would refuse for want of a usable key. A
+   * signer whose key can be absent must provide it. It never signs. */
+  assertCanSign?(): Promise<void>;
 }
 export interface HostedRuntime {
   readonly schemaContext?: HostedSchemaContext;
@@ -213,22 +218,34 @@ function extraFee(raw: unknown, p: HostedPolicy): bigint {
   );
   return fee;
 }
+/** An inclusion saved before safe may move only when its own block is gone.
+ * A height the endpoint cannot answer proves nothing and stops here. */
+async function inclusionReplaced(client: HostedRuntime["client"], saved: string) {
+  const { blockNumber, blockHash } = JSON.parse(saved) as { blockNumber: string; blockHash: Hex };
+  return (await client.getBlock({ blockNumber: BigInt(blockNumber) })).hash !== blockHash;
+}
 export async function reconcileHostedOperation(
   r: HostedRuntime,
   e: Enrollment,
   input: HostedOperation,
+  purpose: "settle" | "setup" = "settle",
 ) {
   if (input.state === "planned" || input.state === "signed") return input;
   const op = await authenticateOriginal(input),
     tx = unsignedOperation(op);
-  const safe = await safeView(r.client, r.policy, r.now);
+  // The registrar submits a zero-value call. Inclusion can unblock setup,
+  // but cannot settle its gas budget or unlock a transfer.
+  const setup = purpose === "setup" && op.kind === "registration" && tx.value === 0n;
+  const head = await (setup ? setupView : safeView)(r.client, r.policy, r.now);
   let receipt;
   try {
     receipt = await r.client.getTransactionReceipt({ hash: op.tx_hash! });
   } catch (error) {
     if (error instanceof TransactionReceiptNotFoundError) {
-      insist(op.state === "dispatched", "settled_receipt_unavailable", 503);
-      return op;
+      insist(op.state === "dispatched" && (op.receipt === null || await inclusionReplaced(r.client, op.receipt)),
+        "settled_receipt_unavailable", 503);
+      if (op.receipt !== null) await reviseRegistration(r.db, op, null);
+      return { ...op, receipt: null } satisfies HostedOperation;
     }
     throw error;
   }
@@ -241,14 +258,31 @@ export async function reconcileHostedOperation(
   );
   const block = await r.client.getBlock({ blockNumber: receipt.blockNumber });
   insist(block.hash === receipt.blockHash, "hosted_chain_reorganized", 503);
-  if (receipt.blockNumber > safe.number) return op;
+  // Endpoints can answer from different heads. A registration already seen in
+  // a block that this head has not reached is waiting, not replaced. The saved
+  // inclusion stays unless its own block is gone.
+  const notReached = async () => {
+    insist(op.state === "dispatched", "hosted_chain_reorganized", 503);
+    if (!setup || op.receipt === null) return op;
+    if ((JSON.parse(op.receipt) as { blockHash: Hex }).blockHash !== receipt.blockHash) {
+      insist(await inclusionReplaced(r.client, op.receipt), "hosted_chain_reorganized", 503);
+      await reviseRegistration(r.db, op, null);
+    }
+    return { ...op, receipt: null } satisfies HostedOperation;
+  };
+  if (receipt.blockNumber > head.number) return notReached();
   if (op.kind === "registration") {
     const bound = await bindWeb2RegistrationTransaction(e.plan, op.raw!, tx);
-    const observed = await observeWeb2Registration(r.client, bound);
-    if (observed.status === "pending") return op;
+    const observed = await observeWeb2Registration(r.client, bound, setup ? "latest" : "safe");
+    if (observed.status === "pending") return notReached();
     insist(
-      observed.status ===
-        (receipt.status === "success" ? "consumed" : "reverted"),
+      observed.receipt.blockHash === receipt.blockHash &&
+        observed.receipt.blockNumber === receipt.blockNumber &&
+        observed.receipt.transactionIndex === receipt.transactionIndex &&
+        observed.receipt.gasUsed === receipt.gasUsed &&
+        observed.receipt.effectiveGasPrice === receipt.effectiveGasPrice &&
+        observed.receipt.status === receipt.status &&
+        observed.status === (receipt.status === "success" ? "consumed" : "reverted"),
       "registration_receipt_disagrees",
       503,
     );
@@ -265,7 +299,12 @@ export async function reconcileHostedOperation(
   insist(
     raw &&
       raw.blockHash === receipt.blockHash &&
-      raw.transactionHash === op.tx_hash,
+      raw.transactionHash === op.tx_hash &&
+      raw.blockNumber === "0x" + receipt.blockNumber.toString(16) &&
+      raw.transactionIndex === "0x" + receipt.transactionIndex.toString(16) &&
+      raw.gasUsed === "0x" + receipt.gasUsed.toString(16) &&
+      raw.effectiveGasPrice === "0x" + receipt.effectiveGasPrice.toString(16) &&
+      raw.status === (receipt.status === "success" ? "0x1" : "0x0"),
     "receipt_changed",
     503,
   );
@@ -274,35 +313,54 @@ export async function reconcileHostedOperation(
       receipt.gasUsed * receipt.effectiveGasPrice +
       fee +
       (receipt.status === "success" ? tx.value : 0n);
-  const [again, confirmation] = await Promise.all([
+  const outcome = receipt.status === "success" ? "consumed" : "reverted";
+  const evidence = {
+    transactionHash: op.tx_hash,
+    blockNumber: String(receipt.blockNumber),
+    blockHash: receipt.blockHash,
+    gasUsed: String(receipt.gasUsed),
+    effectiveGasPrice: String(receipt.effectiveGasPrice),
+    extraFee: String(fee),
+    principal: receipt.status === "success" ? String(tx.value) : "0",
+    cost: String(cost),
+    chargedBoundWei: op.reservation,
+  };
+  const body = canonical(evidence);
+  insist(cost <= wei(op.reservation), "receipt_exceeds_reserved_budget", 503);
+  // Before safe the saved receipt is provisional. The same transaction may
+  // have moved to another block. A settled receipt never changes.
+  insist(op.receipt === null || op.receipt === body ||
+    op.state === "dispatched" && await inclusionReplaced(r.client, op.receipt), "hosted_settlement_conflict", 503);
+  // If the safe tag is old or unavailable, only setup can advance. A later
+  // status read performs the full settlement against the same receipt.
+  const safe = setup ? await safeView(r.client, r.policy, r.now).catch(() => null) : head;
+  const settle = safe !== null && safe.number >= receipt.blockNumber;
+  const [again, confirmation, settled] = await Promise.all([
     r.client.getBlock({ blockNumber: receipt.blockNumber }),
-    r.client.getBlock({ blockNumber: safe.number }),
+    r.client.getBlock({ blockNumber: head.number }),
+    setup && settle ? r.client.getBlock({ blockNumber: safe.number }) : null,
   ]);
   insist(
-    again.hash === receipt.blockHash && confirmation.hash === safe.hash,
+    again.hash === receipt.blockHash && confirmation.hash === head.hash &&
+      (!settled || settled.hash === safe?.hash),
     "hosted_chain_reorganized",
     503,
   );
-  await settleOperation(
-    r.db,
-    r.policy,
-    e,
-    op,
-    tx.to,
-    cost,
-    receipt.status === "success" ? "consumed" : "reverted",
-    {
-      transactionHash: op.tx_hash,
-      blockNumber: String(receipt.blockNumber),
-      blockHash: receipt.blockHash,
-      gasUsed: String(receipt.gasUsed),
-      effectiveGasPrice: String(receipt.effectiveGasPrice),
-      extraFee: String(fee),
-      principal: receipt.status === "success" ? String(tx.value) : "0",
-      cost: String(cost),
-      chargedBoundWei: op.reservation,
-    },
-  );
+  assertFreshBlock(head, r.policy, r.now());
+  if (setup && !settle) {
+    if (op.receipt !== body) await reviseRegistration(r.db, op, body);
+    // This result describes the Directory action. The stored operation is
+    // still dispatched. Funding reads that stored operation in settle mode.
+    // Only the response carries the pending flag. The persisted receipt
+    // stays byte-identical to the one that must settle at safe. Without
+    // funding, the flag is the only sign that a later read is still needed.
+    const visible = outcome === "consumed" || !e.allowanceId
+      ? canonical({ ...evidence, settlementPending: true }) : body;
+    return { ...op, state: outcome, receipt: visible } satisfies HostedOperation;
+  }
+  insist(safe, "hosted_safe_view_unavailable", 503);
+  assertFreshBlock(safe, r.policy, r.now());
+  await settleOperation(r.db, r.policy, e, op, tx.to, cost, outcome, evidence);
   return (await getOperation(r.db, op.id))!;
 }
 export async function executeHostedOperation(
@@ -340,7 +398,7 @@ export async function executeHostedOperation(
       op.state === "consumed" ||
       op.state === "reverted")
   ) {
-    op = await reconcileHostedOperation(r, e, op);
+    op = await reconcileHostedOperation(r, e, op, "setup");
     if (
       op.state !== "dispatched" ||
       op.attempts >= r.policy.maxBroadcastAttempts ||
@@ -357,8 +415,9 @@ export async function executeHostedOperation(
   }
   await requireActive(r.db, e, r.now());
   if (beforeEffect) await beforeEffect();
-  const safe = await safeView(r.client, r.policy, r.now);
-  // A real safe-state simulation occurs before reserving or signing. It is not
+  const view = kind === "registration" ? setupView : safeView;
+  const safe = await view(r.client, r.policy, r.now);
+  // A pinned state simulation occurs before reserving or signing. It is not
   // an inclusion guarantee; later reverts are still charged from their receipt.
   await r.client.call({
     account: sender,
@@ -374,6 +433,10 @@ export async function executeHostedOperation(
     503,
   );
   if (!op) {
+    // A request that arrives before the signer is armed must leave no
+    // reservation and no planned operation. Either would change the ledger
+    // that arming compares with its review.
+    await signer.assertCanSign?.();
     // Cap refusal must not allocate a nonce. This reservation is replay-safe;
     // a crash before allocation holds it conservatively for this original ID.
     const provisional: HostedOperation = {
@@ -431,7 +494,7 @@ export async function executeHostedOperation(
     op = await persistSigned(r.db, op, raw, keccak256(raw));
   }
   op = await authenticateOriginal(op);
-  const dispatchSafe = await safeView(r.client, r.policy, r.now);
+  const dispatchSafe = await view(r.client, r.policy, r.now);
   await r.client.call({
     account: sender,
     to: spec.to,
@@ -480,5 +543,5 @@ export async function executeHostedOperation(
       return (await getOperation(r.db, op.id))!;
     }
   }
-  return reconcileHostedOperation(r, e, (await getOperation(r.db, op.id))!);
+  return reconcileHostedOperation(r, e, (await getOperation(r.db, op.id))!, "setup");
 }

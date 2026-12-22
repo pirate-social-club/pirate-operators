@@ -632,11 +632,14 @@ test("owner broadcasts through the local community service and the public feed l
 
     const requests: string[] = [];
     let replayOpenStartedAtMs: number | null = null, replayFirstFrameAtMs: number | null = null,
-      seek: { from: number; target: number; landed: number; duration: number } | null = null,
+      seek: { from: number; target: number; landed: number; duration: number; paused: boolean } | null = null,
       replayFailure: string | null = null;
     if (!verificationFailures.length) {
       try {
         const later = await guest.newPage();
+        await later.addInitScript(() => {
+          document.addEventListener("playing", () => { document.documentElement.dataset.replayPlaying = "true"; }, { capture: true, once: true });
+        });
         later.on("request", req => requests.push(new URL(req.url()).pathname));
         replayOpenStartedAtMs = Date.now();
         const replayObservationDeadlineAtMs = endClickAtMs + replayVerificationWindowMs;
@@ -653,6 +656,10 @@ test("owner broadcasts through the local community service and the public feed l
           const duration = (node as HTMLVideoElement).duration;
           return Number.isFinite(duration) ? duration : 0;
         }), { timeout: Number(process.env.PIRATE_LIVE_REPLAY_TIMEOUT_MS ?? 5_000) }).toBeGreaterThan(requestedLiveSeconds);
+        // The first frame can be painted before playback starts. Until "playing", the page's autoplay
+        // restarts a paused video, so a seek would be measured on a moving playhead.
+        await expect(later.locator("html")).toHaveAttribute("data-replay-playing", "true",
+          { timeout: Math.max(1, replayObservationDeadlineAtMs - Date.now()) });
         seek = await replay.evaluate(async (node: HTMLVideoElement) => {
           node.pause();
           const from = node.currentTime;
@@ -660,8 +667,9 @@ test("owner broadcasts through the local community service and the public feed l
           const seeked = new Promise<void>(resolve => node.addEventListener("seeked", () => resolve(), { once: true }));
           node.currentTime = target;
           await seeked;
-          return { from, target, landed: node.currentTime, duration: node.duration };
+          return { from, target, landed: node.currentTime, duration: node.duration, paused: node.paused };
         });
+        expect(seek.paused).toBe(true);
         expect(Math.abs(seek.from - seek.target)).toBeGreaterThan(1);
         expect(seek.landed).toBeCloseTo(seek.target, 1);
         await replay.evaluate((node: HTMLVideoElement) => node.play());

@@ -455,9 +455,16 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
   }
 });
 
+/** The slot that holds this payload. A chunk has a 32-byte id, a 65-byte signature and an 8-byte span first. */
+function slotOf(fixture: SwarmFixtureControls, payload: Buffer) {
+  const found = [...fixture.slots].find(([, chunk]) => chunk.subarray(105).equals(payload));
+  assert.ok(found, "no slot holds this payload");
+  return found;
+}
 interface SwarmFixtureControls {
   readonly port: number;
   readonly uploads: Map<string, Buffer>;
+  /** Applies to searches and to reads of one slot, as does stallNextFeedRead. */
   failFeedReads(count: number): void;
   staleNextFeedRead(mode: "missing" | "old"): void;
   failSlotReads(value: boolean): void;
@@ -467,6 +474,7 @@ interface SwarmFixtureControls {
   readonly requests: string[];
   readonly requestEvents: Array<Record<string, unknown>>;
   readonly feeds: Map<string, { payload: Buffer; index: number }>;
+  readonly slots: Map<string, Buffer>;
   setFailSoc(value: boolean): void;
   holdSoc(value: boolean): void;
   releaseHeldSoc(): void;
@@ -574,16 +582,7 @@ async function startSwarmFixture(
           } else send();
           return;
         }
-        if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
-          if (failSlots) {
-            response.writeHead(503).end();
-            return;
-          }
-          const data = socChunks.get(url.pathname.split("/")[2]!);
-          response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
-          return;
-        }
-        if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
+        if (request.method === "GET" && /^\/(feeds|chunks)\//.test(url.pathname)) {
           if (stallRead) {
             stallRead = false;
             const timer = setTimeout(() => response.writeHead(504).end(), 7_000);
@@ -595,6 +594,17 @@ async function startSwarmFixture(
             response.writeHead(503).end();
             return;
           }
+        }
+        if (request.method === "GET" && url.pathname.startsWith("/chunks/")) {
+          if (failSlots) {
+            response.writeHead(503).end();
+            return;
+          }
+          const data = socChunks.get(url.pathname.split("/")[2]!);
+          response.writeHead(data ? 200 : 404, { "content-type": "application/octet-stream" }).end(data);
+          return;
+        }
+        if (request.method === "GET" && url.pathname.startsWith("/feeds/")) {
           const latest = feeds.get(url.pathname.split("/")[2]!), stale = staleRead;
           staleRead = undefined;
           const feed = stale === "missing" ? undefined : stale === "old" && latest ? { ...latest, index: 0 } : latest;
@@ -621,6 +631,7 @@ async function startSwarmFixture(
     requests,
     requestEvents,
     feeds,
+    slots: socChunks,
     uploads,
     failFeedReads(count) { failedReads = count; },
     staleNextFeedRead(mode) { staleRead = mode; },
@@ -1658,9 +1669,14 @@ test("a viewer retries a stalled feed and verifies a long live playlist before i
     await harness.upload(broadcast, "live.m3u8", longer);
     await waitFor(() => [...fixture.feeds.values()].some((feed) =>
       feed.payload.includes("pirate.live-playlist-reference/1")), "no visible pointer");
+    // Until the write is confirmed, viewers keep the last confirmed playlist.
+    assert.equal(await (await harness.call(path))!.text(), original);
+    // A search can already find the new one. It matches the journal, so it is accepted.
+    fixture.failSlotReads(true);
     const pending = await harness.call(path);
+    fixture.failSlotReads(false);
     fixture.releaseHeldSoc();
-    await waitFor(async () => (await harness.call(path))?.status === 200, "no settled playlist");
+    await waitFor(async () => (await (await harness.call(path))!.text()) !== original, "no settled playlist");
     assert.deepEqual({ status: pending!.status, bounded: elapsed < 6_000 }, { status: 200, bounded: true });
     const playlist = await pending!.text();
     assert.equal((playlist.match(/#EXTINF:/g) ?? []).length, 2);
@@ -1673,7 +1689,7 @@ test("a viewer retries a stalled feed and verifies a long live playlist before i
   }
 });
 
-test("live viewers receive advancing playlist bytes when every feed lookup takes 5518 ms", { timeout: 45_000 }, async () => {
+for (const slots of ["readable", "unreadable"] as const) test(`live viewers receive advancing playlist bytes when every feed lookup takes 5518 ms, slots=${slots}`, { timeout: 45_000 }, async () => {
   let slow = false;
   const fixture = await startSwarmFixture(path => {
     if (!slow) return 0;
@@ -1700,18 +1716,23 @@ test("live viewers receive advancing playlist bytes when every feed lookup takes
       const { reference } = JSON.parse(last);
       const expected = fixture.uploads.get(reference)!;
       assert.equal((expected.toString().match(/#EXTINF:/g) ?? []).length, segment);
+      await waitFor(async () => (await harness.community.db.prepare(
+        "SELECT COUNT(*) AS n FROM live_swarm_publication_events WHERE broadcast_id=? AND kind='playlist' AND status='confirmed'",
+      ).bind(broadcast.id).first<{ n: number }>())?.n === segment, "playlist was not confirmed");
       if (segment === 1) await waitFor(async () => (await read())?.status === 200, "first post unavailable");
       const start = fixture.requests.length;
       slow = segment > 1;
+      fixture.failSlotReads(slots === "unreadable");
       const before = performance.now();
       const response = await read();
       const bytes = Buffer.from(await response!.arrayBuffer());
       const elapsed = performance.now() - before;
       slow = false;
+      fixture.failSlotReads(false);
       const gets = fixture.requests.slice(start).filter(row => row.startsWith("GET /feeds/"));
       assert.equal(response!.status, 200, JSON.stringify({segment, status: response!.status, lookups: gets.length, elapsed}));
-      assert.ok(elapsed < 8_100, "live playlist exceeded viewer budget");
-      assert.ok(gets.length >= 1 && gets.length <= 2);
+      assert.ok(elapsed < (slots === "readable" ? 2_000 : 8_100), "live playlist exceeded viewer budget");
+      assert.equal(gets.length, slots === "readable" ? 0 : 1);
       assert.deepEqual(bytes, expected);
       if (segment === 3) {
         fixture.uploads.set(reference, Buffer.concat([expected, Buffer.from("\n")]));
@@ -1725,12 +1746,11 @@ test("live viewers receive advancing playlist bytes when every feed lookup takes
   }
 });
 
-test("a sealed playlist survives cumulative gateway latency and still rejects a stale live update", { timeout: 90_000 }, async () => {
+test("a sealed playlist survives cumulative gateway latency, ignores a stale latest entry and rejects a wrong or missing slot", { timeout: 90_000 }, async () => {
   let slow = false;
   const fixture = await startSwarmFixture((path) => {
     if (!slow) return 0;
-    if (path.startsWith("/feeds/")) return 2_300;
-    if (path.startsWith("/chunks/")) return 600;
+    if (/^\/(feeds|chunks)\//.test(path)) return 2_300;
     return path.startsWith("/bzz/") ? 2_200 : 0;
   });
   const harness = await swarmServiceHarness(fixture);
@@ -1757,7 +1777,8 @@ test("a sealed playlist survives cumulative gateway latency and still rejects a 
     slow = false;
     const reads = fixture.requests.slice(start);
     assert.equal(replay!.status, 200, reads.join("\n"));
-    assert.ok(reads.some(row => row.startsWith("GET /feeds/")));
+    const [finalSlot, finalChunk] = slotOf(fixture, final.payload);
+    assert.ok(reads.includes(`GET /chunks/${finalSlot}`));
     assert.ok(reads.includes(`GET /bzz/${reference}/`));
     const text = await replay!.text();
     assert.equal(text, expected.toString());
@@ -1765,8 +1786,15 @@ test("a sealed playlist survives cumulative gateway latency and still rejects a 
     assert.equal(text.split("/bzz/").length - 1, 2);
 
     fixture.feeds.set(owner, prior);
+    assert.equal(await (await read())!.text(), text, "a stale latest entry does not matter");
+    fixture.slots.set(finalSlot, slotOf(fixture, prior.payload)[1]);
     assert.equal((await read())!.status, 503, "a signed pre-End version cannot serve as replay");
     fixture.feeds.set(owner, final);
+    fixture.slots.delete(finalSlot);
+    assert.equal((await read())!.status, 503, "a replay without its slot cannot come from a search");
+    assert.ok(!fixture.requests.slice(start).some(row => row.startsWith("GET /feeds/")));
+    fixture.slots.set(finalSlot, finalChunk);
+    assert.equal(await (await read())!.text(), text);
     fixture.uploads.set(reference, Buffer.from("#EXTM3U\n#EXT-X-ENDLIST\n"));
     assert.equal((await read())!.status, 503, "the verified digest must still cover fresh bytes");
     assert.ok(!fixture.requests.slice(start).some(row => row.startsWith("POST ")));
@@ -1777,12 +1805,12 @@ test("a sealed playlist survives cumulative gateway latency and still rejects a 
   }
 });
 
-test("sealed replay returns exact ENDLIST bytes after a 5518 ms feed and 692 ms playlist read", { timeout: 90_000 }, async () => {
+test("sealed replay returns exact ENDLIST bytes after a 5518 ms slot read and 692 ms playlist read", { timeout: 90_000 }, async () => {
   const delays = new Map<string, number>();
-  let immediateFeed: string | undefined;
+  let immediateSlot: string | undefined;
   const fixture = await startSwarmFixture(path => {
-    if (path === immediateFeed) {
-      immediateFeed = undefined;
+    if (path === immediateSlot) {
+      immediateSlot = undefined;
       return 0;
     }
     return delays.get(path) ?? 0;
@@ -1796,11 +1824,10 @@ test("sealed replay returns exact ENDLIST bytes after a 5518 ms feed and 692 ms 
     const live = '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:1,\nsegment-1.m4s\n#' + "x".repeat(3900) + "\n";
     await harness.upload(broadcast, "live.m3u8", live);
     await waitFor(async () => (await read())?.status === 200, "live pointer unavailable");
-    const feedPath = fixture.requests.find(row => row.startsWith("GET /feeds/"))?.slice(4);
-    assert.ok(feedPath);
     await harness.upload(broadcast, "live.m3u8", live + "#EXT-X-ENDLIST\n");
     assert.equal((await harness.end(broadcast))!.status, 200);
-    const final = fixture.feeds.get(feedPath.split("/")[2]!)!;
+    const final = [...fixture.feeds.values()][0]!;
+    const slotPath = `/chunks/${slotOf(fixture, final.payload)[0]}`;
     const pointer = JSON.parse(final.payload.toString());
     assert.equal(pointer.schema, "pirate.live-playlist-reference/1");
     const playlistPath = `/bzz/${pointer.reference}/`;
@@ -1809,7 +1836,7 @@ test("sealed replay returns exact ENDLIST bytes after a 5518 ms feed and 692 ms 
     assert.match(expected.toString(), /#EXT-X-ENDLIST\s*$/);
 
     // Delay every attempt only after sealing. A fast retry must not mask a timeout.
-    delays.set(feedPath, 5_518);
+    delays.set(slotPath, 5_518);
     delays.set(playlistPath, 692);
     const start = fixture.requests.length;
     const before = performance.now();
@@ -1819,13 +1846,13 @@ test("sealed replay returns exact ENDLIST bytes after a 5518 ms feed and 692 ms 
     const reads = fixture.requests.slice(start);
     assert.equal(replay!.status, 200, reads.join("\n"));
     assert.ok(elapsed <= 8_100, `sealed replay took ${elapsed} ms`);
-    assert.ok(reads.includes(`GET ${feedPath}`));
-    assert.ok(reads.indexOf(`GET ${playlistPath}`) > reads.indexOf(`GET ${feedPath}`));
+    assert.ok(reads.includes(`GET ${slotPath}`));
+    assert.ok(reads.indexOf(`GET ${playlistPath}`) > reads.indexOf(`GET ${slotPath}`));
     assert.deepEqual(bytes, expected);
 
     // Return an immediate 503, then apply the same delays to the retry and object.
     fixture.failFeedReads(1);
-    immediateFeed = feedPath;
+    immediateSlot = slotPath;
     const retryStart = fixture.requests.length;
     const retryBefore = performance.now();
     const retry = await read();
@@ -1834,8 +1861,8 @@ test("sealed replay returns exact ENDLIST bytes after a 5518 ms feed and 692 ms 
     const retryReads = fixture.requests.slice(retryStart);
     assert.equal(retry!.status, 200, retryReads.join("\n"));
     assert.ok(retryElapsed <= 8_100, `sealed replay with retry took ${retryElapsed} ms`);
-    assert.deepEqual(retryReads.filter(row => row.startsWith("GET /feeds/") || row.startsWith("GET /bzz/")),
-      [`GET ${feedPath}`, `GET ${feedPath}`, `GET ${playlistPath}`]);
+    assert.deepEqual(retryReads.filter(row => /^GET \/(feeds|chunks|bzz)\//.test(row)),
+      [`GET ${slotPath}`, `GET ${slotPath}`, `GET ${playlistPath}`]);
     assert.deepEqual(retryBytes, expected);
 
     delays.clear();
@@ -1854,7 +1881,7 @@ test("a sealed replay retry spends only the remaining viewer budget", { timeout:
   const fixture = await startSwarmFixture((path) => {
     if (!measured) return 0;
     // Let stallNextFeedRead consume the first four seconds without a fixture delay.
-    if (path.startsWith("/feeds/")) return ++feedReads === 1 ? 0 : 3_631;
+    if (/^\/(feeds|chunks)\//.test(path)) return ++feedReads === 1 ? 0 : 3_631;
     return path.startsWith("/bzz/") ? 739 : 0;
   });
   const harness = await swarmServiceHarness(fixture);

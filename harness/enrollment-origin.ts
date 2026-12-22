@@ -9,7 +9,7 @@ import { assertDeployment, policyHash } from "../packages/community/hosted-enrol
 import { preparePin } from "../packages/community/ipfs.ts";
 import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
-import { ledger, preflight, safeRegistration, type LedgerPorts } from "./enrollment-origin-ledger.ts";
+import { ledger, preflight, includedRegistration, safeRegistration, type LedgerPorts } from "./enrollment-origin-ledger.ts";
 
 export interface WorkerState { versionId: string; armed: boolean }
 export interface OriginPorts extends LedgerPorts {
@@ -62,12 +62,12 @@ type Binding = Awaited<ReturnType<typeof selection>>["binding"];
 type Pending = { nonce: number; requestHash: Hex };
 type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number; originalHash: Hex | null };
 type Safe = NonNullable<Awaited<ReturnType<typeof safeRegistration>>>;
-type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe };
+type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe; inclusionFile?: string };
 
 export async function runOrigin(directory: string, input: unknown, io: OriginPorts,
   action: string, reviewed?: string): Promise<Report> {
   await privateDirectory(directory);
-  insist(["plan","arm-service","observe","disarm"].includes(action) && (action === "plan") === (reviewed === undefined),
+  insist(["plan","arm-service","observe","observe-inclusion","disarm"].includes(action) && (action === "plan") === (reviewed === undefined),
     "origin_action_invalid");
   const selected = await selection(input, io), { binding } = selected;
   async function read<T>(name: string) {
@@ -126,6 +126,32 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
         registration.blockHash === safe.blockHash && registration.nonce === safe.nonce, "safe_registration_changed");
     } else await remember("registration", { review, ...safe });
     return { ...report(removed ? "closed" : "safe"), pending: state.pending, registration: safe };
+  }
+  if (action === "observe-inclusion") {
+    insist(!originalHash && started?.review === review && closing?.review === review &&
+      closed && !closed.armed && closed.versionId !== before.versionId, "verified_disarm_required");
+    const armed = await read<WorkerState>("armed");
+    insist(armed?.armed && armed.versionId !== closed.versionId && armed.versionId !== before.versionId,
+      "verified_disarm_required");
+    await check(closed);
+    const state = await ledger(io, selected);
+    const included = await includedRegistration(io, state, nonce);
+    if (pending) insist(canonical(pending) === canonical(state.pending), "planned_original_changed");
+    await check(closed);
+    await remember("pending", { review, ...state.pending });
+    await remember("original", { review, transactionHash: included.transactionHash });
+    // Every witness is kept. A later one may only follow a replaced block of
+    // the same transaction. The last file is the current witness.
+    const witness = { review, ...included, disarmedVersionId: closed.versionId };
+    let name = "inclusion";
+    for (let n = 2, saved = await read<typeof witness>(name); saved && canonical(saved) !== canonical(witness); n++) {
+      insist(canonical({ ...saved, blockNumber: "", blockHash: "" }) === canonical({ ...witness, blockNumber: "", blockHash: "" }) &&
+        (await io.client.getBlock({ blockNumber: BigInt(saved.blockNumber) })).hash !== saved.blockHash,
+        "origin_evidence_changed");
+      saved = await read<typeof witness>(name = "inclusion-" + n);
+    }
+    await remember(name, witness);
+    return { ...report("included"), pending: state.pending, inclusionFile: name + ".json" };
   }
   if (originalHash) {
     insist(action === "observe" && !started && !closing && !closed, "observe_original_only");

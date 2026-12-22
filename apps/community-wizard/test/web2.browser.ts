@@ -15,7 +15,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
   // The real native chain fixture consumes repository-owned compiled artifacts.
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const signingOrigin="https://signing.fixture.example";
-  const f = await hostedWizardFixture({ publishing: true, signingOrigin, preVerifyDns: false, scriptedInstallation: true, failFirstApply: true });
+  const f = await hostedWizardFixture({ holdRegistration: true, publishing: true, signingOrigin, preVerifyDns: false, scriptedInstallation: true, failFirstApply: true });
   try {
     await context.addCookies([
       { name: "wizard_fixture", value: "paired", url: f.origin },
@@ -102,13 +102,26 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(heading("Name your community")).toBeVisible();
     await layout("name");
     const steps = page.getByRole("navigation", { name: "Setup steps" });
-    for (const label of ["Name", "Addresses", "Storage", "Speech", "Approve"])
+    for (const label of ["Name", "Storage", "Addresses", "Speech", "Approve"])
       await expect(steps.getByText(label, { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByText("Enter a name.", { exact: true })).toBeVisible();
     await shot("name-empty");
     await page.getByLabel("Community name").fill("Harbor Lights");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+
+    // Storage comes first and has no way past it without an accepted key.
+    await expect(heading("Connect storage")).toBeVisible();
+    await layout("storage");
+    const field = page.getByLabel("Filebase key");
+    await expect(field).toHaveAttribute("type", "password");
+    await field.fill("token-wrong");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
+    await shot("key-rejected");
+    f.filebase.accepted.set("token-alpha", 3);
+    await field.fill("token-alpha");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
 
     // Only the working Domain setup is offered until ENS and Handshake work.
     // Setup cannot continue until domain control is proven.
@@ -155,25 +168,21 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(page.getByLabel("Community name")).toHaveValue("Harbor Lights");
     await page.getByLabel("Community name").fill("Harbor Nights");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    // The saved key is kept. The new name leads back to Addresses, also after a reload.
+    await expect(heading("Connect storage")).toBeVisible();
+    await page.reload();
+    await expect(heading("Addresses")).toBeVisible();
+    await steps.getByRole("button", { name: "Storage", exact: true }).click();
+    await expect(heading("Connect storage")).toBeVisible();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(heading("Addresses")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await expect(heading("Connect storage")).toBeVisible();
-    await layout("storage");
+    await expect(heading("Connect speech")).toBeVisible();
     const persisted = await f.state();
     expect(persisted.dns?.selection?.name).toBe("Harbor Nights");
     expect(persisted.dns?.control).toBe("verified");
 
-    const field = page.getByLabel("Filebase key");
-    await expect(field).toHaveAttribute("type", "password");
-    await field.fill("token-wrong");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
-    await shot("key-rejected");
-    f.filebase.accepted.set("token-alpha", 3);
-    await field.fill("token-alpha");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-
-    // Required community speech key step follows storage before wallet.
+    // Required community speech key step follows the address before wallet.
     await expect(heading("Connect speech")).toBeVisible();
     await layout("speech");
     const speechField = page.getByLabel("ElevenLabs key");

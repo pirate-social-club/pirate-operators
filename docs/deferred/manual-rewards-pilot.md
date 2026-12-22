@@ -82,47 +82,41 @@ Operator amount fields accept ordinary decimal dollars and reject rounding.
 Daily payment preparation combines ready credits for one learner and freezes
 the sender, recipient, token, chain and total. Each included credit is locked
 atomically. The operator reviews the actual MOSS approval and signs manually.
-Each logical payment freezes a separate namespaced account nonce. Its strict
-ERC-7821 self-call batch invalidates that nonce and then performs the exact
-transfer. The low64 sequence begins at zero. Repeating the batch reverts before
-paying; a reverted token transfer also rolls back the invalidation. This is
-independent of the outer MOSS wallet intent's nonce and expiry. No new payment
-contract holds the float.
+Each logical payment freezes one ID for the PayOnce contract
+(contracts/PayOnce.sol). The wallet approves two calls together: allow PayOnce
+the exact amount, then pay. PayOnce records each payer's ID as paid or cancelled
+once, with its block, and holds no money. Repeating the payment reverts. This is
+independent of the outer MOSS wallet intent's nonce and expiry. It replaces an
+earlier batch that the account sent to itself, which MOSS refuses since
+December 2026. Payments prepared for that batch are refused by name.
 
 The page records a unique attempt and action before each wallet call. It keeps
 approved, cancelled, error and unknown responses distinct. A wallet response
 never releases a reservation or establishes financial finality. An operator
 may explicitly retry the same guarded payment after any uncertain response.
-To cancel after dispatch, the operator signs a batch containing only the same
-nonce invalidation. Payment and cancellation compete for this one guard; only
+To cancel after dispatch, the operator signs one PayOnce cancellation of the
+same ID. Payment and cancellation compete for this one ID; only
 one succeeds. A losing submission can still incur gas; every retry remains
 explicit. A decline, timeout, absent transfer or elapsed audit window is
 never sufficient to unlock a payment. Before its first dispatch, an ordinary
 prepared payment can still be cancelled without a wallet call.
 
-Read-only reconciliation checks the actual account delegation, proxy runtime
-and per-account implementation against qualified testnet pins. It reads the
-payment's nonce at a safe block. If consumed, bounded historical nonce reads
-locate the exact invalidation block, and a unique canonical NonceInvalidated
-log identifies the transaction even when every wallet callback was lost. The
-same successful receipt must contain the exact token Transfer to the learner
-before any credit is marked paid. An invalidated guard with no transfer to that
-learner closes the payment and releases its unpaid credit locks. Ambiguous,
-wrong-amount, changed-account, unavailable-history and reorg evidence stays
-held. Every outgoing transfer still goes through the separate treasury audit.
-One exact transfer may pay several credits; no event may pay a second payment.
+Read-only reconciliation checks the PayOnce code against a pinned hash and reads
+the payment's record at a safe block. The record names the block and says paid
+or cancelled, so one read finds the transaction even when every wallet callback
+was lost. That block must hold exactly one matching Paid or Cancelled event in a
+successful canonical receipt. Paid also needs the exact token Transfer to the
+learner in the same receipt before any credit is marked paid. Cancelled needs
+none, and releases the unpaid credit locks. Ambiguous, wrong-amount, changed-code
+and reorg evidence stays held. Every outgoing transfer still goes through the
+separate treasury audit. One exact transfer may pay several credits; no event
+may pay a second payment.
 
-The pinned proxy and implementation runtime captured on November8 execute in
-an offline Anvil test, including duplicate payment, both cancellation race
-orders, token failure rollback and unauthorized invalidation. The encoder is
-checked independently against the ABI. See test/fixtures/moss-6343-guard for
-provenance. This establishes the account execution mechanism, not a completed
-MOSS iframe/relay ceremony. The dedicated account must already be activated
-on this qualified implementation. A proxy or implementation upgrade fails
-closed and requires a new reviewed qualification. Actual wallet approval of
-the nested account call and the real token's transfer behavior remain live
-acceptance gates. Neither support assurances nor an audit-only unlock are
-required for the guard's at-most-once property.
+The account runtime captured on November 8 executes both calls in an offline
+Anvil test, including duplicate payment, both cancellation race orders and token
+failure. See test/fixtures/moss-6343-guard for provenance. This does not show how
+the MOSS window or relay handles the two calls, or how the real token behaves.
+Those remain live acceptance gates.
 
 Awaiting payment precedes dispatch; Sending follows an approved wallet result;
 an uncertain response returns to Awaiting payment until reconciliation proves
@@ -262,7 +256,7 @@ and ordinary RPC receipts may omit chainId. After verifying the connected
 sender and testnet, the client retains one unambiguous transaction hash as a
 candidate. Explicit wrong-chain or malformed metadata still rejects the
 result. A callback, including approved, never confirms a payment; the server
-must reconcile its canonical guard event and exact token transfer. An unknown
+must reconcile its canonical PayOnce event and exact token transfer. An unknown
 callback remains unknown even if later chain evidence proves payment.
 
 The November 8 mechanics probe exercised that recovery with a real approved

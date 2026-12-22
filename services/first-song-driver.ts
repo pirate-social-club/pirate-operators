@@ -71,6 +71,8 @@ export interface FirstSongDriverPorts {
   liveTransport?: import("./community-live-transport.ts").LiveMediaTransport;
   catalog?: CatalogPublicationPorts;
   clock?: import("../packages/community/publication.ts").PublicationClock;
+  /** Per-step timing; defaults to one JSON line on console.info. */
+  postTiming?: import("./post-timing.ts").PostTimingSink;
 }
 const roleFor = (step: PublicationStep) =>
   step === "pin_audio"

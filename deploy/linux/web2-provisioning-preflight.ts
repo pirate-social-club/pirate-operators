@@ -35,7 +35,7 @@ export interface ProvisioningInputsBundle {
   signingHelper?: { signingOrigin?: string; expectedClosureSha256?: string; requiredPurposes?: readonly SigningPurpose[]; openerOrigin?: string };
   enrollment?: { origin?: string; probePath?: string };
   wizard?: { origin?: string };
-  rpc?: { url?: string; expectedChainId?: number; maxSafeBlockAgeSeconds?: number };
+  rpc?: { url?: string; expectedChainId?: number; maxSafeBlockAgeSeconds?: number; confirmation?: "included" };
   dns?: { hostname?: string; expectedIps?: readonly string[] };
 }
 
@@ -239,6 +239,8 @@ async function checkRpc(
   deploymentObj: Record<string, unknown> | undefined, nowFn: () => number, sleepFn: (ms: number) => Promise<void>,
   pollIntervalMs: number, maxWaitMs: number, onWaitStart: ((line: string) => void) | undefined, send: typeof fetch, timeoutMs: number,
 ): Promise<ProvisioningPreflightRow[]> {
+  const tag = bundle.rpc?.confirmation === "included" ? "latest" : "safe";
+  const ageCheck = tag === "latest" ? "latest_block_age" : "safe_block_age";
   const rpcUrl = asStr(bundle.rpc?.url) ?? asStr(hostCfg?.rpcTransportUrl) ?? asStr(deploymentObj?.rpcUrl);
   const chainRes = resolveConsistentPosInt([["rpc.expectedChainId", bundle.rpc?.expectedChainId], ["deployment.chainId", deploymentObj?.chainId], ["policy.deployment.chainId", asObj(policyObj?.deployment)?.chainId]]);
   const ageRes = resolveConsistentPosInt([["rpc.maxSafeBlockAgeSeconds", bundle.rpc?.maxSafeBlockAgeSeconds], ["policy.maxSafeBlockAgeSeconds", policyObj?.maxSafeBlockAgeSeconds], ["deployment.freshness.maxSafeBlockAgeSeconds", asObj(deploymentObj?.freshness)?.maxSafeBlockAgeSeconds]]);
@@ -246,8 +248,8 @@ async function checkRpc(
   if (chainRes.status === "mismatch" || ageRes.status === "mismatch") {
     if (chainRes.status === "mismatch") rows.push(mkRow("rpc", "chain_id", "REFUSE_MISMATCH", chainRes.detail));
     else if (!rpcUrl || chainRes.status === "missing") rows.push(mkRow("rpc", "chain_id", "REFUSE_MISSING_EVIDENCE", "rpcUrl or expectedChainId is missing"));
-    if (ageRes.status === "mismatch") rows.push(mkRow("rpc", "safe_block_age", "REFUSE_MISMATCH", ageRes.detail));
-    else if (!rpcUrl || ageRes.status === "missing") rows.push(mkRow("rpc", "safe_block_age", "REFUSE_MISSING_EVIDENCE", "rpcUrl or maxSafeBlockAgeSeconds is missing"));
+    if (ageRes.status === "mismatch") rows.push(mkRow("rpc", ageCheck, "REFUSE_MISMATCH", ageRes.detail));
+    else if (!rpcUrl || ageRes.status === "missing") rows.push(mkRow("rpc", ageCheck, "REFUSE_MISSING_EVIDENCE", "rpcUrl or maxSafeBlockAgeSeconds is missing"));
     return rows;
   }
   if (!rpcUrl || chainRes.status === "missing") rows.push(mkRow("rpc", "chain_id", "REFUSE_MISSING_EVIDENCE", "rpcUrl or expectedChainId is missing"));
@@ -261,27 +263,27 @@ async function checkRpc(
       }
     } catch { rows.push(mkRow("rpc", "chain_id", "REFUSE_UNREACHABLE", "RPC eth_chainId unreachable")); }
   }
-  if (!rpcUrl || ageRes.status === "missing") rows.push(mkRow("rpc", "safe_block_age", "REFUSE_MISSING_EVIDENCE", "rpcUrl or maxSafeBlockAgeSeconds is missing"));
+  if (!rpcUrl || ageRes.status === "missing") rows.push(mkRow("rpc", ageCheck, "REFUSE_MISSING_EVIDENCE", "rpcUrl or maxSafeBlockAgeSeconds is missing"));
   else {
     const maxAge = ageRes.value, startMs = nowFn();
     let sleptMs = 0, waitNotified = false;
     try {
       for (;;) {
-        const block = asObj(await rpcCall(send, rpcUrl, 2, "eth_getBlockByNumber", ["safe", false], timeoutMs));
+        const block = asObj(await rpcCall(send, rpcUrl, 2, "eth_getBlockByNumber", [tag, false], timeoutMs));
         const tsHex = asStr(block?.timestamp);
-        if (!tsHex || !HEX_QTY.test(tsHex)) { rows.push(mkRow("rpc", "safe_block_age", "REFUSE_MISMATCH", "safe block missing valid timestamp")); break; }
-        const safeTs = Number(BigInt(tsHex)), curMs = nowFn(), nowSec = Math.floor(curMs / 1_000), ageSec = nowSec - safeTs;
-        if (!Number.isSafeInteger(safeTs) || safeTs <= 0 || safeTs > nowSec + 60) { rows.push(mkRow("rpc", "safe_block_age", "REFUSE_MISMATCH", `safe block timestamp invalid or in future (${safeTs})`)); break; }
+        if (!tsHex || !HEX_QTY.test(tsHex)) { rows.push(mkRow("rpc", ageCheck, "REFUSE_MISMATCH", `${tag} block missing valid timestamp`)); break; }
+        const blockTs = Number(BigInt(tsHex)), curMs = nowFn(), nowSec = Math.floor(curMs / 1_000), ageSec = nowSec - blockTs;
+        if (!Number.isSafeInteger(blockTs) || blockTs <= 0 || blockTs > nowSec + 60) { rows.push(mkRow("rpc", ageCheck, "REFUSE_MISMATCH", `${tag} block timestamp invalid or in future (${blockTs})`)); break; }
         const waitedMs = Math.max(0, curMs - startMs, sleptMs), waitedSec = Math.floor(waitedMs / 1_000);
-        if (ageSec <= maxAge) { rows.push(mkRow("rpc", "safe_block_age", "PASS", waitedSec > 0 ? `safe block age ${ageSec}s <= ${maxAge}s (waited ${waitedSec}s)` : `safe block age ${ageSec}s <= ${maxAge}s`)); break; }
+        if (ageSec <= maxAge) { rows.push(mkRow("rpc", ageCheck, "PASS", waitedSec > 0 ? `${tag} block age ${ageSec}s <= ${maxAge}s (waited ${waitedSec}s)` : `${tag} block age ${ageSec}s <= ${maxAge}s`)); break; }
         const remainingMs = maxWaitMs - waitedMs;
-        if (remainingMs <= 0) { rows.push(mkRow("rpc", "safe_block_age", "WAITING", `safe block still stale (age ${ageSec}s > ${maxAge}s) after waiting ${waitedSec}s; run again without fault`)); break; }
-        if (!waitNotified) { waitNotified = true; onWaitStart?.(`Waiting for fresh safe block (age ${ageSec}s > ${maxAge}s; polling every ${Math.max(1, Math.ceil(pollIntervalMs / 1_000))}s up to ${Math.max(1, Math.ceil(maxWaitMs / 1_000))}s)\n`); }
+        if (remainingMs <= 0) { rows.push(mkRow("rpc", ageCheck, "WAITING", `${tag} block still stale (age ${ageSec}s > ${maxAge}s) after waiting ${waitedSec}s; run again without fault`)); break; }
+        if (!waitNotified) { waitNotified = true; onWaitStart?.(`Waiting for fresh ${tag} block (age ${ageSec}s > ${maxAge}s; polling every ${Math.max(1, Math.ceil(pollIntervalMs / 1_000))}s up to ${Math.max(1, Math.ceil(maxWaitMs / 1_000))}s)\n`); }
         const stepMs = Math.min(Math.max(1, pollIntervalMs), remainingMs);
         await sleepFn(stepMs);
         sleptMs += stepMs;
       }
-    } catch { rows.push(mkRow("rpc", "safe_block_age", "REFUSE_UNREACHABLE", "RPC eth_getBlockByNumber(safe) unreachable")); }
+    } catch { rows.push(mkRow("rpc", ageCheck, "REFUSE_UNREACHABLE", `RPC eth_getBlockByNumber(${tag}) unreachable`)); }
   }
   return rows;
 }

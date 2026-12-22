@@ -419,7 +419,7 @@ test(
         "utf8",
       ),
       readFile(
-        new URL("../packages/community-media/schema.sql", import.meta.url),
+        new URL("../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url),
         "utf8",
       ),
       readFile(

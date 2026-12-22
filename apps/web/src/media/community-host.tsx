@@ -1,4 +1,11 @@
-import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  Show,
+  untrack,
+} from "solid-js";
 import {
   CommunityPostComposer,
   type SongComposerPort,
@@ -137,7 +144,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                   error
                   headingLevel="h1"
                   tone="blocked"
-                  title="Can’t continue this song"
+                  title="Can’t continue posting"
                   description={runtime.fault()!}
                 />
               </div>
@@ -275,10 +282,32 @@ function CommunityHostView(
       };
     },
   };
+  // The job can be published before the feed shows the song. The page still says
+  // it is publishing then, so another song is not offered for the first minute.
+  // The feed can also have dropped the song for good; that must not block posting.
+  const reconciling = () =>
+    r.items().find((item) => item.submissionId === r.selectedId())?.view
+      .status === "reconciling";
+  const [reconcileTimedOut, setReconcileTimedOut] = createSignal(false, {
+    ownedWrite: true,
+  });
+  const waitingForFeed = createMemo(
+    () => reconciling() && r.record()?.job?.phase === "published",
+  );
+  createEffect(
+    () => waitingForFeed(),
+    (waiting) => {
+      setReconcileTimedOut(false);
+      if (!waiting) return;
+      const timer = setTimeout(() => setReconcileTimedOut(true), 60_000);
+      return () => clearTimeout(timer);
+    },
+  );
   /** The saved copy, when the job has ended one way or the other. */
   const finished = () => {
     const saved = r.record();
     return (
+      (!reconciling() || reconcileTimedOut()) &&
       !!saved?.job &&
       ["held", "failed", "published"].includes(saved.job.phase) &&
       !saved.pending &&
@@ -298,7 +327,9 @@ function CommunityHostView(
         published: draft.job!.phase === "published",
         startAgain,
       };
-    if (draft.jobId || draft.pending === "seal") return { kind: "unconfirmed" };
+    // The server has it: the song's own screen says where it is.
+    if (draft.jobId) return undefined;
+    if (draft.pending === "seal") return { kind: "unconfirmed" };
     return { kind: "unposted", startAgain };
   };
   const port: SongComposerPort = {
@@ -358,11 +389,6 @@ function CommunityHostView(
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: () => r.post(input()),
-    resume: (id) => {
-      void r.resume(id).catch(() => {});
-    },
-    resuming: () => r.busy(),
-    resumeError: () => r.error(),
     startAgain: (submissionId) =>
       finished() && r.record()?.submissionId === submissionId ? startAgain : undefined,
     render: (events) => (

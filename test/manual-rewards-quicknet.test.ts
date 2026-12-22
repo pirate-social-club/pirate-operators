@@ -6,7 +6,8 @@ import { rewardsCommunityApi } from "../services/rewards-community-api.ts";
 import { bytes32, CommunityError, hashJson, hashText, object } from "../packages/community/common.ts";
 import { groupAnchors } from "../packages/rewards/group-anchors.ts";
 import { guardedRewardCall } from "../packages/rewards/guard-call.ts";
-import { paymentGuardNonce } from "../packages/rewards/moss-guard.ts";
+import { paymentGuardNonce } from "../packages/rewards/guard-chain.ts";
+import { PAY_ONCE } from "../packages/rewards/pay-once.ts";
 import { minedPaymentGuard } from "./fixtures/quicknet-payment-guard.ts";
 import { RewardPayments } from "../packages/rewards/payments.ts";
 import { RewardTreasury } from "../packages/rewards/treasury.ts";
@@ -445,7 +446,8 @@ for (const [output, expected, digest] of [
         const dispatched = await payments.dispatch(payment.paymentId, "pay", "attempt_001");
         const nonce = paymentGuardNonce(f.store.program, payment.sender, payment.paymentId);
         assert.equal(dispatched.guardNonce, nonce);
-        assert.equal(guardedRewardCall(dispatched, "pay").address, payment.sender);
+        assert.deepEqual(guardedRewardCall(dispatched, "pay").map((call) => call.address),
+          [payment.token, PAY_ONCE.address]);
         assert.equal((await payments.reconcile(payment.paymentId)).state, "awaiting_signature");
         await assert.rejects(payments.prepare("payment_003", a.accountId), /reward_payout_account_busy/);
         await payments.outcome(payment.paymentId, "attempt_001", "unknown");

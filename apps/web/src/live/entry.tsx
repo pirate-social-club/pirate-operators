@@ -35,7 +35,7 @@ import {
 } from "../ui/deferred-feature-boundary.tsx";
 import {
   CommunityRequestError,
-  enableDanceForSong,
+  switchDanceForSong,
   get,
   post,
   createDanceSessionOwner,
@@ -390,15 +390,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         sessionReady() &&
         (!capabilitiesReady() || capabilities()?.signIn === true),
     );
-  const [danceBootstrapPending, setDanceBootstrapPending] = createSignal<
+  const [danceSwitchPending, setDanceSwitchPending] = createSignal<
     string | null
   >(null);
-  const [danceBootstrapStatus, setDanceBootstrapStatus] = createSignal<{
+  const [danceSwitchStatus, setDanceSwitchStatus] = createSignal<{
     postId: string;
     kind: "ready" | "error";
     message: string;
   } | null>(null);
-  let danceBootstrapGeneration = 0;
+  let danceSwitchGeneration = 0;
   createEffect(
     () => ({
       communityId: boot()?.communityId ?? "",
@@ -407,49 +407,57 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       pending: settling(),
     }),
     () => {
-      danceBootstrapGeneration++;
-      setDanceBootstrapPending(null);
-      setDanceBootstrapStatus(null);
+      danceSwitchGeneration++;
+      setDanceSwitchPending(null);
+      setDanceSwitchStatus(null);
     },
   );
   const danceAvailable = () => Boolean(boot() && capabilities()?.dance);
-  function enableDanceSong(postId: string) {
+  const danceSongState = (postId: string) => {
+    const songs = capabilities()?.danceSongs;
+    return songs?.off.includes(postId)
+      ? ("off" as const)
+      : songs?.unsupported.includes(postId)
+        ? ("unsupported" as const)
+        : ("on" as const);
+  };
+  function switchDanceSong(postId: string, enabled: boolean) {
     const config = boot();
     const current = settling() ? null : session();
     if (!config || !current || current.danceBootstrap !== true) return;
-    if (danceBootstrapPending() !== null) return;
+    if (danceSwitchPending() !== null) return;
     const gen = bootGeneration;
-    const attempt = ++danceBootstrapGeneration;
-    setDanceBootstrapPending(postId);
-    setDanceBootstrapStatus(null);
+    const attempt = ++danceSwitchGeneration;
+    setDanceSwitchPending(postId);
+    setDanceSwitchStatus(null);
     void (async () => {
       try {
-        await enableDanceForSong(postId, current.csrf);
-        if (attempt !== danceBootstrapGeneration || gen !== bootGeneration)
+        await switchDanceForSong(postId, enabled, current.csrf);
+        if (attempt !== danceSwitchGeneration || gen !== bootGeneration)
           return;
         await refreshCapabilities(gen);
-        if (attempt !== danceBootstrapGeneration || gen !== bootGeneration)
+        if (attempt !== danceSwitchGeneration || gen !== bootGeneration)
           return;
-        const ready = selectedDanceCapability(
-          capabilities(),
-          config.communityId,
-        );
-        setDanceBootstrapStatus(
-          ready
+        const shown =
+          capabilities() !== null &&
+          (danceSongState(postId) === "on") === enabled;
+        setDanceSwitchStatus(
+          shown
             ? {
                 postId,
                 kind: "ready",
-                message: "Dance is enabled for this song.",
+                message: enabled
+                  ? "Dance is on for this song."
+                  : "Dance is off for this song.",
               }
             : {
                 postId,
                 kind: "error",
-                message:
-                  "Dance was enabled for this song, but capabilities could not be refreshed. Reload or try again.",
+                message: "The change was saved. Reload to see it.",
               },
         );
       } catch (caught) {
-        if (attempt !== danceBootstrapGeneration || gen !== bootGeneration)
+        if (attempt !== danceSwitchGeneration || gen !== bootGeneration)
           return;
         if (caught instanceof CommunityRequestError && caught.status === 401) {
           danceAccessLost();
@@ -458,29 +466,31 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         const message =
           caught instanceof CommunityRequestError
             ? caught.message
-            : "Could not enable Dance for this song. Please try again.";
-        setDanceBootstrapStatus({ postId, kind: "error", message });
+            : "Could not change Dance for this song. Please try again.";
+        setDanceSwitchStatus({ postId, kind: "error", message });
       } finally {
-        if (attempt === danceBootstrapGeneration)
-          setDanceBootstrapPending(null);
+        if (attempt === danceSwitchGeneration)
+          setDanceSwitchPending(null);
       }
     })();
   }
-  const danceSongBootstrap = () =>
+  const danceSongSwitch = () =>
     boot() && !settling() && session()?.danceBootstrap === true
       ? {
-          pending: (postId: string) => danceBootstrapPending() === postId,
-          busy: () => danceBootstrapPending() !== null,
+          state: danceSongState,
+          pending: (postId: string) => danceSwitchPending() === postId,
+          busy: () => danceSwitchPending() !== null,
           status: (postId: string) => {
-            const current = danceBootstrapStatus();
+            const current = danceSwitchStatus();
             return current && current.postId === postId
               ? { kind: current.kind, message: current.message }
               : null;
           },
-          enable: enableDanceSong,
+          set: switchDanceSong,
         }
       : undefined;
   const danceNavigation = () => boot() && danceAvailable() ? {
+    available: (postId: string) => danceSongState(postId) === "on",
     postHref: (postId: string) => danceUrl(
       new URL(location.href), boot()!.communityId, { kind: "post", postId },
     ).href,
@@ -1969,7 +1979,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ...(karaokeAvailable(capabilities())
         ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`) }]
         : []),
-      ...(dance
+      ...(dance && dance.available(postId)
         ? [{ id: "dance" as const, label: "Dance", open: () => dance.open(dance.postHref(postId)) }]
         : []),
     ];
@@ -2336,7 +2346,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 version: 1,
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
-                danceSongBootstrap: danceSongBootstrap(),
+                danceSongSwitch: danceSongSwitch(),
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
                 props.integrations?.publicPosting === undefined

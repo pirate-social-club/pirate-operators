@@ -7,11 +7,12 @@ import { bytes32, canonical, hashJson, insist } from "../packages/community/comm
 import { parsePlan, parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
 import { managedDigest, ManagedPublishingJournal, selectionFor } from "../packages/release/managed-publishing-admission.ts";
 import { ownerBudgetCeiling, ownerBudgetKey, ownerLimitsDigest, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
-import { loadManagedWeb2Package, withInstallationState,
+import { loadManagedWeb2Package, originalReadback, requireSameDeployment, withInstallationState,
   validateManagedWeb2Plan, verifyManagedWeb2DeploymentReadback, verifyManagedWeb2ProvisionedReadiness,
   type LoadedManagedWeb2Package, type ManagedHttpTransport, type ManagedWeb2DeploymentReadback,
   type ManagedWeb2PlanSummary, type ServicesInitializedReceipt } from "./managed-web2-operations.ts";
 import { observeApproval, remember, seal } from "./managed-install-host.ts";
+import type { VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 
 export interface InstallConfig {
   packageDir: string;
@@ -30,13 +31,21 @@ export interface InstallConfig {
   planDigest: string;
   draftDigest: Hex;
   custody: { bindingDigest: Hex; writers: string[]; inventoryDigest: Hex };
+  /** First installation only. Accept the original registration once it is
+   * included, until the first scoped health check succeeds. */
+  confirmation?: "included";
 }
 
+/** Omitted means that the registration must be safe. */
+export type SetupConfirmation = InstallConfig["confirmation"];
+
 export interface InstallPorts {
-  preflight?(loaded: LoadedManagedWeb2Package, planDigest: Hex): Promise<void>;
+  preflight?(loaded: LoadedManagedWeb2Package, planDigest: Hex, confirmation?: SetupConfirmation): Promise<void>;
   deploy(loaded: LoadedManagedWeb2Package, plan: ManagedWeb2PlanSummary): Promise<void>;
-  inspect(loaded: LoadedManagedWeb2Package): Promise<{
+  inspect(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation): Promise<{
     readback: ManagedWeb2DeploymentReadback; publishingDb: D1Database; recognitionDb: D1Database;
+    /** Present only when a verified script-only update serves instead of the original versions. */
+    workerUpdate?: VerifiedWorkerUpdate;
   }>;
   transport?: ManagedHttpTransport;
 }
@@ -75,6 +84,9 @@ function qualify(config: InstallConfig, loaded: LoadedManagedWeb2Package) {
     custody.bindingDigest === recognition.profile.providerBindingSha256 &&
     canonical(custody.writers) === canonical([profile.prefix + "-recognition"]), "install_catalog_custody_changed", 409);
   requireOwnerGrantTime(r.grant);
+  // A grant that replaces an active one is not a first installation.
+  insist(config.confirmation === undefined || (config.confirmation === "included" && !r.grant.earlySupersession),
+    "install_confirmation_invalid", 409);
   return signed;
 }
 
@@ -200,17 +212,20 @@ export async function runInstallation(action: string, config: InstallConfig, exp
       return {...result, planDigest};
     }
     insist(canonical(await readPrivateJSON(path("installation"))) === canonical(intent), "install_intent_changed", 409);
+    // The first health receipt ends setup. Every later inspection needs safe.
+    const confirmation = has("publishing-ready") ? undefined : config.confirmation;
     const inspect = async () => {
-      const live = await ports.inspect(loaded), rb = live.readback;
+      const live = await ports.inspect(loaded, confirmation);
+      const rb = originalReadback(live.readback, live.workerUpdate, receipt);
       verifyManagedWeb2DeploymentReadback(loaded, rb);
       insist(rb.queues && rb.publishingDatabase.id !== rb.recognitionDatabase.id, "install_readback_incomplete", 409);
-      return live;
+      return { ...live, readback: rb };
     };
     const options = { packageDir, expectedProfileHash: profileHash, stateDir, plan,
       readbackDeployment: async () => (await inspect()).readback };
     if (!prior) {
       insist(action === "deploy" && !receipt, "install_deployment_required", 409);
-      await ports.preflight?.(loaded, planDigest);
+      await ports.preflight?.(loaded, planDigest, confirmation);
       const outcome = await journal.deploy({ ...options, dispatchDeploy: () => ports.deploy(loaded, plan) });
       insist(outcome.ok, "install_recover_by_readback", 409);
       return result;
@@ -228,8 +243,7 @@ export async function runInstallation(action: string, config: InstallConfig, exp
       return { ...result, replayed: true as const };
     }
     const { readback, publishingDb, recognitionDb } = await inspect();
-    for (const k of ["publishingWorker", "recognitionWorker", "publishingDatabase", "recognitionDatabase", "mediaBucket"] as const)
-      insist(canonical(receipt[k]) === canonical(readback[k]), "install_deployment_changed", 409);
+    requireSameDeployment(receipt, readback);
     if (action === "recover") return result;
     const binding = { commitment, deployment: hashJson(receipt), inventory: config.custody.inventoryDigest,
       rollback: ["managed_publishing_installation", "shared_recognition_installation"] };

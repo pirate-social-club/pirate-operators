@@ -160,7 +160,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
   test.beforeEach(() => process.chdir(fileURLToPath(new URL("../../../", import.meta.url))));
   test.afterEach(() => process.chdir(previous));
 
-  test("recovers from 30-minute expired pairing code and 7-day session expiry against one continuous running install", async ({
+  test("recovers from 24-hour expired pairing code and 30-day session expiry against one continuous running install", async ({
     page,
     context,
   }) => {
@@ -241,7 +241,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const storageSection = page.locator("[data-storage-row]");
       const sessionBadge = page.locator("[data-session-remaining]");
 
-      // 1. Expired pairing code (>30 min) returns clean 403 HTML recovery page and recovers via TTY pair.
+      // 1. Expired pairing code (>24 h) returns clean 403 HTML recovery page and recovers via TTY pair.
       await page.goto(paired.origin + "/");
       await expect(page.getByLabel("Private operator pairing code")).toBeVisible();
       await expect(button("Connect")).toBeVisible();
@@ -277,11 +277,11 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await expect(storageSection).toContainText("Connected · 3 pins");
       await expect(sessionBadge).toBeVisible();
-      await expect(sessionBadge).toContainText(/Session (?:7d 00h|6d 23h)/);
+      await expect(sessionBadge).toContainText(/Session (?:30d 00h|29d 23h)/);
       expect(f.applies()).toBe(appliesBefore);
       expect(f.broadcasts()).toBe(broadcastsBefore);
 
-      // Capture the first paired session cookie before 7-day expiry.
+      // Capture the first paired session cookie before 30-day expiry.
       const cookiesBeforeExpiry = await context.cookies(paired.origin);
       const oldSessionCookie = cookiesBeforeExpiry.find(
         (cookie) => cookie.name === "pirate_operator_session",
@@ -289,17 +289,22 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       expect(oldSessionCookie).toBeDefined();
       const oldCookieHeader = `${oldSessionCookie!.name}=${oldSessionCookie!.value}`;
 
-      // 2. 7-day operator session expiry + re-pair against the same running install.
+      // 2. 30-day operator session expiry + re-pair against the same running install.
+      // Playwright's clock cannot jump more than 2147483647 ms, about 24.8 days, at once.
+      const half = OPERATOR_SESSION_TTL_MS / 2;
+      advance(half);
+      await page.clock.fastForward(half);
+      await expect(sessionBadge).toContainText(/Session (?:15d 00h|14d 23h)/);
       const requestsBeforeExpiry = observedRequests.length;
-      advance(OPERATOR_SESSION_TTL_MS);
-      await page.clock.fastForward(OPERATOR_SESSION_TTL_MS);
+      advance(half);
+      await page.clock.fastForward(half);
 
       await expect(heading("Setup session ended")).toBeVisible();
       await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
       await expect(button("Reload")).toBeVisible();
       await expect(sessionBadge).toHaveCount(0);
       expect(observedRequests.length).toBe(requestsBeforeExpiry);
-      await checkMobileAndDesktopLayout(page, "session-ended-after-7d");
+      await checkMobileAndDesktopLayout(page, "session-ended-after-30d");
 
       // Clicking Reload before typing pair returns the clean 403 HTML recovery page.
       const [expiredReloadResponse] = await Promise.all([
@@ -326,6 +331,9 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const freshCode2 = await requestFreshCodeFromTty(ttyInput, ttyOutput);
       issuedCodes.push(freshCode2);
       await openPairingLink().click();
+      // This is also the page after a restart of the service. It must say what happened.
+      await expect(page.getByText("your setup is saved")).toBeVisible();
+      await expect(page.getByText("Ask the administrator of this server for it.")).toBeVisible();
       await expect(page.getByLabel("Private operator pairing code")).toBeVisible();
       await page.getByLabel("Private operator pairing code").fill(freshCode2);
       await button("Connect").click();
@@ -333,7 +341,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
       await expect(heading("Your community is live")).toBeVisible();
       await expect(sessionBadge).toBeVisible();
-      await expect(sessionBadge).toContainText(/Session (?:7d 00h|6d 23h)/);
+      await expect(sessionBadge).toContainText(/Session (?:30d 00h|29d 23h)/);
       await expect(storageSection).toContainText("Connected · 3 pins");
 
       // Confirm live storage checks still work after re-pair without restarting the install.

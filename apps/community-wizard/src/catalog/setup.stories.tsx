@@ -12,6 +12,7 @@ type Story = StoryObj<typeof meta>;
 
 export const Code: Story = { name: "code", args: { start: "code" } };
 export const Name: Story = { name: "name", args: { start: "name" } };
+export const Storage: Story = { name: "storage", args: { start: "storage" } };
 export const Domains: Story = { name: "domains", args: { start: "domains" } };
 export const HandshakeHome: Story = { name: "handshake-home", args: { start: "handshake-home" } };
 export const VerifyHome: Story = { name: "verify-home", args: { start: "verify-home" } };
@@ -26,7 +27,6 @@ export const DomainsAdded: Story = { name: "domains-added", args: { start: "doma
 export const Usernames: Story = { name: "usernames", args: { start: "usernames" } };
 export const VerifyUsernames: Story = { name: "verify-usernames", args: { start: "verify-usernames" } };
 export const UsernamePricing: Story = { name: "username-pricing", args: { start: "username-pricing" } };
-export const Storage: Story = { name: "storage", args: { start: "storage" } };
 export const Speech: Story = { name: "speech", args: { start: "speech" } };
 export const Telegram: Story = { name: "telegram", args: { start: "telegram" } };
 export const ConnectWallet: Story = { name: "connect-wallet", args: { start: "connect-wallet" } };

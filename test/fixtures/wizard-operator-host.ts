@@ -26,26 +26,27 @@ export const SIGNING_CHECK = "/api/web2/signing-preflight";
 export const POSTS = [
   "/pair",
   "/api/web2/identity-save",
+  "/api/web2/storage-save",
   "/api/web2/dns-select",
   "/api/web2/dns-check",
-  "/api/web2/storage-save",
   "/api/web2/speech-save",
   SIGNING_CHECK,
 ];
 export const SCREENS = [
   { heading: "Name your community", label: "Community name", button: "Continue", action: "identity-save" },
+  { heading: "Connect storage", label: "Filebase key", button: "Save", action: "storage-save" },
   { heading: "Domains", button: "Add Web2 domain" },
   { heading: "Add a domain", label: "Domain", button: "Continue", action: "dns-select" },
   { heading: "Connect your domain", button: "Check", action: "dns-check" },
   { heading: "Domains", button: "Continue" },
-  { heading: "Connect storage", label: "Filebase key", button: "Save", action: "storage-save" },
   { heading: "Connect speech", label: "ElevenLabs key", button: "Save", action: "speech-save" },
   { heading: "Connect your wallet", button: "Connect wallet" },
   { heading: "Turn on publishing", button: "Review limits" },
 ];
 export const NAME = 0;
-export const RECORDS = 3;
-export const STORAGE = 5;
+export const STORAGE = 1;
+export const ADDRESSES = 2;
+export const RECORDS = 4;
 export const SPEECH = 6;
 export const WALLET = 7;
 const PUBLISHING = 8;
@@ -106,12 +107,13 @@ export function host() {
 }
 export type Host = ReturnType<typeof host>;
 
-/** Where the real page opens after pairing, from activeScreen in web2-wizard.tsx. */
+/** Where the real page opens after pairing, from openingScreen in setup-order.ts. */
 function openingScreen(view: View) {
   if (view.observation?.state === "running") return PUBLISHING;
-  if (!view.dns.selection) return NAME;
-  if (view.dns.control !== "verified") return RECORDS;
+  if (!view.identity?.name) return NAME;
   if (view.mediaStorage.state !== "saved") return STORAGE;
+  if (!view.dns.selection) return ADDRESSES;
+  if (view.dns.control !== "verified") return RECORDS;
   return view.speechCredential.state !== "saved" ? SPEECH : WALLET;
 }
 

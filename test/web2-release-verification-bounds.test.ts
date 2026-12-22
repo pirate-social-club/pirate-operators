@@ -45,7 +45,8 @@ import {
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
 } from "../deploy/linux/web2-runtime-binding.ts";
-import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
+import { authenticateWeb2Enrollment, type Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
+import { installationAuthorityFixture } from "./fixtures/linux-web2-installation.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import {
   enrollmentDocument,
@@ -197,6 +198,7 @@ async function createSelfSignedCert(dir: string, name: string) {
 
 async function startFixtureRpcServer() {
   let blockQueries = 0;
+  const selectors: string[] = [];
   let blockTimestamp = Math.floor(Date.now() / 1000) - 5;
   const blockNumberHex = "0x100";
   const blockHash = ("0x" + "ab".repeat(32)) as Hex;
@@ -215,6 +217,7 @@ async function startFixtureRpcServer() {
         }
         if (rpc.method === "eth_getBlockByNumber") {
           blockQueries++;
+          selectors.push(String(rpc.params?.[0]));
           return {
             jsonrpc: "2.0",
             id: rpc.id,
@@ -293,8 +296,10 @@ async function startFixtureRpcServer() {
   return {
     url: `http://127.0.0.1:${addr.port}`,
     blockQueries: () => blockQueries,
+    selectors,
     resetCount: () => {
       blockQueries = 0;
+      selectors.length = 0;
     },
     setTimestamp: (ts: number) => {
       blockTimestamp = ts;
@@ -717,11 +722,23 @@ test(
   },
 );
 
-test(
-  "runWeb2Native performs 1 inventory scan per native launch, keeps mutable checks and rescans on restart/tamper",
+for (const scenario of ["authorization", "registration"] as const) test(
+  "runWeb2Native performs 1 inventory scan per native launch and restart with " + scenario,
   { timeout: 60000 },
   async (t) => {
-    const rpc = await startFixtureRpcServer();
+    // An authorization may be safe while the registration is still absent.
+    // Exercise a second, actual registration to distinguish settlement.
+    const registered = scenario === "registration" ? await installationAuthorityFixture() : undefined;
+    const rpc = registered ? {
+      url: registered.chain.deployment.rpcUrl,
+      close: registered.close,
+      selectors: registered.chain.blockTags,
+      blockQueries: () => registered.chain.rpcMethods.filter(m => m === "eth_getBlockByNumber").length,
+      resetCount() {
+        registered.chain.rpcMethods.length = 0;
+        registered.chain.blockTags.length = 0;
+      },
+    } : await startFixtureRpcServer();
     t.after(rpc.close);
 
     const tempRoot = process.env.TMPDIR;
@@ -774,7 +791,8 @@ process.on("SIGINT", shutdown);
 `;
 
     const origin = "https://community.test:18443";
-    const { draft } = await createAuthorizedWeb2Draft(origin, rpc.url);
+    const { draft } = registered ?? await createAuthorizedWeb2Draft(origin, rpc.url);
+    if (registered) await registered.chain.holdSafe(registered.chain.enrolled.receipt.blockNumber - 1n);
     const f = await createWeb2ReleaseFixture({
       extraFiles: 120,
       workerdScript,
@@ -817,21 +835,23 @@ process.on("SIGINT", shutdown);
       releaseSourceDigest: f.fullRelease.sourceDigest,
       targetDigest,
       hostFingerprint,
-      enrollment: {
+      enrollment: registered ? await authenticateWeb2Enrollment({
+        ...registered.authority, initialSetup: true,
+      }, draft) : {
         schema: "pirate.linux-web2-installation-authorization/1",
         enrollmentId: draft.enrollment.enrollmentId,
         controller: draft.configuration.controller,
         enrollmentSha256: canonicalDigest(draft.authorization!.enrollment),
         expiresAt: String(parseEnrollment(draft.authorization!.enrollment).expiresAt),
-        safeBlock: "256",
-        safeBlockHash: ("0x" + "ab".repeat(32)) as Hex,
+        includedBlock: "256",
+        includedBlockHash: ("0x" + "ab".repeat(32)) as Hex,
         observedAt: String(Math.floor(nowMs / 1000)),
         configurationRevision: draft.configuration.configurationRevision,
         configurationSha256: canonicalDigest(draft.configuration),
       },
       registrationAuthority: {
-        registrar: registrarAddress,
-        registrarRevision: "1",
+        registrar: registered?.authority.registrar ?? registrarAddress,
+        registrarRevision: String(registered?.authority.registrarRevision ?? 1),
         maxSafeBlockAgeSeconds: "600",
       },
     };
@@ -887,6 +907,12 @@ process.on("SIGINT", shutdown);
     const firstMs = await runOneLaunch();
     const firstScans = capture.count();
     const firstRpcBlocks = rpc.blockQueries();
+    assert("includedBlock" in installPlan.enrollment);
+    assert(rpc.selectors.includes("latest"), "setup must check the pending original");
+    if (registered) {
+      registered.chain.releaseSafe();
+      await registered.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+    }
     console.error(
       JSON.stringify({
         metric: "web2-launch-first",
@@ -911,7 +937,11 @@ process.on("SIGINT", shutdown);
     for (const d of await readdir(privateRunDir)) {
       await rm(join(privateRunDir, d), { recursive: true, force: true });
     }
+    rpc.resetCount();
     const secondMs = await runOneLaunch();
+    assert(rpc.selectors.includes("safe"));
+    assert.equal(rpc.selectors.includes("latest"), !registered,
+      "only the authorization without a registration may stay pending after restart");
     const secondScans = capture.count();
     console.error(
       JSON.stringify({
@@ -1096,6 +1126,11 @@ const server = createServer({ key, cert }, (req, res) => {
     res.end();
   });
   req.pipe(upstreamReq);
+});
+// The listener is up before the public address can complete TLS.
+let unready = 3;
+server.prependListener("connection", (socket) => {
+  if (unready-- > 0) socket.destroy();
 });
 server.listen(${publicHttpsPort}, "127.0.0.1");
 const stop = () => server.close(() => process.exit(0));
@@ -1521,7 +1556,7 @@ fi
     const freshApplyMs = performance.now() - freshApplyStart;
     const freshApplyScans = capture.count();
     const freshApplyRpc = rpc.blockQueries();
-    assert.equal(freshObs.state, "running");
+    assert.equal(freshObs.state, "running", "the first start waits for its public address");
     assert.ok(upstreamRequests >= 6, `expected >= 6 upstream probes, saw ${upstreamRequests}`);
     assert.ok(freshApplyRpc >= 10, `mutable auth must still run per probe (saw ${freshApplyRpc})`);
     console.error(

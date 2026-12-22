@@ -1,0 +1,586 @@
+// Dance is on for every published song without the controller asking for it.
+// Real publication queue, scheduler, HTTP routes, D1 and local chain; the
+// catalog providers and IPFS are the fixture's explicit simulations.
+//
+// Ways this can fail:
+// - a published song waits for a controller click, or only the first song gets Dance;
+// - a repeat, a race or a restart writes a second selection or changes the first;
+// - a song published before the upgrade, or whose first attempt was lost, never gets Dance;
+// - a tick works on a waiting song while another is being published or a Live
+//   broadcast is on, takes more than one at a time, or waits for good on a job
+//   that is itself waiting for a person;
+// - a song whose audio Dance cannot use is fetched again on every tick;
+// - an MP3 that is not 48 kHz is refused, or its dance is cut at the wrong time;
+// - the receipt of a 48 kHz song changes, which would break saved selections;
+// - a community that did not choose Dance gets Dance state;
+// - someone other than the controller switches a song;
+// - off still admits new takes, breaks a take already started, or is undone by a tick;
+// - on does not bring back the same selection;
+// - the public verdict list is refused before Dance has started, or a changed
+//   policy is reported as an empty list.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { sha256 } from "viem";
+import { canonical, hashJson, hashText } from "../packages/community/common.ts";
+import type {
+  MediaRecord,
+  PublishedMediaSong,
+} from "../packages/community-media/contracts.ts";
+import { FFmpegMediaProcessor } from "../packages/community-media/ffmpeg.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
+import { communityScheduled } from "../services/community-application.ts";
+import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
+import { probeDanceSongAudio } from "../services/dance-song-projection.ts";
+import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+import {
+  web2Controller,
+  web2Other,
+} from "./fixtures/web2-first-song-chain.ts";
+
+type Signer = typeof web2Controller;
+const exec = promisify(execFile);
+
+const songOf = (audio: Uint8Array<ArrayBuffer>) => ({
+  title: "Dance song",
+  audio,
+  instrumental: audio,
+  vocals: audio,
+});
+/** 128 kbit/s MP3 frames at 48 kHz, 24 ms each; 38.4 seconds by default. */
+function song48k(frames = 1600) {
+  const audio = new Uint8Array(frames * 384);
+  for (let i = 0; i < frames; i++) audio.set([0xff, 0xfb, 0x94, 0], i * 384);
+  return songOf(audio);
+}
+
+async function danceCommunity(
+  options: Parameters<typeof web2FirstSongFixture>[0] = {},
+) {
+  const f = await web2FirstSongFixture(options);
+  try {
+    const { env, deployment, configuration, db, fetch } = f.application,
+      config = configuration();
+    for (const path of [
+      "apps/community-wizard/infra/migrations/0015_community_media.sql",
+      "packages/dance/schema.sql",
+      "apps/community-wizard/infra/migrations/0022_dance_private_practice.sql",
+    ])
+      await db.batch(
+        (await readFile(path, "utf8"))
+          .replace(/^--.*$/gm, "")
+          .split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
+          .map((sql) => sql.trim())
+          .filter(Boolean)
+          .map((sql) => db.prepare(sql)),
+      );
+    const terms = "Private practice terms.";
+    const policy = (rubricText: string): DancePrivatePolicyV2 => ({
+      version: "pirate.dance-private-policy/2",
+      configurationRevision: config.configurationRevision,
+      rulesEpoch: 0,
+      mediaEpoch: 0,
+      captureTtlMs: 600_000,
+      consent: {
+        version: "private-review-v2",
+        termsHash: hashText(terms),
+        publicityPolicyHash: hashText("publicity"),
+        text: terms,
+        admission: "admitted",
+      },
+      rulesDocument: "rules",
+      rubricText,
+      mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+    });
+    /** Install the community with or without Dance. */
+    const install = (dance: DancePrivatePolicyV2 | null) =>
+      Object.assign(env, {
+        DANCE_PRIVATE_V2_INPUTS: dance
+          ? {
+              policy: dance,
+              renderer: {
+                fetch: async () => new Response("unused", { status: 503 }),
+              },
+            }
+          : undefined,
+        COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify({
+          schema: "pirate.community-private-practice/1",
+          communityId: config.communityId,
+          installationId: deployment.directoryProfile.installationId,
+          deploymentDigest: hashJson(deployment),
+          activities: {
+            study: null,
+            karaoke: null,
+            dance: dance
+              ? { kind: "private-v2", policyHash: hashJson(dance) }
+              : null,
+          },
+        }),
+      });
+    async function signIn(account: Signer) {
+      const headers = {
+        origin: deployment.origin,
+        "content-type": "application/json",
+      };
+      const challenge = (await (
+        await fetch("/api/auth/challenge", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ address: account.address }),
+        })
+      ).json()) as { id: string; message: string };
+      const verified = await fetch("/api/auth/verify", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: challenge.id,
+          signature: await account.signMessage({ message: challenge.message }),
+        }),
+      });
+      assert.equal(verified.status, 200, await verified.clone().text());
+      const cookie = verified.headers.get("set-cookie")!.split(";")[0]!,
+        { csrf } = (await verified.json()) as { csrf: string },
+        accountId = await db
+          .prepare(
+            "SELECT account_id FROM credential_bindings WHERE lower(subject)=lower(?)",
+          )
+          .bind(account.address)
+          .first<string>("account_id");
+      const auth = { cookie, "x-dance-account": accountId! };
+      return {
+        get: (path: string) => fetch(path, { headers: auth }),
+        post: (path: string, body: unknown) =>
+          fetch(path, {
+            method: "POST",
+            headers: { ...auth, ...headers, "x-csrf-token": csrf },
+            body: JSON.stringify(body),
+          }),
+      };
+    }
+    return {
+      ...f,
+      policy,
+      install,
+      signIn,
+      tick: () => communityScheduled(env),
+      count: async (table: string) =>
+        (await db
+          .prepare(`SELECT count(*) AS n FROM ${table}`)
+          .first<number>("n"))!,
+      selections: async () =>
+        (
+          await db
+            .prepare(
+              "SELECT song_key,reference_id,offer_id,revision,body_json FROM dance_host_selections",
+            )
+            .all<Record<string, unknown>>()
+        ).results,
+      async posted() {
+        const feed = (await (await fetch("/api/feed")).json()) as {
+          posts: { manifest: { postId: `0x${string}` } }[];
+        };
+        return feed.posts[0]!.manifest.postId;
+      },
+      songKey: (postId: `0x${string}`) =>
+        songKeyOf({
+          chainId: 6343,
+          posts: config.postsContract,
+          communityId: config.communityId,
+          postId,
+        }),
+      capabilities: async () =>
+        (await (await fetch("/api/capabilities")).json()) as {
+          dance?: { version: string };
+          danceSongs?: { off: string[]; unsupported: string[] };
+        },
+      async verdicts() {
+        const response = await fetch("/api/public/dance/verdicts");
+        return { status: response.status, body: await response.json() };
+      },
+    };
+  } catch (error) {
+    await f.close();
+    throw error;
+  }
+}
+
+test(
+  "publishing a song turns Dance on by itself, and only the controller can turn it off and on",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await danceCommunity({ song: song48k() });
+    t.after(f.close);
+    const policy = f.policy("Stay on the beat.");
+    f.install(policy);
+
+    // Before the first song there is nothing to list, which is not an error.
+    assert.equal(await f.count("dance_host_context"), 0);
+    assert.deepEqual(await f.verdicts(), {
+      status: 200,
+      body: {
+        version: "pirate.dance-public-verdicts/1",
+        communityId: f.communityId,
+        items: [],
+      },
+    });
+    assert.equal(await f.count("dance_host_context"), 0);
+
+    await f.publish(await f.login());
+    const postId = await f.posted(),
+      songKey = f.songKey(postId),
+      selected = await f.selections();
+    assert.deepEqual(
+      selected.map((row) => [row.song_key, row.reference_id, row.offer_id, row.revision]),
+      [[songKey, "", "", 1]],
+    );
+    assert.equal((await f.capabilities()).dance?.version, "pirate.dance-capability/2");
+    assert.equal((await f.capabilities()).danceSongs, undefined);
+
+    await Promise.all([f.tick(), f.tick()]);
+    assert.deepEqual(await f.selections(), selected);
+
+    const learner = await f.signIn(web2Other as Signer),
+      controller = await f.signIn(web2Controller);
+    const catalogue = async () => {
+      const response = await learner.get(`/api/dance/catalogue?songKey=${songKey}`);
+      assert.equal(response.status, 200, await response.clone().text());
+      return (await response.json()) as {
+        choices: Record<string, unknown>[];
+        consent: { version: string; termsHash: string; publicityPolicyHash: string };
+      };
+    };
+    const open = await catalogue();
+    assert.equal(open.choices.length, 1);
+    const choice = open.choices[0]!;
+    const take = (commandId: string) =>
+      learner.post("/api/dance/captures", {
+        version: "pirate.dance-capture-request/2",
+        commandId,
+        target: {
+          communityId: choice.communityId,
+          songKey: choice.songKey,
+          songRevision: choice.songRevision,
+          audioSha256: choice.audioSha256,
+          reference: choice.reference,
+          offerId: choice.offerId,
+        },
+        publication: { kind: "private" },
+        consent: {
+          accepted: true,
+          version: open.consent.version,
+          termsHash: open.consent.termsHash,
+          publicityPolicyHash: open.consent.publicityPolicyHash,
+        },
+      });
+    const started = await take("take-before-off");
+    assert.equal(started.status, 200, await started.clone().text());
+    const { captureId } = (await started.json()) as { captureId: string };
+
+    const path = `/api/dance/songs/${postId}/switch`;
+    const refused = await learner.post(path, { enabled: false });
+    assert.equal(refused.status, 403);
+    assert.deepEqual(await refused.json(), {
+      error: "dance_song_selection_forbidden",
+    });
+    assert.equal((await catalogue()).choices.length, 1);
+    assert.equal((await controller.post(path, { enabled: "no" })).status, 400);
+    assert.equal(
+      (
+        await controller.post(`/api/dance/songs/0x${"9".repeat(64)}/switch`, {
+          enabled: false,
+        })
+      ).status,
+      404,
+    );
+
+    const off = await controller.post(path, { enabled: false });
+    assert.equal(off.status, 200, await off.clone().text());
+    assert.deepEqual(await off.json(), {
+      version: "pirate.dance-song-switch/1",
+      communityId: f.communityId,
+      postId,
+      enabled: false,
+    });
+    await f.tick();
+    assert.deepEqual((await f.capabilities()).danceSongs, {
+      off: [postId],
+      unsupported: [],
+    });
+    assert.deepEqual((await catalogue()).choices, []);
+    const late = await take("take-after-off");
+    assert.equal(late.status, 409);
+    assert.deepEqual(await late.json(), { error: "dance_song_off" });
+    const kept = await learner.get(`/api/dance/captures/${captureId}/access`);
+    assert.equal(kept.status, 200, await kept.clone().text());
+
+    const on = await controller.post(path, { enabled: true });
+    assert.equal(on.status, 200, await on.clone().text());
+    assert.equal((await f.capabilities()).danceSongs, undefined);
+    assert.equal((await catalogue()).choices.length, 1);
+    assert.deepEqual(await f.selections(), selected);
+
+    // A saved policy that differs is a refusal, never an empty list.
+    f.install(f.policy("Another rubric."));
+    assert.deepEqual(await f.verdicts(), {
+      status: 409,
+      body: { error: "dance_private_policy_changed" },
+    });
+  },
+);
+
+test(
+  "older songs get Dance one tick at a time, only while nothing is published or broadcast, and never against the controller",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await danceCommunity({ song: song48k() });
+    t.after(f.close);
+    const { db } = f.application,
+      owner = await f.login();
+    f.install(null);
+    await f.publish(owner);
+    const first = await f.posted();
+    await f.publish(owner);
+    const second = await f.posted();
+    assert.notEqual(second, first);
+    await f.tick();
+    for (const table of [
+      "dance_host_context",
+      "dance_host_song_keys",
+      "dance_host_selections",
+    ])
+      assert.equal(await f.count(table), 0, table);
+    assert.equal((await f.verdicts()).status, 404);
+
+    f.install(f.policy("Stay on the beat."));
+    const nothingStarted = async (why: string) => {
+      await f.tick();
+      assert.equal(await f.count("dance_host_context"), 0, why);
+      assert.equal(await f.count("dance_host_audio_probes"), 0, why);
+      assert.equal(await f.count("dance_host_selections"), 0, why);
+    };
+
+    // A third song on its way. Its next step is never due, so the tick's own
+    // job recovery leaves it alone.
+    const reserved = await f.reserve(owner);
+    assert.equal(reserved.status, 201, await reserved.clone().text());
+    const { submissionId } = (await reserved.json()) as { submissionId: string };
+    await db
+      .prepare(
+        `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
+         VALUES('waiting-job',?,'','{}','admission',?,0,0)`,
+      )
+      .bind(submissionId, Number.MAX_SAFE_INTEGER)
+      .run();
+    const phase = (value: string) =>
+      db
+        .prepare("UPDATE publication_jobs SET phase=? WHERE job_id='waiting-job'")
+        .bind(value)
+        .run();
+    for (const busy of ["admission", "publication", "catalog_confirm", "uncertain"]) {
+      await phase(busy);
+      await nothingStarted(busy);
+    }
+    await phase("held");
+
+    await db.batch(
+      (
+        await readFile("apps/community-wizard/infra/migrations/0029_live.sql", "utf8")
+      )
+        .replace(/^--.*$/gm, "")
+        .split(";")
+        .map((sql) => sql.trim())
+        .filter(Boolean)
+        .map((sql) => db.prepare(sql)),
+    );
+    await db
+      .prepare(
+        `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+         VALUES(?,'broadcast','setup','account','post','slug','preparing','{}',0,0)`,
+      )
+      .bind(f.communityId)
+      .run();
+    const broadcast = (state: string) =>
+      db.prepare("UPDATE live_broadcasts SET admission_state=?").bind(state).run();
+    await nothingStarted("preparing");
+    await broadcast("live");
+    await nothingStarted("live");
+    await broadcast("ended");
+
+    const controller = await f.signIn(web2Controller),
+      path = `/api/dance/songs/${first}/switch`;
+    const off = await controller.post(path, { enabled: false });
+    assert.equal(off.status, 200, await off.clone().text());
+    const enabled = async () =>
+      (await f.selections()).map((row) => row.song_key).sort();
+    await f.tick();
+    await f.tick();
+    assert.deepEqual(await enabled(), [f.songKey(second)]);
+
+    const on = await controller.post(path, { enabled: true });
+    assert.equal(on.status, 200, await on.clone().text());
+    const both = [f.songKey(first), f.songKey(second)].sort();
+    assert.deepEqual(await enabled(), both);
+
+    // As if both first attempts had been lost: each tick makes one again.
+    await db.exec("DELETE FROM dance_host_selections");
+    await f.tick();
+    assert.equal(await f.count("dance_host_selections"), 1);
+    await f.tick();
+    assert.deepEqual(await enabled(), both);
+  },
+);
+
+test(
+  "a song too short to dance to is set aside once and never blocks publication",
+  { timeout: 300_000 },
+  async (t) => {
+    // 4.8 seconds; the shortest dance is 6.
+    const f = await danceCommunity({ song: song48k(200) });
+    t.after(f.close);
+    f.install(f.policy("Stay on the beat."));
+    await f.publish(await f.login());
+    const postId = await f.posted();
+    assert.deepEqual((await f.capabilities()).danceSongs, {
+      off: [],
+      unsupported: [postId],
+    });
+    const marks = async () =>
+      (
+        await f.application.db
+          .prepare(
+            "SELECT after_id,revision FROM community_media_recovery WHERE community_id LIKE 'dance-song:%'",
+          )
+          .all()
+      ).results;
+    const first = await marks();
+    assert.equal(first.length, 1);
+    await f.tick();
+    await f.tick();
+    // A second attempt would have advanced the saved mark.
+    assert.deepEqual(await marks(), first);
+    assert.equal(await f.count("dance_host_selections"), 0);
+  },
+);
+
+test("a 48 kHz song keeps its receipt, and other rates are placed on the same clock", async () => {
+  const measured = await probeDanceSongAudio(song48k().audio);
+  assert.equal(measured.samples, 1600 * 1152);
+  // Written out, because saved selections are bound to the hash of these bytes.
+  assert.equal(
+    measured.receiptBytes,
+    `{"audioSha256":"${sha256(song48k().audio)}","bitrateBps":128000,"bitrateMode":"constant","container":"mp3","durationMs":38400,"frames":1600,"mimeType":"audio/mpeg","sampleRateHz":48000,"samples":1843200,"schema":"pirate.dance-song-audio-probe/1"}`,
+  );
+
+  for (const [header, bytes, rate, samples] of [
+    // 1600 frames of 1152 at 44.1 kHz, then of 576 at 22.05 kHz.
+    [[0xff, 0xfb, 0x90, 0], 417, 44_100, 2_006_204],
+    [[0xff, 0xf3, 0x80, 0], 208, 22_050, 2_006_204],
+  ] as const) {
+    const audio = new Uint8Array(1600 * bytes);
+    for (let i = 0; i < 1600; i++) audio.set(header, i * bytes);
+    const other = await probeDanceSongAudio(audio);
+    assert.equal(other.sampleRate, 48_000);
+    assert.equal(other.samples, samples);
+    const receipt = JSON.parse(other.receiptBytes) as Record<string, unknown>;
+    assert.equal(receipt.schema, "pirate.dance-song-audio-probe/2");
+    assert.equal(receipt.sourceSampleRateHz, rate);
+    assert.equal(receipt.frames, 1600);
+  }
+});
+
+test(
+  "a real 44.1 kHz MP3 gets Dance on publication and is rendered from the right moment",
+  { timeout: 300_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "pirate-dance-44k-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const songPath = join(dir, "song.mp3"),
+      takePath = join(dir, "take.mp4"),
+      outputPath = join(dir, "rendition.mp4");
+    // Low tone for ten seconds, then a high one: the cut can be heard.
+    await exec("ffmpeg", [
+      "-v", "error",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=10",
+      "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100:duration=10",
+      "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1",
+      "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+      songPath,
+    ]);
+    await exec("ffmpeg", [
+      "-v", "error",
+      "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=30:d=6",
+      "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p",
+      takePath,
+    ]);
+    const audio = new Uint8Array(await readFile(songPath)),
+      take = new Uint8Array(await readFile(takePath));
+
+    const f = await danceCommunity({ song: songOf(audio) });
+    t.after(f.close);
+    f.install(f.policy("Stay on the beat."));
+    await f.publish(await f.login());
+    const [row, ...others] = await f.selections();
+    assert.ok(row);
+    assert.equal(others.length, 0);
+    assert.equal((await f.capabilities()).danceSongs, undefined);
+    const selected = JSON.parse(String(row.body_json)) as {
+      audioSha256: string;
+      songDurationSamples: number;
+      startSample: number;
+      durationSamples: number;
+    };
+    assert.equal(selected.audioSha256, sha256(audio));
+    // Twenty seconds on the 48 kHz clock, give or take the encoder's padding.
+    assert.ok(Math.abs(selected.songDurationSamples / 48_000 - 20) < 0.15);
+    assert.deepEqual([selected.startSample, selected.durationSamples], [0, 336_000]);
+
+    const song = {
+      communityId: f.communityId,
+      songKey: String(row.song_key),
+      songRevision: 1,
+      audioSha256: sha256(audio).slice(2),
+      durationSamples: selected.songDurationSamples,
+      title: "Dance song",
+    } satisfies PublishedMediaSong;
+    const processor = new FFmpegMediaProcessor({
+      tempRoot: dir,
+      loadSong: async () => audio,
+    });
+    /** Upward zero crossings a second in the rendered sound: its pitch. */
+    const pitch = async (startSeconds: number) => {
+      const rendered = await processor.render(
+        take,
+        {
+          recordingSha256: sha256(take).slice(2),
+          audioSha256: song.audioSha256,
+          startSample: startSeconds * 48_000,
+          durationSamples: 6 * 48_000,
+        } as MediaRecord,
+        song,
+      );
+      assert.ok(Math.abs(rendered.facts.durationMs - 6_000) <= 100);
+      await writeFile(outputPath, rendered.bytes);
+      const { stdout } = await exec(
+        "ffmpeg",
+        [
+          "-v", "error", "-i", outputPath, "-map", "0:a:0",
+          "-ss", "0.5", "-t", "5", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+        ],
+        { encoding: "buffer", maxBuffer: 2 * 1024 * 1024 },
+      );
+      let crossings = 0;
+      for (let i = 2; i + 1 < stdout.length; i += 2)
+        if (stdout.readInt16LE(i - 2) < 0 && stdout.readInt16LE(i) >= 0) crossings++;
+      return crossings / 5;
+    };
+    // Ten seconds counted at 44.1 kHz instead would land at 10.9 seconds, and
+    // four seconds at 4.35, whose six-second cut would run into the high tone.
+    assert.ok(Math.abs((await pitch(10)) - 880) < 10);
+    assert.ok(Math.abs((await pitch(4)) - 440) < 5);
+  },
+);

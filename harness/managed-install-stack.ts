@@ -99,6 +99,15 @@ export async function preflightStack(loaded: LoadedManagedWeb2Package) {
   await packageFiles(loaded);
 }
 
+/** Alchemist's layer adds a console logger beside the caller's loggers, and the
+ * launcher refuses a reply with any other output. The inner silent logger
+ * replaces that set for the program. The outer one covers layer setup and
+ * cleanup. Log text is dropped, because it could contain private values. */
+export function runQuiet<T>(E: any, Logger: any, library: any, program: any): Promise<T> {
+  const quiet = Logger.layer([Logger.make(() => {})]);
+  return E.runPromise(program.pipe(E.provide(quiet), E.provide(library), E.scoped, E.provide(quiet)));
+}
+
 export async function stack(config: InstallConfig, loaded: LoadedManagedWeb2Package, auth: string,
   bootstrap?: {plan: ManagedWeb2PlanSummary; active(): void}): Promise<Stack> {
   const create = bootstrap?.plan;
@@ -115,6 +124,7 @@ export async function stack(config: InstallConfig, loaded: LoadedManagedWeb2Pack
     process.env = runtime;
     const A = await import(root + "/alchemy/lib/Alchemist/index.js");
     const E = await import(root + "/effect/dist/Effect.js");
+    const Logger = await import(root + "/effect/dist/Logger.js");
     const { State } = await import(root + "/alchemy/lib/State/index.js");
     const target = { stack: profile.prefix, stage: "managed" };
     const program = E.gen(function* (): Generator<any, Stack, any> {
@@ -174,6 +184,6 @@ export async function stack(config: InstallConfig, loaded: LoadedManagedWeb2Pack
       }
       return { database: out.database, recognitionDatabase: out.recognitionDatabase, queue: out.queue, recognitionQueue: out.recognitionQueue, workers };
     });
-    return await E.runPromise(program.pipe(E.provide(A.layer()), E.scoped));
+    return await runQuiet<Stack>(E, Logger, A.layer(), program);
   } finally { process.env = prior; process.chdir(cwd); }
 }

@@ -25,7 +25,7 @@ async function approve(f: Fixture) {
 }
 
 test("ambiguous registration after lost reply settles on explicit redeem via status recheck without repeating redeem or broadcast", async () => {
-  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
   try {
     await approve(f);
     f.dropRedeemReply();
@@ -80,7 +80,7 @@ test("ambiguous registration after lost reply settles on explicit redeem via sta
 });
 
 test("failed status recheck during explicit redeem never repeats redeem, never swallows errors, and preserves ambiguous journal", async () => {
-  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
   try {
     await approve(f);
     f.dropRedeemReply();
@@ -198,7 +198,7 @@ test("failed status recheck when approval is already expired does not misroute i
 });
 
 test("genuine non-delivery confirms absence via status first and delivers explicit redeem once", async () => {
-  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const f = await hostedWizardFixture({ scriptedInstallation: true, holdRegistration: true });
   try {
     await approve(f);
     f.loseRedeemBeforeDelivery(1);
@@ -218,7 +218,7 @@ test("genuine non-delivery confirms absence via status first and delivers explic
     });
 
     view = await f.send("redeem", {});
-    assert.deepEqual(order, ["/status", "/redeem"]);
+    assert.deepEqual(order, ["/status", "/readiness", "/redeem"]);
     assert.equal(f.redeemDeliveries(), 1);
     assert.equal(f.broadcasts(), 1);
     assert.equal(view.registrationRetryRequired, false);

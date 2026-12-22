@@ -40,16 +40,31 @@ test("Web2 /terms and /privacy serve plain editable pages in the community's nam
 
   for (const text of [termsText, privacyText]) {
     assert.equal(/\bpirate\b/i.test(text), false);
-    assert.equal(/\bwallet\b/i.test(text), false);
     assert.match(text, /Dance/);
     assert.match(text, /Study/);
     assert.match(text, /Karaoke/);
   }
+  assert.equal(/\bwallet\b/i.test(termsText), false);
+  // A member must be able to read that a failed dance is public as well.
+  assert.match(privacyText, /the result is public and stays\. It shows your wallet address/);
+  assert.match(privacyText, /This is also true when you did not pass\./);
+  assert.match(privacyText, /for up to seven days, or until the reviewer decides, and is then deleted/);
   assert.match(termsText, /Signing in does not authorize any payment/);
   assert.match(termsText, /Study and Karaoke results stay with the community/);
-  assert.match(privacyText, /Dance verdicts are public and permanent on chain/);
+  assert.match(privacyText, /It does not include private recordings, transcripts or retry history\./);
+  // Said once, in the Dance paragraph.
+  assert.equal(/Dance verdicts are public/i.test(privacyText), false);
+  assert.match(termsText, /once the operator decides, the Dance verdict is public and permanent\./);
+  // Posting screens carry no disclaimer, so Terms must say it in both languages.
+  assert.match(termsText, /When you post a video, anyone can watch it and hear its original audio\./);
+  assert.match(termsText, /The record of the post is public and permanent, and copies of the video and its audio can remain after you remove it\./);
+  assert.match(termsText, /A Dance video is posted only if you choose to post it and it passes; the Dance verdict is public either way\./);
+  assert.match(termsText, /يمكن لأي شخص مشاهدته وسماع صوته الأصلي\. سجل النشر علني ودائم، وقد تبقى نسخ من الفيديو وصوته بعد إزالته\./);
+  assert.match(termsText, /أما نتيجة مراجعة الرقص فهي علنية في الحالتين\./);
+  for (const text of [termsText, privacyText])
+    assert.equal(/on[ -]chain|IPFS|blockchain|testnet/i.test(text), false);
   assert.equal(/may be corrected or marked invalid/i.test(termsText), false);
-  assert.match(termsText, /testnet/i);
+  for (const text of [termsText, privacyText]) assert.match(text, /on a test network/);
   assert.match(privacyText, /ElevenLabs/);
   assert.match(privacyText, /thirty days/i);
   assert.equal(/revoking enrollment/i.test(termsText), false);

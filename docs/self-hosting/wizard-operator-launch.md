@@ -6,6 +6,14 @@ It never clicks Connect wallet, an approval or anything in a wallet. It has no c
 
 Passing a check in this tool never invites the owner. It only permits the reviewer to consider an invitation. The reviewer gives every invitation.
 
+## When to use this tool
+
+Use this tool only with [stopped-host delivery](managed-install.md#stopped-host-delivery). It always expects the attended service to stop after Approval 2, and it pairs the same window a second time before Approval 3.
+
+It does not work with [one attended session](managed-install.md#one-attended-session-on-a-fresh-host). For that method the owner uses an ordinary browser as described in [From a bare server to a working community site](../BARE-SERVER-GUIDE.md). There is one pairing, and nothing stops or restarts between Approval 2 and Approval 4.
+
+Choose one method before the key agent starts. Never switch or combine them on the same installation.
+
 ## Before the sitting
 
 The tool works only with a fresh setup. It has no resume option, because a saved setup can continue an approved installation as soon as the service starts. Before ready, one refused key, one failed DNS check or one failed signing check ends the run. If the name was already saved, this command will not accept that host again. Agree in advance whether such a host is replaced or finished by hand.
@@ -70,7 +78,7 @@ Never reload the setup tab. Some setup pages send their next step by themselves 
 
 The TXT value exists only after the tool has saved the domain. The answer tool below shows the hold, and `dns.json` in the handoff directory holds the record to publish.
 
-The hold can wait as long as the paired session and the domain challenge last, which is seven days. This is a technical limit and not a deadline for the owner.
+The hold can wait as long as the domain challenge lasts, which is seven days. The paired session lasts 30. This is a technical limit and not a deadline for the owner.
 
 The tool clicks Check only once, and a failed check ends the run. Before answering, confirm both of these.
 
@@ -88,9 +96,9 @@ The receipt has `hostname`, `txtName`, `txtValue`, `serverIpv4` and `routingAddr
 
 ## A stale safe block at the wallet page
 
-The wallet page checks signing as soon as it opens. In `9e4ab587` this checks the signing origin. That release has no automatic retry of the signing check. The separate provisioning preflight still checks the safe block.
+The wallet page checks signing as soon as it opens. If the service answers that the safe block is stale, the page repeats the check by itself until a newer block arrives.
 
-On releases whose page repeats the signing check after a stale safe block, the tool allows one repeat per stale reply and reads the setup state before each repeat. It waits up to 600 seconds for Connect wallet. If the block stays stale, the run ends as `step_timeout`.
+The tool allows one repeat per stale reply and reads the setup state before each repeat. It waits up to 600 seconds for Connect wallet. If the block stays stale, the run ends as `step_timeout`.
 
 No other request may be repeated. Any other failed answer ends the run as `signing_unavailable`. A failure in the first moment can be reported as `speech_rejected`, so read the host's own record before blaming the speech key.
 
@@ -119,10 +127,10 @@ All answers below are `true` unless another value is shown.
 | `preflight`, green | `firstRecorded`, `secondRecorded`, and `evaluatedAtIso` copied from the report | Both reports are recorded |
 | `preflight`, not green | `again` | The cause is fixed. The preflight then runs again |
 | `connected` | `ownerConnected` | The reviewer invited Connect and the owner has finished it |
-| `prepared` | `enrollmentArmed`, `signersCompared`, `enrollmentId`, `gasBalanceWei` | Enrollment is armed for this ID, and both signer addresses match the launch record |
-| `before-install` | `enrollmentStillArmed` | Approval 1 is done and a fresh `observe` shows nothing else changed |
+| `prepared` | `signersCompared`, `gasBalanceWei` | Both signer addresses match the launch record. Enrollment is not armed |
+| `before-install` | `enrollmentArmed`, `enrollmentId` | Approval 1 is done, enrollment is armed for this ID, and a fresh `observe` shows nothing else changed |
 | `before-delivery` | `windowLeftOpen`, `enrollmentClosed` | Approval 2 is done, the registration is safe, and enrollment is disarmed and observed as closed |
-| `pair-again` | The new pairing code, with `--code` | The service has restarted and the forward is open again |
+| `pair-again` | The new pairing code, with `--code` | Stopped-host delivery is done, the service has restarted and the forward is open again |
 | `before-publishing` | `deliveryRecorded`, `agentStartedFirst` | Delivery is recorded and the key agent started first. The limits are still closed |
 | `before-publishing-approval` | `termsCompared` | The owner has opened the limits, and the limits and dates on the page match the accepted terms |
 | `before-activation` | `attachPassed`, `healthPassed`, `batchCompared` | Approval 3 is done and the saved batch matches the launch plan |
@@ -133,9 +141,11 @@ All answers below are `true` unless another value is shown.
 | `after-drive` | `again`, as `true` or `false` | Only asked when Post was certainly never clicked |
 | `finish` | One of the endings below | The owner agrees that the sitting is over |
 
-At `prepared`, the answer tool prints the `controller` and `publisher` addresses. Compare both with the launch record. The page shows only the community name and address there.
+At `prepared`, the answer tool prints the `controller` and `publisher` addresses. Compare both with the launch record. The page shows the community name, its address and the connected wallet, which is the `controller`.
 
-`enrollmentId` and `gasBalanceWei` are strings. The enrollment ID is in the question's own file, `prepared-1.json`, in the handoff directory. Read the balance from the chain. Never ask the owner for it. `handle` is `names_not_configured` or `handle_already_settled`. To stop at `confirm-start`, answer `{"stop": true}`.
+`enrollmentId` and `gasBalanceWei` are strings. The enrollment ID is in the file of an earlier question, `prepared-1.json`, in the handoff directory. Read the balance from the chain. Never ask the owner for it. `handle` is `names_not_configured` or `handle_already_settled`. To stop at `confirm-start`, answer `{"stop": true}`.
+
+Plan and arm only after Approval 1, while `before-install` is waiting. An answer to `prepared` that contains `enrollmentArmed` is refused. Until arming, the owner's page shows “Waiting for registration to open”, and `before-install` refuses with `registration_closed`. The page reads the change within 15 seconds and then offers Approval 2 by itself, but the owner still waits for the invitation. `registration_service_outdated` means that the enrollment service must be upgraded first.
 
 While enrollment is armed, `observe` reports `prepared`. Only the reply to `arm-service` reports `armed`. If disarming gives no clear result, do not repeat it and tell the reviewer.
 
@@ -143,16 +153,18 @@ While enrollment is armed, `observe` reports `prepared`. Only the reply to `arm-
 
 1. Finish the check that belongs to the hold.
 2. Use the separate safe-block check in the launch order. Run `connect` for Connect and Approvals 1 and 2, then `prompt` for Approvals 3 and 4 and site sign-in. The browser tool does not check the age for an invitation.
-3. Before Approvals 1 and 2, run the answer tool once more and read `secondsLeft`. Approval 1 needs 900 seconds and Approval 2 needs 600. The wait in item 2 uses up this time, so an earlier reading does not count.
+3. Before Approvals 1 and 2, run the answer tool once more and read `secondsLeft`. Approval 1 needs 900 seconds and Approval 2 needs 600. Below 900 before Approval 1, the page waits for the end of the approval and renews it by itself, and the answer tool says `approval_renewing`. Answer the same question again once the page offers Approval 1. The wait in item 2 uses up this time, so an earlier reading does not count.
 4. Report both numbers to the reviewer, who then invites the owner or holds.
 
 For Approval 1, the answer tool shows the time while the next question, `before-install`, is waiting. For Approval 2, it shows it while `before-delivery` is waiting.
 
-Invite Approval 1 soon after arming. If it is invited with only 900 seconds left, just 300 remain for signing, preparing the plan and the operator's answer, because `before-install` needs 600.
+With a policy of 30 days there is time for a pause after Approval 1. With a short one, invite Approval 1 as early as possible. Planning, review and arming now follow it, and `before-install` still needs 600 seconds after them. If Approval 1 is invited with only 900 seconds left, just 300 remain for all of that. In the recorded runs `plan` took 51 seconds and `arm-service` up to 142, without the review between them.
 
-The approval time starts when the owner connects. Before Connect is invited, have everything ready for arming, the signer comparison, the balance read and the safe-block check, so that they can be done without delay once the owner has connected.
+The approval time starts when the owner connects. Before Connect is invited, have everything ready for the signer comparison, the balance read, the safe-block check and arming, so that they can be done without delay.
 
 ## The restart before Approval 3
+
+This restart belongs to stopped-host delivery. Do not follow this section in a single attended session.
 
 After `before-delivery` passes, the tool locks the setup tab. A click there sends nothing until the second pairing succeeds.
 
@@ -163,7 +175,7 @@ Stop the attended service by the host runbook, not with `systemctl stop`. When t
 3. Open the forward again on the same local port. The tool is tied to that address and refuses any other.
 4. Start the attended boot and send the new code with `--code`.
 
-At `pair-again`, `connection_lost` means the tool stopped before clicking Connect. Only in that case can the operator submit the same unused code once the forward works. Never reuse a code after any other result. For an expired or refused code, use `pair` in the attended boot terminal if it offers that command. Never request a code after `pairing_unconfirmed`.
+At `pair-again`, `connection_lost` means the tool stopped before clicking Connect. Only in that case can the operator submit the same unused code once the forward works. Never reuse a code after any other result. For an expired or refused code, type `pair` in the attended boot terminal and press Enter. It prints a fresh 24-hour code without another restart. Never request a code after `pairing_unconfirmed`.
 
 If the tool cannot establish the result of the click, `pairing_unconfirmed` closes the remaining write permissions. The tool asks for no further code. Keep `finish` open and report the stop to the reviewer. It accepts only `hard_stop`.
 
@@ -185,10 +197,10 @@ Only `hard_stop` remains in these cases. After `pairing_unconfirmed`, `finish` r
 
 | Situation | Where it stops |
 | --- | --- |
-| The approval was renewed before Approval 1 | `connected` or `prepared`, `approval_expired` |
-| Fewer than 900 seconds remain before Approval 1 | `prepared`, `approval_time_short` |
+| The approval ended and the host cannot renew it, or it was signed too late | `connected` or `prepared`, `approval_expired` |
+| Fewer than 900 seconds remain before Approval 1 and the host does not renew it | `prepared`, `approval_time_short` |
 | Approval 1 is signed, but less than 600 seconds remain | `before-install`, `approval_time_short` |
-| The enrollment approval was renewed after `prepared` passed | `before-install`, `identity_mismatch` |
+| The enrollment is another one than `prepared` accepted, or its approval ends earlier | `before-install`, `identity_mismatch` |
 | The second pairing may have used the code and its outcome is unknown | `finish`, `pairing_unconfirmed` |
 | The limits are opened before the restart | `before-delivery` or `pair-again`, `publishing_too_early` |
 | The limits are opened before `before-publishing` passes | `before-publishing`, `publishing_too_early` |

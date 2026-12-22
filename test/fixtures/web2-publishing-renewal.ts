@@ -126,7 +126,7 @@ export async function renewalFixture(
           kind: "registration",
           state: "consumed",
           transactionHash,
-          receipt: {},
+          receipt: { transactionHash, blockNumber: String(f.records[0].block), blockHash: f.state.hash },
         },
       ],
     },

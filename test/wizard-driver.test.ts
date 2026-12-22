@@ -194,6 +194,7 @@ test("classification and hazard guards refuse existing approved installs, uncert
     "offline_upgrade_or_recovery",
   );
   assert.equal(checkHazardState(cleanFresh, "Setup stopped", false), "setup_stopped");
+  assert.equal(checkHazardState(cleanFresh, "The registration service needs an update", false), "registration_service_outdated");
 
   const returningLive = {
     ...cleanFresh,
@@ -297,6 +298,8 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
     const secret = randomBytes(32);
     const posts: string[] = [];
     let stateReads = 0;
+    // An empty vault that accepts a key without calling a provider.
+    let stored: object | null = null;
 
     const paired = await startPairedOperator({
       installationId: inputs.hostInstallationId ?? "wizard-driver-test",
@@ -309,7 +312,14 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
       createRuntime: async (authorization) => {
         const runtime = await createWeb2WizardRuntime({
           ...inputs,
-          mediaStorage: { status: async () => null } as never,
+          mediaStorage: {
+            status: async () => stored,
+            async checkAndSave() {
+              const check = { pinCount: 0, responseSha256: "a".repeat(64), checkedAt: 1 };
+              stored = { generation: 1, savedAt: 1, check, observation: { outcome: "ok", checkedAt: 1 } };
+              return { state: "saved", generation: 1, recovered: false };
+            },
+          } as never,
           speechCredential: { status: async () => null } as never,
           directory,
           dist,
@@ -372,12 +382,13 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
     await mismatchServer.close();
   }
 
-  // 2. Fresh mode against real compiled Wizard page: exercises Name -> Addresses -> Add domain -> Connect domain -> Storage.
+  // 2. Fresh mode against real compiled Wizard page: exercises Name -> Storage -> Addresses -> Add domain -> Connect domain -> Speech.
   const freshServer = await startRealPaired();
   try {
     const events: DriverEvent[] = [];
     const communityName = "RAW_FRESH_COMMUNITY_909";
     const domain = "songs-909.example.test";
+    const filebaseKey = "RAW_FRESH_STORAGE_909";
     const code = await runWizardDriver({
       origin: freshServer.origin,
       externalTmpdir: externalTmp,
@@ -390,11 +401,13 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
         communityName,
         domain,
         handoffDirectory: freshServer.directory,
+        filebaseKey,
       },
       emit(e) {
         events.push(e);
         if (e.event === "hold" && e.step === "dns") {
-          assert.deepEqual(freshServer.posts, ["/api/web2/identity-save", "/api/web2/dns-select"]);
+          assert.deepEqual(freshServer.posts,
+            ["/api/web2/identity-save", "/api/web2/storage-save", "/api/web2/dns-select"]);
           const evidence = readFileSync(join(freshServer.directory, "dns.json"), "utf8");
           assert(evidence.includes("_pirate-challenge." + domain));
           assert(evidence.includes("pirate-verify="));
@@ -404,17 +417,18 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
       },
       notify: async () => true,
     });
-    assert.equal(code, 3, "should stop at Connect storage when filebaseKey is omitted");
+    assert.equal(code, 3, "should stop at Connect speech when elevenLabsKey is omitted");
     assert.equal((await readdir(freshServer.nonceDir)).length, 1);
     assert.deepEqual(freshServer.posts, [
       "/api/web2/identity-save",
+      "/api/web2/storage-save",
       "/api/web2/dns-select",
       "/api/web2/dns-check",
     ]);
     assert.equal(events.at(-1)?.event, "blocked");
-    assert.equal(events.at(-1)?.step, "storage");
+    assert.equal(events.at(-1)?.step, "speech");
     assert.equal(events.at(-1)?.reason, "missing_input");
-    assertNoRawLeaks(JSON.stringify(events), [freshServer.pairingCode, communityName, domain, "pirate-verify="]);
+    assertNoRawLeaks(JSON.stringify(events), [freshServer.pairingCode, communityName, domain, filebaseKey, "pirate-verify="]);
   } finally {
     await freshServer.close();
   }

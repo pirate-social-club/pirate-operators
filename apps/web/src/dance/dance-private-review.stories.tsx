@@ -94,5 +94,5 @@ export const PassedPrivate = result(
 export const NotPassed = result(
   "not_passed",
   "Not passed",
-  "Your dance did not pass review. Your video was not posted publicly.",
+  "Your dance didn't pass. The result is public, your video isn't.",
 );

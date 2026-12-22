@@ -79,6 +79,10 @@ function makeExpiredCredit(): RewardCredit {
 beforeEach(() => {
   window.history.replaceState(null, "", "/wallet");
   vi.spyOn(window, "open").mockReturnValue(null);
+  // These cases follow the phone flow, with its tap on Scan palm.
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+  );
   if (typeof window.matchMedia !== "function") {
     Object.defineProperty(window, "matchMedia", {
       writable: true,

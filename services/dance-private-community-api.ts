@@ -191,6 +191,23 @@ export async function dancePrivateCommunityApi(
     );
     return reply(selected.body, selected.fences);
   }
+  const songSwitch = /^\/api\/dance\/songs\/(0x[0-9a-f]{64})\/switch$/.exec(
+    url.pathname,
+  );
+  if (songSwitch) {
+    insist(request.method === "POST", "method_not_allowed", 405);
+    const body = object(await jsonBody(request));
+    exact(body, ["enabled"]);
+    insist(typeof body.enabled === "boolean", "invalid_fields", 400);
+    await session.check();
+    const switched = await catalogue.switchSong(
+      session.actor,
+      songSwitch[1]!,
+      body.enabled,
+      session.fences,
+    );
+    return reply(switched.body, switched.fences);
+  }
   if (url.pathname === "/api/dance/catalogue") {
     insist(request.method === "GET", "method_not_allowed", 405);
     const cursor = url.searchParams.get("cursor");

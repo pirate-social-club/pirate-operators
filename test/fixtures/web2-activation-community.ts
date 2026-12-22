@@ -24,6 +24,7 @@ import { directoryInstanceId } from "../../packages/community/shared-identity.ts
 import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
 import { prepareWeb2Registration } from "../../packages/community/web2-registration-chain.ts";
 import type { LinuxWeb2Draft, LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
+import type { StateWriterConflict } from "../../packages/community-setup/state-writer-conflicts.ts";
 import { danceVerdictsAbi } from "../../packages/dance-chain/v2/abi.ts";
 import { a, h } from "./web2-directory.ts";
 import { wizardInputs } from "./web2-wizard-inputs.ts";
@@ -53,6 +54,7 @@ export const savedStorage = {
 } as unknown as CommunityMediaStorage;
 
 export interface ChainState {
+  stalledSafe?: boolean;
   learning: Hex;
   dance: Hex;
   link: Hex;
@@ -92,7 +94,7 @@ export function rpc(initial: Partial<ChainState> = {}) {
               number: SAFE,
               hash: fault === "reorg" && blockReads++ > 0 ? h("b") : h("a"),
               parentHash: h("9"),
-              timestamp: "0x" + (NOW - (fault === "stale" ? 601 : 5)).toString(16),
+              timestamp: "0x" + (NOW - (fault === "stale" || (state.stalledSafe && params[0] === "safe") ? 601 : 5)).toString(16),
               transactions: [],
             };
           assert.equal(method, "eth_call");
@@ -135,7 +137,7 @@ const wire = (value: unknown): unknown =>
   JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
 
 /** One host directory that can be reopened, as a service restart does. */
-export async function host(t: TestContext) {
+export async function host(t: TestContext, firstActivation?: () => Promise<boolean>) {
   const root = await mkdtemp(join(tmpdir(), "web2-activation-community-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = join(root, "wizard"),
@@ -161,8 +163,13 @@ export async function host(t: TestContext) {
     /** Null loses the reply, as a dropped connection would. */
     registration: null as "dispatched" | "consumed" | null,
     applyFails: false,
+    /** The installer refuses with this assertion, as the controller does. */
+    applyRefusal: undefined as string | undefined,
+    onApply: () => {},
     hostedRequests: 0,
     probes: 0,
+    /** Other containers that use the community's storage. */
+    stateWriters: [] as StateWriterConflict[],
   };
   let identity: Record<string, unknown> = {};
   const transport: typeof fetch = async (url, init) => {
@@ -201,6 +208,8 @@ export async function host(t: TestContext) {
         typedData: wire(enrollmentTypedData(enrollment)),
       });
     }
+    if (path === "/readiness")
+      return Response.json({ schema: "pirate.hosted-enrollment-readiness/1", enrollmentId: body.enrollmentId, registration: "open" });
     assert(path === "/redeem" || path === "/status", `unexpected hosted path ${path}`);
     if (service.registration === null) throw new Error("simulated lost reply");
     return Response.json({
@@ -250,6 +259,7 @@ export async function host(t: TestContext) {
         }),
       } as unknown as CommunitySpeechCredential,
       installation: {
+        stateWriterConflicts: async () => service.stateWriters,
         async prepare(value) {
           const draft = value as LinuxWeb2Draft,
             planId = "plan-1";
@@ -282,13 +292,16 @@ export async function host(t: TestContext) {
           return plan;
         },
         async apply() {
+          service.onApply();
           if (service.applyFails) throw new Error("simulated interruption");
+          assert(!service.applyRefusal, service.applyRefusal);
           return observed();
         },
         status: async () => observed(),
         close: async () => {},
       },
       activation: {
+        ...(firstActivation && { firstActivation }),
         template,
         chain: {
           client: chain.client,

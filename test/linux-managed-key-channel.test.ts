@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { connect } from "node:net";
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -83,6 +83,10 @@ function signPacket(key: Uint8Array, request: Record<string, unknown>) {
   return { request, mac };
 }
 
+function signResponse(key: Uint8Array, body: Record<string, unknown>) {
+  return { ...body, mac: signPacket(key, body).mac };
+}
+
 async function sendRawPacket(socketPath: string, packet: unknown): Promise<Record<string, unknown> | null> {
   return await new Promise((resolve, reject) => {
     const socket = connect(socketPath);
@@ -152,7 +156,7 @@ async function createChannelFixture(options?: {
   const agentDirectory = join(root, "agent");
   const socket = join(agentDirectory, "agent.sock");
 
-  const startAgent = () =>
+  const startAgent = (changes: Partial<Parameters<typeof startManagedKeyAgent>[0]> = {}) =>
     startManagedKeyAgent({
       socket,
       directory: agentDirectory,
@@ -165,6 +169,7 @@ async function createChannelFixture(options?: {
       permittedProfileDigests: new Set(),
       capturedRoots: [join(root, "cohort")],
       ...(options?.clock ? { clock: options.clock } : {}),
+      ...changes,
     });
 
   let agent = await startAgent();
@@ -184,6 +189,12 @@ async function createChannelFixture(options?: {
     authenticationKey,
     secretKey,
     client,
+    lease,
+    trust,
+    stopAgent: () => agent.close(),
+    async startAgent(changes?: Parameters<typeof startAgent>[0]) {
+      agent = await startAgent(changes);
+    },
     async restartAgent() {
       await agent.close();
       await rm(socket, { force: true });
@@ -372,3 +383,167 @@ test(
     await access(join(fixture.agentDirectory, "used-" + hash(exactBoundNonce) + ".json"));
   },
 );
+
+/** A client as the installed web service opens it, beside the fixture's pinned
+ * client. `read` returns the served key, so equality proves the real agent. */
+async function reattachFixture(t: TestContext) {
+  const f = await createChannelFixture();
+  t.after(() => f.close());
+  const client = await createManagedKeyClient({
+    socket: f.socket, installationId: f.installationId, authenticationKey: f.authenticationKey,
+    lease: f.lease, reattach: { trust: f.trust },
+  });
+  t.after(() => client.dispose());
+  const read = () => client.withKey("master", 1, async (bytes) => Buffer.from(bytes).toString("hex"));
+  const expected = f.secretKey.toString("hex");
+  const exchanges = async () => (await readdir(f.agentDirectory)).filter((name) => name.startsWith("used-")).length;
+  assert.equal(await read(), expected);
+  assert.equal(await exchanges(), 1, "an unchanged agent needs no attachment");
+  return { ...f, client, pinned: f.client, read, expected, exchanges };
+}
+
+test("a running client reattaches to each restarted agent after one shared proof", { timeout: 20_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  for (let restart = 0; restart < 3; restart++) {
+    await f.stopAgent();
+    // No agent: the request fails here and the client stays usable.
+    await assert.rejects(f.read(), { code: "ENOENT" });
+    await f.startAgent();
+    const before = await f.exchanges();
+    assert.deepEqual(await Promise.all([f.read(), f.read(), f.read()]), Array(3).fill(f.expected));
+    assert.equal(await f.exchanges() - before, 4, "one attachment and three requests");
+    assert.equal(await f.read(), f.expected);
+    assert.equal(await f.exchanges() - before, 5, "the proof is not repeated");
+  }
+  f.client.dispose();
+  await assert.rejects(f.read());
+});
+
+test("a client without reattachment still refuses a replaced socket", { timeout: 20_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  await f.stopAgent();
+  // Hold the old inode number so the replacement cannot reuse it.
+  const holder = createServer();
+  await new Promise<void>((resolve) => holder.listen(join(f.agentDirectory, "holder.sock"), resolve));
+  const held = createServer();
+  await new Promise<void>((resolve) => held.listen(join(f.agentDirectory, "held.sock"), resolve));
+  t.after(() => { holder.close(); held.close(); });
+  await f.startAgent();
+  await assert.rejects(
+    f.pinned.withKey("master", 1, async () => {}), /key_agent_changed/);
+  assert.equal(await f.read(), f.expected);
+});
+
+test("reattachment refuses an agent with another key, installation or issuer, then accepts the real one", { timeout: 20_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  const other = generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).toString("base64");
+  const cases: Array<[Parameters<typeof f.startAgent>[0], RegExp]> = [
+    [{ authenticationKey: randomBytes(32) }, /key_channel_incomplete/],
+    [{ installationId: "another-installation" }, /key_channel_incomplete/],
+    [{ trust: { ...f.trust, spki: other } }, /key_agent_changed/],
+  ];
+  for (const [changes, refusal] of cases) {
+    await f.stopAgent();
+    await f.startAgent(changes);
+    await assert.rejects(f.read(), refusal);
+    await assert.rejects(f.read(), refusal, "a refusal is never remembered as attached");
+  }
+  await f.stopAgent();
+  await f.startAgent();
+  assert.equal(await f.read(), f.expected);
+});
+
+test("an impostor socket sees only the attachment request and cannot answer it", { timeout: 20_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  await f.stopAgent();
+  const seen: string[] = [];
+  const impostor = createServer((peer) => {
+    peer.on("error", () => {});
+    peer.once("data", (bytes) => {
+      const { request } = JSON.parse(bytes.toString("utf8"));
+      seen.push(request.action);
+      const body = { requestNonce: request.nonce, installationId: request.installationId, expiresAt: request.expiresAt,
+        value: { schema: "pirate.managed-key-attachment/1", installationId: f.installationId } };
+      peer.end(JSON.stringify(signResponse(randomBytes(32), body)) + "\n");
+    });
+  });
+  await new Promise<void>((resolve) => impostor.listen(f.socket, resolve));
+  await chmod(f.socket, 0o600);
+  await assert.rejects(f.read(), /key_agent_authentication_failed/);
+  assert.deepEqual(seen, ["attach"]);
+  await new Promise<void>((resolve) => impostor.close(() => resolve()));
+  await f.startAgent();
+  assert.equal(await f.read(), f.expected);
+});
+
+test("reattachment refuses wrong mode, owner, type, link and directory before connecting", { timeout: 20_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  await f.restartAgent();
+  const before = await f.exchanges();
+  const refused = async (what: string) => {
+    await assert.rejects(f.read(), /key_agent_changed|backend_private_directory_required/, what);
+    assert.equal(await f.exchanges(), before, what);
+  };
+  for (const mode of [0o660, 0o606, 0o777]) {
+    await chmod(f.socket, mode);
+    await refused("mode " + mode.toString(8));
+  }
+  await chmod(f.socket, 0o600);
+
+  // Another owner needs root to create, so shift this process's own uid.
+  const foreign = await createManagedKeyClient({
+    socket: f.socket, installationId: f.installationId, authenticationKey: f.authenticationKey,
+    lease: { ...f.lease, assertHeld: async () => {} }, reattach: { trust: f.trust },
+  });
+  const getuid = process.getuid!, uid = getuid();
+  process.getuid = () => uid + 1;
+  try {
+    await assert.rejects(foreign.withKey("master", 1, async () => {}), /key_agent_changed/);
+  } finally {
+    process.getuid = getuid;
+  }
+  foreign.dispose();
+  assert.equal(await f.exchanges(), before);
+
+  await chmod(f.agentDirectory, 0o755);
+  await refused("directory open to others");
+  await chmod(f.agentDirectory, 0o700);
+
+  const moved = join(f.root, "moved.sock");
+  await rename(f.socket, moved);
+  await symlink(moved, f.socket);
+  await refused("symbolic link to the real socket");
+  await rm(f.socket);
+  await writeFile(f.socket, "", { mode: 0o600 });
+  await refused("regular file");
+  await rm(f.socket);
+
+  // The real agent's socket, presented from a different directory.
+  const original = f.agentDirectory + ".original";
+  await rename(f.agentDirectory, original);
+  await mkdir(f.agentDirectory, { mode: 0o700 });
+  await rename(moved, f.socket);
+  assert((await lstat(f.socket)).isSocket());
+  await assert.rejects(f.read(), /key_agent_changed/);
+  assert.equal(await f.exchanges(), 0);
+  await rename(f.socket, join(original, "agent.sock"));
+  await rm(f.agentDirectory, { recursive: true });
+  await rename(original, f.agentDirectory);
+  assert.equal(await f.read(), f.expected);
+});
+
+test("the attachment request reveals no key and accepts no other form", { timeout: 20_000 }, async (t) => {
+  const f = await createChannelFixture();
+  t.after(() => f.close());
+  const request = (changes: object) => signPacket(f.authenticationKey, {
+    installationId: f.installationId, action: "attach", ref: "agent", generation: 1, body: null,
+    nonce: randomBytes(24).toString("hex"), expiresAt: Date.now() + 30_000, ...changes,
+  });
+  const reply = await sendRawPacket(f.socket, request({}));
+  assert.deepEqual(reply?.value, {
+    schema: "pirate.managed-key-attachment/1", installationId: f.installationId,
+    issuerDigest: hash(Buffer.from(f.trust.spki, "base64")),
+  });
+  for (const changes of [{ ref: "master" }, { generation: 2 }, { body: {} }])
+    assert.equal(await sendRawPacket(f.socket, request(changes)), null);
+});

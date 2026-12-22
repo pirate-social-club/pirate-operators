@@ -440,20 +440,46 @@ describe("what the form says and offers", () => {
     });
 });
 
-test("a check that fails says so beside its button, without repeating the screen", async () => {
+test("says once that a publish is unconfirmed, also when the check fails", async () => {
+  const server = service(), store = browser();
+  const page = tab(server, store);
+  tabs.push(page);
+  await page.fill();
+  server.fail("seal", 503);
+  await page.tap("Post");
+  await until(() => page.button("Check again") && !page.button("Check again")!.disabled, "Check again");
+  server.fail("list", 500);
+  await page.tap("Check again");
+  await until(() => page.button("Check again") && !page.button("Check again")!.disabled, "the answer");
+  expect(page.text().split("Your song is saved.")).toHaveLength(2);
+  expect(server.publishes()).toBe(1);
+});
+
+test("reads as publishing through a server pause, with nothing to press", async () => {
   const server = service(), store = browser();
   const page = tab(server, store);
   tabs.push(page);
   await page.fill();
   server.state.phase = "uncertain";
   await page.tap("Post");
-  await until(() => page.text().includes("Couldn’t confirm your song"), "the unconfirmed screen");
-  await until(() => page.button("Check again") && !page.button("Check again")!.disabled, "Check again");
-  server.fail("job", 500);
-  await page.tap("Check again");
-  await until(() => page.text().includes("Couldn’t check your song. Try again."), "the line");
-  expect(page.text().split("Your song is saved.")).toHaveLength(2);
-  expect(page.button("Check again")).toBeDefined();
+  await until(() => page.text().includes("Publishing your song"), "the publishing screen");
+  expect(page.button("Check again")).toBeUndefined();
+  expect(page.text()).not.toContain("Couldn’t confirm");
+  expect(server.publishes()).toBe(1);
+});
+
+test("keeps reading when the first look at an accepted song is lost", async () => {
+  const server = service(), store = browser();
+  const page = tab(server, store);
+  tabs.push(page);
+  await page.fill();
+  server.fail("job", 503);
+  await page.tap("Post");
+  await until(() => page.text().includes("Publishing your song"), "the publishing screen");
+  expect(page.alert()).toBe("");
+  expect(page.button("Post")).toBeUndefined();
+  expect(page.button("Check again")).toBeUndefined();
+  expect(server.jobs()).toBe(1);
   expect(server.publishes()).toBe(1);
 });
 

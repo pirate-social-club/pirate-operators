@@ -13,13 +13,13 @@ import { StatusPage, WaitPage } from "./setup/setup-states.tsx";
 type Failure = StoppedFailureBase | { kind: "session-ended" | "connection-lost" };
 
 /** A saved setup that still needs an owner approval, including one interrupted
- * while the server was preparing it. Its next step runs the community check
- * only once, so wait for that check here. Once installation is approved or a
+ * while the server was preparing it. Its next step runs the server's checks
+ * only once, so wait for them here. Once installation is approved or a
  * registration may exist, setup is recovering a real operation and must open
- * without it. */
+ * without them. */
 function awaitsOwnerApproval(view: Web2WizardView) {
   return Boolean(
-    view.activation &&
+    (view.activation || view.stateWritersChecked) &&
       !view.installationApproved &&
       !view.registrationRetryRequired &&
       !view.enrollment?.operations.some((op) => op.kind === "registration") &&
@@ -27,10 +27,11 @@ function awaitsOwnerApproval(view: Web2WizardView) {
   );
 }
 
-/** Opens the Wizard. The server checks the community contracts before it
- * creates an approval, but a reloaded page can start at a saved one and would
- * ask the wallet first. Check again before that page can appear. The Wizard
- * opens on the last reply read here, so a load reads state only once. */
+/** Opens the Wizard. The server checks the community contracts and its other
+ * containers before it creates an approval, but a reloaded page can start at a
+ * saved one and would ask the wallet first. Check again before that page can
+ * appear. The Wizard opens on the last reply read here, so a load reads state
+ * only once. */
 export function CheckedWeb2Wizard() {
   const api = createWeb2WizardClient();
   const [opening, setOpening] = createSignal<Web2Snapshot>();

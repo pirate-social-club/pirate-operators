@@ -4,8 +4,8 @@
   "packages": [
     {
       "name": "@pirate/web-solid-ui",
-      "tarball": "pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.21.tgz",
-      "sha512": "sha512-Cv4zh8uLcJ3EzLDNJtZtkQmVfxLQ5hu5sz4RBUPE5BHK6NZWdN0YfXsZwwgPq7upIj0Y2toG2VbNAVk9FLA4uw==",
+      "tarball": "pirate-web-solid-ui-0.0.0-git.c7cb8783.solid2.22.tgz",
+      "sha512": "sha512-FK9rfSazhwyCz7AM4Y32SHS3yA0YOUP2H9M83I8UhtRQThsKJ6dv0NJmHfk/APOMRUeER83opZjTLSar1MUQWA==",
       "source": {
         "repository": "https://github.com/pirate-social-club/pirate-web-solid",
         "commit": "c7cb87835a1858a1955c820b03d566365e6d42db",
@@ -122,12 +122,17 @@
           "purpose": "Release the sidebar keyboard shortcut when its provider unmounts."
         },
         {
+          "path": "vendor/patches/solid-ui-avatar-image-fill.patch",
+          "sha512": "sha512-ZSpG+fgj/7w36ymTuy8s8tMMSBss2evNR6ErL/7X+1b8H7ZiBsf7oq4WGuoMacURwU1zBfNSbcK1KI2tPldFZg==",
+          "purpose": "Keep a tall avatar image cropped and centered in its circle instead of growing the frame's row."
+        },
+        {
           "path": "vendor/patches/solid-ui-filled-play.patch",
           "sha512": "sha512-zkCANa98AWf+rwdp/DFJ2yP993N2J+JGnccalQsnWrD4U4a8l55kHhz0ktAv0IGZ/2Fd0wPcUh8pHUU+/gBTyA==",
           "purpose": "Default the shared Play icon to its filled weight for the catalog and both apps."
         }
       ],
-      "version": "0.0.0-git.c7cb8783.solid2.21"
+      "version": "0.0.0-git.c7cb8783.solid2.22"
     },
     {
       "name": "@kobalte/core",

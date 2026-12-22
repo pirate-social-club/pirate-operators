@@ -189,6 +189,17 @@ test("Web2 Caddy uses verified upstream TLS, exact Host, private-route refusal a
       "x-pirate-private-forwarder",
     ])
       assert.equal(actual.headers[header], undefined, header);
+    assert.equal(actual.headers["x-pirate-setup-peer"], "loopback");
+    const attemptedSpoof = await f.call("/api/public/community", {
+      localAddress: "127.0.0.2",
+      headers: {
+        Host: new URL(f.ingress.origin).host,
+        "X-Pirate-Setup-Peer": "loopback",
+        "X-Forwarded-For": "127.0.0.1",
+      },
+    });
+    assert.equal(attemptedSpoof.status, 200);
+    assert.equal(JSON.parse(attemptedSpoof.body).headers["x-pirate-setup-peer"], "external");
     assert.notEqual(actual.headers["x-forwarded-for"], "203.0.113.9");
     assert.notEqual(actual.headers["x-forwarded-host"], "attacker.test");
     assert.notEqual(actual.headers["x-forwarded-proto"], "http");
@@ -308,6 +319,65 @@ test("Web2 ingress startup journal failure stops only its actual child and prese
   } finally {
     await f.close();
   }
+});
+
+test("an old ingress serving the right site cannot make a replacement on another port ready", { timeout: 25000 }, async (t) => {
+  const f = await ingressFixture();
+  t.after(() => f.close());
+  const old = await startPublicIngress(f.ingress, f.lease, () => f.lease.assertHeld());
+  t.after(async () => { await old.stop(); });
+  await f.ready();
+
+  const other = await ingressFixture();
+  t.after(() => other.close());
+  const executable = join(other.root, "wrong-port.mjs");
+  const script = `#!${process.execPath}
+import { createServer } from "node:net";
+createServer().listen(0, "127.0.0.1");
+`;
+  await writeFile(executable, script, { mode: 0o700 });
+  let child: ProcessIdentity | undefined;
+  const lease = {
+    ...other.lease,
+    async record(phase: string, facts: unknown) {
+      const result = await other.lease.record(phase, facts);
+      if (phase === "public-ingress-process") {
+        assert(facts && typeof facts === "object" && "identity" in facts);
+        child = facts.identity as ProcessIdentity;
+      }
+      return result;
+    },
+  };
+  await assert.rejects(async () => {
+    const unexpected = await startPublicIngress(
+      { ...f.ingress, executable, executableSha256: hash(Buffer.from(script)) },
+      lease, () => lease.assertHeld(),
+    );
+    await unexpected.stop();
+  }, /ingress_listener_not_owned/);
+  assert(child);
+  assert.equal(await processIdentity(child.hostPid), null);
+  assert.equal((await f.call()).status, 200);
+  assert.deepEqual(await processIdentity(old.identity.hostPid), old.identity);
+});
+
+test("two real ingress processes cannot share the same public listener", { timeout: 40000 }, async (t) => {
+  const f = await ingressFixture();
+  t.after(() => f.close());
+  const old = await startPublicIngress(f.ingress, f.lease, () => f.lease.assertHeld());
+  t.after(async () => { await old.stop(); });
+  await f.ready();
+
+  // A surviving Caddy may allow another Caddy to bind via SO_REUSEPORT.
+  // A fresh supervisor must refuse to serve traffic alongside it.
+  const fresh = await ingressFixture();
+  t.after(() => fresh.close());
+  await assert.rejects(async () => {
+    const duplicate = await startPublicIngress(f.ingress, fresh.lease, () => fresh.lease.assertHeld());
+    await duplicate.stop();
+  }, new RegExp(`ingress_listener_not_owned_port_${f.ingress.httpsPort}|ingress_start_failed`));
+  assert.equal((await f.call()).status, 200);
+  assert.deepEqual(await processIdentity(old.identity.hostPid), old.identity);
 });
 
 test("Web2 ingress can clean its original child after the real operation lease is lost", async () => {

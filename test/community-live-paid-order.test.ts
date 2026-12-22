@@ -29,9 +29,10 @@ function latch() {
   return { promise, release };
 }
 async function until(condition: () => boolean | Promise<boolean>) {
-  const limit = Date.now() + 12_000;
+  // Only bounds a hang. A lease test can hold Date.now still, so use the monotonic clock.
+  const limit = performance.now() + 60_000;
   while (!(await condition())) {
-    assert.ok(Date.now() < limit, "publication did not reach the required state");
+    assert.ok(performance.now() < limit, "publication did not reach the required state");
     await pause(15);
   }
 }
@@ -48,7 +49,9 @@ function beeFixture() {
     beforeFeedAck: async (_index: number) => {},
     soc: async (_signal: AbortSignal, commit:()=>Promise<Response>) => commit(),
     beforeChunk: async (): Promise<Response|void> => {},
-    unexpected: 0, badBatch: 0, active: 0, peak: 0, exactReads: 0, hideChunks:false,
+    beforeFeed: async (): Promise<Response|void> => {},
+    beforeObject: async (): Promise<Response|void> => {},
+    unexpected: 0, badBatch: 0, active: 0, peak: 0, exactReads: 0, searches: 0, hideChunks:false,
   };
   const missing = () => Response.json({ message:"not found", code:404 }, {status:404});
   const send: typeof fetch = async (resource, init) => {
@@ -97,11 +100,23 @@ function beeFixture() {
     }
     if (request.method !== "GET") return refuse();
     if (url.pathname.startsWith("/feeds/")) {
-      const payload = feeds.at(-1);
-      if (!payload) return missing();
-      return new Response(payload.slice(), {headers:{
-        "content-type":"application/octet-stream", "swarm-feed-index":index(feeds.length-1),
-        "swarm-feed-index-next":index(feeds.length),
+      control.searches++;
+      const fault = await control.beforeFeed();
+      if (fault) return fault;
+      // Each broadcast has its own topic. Follow its slots from the first one.
+      const [, , signer, topic] = url.pathname.split("/");
+      let next = 0, latest: Uint8Array | undefined;
+      for (;; next++) {
+        const id = keccak256(("0x" + topic + index(next)) as Hex).slice(2);
+        const chunk = chunks.get(keccak256(("0x" + id + signer) as Hex).slice(2));
+        if (!chunk) break;
+        latest = chunk;
+      }
+      if (!latest) return missing();
+      // A slot holds a 32-byte id, a 65-byte signature and an 8-byte span before its payload.
+      return new Response(latest.slice(105), {headers:{
+        "content-type":"application/octet-stream", "swarm-feed-index":index(next-1),
+        "swarm-feed-index-next":index(next),
       }});
     }
     const [, kind, key] = url.pathname.split("/");
@@ -111,11 +126,14 @@ function beeFixture() {
       const fault = await control.beforeChunk();
       if (fault) return fault;
       if (control.hideChunks) return missing();
+    } else {
+      const fault = await control.beforeObject();
+      if (fault) return fault;
     }
     const value = (kind === "bzz" ? files : chunks).get(key);
     return value ? new Response(value.slice(), {headers:{"content-type":"application/octet-stream"}}) : missing();
   };
-  return { files, feeds, history, wire, control, send, started, ack };
+  return { files, chunks, feeds, history, wire, control, send, started, ack };
 }
 
 // Install the fixture before loading Bee. Even a module that caches fetch
@@ -253,9 +271,9 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
       "x-live-capture-completed-at-ms":String(at),...(n?{"x-live-segment-timing":"2,"+time(n)}:{})});
   }
   const play=(n:number,end=false)=>put("live.m3u8",manifest(n,end));
-  const gate=()=>{
+  const gate=(limitMs=15_000)=>{
     const g=latch();
-    const timer=setTimeout(g.release,15_000);
+    const timer=limitMs===Infinity ? undefined : setTimeout(g.release,limitMs);
     const done=()=>{clearTimeout(timer);g.release();};
     release.push(done);
     return {promise:g.promise,release:done};
@@ -737,6 +755,33 @@ function leaseMeter() {
   }
   return {m,wrap};
 }
+// Lease, intake and dispatch budgets read Date.now, and each turn's requests end at an
+// AbortSignal.timeout. Hold both so only the test can spend them, however slowly the
+// machine runs. Polling sleeps and storage stay real.
+function leaseClock(t:TestContext) {
+  let at=Date.now(), ran=0;
+  let due:{at:number;fire:()=>void}[]=[];
+  const after=(ms:number)=>new Promise<void>(resolve=>{due.push({at:ran+ms,fire:resolve});});
+  t.mock.method(Date,"now",()=>at);
+  t.mock.method(AbortSignal,"timeout",(ms:number)=>{
+    const controller=new AbortController();
+    due.push({at:ran+ms,fire:()=>controller.abort(new DOMException("fixture timeout","TimeoutError"))});
+    return controller.signal;
+  });
+  return {
+    after,
+    /** Move the budgets only. Requests already sent keep their time. */
+    age(ms:number){at+=ms;},
+    /** Let time pass for the budgets and for requests in flight. */
+    run(ms:number){
+      at+=ms;
+      ran+=ms;
+      const ready=due.filter(x=>x.at<=ran).sort((a,b)=>a.at-b.at);
+      due=due.filter(x=>x.at>ran);
+      for(const x of ready)x.fire();
+    },
+  };
+}
 async function leaseState(f:Fixture) {
   const row=await f.db.prepare("SELECT lease_owner AS owner,lease_expires_at_ms AS expires "+
     "FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
@@ -745,8 +790,9 @@ async function leaseState(f:Fixture) {
   return row;
 }
 
-test("paid lease: last fresh PUT during release survives a missed poll without drain", async t=>{
-  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+test("paid lease: last fresh PUT during release survives a missed poll without drain", {timeout:300_000}, async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate(Infinity);
+  leaseClock(t);
   m.beforeRelease=async()=>{m.delayed=true; await hold.promise;};
   const first=f.installed();
   await f.put("init.m4s","init.m4s",first.writer);
@@ -784,8 +830,9 @@ test("paid lease: refused lifetime registration leaves no writer and exact retry
   assert.equal(f.bee.ack.length,1);
 });
 
-test("paid lease: fresh PUTs share one capped writer while End waits for the last bytes",async t=>{
-  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+test("paid lease: fresh PUTs share one capped writer while End waits for the last bytes",{timeout:300_000},async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate(Infinity);
+  leaseClock(t);
   const init=f.installed();
   await f.put("init.m4s","init.m4s",init.writer);
   await Promise.all(init.jobs);
@@ -837,8 +884,9 @@ test("paid lease: lost claim acknowledgement recovers the same commit once",asyn
   assert.equal(f.bee.started.length,1);
 });
 
-test("paid lease: takeover between the last read and D1 commit fences stale acknowledgement",async t=>{
+test("paid lease: takeover between the last read and D1 commit fences stale acknowledgement",{timeout:300_000},async t=>{
   const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+  leaseClock(t);
   const successor=crypto.randomUUID();
   m.beforeFinish=async()=>{
     await f.db.prepare("UPDATE live_swarm_publications SET lease_owner = ?, lease_expires_at_ms = ? "+
@@ -853,18 +901,22 @@ test("paid lease: takeover between the last read and D1 commit fences stale ackn
   assert.equal(f.bee.started.length,1);
 });
 
-test("paid lease: partition stops intake, then the waiting request takes over",async t=>{
-  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate();
+test("paid lease: partition stops intake, then the waiting request takes over",{timeout:300_000},async t=>{
+  const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap), hold=f.gate(Infinity);
+  const clock=leaseClock(t);
   const a=f.installed(), b=f.installed();
   f.bee.control.beforeFile=async()=>hold.promise;
   await f.put("init.m4s","init.m4s",a.writer);
   await until(()=>f.bee.started.length===1);
   const initial=await leaseState(f);
-  await pause(6400);
+  clock.run(6400); // Past the 6 s intake.
   await f.put(segment(1),segment(1),b.writer);
   await pause(650);
   assert.equal(f.bee.started.length,1);
   assert.equal((await leaseState(f)).owner,initial.owner);
+  // The first request is now too old for another turn, but its lease is still
+  // valid. Otherwise both requests could claim at the moment of release.
+  clock.run(4000);
   hold.release();
   await Promise.all([...a.jobs,...b.jobs]);
   assert.deepEqual(f.bee.ack,[sha(bytes("init.m4s")),digest(1)]);
@@ -979,18 +1031,17 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
   });
 }
 
-test("paid lease: a clipped second turn must yield the SOC before dispatch", async t => {
+test("paid lease: a clipped second turn must yield the SOC before dispatch", {timeout:300_000}, async t => {
   const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
+  const clock=leaseClock(t);
   await f.put("init.m4s");
   await f.put(segment(1));
   await f.play(1);
   await f.drain();
   assert.equal((await f.state()).admission,"live");
-  const first=f.installed(), waiting=f.installed(), file=f.gate();
+  const first=f.installed(), waiting=f.installed(), file=f.gate(Infinity);
   const wire=latch();
-  const now=Date.now;
-  let elapsed=0, attempts=0, aborted=0, parallel=0, pending=false;
-  t.mock.method(Date,"now",()=>now()+elapsed);
+  let attempts=0, aborted=0, parallel=0, pending=false;
   const server:Promise<void>[]=[];
   f.bee.control.beforeFile=async hash=>{
     if(hash===digest(2))await file.promise;
@@ -1005,7 +1056,7 @@ test("paid lease: a clipped second turn must yield the SOC before dispatch", asy
     pending=true;
     // Only the client stops on abort. The accepted write stays invisible
     // to the exact-index GET until the server commits it at 5488 ms.
-    const reply=pause(5488).then(commit).finally(()=>{pending=false;});
+    const reply=clock.after(5488).then(commit).finally(()=>{pending=false;});
     server.push(reply.then(()=>{}));
     return Promise.race([reply,new Promise<never>((_,reject)=>{
       const stop=()=>{aborted++;reject(new Error("fixture client timeout"));};
@@ -1022,18 +1073,23 @@ test("paid lease: a clipped second turn must yield the SOC before dispatch", asy
     assert.equal(waiting.jobs.length,1);
     // Age both dispatches, keeping the first 22 s lease valid. At the
     // next claim there are about 3.3 s until cancellation, not 20 s.
-    elapsed=20_700;
+    clock.age(20_700);
     file.release();
     const old=Promise.all([...first.jobs,...waiting.jobs]);
     await Promise.race([old,wire.promise]);
-    const premature=attempts;
+    assert.equal(attempts,0,"old request posted with a clipped signal");
     const fresh=f.installed();
     await f.put("live.m3u8",manifest(2),fresh.writer);
+    await until(()=>attempts>0);
+    // Pass the point where a clipped signal would end, and leave time for a
+    // second POST, before the server commits.
+    clock.run(3_400);
+    await pause(650);
+    clock.run(5_488-3_400);
     await Promise.all([old,...fresh.jobs]);
     await Promise.all(server);
     assert.equal(parallel,0,"a second POST reached a still-running SOC");
     assert.equal(aborted,0);
-    assert.equal(premature,0,"old request posted with a clipped signal");
     assert.equal(attempts,1);
     assert.equal(m.claims-prior,2);
     assert.equal((await leaseState(f)).owner,null);
@@ -1041,6 +1097,7 @@ test("paid lease: a clipped second turn must yield the SOC before dispatch", asy
     assert.equal((await snapshots(f)).at(-1)?.status,"confirmed");
   } finally {
     file.release();
+    clock.run(5_488);
     await Promise.allSettled(server);
   }
 });
@@ -1316,6 +1373,296 @@ test("paid SOC recovery: a refused resend keeps the first handoff unknown until 
   assert.deepEqual(f.bee.history,[render(manifest(1)),render(source)]);
 });
 
+/** One confirmed playlist, then a saved closing playlist whose own request never started a worker.
+ * Only End, or the scheduled run, can publish it. It is long enough to need its own file. */
+async function unpublishedClose(t:TestContext, lateMedia=false) {
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  if(!lateMedia) await f.put(segment(2));
+  await f.drain();
+  if(lateMedia) await assert.rejects(f.put(segment(2),segment(2),f.installed(true).writer),/fixture registration refused/);
+  const source=closingPlaylist(2,true), expected=render(source), reference=sha(bytes(expected));
+  const pointer=JSON.stringify({schema:"pirate.live-playlist-reference/1",reference});
+  await assert.rejects(f.put("live.m3u8",source,f.installed(true).writer),/fixture registration refused/);
+  const latest=async()=>(await snapshots(f)).at(-1)!;
+  assert.deepEqual([(await latest()).status,(await latest()).feedIndex,f.bee.wire.length],["pending",undefined,1]);
+  f.bee.control.searches=f.bee.control.exactReads=0;
+  const end=()=>f.route("/end","{}",f.installed().writer,f.capture);
+  return {f,source,expected,reference,pointer,latest,end};
+}
+/** Write to a slot of this feed without the service, as an earlier request or another writer would. */
+async function writeSlot(f:Fixture, slot:number, payload:string) {
+  const {Bee,FeedIndex,PrivateKey,Topic}=await import("@ethersphere/bee-js");
+  const row=await f.db.prepare("SELECT feed_topic AS topic FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+    .bind(...f.scope).first<{topic:string}>();
+  await new Bee(origin).feed.makeWriter(new Topic(row!.topic),new PrivateKey(sha(bytes("public test fixture only"))))
+    .uploadPayload(batch.slice(2),payload,{index:FeedIndex.fromBigInt(BigInt(slot))});
+  f.bee.wire.pop();
+}
+
+test("paid End: feed searches slower than a turn do not stop the closing playlist",async t=>{
+  const {f,expected,latest,end}=await unpublishedClose(t);
+  f.bee.control.beforeFeed=async()=>{await pause(8_000);};
+  const started=Date.now();
+  assert.equal((await end()).broadcast?.state,"ended");
+  const elapsed=Date.now()-started, row=await latest();
+  assert.ok(elapsed<20_000,"End left its first window after "+elapsed+" ms");
+  assert.deepEqual([row.status,row.feedIndex],["confirmed",index(1)]);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  assert.equal(f.bee.wire.length,2);
+  t.diagnostic(JSON.stringify({elapsed,searches:f.bee.control.searches}));
+});
+
+test("paid End: refused feed searches do not stop the closing playlist",async t=>{
+  const {f,expected,latest,end}=await unpublishedClose(t);
+  // The node recovers once the closing slot is written. End still checks the feed after that.
+  f.bee.control.beforeFeed=async()=>{
+    if(f.bee.wire.length<2) return Response.json({message:"unavailable"},{status:503});
+  };
+  assert.equal((await end()).broadcast?.state,"ended");
+  assert.deepEqual([(await latest()).status,(await latest()).feedIndex],["confirmed",index(1)]);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  assert.equal(f.bee.wire.length,2);
+});
+
+test("paid End: a playlist file that outlasts its turn is sent in the next one without reading the empty slot",async t=>{
+  const {f,expected,reference,latest,end}=await unpublishedClose(t);
+  let readsBeforeSend=-1;
+  f.bee.control.beforeFile=async key=>{if(key===reference) await pause(6_500);};
+  f.bee.control.beforeChunk=async()=>{await pause(8_000);};
+  f.bee.control.soc=async(_signal,commit)=>{readsBeforeSend=f.bee.control.exactReads;return commit();};
+  assert.equal((await end()).broadcast?.state,"ended");
+  assert.equal(readsBeforeSend,0);
+  assert.deepEqual([(await latest()).status,(await latest()).feedIndex],["confirmed",index(1)]);
+  assert.equal(f.bee.started.filter(key=>key===reference).length,1,"the playlist file was uploaded again");
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  assert.equal(f.bee.wire.length,2);
+});
+
+test("paid End: every storage call taking 8 s still ends in one press with one feed write",async t=>{
+  const {f,expected,reference,latest,end}=await unpublishedClose(t);
+  const slow=async()=>{await pause(8_000);};
+  Object.assign(f.bee.control,{beforeFile:slow,beforeFeed:slow,beforeChunk:slow,beforeObject:slow,
+    soc:async(_signal:AbortSignal,commit:()=>Promise<Response>)=>{await slow();return commit();}});
+  const started=Date.now();
+  assert.equal((await end()).broadcast?.state,"ended");
+  const elapsed=Date.now()-started;
+  assert.ok(elapsed<60_000,"End took "+elapsed+" ms");
+  assert.equal((await latest()).status,"confirmed");
+  assert.equal(f.bee.started.filter(key=>key===reference).length,1);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+  assert.equal(f.bee.wire.length,2);
+  t.diagnostic(JSON.stringify({elapsed}));
+});
+
+for (const fault of ["missing slot","unavailable slot","missing file"] as const) {
+  test("paid End: reads the closing playlist again after a "+fault,async t=>{
+    const {f,expected,latest,end}=await unpublishedClose(t);
+    let failed=0;
+    const twice=async()=>{
+      if(f.bee.wire.length===2 && failed<2) {
+        failed++;
+        return Response.json({message:"not ready"},{status:fault==="unavailable slot"?503:404});
+      }
+    };
+    if(fault==="missing file") f.bee.control.beforeObject=twice;
+    else f.bee.control.beforeChunk=twice;
+    assert.equal((await end()).broadcast?.state,"ended");
+    assert.equal(failed,2);
+    assert.equal((await latest()).status,"confirmed");
+    assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+    assert.equal(f.bee.wire.length,2);
+  });
+}
+
+test("paid End: a feed search that never answers does not matter",{timeout:60_000},async t=>{
+  const {f,expected,end}=await unpublishedClose(t);
+  f.bee.control.beforeFeed=()=>new Promise<never>(()=>{});
+  assert.equal((await end()).broadcast?.state,"ended");
+  assert.equal(f.bee.control.searches,0);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+});
+
+test("paid End: a closing playlist that cannot be read back is refused, and the next End only reads",async t=>{
+  const {f,expected,latest,end}=await unpublishedClose(t);
+  f.bee.control.beforeChunk=async()=>Response.json({message:"unavailable"},{status:503});
+  const started=Date.now();
+  await assert.rejects(end(),errorCode("live_final_playlist_unconfirmed"));
+  assert.ok(Date.now()-started<45_000);
+  assert.ok(f.bee.control.exactReads>2);
+  assert.equal((await latest()).status,"confirmed");
+  assert.equal((await f.state()).admission,"live");
+  const uploads=f.bee.started.length;
+  f.bee.control.beforeChunk=async()=>{};
+  // The capture kept its pulse while End was waiting.
+  await f.interrupt(0);
+  assert.equal((await end()).broadcast?.state,"ended");
+  assert.deepEqual([f.bee.wire.length,f.bee.started.length],[2,uploads]);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+});
+
+for (const wrong of ["slot","file"] as const) {
+  test("paid End: different bytes in the closing "+wrong+" are refused at once",async t=>{
+    const {f,reference,latest,end}=await unpublishedClose(t);
+    let swapped=false;
+    if(wrong==="file") f.bee.control.beforeObject=async()=>{
+      f.bee.files.set(reference,bytes(render(manifest(2,true))));
+    };
+    else f.bee.control.beforeChunk=async()=>{
+      if(swapped || f.bee.wire.length<2) return;
+      swapped=true;
+      // The same key signs other bytes for the same slot.
+      f.bee.chunks.delete([...f.bee.chunks.keys()].at(-1)!);
+      await writeSlot(f,1,render(manifest(2,true)));
+    };
+    await assert.rejects(end(),errorCode("live_final_playlist_unconfirmed"));
+    assert.equal(f.bee.control.exactReads,1,"End read a known mismatch again");
+    assert.equal(f.bee.wire.length,2);
+    assert.equal((await latest()).status,"confirmed");
+    const seal=await f.db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+      .bind(...f.scope).first();
+    assert.equal(seal?.final_sequence,null);
+    assert.equal((await f.state()).admission,"live");
+  });
+}
+
+test("paid End: a closing playlist that arrives between reads is the one that is sealed",async t=>{
+  const f=await start(t), closing=manifest(2,true);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  let arrived=false;
+  f.bee.control.beforeChunk=async()=>{
+    if(arrived) return;
+    arrived=true;
+    await f.put(segment(2));
+    await f.put("live.m3u8",closing);
+    return Response.json({message:"not found"},{status:404});
+  };
+  const ended=await f.route("/end","{}",f.installed().writer,f.capture);
+  assert.equal(ended.broadcast?.state,"ended");
+  const last=(await snapshots(f)).at(-1)!;
+  assert.deepEqual([last.status,last.feedIndex],["confirmed",index(1)]);
+  const seal=await f.db.prepare("SELECT final_sequence,final_feed_index,final_payload_sha256 FROM live_swarm_publications "+
+    "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).first();
+  assert.deepEqual({...seal},{final_sequence:last.sequence,final_feed_index:index(1),final_payload_sha256:last.payloadSha256});
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(closing)]);
+});
+
+test("paid End: a read that never answers cannot pass the 60 s limit",async t=>{
+  const {f,reference,latest,end}=await unpublishedClose(t,true);
+  // Three slow writes in a row confirm the closing playlist about 45 s in. A read may then take 20 s.
+  f.bee.control.beforeFile=async key=>{if(key===digest(2) || key===reference) await pause(15_000);};
+  f.bee.control.soc=async(_signal,commit)=>{await pause(15_000);return commit();};
+  f.bee.control.beforeChunk=()=>new Promise<never>(()=>{});
+  const started=Date.now();
+  await assert.rejects(end(),errorCode("live_final_playlist_unconfirmed"));
+  const elapsed=Date.now()-started;
+  assert.equal((await latest()).status,"confirmed");
+  assert.ok(elapsed>50_000 && elapsed<62_000,"End took "+elapsed+" ms");
+  assert.equal(f.bee.wire.length,2);
+  t.diagnostic(JSON.stringify({elapsed}));
+});
+
+for (const saved of ["an older release","a refused request"] as const) {
+  test("paid feed slot: a row left by "+saved+" is read before anything is sent",async t=>{
+    const {f,expected,reference,pointer,latest,end}=await unpublishedClose(t);
+    if(saved==="an older release") {
+      // Its request landed, but the row has no mark to say that it was sent.
+      f.bee.files.set(reference,bytes(expected));
+      await writeSlot(f,1,pointer);
+      await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',attempts=1,error=NULL,reference=?,feed_index=?,"+
+        "payload_sha256=? WHERE community_id=? AND broadcast_id=? AND sequence=?")
+        .bind(reference,index(1),sha(bytes(pointer)),...f.scope,(await latest()).sequence).run();
+    } else {
+      let sent=0;
+      f.bee.control.soc=async(_signal,commit)=>{
+        const reply=await commit();
+        return ++sent===1 ? Response.json({message:"refused"},{status:503}) : reply;
+      };
+    }
+    // The fixture refuses a second write to a used slot, and fails the test for it.
+    assert.equal((await end()).broadcast?.state,"ended");
+    assert.deepEqual([(await latest()).status,(await latest()).feedIndex],["confirmed",index(1)]);
+    assert.deepEqual(f.bee.history,[render(manifest(1)),expected]);
+    assert.equal(f.bee.wire.length,saved==="an older release"?1:2);
+  });
+}
+
+test("paid feed slot: the first playlist searches past foreign entries, and later writers continue from the journal",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.drain();
+  const foreign="#EXTM3U\n# foreign\n";
+  await writeSlot(f,0,foreign);
+  await f.play(1);
+  await f.drain();
+  assert.equal((await snapshots(f)).at(-1)!.feedIndex,index(1));
+  assert.ok(f.bee.control.searches>0,"an empty journal did not search");
+  const searches=f.bee.control.searches;
+  for(const n of [2,3]) {
+    // Each request is a new writer, as after a restart.
+    const cold=f.worker();
+    await f.put(segment(n),segment(n),cold);
+    await f.put("live.m3u8",manifest(n,n===3),cold);
+    await f.drain();
+    assert.equal((await snapshots(f)).at(-1)!.feedIndex,index(n));
+  }
+  assert.equal(f.bee.control.searches,searches);
+  assert.deepEqual(f.bee.history,[foreign,render(manifest(1)),render(manifest(2)),render(manifest(3,true))]);
+  await replay(f,render(manifest(3,true)));
+});
+
+for (const status of ["failed","skipped"] as const) {
+  test("paid feed slot: a "+status+" row that still holds a slot makes the next playlist search",async t=>{
+    const f=await start(t);
+    await f.put("init.m4s");
+    for(const n of [1,2]) {
+      await f.put(segment(n));
+      await f.play(n);
+      await f.drain();
+    }
+    const [first]=await snapshots(f);
+    await f.db.prepare("UPDATE live_swarm_publication_events SET status=? WHERE community_id=? AND broadcast_id=? AND sequence=?")
+      .bind(status,...f.scope,first!.sequence).run();
+    // Another write is already public after the last confirmed one. Only a search can see it.
+    await writeSlot(f,2,"#EXTM3U\n# unknown\n");
+    const searches=f.bee.control.searches;
+    await f.put(segment(3));
+    await f.play(3);
+    await f.drain();
+    assert.ok(f.bee.control.searches>searches);
+    assert.equal((await snapshots(f)).at(-1)!.feedIndex,index(3));
+  });
+}
+
+test("paid feed slot: an older copy of the journal cannot write over the feed",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  await f.put(segment(2));
+  await f.play(2);
+  await f.drain();
+  // Return to just before the second write. The feed keeps it. No pulse has reached this copy since.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='pending',attempts=0,error=NULL,reference=NULL,feed_index=NULL,"+
+    "payload_sha256=NULL,confirmed_at_ms=NULL WHERE community_id=? AND broadcast_id=? AND sequence=?")
+    .bind(...f.scope,(await snapshots(f)).at(-1)!.sequence).run();
+  await f.interrupt(41_000);
+  await assert.rejects(f.route("/end","{}",f.installed().writer,f.capture),errorCode("live_capture_expired"));
+  await assert.rejects(f.put(segment(3)),errorCode("live_capture_expired"));
+  await f.recoverScheduled();
+  await f.recoverScheduled();
+  assert.equal(f.bee.wire.length,2);
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(2))]);
+  assert.equal((await f.state()).current.replayPending,true);
+});
+
 for (const slot of ["different","unreadable"] as const) {
   test("paid SOC recovery: a slot with "+slot+" bytes is never rewritten or skipped",async t=>{
     const {f,forward,source,commits,same,end}=await lostHandoff(t);
@@ -1414,4 +1761,630 @@ test("paid media recovery: an acknowledged segment returns after an outage witho
   assert.equal((await media()).sequence,sequence);
   assert.equal((await f.journal()).filter(row=>row.path===segment(2)).length,1);
   assert.equal(tries(),counts.at(-1)!+1);
+});
+
+test("paid grace expiry: a newer playlist that never got a feed slot does not hide the confirmed recording",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.put(segment(2));
+  await f.drain();
+  // The last segment never reaches Bee, so the newest playlist stays pending.
+  f.bee.control.beforeFile=async reference=>{ if(reference===digest(3)) throw new Error("fixture_file_lost"); };
+  await f.put(segment(3));
+  await f.play(3);
+  await f.drain();
+  const before=await snapshots(f);
+  assert.deepEqual(before.map(row=>[row.status,row.feedIndex]),[["confirmed",index(0)],["pending",undefined]]);
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  const {current,admission}=await f.state();
+  assert.equal(admission,"ended");
+  assert.equal(current.endReason,"grace_expired");
+  assert.equal(current.replayPending,undefined,"the confirmed recording was not recovered");
+  const closed=render(manifest(2,true));
+  assert.deepEqual(f.bee.history,[render(manifest(1)),closed]);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(closed));
+  assert.deepEqual((await snapshots(f)).map(row=>row.status),["confirmed","skipped","confirmed"]);
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,2);
+});
+
+test("paid grace expiry: a confirmed recording still waiting for admission survives a newer unsent playlist",async t=>{
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  f.bee.control.beforeFile=async reference=>{ if(reference===digest(2)) throw new Error("fixture_file_lost"); };
+  await f.put(segment(2));
+  await f.play(2);
+  await f.drain();
+  await f.interrupt(41_000);
+  // The process stopped after the feed receipt but before the admission write.
+  await f.db.prepare("UPDATE live_broadcasts SET admission_state='preparing',admitted_at_ms=NULL "+
+    "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).run();
+  await f.worker().recover();
+  assert.equal((await f.state()).admission,"live");
+  await f.worker().recover();
+  assert.equal((await f.state()).admission,"ended");
+  assert.equal((await f.state()).current.replayPending,undefined);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+  assert.equal(f.bee.wire.length,2);
+});
+
+test("paid grace expiry: a newer playlist whose feed write may have landed still blocks another write",async t=>{
+  const {f}=await lostHandoff(t);
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).admission,"ended");
+  assert.equal((await f.state()).current.replayPending,true);
+  assert.equal(f.bee.wire.length,2);
+});
+
+type ClosingIntent = {index:string;hash:string;reference?:string;sentAtMs?:number;resends?:number;nextAtMs?:number;stoppedAtMs?:number};
+// The process stops after the closing intent commits. With "before upload"
+// nothing reached Bee; with "after upload" Bee has the bytes, the reply is lost.
+async function interruptedClose(t:TestContext, stop:"before upload"|"after upload"|"dropped upload", indirect=false) {
+  const now=Date.now, clock={elapsed:0}, crash={armed:stop==="before upload"};
+  t.mock.method(Date,"now",()=>now()+clock.elapsed);
+  const f=await start(t,undefined,db=>new Proxy(db,{get(target,name){
+    if(name!=="prepare") {
+      const value=Reflect.get(target,name);
+      return typeof value==="function" ? value.bind(target) : value;
+    }
+    return (sql:string)=>{
+      const statement=target.prepare(sql);
+      if(!crash.armed || !sql.includes("'$.recovery.intent',json(?)")) return statement;
+      return {bind:(...args:unknown[])=>({run:async()=>{
+        await statement.bind(...args).run();
+        crash.armed=false;
+        throw new Error("fixture_crash_before_upload");
+      }})};
+    };
+  }}));
+  const source=indirect ? manifest(1).replace("#EXTINF","#"+"r".repeat(3900)+"\n#EXTINF") : manifest(1);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.put("live.m3u8",source);
+  await f.drain();
+  assert.equal(f.bee.wire.length,1);
+  await f.interrupt(41_000);
+  if(stop==="after upload") f.bee.control.beforeFeedAck=async()=>{
+    f.bee.control.hideChunks=true;
+    throw new TypeError("fixture lost reply");
+  };
+  if(stop==="dropped upload") f.bee.control.soc=async()=>{throw new TypeError("fixture dropped before acceptance");};
+  await f.worker().recover();
+  const intent=async()=>((await f.state()).current as unknown as {recovery?:{intent?:ClosingIntent}}).recovery?.intent;
+  const saved=await intent();
+  assert.ok(saved);
+  assert.equal(saved.index,index(1));
+  assert.equal((await f.state()).current.replayPending,true);
+  assert.equal(f.bee.wire.length,stop==="before upload"?1:2);
+  f.bee.control.soc=async(_signal,commit)=>commit();
+  const pending=async()=>(await f.state()).current.replayPending;
+  const closed=render(source+"#EXT-X-ENDLIST\n");
+  const finished=async()=>{
+    assert.equal(await pending(),undefined);
+    assert.equal(f.bee.feeds.length,2);
+    assert.equal(sha(f.bee.feeds[1]!),saved.hash,"the published bytes differ from the committed intent");
+    assert.deepEqual(f.bee.history,[render(source),closed]);
+    const last=(await snapshots(f)).at(-1)!;
+    assert.deepEqual([last.status,last.feedIndex,last.payloadSha256],["confirmed",saved.index,saved.hash]);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(closed));
+  };
+  return {f,intent,saved,pending,finished,forward:(ms=31_000)=>{clock.elapsed+=ms;}};
+}
+
+for (const shape of ["direct","pointer"] as const) {
+  test("paid grace recovery: a "+shape+" close that crashed before its upload is sent once from the saved intent",async t=>{
+    const {f,forward,pending,finished}=await interruptedClose(t,"before upload",shape==="pointer");
+    const files=f.bee.started.length;
+    await f.worker().recover();
+    assert.equal(f.bee.wire.length,1,"sent while the first request could still be running");
+    assert.equal(await pending(),true);
+    forward();
+    await f.worker().recover();
+    assert.equal(f.bee.wire.length,2,"the committed close was never sent");
+    await finished();
+    assert.equal(f.bee.started.length,files,"an accepted file was uploaded again");
+    forward();
+    await f.worker().recover();
+    assert.equal(f.bee.wire.length,2);
+  });
+}
+
+test("paid grace recovery: a close already at its saved index is confirmed without another write",async t=>{
+  const {f,forward,finished}=await interruptedClose(t,"after upload");
+  f.bee.control.hideChunks=false;
+  forward();
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,2);
+  await finished();
+});
+
+test("paid grace recovery: the feed showing the close outweighs a missing exact slot",async t=>{
+  const {f,forward,pending,finished}=await interruptedClose(t,"after upload");
+  forward();
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,2);
+  assert.equal(await pending(),true);
+  f.bee.control.hideChunks=false;
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,2);
+  await finished();
+});
+
+for (const read of ["first","last"] as const) {
+  test("paid grace recovery: an unreadable "+read+" readback sends nothing until the slot is proven empty",async t=>{
+    const {f,forward,pending,finished}=await interruptedClose(t,"before upload");
+    forward();
+    let reads=0;
+    f.bee.control.beforeChunk=async()=>{
+      if(++reads===(read==="first"?1:3)) return Response.json({message:"unavailable"},{status:503});
+    };
+    await f.worker().recover();
+    assert.equal(reads,read==="first"?1:3);
+    assert.equal(f.bee.wire.length,1);
+    assert.equal(await pending(),true);
+    f.bee.control.beforeChunk=async()=>{};
+    await f.worker().recover();
+    assert.equal(f.bee.wire.length,2);
+    await finished();
+  });
+}
+
+test("paid grace recovery: different bytes at the saved index are never overwritten or skipped",async t=>{
+  const {f,forward,pending,intent,saved}=await interruptedClose(t,"before upload");
+  const {Bee,FeedIndex,PrivateKey,Topic}=await import("@ethersphere/bee-js");
+  const row=await f.db.prepare("SELECT feed_topic AS topic FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+    .bind(...f.scope).first<{topic:string}>();
+  await new Bee(origin).feed.makeWriter(new Topic(row!.topic),new PrivateKey(sha(bytes("public test fixture only"))))
+    .uploadPayload(batch.slice(2),"#EXTM3U\n# different\n",{index:FeedIndex.fromBigInt(1n)});
+  assert.equal(f.bee.wire.length,2);
+  forward();
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,2);
+  assert.equal(await pending(),true);
+  assert.deepEqual(await intent(),saved);
+});
+
+test("paid grace recovery: competing recoveries send a missing close once",async t=>{
+  const {f,forward,finished}=await interruptedClose(t,"before upload");
+  forward();
+  await Promise.all([f.worker().recover(),f.worker().recover()]);
+  assert.equal(f.bee.wire.length,2);
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,2);
+  await finished();
+});
+
+test("paid grace recovery: each resend waits again and repeats the original request exactly",async t=>{
+  const {f,forward,pending,finished}=await interruptedClose(t,"dropped upload");
+  f.bee.control.soc=async()=>{throw new TypeError("fixture dropped before acceptance");};
+  forward();
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,3);
+  assert.equal(await pending(),true);
+  f.bee.control.soc=async(_signal,commit)=>commit();
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,3,"the resend did not renew the delay");
+  forward();
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,4);
+  assert.ok(f.bee.wire.slice(1).every(request=>request===f.bee.wire[1]),"a resend changed the original request");
+  await finished();
+});
+
+test("paid grace recovery: an intent saved by the deployed release waits a full delay before its first resend",async t=>{
+  const {f,forward,finished}=await interruptedClose(t,"before upload");
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_remove(broadcast_json,'$.recovery.intent.sentAtMs') "+
+    "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).run();
+  forward();
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,1);
+  forward();
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,2);
+  await finished();
+});
+
+test("paid grace recovery: resends wait longer each time, then stop at the cap",async t=>{
+  const {f,forward,pending,intent,saved}=await interruptedClose(t,"dropped upload");
+  f.bee.control.soc=async()=>{throw new TypeError("fixture dropped before acceptance");};
+  let sent=2;
+  for(const [i,wait] of [30_000,30_000,60_000,120_000,240_000].entries()){
+    forward(wait-8_000);
+    await f.worker().recover();
+    assert.equal(f.bee.wire.length,sent,"resend "+(i+1)+" left early");
+    forward(9_000);
+    await f.worker().recover();
+    assert.equal(f.bee.wire.length,++sent,"resend "+(i+1)+" was not sent");
+    assert.equal((await intent())?.resends,i+1);
+  }
+  // The last resend gets the longest wait before recovery gives up on it.
+  forward(472_000);
+  await f.worker().recover();
+  assert.equal((await intent())?.stoppedAtMs,undefined);
+  forward(9_000);
+  await f.worker().recover();
+  const stopped=await intent();
+  assert.ok(stopped?.stoppedAtMs);
+  assert.deepEqual([stopped.index,stopped.hash,stopped.resends],[saved.index,saved.hash,5]);
+  const {revision}=await f.state(), reads=f.bee.control.exactReads;
+  // The feed is still read, at most every ten minutes, by one worker at a time.
+  forward(590_000);
+  await f.worker().recover();
+  assert.equal(f.bee.control.exactReads,reads,"a stopped close was read too soon");
+  assert.equal((await f.state()).revision,revision);
+  forward(11_000);
+  await Promise.all([f.worker().recover(),f.worker().recover()]);
+  assert.equal(f.bee.control.exactReads,reads+1);
+  await f.worker().recover();
+  assert.equal(f.bee.control.exactReads,reads+1,"a read did not renew the delay");
+  assert.equal(f.bee.wire.length,7);
+  assert.ok(f.bee.wire.slice(1).every(request=>request===f.bee.wire[1]),"a resend changed the original request");
+  assert.equal(await pending(),true,"a missing close was reported as a finished replay");
+  assert.equal(f.bee.feeds.length,1);
+});
+
+// Every send is lost until recovery stops sending. land() then lets Bee accept
+// the last resend, long after its caller gave up on it.
+async function stoppedClose(t:TestContext) {
+  const close=await interruptedClose(t,"dropped upload"), {f,forward,intent}=close;
+  let last:(()=>Promise<Response>)|undefined;
+  f.bee.control.soc=async(_signal,commit)=>{last=commit;throw new TypeError("fixture dropped before acceptance");};
+  for(const wait of [31_000,31_000,61_000,121_000,241_000,481_000]){
+    forward(wait);
+    await f.worker().recover();
+  }
+  assert.ok((await intent())?.stoppedAtMs);
+  assert.equal(f.bee.wire.length,7);
+  return {...close,land:async()=>{assert.ok(last);await last();}};
+}
+
+test("paid grace recovery: a last resend that lands after sending stopped is still confirmed",async t=>{
+  const {f,forward,pending,finished,land}=await stoppedClose(t);
+  const reads=f.bee.control.exactReads;
+  // An unreadable node is not proof of anything and must not end the reads.
+  f.bee.control.beforeChunk=async()=>Response.json({message:"unavailable"},{status:503});
+  for(let hour=0;hour<3;hour++){
+    forward(3_600_000);
+    await f.worker().recover();
+  }
+  f.bee.control.beforeChunk=async()=>{};
+  assert.equal(f.bee.control.exactReads,reads+3);
+  await land();
+  await f.worker().recover();
+  assert.equal(await pending(),true,"the close was read before its next turn");
+  forward(601_000);
+  await f.worker().recover();
+  await finished();
+  assert.equal(f.bee.wire.length,7,"a stopped close was sent again");
+});
+
+// The upgrade check reads the installed database from disk. Give it this
+// broadcast's own rows, not a hand-written copy of them.
+async function upgradeCheck(t:TestContext, f:Fixture) {
+  const {mkdtemp,mkdir,readFile,realpath,rm,writeFile}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {DatabaseSync}=await import("node:sqlite");
+  const {requireSettledPaidLive}=await import("../deploy/linux/web2-live-paid-state.ts");
+  const dir=await realpath(await mkdtemp(join(tmpdir(),"paid-replay-upgrade-")));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const database=join(dir,"database"), feedKeyFile=join(dir,"feed");
+  await mkdir(database,{mode:0o700});
+  await writeFile(feedKeyFile,sha(bytes("public test fixture only")),{mode:0o600});
+  const db=new DatabaseSync(join(database,"application.sqlite"));
+  try {
+    for(const table of ["native_application_original","_pirate_linux_migrations","_pirate_web2_schema"])
+      db.exec("CREATE TABLE "+table+"(id INTEGER)");
+    for(const table of ["live_broadcasts","live_swarm_publications","live_swarm_publication_events"]){
+      const schema=await f.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").bind(table).first<{sql:string}>();
+      db.exec(schema!.sql);
+      for(const row of (await f.db.prepare("SELECT * FROM "+table).all<Record<string,string|number|null>>()).results)
+        db.prepare("INSERT INTO "+table+"("+Object.keys(row).join(",")+") VALUES("+
+          Object.keys(row).map(()=>"?").join(",")+")").run(...Object.values(row));
+    }
+    // This fixture buys through a synthetic receipt, so its ledger is empty.
+    db.exec(await readFile(new URL("../apps/community-wizard/infra/migrations/0031_live_paid_orders.sql",import.meta.url),"utf8"));
+  } finally { db.close(); }
+  const policy={
+    live:{schema:"pirate.web2-live-policy/1",enabled:true,hostWallet,paidOwner:owner,swarmNodeUrl:origin,
+      swarmGatewayUrl:origin,feedKeyFile,gnosisRpcUrls:["https://left.invalid","https://right.invalid"]},
+    graph:{stateRoots:{database},durableScope:"scope"},
+  } as unknown as Parameters<typeof requireSettledPaidLive>[0];
+  await requireSettledPaidLive(policy,Date.now());
+}
+
+test("paid grace recovery: a stopped replay is lost at its deadline and frees upgrades and stored files",async t=>{
+  const {cleanupExpiredLiveReplayMedia}=await import("../services/community-live-retention.ts");
+  const {f,forward,land}=await stoppedClose(t);
+  const {replayUntilMs}=(await f.state()).current;
+  const stored=async()=>(await f.media.list({prefix:"live/"+f.scope[0]+"/broadcast/"+f.scope[1]+"/"})).objects
+    .filter(object=>/\/(media|swarm-version)\//.test(object.key)).length;
+  const clean=()=>cleanupExpiredLiveReplayMedia(f.db,f.media,f.scope[0]);
+  const logged:string[]=[];
+  t.mock.method(console,"error",(line:unknown)=>{logged.push(String(line));});
+  const lost=()=>logged.filter(line=>line.includes("live_replay_lost"));
+  forward(replayUntilMs-Date.now()-60_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,true,"the replay was given up before its deadline");
+  await assert.rejects(upgradeCheck(t,f),(error:Error)=>error.message.startsWith("web2_live_paid_replay_unsettled:") &&
+    error.message.includes(new Date(replayUntilMs).toISOString()));
+  assert.equal((await clean()).broadcastsCleaned,0);
+  const files=await stored();
+  assert.ok(files>0);
+  // The deadline needs no answer from Bee, and two workers settle it once.
+  const reads=f.bee.control.exactReads;
+  forward(61_000);
+  await Promise.all([f.worker().recover(),f.worker().recover()]);
+  const {current,admission}=await f.state(), row=current as unknown as {recovery?:{intent?:ClosingIntent};replayLostAtMs?:number};
+  assert.equal(admission,"ended");
+  assert.equal(current.replayPending,undefined);
+  assert.equal(row.recovery?.intent?.resends,5,"the evidence of the lost close was removed");
+  assert.ok(row.replayLostAtMs!>=replayUntilMs);
+  assert.equal(f.bee.control.exactReads,reads);
+  assert.deepEqual(lost().map(line=>JSON.parse(line).broadcastId),[f.scope[1]]);
+  await upgradeCheck(t,f);
+  assert.equal((await clean()).broadcastsCleaned,1);
+  assert.equal(await stored(),0);
+  // Lost is final, even if the close appears afterwards.
+  await land();
+  forward(3_600_000);
+  const {revision}=await f.state();
+  await f.worker().recover();
+  assert.equal((await f.state()).revision,revision);
+  assert.equal(f.bee.wire.length,7);
+});
+
+test("paid grace recovery: the cap never gives up on a close the feed already shows",async t=>{
+  const {f,forward,pending,intent,finished}=await interruptedClose(t,"after upload");
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.recovery.intent.resends',5) "+
+    "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).run();
+  forward();
+  await f.worker().recover();
+  assert.equal((await intent())?.stoppedAtMs,undefined);
+  assert.equal(await pending(),true);
+  f.bee.control.hideChunks=false;
+  await f.worker().recover();
+  assert.equal(f.bee.wire.length,2);
+  await finished();
+});
+
+// These replays never reach the resend cap, so nothing ever stops them.
+for (const stuck of ["a newer skipped playlist holds a feed slot","every read fails","other bytes hold the saved slot"] as const) {
+  test("paid replay deadline: a replay that never stopped is lost when "+stuck,async t=>{
+    const {cleanupExpiredLiveReplayMedia}=await import("../services/community-live-retention.ts");
+    let f:Fixture, forward:(ms:number)=>unknown;
+    if(stuck==="a newer skipped playlist holds a feed slot"){
+      ({f,forward}=await lostHandoff(t));
+      await f.interrupt(41_000);
+      await f.worker().recover();
+      const newest=(await snapshots(f)).at(-1)!;
+      assert.deepEqual([newest.status,newest.feedIndex],["skipped",index(1)]);
+    } else {
+      ({f,forward}=await interruptedClose(t,"before upload"));
+      if(stuck==="every read fails")
+        f.bee.control.beforeChunk=async()=>Response.json({message:"unavailable"},{status:503});
+      else await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.recovery.intent.index',?) "+
+        "WHERE community_id=? AND broadcast_id=?").bind(index(0),...f.scope).run();
+    }
+    const sent=f.bee.wire.length, {replayUntilMs}=(await f.state()).current;
+    const clean=()=>cleanupExpiredLiveReplayMedia(f.db,f.media,f.scope[0]);
+    await forward(replayUntilMs-Date.now()-60_000);
+    await f.worker().recover();
+    const before=(await f.state()).current as unknown as {replayPending?:boolean;recovery?:{intent?:ClosingIntent}};
+    assert.equal(before.replayPending,true);
+    assert.equal(before.recovery?.intent?.stoppedAtMs,undefined);
+    await assert.rejects(upgradeCheck(t,f),/^Error: web2_live_paid_replay_unsettled: replay pending until /);
+    assert.equal((await clean()).broadcastsCleaned,0);
+    await forward(61_000);
+    await f.worker().recover();
+    const {current}=await f.state();
+    assert.equal(current.replayPending,undefined,"an expired replay is still pending");
+    assert.ok((current as unknown as {replayLostAtMs?:number}).replayLostAtMs!>=replayUntilMs);
+    await upgradeCheck(t,f);
+    assert.equal((await clean()).broadcastsCleaned,1);
+    assert.equal(f.bee.wire.length,sent);
+  });
+}
+
+test("paid replay deadline: malformed times permit neither sending nor settlement",async t=>{
+  const {f,forward,pending}=await interruptedClose(t,"before upload");
+  forward();
+  for(const value of [null,0,-1,0.5,true,false,"1",9e15]){
+    await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.replayUntilMs',json(?)) "+
+      "WHERE community_id=? AND broadcast_id=?").bind(JSON.stringify(value),...f.scope).run();
+    await assert.rejects(f.worker().recover(),errorCode("live_replay_deadline_invalid"));
+    assert.equal(await pending(),true);
+    assert.equal(f.bee.wire.length,1);
+  }
+});
+
+test("paid replay deadline: an invalid deadline does not block a later recording",async t=>{
+  const {f,forward,pending}=await interruptedClose(t,"before upload");
+  const second=await secondBroadcast(f);
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_remove(broadcast_json,'$.replayUntilMs') "+
+    "WHERE community_id=? AND broadcast_id=?").bind(...f.scope).run();
+  forward();
+  await assert.rejects(f.worker().recover(),errorCode("live_replay_deadline_invalid"));
+  await second.finished();
+  assert.equal(await pending(),true);
+});
+
+test("paid replay deadline: a stale recovery cannot finalize the publication after a competing revision",async t=>{
+  const {f,forward,pending,finished}=await interruptedClose(t,"before upload");
+  let changed=false;
+  f.bee.control.beforeFeedAck=async()=>{
+    await f.db.prepare("UPDATE live_broadcasts SET revision=revision+1 WHERE community_id=? AND broadcast_id=?")
+      .bind(...f.scope).run();
+    changed=true;
+  };
+  forward();
+  await f.worker().recover();
+  assert.equal(changed,true);
+  assert.equal(await pending(),true);
+  const row=await f.db.prepare("SELECT final_sequence FROM live_swarm_publications WHERE community_id=? AND broadcast_id=?")
+    .bind(...f.scope).first<{final_sequence:number|null}>();
+  assert.equal(row?.final_sequence,null);
+  await f.worker().recover();
+  await finished();
+  assert.equal(f.bee.wire.length,2);
+});
+
+// The deadline can pass between the checks and the send of one recovery turn.
+for (const send of ["first send","resend"] as const) {
+  test("paid replay deadline: a "+send+" is not made once the deadline has passed",async t=>{
+    let f:Fixture;
+    const late={elapsed:0};
+    if(send==="resend"){
+      const close=await interruptedClose(t,"before upload");
+      f=close.f;
+      close.forward();
+    } else {
+      f=await start(t);
+      await f.put("init.m4s");
+      await f.put(segment(1));
+      await f.play(1);
+      await f.drain();
+      await f.interrupt(41_000);
+    }
+    const clock=Date.now;
+    t.mock.method(Date,"now",()=>clock()+late.elapsed);
+    await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.replayUntilMs',?) "+
+      "WHERE community_id=? AND broadcast_id=?").bind(Date.now()+30_000,...f.scope).run();
+    f.bee.control.beforeFeed=async()=>{late.elapsed=31_000;};
+    await f.worker().recover();
+    assert.equal(late.elapsed,31_000,"recovery never reached the feed");
+    assert.equal(f.bee.wire.length,1,"a close was sent after its deadline");
+    await f.worker().recover();
+    assert.equal((await f.state()).current.replayPending,undefined);
+    assert.equal(f.bee.wire.length,1);
+  });
+}
+
+// A second ended broadcast with its own topic and confirmed recording. Its
+// later update time puts it behind the first broadcast in the recovery scan.
+async function secondBroadcast(f:Fixture) {
+  const {Bee,FeedIndex,PrivateKey,Topic}=await import("@ethersphere/bee-js");
+  const {paidWriterRecord}=await import("../services/community-live-writer.ts");
+  const id=crypto.randomUUID(), setupId=crypto.randomUUID(), [community,first]=f.scope;
+  const {current}=await f.state();
+  const claim=current.paidAdmission as unknown as Parameters<typeof paidWriterRecord>[3] & {writer:{batchId:string}};
+  const writer=paidWriterRecord({communityId:community,setupId,accountId:current.accountId!,hostWallet},owner,claim.writer.batchId,claim);
+  const recording=(await snapshots(f)).at(-1)!;
+  const topic=sha(bytes("pirate-live/"+community+"/"+id)), now=Date.now();
+  const ended={...current,id,setupId,postId:word(id),state:"ended",endReason:"grace_expired",endedAtMs:now,
+    paidAdmission:{...claim,writer},replayPending:true,recovery:{source:recording.sequence,closing:recording.sequence+1}};
+  const copy=async(table:string,change:Record<string,unknown>)=>{
+    const rows=await f.db.prepare("SELECT * FROM "+table+" WHERE community_id=? AND broadcast_id=?")
+      .bind(community,first).all<Record<string,unknown>>();
+    for(const row of rows.results){
+      const next:Record<string,unknown>={...row,...change};
+      await f.db.prepare("INSERT INTO "+table+"("+Object.keys(next).join(",")+") VALUES("+
+        Object.keys(next).map(()=>"?").join(",")+")").bind(...Object.values(next)).run();
+    }
+  };
+  await copy("live_broadcasts",{broadcast_id:id,setup_id:setupId,post_id:word(id),slug:id,admission_state:"ended",
+    broadcast_json:JSON.stringify(ended),updated_at_ms:now+3_600_000});
+  await copy("live_swarm_publications",{broadcast_id:id,feed_topic:topic,next_sequence:recording.sequence+2,
+    lease_owner:null,lease_expires_at_ms:0});
+  await copy("live_swarm_publication_events",{broadcast_id:id});
+  const key=(broadcast:string)=>"live/"+community+"/broadcast/"+broadcast+"/swarm-version/"+
+    String(recording.sequence).padStart(8,"0")+"/live.m3u8";
+  await f.media.put(key(id),await (await f.media.get(key(first)))!.arrayBuffer());
+  await new Bee(origin).feed.makeWriter(new Topic(topic),new PrivateKey(sha(bytes("public test fixture only"))))
+    .uploadPayload(batch.slice(2),render(manifest(1)),{index:FeedIndex.fromBigInt(0n)});
+  const view={...f.view,id,setupId,postId:word(id)};
+  const pending=async()=>{
+    const row=await f.db.prepare("SELECT broadcast_json AS json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?")
+      .bind(community,id).first<{json:string}>();
+    return (JSON.parse(row!.json) as LiveBroadcastView).replayPending;
+  };
+  const finished=async()=>{
+    assert.equal(await pending(),undefined,"the second broadcast was starved");
+    assert.deepEqual(await f.worker().readPlaylist(view),bytes(render(manifest(1,true))));
+  };
+  return {pending,finished};
+}
+async function finishesWithin(work:Promise<unknown>, ms:number, message:string) {
+  const stop=new AbortController();
+  try {
+    await Promise.race([work,pause(ms,undefined,{signal:stop.signal}).then(()=>assert.fail(message))]);
+  } finally { stop.abort(); }
+}
+
+// The hung call ignores cancellation, so only the service's own limit ends it.
+for (const call of ["feed lookup","upload","exact readback"] as const) {
+  test("paid recovery limits: a hung "+call+" times out and the next broadcast still recovers",async t=>{
+    const now=Date.now, clock={elapsed:0};
+    t.mock.method(Date,"now",()=>now()+clock.elapsed);
+    const f=await start(t);
+    await f.put("init.m4s");
+    await f.put(segment(1));
+    await f.play(1);
+    await f.drain();
+    await f.interrupt(41_000);
+    const second=await secondBroadcast(f);
+    const {control}=f.bee, before=f.bee.wire.length;
+    let hung=0, signal:AbortSignal|undefined;
+    const never=()=>{hung++;return new Promise<never>(()=>{});};
+    if(call==="feed lookup") control.beforeFeed=async()=>{if(!hung) await never();};
+    if(call==="exact readback") control.beforeChunk=async()=>{if(!hung) await never();};
+    if(call==="upload") control.soc=async(current,commit)=>{
+      if(hung) return commit();
+      signal=current;
+      return never();
+    };
+    await finishesWithin(f.worker().recover(),45_000,"a hung "+call+" blocked recovery");
+    assert.equal(hung,1);
+    if(call==="upload") assert.equal(signal?.aborted,true,"the hung request was not cancelled");
+    await second.finished();
+    assert.equal((await f.state()).current.replayPending,true);
+    const leases=await f.db.prepare("SELECT COUNT(*) AS n FROM live_swarm_publications WHERE lease_owner IS NOT NULL").first<{n:number}>();
+    assert.equal(leases?.n,0);
+    // The timed-out call left nothing behind that stops a later recovery.
+    clock.elapsed+=31_000;
+    await finishesWithin(f.worker().recover(),45_000,"the first broadcast stayed blocked");
+    assert.equal((await f.state()).current.replayPending,undefined);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+    assert.equal(f.bee.wire.length-before,call==="upload"?3:2,"a close was sent the wrong number of times");
+    assert.equal(f.bee.feeds.length,4,"a close was published twice");
+  });
+}
+
+test("paid recovery limits: a live broadcast stuck on media does not hold back the next one",async t=>{
+  const now=Date.now, clock={elapsed:0};
+  t.mock.method(Date,"now",()=>now()+clock.elapsed);
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  const second=await secondBroadcast(f);
+  f.bee.control.beforeFile=async reference=>{if(reference===digest(2)) throw new Error("fixture_file_lost");};
+  await f.put(segment(2));
+  await f.play(2);
+  await f.drain();
+  clock.elapsed+=5_000;
+  await f.interrupt(0);
+  const stuck=latch();
+  let waiting=0;
+  f.bee.control.beforeFile=async reference=>{if(reference===digest(2)){waiting++;await stuck.promise;}};
+  let done=false;
+  const recovery=f.recoverScheduled().finally(()=>{done=true;});
+  try {
+    await finishesWithin((async()=>{while(await second.pending()) await pause(100);})(),45_000,"the live broadcast blocked recovery");
+    assert.equal(waiting,1);
+    assert.equal(done,false,"recovery left the stuck broadcast unfinished");
+    await second.finished();
+  } finally { stuck.release(); }
+  await recovery;
+  // The slow broadcast keeps its own turn and still completes.
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(2))));
+  assert.ok((await f.journal()).every(row=>row.status==="confirmed"));
 });

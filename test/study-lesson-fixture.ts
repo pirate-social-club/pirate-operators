@@ -65,6 +65,7 @@ export async function lessonFixture(
   let heard = lines[0].text,
     calls = 0,
     failure: "known_failed" | "unknown" | null = null,
+    failureCode = "speech_unavailable",
     clock = 1793894400000,
     // Lesson-only databases have no bindings; tests may simulate one consent.
     consent: number | null = null;
@@ -77,7 +78,7 @@ export async function lessonFixture(
       providerRetention: "stored" as const,
       transcribe: async () => {
         calls++;
-        if (failure) throw new StudySpeechError("speech_unavailable", failure);
+        if (failure) throw new StudySpeechError(failureCode, failure);
         return { text: heard, language: "en" };
       },
     },
@@ -102,8 +103,9 @@ export async function lessonFixture(
     lessonOptions,
     dispose: () => runtime.dispose(),
     calls: () => calls,
-    fail: (value: typeof failure) => {
+    fail: (value: typeof failure, code = "speech_unavailable") => {
       failure = value;
+      failureCode = code;
     },
     heard: (text: string) => {
       heard = text;

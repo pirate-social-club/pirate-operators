@@ -227,7 +227,7 @@ function App() {
                 <div class="card">
                   <h3>Community</h3>
                   {input("name", "Community name", "Your community")}
-                  <div class="grid">
+                  <div class="form-grid">
                     {input(
                       "slug",
                       "Deployment ID",
@@ -299,7 +299,7 @@ function App() {
                       "Project UUID",
                       "Project ID from Infisical settings",
                     )}
-                    <div class="grid">
+                    <div class="form-grid">
                       {input("environment", "Environment", "dev")}
                       {input(
                         "secretPath",

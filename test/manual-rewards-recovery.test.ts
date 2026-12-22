@@ -145,6 +145,44 @@ test("only a consumed on-chain guard releases a postdispatch cancellation, even 
   }
 });
 
+test("a payment prepared for the old account call is refused by name before any chain read, and can be cancelled if never opened", async () => {
+  const { f, learner, payment } = await ready();
+  try {
+    const old = (((0x5052n << 176n) | 17n) << 64n).toString();
+    await f.store
+      .statement(
+        "UPDATE reward_payments SET guard_nonce=? WHERE payment_id=?",
+        old,
+        payment.paymentId,
+      )
+      .run();
+    f.guards.set(old, {
+      ...f.guard(payment, rewardHash(230)),
+      nonce: old,
+    });
+    for (const action of ["pay", "cancel"] as const)
+      await assert.rejects(
+        f.payments.dispatch(payment.paymentId, action, `attempt_${action}`),
+        /reward_payment_old_wallet_check/,
+      );
+    await assert.rejects(
+      f.payments.reconcile(payment.paymentId),
+      /reward_payment_old_wallet_check/,
+    );
+    const held = await f.store.payment(payment.paymentId);
+    assert.equal(held.state, "prepared");
+    assert.equal(held.dispatch_at, null);
+    assert.equal(
+      (await f.payments.cancelPrepared(payment.paymentId)).state,
+      "cancelled",
+    );
+    const next = await f.payments.prepare("payment_002", learner.accountId);
+    assert.equal(BigInt(next.guardNonce) >> 240n, 0x5053n);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("a payment winning the cancellation race is paid once; ambiguous or malformed guard receipts cannot release money", async () => {
   const { f, learner, payment } = await ready();
   try {
@@ -157,8 +195,14 @@ test("a payment winning the cancellation race is paid once; ambiguous or malform
       { transfers: [row, { ...row, logIndex: 3 }] },
       { transfers: [{ ...row, amountAtomic: "1" }] },
       { transfers: [{ ...row, logIndex: 0 }] },
+      // Paid without its transfer is not a cancellation, and a cancellation never pays.
+      { transfers: [] },
+      { paid: null },
+      { paid: { ...proof.paid!, amountAtomic: "1" } },
+      { paid: { ...proof.paid!, recipient: rewardTestProfile.token } },
+      { paid: { ...proof.paid!, token: rewardTestProfile.payoutWallet } },
       { nonce: "0" },
-      { implementation: rewardTestProfile.token },
+      { contract: rewardTestProfile.token },
       { blockNumber: "100" },
     ]) {
       f.guards.set(payment.guardNonce, { ...proof, ...patch });

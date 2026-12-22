@@ -1,0 +1,1773 @@
+# From a bare server to a working community site
+
+This guide takes one community from an empty Linux server to a public HTTPS site on MegaETH testnet, chain `6343`. Read it from top to bottom. Every command, value and file format for a first installation is on this page, and each operator command runs from an unpacked archive instead of a source checkout. Whether a command has been shown to start that way is stated [near the end](#the-21-operator-commands). Optional features and incidents have their own chapters in the [reference](BARE-SERVER-REFERENCE.md). Release building is in the [builder document](BARE-SERVER-BUILDER.md).
+
+## What you receive and from whom
+
+Collect everything in this table before you rent a server. Each item has a role, because one person can hold several roles. Where nobody is named for an item in version 1, the table says so. An item without a provider stops you at the step shown.
+
+| Item | Provided by | What you get | Needed in | State in version 1 |
+| --- | --- | --- | --- | --- |
+| Server release | `release_builder` | Six files, listed below, and by another route the digests `shipmentSha256`, `receiverSha256` and `setupSha256` | Step 3 | Built for your features and paths. Ask for one before you rent |
+| Operator tools | `release_builder` | `operator-tools.tar.gz` with `operator-tools.json`, and by another route the archive’s SHA-256 | Step 1 | Built once for each release, from the same commit. It is not signed |
+| Worker file | `release_builder` | One `.json` file and, by another route, its SHA-256 | Step 9 | Not one of the six files. You can also make it yourself from the operator tools, as step 9 shows |
+| Listener archive, for an ENS mirror only | `release_builder` | `site.car` and `receipt.json` for your hostname and community ID, and by another route the `rootCid` and `carSha256` of the receipt | Step 5 | Not one of the six files. Ask for it with the release, because the operator tools cannot build it. See [the ENS mirror](#archive-and-admission-for-an-ens-mirror) |
+| Shared contract record | `reviewer` | `shared-contracts-6343.v1.json`, in `docs/self-hosting/` of the operator tools | Step 2 | Status `verified-live-6343`, read at safe block `38184649` and matched to a real installation. Its values are printed in step 2 |
+| Signing site | `service_operator` | Its HTTPS address, and by another route its `closureSha256` | Step 5 | No release document names a site or its operator. That operator deploys the site from a source checkout, because the operator tools do not hold that command. Ask who runs it before you rent |
+| Registrar | `service_operator` | Its address and revision, the name of its key in Infisical, a grant with room for one more community, and the public funder address | Step 4 | Shared by all communities. Nobody is named to give room to an outside team |
+| Sponsorship | `service_operator` | Confirmation that the signing site pays the network fee of the owner’s activation | Step 10 | Arranged for each site. Nobody is named for outside teams |
+| Infisical and Cloudflare access | `service_operator` | Two Infisical projects, a signed-in CLI profile, a machine identity that reads one folder, and a Cloudflare account | Step 4 | Your own accounts, or the ones of the operator who helps you |
+| Song recognition | `service_operator` | An ACRCloud account in which you can create one project and one bucket | Step 4 | See the limit at the end of step 4 |
+| Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the MegaETH testnet faucet. No release document gives its address |
+| Karaoke test token | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
+| Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
+| Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
+| Swarm writer and gateway, for Live only | `service_operator` | Two HTTPS addresses, and a running writer that accepts your site | Before step 5 | Nobody is named to run one. Without it, leave Live out |
+| Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
+
+The six release files are `shipment.json`, `release-primary.tar`, `image.tar`, `release-build-manifest.json`, `bootstrap-body.json` and `web2-release-shipment-cli.py`. A shipment with a seventh file is another kind, and the setup program refuses it.
+
+Ask the `release_builder` to confirm these points in writing.
+
+1. Both archives come from the same commit. `sourceHead` and `sourceTree` are equal in `operator-tools.json` and `release-build-manifest.json`.
+2. The release was built from `0647af563dd4e337c753479025033e070cea4c1a` or a later commit that contains it. Earlier commits lack parts that this guide uses. The [builder document](BARE-SERVER-BUILDER.md#what-the-release-commit-contains) lists them.
+3. The release was built for exactly the activities you want, with Live and Rewards only if you selected them. They cannot be added later. If the release does not exist yet, ask for a date. The recorded build and packing took 12:39 on the builder’s machine, and making the Worker file was not timed.
+4. The operator tools hold the [21 commands](#the-21-operator-commands) listed below, and the start test of that exact archive passed. Ask for its table, `COMMAND-SMOKE.md`.
+
+The `reviewer` accepts these open risks in writing. The command that creates the service keys has created and read back four keys once, on one staging installation. Refusal of a duplicate name has never been tested against the provider, and the command’s own page forbids use for a real installation until a recorded test of that passes. The registration commands completed one staging installation with an earlier release. The committed-lock registration and `observe-inclusion` have no live record. The only command that signs the recognition settings is still labelled rehearsal-only. The three small Cloudflare tokens in step 4 have not been tried live. The setup program has passed isolated tests only and has not run on a real server. If any of these is not acceptable, stop here.
+
+## Who does what
+
+| Role | Work |
+| --- | --- |
+| Owner, `community_owner` | Supplies the domain and provider keys, pairs once, connects the controller wallet and gives four approvals |
+| Administrator | Has `sudo` on the server and runs every command marked for the server |
+| Operator, `service_operator` | Runs contracts, registration, cloud deployment, attachment and health from the operator machine |
+| Service issuer | Holds the key that signs the registration and the recognition settings. Usually the operator |
+| Reviewer, `reviewer` | Compares digests and records with independent copies before a signature, a send or an approval |
+| Release builder, `release_builder` | Makes the release, the operator tools and the Worker file. Does nothing on your server |
+
+## Choose these values first
+
+| Value | Rule or example | Who chooses |
+| --- | --- | --- |
+| Hostname | A domain or new subdomain you control, lowercase | Owner |
+| `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
+| Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
+| Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. No release document says how to create one, so ask the operator of the signing site, and open it once before the setup day | Owner |
+| Registration prefix | `pirate-` and up to 48 lowercase letters, digits or hyphens, not ending in a hyphen | Operator |
+| Publishing prefix | The same rule, and a different name | Operator |
+| Chain endpoint | `https://carrot.megaeth.com/rpc`, or another HTTPS address without a login or query | Operator |
+| IPFS gateways | Two HTTPS addresses | Operator |
+| Setup notice | Text shown to the owner, for example “This site is registered on MegaETH testnet by the operator of this server. Your wallet address and approvals are public on the chain.” | Operator, reviewer |
+| Feed signing name, posting period | Short lowercase names, for example `feed` and `open` | Operator |
+| Worker addresses | `https://<publishing prefix>.<account subdomain>.workers.dev` and `https://<publishing prefix>-recognition.<account subdomain>.workers.dev`. Known before deployment, because the prefix fixes them | Operator |
+| Publishing terms | Songs, pins, bytes, recognition requests, post fee, dates, moderation cap and quotas. Step 5 has an example | Owner, reviewer |
+| Speech allowance | For example `80` units a day, `30` of them kept for Study and `5` for Telegram trials | Operator |
+| Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
+
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 2 GB, which is about 6 GB free for a 1.3 GB shipment. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
+
+You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
+
+Work through the steps in order. Step 2 waits for the chain, so start step 3 as soon as its first `send` is done.
+
+## How long to expect
+
+No promise of a finish time is possible. One recorded installation of `586a9e81` took 1:16:09 without an outage of 0:13:03. Scripts did the operator’s work and a test account signed, so people will need longer. That release stopped for a safe block twice, 8:52 for the registration and 7:01 for the activation, so plan 7 to 9 minutes for each such wait there.
+
+A first installation of this release continues when the transaction is included, before its block is safe. In the recorded run, inclusion came within about 10 seconds of the send. No timed run of this release exists yet. It still waits for a safe block in the places where this guide says so. In samples, a block became safe 115 to 574 seconds after it was made. After 15 minutes without a new safe block, stop and ask the operator of the chain endpoint. Never send again to make a wait shorter.
+
+## Step 1. Prepare the operator machine
+
+The operator does this once. The machine needs `/usr/bin/flock`, `jq`, `curl`, `python3`, `openssl` and the `infisical` command, signed in. It needs no Git, Foundry, npm or installed Node.
+
+You receive one SHA-256 for the whole archive, by another route. Check it before you unpack or run anything. Then unpack into a new, empty folder that will never move. Never unpack over an older copy, because old files would stay among the new ones.
+
+Set `ARCHIVE` to the absolute path of the archive, `ARCHIVE_SHA256` to that value and `TOOLS_PARENT` to the absolute path of a folder that does not exist yet.
+
+```sh
+printf '%s  %s\n' "$ARCHIVE_SHA256" "$ARCHIVE" | sha256sum --check --strict - &&
+  mkdir -m 700 "$TOOLS_PARENT" &&
+  tar -xzf "$ARCHIVE" -C "$TOOLS_PARENT" &&
+  cd "$TOOLS_PARENT/operator-tools" &&
+  sha256sum -c --quiet --strict SHA256SUMS && echo tools_ready
+```
+
+Go on only after `tools_ready`. If `mkdir` says that the folder exists, choose another name. The last check only finds a damaged copy. It does not replace the digest from the other route, because the list is inside the archive.
+
+```sh
+export PATH="$PWD/bin:$PATH"
+umask 077; ulimit -c 0
+node --version
+```
+
+The version must be `v24.18.1`, from the archive’s own Node. The archive unpacks to about 1.1 GB in roughly 45,650 files. The check reads each of them, and its time was not recorded. It prints nothing while it works, so look again after 10 minutes, and stop if the disk is idle and there is still no answer. Never run `npm` here, and never edit or move the folder. Registration records its path and the digest of its packages, and closing registration needs both unchanged.
+
+Compare the two source records. The second file is in the server release.
+
+```sh
+jq -r '.sourceHead, .sourceTree' "$OPERATOR_TOOLS_JSON"
+jq -r '.sourceHead, .sourceTree' "$RELEASE_BUILD_MANIFEST"
+```
+
+Both pairs must be equal and must be the commit that the reviewer approved. This replaces `git rev-parse` and `git status`, because an archive has no repository to ask.
+
+Then check the packages that registration uses. It only reads.
+
+```sh
+node --input-type=module -e 'import { pathToFileURL } from "node:url"
+const { ownedManagedPackageDependencies: read } = await import(pathToFileURL("harness/managed-install-dependencies.ts").href)
+const install = await read(); await install.verify(); console.log(install.provenance.kind)'
+```
+
+It must print `owned-committed-lock`. An earlier form of this check accepted only one existing workstation. That limit is gone with this archive.
+
+The archive has 21 operator commands. The [list near the end](#the-21-operator-commands) shows where each is used and has a check that all are present. Run it now.
+
+Run every later operator command from this folder. In a new shell, repeat the `cd`, `export PATH` and `umask` lines. Some commands refuse any environment variable they do not expect, so define this Bash function in each shell. `OPERATOR_PROFILE` is the signed-in Infisical profile.
+
+```sh
+export INFISICAL_PROFILE="$OPERATOR_PROFILE"
+clean_env() (
+  ulimit -c 0
+  for NAME in $(compgen -e); do
+    case "$NAME" in
+      PATH|HOME|TMPDIR|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS) ;;
+      INFISICAL_PROFILE|INFISICAL_CLIENT_ID|INFISICAL_CLIENT_SECRET) ;;
+      *) unset "$NAME" ;;
+    esac
+  done
+  exec env -u _ -u PWD -u OLDPWD -u SHLVL "$@"
+)
+```
+
+These rules hold for every operator command below.
+
+- Input files are regular files with one link and mode `0600`, in folders with mode `0700`, given by absolute path without links.
+- A name that ends in `_SHA256` is the plain `sha256sum` of the file with the same name. Take it from the review record, not from the copy you are about to use.
+- A `canonicalDigest` is another value, printed by `harness/launch-digest.ts record`, with `0x` in front.
+- Exit code 0 is the only success. Most commands print one JSON line, `{"error":"<code>"}`, on stderr or stdout; `harness/launch-contracts.ts` and `harness/megaeth/deploy-community-activation.ts` print a bare text code (for example `launch_contract_usage`), and `harness/managed-registration-cli.ts` prints `{"ok":false,"error":"<code>"}`.
+- Send output to a private folder of its own. Never send it into a `stateDir`, because the shell empties the file before the command starts.
+
+Most names in the commands are explained where they first appear. These are not, so set them when you reach their step. Give files by absolute path in your private folder. A file that a command writes must not exist yet.
+
+| Name | Value |
+| --- | --- |
+| `OPERATOR_TOOLS_JSON`, `RELEASE_BUILD_MANIFEST` | The received `operator-tools.json` and `release-build-manifest.json` |
+| `SITE`, `SITE_HOSTNAME`, `PUBLISHING_PREFIX`, `SIGNING_ORIGIN` | The values you chose or received, from the tables above |
+| `PUBLISHING_ORIGIN`, `RECOGNITION_ORIGIN` | The two Worker addresses, without a slash at the end |
+| `WORKERS`, `WORKERS_SHA256` | The Worker file and the digest that came by another route |
+| `BOOTSTRAP_TOKEN_ID`, `CLOUD_TOKEN_ID` | The 32-character IDs of the creation token and the automation token |
+| `ADMIN_DESTINATION` | The administrator’s SSH destination, `<user>@<server>` |
+| `COMMITMENT` | The `commitment` that the setup program prints, after the reviewer has approved it |
+| `CLOUDFLARE_INVENTORY`, `EVIDENCE_DIGEST` | A new file for the list of Cloudflare writers, and the evidence digest that the catalog check prints |
+| `REGISTRATION_ORIGINAL`, `REGISTRATION_JSON`, `SIGNED_REGISTRATION` | New files for the exported, the prepared and the signed registration. `REGISTRATION_SHA256` belongs to `REGISTRATION_JSON` |
+| `RECOGNITION_BODY`, `SIGNED_RECOGNITION` | New files for the prepared and the signed recognition settings |
+| `PACKAGE_INPUT`, `PACKAGE_REPORT` | New files for the package request and its printed result |
+| `PUBLISHING_READBACK`, `RECOGNITION_READBACK` | New files for the captured replies about the two databases |
+| `BATCH_COPY`, `BATCH_AFTER` | Two copies of the activation batch, made before and after approval 4 |
+| `REQUEST_DIGEST`, `ACTIVATED_CONFIGURATION` | The `requestDigest` printed before approval 4, and a new file for the changed configuration |
+
+## Step 2. Community key and contracts
+
+The operator does this. It needs nothing from the server. Choose the community key once. It is public, and the contracts are bound to the ID calculated from it, so never replace it.
+
+```sh
+node -e 'console.log("0x" + require("node:crypto").randomBytes(32).toString("hex"))'
+```
+
+Save the printed value as `COMMUNITY_KEY` in the review record, then calculate `COMMUNITY_ID`.
+
+```sh
+node --input-type=module - "$COMMUNITY_KEY" <<'JS'
+import { pathToFileURL } from "node:url"
+const { directoryInstanceId } = await import(pathToFileURL("packages/community/shared-identity.ts").href)
+console.log(directoryInstanceId(6343, process.argv[2]))
+JS
+```
+
+Four contracts already exist on the chain. These values are from `docs/self-hosting/shared-contracts-6343.v1.json`, version 1, whose status is `verified-live-6343`. Two endpoints agreed on them at safe block `38184649` on 21 December 2026, and they matched the recorded installation.
+
+| Contract | Address | Runtime code hash |
+| --- | --- | --- |
+| Directory | `0x86e98ef27c6a19c9572d23e088272ec3692f00fe` | `0x79e29292b6b6108646c977e795ef2c1670f543e24c3dad0b47d846fe6a4e1973` |
+| Posts | `0x45dba0800412fb78ea5cedf7147e924f14d3c890` | `0x4c1c0c269d97d30f059a28865937f401f31a95d9543e708244592b991c76ce69` |
+| Capture policy | `0xfd2ca8319cbed9df74eb2a36b8cdadd391e64054` | `0x00bf638e1bce708719d0237ca13ed2e5012c641921c6544be5898e5cd828b076` |
+| Fee oracle proxy | `0x420000000000000000000000000000000000000f` | `0xfa8c9db6c6cab7108dea276f4cd09d575674eb0852c0fa3187e59e98ef977998` |
+| Fee oracle implementation | `0xc0d3c0d3c0d3c0d3c0d3c0d3c0d3c0d3c0d3000f` | `0x4d195a9d7caf9fb6d4beaf80de252c626c853afd5868c4f4f8d19c9d301c2679` |
+
+The genesis hash is `0x37521b7ab268caffc10a6e23bee0ace6e53f8227b7595fff117b00ac837f29a8`. The directory was deployed in block `35319754`, the posts contract in block `35320117` and the capture policy in block `37060213`.
+
+Read them again before use. This sends nothing. The proxy’s implementation is printed last.
+
+```sh
+RPC=https://carrot.megaeth.com/rpc
+DIRECTORY=0x86e98ef27c6a19c9572d23e088272ec3692f00fe
+POSTS=0x45dba0800412fb78ea5cedf7147e924f14d3c890
+CAPTURE_POLICY=0xfd2ca8319cbed9df74eb2a36b8cdadd391e64054
+```
+
+```sh
+node --input-type=module - "$RPC" "$DIRECTORY" "$POSTS" "$CAPTURE_POLICY" \
+  0x420000000000000000000000000000000000000f <<'JS'
+import { createPublicClient, http, keccak256 } from "viem"
+const [rpc, ...addresses] = process.argv.slice(2)
+const client = createPublicClient({ transport: http(rpc) })
+if (await client.getChainId() !== 6343) throw Error("wrong_chain")
+const { number: blockNumber } = await client.getBlock({ blockTag: "safe" })
+const slot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
+const word = await client.getStorageAt({ address: addresses.at(-1), slot, blockNumber })
+const implementation = "0x" + word.slice(-40)
+console.log("genesis", (await client.getBlock({ blockNumber: 0n })).hash)
+for (const address of [...addresses, implementation]) {
+  const code = await client.getCode({ address, blockNumber })
+  console.log(address, code ? keccak256(code) : "no_code")
+}
+JS
+```
+
+Every line must equal the table. If one differs, stop and ask the reviewer. Confirm with the operator of the registrar that it uses this same directory.
+
+Write `INPUTS`, a private file. The template hashes are fixed by the release. `sender` is a new account used only for the two sends, and its key is the secret that `signerKey` names, as `0x` and 64 lowercase hex characters. `stateDirectory` exists, is empty and has mode `0700`.
+
+```json
+{
+  "schema": "pirate.launch-contract-inputs/2",
+  "chainId": 6343,
+  "sourceCommit": "<sourceHead of the release, 40 hex, no 0x>",
+  "runtimeTemplates": {
+    "learning": "0xd41f9dc386c517a4e4f8795e74dd2955644ef0857207328ed47256629031439c",
+    "dance": "0x71b5db0d6f9fc2d85e3cda532ec0ea927d5348f977272997634d4bd1e25d9f80"
+  },
+  "genesisHash": "0x37521b7ab268caffc10a6e23bee0ace6e53f8227b7595fff117b00ac837f29a8",
+  "communityId": "<COMMUNITY_ID>",
+  "saltVersion": 1,
+  "sender": "<deployer address, lowercase>",
+  "signerKey": {
+    "projectId": "<Infisical project UUID>",
+    "environment": "staging",
+    "secretPath": "</path/of/the/secret>",
+    "secretName": "<SECRET_NAME>"
+  },
+  "stateDirectory": "<absolute path of a new private directory>",
+  "directory": {
+    "address": "0x86e98ef27c6a19c9572d23e088272ec3692f00fe",
+    "runtimeHash": "0x79e29292b6b6108646c977e795ef2c1670f543e24c3dad0b47d846fe6a4e1973"
+  },
+  "posts": {
+    "address": "0x45dba0800412fb78ea5cedf7147e924f14d3c890",
+    "runtimeHash": "0x4c1c0c269d97d30f059a28865937f401f31a95d9543e708244592b991c76ce69"
+  },
+  "capturePolicy": {
+    "address": "0xfd2ca8319cbed9df74eb2a36b8cdadd391e64054",
+    "runtimeHash": "0x00bf638e1bce708719d0237ca13ed2e5012c641921c6544be5898e5cd828b076"
+  },
+  "feeOracle": {
+    "address": "0x420000000000000000000000000000000000000f",
+    "proxyRuntimeHash": "0xfa8c9db6c6cab7108dea276f4cd09d575674eb0852c0fa3187e59e98ef977998",
+    "implementation": "0xc0d3c0d3c0d3c0d3c0d3c0d3c0d3c0d3c0d3000f",
+    "implementationRuntimeHash": "0x4d195a9d7caf9fb6d4beaf80de252c626c853afd5868c4f4f8d19c9d301c2679"
+  }
+}
+```
+
+Write the Learning terms as `STEP_TERMS`. These figures worked on 21 December 2026 and are not a recommendation for another fee level.
+
+```json
+{
+  "schema": "pirate.launch-contract-terms/1",
+  "step": "learning",
+  "confirmation": "included",
+  "rpcUrl": "https://carrot.megaeth.com/rpc",
+  "maxSafeAgeSeconds": 600,
+  "approvalWindowSeconds": 2592000,
+  "walletBalanceCapWei": "2000000000000000",
+  "gas": "160000000",
+  "maxFeePerGasWei": "2000000",
+  "maxPriorityFeePerGasWei": "0",
+  "dataFeeReserveWei": "1000000000000",
+  "danceReserveWei": "1000000000000000",
+  "reviewedTopUpWei": "0"
+}
+```
+
+The highest cost of a step is `gas` times `maxFeePerGasWei`, plus `dataFeeReserveWei`. The deployer’s balance must cover that and `danceReserveWei`, and stay below the cap. Send it 0.0015 test ETH before you start and do not touch it until Dance is verified.
+
+The Dance terms are a second file, written after Learning is verified. They have the same fields without `confirmation`, with `step` as `dance`, `gas` as `"320000000"` and `danceReserveWei` as `"0"`.
+
+```sh
+FIXED=(--inputs "$INPUTS" --inputs-sha256 "$INPUTS_SHA256")
+TERMS_ARGS=(--terms "$STEP_TERMS" --terms-sha256 "$STEP_TERMS_SHA256")
+node harness/launch-contracts.ts --action stock-command "${FIXED[@]}" "${TERMS_ARGS[@]}"
+```
+
+This prints a JSON object; run the command in its `invocation` field. It is a dry run and saves `stock-plan.json` in `stateDirectory`. The reviewer approves the SHA-256 of that file, `STOCK_PLAN_SHA256`. The one plan serves both steps. Then run these four with `STEP` as `learning`. `prepare` prints `OPERATION_DIGEST`. The reviewer runs `review` and approves the `REVIEW_DIGEST` it prints.
+
+```sh
+STEP_ARGS=(--step "$STEP" "${FIXED[@]}" "${TERMS_ARGS[@]}" --plan "$STOCK_PLAN" --plan-sha256 "$STOCK_PLAN_SHA256")
+node harness/launch-contracts.ts --action prepare "${STEP_ARGS[@]}"
+node harness/launch-contracts.ts --action review --operation "$OPERATION_DIGEST" "${STEP_ARGS[@]}"
+node harness/launch-contracts.ts --action send --approve "$REVIEW_DIGEST" "${STEP_ARGS[@]}"
+node harness/launch-contracts.ts --action verify "${STEP_ARGS[@]}"
+```
+
+Repeat only `verify`, about once a minute, while it says `waiting`. Never repeat `send`. With `confirmation` as `included`, Learning should be verified soon after inclusion. That was not timed. At `586a9e81`, or without that line, it waits for a safe block, 2 to 10 minutes in samples.
+
+Now set `STEP_TERMS` to the Dance terms, `STEP` to `dance`, and run `TERMS_ARGS`, `STEP_ARGS` and the four commands again. If `prepare` stops with `launch_contract_learning_not_verified`, the safe block has not reached Learning yet. Nothing was sent. Wait a minute and run the same `prepare` again, for up to 10 minutes. Dance itself always waits for a safe block, so its `verify` takes another 2 to 10 minutes. After 15 minutes of `waiting`, give the output to the reviewer.
+
+| Stop | What to do |
+| --- | --- |
+| `launch_contract_budget_exceeds_cap`, `launch_contract_terms_reserve` | Correct the terms by the rule above |
+| `launch_contract_safe_stale` before `send` | Wait for a newer block and prepare again |
+| `launch_contract_approval_expired`, `launch_contract_changed_since_approval` before `send` | Prepare and review again |
+| `launch_contract_shared_changed`, `launch_contract_fee_oracle_changed` | A shared contract differs from `INPUTS`. Stop and ask the reviewer |
+| Any result of `send` other than `sent` | Final hold. Never send again. Give the output to the reviewer |
+
+Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. It has the Learning address and the whole Dance `source`. A site without Dance still needs Learning for Study or Karaoke. A site with no activity skips this step.
+
+## Step 3. Prepare the server
+
+The administrator does this. First compare the server’s SSH host key fingerprint with the one in the provider’s console. Then add the DNS-only A record for the hostname, and check that no old A, AAAA or CNAME record conflicts. If the hosting provider has a firewall, allow incoming TCP 80 and 443. Do not open any other port except SSH.
+
+```sh
+sudo -v && echo administrator_can_use_sudo
+sudo apt-get update
+sudo apt-get install --yes jq openssl python3 curl ca-certificates
+sudo ss -lntp '( sport = :80 or sport = :443 )'
+getent passwd 1000
+sudo ufw status
+```
+
+If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
+
+Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, note its name. On a fresh Ubuntu server it is often the administrator’s own account. That works, and you name it as `serviceUser` below. If it belongs to something else, use another server.
+
+Copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
+
+```sh
+umask 077
+SHIPMENT="$HOME/shipment"
+chmod 700 "$SHIPMENT" && chmod 600 "$SHIPMENT"/*
+printf '%s  %s\n' "$SHIPMENT_SHA256" "$SHIPMENT/shipment.json" | sha256sum --check -
+printf '%s  %s\n' "$RECEIVER_SHA256" "$SHIPMENT/web2-release-shipment-cli.py" | sha256sum --check -
+/usr/bin/python3 -I -B "$SHIPMENT/web2-release-shipment-cli.py" verify "$SHIPMENT" "$SHIPMENT_SHA256"
+cd "$HOME"
+tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 \
+  release/source/deploy/linux/web2-host-setup-cli.py release/source/deploy/linux/web2-host-setup
+printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
+```
+
+`verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
+
+Write `choices.json` beside the program. Leave out the activities you do not want, and keep `communityKey` from step 2. For Rewards, also set `"drawingSender": true`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
+
+```json
+{
+  "schema": "pirate.web2-host-setup/1",
+  "hostname": "pirate-community.example",
+  "serverIpv4": "203.0.113.10",
+  "communityKey": "<COMMUNITY_KEY>",
+  "shipment": { "directory": "/home/<administrator>/shipment", "sha256": "<shipmentSha256>" },
+  "features": ["study", "karaoke", "dance"],
+  "installDocker": true,
+  "serviceUser": "pirate"
+}
+```
+
+`installDocker` installs Ubuntu’s `docker.io` when Docker is missing. Setup downloads the pinned Caddy 2.11.9 from GitHub and checks it. To use a copy you already have, add its path as `caddy`. Local ports default to `8789` for the Wizard, `8790` behind it and `29443` for the application. Change them with `ports` only if one is in use.
+
+Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. Setup only reads and never holds a package itself. With `installDocker` this normally happens once, right after the installation: run the command, then setup again. Held packages get no security updates on their own, so plan them as [an approved Docker change](../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
+
+A community with a Handshake or ENS name can add two more fields here. Leave both out otherwise.
+
+| Optional field | Meaning |
+| --- | --- |
+| `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. Choose it before the first run, and [open the low ports](#open-the-low-ports-for-a-handshake-name) first. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone |
+| `ensMirrorAdmissionFile` | Path of the host-signed admission of an ENS mirror. The file can only be made after setup stops at `awaiting_services`, so add this field in step 6, together with `mirrors` in step 5. See [ENS mirror](self-hosting/host-setup.md#ens-mirror-from-the-first-day) |
+
+### Open the low ports for a Handshake name
+
+Only with `hnsHostname`. The release takes every capability away from Caddy when it serves two names, so ordinary accounts must be allowed to listen on ports 80 and 443. Ubuntu normally reserves every port below 1024. Setup never changes this itself. It stops with `hns_unprivileged_ports_required` before it makes any key.
+
+The floor of 80 is host-wide, which is acceptable on a server used for this site alone. It covers the whole network namespace, not one program. Every account on the server, and every container that uses the host network, can then listen on any free port from 80 up. SSH on port 22 stays reserved. The administrator first looks for other accounts, containers and existing settings.
+
+```sh
+getent passwd | awk -F: '$3 >= 1000 && $3 < 65534 { print $1 }'
+if command -v docker >/dev/null; then sudo docker ps --format '{{.Names}} {{.Networks}}'; fi
+grep -rs ip_unprivileged_port_start /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d || echo no_existing_setting
+cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+```
+
+If another tenant or an unknown service is there, stop and use another server. A current value of 80 or lower is already enough. Never raise it. The next block writes one file only when the value is above 80, and keeps the old value for the way back.
+
+```sh
+FLOOR_FILE=/etc/sysctl.d/60-pirate-hns-ports.conf
+FLOOR="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)"
+if [ "$FLOOR" -gt 80 ]; then
+  printf '%s\n' "$FLOOR" > "$HOME/port-floor-before"
+  printf 'net.ipv4.ip_unprivileged_port_start = 80\n' | sudo tee "$FLOOR_FILE"
+  sudo sysctl -p "$FLOOR_FILE"
+else
+  echo floor_already_low_enough
+fi
+cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+```
+
+The last line must be 80 or lower. Read it again after [the reboot check](#check-a-reboot), because a later file in `/etc/sysctl.d` can override this one. If the value is above 80 after a reboot, the site still starts and only the Handshake name is off. The host inspection then shows `names.hnsRedirect` as `disabled` with the reason `shared_ingress_unprivileged_port_start`. Set the floor again and restart the service. That needs no new approval.
+
+To undo it, remove the file and put the old value back. The Handshake name is then off from the next start of the service.
+
+```sh
+sudo rm /etc/sysctl.d/60-pirate-hns-ports.conf
+sudo sysctl -w "net.ipv4.ip_unprivileged_port_start=$(cat "$HOME/port-floor-before")"
+```
+
+
+```sh
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
+```
+
+This creates the service account, verifies the shipment again, loads the image, makes the host issuer, the server’s keys and certificates, measures the container and imports the release. It prints each step’s name. In the recorded run the image load took 24 seconds, the container measurement 4 seconds and the import 75 seconds, so allow 5 minutes, and more if Docker must be installed. A single release command is given at most 15 minutes, and the import and image load an hour. Every stop is safe. Run the same command again to continue. It keeps finished steps and never replaces a key.
+
+It ends with exit code 3 and the status `awaiting_services`. The output is public. Copy it to the review record.
+
+| Printed value | Used for |
+| --- | --- |
+| `communityId` | Must equal `COMMUNITY_ID` from step 2 |
+| `addresses.publisher` | The site’s publisher. It signs and pays for every post |
+| `addresses.operator` | The Karaoke operator |
+| `addresses.live-feed`, `swarmTokenSha256` | The Swarm writer’s admission, for Live only |
+| `drawingWallet` | The drawing account, for Rewards only |
+| `issuer` | The host issuer’s digest and public record, `hostTrust` below |
+
+Save the server’s names in a file for later shells. It holds no secret.
+
+```sh
+cat > "$HOME/server.env" <<'EOS'
+SITE='<hostname with hyphens in place of dots>'
+SERVICE_USER='pirate'
+SETUP="/var/lib/pirate-web2-setup/$SITE"
+KEYS="/var/lib/pirate-web2-keys/$SITE"
+WORK="/var/lib/pirate-web2-operator/$SITE"
+OUT="$HOME/pirate-out"
+WEB_UNIT="pirate-web2-$SITE.service"
+AGENT_UNIT="pirate-web2-agent-$SITE.service"
+RELEASE=$(sudo jq -er .verify.release "$SETUP/steps.json")
+STATE=$(dirname "$(sudo jq -er .verify.plans "$SETUP/steps.json")")
+HOST_FILES=$(sudo jq -r '.prepare.host // empty' "$SETUP/steps.json")
+INSTALLATION_FILE=$(sudo jq -r '.provisioned.installation // empty' "$SETUP/steps.json")
+FRONT_PORT=$(sudo jq -er .choices.ports.front "$SETUP/steps.json")
+as_service() { (cd / && sudo -u "$SERVICE_USER" env -i HOME="$STATE" PATH=/usr/bin:/bin LANG=C.UTF-8 "$@"); }
+release_run() {
+  local SCRIPT=$1; shift
+  as_service "$RELEASE/toolchain/node" --import "$RELEASE/toolchain/node_modules/tsx/dist/loader.mjs" \
+    "$RELEASE/source/deploy/linux/$SCRIPT" "$@"
+}
+EOS
+chmod 600 "$HOME/server.env"
+```
+
+Edit the first two lines, then load it. Do this again in every new shell on the server, and after setup has finished a later stage.
+
+```sh
+. "$HOME/server.env"
+umask 077
+sudo install -d -m 0755 /var/lib/pirate-web2-operator
+sudo install -d -m 0700 -o 1000 -g 1000 "$WORK"
+mkdir -p "$OUT"
+```
+
+`WORK` holds files that the service account reads. `OUT` holds copies that the administrator sends to the operator. Move files between the machines with `scp` and compare the SHA-256 at both ends. This is what “the private route” means below.
+
+## Step 4. Keys, cloud accounts and registration
+
+The operator does this from the operator tools folder.
+
+### Cloudflare tokens
+
+Create exactly three account-owned API tokens for one account. Cloudflare calls the write level Edit in the dashboard. Give them these account permissions and nothing else. In particular, give them no DNS, Zone or Workers Routes permission.
+
+| Account permission | Registration token | Creation token | Automation token |
+| --- | --- | --- | --- |
+| Workers Scripts | Edit | Edit | Read |
+| D1 | Edit | Edit | Edit |
+| Queues | None | Edit | Read |
+| Workers R2 Storage | None | Edit | Read |
+| Any zone permission | None | None | None |
+
+The creation and automation tokens need an expiry date, or they are refused. Let both last 60 days, and the machine identity below as well, so that a pause in setup does not end them. Record the 32-character ID of each, which is not the token. The two IDs must differ and become `bootstrapTokenId` and `cloudTokenId`. No setup command changes DNS. If your domain is at Cloudflare, add its records by hand. If a command is refused for a missing permission, stop and tell the reviewer. Do not widen a token, and do not try a second `deploy`.
+
+### Infisical projects and secrets
+
+Create two projects in Infisical, one for the operator’s secrets and one for automation. The project ID is the UUID in the project’s settings. Both use the environment `staging` on `https://app.infisical.com`. The commands accept another site or environment, but that has no live record and the examples here do not cover it. In the automation project, create a machine identity that can only read the folder `/services/<publishing prefix>/automation`. Keep its client ID and secret for step 9.
+
+Create these folders and secrets. Never put a secret in a command, a file or a chat.
+
+| Project | Folder | Names |
+| --- | --- | --- |
+| Operator’s | `/runner` | `CLOUDFLARE_API_TOKEN`, the registration token, and `PIRATE_WIZARD_STATE_PASSWORD` |
+| Operator’s | `/services/<publishing prefix>/bootstrap` | `CLOUDFLARE_CREATE_TOKEN`, the creation token, `ACRCLOUD_ACCESS_KEY` and `ACRCLOUD_ACCESS_SECRET` |
+| Automation | `/services/<publishing prefix>/automation` | `CLOUDFLARE_API_TOKEN`, the automation token, `PIRATE_WIZARD_STATE_PASSWORD` and `ACRCLOUD_CATALOG_TOKEN` |
+
+Each state password is a new random text of at least 32 characters. If one is lost, its cloud state cannot be read again. The registrar’s key is a secret that the `service_operator` already keeps. You need only its name.
+
+### Recognition catalog
+
+The `service_operator`, who holds the ACRCloud account, creates a new project and an empty bucket in the ACRCloud console for this installation alone. Do this before [the catalog capture](#journal-values-and-catalog-evidence).
+
+1. Use an account in the region of `https://api-v2.acrcloud.com` or `https://us-api-v2.acrcloud.com`. That address is `catalogOrigin`.
+2. Create one bucket of type File with private access and leave it empty. Its number is `bucketId`.
+3. Create one project for audio identification in the same account and region, with that bucket and no other. Its number is `projectId` and its host is `identifyHost`. Wait until the console shows the project, bucket and index as ready.
+4. Store the project’s access key and access secret, and a console token that can read the project and bucket and upload files, under the names in the table above.
+5. Before the capture, confirm in the console that the bucket holds 0 tracks. The reviewer confirms that no existing installation uses this pair of `projectId` and `bucketId`.
+
+Keep only the public values in the launch record: `projectId`, `bucketId`, `identifyHost` and `catalogOrigin`, and later `accessKeySha256`, which [a command calculates in memory](#journal-values-and-catalog-evidence). Never write the access key itself to a file on disk.
+
+ACRCloud cannot show every outside writer to a catalog, so the product alone cannot prove that nobody else writes to it. Use a dedicated project for each site, and have the reviewer sign the list of people and systems that hold access.
+
+### Four service keys
+
+`ROLE_PLAN` is a private file. `ROLE_OUTPUT` is a new empty folder. The two key names must be new.
+
+```json
+{
+  "schema": "pirate.install-role-plan/2",
+  "prefix": "<publishing prefix>",
+  "projectId": "<UUID of the operator’s Infisical project>",
+  "automationProjectId": "<UUID of a different Infisical project>",
+  "roles": {
+    "managedInputs": {
+      "secretPath": "/services/<publishing prefix>/bootstrap",
+      "secretName": "MANAGED_INPUTS_PKCS8_BASE64",
+      "keyId": "<new name for the packet signer>"
+    },
+    "serviceIssuer": {
+      "secretPath": "/services/<publishing prefix>/bootstrap",
+      "secretName": "MANAGED_SERVICE_ISSUER_PKCS8_BASE64",
+      "keyId": "<new name for the service issuer>"
+    },
+    "moderationSigner": {
+      "secretPath": "/services/<publishing prefix>/bootstrap",
+      "secretName": "MODERATION_SIGNER_PRIVATE_KEY"
+    },
+    "recognitionSigner": {
+      "secretPath": "/services/<publishing prefix>/bootstrap",
+      "secretName": "RECOGNITION_SIGNER_PRIVATE_KEY"
+    }
+  }
+}
+```
+
+The first command prints `canonicalDigest`. The reviewer approves it as `ROLE_PLAN_DIGEST`. Run the second command once.
+
+```sh
+node harness/launch-digest.ts record --file "$ROLE_PLAN" --sha256 "$(sha256sum "$ROLE_PLAN" | cut -d' ' -f1)"
+clean_env node harness/create-install-roles.ts \
+  --plan "$ROLE_PLAN" --approval "$ROLE_PLAN_DIGEST" --output "$ROLE_OUTPUT"
+```
+
+Require `verified` for the result and for each of the four roles. After any other result, do not run it again. A role marked `not-attempted` got no request, and one that is unconfirmed may exist. Never test a duplicate name with a real key. Keep the plan and output for the reviewer, who starts a new plan with new names. No time was recorded for this command. If it prints nothing for 10 minutes, treat the outcome as unknown.
+
+Then write the two public trust files.
+
+```sh
+node --input-type=module - "$ROLE_OUTPUT" "$ROLE_PLAN_DIGEST" <<'JS'
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+const load = (file) => import(pathToFileURL(file).href)
+const { createJSON, hash } = await load("deploy/linux/backend-state.ts")
+const { readPrivateText, readPrivateJSON } = await load("deploy/linux/installed-records.ts")
+const { exact, hashJson, insist } = await load("packages/community/common.ts")
+const [output, approval] = process.argv.slice(2)
+const text = await readPrivateText(join(output, "role-identities.json"))
+const ids = JSON.parse(text)
+const result = await readPrivateJSON(join(output, "role-outcome.json"))
+insist(ids.approval === approval && result.approval === approval && result.state === "verified" &&
+  result.identitiesSha256 === hash(text) &&
+  ["managedInputs", "serviceIssuer", "moderationSigner", "recognitionSigner"]
+    .every((role) => result.roles[role] === "verified"), "roles_not_verified")
+for (const [role, name] of [["managedInputs", "inputs-trust"], ["serviceIssuer", "service-trust"]]) {
+  const { trust, trustDigest } = ids.roles[role]
+  exact(trust, ["keyId", "spki"])
+  insist(hashJson(trust) === trustDigest, "trust_digest_changed")
+  await createJSON(output, name, trust)
+}
+JS
+```
+
+`ROLE_OUTPUT` now holds `role-identities.json`, `service-trust.json` and `inputs-trust.json`. They are `ROLE_IDENTITIES`, `SERVICE_TRUST` and `INPUTS_TRUST` below. The private keys stay in Infisical. `harness/launch-key-custody.ts` reads one when it needs it, keeps it in `/dev/shm` for one command and removes it.
+
+```sh
+CUSTODY_PINS=(--role-plan "$ROLE_PLAN" --role-plan-digest "$ROLE_PLAN_DIGEST" \
+  --identities "$ROLE_IDENTITIES" --identities-sha256 "$ROLE_IDENTITIES_SHA256")
+```
+
+### Journal values and catalog evidence
+
+One command makes the two journal epochs and their anchors. You choose nothing. `JOURNAL_VALUES` is a new `.json` file in a private folder. The command never replaces it.
+
+```sh
+node harness/launch-journal-values.ts init-epoch --output "$JOURNAL_VALUES"
+```
+
+The file has a `publishing` and a `recognition` object, each with `epoch` and `restoreAnchorSha256`. Step 9 uses both. Never change them afterwards.
+
+Now calculate the digest of the ACRCloud access key. It is not the plain SHA-256 of the key, so do not use `sha256sum`. `PROJECT_ID` is the operator’s project and `KEY_PATH` is `/services/<publishing prefix>/bootstrap`.
+
+```sh
+node --input-type=module - "$PROJECT_ID" "$KEY_PATH" <<'JS'
+import { pathToFileURL } from "node:url"
+const { hashJson } = await import(pathToFileURL("packages/community/common.ts").href)
+const { openInfisicalCli } = await import(pathToFileURL("harness/launch-deploy.ts").href)
+const [projectId, secretPath] = process.argv.slice(2)
+const read = await openInfisicalCli("https://app.infisical.com", process.env)
+const accessKey = await read({ projectId, environment: "staging", secretPath, secretName: "ACRCLOUD_ACCESS_KEY" })
+if (!accessKey || /\s/.test(accessKey)) throw Error("access_key_missing_or_has_whitespace")
+console.log(hashJson({ accessKey }))
+JS
+```
+
+Save `BINDING` without the evidence digest. `namespace` is a new random value from `echo "0x$(openssl rand -hex 32)"`.
+
+```json
+{
+  "schema": "pirate.managed-recognition-binding/1",
+  "namespace": "<0x and 64 hex>",
+  "catalogOrigin": "https://api-v2.acrcloud.com",
+  "bucketId": "<number>",
+  "projectId": "<number>",
+  "identifyHost": "<host from the console>",
+  "accessKeySha256": "<printed above>"
+}
+```
+
+Capture ACRCloud’s own replies about the project and bucket, and check them. The token reaches only this one command. `AUTOMATION_PROJECT` is the UUID of the automation project and `AUTOMATION_PATH` its folder from the table.
+
+```sh
+secret() { infisical secrets get "$1" --projectId "$AUTOMATION_PROJECT" --env staging --path "$AUTOMATION_PATH" --plain --silent; }
+ACRCLOUD_CATALOG_TOKEN="$(secret ACRCLOUD_CATALOG_TOKEN)" \
+  node harness/launch-evidence-capture.ts catalog --binding "$BINDING" --output "$ACRCLOUD_READBACK"
+node harness/launch-journal-values.ts association --binding "$BINDING" --readback "$ACRCLOUD_READBACK"
+```
+
+A refused capture leaves no file. On success, add the printed digest as `associationEvidenceSha256`, and save the result as a second file, `BINDING_FILE`. This is the final binding. The capture command checks the access key in memory and leaves it out of the file. `ACRCLOUD_READBACK` holds only its digest, as `accessKeySha256`, and the few fields that are checked. Keep it private all the same. A file from an earlier version that holds `access_key` itself is refused. Make a new capture, and delete the old file.
+
+These two commands were tested offline only and have not met a real provider reply.
+
+Make the recognition profile. `RECOGNITION_ORIGIN` is the address of the recognition Worker.
+
+```sh
+node --input-type=module - "$BINDING_FILE" "$ROLE_IDENTITIES" "$RECOGNITION_ORIGIN" <<'JS'
+import { readFile } from "node:fs/promises"
+import { pathToFileURL } from "node:url"
+const { hashJson } = await import(pathToFileURL("packages/community/common.ts").href)
+const [bindingFile, idsFile, origin] = process.argv.slice(2)
+const binding = JSON.parse(await readFile(bindingFile, "utf8"))
+const ids = JSON.parse(await readFile(idsFile, "utf8"))
+const signer = ids.roles.recognitionSigner.address
+if (!/^0x[0-9a-fA-F]{40}$/.test(signer ?? "")) throw Error("recognition_signer_address_missing")
+const profile = { schema: "pirate.recognition-profile/1", namespace: binding.namespace, origin,
+  signer, providerBindingSha256: hashJson(binding) }
+console.log(JSON.stringify({ ...profile, sha256: hashJson(profile) }, null, 2))
+JS
+```
+
+Save the output as the `recognition` object for step 5.
+
+### Registration policy
+
+Read the registrar from the directory. This sends nothing.
+
+```sh
+node --input-type=module - "$RPC" "$DIRECTORY" <<'JS'
+import { pathToFileURL } from "node:url"
+import { createPublicClient, http } from "viem"
+const { directoryV3Abi } = await import(pathToFileURL("packages/community/web2-directory.ts").href)
+const [rpc, address] = process.argv.slice(2)
+const client = createPublicClient({ transport: http(rpc) })
+const { number: blockNumber, baseFeePerGas } = await client.getBlock({ blockTag: "safe" })
+const grant = await client.readContract({ address, blockNumber, abi: directoryV3Abi, functionName: "registrarPermission" })
+const balance = await client.getBalance({ address: grant.account, blockNumber })
+console.log(JSON.stringify({ ...grant, balance, baseFeePerGas },
+  (_, value) => typeof value === "bigint" ? String(value) : value, 2))
+JS
+```
+
+`account` is `registrar` and `revision` is `registrarRevision`. `validUntil`, in seconds, must be more than 30 days away, because the owner’s approval can be used for that long. Check it before you create the service. `totalRegistered` must be below `totalLimit`. If the grant has no room or time left, only the directory’s administrator can change it, so stop and ask the `service_operator`.
+
+Write the policy. `inviteMaxSeconds` and `challengeSeconds` are 30 days, so an approval given today still works later. Never change them on a service that already exists. The other dates and limits are the ones of the recorded installation. The registration token’s Workers subdomain gives `serviceOrigin`. `noticeSha256` is `0x` and the SHA-256 of the exact notice, from `printf %s "$NOTICE" | sha256sum`.
+
+```json
+{
+  "schema": "pirate.hosted-enrollment-policy/1",
+  "pilotId": "<registration prefix>",
+  "serviceOrigin": "https://<registration prefix>.<account subdomain>.workers.dev",
+  "deployment": {
+    "schema": "pirate.web2-directory/3",
+    "chainId": 6343,
+    "directory": "0x86e98ef27c6a19c9572d23e088272ec3692f00fe",
+    "directoryCodeHash": "0x79e29292b6b6108646c977e795ef2c1670f543e24c3dad0b47d846fe6a4e1973",
+    "directoryAbiSha256": "0x4fba8e677f4acd83f77151dde8f5cc39900b2b427f809892dfea8369f6972935",
+    "sourceCommit": "30106a358dd13c6319e53a4db9f30bd36a59a110",
+    "deploymentBlock": "35319754"
+  },
+  "registrar": "<account printed above>",
+  "funder": "<public funder address from the service_operator>",
+  "registrarRevision": "<revision printed above>",
+  "noticeSha256": "<0x and SHA-256 of the notice>",
+  "inviteMaxSeconds": 2592000,
+  "challengeSeconds": 2592000,
+  "maxSafeBlockAgeSeconds": 600,
+  "broadcastRetrySeconds": 30,
+  "maxBroadcastAttempts": 1,
+  "registrationGas": "8000000",
+  "topupGas": "60000",
+  "maxFeePerGas": "2000000",
+  "maxPriorityFeePerGas": "0",
+  "extraFeeCeiling": "4000000000000",
+  "extraFeeField": "l1Fee",
+  "globalCeiling": "20000000000000",
+  "communityCeiling": "20000000000000",
+  "recipientCeiling": "0",
+  "controllerInitialWei": "0",
+  "publisherInitialWei": "0"
+}
+```
+
+One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFeeCeiling`. That is 0.00002 test ETH here, so these ceilings allow exactly one registration. The registrar’s balance must cover it. Keep both initial amounts at `"0"`, because any other value is refused. The operator funds the publisher by hand in step 6.
+
+### Registration service
+
+`BOOTSTRAP_REQUEST` is a private file outside `directory`. Add `registrarRevision` beside the policy only when the revision is not `9`.
+
+```json
+{
+  "directory": "<absolute path of a new empty private directory>",
+  "prefix": "<registration prefix>",
+  "accountId": "<Cloudflare account ID, 32 lowercase hex>",
+  "projectId": "<UUID of the operator’s Infisical project>",
+  "registrarReference": "<NAME_OF_THE_REGISTRAR_KEY>",
+  "policy": "<the policy object above>",
+  "rpcUrl": "https://carrot.megaeth.com/rpc",
+  "configurationGateway": "<HTTPS gateway address ending in a slash>"
+}
+```
+
+These commands need no `TMPDIR`. Without one, `enrollment-bootstrap.ts` makes a private `0700` folder in `/tmp` and removes it at the end. If you do set `TMPDIR`, use a private `0700` folder outside any Git repository. On `fead22cc` you must set it (`mkdir -m 0700 -p "$WORK/tmp" && export TMPDIR="$WORK/tmp"`), because that release refuses with `operator_environment_required` when it is unset.
+
+```sh
+node harness/launch-safe-block.ts prompt --rpc "$RPC"
+node harness/enrollment-bootstrap.ts plan "$BOOTSTRAP_REQUEST"
+node harness/enrollment-bootstrap.ts create "$BOOTSTRAP_REQUEST" "$BOOTSTRAP_REVIEW"
+```
+
+Go on from the first line only after `prompt_allowed`. `plan` prints `review`, which the reviewer approves as `BOOTSTRAP_REVIEW` after reading `plan.json`. It must name `owned-committed-lock`, the intended account and prefix, and the policy above. Require `disarmed` from `create`. No time was recorded. After an error or 10 minutes without output, assume that something may have changed, and repeat only the same `create` command. Keep `complete.json`. Its `deployment` and `target` are used in step 8.
+
+## Step 5. Describe the services to the server
+
+The operator writes `services.json`. Everything in it is public. Setup refuses a section for an activity you did not select, and any value that the server decides.
+
+First ask the `service_operator` for `closureSha256` by another route, then see what the signing site publishes. The two must be equal.
+
+```sh
+curl --fail --silent --show-error "$SIGNING_ORIGIN/operator-signing/manifest.json" | jq -r .closureSha256
+```
+
+Do not copy the published value without the independent one, because then the check compares the site with itself.
+
+`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+
+Setup refuses a misspelt field or an impossible value in `speechAdmission` with `host_setup_speech_admission_invalid`, before anything is signed.
+
+`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. To offer more trials than the example does, 20 is a suggested starting value, not 200.
+
+```json
+{
+  "schema": "pirate.web2-host-services/1",
+  "communityId": "<COMMUNITY_ID>",
+  "chainRpcUrl": "https://carrot.megaeth.com/rpc",
+  "signing": { "origin": "<signing site origin>", "closureSha256": "<independent value>" },
+  "managedInputsTrust": { "keyId": "<from inputs-trust.json>", "spki": "<from inputs-trust.json>" },
+  "enrollment": { "notice": "<exact notice text>", "policy": "<the policy object from step 4>" },
+  "deployment": {
+    "freshness": { "maxSafeBlockAgeSeconds": "600" },
+    "ipfsGateways": ["<HTTPS gateway>", "<second HTTPS gateway>"],
+    "managedOrigin": "<publishing Worker origin>",
+    "postingPeriod": "open",
+    "posts": {
+      "address": "0x45dba0800412fb78ea5cedf7147e924f14d3c890",
+      "runtimeCodeHash": "0x4c1c0c269d97d30f059a28865937f401f31a95d9543e708244592b991c76ce69",
+      "deploymentBlock": "35320117"
+    }
+  },
+  "signingKeyId": "feed",
+  "moderationSigner": "<moderationSigner address from role-identities.json>",
+  "recognition": "<the recognition profile object from step 4>",
+  "controller": "<controller wallet address>",
+  "publishingWindow": { "validFrom": 1797900000, "expiresAt": 2113260000 },
+  "funding": { "publisherMinimumWei": "10000000000000000" },
+  "learning": {
+    "contract": "<Learning address from launch-contracts-result.json>",
+    "paymentToken": "<Karaoke test token>",
+    "speechAdmission": {
+      "keyGeneration": "gen-1", "dailyUnits": 80, "websiteStudyReservedUnits": 30, "telegramTrialUnits": 5,
+      "perAccountDailyUnits": 20
+    }
+  },
+  "dance": {
+    "source": "<the whole Dance source object from launch-contracts-result.json>",
+    "captureTtlMs": 600000,
+    "rulesDocument": "Dance to the chosen song. One person in the picture.",
+    "rubricText": "Stay on rhythm and follow the movement.",
+    "consent": {
+      "version": "private-review-v1",
+      "text": "Your dance is judged by this community. The recording stays private.",
+      "publicityText": "The recording stays private.",
+      "admission": "admitted"
+    },
+    "ownerWindow": { "validFromSeconds": 1797900000, "expiresAtSeconds": 2113260000 }
+  }
+}
+```
+
+Where the example shows a text for `policy`, `recognition` or `source`, put the object itself. Use `inputs-trust.json` for `managedInputsTrust`, not the service issuer’s record. `validFrom` is a time in seconds that must be in the past when you run the command, or it is refused. `date +%s` prints the current time, so take 60 less than that. `expiresAt` is exactly `315360000` later. Use the same two dates in the terms below and in `ownerWindow`. The consent text must contain the publicity text word for word. The sample texts only show the form, so the owner writes the real ones. For Live, add the section in [Prepare Live](BARE-SERVER-REFERENCE.md#prepare-live). For Rewards, add the one in [Prepare Rewards](BARE-SERVER-REFERENCE.md#prepare-rewards).
+
+For an ENS mirror, add `"mirrors": ["<rootCid of the listener receipt>"]`. It takes 1 to 16 CIDs without `ipfs://`, and it must include that `rootCid` when `ensMirrorAdmissionFile` is set.
+
+### Archive and admission for an ENS mirror
+
+Skip this without an ENS mirror. The work has a fixed order.
+
+| Order | Work | Who and where | When |
+| --- | --- | --- | --- |
+| 1 | Build and check the archive with `apps/web/scripts/check-listener-publication.ts` | Release builder, who sends it alongside the shipment | Once the release commit, the hostname and `communityKey` are chosen |
+| 2 | Compare the archive and its receipt with the intended origin, community and release commit | Operator | On receipt, before anything is signed |
+| 3 | Sign the admission with `deploy/linux/web2-ens-mirror-admission-issuer.ts` | Operator, with the administrator on the server | After setup prints `awaiting_services` and before the first run with `services.json` |
+| 4 | Put `rootCid` in `mirrors` and the path in `ensMirrorAdmissionFile`, then run setup | Operator and administrator, steps 5 and 6 | After the admission is signed |
+| 5 | Pin the CID in the Filebase bucket and publish it under the IPNS key | Operator, in the Wizard. Under “Connect your ENS name”, save the name and choose “Publish listener” | When the site is live and the storage token is in place |
+
+Warning: NEVER publish to a production IPNS key for a rehearsal. Use a separate key, key label and bucket token that cannot reach the live name, or install no token. The program cannot know that a site is a rehearsal.
+
+The archive depends only on the release commit, the hostname and the community ID, which is calculated from `communityKey`. All three are known before the release is built, so the release builder makes it and you need no checkout. You receive `site.car` and `receipt.json` outside the shipment folder, because a seventh file there is refused.
+
+Compare them before you sign. `SOURCE_HEAD` is the `sourceHead` of the release, and `SITE_HOSTNAME` and `COMMUNITY_ID` are the values you already use. `ROOT_CID` and `CAR_SHA256` are the values that the release builder sent by another route.
+
+```sh
+printf '%s  site.car\n' "$CAR_SHA256" | sha256sum --check --strict - &&
+  jq -e --arg origin "https://$SITE_HOSTNAME" --arg community "$COMMUNITY_ID" --arg commit "$SOURCE_HEAD" \
+    --arg root "$ROOT_CID" --arg car "$CAR_SHA256" \
+    '.schema == "pirate.listener-offline-check/1" and .canonicalOrigin == $origin and
+     (.expectedCommunityId | ascii_downcase) == ($community | ascii_downcase) and
+     .sourceCommit == $commit and .rootCid == $root and .carSha256 == $car' receipt.json
+```
+
+It must print `site.car: OK` and `true`. Otherwise stop and ask for the right archive. Then send both files to the server over the private route and sign the admission there. `SITE_HOSTNAME` must be set in that shell too. `ENS_RPC` is an HTTPS address for Ethereum, and `KEY_LABEL` and `IPNS_KEY` name the existing IPNS key in the Filebase bucket.
+
+```sh
+. "$HOME/server.env"
+sudo install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$KEYS/ens"
+sudo install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" site.car receipt.json "$KEYS/ens/"
+release_run web2-ens-mirror-admission-issuer.ts --issuer-dir "$KEYS/issuer" \
+  --installation-id "$SITE" --canonical-origin "https://$SITE_HOSTNAME" --receipt "$KEYS/ens/receipt.json" \
+  --car-file "$KEYS/ens/site.car" --rpc-url "$ENS_RPC" --key-label "$KEY_LABEL" --expected-ipns "$IPNS_KEY" \
+  --allow-create false --out "$KEYS/ens/admission.json"
+```
+
+Use that last path as `ensMirrorAdmissionFile` in step 6. Until the policy is signed, setup refuses an archive of another commit and one that is missing, not private or changed. After that, such a fault costs only the mirror and the site still starts.
+
+Neither command uploads or pins anything, and setup does not either. The pin happens in row 5. The service uploads `site.car` to the bucket with the token in `$STATE/wizard/ens-mirror/filebase-ipns.token`, pins its `rootCid` and publishes it under the IPNS key. [Listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes the token file and the renewal.
+
+If the release builder sent no archive, somebody can build it before row 3 from a clean checkout of the release commit. That needs Git, Node 24 and the locked dependencies, installed as in the [builder document](BARE-SERVER-BUILDER.md#build-the-release). `ARCHIVE_DIR` is a new folder and `RECEIPT` a new file, both absolute paths outside the checkout. The archive is `car/site.car` in that folder.
+
+```sh
+cd "$CHECKOUT/apps/web" &&
+  node scripts/check-listener-publication.ts --source-commit "$SOURCE_HEAD" \
+    --canonical-origin "https://$SITE_HOSTNAME" --expected-community-id "$COMMUNITY_ID" \
+    --out-dir "$ARCHIVE_DIR" > "$RECEIPT" &&
+  sha256sum "$ARCHIVE_DIR/car/site.car" &&
+  jq '{sourceCommit, rootCid, carSha256}' "$RECEIPT"
+```
+
+Write the publishing terms now too, as `TERMS`, and have the owner and reviewer accept them. The numbers are examples.
+
+```json
+{
+  "schema": "pirate.managed-launch-terms/1",
+  "limits": {
+    "songs": 10, "pinAdds": 100, "pinBytes": "1073741824",
+    "recognitionRequests": 50, "postFeeWei": "10000000000000000"
+  },
+  "validFrom": 1797900000,
+  "expiresAt": 2113260000,
+  "requestCap": 25,
+  "quotas": { "service": 1000, "community": 1000 }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period |
+| `postFeeWei` | The highest network fee for one post, in wei. The example is 0.01 test ETH |
+| `requestCap` | Moderation requests, from `1` to `100` |
+| `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
+
+```sh
+node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"
+```
+
+The reviewer records the printed `termsDigest` as `TERMS_DIGEST`.
+
+## Step 6. Review, sign and open the setup page
+
+The operator sends `services.json` and `BINDING_FILE` to the server over the private route. The administrator moves them to root’s side and adds them to `choices.json`.
+
+```sh
+. "$HOME/server.env"
+sudo install -m 0600 services.json "/var/lib/pirate-web2-operator/services.json"
+sudo install -m 0600 recognition-binding.json "/var/lib/pirate-web2-operator/recognition-binding.json"
+sudo sha256sum /var/lib/pirate-web2-operator/*.json
+```
+
+```json
+{
+  "services": { "file": "/var/lib/pirate-web2-operator/services.json", "sha256": "<digest>" },
+  "recognition": {
+    "binding": "/var/lib/pirate-web2-operator/recognition-binding.json",
+    "credentials": "/dev/shm/recognition-key.json"
+  }
+}
+```
+
+Those are two more fields of the same object in `choices.json`. For an ENS mirror, add `ensMirrorAdmissionFile` too. Change nothing else there, because setup refuses changed choices.
+
+Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
+
+```sh
+(
+set -euo pipefail
+infisical secrets get ACRCLOUD_ACCESS_KEY --projectId "$PROJECT_ID" --env staging --path "$KEY_PATH" --plain --silent |
+  jq -cR --arg host "$IDENTIFY_HOST" 'select(length > 0) | {accessKey: ., host: $host}' |
+  ssh "$ADMIN_DESTINATION" 'umask 077; cat > /dev/shm/recognition-key.json'
+)
+```
+
+The administrator then runs setup at once. It reads the key once and removes the file before anything else, whatever the result.
+
+```sh
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
+```
+
+| It stops with | What to do |
+| --- | --- |
+| `awaiting_recognition_check` | There was no key file. Send the key again and rerun |
+| `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
+| `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
+| `waiting_for_current_block` | The newest block is too old. Rerun after a minute |
+| `awaiting_review` | This is the normal stop |
+
+At `awaiting_review` it prints a `review` object and a `commitment`. The recorded preflight took 10 seconds and the preparation about 5. The reviewer compares every value with the launch record: installation ID, origin, server address, community ID, all addresses, source commit, image, registrar, signing origin, allowed origins and dates. They reply with the approved commitment. After approval, changed services are refused. For Rewards, also run [the two checks before approval](BARE-SERVER-REFERENCE.md#check-the-payout-account) first.
+
+Now fund the publisher. Nothing in this release does that for you. From any account that is not one of this site’s own, the operator sends 0.01 test ETH on chain `6343` to `addresses.publisher` from step 3, once. Read the balance.
+
+```sh
+PUBLISHER='<publisher address>'
+curl --fail --silent --show-error -H 'content-type: application/json' \
+  --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBalance\",\"params\":[\"$PUBLISHER\",\"safe\"]}" \
+  https://carrot.megaeth.com/rpc
+```
+
+`0x2386f26fc10000` is 0.01 test ETH. For a site with Rewards, send the same amount to the drawing account that setup lists, and look for it in the same way. This reads the safe block, so the change takes 2 to 10 minutes to show, and longer than 15 minutes needs a look at the original transaction. Never send twice. The setup program reads the newest block and accepts the deposit earlier. The release spends at most 0.00003 test ETH on a post and 0.002 on a Dance record. Send another 0.01 when less than 0.004 remains.
+
+The approval below also opens the setup page, so the owner must be online with a terminal open and the next section ready.
+
+```sh
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --approve "$COMMITMENT"
+```
+
+Setup signs, provisions, creates the publishing credential, installs and enables both units, starts the key agent and starts the setup service. In the recorded run these steps took about 2 minutes, of which `provision` was 18 seconds and the temporary agent 8. Silence for a few minutes is normal. A release command is stopped after 15 minutes with `command_timed_out`. If it stops with `awaiting_funding`, the publisher’s balance is below the minimum. Fund it and run the same command without `--approve`.
+
+On `attended_wizard_ready` the page is open. Setup prints the path of a private file, `output`, and never the code. The command waits up to 5 minutes for the code. If it ends with `attended_wizard_starting`, run it again without `--approve`. It finds the running service and does not start a second one.
+
+The setup service, `pirate-web2-attended.service`, is a transient systemd unit. No SSH session owns it, so a lost connection cannot stop it, and you need no `tmux`. It runs with `KillMode=control-group`, and Caddy is in the same group. If the main process ends unexpectedly, systemd ends the rest, and no old public page stays open. Never start it with `systemd-run --pty` or `--pipe`.
+
+Do not reboot the server from here until the permanent site runs. Turn off automatic reboots for the day. Setup has already enabled the permanent unit, so a reboot starts that unit and not the setup service. The setup page, its code and its pairing are then gone, and the setup program answers `controller_already_running`. If a reboot happens anyway, do this.
+
+1. Before approval 2, nothing is installed or registered. If the operator has already armed registration, ask the reviewer first. Otherwise the administrator stops the permanent unit with `sudo systemctl stop "$WEB_UNIT"`, checks that it is `inactive` and runs setup again without `--approve`. The owner pairs again with the new code. If setup answers `attended_not_released`, stop and ask the reviewer.
+2. After approval 2, leave the permanent unit as it is and start nothing. The single session is broken. The operator and the reviewer compare the records first.
+
+## Open the Wizard
+
+The owner uses one computer, one browser and one tab from here to the end. Pairing happens once. The service, the tunnel, the tab and the key agent all stay up.
+
+1. The administrator reads the file and gives the owner only the code and the port, by phone or private message.
+
+   ```sh
+   . "$HOME/server.env"
+   OUTPUT=$(sudo jq -er .attended.output "$SETUP/steps.json")
+   sudo cat "$OUTPUT"
+   ```
+
+   The file belongs to the service account, has mode `0600` and is new for each start. A code lasts 24 hours. If nobody has paired by then, the service adds a new code as the last line of the same file within about 15 seconds, with its expiry time. The last line is always the current one, so later use `sudo tail -n 1 "$OUTPUT"`. After the first pairing no new code is ever written.
+
+2. The owner runs this on their computer, with their normal SSH destination and the port they were given, and leaves it open. An owner without a login on the server gets one from the administrator first. It needs no `sudo`. The command prints nothing while it works.
+
+   ```sh
+   PORT='<port from the administrator>'
+   SSH_DESTINATION='<you@your-server>'
+   ssh -N -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes \
+     -L "$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
+   ```
+
+3. The owner opens `http://127.0.0.1:<port>`, pastes the code into “Private operator pairing code” and chooses Connect. The Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
+4. The administrator confirms the pairing on the server.
+
+   ```sh
+   curl --silent --output /dev/null --write-out '%{http_code}\n' --max-time 5 "http://127.0.0.1:$FRONT_PORT/"
+   sudo find "$STATE/pairing" -type f -name 'paired-*.json' | wc -l
+   ```
+
+| Page | Files | Meaning |
+| --- | --- | --- |
+| `200` | `0` | Waiting. The code is still valid |
+| `403` | `0` | The code expired or was tried ten times, and nobody has paired. Wait for the next code as below |
+| `403` | `1` | Paired. Never restart anything for a code after this |
+| `000` | Any | The page is not listening. Read `sudo journalctl --no-pager -n 50 -u pirate-web2-attended.service` |
+| Any other pair | | Stop and ask the reviewer |
+
+Use a new code only while the second number is `0`. It appears when the 24 hours of the old one are over, or 30 minutes after ten wrong tries, so read the last line of the file then. If you cannot wait, or no new line appears, stop the session cleanly and start it again. Nothing is on the chain yet, so this loses nothing.
+
+```sh
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
+```
+
+Run the second only after the first prints `attended_released`. It sends one `SIGTERM` to the main process and waits up to 5 minutes. The page after an expired code also mentions typing `pair` in a terminal. That does not apply here, because the service has none.
+
+Only when setup was started in the foreground of a private terminal: type `pair` there and press Enter, reload the page, and enter the fresh code. This also works after “Setup session ended”.
+
+## Step 7. Name the community and connect providers
+
+The owner does this in the browser, except where another role is named.
+
+1. On “Name your community”, enter the public name.
+2. In “Connect storage”, paste the Filebase token and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail.
+3. In Addresses, choose “Add domain”, and enter the hostname without a scheme or path.
+4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
+5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
+
+   ```sh
+   HOSTNAME_NAME='<your hostname>'
+   resolvectl query --type=TXT "_pirate-challenge.$HOSTNAME_NAME"
+   ```
+
+   In the recorded run it resolved in 5 seconds. Other providers can need as long as the record’s time to live, which is often 5 to 60 minutes. After 30 minutes, compare the record at the provider with the page.
+
+6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
+7. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
+
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload.
+
+8. The administrator repeats the server’s check, now with the Wizard. The owner copies the value of the cookie `pirate_operator_session` for `127.0.0.1` from the browser’s developer tools. It controls the Wizard for up to 30 days, so treat it like the code. The owner runs this on their own computer and pastes the value when it waits. Nothing is shown.
+
+   ```sh
+   read -rs COOKIE
+   printf 'pirate_operator_session=%s' "$COOKIE" | ssh "$SSH_DESTINATION" 'umask 077; cat > "$HOME/wizard-cookie"'
+   unset COOKIE
+   ```
+
+   The administrator runs the rest. `OWNER_HOME` is the home folder of the owner’s login on the server.
+
+   ```sh
+   . "$HOME/server.env"
+   sudo install -m 0600 -o 1000 -g 1000 "$OWNER_HOME/wizard-cookie" "$WORK/wizard-cookie"
+   sudo rm -- "$OWNER_HOME/wizard-cookie"
+   sudo jq --arg origin "http://127.0.0.1:$FRONT_PORT" '. + {wizard: {origin: $origin}}' "$HOST_FILES/preflight.json" |
+     as_service tee "$WORK/preflight-wizard.json" > /dev/null
+   sudo chmod 0600 "$WORK/preflight-wizard.json"
+   release_run web2-provisioning-preflight.ts --bundle "$WORK/preflight-wizard.json" --wizard-cookie-file "$WORK/wizard-cookie"
+   sudo rm -- "$WORK/wizard-cookie"
+   ```
+
+   Every row must pass. `WAITING` means that the newest block was too old, so run it again. The recorded check took about 27 seconds.
+
+## Step 8. Approve the installation
+
+There are four approvals. For each one the owner compares the community, address, server, wallet and publisher with the values the operator read to them from the review record. Stop on a difference. Do not reload the tab or send a request twice. From “Connect wallet” the owner has 30 days for approvals 1 and 2, and may stop between them. If less than 15 minutes are left before approval 1, the page shows “Waiting for a new approval” with a time, and continues by itself then.
+
+### Prepare registration
+
+The administrator exports two public files before the owner connects, and sends them to the operator.
+
+```sh
+. "$HOME/server.env"
+sudo cat "$KEYS/signed/binding-policy.json" > "$OUT/binding-policy.json"
+sudo jq .issuer.trust "$SETUP/steps.json" > "$OUT/host-trust.json"
+sudo jq .credential "$SETUP/steps.json" > "$OUT/credential.json"
+sha256sum "$OUT"/*.json
+```
+
+The operator keeps them as `HOST_POLICY`, `HOST_TRUST` and `CREDENTIAL`. The last one holds only the hash of the publishing credential. The credential itself never leaves the server.
+
+Arming opens the registrar to every eligible caller of that registration service, so agree on the time with everyone who uses it.
+
+### Connect the wallet
+
+The operator runs this right before the owner connects, and again right before each approval. The operator machine’s clock must be synchronized.
+
+```sh
+node harness/launch-safe-block.ts setup --rpc "$RPC"
+```
+
+Go on only after `setup_allowed`. If you wait past the `invite_before` time it prints, run it again. That time is not a deadline for the owner. After `setup_held`, wait a minute and run it again. In this release it looks at the newest block, so it normally passes at once. On `586a9e81` run it with `connect` in place of `setup` before the wallet, and with `prompt` before each approval. There the wait is usually 2 to 10 minutes.
+
+The owner chooses “Connect wallet” and checks the signing origin, account and network. If the page says “Waiting for network confirmation…”, leave it open. It checks again every 5 seconds. After 10 minutes the operator runs `setup` and `prompt` and reads both ages.
+
+### Approval 1, “Register your community”
+
+The operator runs `setup`. Then the owner reviews and approves. The recorded approval took 4 seconds. Registration stays closed until this is done.
+
+### Approval 2, “Install on this server”
+
+Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. If the owner stops after `armed`, run `disarm`. To go on later, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. The old journal cannot arm again.
+
+1. The administrator exports the plan, which exists only now, and sends it to the operator as `PREPARATION`.
+
+   ```sh
+   . "$HOME/server.env"
+   sudo jq -e '.plan | {profile, config, uri}' "$STATE/wizard/web2-wizard-original.json" > "$OUT/preparation.json"
+   ```
+
+2. The operator writes `REQUEST`. `COMPLETE` is `complete.json` from step 4, `ENROLLMENT_POLICY` the policy from step 4 as its own file, and `ORIGIN_JOURNAL` a new empty private folder. `SITE` is the installation ID.
+
+   ```sh
+   jq -n --slurpfile complete "$COMPLETE" --slurpfile trust "$HOST_TRUST" --slurpfile host "$HOST_POLICY" \
+     --slurpfile prep "$PREPARATION" --slurpfile policy "$ENROLLMENT_POLICY" \
+     --arg journal "$ORIGIN_JOURNAL" --arg site "$SITE" \
+     '{deployment: $complete[0].deployment, journal: $journal, target: $complete[0].target,
+       selection: {hostInstallationId: $site, trust: $trust[0], hostPolicy: $host[0],
+         preparation: ($prep[0] + {noticeSha256: $policy[0].noticeSha256})}}' > "$REQUEST"
+   node harness/launch-safe-block.ts prompt --rpc "$RPC"
+   node harness/enrollment-origin-cli.ts plan "$REQUEST"
+   ```
+
+   Run `plan` only after `prompt_allowed`, because it needs a fresh safe block. It took 51 seconds in the recorded run. The reviewer compares `preview.json` in `ORIGIN_JOURNAL` with the launch record and approves the printed `review` as `REVIEW`.
+
+3. The operator arms once. As in step 4, `arm-service` and `disarm` need `TMPDIR` only on `fead22cc`, where they refuse with `operator_environment_required` without it.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"
+   ```
+
+   It took up to 142 seconds. The owner’s page shows “Waiting for registration to open” and offers approval 2 by itself within 15 seconds of arming. If there is no answer after 10 minutes, repeat the same command with the same values. It does not arm twice.
+
+4. The operator observes once. `prepared` is the right answer and permits approval 2, because nothing has been sent yet.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
+   ```
+5. The operator runs `setup`. The owner reviews the installation and approves. The page starts the service, for up to 5½ minutes. The recorded run needed up to 115 seconds.
+6. The page then sends the registration and shows “Registering your community”. It checks every 3 seconds for up to 15 minutes. In this release it moves on when the transaction is included, normally within seconds. On `586a9e81` it waited 8:52 for a safe block. If it shows “Setup stopped”, choose “Try again” once. That follows the same registration for another 15 minutes.
+7. When the page shows “You can leave now”, the owner’s first part is done. The operator closes registration at once.
+
+   ```sh
+   node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
+   node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"
+   ```
+
+   `disarm` took up to 3 minutes. It normally prints `contained`, which means that the key is removed and the safe block has not caught up. Only `included` from the second command lets you continue. After any other result wait a minute and run the second command again, for up to 15 minutes. It names its file in `inclusionFile`, normally `inclusion.json`. On `586a9e81` this command does not exist. Repeat `observe` until it says `safe`, then `disarm` until it says `closed`, and use `registration.json`.
+
+An error from these commands has exit code 2 and can follow a real change. Repeat only the same command with the same values. Never delete the journal, and never arm again after a registration was sent, not even with a new journal. If the page or a command says `install_chain_reorganized`, try once more, then stop and call the reviewer.
+
+The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. Once the page shows “You can leave now”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. The browser stays connected for 30 days. A restart of the setup service ends that at once. Setup stays saved, but the owner then needs a new code from the administrator, and the page says so. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
+
+## Step 9. Deliver publishing in the same session
+
+This is work for the operator, service issuer, reviewer and administrator. Nothing on the server stops or restarts. Never send output into `STATE_DIR` below.
+
+### Export the registration
+
+The administrator sends two records to the operator.
+
+```sh
+. "$HOME/server.env"
+sudo jq -e '{schema: "pirate.public-registration-input/1", plan, deployment, enrollment}' \
+  "$STATE/wizard/web2-wizard-original.json" > "$OUT/registration-input.json"
+sudo jq -e '.installPlan | {planId, planDigest}' "$STATE/wizard/web2-wizard-original.json" > "$OUT/install-plan.json"
+sudo cat "$STATE/plans/web2-original.json" > "$OUT/web2-original.json"
+sha256sum "$OUT"/*.json
+```
+
+They are `REGISTRATION_INPUT`, `INSTALL_PLAN` and `PLAN_COPY`. The third can contain the owner’s signature, so use only the private route. `OBSERVATION` is the file named in `inclusionFile`, inside `ORIGIN_JOURNAL`.
+
+```sh
+node harness/launch-registration-export.ts --confirmation included \
+  --input "$REGISTRATION_INPUT" --input-sha256 "$REGISTRATION_INPUT_SHA256" \
+  --policy "$ENROLLMENT_POLICY" --policy-sha256 "$ENROLLMENT_POLICY_SHA256" \
+  --observation "$OBSERVATION" --observation-sha256 "$OBSERVATION_SHA256" \
+  --output "$REGISTRATION_ORIGINAL"
+```
+
+The output is a new `.json` file. Run this export before approval 4 changes the on-chain configuration; once approval 4 has activated, it refuses with `install_current_authority_changed`. `rpcOrigin` must be your chain endpoint. `registration_export_observation_changed` can mean that the Wizard has not recorded the registration yet. Wait a minute, make a new copy and try again, up to five times. On `586a9e81` leave out `--confirmation included`.
+
+### Sign the registration
+
+Build the input from the records. `ADMISSION` is a free text of up to 200 characters that names this admission, for example `pirate-community-example:original:1`. `PERIOD` is a name of up to 64 characters for the moderation budget, for example `pirate-community-example-1`. The service issuer chooses both.
+
+```sh
+node --input-type=module - "$REGISTRATION_INPUT" "$REGISTRATION_ORIGINAL" "$TERMS" "$CREDENTIAL" \
+  "$SITE" "$ADMISSION" "$PERIOD" > "$REGISTRATION_JSON" <<'JS'
+import { readFile } from "node:fs/promises"
+import { pathToFileURL } from "node:url"
+const { hashJson } = await import(pathToFileURL("packages/community/common.ts").href)
+const files = await Promise.all(process.argv.slice(2, 6).map(async (file) => JSON.parse(await readFile(file, "utf8"))))
+const [input, registrationOriginal, terms, credential] = files
+const [hostInstallationId, admissionReference, budgetPeriod] = process.argv.slice(6)
+const { config } = input.plan, { controller, publisher } = config
+console.log(JSON.stringify({
+  schema: "pirate.managed-registration-input/1", admissionReference, deployment: input.deployment,
+  scope: { enrollmentId: input.enrollment.enrollmentId, hostInstallationId, controller, ownerWallet: controller,
+    policy: config.policies.admission, publisher },
+  grant: { limits: terms.limits, validFrom: terms.validFrom, expiresAt: terms.expiresAt },
+  configurationSha256: hashJson(config), registrationOriginal,
+  custody: { keyReference: "publisher", generation: 1 },
+  credential: { keyReference: credential.ref, generation: credential.generation, sha256: credential.sha256 },
+  moderation: { budgetPeriod, requestCap: terms.requestCap }
+}, null, 2))
+JS
+```
+
+Compare it with the accepted terms, sign it and verify the result.
+
+```sh
+TERMS_PINS=(--terms "$TERMS" --terms-sha256 "$TERMS_SHA256" --terms-digest "$TERMS_DIGEST")
+node harness/launch-terms.ts registration "${TERMS_PINS[@]}" \
+  --registration "$REGISTRATION_JSON" --registration-sha256 "$REGISTRATION_SHA256"
+clean_env node harness/launch-key-custody.ts registration "${CUSTODY_PINS[@]}" \
+  --input "$REGISTRATION_JSON" --trust "$SERVICE_TRUST" --output "$SIGNED_REGISTRATION"
+node harness/managed-registration-cli.ts verify --record "$SIGNED_REGISTRATION" --trust "$SERVICE_TRUST"
+```
+
+Require `"ok":true` and `"keyRemoved":true`. Run the custody command while `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` are unset. After `custody_cleanup_unconfirmed` or `custody_previous_files_present`, stop and look at `/dev/shm/pirate-launch-signing` with the reviewer. Each command is given 2 minutes for the key and 2 for the signature.
+
+### Sign the recognition settings
+
+```sh
+jq -n --slurpfile services "$SERVICES" --slurpfile binding "$BINDING_FILE" --slurpfile values "$JOURNAL_VALUES" \
+  --slurpfile terms "$TERMS" --slurpfile registration "$SIGNED_REGISTRATION" \
+  '{schema: "pirate.shared-recognition-service/1", profile: $services[0].recognition, binding: $binding[0],
+    journal: ($values[0].recognition | {epoch, restoreAnchorSha256}), quotas: $terms[0].quotas,
+    communities: [$registration[0]]}' > "$RECOGNITION_BODY"
+node harness/launch-terms.ts recognition "${TERMS_PINS[@]}" \
+  --configuration "$RECOGNITION_BODY" --configuration-sha256 "$RECOGNITION_BODY_SHA256"
+for FILE in "$SERVICE_TRUST" "$SIGNED_REGISTRATION" "$BINDING_FILE" "$RECOGNITION_BODY"; do
+  node harness/launch-digest.ts record --file "$FILE" --sha256 "$(sha256sum "$FILE" | cut -d' ' -f1)"
+done
+```
+
+`SERVICES` is `services.json` from step 5. The four `canonicalDigest` values are, in order, `TRUST_DIGEST`, `REGISTRATION_DIGEST`, `BINDING_DIGEST` and `BODY_DIGEST`. The reviewer compares them with their own copies. Sign once. Only the body digest is given without `0x`.
+
+```sh
+clean_env node harness/launch-key-custody.ts recognition "${CUSTODY_PINS[@]}" \
+  --trust "$SERVICE_TRUST" --trust-digest "$TRUST_DIGEST" \
+  --registration "$SIGNED_REGISTRATION" --registration-digest "$REGISTRATION_DIGEST" \
+  --body "$RECOGNITION_BODY" --body-digest "${BODY_DIGEST#0x}" \
+  --binding-digest "$BINDING_DIGEST" --community "$COMMUNITY_ID" \
+  --project-id "$(jq -r .projectId "$BINDING_FILE")" --bucket-id "$(jq -r .bucketId "$BINDING_FILE")" \
+  --output "$SIGNED_RECOGNITION"
+node harness/launch-recognition-check.ts --record "$SIGNED_RECOGNITION" --record-digest "$RECORD_DIGEST" \
+  --trust "$SERVICE_TRUST" --trust-digest "$TRUST_DIGEST" --body-digest "${BODY_DIGEST#0x}"
+```
+
+`RECORD_DIGEST` is the `digest` in the first command’s receipt. The reviewer runs the second command. It needs no key.
+
+### Build the package
+
+If you did not receive a Worker file, make one from the operator tools. It works offline and is good for every site of this release. The reviewer records its digest.
+
+```sh
+node harness/managed-install-cli.ts --action prebundle --workers "$WORKERS"
+```
+
+The time for this was not recorded. Ask the reviewer if it has printed nothing after 10 minutes. `PACKAGE_DIR` is a path that does not exist yet.
+
+```sh
+jq -n --arg directory "$PACKAGE_DIR" --arg prefix "$PUBLISHING_PREFIX" --arg plan "0x$(openssl rand -hex 32)" \
+  --arg origin "$PUBLISHING_ORIGIN" --arg community "$COMMUNITY_ID" --slurpfile services "$SERVICES" \
+  --slurpfile values "$JOURNAL_VALUES" --slurpfile registration "$SIGNED_REGISTRATION" \
+  --slurpfile recognition "$SIGNED_RECOGNITION" --slurpfile trust "$SERVICE_TRUST" \
+  '{directory: $directory, inputs: {prefix: $prefix, planId: $plan,
+    publishing: {schema: "pirate.managed-publishing-service/1", origin: $origin,
+      journal: ($values[0].publishing | {epoch, restoreAnchorSha256}), registrations: [$registration[0]],
+      disabledAdmissionReferences: [],
+      privatePracticeTargets: {($community): $services[0].learning.contract}},
+    recognition: $recognition[0], trust: $trust[0],
+    admissionMigrationName: "0005_managed_publishing_admission.sql",
+    admissionWindowRotationMigrationName: "0006_managed_publishing_admission_window_rotation.sql",
+    recognitionMigrationName: "0001_shared_recognition.sql",
+    recognitionOperationsMigrationName: "0002_recognition_operations.sql"}}' > "$PACKAGE_INPUT"
+umask 077
+CLI=harness/managed-install-cli.ts
+node "$CLI" --action package --config "$PACKAGE_INPUT" \
+  --workers "$WORKERS" --workers-sha256 "$WORKERS_SHA256" > "$PACKAGE_REPORT"
+```
+
+A refused Worker file means a wrong release or digest. Do not leave out the two flags to get past it. The package took 30 seconds.
+
+Calculate the draft digest, then write `CONFIG`. `STATE_DIR` is a new empty private folder. The first command prints `DRAFT_DIGEST`, with `0x`.
+
+```sh
+node harness/launch-digest.ts draft --file "$PLAN_COPY" --sha256 "$PLAN_COPY_SHA256" \
+  --plan-id "$(jq -r .planId "$INSTALL_PLAN")" --plan-digest "$(jq -r .planDigest "$INSTALL_PLAN")"
+write_config() {
+  jq -n --slurpfile report "$PACKAGE_REPORT" --slurpfile service "$SERVICE_TRUST" --slurpfile host "$HOST_TRUST" \
+    --slurpfile inputs "$INPUTS_TRUST" --slurpfile policy "$ENROLLMENT_POLICY" --slurpfile plan "$INSTALL_PLAN" \
+    --arg package "$PACKAGE_DIR/deployment" --arg state "$STATE_DIR" --arg account "$ACCOUNT_ID" \
+    --arg cloud "$CLOUD_TOKEN_ID" --arg bootstrap "$BOOTSTRAP_TOKEN_ID" --arg site "$SITE" \
+    --arg draft "$DRAFT_DIGEST" --arg writer "$PUBLISHING_PREFIX-recognition" --arg inventory "$1" \
+    '{packageDir: $package, stateDir: $state, profileHash: $report[0].profileHash, accountId: $account,
+      cloudTokenId: $cloud, bootstrapTokenId: $bootstrap, installationId: $site,
+      registrationDigest: $report[0].registrationDigest, serviceTrust: $service[0], hostTrust: $host[0],
+      inputsTrust: $inputs[0], publisherPolicy: $policy[0], planId: $plan[0].planId, planDigest: $plan[0].planDigest,
+      draftDigest: $draft,
+      custody: {bindingDigest: $report[0].bindingDigest, writers: [$writer], inventoryDigest: $inventory},
+      confirmation: "included"}'
+}
+write_config "0x$(printf '0%.0s' {1..64})" > "$CONFIG"
+```
+
+`confirmation` lets a first installation continue before its registration is safe. It is part of the approved commitment and cannot be added or removed later. Leave that line out on `586a9e81`. The zeros are replaced below.
+
+### Prove that nobody else writes to the catalog
+
+First confirm again that the `service_operator` created the project and bucket for this installation alone, as in [Recognition catalog](#recognition-catalog), and that the bucket still holds 0 tracks. Its pair of `projectId` and `bucketId` must not appear in `OTHER_CATALOGS`. If it does, stop and create a new project and bucket.
+
+`OTHER_CATALOGS` is a file with `{"otherCatalogs": []}`. If another site in the same Cloudflare account has a recognition Worker, list it as `{"worker", "projectId", "bucketId"}`, and the reviewer confirms it. If `launch-evidence-capture.ts inventory` finds an unlisted Worker holding the catalog token or an unexpected producer or consumer on this installation’s queue, it refuses with `journal_values_other_writer`, writes no output file, and does not name which Worker or queue caused the refusal.
+
+```sh
+write_custody() {
+  jq -n --slurpfile config "$CONFIG" --slurpfile binding "$BINDING_FILE" --arg evidence "$1" \
+    '{schema: "pirate.managed-catalog-custody/1", accountId: $config[0].accountId,
+      installationId: $config[0].installationId, profileHash: $config[0].profileHash, binding: $binding[0],
+      writer: $config[0].custody.writers[0], httpWriters: [], scheduledWriters: [], queueWriters: [],
+      externalWriters: []} + (if $evidence == "" then {} else {evidenceDigest: $evidence} end)'
+}
+CUSTODY="$STATE_DIR/catalog-custody.json"
+write_custody "" > "$CUSTODY"
+CLOUDFLARE_API_TOKEN="$(secret CLOUDFLARE_API_TOKEN)" \
+  node harness/launch-evidence-capture.ts inventory --config "$CONFIG" --custody "$CUSTODY" \
+  --others "$OTHER_CATALOGS" --output "$CLOUDFLARE_INVENTORY"
+node harness/launch-journal-values.ts custody --config "$CONFIG" --custody "$CUSTODY" \
+  --readback "$ACRCLOUD_READBACK" --inventory "$CLOUDFLARE_INVENTORY"
+```
+
+The phase must be `before_deploy`. `undeployedWorkers` counts Workers that exist but have no deployment. They cannot hold the token, so the number is for the record only. Put the printed `evidenceDigest` in the file and check it once more. Then finish `CONFIG`. `INVENTORY_DIGEST` is the `canonicalDigest` that the third command prints.
+
+```sh
+write_custody "$EVIDENCE_DIGEST" > "$CUSTODY"
+node harness/launch-journal-values.ts custody --config "$CONFIG" --custody "$CUSTODY" \
+  --readback "$ACRCLOUD_READBACK" --inventory "$CLOUDFLARE_INVENTORY"
+node harness/launch-digest.ts record --file "$CUSTODY" --sha256 "$(sha256sum "$CUSTODY" | cut -d' ' -f1)"
+write_config "$INVENTORY_DIGEST" > "$CONFIG"
+node "$CLI" --action intent --config "$CONFIG" > "$RUN_OUT/intent.json"
+jq . "$RUN_OUT/intent.json"
+```
+
+`RUN_OUT` is a private folder outside `STATE_DIR`. Check the nine proposed resources: two Workers, two databases, two queues with one consumer each, and one bucket. `commitment` is `MANAGED_COMMITMENT` and `planDigest` is `CLOUD_PLAN_DIGEST`. The reviewer repeats the `custody` command on their copies before the deployment, because afterwards this inventory is too old and is refused.
+
+### Deploy once
+
+`BOOTSTRAP_PLAN` is a private file.
+
+```sh
+jq -n --slurpfile config "$CONFIG" --arg file "$CONFIG" --arg commitment "$MANAGED_COMMITMENT" \
+  --arg digest "$CLOUD_PLAN_DIGEST" --arg prefix "$PUBLISHING_PREFIX" --arg own "$PROJECT_ID" \
+  --arg automation "$AUTOMATION_PROJECT" --argjson until "$(( ($(date +%s) + 2592000) * 1000 ))" \
+  '("/services/" + $prefix + "/bootstrap") as $b | ("/services/" + $prefix + "/automation") as $a |
+   {schema: "pirate.managed-bootstrap-plan/1", operation: "deploy", config: $file, commitment: $commitment,
+    planDigest: $digest,
+    target: ($config[0] | {accountId, bootstrapTokenId, prefix: $prefix, profileHash, packageDir, stateDir,
+      bindingDigest: .custody.bindingDigest}),
+    validUntilMs: $until,
+    secrets: {siteUrl: "https://app.infisical.com", projectId: $own, automationProjectId: $automation,
+      environment: "staging", locations: {
+        CLOUDFLARE_API_TOKEN: {secretPath: $b, secretName: "CLOUDFLARE_CREATE_TOKEN"},
+        PIRATE_WIZARD_STATE_PASSWORD: {secretPath: $a, secretName: "PIRATE_WIZARD_STATE_PASSWORD"},
+        MODERATION_SIGNER_PRIVATE_KEY: {secretPath: $b, secretName: "MODERATION_SIGNER_PRIVATE_KEY"},
+        RECOGNITION_SIGNER_PRIVATE_KEY: {secretPath: $b, secretName: "RECOGNITION_SIGNER_PRIVATE_KEY"},
+        ACRCLOUD_ACCESS_KEY: {secretPath: $b, secretName: "ACRCLOUD_ACCESS_KEY"},
+        ACRCLOUD_ACCESS_SECRET: {secretPath: $b, secretName: "ACRCLOUD_ACCESS_SECRET"},
+        ACRCLOUD_CATALOG_TOKEN: {secretPath: $a, secretName: "ACRCLOUD_CATALOG_TOKEN"}}}}' > "$BOOTSTRAP_PLAN"
+node harness/launch-digest.ts record --file "$BOOTSTRAP_PLAN" --sha256 "$(sha256sum "$BOOTSTRAP_PLAN" | cut -d' ' -f1)"
+```
+
+The plan is valid for 30 days. `STATE_DIR` must hold exactly `catalog-custody.json` and `installation.json`. The reviewer checks the plan and approves its `canonicalDigest` as `BOOTSTRAP_APPROVAL`.
+
+The deployment checks the digest of `catalog-custody.json` but not its age. If the plan has been waiting, for example overnight, the operator captures the Cloudflare inventory again and rewrites `catalog-custody.json` just before the deployment. Do this only while `STATE_DIR` has no `bootstrap-dispatch.json`. First move `installation.json` from `STATE_DIR` to `RUN_OUT`, and give `CLOUDFLARE_INVENTORY` a new file name. Then repeat [the custody commands](#prove-that-nobody-else-writes-to-the-catalog) from `write_custody ""` to `intent`. This changes `MANAGED_COMMITMENT`, so write `BOOTSTRAP_PLAN` again and have the reviewer repeat the `custody` command and approve the new plan. The old approval is refused.
+
+```sh
+node harness/launch-deploy.ts --plan "$BOOTSTRAP_PLAN" --approval "$BOOTSTRAP_APPROVAL" --commitment "$MANAGED_COMMITMENT"
+```
+
+The recorded deployment took 59 seconds. The command gives up after at most 25 minutes. Success prints `"action":"deploy"` and the same commitment. A refusal before `bootstrap-dispatch.json` appears in `STATE_DIR` changed nothing, so correct the cause and run it again. Once that file exists the one deployment is used, whatever the reply says. Never deploy again. When the deployment is verified, revoke the creation token at Cloudflare. After `bootstrap_outcome_unknown`, use `recover` below.
+
+### Initialize and seal
+
+These actions go through a launcher that signs in as the machine identity from step 4. Each action needs its own approval, saved in Infisical. The operator and reviewer both print the values. `VALID_HOURS` is 720 here, 30 days, so that one set of approvals serves this step and step 10, also when the owner returns another day. They are deleted at the end of step 10.
+
+```sh
+ACCOUNT_ID=$(jq -r .accountId "$CONFIG")
+VALID_HOURS=720
+for ACTION in recover init seal attach health; do
+  echo "MANAGED_ACCESS_APPROVAL_${ACTION^^}"
+  node --input-type=module - "$CONFIG" "$PUBLISHING_PREFIX" "$ACTION" "$MANAGED_COMMITMENT" "$AUTOMATION_PROJECT" "$VALID_HOURS" <<'JS'
+import { readFile } from "node:fs/promises"
+import { pathToFileURL } from "node:url"
+const { hashJson } = await import(pathToFileURL("packages/community/common.ts").href)
+const [file, prefix, operation, commitment, projectId, hours] = process.argv.slice(2)
+const { accountId, cloudTokenId, profileHash, packageDir, custody } = JSON.parse(await readFile(file, "utf8"))
+const targetDigest = hashJson({ accountId, prefix, profileHash, packageDir, bindingDigest: custody.bindingDigest, operation })
+console.log(JSON.stringify({ scope: "existing-only", commitment, targetDigest, projectId, cloudTokenId,
+  validUntilMs: Date.now() + Number(hours) * 3600000 }))
+JS
+done
+```
+
+An Infisical administrator saves each JSON line under the name above it, in the automation folder. The two printouts differ only in `validUntilMs`. An action needs more than 15½ minutes left. `machine_approval_required` means a wrong or expired value.
+
+```sh
+read -rp 'Machine client ID: ' INFISICAL_CLIENT_ID
+read -rsp 'Machine client secret: ' INFISICAL_CLIENT_SECRET; echo
+export INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
+MACHINE_ARGS=(--config "$CONFIG" --commitment "$MANAGED_COMMITMENT" --project "$AUTOMATION_PROJECT")
+```
+
+Typing the login is the normal way here. `harness/launch-managed-login.ts` can read it from Infisical instead, but only for an installation ID that begins with `pirate-`. [Read the machine login from Infisical](BARE-SERVER-REFERENCE.md#read-the-machine-login-from-infisical) has its rules.
+
+Only if the deployment’s reply was lost or unclear, read it back now. This creates nothing.
+
+```sh
+node harness/managed-machine.ts --action recover "${MACHINE_ARGS[@]}"
+```
+
+Now prove that both new databases are empty and match the signed journal values. The reviewer must see `journal` succeed before `init`, because `init` does not check this itself.
+
+```sh
+CLOUDFLARE_API_TOKEN="$(env -u INFISICAL_CLIENT_ID -u INFISICAL_CLIENT_SECRET \
+  infisical secrets get CLOUDFLARE_API_TOKEN --projectId "$AUTOMATION_PROJECT" --env staging \
+  --path "$AUTOMATION_PATH" --plain --silent)" \
+  node harness/launch-evidence-capture.ts databases --config "$CONFIG" \
+  --publishing "$PUBLISHING_READBACK" --recognition "$RECOGNITION_READBACK"
+node harness/launch-journal-values.ts journal --config "$CONFIG" \
+  --publishing "$PUBLISHING_READBACK" --recognition "$RECOGNITION_READBACK"
+node harness/managed-machine.ts --action init "${MACHINE_ARGS[@]}"
+clean_env node harness/launch-key-custody.ts seal "${CUSTODY_PINS[@]}" "${MACHINE_ARGS[@]}"
+```
+
+`journal_values_nonempty_database` is a stop. In the recorded run `init` took 39 seconds and `seal` 30. Each action is given 15 minutes, and `seal` 20. `init` may be repeated after an interruption. After `machine_outcome_unknown` from another action, show the reviewer the journal before you repeat anything except `recover`.
+
+`digest` in the seal receipt is `SEAL_DIGEST`. The packet is `sealed.json` in `STATE_DIR`. It is signed and holds no credential.
+
+### Stage the packet
+
+The operator writes the receiver file from the host’s own records, not from the packet. `REGISTRATION_HASH` is `transactionHash` in `OBSERVATION`.
+
+```sh
+jq -n --arg site "$SITE" --arg file "$MANAGED_INPUTS_FILE" --slurpfile trust "$INPUTS_TRUST" \
+  --slurpfile plan "$INSTALL_PLAN" --slurpfile credential "$CREDENTIAL" \
+  --arg hash "$REGISTRATION_HASH" --arg seal "$SEAL_DIGEST" \
+  '{schema: "pirate.attended-managed-import/1", installationId: $site, managedInputsFile: $file,
+    inputsTrust: ($trust[0] | {keyId, spki}), planDigest: $plan[0].planDigest, registrationHash: $hash,
+    credential: ($credential[0] | {keyReference: .ref, generation, sha256}), sealDigest: $seal}' > "$RECEIVER"
+node harness/launch-digest.ts record --file "$RECEIVER" --sha256 "$(sha256sum "$RECEIVER" | cut -d' ' -f1)"
+```
+
+`MANAGED_INPUTS_FILE` is `service/service-secrets/managed-inputs.json` under the server’s state folder. The administrator prints it with `echo "$STATE/service/service-secrets/managed-inputs.json"`. The reviewer compares every field and approves the `canonicalDigest` as `RECEIVER_COMMITMENT`.
+
+The operator sends `RECEIVER` as `receiver.json` and the packet as `sealed.json`. The administrator stages them.
+
+```sh
+. "$HOME/server.env"
+sudo install -m 0600 -o 1000 -g 1000 receiver.json sealed.json "$WORK/"
+DELIVERY=(--config "$WORK/receiver.json" --commitment "$RECEIVER_COMMITMENT" --packet "$WORK/sealed.json" --seal-digest "$SEAL_DIGEST")
+release_run web2-managed-delivery-cli.ts --action stage-attended "${DELIVERY[@]}"
+```
+
+It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to come back to the setup page in the same browser. An open page changes to “Turn on publishing” by itself. Then they choose “Review limits”.
+
+## Step 10. Publishing, activation and the permanent site
+
+### Approval 3, “Turn on publishing”
+
+1. The owner chooses “Review limits” in the same browser. This admits the packet and shows the terms. It approves nothing. The recorded page needed 15 seconds. Wait up to 5 minutes, then look at the page’s message.
+2. When the page shows dates and limits, and before the owner approves, the administrator collects the receipt.
+
+   ```sh
+   release_run web2-managed-delivery-cli.ts --action read-attended "${DELIVERY[@]}" > "$OUT/delivery.json"
+   jq . "$OUT/delivery.json"
+   ```
+
+   `install_receipt_unavailable` means that the page has not admitted the packet. Check the page, wait a minute and try again. On success, `handbackDigest` equals `RECEIVER_COMMITMENT`, and `sealDigest` and `commitment` match. The operator saves the file as `delivery.json`, mode `0600`, in `STATE_DIR`. This is one of three records that belong there.
+
+3. The operator runs `setup`, and confirms that dates, songs, pin additions, bytes, recognition requests and fee equal the accepted terms. The owner chooses Approve.
+
+The page attaches publishing by itself. This took 104 seconds, and the application can restart meanwhile. Then the page shows the fourth approval, and the owner waits again.
+
+### Attach and check health
+
+The administrator sends the two activation records.
+
+```sh
+. "$HOME/server.env"
+sudo cat "$STATE/admission/web2-publishing-activation.json" > "$OUT/web2-publishing-activation.json"
+sudo cat "$STATE/plans/web2-publishing-activation-applied.json" > "$OUT/web2-publishing-activation-applied.json"
+```
+
+The operator puts both in `STATE_DIR` under the same names, mode `0600`, and runs these.
+
+```sh
+(
+set -eu; umask 077; set -o noclobber
+case "$(realpath -e "$RUN_OUT")/" in "$(realpath -e "$STATE_DIR")"/*) echo run_out_inside_state_dir; exit 1;; esac
+node harness/managed-machine.ts --action attach "${MACHINE_ARGS[@]}" > "$RUN_OUT/attach-1.json"
+node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT/health-1.json"
+)
+```
+
+Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows the fourth approval, then run `attach` again with a new output name. Both must pass before approval 4. Tell the owner to expect about 10 minutes.
+
+### Approval 4, “Turn on Study, Karaoke, and Dance”
+
+1. The administrator copies the saved batch.
+
+   ```sh
+   . "$HOME/server.env"
+   sudo jq -e 'if has("transactionHash") then {schema, transactionHash, requestDigest, batch}
+     else error("transaction_hash_absent") end' "$STATE/wizard/web2-activation-sidecar.json" > "$OUT/batch-before.json"
+   ```
+
+2. The operator compares it with the contracts. `RESULT` is `launch-contracts-result.json` and `STOCK_PLAN` the dry run, both from step 2. `CONTROLLER` is the owner’s controller address.
+
+   ```sh
+   node harness/launch-approval4.ts before \
+     --result "$RESULT" --result-sha256 "$RESULT_SHA256" --result-format stock \
+     --plan "$STOCK_PLAN" --plan-sha256 "$STOCK_PLAN_SHA256" \
+     --batch "$BATCH_COPY" --batch-sha256 "$BATCH_COPY_SHA256" --controller "$CONTROLLER"
+   jq -e --arg learning "$LEARNING_ADDRESS" \
+     '.plan.config | .configurationRevision = 2 | .learningRecords = $learning' \
+     "$REGISTRATION_INPUT" > "$ACTIVATED_CONFIGURATION"
+   node harness/launch-digest.ts record --file "$ACTIVATED_CONFIGURATION" --sha256 "$(sha256sum "$ACTIVATED_CONFIGURATION" | cut -d' ' -f1)"
+   printf %s "https://$SITE_HOSTNAME" | sha256sum
+   ```
+
+   Record `requestDigest`. `LEARNING_ADDRESS` is the lowercase address that the first command prints. Compare the values under `compareByHand` yourself. `configurationSha256` equals the digest of the new configuration. `originSha256` equals the last line with `0x` in front. `publisher` is the server’s publisher. `operatorPayments` is the zero address. `expiresAtSeconds` is exactly `315360000` after `validFromSeconds`. `commandId` is only recorded.
+
+3. The operator runs `setup` and tells the owner to approve once. The screen does not mention Live or Rewards even when they are selected. The signing site sends the transaction and pays its fee. If the window cannot send it, stop. Never send it from another tool.
+4. The page shows “Turning on Study, Karaoke, and Dance” and checks every 5 seconds for up to 15 minutes. In this release it finishes after inclusion, normally within seconds. On `586a9e81` it waited 7:01 for a safe block. “Try again” checks the same transaction for another 15 minutes and does not send.
+5. The administrator copies the batch again as `batch-after.json`, with the same command, and the operator checks it.
+
+   ```sh
+   node harness/launch-approval4.ts after --batch "$BATCH_AFTER" --batch-sha256 "$BATCH_AFTER_SHA256" \
+     --request-digest "$REQUEST_DIGEST"
+   ```
+
+   `result_unknown` does not mean that nothing was sent. After that or any error, do not ask the owner again. Ask the reviewer. If the page was reloaded before the approval, use [the recheck](BARE-SERVER-REFERENCE.md#recheck-a-reloaded-activation) in place of a second `before`.
+
+### Wait for the network to settle
+
+The owner’s work is done, but leave everything running. The operator repeats these about once a minute.
+
+```sh
+node harness/launch-safe-block.ts prompt --rpc "$RPC"
+node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
+node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT/health-2.json"
+```
+
+`observe` must report `closed`. The Wizard reads the settlement every 30 seconds, or up to every 10 minutes if the service was unreachable. `health` must pass again, now against a safe block. Use a new output name for each try. Expect 2 to 10 minutes after the activation, and usually less for the registration because it is older. After 20 minutes without `closed`, call the reviewer.
+
+Once both have passed, the machine approvals have done their work. The Infisical administrator deletes these five values from the automation folder, so that they end with setup and not after 30 days: `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
+
+```sh
+unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
+```
+
+### Hand over to the permanent service
+
+This is the first time the setup service stops. The administrator does this only after `closed`, the second `health` and the deletion of the five approvals.
+
+```sh
+. "$HOME/server.env"
+release_run web2-host-inspect-cli.ts "$INSTALLATION_FILE" > "$OUT/inspect-before-stop.json"
+jq -e '.installation.configurationRevision.activeRevision == 2' "$OUT/inspect-before-stop.json"
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
+```
+
+The middle command must print `true`. The last one sends one `SIGTERM` to the main process only, waits up to 5 minutes, and checks that the lease is gone, that no socket can still be in use and that ports 80 and 443 are free. A Dance or Telegram socket file that refuses connections may stay, because the next start replaces it. It prints `attended_released` and the name of the permanent unit. A normal time was not recorded. If it prints `attended_still_stopping`, run it once more. If that also takes 5 minutes, or it prints `attended_stop_failed` or `attended_not_released`, change nothing and read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit).
+
+Read the publisher’s balance once more as in step 6. Then start the site.
+
+```sh
+sudo systemctl start "$WEB_UNIT"
+systemctl is-active "$WEB_UNIT" "$AGENT_UNIT"
+sudo ss -lntp '( sport = :80 or sport = :443 )'
+```
+
+Do not run the setup program without `--stop-attended` after this. From a computer outside the server’s network, ask the site every 10 seconds.
+
+```sh
+curl --fail --silent --show-error --max-time 20 "https://$SITE_HOSTNAME/health"
+```
+
+The recorded site answered 48 seconds after the start. If it does not answer within 5 minutes, read `sudo journalctl --no-pager -n 100 -u "$WEB_UNIT"`. A new certificate normally takes seconds to a few minutes, which was not measured. If it is still pending after 15 minutes, check the A record and that ports 80 and 443 are reachable from outside. Do not restart again and again, because the certificate authority limits failed attempts.
+
+A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`. `firstSong` is `not_ready` until a song is published. `The network is confirming this community’s registration. Try again shortly.` means that the safe block is still behind. Save the [evidence of the run](BARE-SERVER-REFERENCE.md#keep-evidence-of-the-run) the same day.
+
+## Use the permanent site
+
+1. Open the public address in a new tab and check the certificate and the name.
+2. The owner signs in there with the controller wallet. This sign-in is separate from the Wizard. Its first use needs a safe block under 10 minutes old, so try again after a minute if it refuses.
+3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Keep the post’s address.
+4. Open that address in a second browser. Play the song and move to another place in it. The home page alone proves nothing.
+5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check that has no answer is repeated after 1, 2, 4, 8 and 16 minutes. After one hour, tell the operator and do not post again.
+6. To test a restart, the administrator runs `sudo systemctl restart "$WEB_UNIT"` while nobody is live, and looks at the same post again. The site should answer in about a minute.
+7. Do the reboot check below once, on the first day.
+
+If a song says “Waiting for publishing funds.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
+
+All communities on one recognition service share a queue, so one unclear song holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
+
+### Check a reboot
+
+Both units start by themselves after a reboot. Prove it once while nobody is live and no song is being published, because the public site is down meanwhile. The administrator records the current boot first.
+
+```sh
+. "$HOME/server.env"
+cat /proc/sys/kernel/random/boot_id > "$HOME/boot-before"
+sudo systemctl reboot
+```
+
+Log in again and run this.
+
+```sh
+. "$HOME/server.env"
+cmp -s "$HOME/boot-before" /proc/sys/kernel/random/boot_id && echo same_boot || echo new_boot
+systemctl show "$WEB_UNIT" "$AGENT_UNIT" -p Id -p ActiveState -p Result -p NRestarts
+stat -c '%F %a %u:%g' "/run/$(systemctl show "$WEB_UNIT" -p RuntimeDirectory --value)"
+sudo ss -lntp '( sport = :80 or sport = :443 )'
+```
+
+Require `new_boot`, `active` for both units and `directory 700 1000:1000`. `/run` is empty after a boot, and the permanent unit creates that folder again before it starts. `NRestarts` should be `0`. The unit starts again after five seconds if the chain’s safe block was too old, so a small number that no longer rises is acceptable. Then ask `/health` from outside as before, and look at the same post again. Do not start anything by hand while the unit is still trying.
+
+After an unexpected stop, let systemd start the permanent units. Each service can reclaim its own lease after it proves that the old process is gone. It checks any leftover sockets before replacing them. A maintenance guard, an active listener or an unverifiable owner can still prevent startup. If the site is not back after 5 minutes, delete nothing and read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit).
+
+These times come from one run in an isolated Ubuntu 24.04 virtual machine on 22 December 2026. It ran Caddy 2.11.9 with the setup program, systemd units and lease and socket checks from `8a9f044b`. The Wizard, chain check, application container and key agent used stand-ins. Recovery time for the full installation is still unknown.
+
+| Wait | Time in the virtual machine | Act when |
+| --- | --- | --- |
+| Clean reboot until the page answers | 19 seconds | After 5 minutes, read the journal |
+| Crash of the service until the page answers | 6 seconds once and 28 seconds once. systemd waits 5 of them. The reason for the longer time is not known. Six more crashes on `fead22cc` recovered in 5.6 to 6.1 seconds. | After 5 minutes |
+| Crash of the key agent until it runs again | 6 seconds. The service stayed active | After 5 minutes |
+| Forced reset until the page answers | At most 11 seconds | After 5 minutes |
+
+The forced reset restarted the kernel without a clean stop. A power cut can also lose pending writes. This run did not test that case.
+
+## Run a live stream
+
+Skip this without Live. It covers storage paid for each stream. With storage you already hold, the host goes straight to the title and camera.
+
+An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in to the site with the same address. Nobody has shown yet that this works, so try it before you agree on a date.
+
+1. The host signs in with the `hostWallet` account and opens the site’s live page. Under “Set up a live stream”, enter a title and choose “Create invitation”.
+2. A sponsor opens the invitation link, signs in and chooses “Reserve storage”, and the host chooses “Check reservation”. A host who pays chooses “Reserve for myself”.
+3. The host chooses “Show payment link” and sends it to the sponsor, or stays on the page to pay. The quote lasts 10 minutes, so everyone should be present.
+4. The payer chooses “Review wallet order”, compares the payer, storage owner and amount, and chooses “Connect wallet”. Keep the page open and visible.
+5. The payer chooses “Check wallet”, then “Approve xBZZ”. After it confirms, “Check wallet” again and “Buy storage”. Never send tokens to the contract by hand.
+6. When the purchase is mined, choose “Verify purchase” once. The page checks every 4 seconds for up to 5 minutes, because both Gnosis endpoints must agree that it is final. Wait for “Storage is ready.” Choose it again if it stops before that. Never pay again.
+7. The host chooses “Verify purchase” on their own page, then “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
+8. The host chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
+
+If the camera page closes, open Live again at once and choose “Resume live”. The site ends the broadcast about 40 seconds after it last heard from the camera. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
+
+## Run Rewards
+
+Skip this without Rewards. A song must be published and Karaoke must work. Both wallets must have been tried on another site first. Tell singers that a drawing takes at most 500 entries.
+
+1. The operator sends the full prize of every open or unpaid drawing, in the prize token, to the payout account, and keeps test ETH in it for fees. After the safe block has passed, 2 to 10 minutes, sign in with the program wallet, open `/operator/rewards`, and record the transfer under “Record reserve funding” with “Prefunded reserve”, the transaction hash and the log index. Then choose “Audit outgoing transfers” until it has caught up.
+2. In the Drawing panel, choose the song and the times. Entries open at least 30 minutes from now. The reviewer compares them. Choose “Open drawing” once.
+3. The site closes and seals the drawing by itself on a one-minute clock. The seal takes one or two minutes plus the time to a safe block, 2 to 10 minutes. The result comes at the close plus `delayMs`, one hour in the example. Look at the panel after the close and after the result. If a button appears, choose it once.
+4. The winner claims the prize in their wallet page and passes the Very palm check. An unclaimed prize expires 30 days after the close.
+5. Under “Ready claims”, the operator chooses “Prepare payment” once and compares the recipient, amount, token, chain and sender. The payout holder chooses “Approve in wallet”.
+6. Wait for “confirmed”, which needs a safe block, 2 to 10 minutes. “Submitted” is no proof. After 15 minutes choose “Check account proof” on the same payment. Never prepare a second payment and never send a prize by hand.
+
+The records to keep and the guarded retry are in [Pay a winner](BARE-SERVER-REFERENCE.md#pay-a-winner).
+
+## If setup stops
+
+When a reply is lost, keep the original operation and look up its state. Do not send it again, erase local state, delete a lock or start a second installation.
+
+| What you see | What to do |
+| --- | --- |
+| “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, choose “Open pairing page” and paste the code again |
+| “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
+| “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
+| “Install was not confirmed.” or “Your community is not running on this server.” | The administrator runs `systemctl is-active pirate-web2-attended.service "$AGENT_UNIT"`. Both must be `active`. Then choose “Try again” |
+| An error after choosing “Review limits” too early | Nothing was admitted. Finish staging, then try again in the same tab |
+| The tab or tunnel is lost after approval 2 | Run the same `ssh` command with the same port again and open the same address in the same browser. The setup is saved. If the page had not yet shown “You can leave now”, do this at once and tell the operator |
+| “Setup session ended”, or the owner’s browser lost its cookies | Do not start a new session. Call the operator, who decides with the reviewer |
+| The setup service is lost after approval 2 | Do not start a new session. The operator and the reviewer compare the records first. Only the reviewer allows a new start |
+| The key agent stopped | systemd starts it again after 5 seconds, and the running service finds it by itself. Check `systemctl is-active "$AGENT_UNIT"`, then choose “Try again”. Do not restart the setup service for it |
+| The server rebooted, or setup says `controller_already_running` before the end | The permanent unit runs in place of the setup service. Follow the two cases before “Open the Wizard” |
+| The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |
+| `recognition_provider_binding_changed` | Stop and keep the records. Do not change the binding or the profile |
+| `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
+| A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
+
+## The 21 operator commands
+
+All 21 start from the unpacked archive without a source checkout, Git or an installed Node. The start test packed a real archive with a plain `npm ci` and the pinned Node `24.18.1`, unpacked it into a new empty folder and started each command there without arguments. The sandbox had no network, an empty home folder and no checkout, and `git` was masked. None failed. The table shows the code with which each command refused to go on, which is the expected answer without arguments.
+
+A clean start proves that the modules it loads are in the archive. It does not prove that a command finishes its work. Only `launch-digest.ts record` and `managed-install-cli.ts --action prebundle` ran to a successful end. The other 19 were tested only to that first refusal, and no command met a live service. The same test also loaded the modules of the guide’s inline scripts and `viem`, bundled the three Workers with the packed `esbuild`, and got `owned-committed-lock` from the package check.
+
+The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68c79753bc8` with the packing change, and it was deleted. Some commands have changed since that commit. Your archive therefore needs its own result: a `COMMAND-SMOKE.md` from the `release_builder` that names your archive’s SHA-256.
+
+| Step | Command under `harness/` | Note | Starts from the archive | First refusal in the test |
+| --- | --- | --- | --- | --- |
+| 2, contracts | `launch-contracts.ts` |  | Yes | `launch_contract_usage` |
+| 2, contracts | `megaeth/deploy-community-activation.ts` | `stock-command` prints it | Yes | `activation_deploy_directory_and_posts_required` |
+| 4, service keys | `create-install-roles.ts` |  | Yes | `roles_environment_refused` |
+| 4 to 10, digests | `launch-digest.ts` |  | Yes, and `record` ran to the end | `launch_arguments_invalid` |
+| 4 and 9, evidence | `launch-evidence-capture.ts` |  | Yes | `launch_arguments_invalid` |
+| 4 and 9, journal values | `launch-journal-values.ts` |  | Yes | `launch_arguments_invalid` |
+| 4, registration service | `enrollment-bootstrap.ts` |  | Yes | `bootstrap_arguments_invalid` |
+| 4 to 10, block age | `launch-safe-block.ts` |  | Yes | `launch_arguments_invalid` |
+| 5 and 9, terms | `launch-terms.ts` |  | Yes | `launch_arguments_invalid` |
+| 8 and 10, registration | `enrollment-origin-cli.ts` |  | Yes | `origin_arguments_invalid` |
+| 9, export | `launch-registration-export.ts` |  | Yes | `launch_arguments_invalid` |
+| 9, signing | `launch-key-custody.ts` |  | Yes | `custody_command_unknown` |
+| 9, signing | `managed-registration-cli.ts` |  | Yes | `registration_command_required` |
+| 9, signing | `launch-recognition-check.ts` |  | Yes | `launch_arguments_invalid` |
+| 9, signing | `managed-recognition-signer-cli.ts` | The custody command runs it | Yes | `recognition_sign_arguments_refused` |
+| 9, package and Worker file | `managed-install-cli.ts` |  | Yes, and `--action prebundle` ran to the end | `install_arguments_required` |
+| 9, deployment | `launch-deploy.ts` |  | Yes | `bootstrap_input_invalid` |
+| 9 and 10, later actions | `managed-machine.ts` |  | Yes | `machine_existing_operation_required` |
+| 10, approval 4 | `launch-approval4.ts` |  | Yes | `launch_arguments_invalid` |
+| Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
+| 9 and 10, optional | `launch-managed-login.ts` | Only for an installation ID that begins with `pirate-` | Yes | `managed_login_arguments_refused` |
+
+`operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
+
+```sh
+for NAME in launch-contracts megaeth/deploy-community-activation create-install-roles launch-digest \
+  launch-evidence-capture launch-journal-values enrollment-bootstrap launch-safe-block \
+  launch-terms enrollment-origin-cli launch-registration-export launch-key-custody \
+  managed-registration-cli launch-recognition-check managed-recognition-signer-cli managed-install-cli \
+  launch-deploy managed-machine launch-approval4 recognition-recovery-cli \
+  launch-managed-login
+do test -f "harness/$NAME.ts" || echo "missing $NAME"; done
+```
+
+It must print nothing. If a command stops with `ERR_MODULE_NOT_FOUND` or `ENOENT` for a file of the tools, the archive is incomplete. Stop, and ask for a corrected one. Do not run `npm` or copy files in.
+
+## What has not been shown
+
+Nobody has followed this text on a bare server yet. The commands were read against the source of `0647af563dd4e337c753479025033e070cea4c1a`, and the builders for the registration, package, config and receiver files were compared with the records of one real installation. The setup program, the committed-lock registration, the capture commands, the three small Cloudflare tokens and the custody command have not run against live services. The takeover after a crash or a forced reset has automated tests and passed once in a virtual machine with a stand-in for the service, but has no record on a server. The recorded times come from one scripted run of `586a9e81` on a server that already held other sites, on 21 December 2026.

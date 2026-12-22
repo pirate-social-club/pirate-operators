@@ -10,6 +10,14 @@ export interface RewardWalletOutcome {
   hash?: string;
 }
 
+interface RewardMossCall {
+  address: `0x${string}`;
+  data: `0x${string}`;
+  silent: false;
+  silentUIApproveFallback: false;
+  sponsor: false;
+  maxGasAllowance?: bigint;
+}
 export interface RewardMoss {
   initialise(config: {
     network: "testnet";
@@ -26,14 +34,8 @@ export interface RewardMoss {
   }>;
   open(): Promise<void>;
   send?(request: { token: `0x${string}` }): Promise<unknown>;
-  callContract(request: {
-    address: `0x${string}`;
-    data: `0x${string}`;
-    silent: false;
-    silentUIApproveFallback: false;
-    sponsor: false;
-    maxGasAllowance?: bigint;
-  }): Promise<unknown>;
+  /** A list is one approval and one transaction. */
+  callContract(request: RewardMossCall | RewardMossCall[]): Promise<unknown>;
 }
 async function wallet() {
   return (await import("@megaeth-labs/wallet-sdk")).mega;
@@ -62,7 +64,7 @@ export async function connectRewardWallet(
     ? moss.connect({ address: hint })
     : moss.connect());
   if (account.network !== "testnet")
-    throw Error("Wrong wallet network. This payment uses MegaETH testnet.");
+    throw Error("Wrong wallet network. This payment uses the MegaETH test network.");
   if (account.address?.toLowerCase() !== expected.toLowerCase())
     throw new RewardWalletAccountError(expected);
   return moss;
@@ -73,11 +75,11 @@ export async function openRewardWallet(
   load: () => Promise<RewardMoss> = wallet,
 ) {
   if (view.chainId !== 6343)
-    throw Error("This wallet is available on testnet only.");
+    throw Error("This wallet is available on the test network only.");
   const moss = await connectRewardWallet(view.address, load);
   await moss.open();
 }
-/** One explicit account batch: consume the frozen guard, then pay (or only consume it to cancel). */
+/** One wallet approval: allow the exact amount and pay it once, or use up the payment ID to cancel. */
 export async function signRewardPayment(
   payment: RewardPayment,
   action: "pay" | "cancel",
@@ -96,14 +98,19 @@ export async function signRewardPayment(
     ].includes(payment.state)
   )
     throw Error("This payment is not ready for signing.");
-  const request = guardedRewardCall(payment, action);
+  const calls = guardedRewardCall(payment, action);
   if (
     options &&
     (!/^[1-9][0-9]*$/.test(options.maxGasAllowanceWei) ||
       BigInt(options.maxGasAllowanceWei) >= 2n ** 256n)
   )
     throw Error("The quoted fee allowance is invalid.");
-  const moss = await connectRewardWallet(payment.sender, load, request.address);
+  // The hint is the paying account, never the target of a call.
+  const moss = await connectRewardWallet(
+    payment.sender,
+    load,
+    payment.sender as `0x${string}`,
+  );
   const dispatched = await beforeCall(),
     attempt = dispatched.attempts.find((a) => a.attemptId === attemptId);
   if (
@@ -136,15 +143,18 @@ export async function signRewardPayment(
   }
   let result: Awaited<ReturnType<RewardMoss["callContract"]>>;
   try {
-    result = await moss.callContract({
-      ...request,
-      silent: false,
-      silentUIApproveFallback: false,
-      sponsor: false,
+    const requests = calls.map((call) => ({
+      ...call,
+      silent: false as const,
+      silentUIApproveFallback: false as const,
+      sponsor: false as const,
       ...(options
         ? { maxGasAllowance: BigInt(options.maxGasAllowanceWei) }
         : {}),
-    });
+    }));
+    result = await moss.callContract(
+      requests.length === 1 ? requests[0] : requests,
+    );
   } catch {
     return { outcome: "unknown" };
   }

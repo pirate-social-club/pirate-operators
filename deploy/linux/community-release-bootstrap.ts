@@ -143,7 +143,7 @@ export async function openInstalledCommunityStorage(
         insist(publishing, "community_pin_grant_unavailable", 503);
         const currentConfiguration = async () => {
           const view = await readWeb2InstallationDirectory(
-            chain,
+            { ...chain, initialSetup: false },
             parseWeb2ProfileDocument(d.directoryProfile),
           );
           if (view.eligibility.status !== "available") {
@@ -202,6 +202,7 @@ export async function openInstalledCommunityStorage(
           },
         })(request);
       },
+      () => binding.lease.assertHeld(),
     );
     return {
       vault,

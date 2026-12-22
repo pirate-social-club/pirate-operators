@@ -9,19 +9,28 @@ Coordinate that window with every operator using the stack.
 
 ## Before starting
 
-Use one Linux operator process at a time, a reviewed product checkout with
-the locked dependencies, the existing disarmed output of
-`writeHostedCommunityPackage` and its encrypted Alchemy state at stage
-`managed`. Use the retained managed dependencies verified by
-`verifyManagedDependencies`. The package must contain the stock Worker
-from this checkout, a single broadcast attempt per operation, the current
+Use one Linux operator process at a time. Start in the same unpacked
+[operator tools](operator-tools.md) directory or source checkout that
+planned the package. Keep the disarmed output of `writeHostedCommunityPackage`
+and its encrypted Alchemy state at stage `managed`. A package marked
+`owned-committed-lock` requires the original Wizard dependencies in that
+directory. A package marked `historical-retained` requires the
+preserved installation verified by `verifyManagedDependencies`. Keep either
+one unchanged until `observe` reports `closed`. Every action makes the same
+check, including `disarm` and the `observe-inclusion` and `observe` that can
+follow it. The package must contain the stock Worker
+from this release, a single broadcast attempt per operation, the current
 registrar revision and no funder binding. A previous custom staging wrapper,
 a missing stack or an exhausted registrar needs separate provisioning.
 Never copy an earlier community's approval or change the D1 history.
 
-Use the existing default `cf` login for the reviewed account and the
-Infisical CLI login for staging. The operator reads the state protection
-reference from `/runner`. Only a new arm reads the registrar reference from
+Use the Infisical CLI login for the site, project and environment in the
+reviewed request. The command reads `PIRATE_WIZARD_STATE_PASSWORD` and
+`CLOUDFLARE_API_TOKEN` from `/runner`. The token must be active and owned
+by the reviewed account. `harness/cloudflare-runner-token.ts` checks it
+with the provider. A local `cf` login or a shell token cannot supply this
+access. See the [token permissions](cloudflare-token-permissions.md).
+Only a new arm reads the registrar reference from
 `/services/hosted-enrollment`. The command checks the signer against the
 policy. Keep all credentials, account data and receipts outside Git. Disable
 core dumps and terminal recording. Use a private canonical directory for
@@ -33,7 +42,7 @@ Prepare a private, operator-owned JSON request with these four fields.
 | --- | --- |
 | `deployment` | Absolute path of the installed stock package directory containing `alchemy.run.ts` and `.alchemy/state`. |
 | `journal` | Absolute path of a separate empty directory with mode 0700. Reuse this path on every subsequent invocation. |
-| `target` | Object with `accountId`, `workerId`, `databaseId`, `projectId` for Infisical, `registrarReference` for the existing key name and `packageDigest` for the reviewed package. Use the 0x-prefixed SHA-256 of the exact canonical `managed-web2-package.json` bytes. |
+| `target` | Object with `accountId`, `workerId`, `databaseId`, `projectId` for Infisical, `registrarReference` for the existing key name and `packageDigest` for the reviewed package. Use the 0x-prefixed SHA-256 of the exact canonical `managed-web2-package.json` bytes. Optional `infisicalUrl` (a plain HTTPS origin) and `infisicalEnvironment` (a lowercase slug) default to `https://app.infisical.com` and `staging`. A value given here is part of the review digest. The bootstrap receipt includes them when its request did. |
 | `selection` | Object with `hostInstallationId`, `trust`, `hostPolicy` and `preparation` as described below. |
 
 Use the host provisioning installation ID and its independently trusted
@@ -58,11 +67,16 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    controller, publisher, configuration CID, notice, policy and revision.
    This checks the stock bundle, primary ledger, original nonce, gas budget,
    registrar permission and exact simulation at safe and latest heads.
+   Both `plan` and a new `arm-service` need a fresh safe block, including
+   for a first installation. Run
+   [`launch-safe-block.ts prompt`](launch-commands.md#safe-block-age) first.
    An existing signed transaction instead yields `observe-only`. Skip
    activation and proceed directly to observation.
 2. Set `REVIEW` to the reviewed `review` digest from the command output.
    Run `node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"`.
-   Wait for `armed` before letting the Wizard redeem. Alchemy must plan
+   Arm only after Approval 1, right before Approval 2, and never leave the
+   service armed over a pause. The Wizard offers Approval 2 by itself once
+   the service answers that registration is open. Wait for `armed` before letting the Wizard redeem. Alchemy must plan
    only the registrar binding change and leave D1 unchanged. The Wizard
    and Worker verify the controller authorization and publisher's live
    HTTPS installation proof. They own signing and transaction submission.
@@ -72,11 +86,61 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    A normal success reports `safe` and writes `registration.json` with
    the original transaction hash, nonce, inclusion and safe block evidence.
    A pending response never means that another transaction is needed.
+   For a first installation, do not wait here for `safe`. Continue with
+   step 4 when the registration is included.
 4. Run `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`
-   as soon as registration settles or whenever containment is required.
+   as soon as the original registration is included or whenever containment is required.
+   The Wizard shows inclusion by moving from “Registering your community”
+   to “You can leave now”, or to “Turn on publishing” when publishing is
+   already delivered. A funded installation shows “Waiting for the
+   network before funding fees.” instead.
    This removes the registrar binding even if RPC or D1 reads are down.
    `closed` requires fresh safe evidence as well as verified removal.
-   `contained` confirms removal only. Repeat observation when reads recover.
+   `contained` confirms removal only. It is the normal result while the
+   safe block catches up. Repeat observation later or when reads recover.
+
+For a first installation, after verified removal you can continue while the
+safe block catches up. If the Wizard has authenticated the original transaction,
+run the following read against the same journal.
+
+```sh
+node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"
+```
+
+Only `included` permits the [early registration export](launch-commands.md#original-registration). Use the file named in `inclusionFile`. It is `inclusion.json` unless the network moved the registration to another block.
+The command checks the live disarmed version, the sole reviewed nonce,
+the primary ledger receipt and the canonical transaction and events.
+It cannot arm, sign or send. A failed read leaves setup pending. Reconcile
+the original registration through the authenticated Wizard status path.
+
+Keep the gas reservation and exclusive registrar custody until settlement.
+After the block becomes safe, use authenticated status again, then repeat
+`observe` until it reports `closed`. Until that status read, `observe` reports
+`dispatched`. The Wizard does this read. The page of a funded installation
+repeats it while it waits. For an installation without funding, the Wizard
+server repeats it every 30 seconds, also after the page has moved to “Turn on
+publishing” and after a restart. If the service does not answer, the server
+waits longer between reads, up to 10 minutes. The read cannot redeem, fund or
+send. Keep the Wizard running until `observe` reports `closed`. Upgrade the
+enrollment service [before the Wizard](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service).
+The exception is a Wizard from before `a2307612`, such as `586a9e81`: finish or
+upgrade it first, because it saves the pending flag in its journal and does not
+repeat the read. Keep both records. An inclusion witness
+does not authorize funding, a second registration or a new nonce.
+
+If the block that held the registration is replaced before it is safe, the
+same transaction can be included again in another block. Do not arm again.
+The next authenticated status read saves the new block. Until then
+`observe-inclusion` reports `registration_receipt_changed`. Repeat it after
+that read. It keeps the earlier witness and writes `inclusion-2.json` for the
+new block. It refuses when the earlier block is still part of the chain or
+when anything except the block changed. Repeat the export with the new file.
+
+If the replacement chain does not contain the transaction, status returns to
+`dispatched` with no receipt. The gas stays reserved. With
+`maxBroadcastAttempts` set to 1 the service does not send the transaction
+again. Keep the journal and ask the reviewer. Do not arm again and do not use
+a new nonce. A receipt that was settled at a safe block never changes.
 
 ## Interrupted work
 
@@ -88,8 +152,10 @@ journal, retain service supervision and reconcile the exact Alchemy update
 before any further change. Do not delete an intent or start a second arm.
 An error exits 2 and can follow a real provider effect.
 
-A disarmed redeem can reserve a nonce and budget before it fails. An exact
-`planned` row can be reviewed for activation with the original nonce. A
+A disarmed redeem fails before it reserves a nonce or budget, so it does not
+block arming. A registrar deployed before this check could leave a `planned`
+row, and so can a failure between reservation and signing. An exact `planned`
+row can be reviewed for activation with the original nonce. A
 different pending registrar operation blocks activation. A signed original
 can still be dispatched without the key. Removing the binding cannot cancel
 a signed or dispatched transaction. For a retained original, keep the same
@@ -98,8 +164,28 @@ row needs the original authenticated redeem flow. A status read alone cannot
 send it. The CLI does not retry a broadcast, renew approvals, clear a hold,
 repair inconsistent provider state or provision the stack.
 
+## Live evidence
+
+On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`,
+followed one first registration on testnet 6343 with this command. `plan`
+returned `disarmed`, `arm-service` returned `armed`, `observe` returned `safe`
+and `disarm` returned `closed`. The registration is transaction
+`0x18beba78bcf73e047c0b6930015d41854da91706368ec7e24baaeb11f87554d5` in block
+38179141. The run used release `586a9e81`, live account access, the retained
+dependency installation and native Alchemy changes.
+
+That run waited for `safe` before it disarmed. The following paths have no
+live record in it and remain unqualified.
+
+- `observe-inclusion`, which that release did not have
+- disarm at inclusion, and the `contained` result that normally follows
+- a replaced registration block and an `inclusion-2.json` witness
+- every refusal, an interrupted arm or disarm, and reconciliation after a
+  lost reply
+- disarm while RPC or D1 reads are down
+- a workstation without the retained managed installation
+- an environment other than `staging`, or a chain other than 6343
+
 The focused test uses a disposable Directory, packaged stock Worker and
 persistent D1. It substitutes local Worker restarts for provider changes and
-uses encrypted fixture records. Live account access, the retained dependency
-installation, native Alchemy apply and the installed Wizard journey require
-separate qualification.
+uses encrypted fixture records. It does not qualify any path in this list.

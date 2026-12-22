@@ -2,6 +2,7 @@
 // Wizard Alchemy dependency closure in the reviewed package and recheck it before use.
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { insist, object } from "../packages/community/common.ts";
 import type { ManagedPackageDependencyInput } from "./managed-package.ts";
@@ -27,8 +28,7 @@ function resolveFolder(directory: string, name: string, from: string) {
   }
 }
 
-// This is a dedicated installer process. Read one file at a time instead of
-// issuing tens of thousands of concurrent opens and retaining their buffers.
+// Listing stays serial. Only the reads in digests() run together, eight at a time.
 function inventory(folders: Set<string>, fixed: string[]) {
   const files = new Set(fixed);
   function walk(directory: string) {
@@ -44,6 +44,20 @@ function inventory(folders: Set<string>, fixed: string[]) {
   }
   for (const path of folders) walk(path);
   return [...files].sort();
+}
+
+// Read and hash every file, in the order given. Eight reads run at once, the
+// bound of the installed release check (deploy/linux/installed-release.ts), so
+// open files and buffers stay few. Every read ends before this returns or
+// refuses. Nothing is cached or skipped.
+async function digests(paths: string[]) {
+  const found = new Array<string>(paths.length);
+  let next = 0;
+  const readers = await Promise.allSettled(Array.from({ length: Math.min(8, paths.length) }, async () => {
+    for (let i = next++; i < paths.length; i = next++) found[i] = digest(await readFile(paths[i]!));
+  }));
+  for (const reader of readers) if (reader.status === "rejected") throw reader.reason;
+  return found;
 }
 
 export async function ownedManagedPackageDependencies(directory = resolve("apps/community-wizard")): Promise<ManagedPackageDependencyInput> {
@@ -86,8 +100,9 @@ export async function ownedManagedPackageDependencies(directory = resolve("apps/
     visit(name, directory);
   }
   const paths = inventory(folders, fixed);
-  const files = paths.map(path => {
-    const sha256 = digest(readFileSync(path));
+  const hashes = await digests(paths);
+  const files = paths.map((path, i) => {
+    const sha256 = hashes[i]!;
     insist(!inputs.has(path) || inputs.get(path) === sha256, "owned_dependency_input_changed");
     return { path: relative(directory, path), sha256 };
   });
@@ -104,10 +119,9 @@ export async function ownedManagedPackageDependencies(directory = resolve("apps/
       insist(realpath(join(directory, "node_modules")) === modules, changed);
       for (const { from, name, folder } of lookups) insist(resolveFolder(directory, name, from) === folder, changed);
       const current = inventory(folders, fixed);
-      insist(current.length === paths.length, changed);
-      current.forEach((path, i) => {
-        insist(path === paths[i] && digest(readFileSync(path)) === files[i]!.sha256, changed);
-      });
+      insist(current.length === paths.length && current.every((path, i) => path === paths[i]), changed);
+      const hashes = await digests(current);
+      insist(hashes.every((sha256, i) => sha256 === files[i]!.sha256), changed);
     } catch { insist(false, "owned_dependency_input_changed"); }
   } });
 }

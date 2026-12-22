@@ -13,7 +13,7 @@ type Block = readonly [number: number, age: number];
 
 /** Each read takes the next block. The last one repeats. */
 async function chain(t: TestContext, blocks: readonly Block[], chains: readonly string[] = ["0x18c7"],
-  now: () => number = () => NOW) {
+  now: () => number = () => NOW, tag: "safe" | "latest" = "safe") {
   let blockReads = 0, chainReads = 0;
   const server = createServer(async (request, response) => {
     let body = "";
@@ -22,7 +22,7 @@ async function chain(t: TestContext, blocks: readonly Block[], chains: readonly 
     let reply: object;
     if (call.method === "eth_chainId") {
       reply = { result: chains[Math.min(chainReads++, chains.length - 1)] };
-    } else if (call.method === "eth_getBlockByNumber" && call.params?.[0] === "safe" && blocks.length) {
+    } else if (call.method === "eth_getBlockByNumber" && call.params?.[0] === tag && blocks.length) {
       const [number, age] = blocks[Math.min(blockReads++, blocks.length - 1)]!;
       reply = { result: { number: "0x" + number.toString(16), hash: "0x" + "1".repeat(64),
         timestamp: "0x" + (now() - age).toString(16), transactions: [] } };
@@ -101,6 +101,17 @@ test("the safe-block command reports each outcome through its exit code", async 
   const clock = () => Math.floor(Date.now() / 1000);
   const run = async (command: string, blocks: readonly Block[], chains?: readonly string[]) =>
     runLaunch("launch-safe-block.ts", [command, "--rpc", (await chain(t, blocks, chains, clock)).url]);
+
+  // The setup endpoint exposes only a static latest block and no safe tag.
+  const setup = async (age: number) => runLaunch("launch-safe-block.ts", [
+    "setup", "--rpc", (await chain(t, [[10, age]], undefined, clock, "latest")).url,
+  ]);
+  const fresh = await setup(1);
+  assert.equal(fresh.code, 0, fresh.stderr);
+  assert.match(fresh.stdout, /^setup_allowed latest_block 10 /);
+  const stale = await setup(700);
+  assert.equal(stale.code, 2);
+  assert.match(stale.stdout, /^setup_held latest_block 10 /);
 
   const connect = await run("connect", [[10, 20], [11, 5]]);
   assert.equal(connect.code, 0, connect.stderr);

@@ -36,6 +36,7 @@ import {
   type Web2PublishingInputs,
   type Web2PublishingView,
 } from "./web2-publishing-setup.ts";
+import { createBackgroundRead, createRegistrationSettlement } from "./web2-settlement.ts";
 import { requireWeb2ActivationCommunity } from "./web2-activation-community.ts";
 import {
   createWeb2ActivationSetup,
@@ -73,6 +74,7 @@ import type { PublisherProofSigner } from "../../../deploy/linux/web2-operator-i
 import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import {
   createWeb2Journal,
+  selectionClearable,
   web2Wire as wire,
   type SelectionInput,
   type Phase,
@@ -124,17 +126,24 @@ import {
   type LinuxWeb2Observation,
   type LinuxWeb2PlanSummary,
 } from "../../../packages/community-setup/linux-web2-profile.ts";
+import { STATE_WRITER_CODE } from "../../../packages/community-setup/state-writer-conflicts.ts";
 import type { Web2CommunityDeploymentProfile } from "../../../services/community-deployment-profile.ts";
+
+/** How often the Wizard offers a lost activation again on its own. */
+const MAX_ACTIVATION_RESENDS = 6;
 
 /** Actions that lead to, or accept, the owner's enrollment and installation approvals. */
 const OWNER_APPROVAL_ACTIONS = [
   "prepare",
   "resume-prepare",
   "authorize",
+  "approval-renew",
   "redeem",
   "installation-prepare",
   "install",
 ];
+/** An unsigned approval with less time than this is not offered. */
+const APPROVAL_HOLD_SECONDS = 900;
 function inputAddress(value: unknown, role: "controller" | "publisher") {
   insist(
     typeof value === "string" &&
@@ -155,6 +164,10 @@ export interface Web2WizardView {
     custodyBindingDigest: `0x${string}`;
   } | null;
   publishing: Web2PublishingView;
+  /** Whether the operator has delivered publishing to this host. For display
+   * only: preparing publishing still makes every check. Absent where publishing
+   * needs no separate delivery. */
+  publishingDelivery?: "waiting" | "ready";
   /** Optional post-enrollment Study, Karaoke, and Dance activation state.
    * Null when the host policy has no privatePracticeTemplate. */
   activation: Web2ActivationView | null;
@@ -176,9 +189,17 @@ export interface Web2WizardView {
   challenge: unknown | null;
   enrollment: HostedEnrollmentStatus | null;
   enrollmentStep: EnrollmentStep;
+  /** Whether the registrar can register now, from the first approval until a
+   * registration is sent. A service that cannot be read is closed. One without
+   * this check, or with another form of it, is outdated and must be upgraded.
+   * Absent where setup does not need the registrar. */
+  registrationService?: "open" | "closed" | "outdated";
   controllerAuthorized: boolean;
   /** The last approval expired, and the one in `challenge` replaces it. */
   approvalExpired: boolean;
+  /** Too little time is left to offer the first approval. It is renewed once
+   * `at` (Unix seconds) has passed, which is when it becomes `due`. */
+  approvalRenewal?: { at: number; due: boolean };
   /** A first registration attempt ended without an acknowledgement and no
    * registration is recorded. Only registration-status (read-only) or an
    * explicit redeem may follow; nothing redeems on its own. */
@@ -191,6 +212,9 @@ export interface Web2WizardView {
   fundingAuthorized: boolean;
   recipients: Array<{ address: Hex; value: string }>;
   installationAvailable: boolean;
+  /** This host can name other containers that use the community's storage, so
+   * a reloaded page must check before it shows a saved approval. */
+  stateWritersChecked?: true;
   installationReselectionAvailable?: boolean;
   installPlan: LinuxWeb2PlanSummary | null;
   installationApproved: boolean;
@@ -217,6 +241,10 @@ export interface Web2WizardView {
   /** A retained choice can still be awaiting allocation. Only selection.origin
    * is the authenticated application origin. */
   communityAddress: CommunityAddress | null;
+  /** The only wallet this server accepts, when its services file names one. */
+  requiredController?: Hex;
+  /** Nothing is signed yet, so the owner can still choose another wallet. */
+  walletChangeAvailable: boolean;
   supportedCommunityAddresses: CommunityAddress["kind"][];
 }
 /** What an action reply adds to the view: storage, speech and Telegram
@@ -233,6 +261,8 @@ export type Web2ActionView = Web2WizardView & {
 };
 export interface Web2SetupInputs {
   policy: HostedPolicy;
+  /** The controller in the host's services file. No other wallet is accepted. */
+  controller?: string;
   /** Exact public HTTPS helper origin, from authenticated host configuration. */
   signingOrigin?:string;
   /** Optional pinned helper closure digest when supplied by signed host inputs.
@@ -244,6 +274,9 @@ export interface Web2SetupInputs {
   checkSigningOrigin?: (input: { signingOrigin: string; openerOrigin: string }) => Promise<void>;
   publisherProof?: PublisherProofSigner;
   publishing?: Web2PublishingInputs;
+  /** Read-only check of the operator's delivery. It throws for a delivery that
+   * cannot be authenticated. */
+  publishingDelivery?(): Promise<"waiting" | "ready">;
   /** Optional CSPRNG pre-assigned community key from the signed host policy. */
   preassignedCommunityKey?: Hex;
   /** Optional on-chain check refusing an already-registered pre-assigned ID. */
@@ -285,6 +318,8 @@ export interface Web2SetupInputs {
   hostInstallationId?: string;
   transport?: typeof fetch;
   clock?: () => number;
+  /** Time between the reads that settle an unfunded registration. */
+  settlementReadMs?: number;
 }
 export function isInstallationStartTimeout(error: unknown): boolean {
   if (error === null || typeof error !== "object") return false;
@@ -344,6 +379,8 @@ export async function createWeb2Setup(
     input.preassignedCommunityKey !== undefined
       ? bytes32(input.preassignedCommunityKey.toLowerCase())
       : undefined;
+  const requiredController =
+    input.controller === undefined ? undefined : inputAddress(input.controller, "controller");
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
   const ports = ownHostedOriginPorts(input.hostedOrigin);
   const store =
@@ -385,7 +422,40 @@ export async function createWeb2Setup(
     journal.pending = "redeem";
     await save();
   }
-  const client = createHostedEnrollmentClient(policy, input.transport, clock);
+  const registrar = createHostedEnrollmentClient(policy, input.transport, clock);
+  const settlement = createRegistrationSettlement(async () => {
+    insist(journal.prepared && journal.controllerSignature, "web2_prepare_required", 409);
+    return registrar.status(journal.prepared, journal.controllerSignature);
+  }, input.settlementReadMs, async (status) => {
+    // The registrar can report the same transaction in another block until it
+    // settles. Without this, the journal would keep a block that is gone.
+    // The operator's revision and the signed installation draft stay the same.
+    const saved = registrationOf(journal), now = registrationOf({ enrollment: status });
+    if (!saved?.receipt || !now?.receipt || now.transactionHash !== saved.transactionHash ||
+      (now.state === saved.state && canonical(now.receipt) === canonical(saved.receipt))) return;
+    insist(!busy && !reopenRequired && journal.enrollment, "web2_revision_changed", 409);
+    busy = true;
+    try {
+      const enrollment = { ...journal.enrollment, operations: journal.enrollment.operations.map((op) =>
+        op.kind === "registration" ? now : op) };
+      const saving = save({ ...journal, enrollment });
+      active = saving.catch(() => {});
+      await saving;
+      journal.enrollment = enrollment;
+    } finally {
+      busy = false;
+    }
+  });
+  const unfunded = () =>
+    journal.prepared !== null && parseEnrollment(journal.prepared.enrollment).allowanceId === null;
+  // A funded status keeps the flag: its page waits on it before funding.
+  const observed = (status: HostedEnrollmentStatus) => unfunded() ? settlement.observe(status) : status;
+  const client: typeof registrar = {
+    ...registrar,
+    redeem: async (...args) => observed(await registrar.redeem(...args)),
+    status: async (...args) => observed(await registrar.status(...args)),
+  };
+  if (unfunded() && ["consumed", "reverted"].includes(registrationOf(journal)?.state ?? "")) settlement.resume();
   const publishing = await createWeb2PublishingSetup(directoryInput, {
     hostInstallationId: input.hostInstallationId,
     publisher: input.publisherProof,
@@ -445,6 +515,42 @@ export async function createWeb2Setup(
       return { restartElapsedMs };
     },
   });
+  // An accepted activation stays under observation until safe covers it. If
+  // its block is replaced, the page returns to waiting for that transaction,
+  // and the Wizard offers the same signed bytes again without the page.
+  let resends = 0;
+  const activationWatch = createBackgroundRead(async () => {
+    const state = await activation.confirmation(enrollmentDraft());
+    if (state === "confirming") {
+      resends = 0;
+      activationWatch.schedule();
+      return;
+    }
+    if (state === "lost") {
+      insist(!busy && !reopenRequired, "web2_revision_changed", 409);
+      busy = true;
+      try {
+        const saving = activation.reopen();
+        active = saving.catch(() => {});
+        await saving;
+      } finally {
+        busy = false;
+      }
+    }
+    const outcome = await activation.resend();
+    if (!outcome) {
+      resends = 0;
+      return;
+    }
+    if (outcome === "sent") resends++;
+    if (resends < MAX_ACTIVATION_RESENDS) activationWatch.backOff(resends);
+  }, input.settlementReadMs);
+  function startActivationWatch() {
+    const current = activation.snapshot();
+    resends = 0;
+    if (current?.live || current?.pending) activationWatch.schedule();
+  }
+  startActivationWatch();
   const serverPublisher = input.publisherProof
     ? await input.publisherProof.selected()
     : null;
@@ -557,7 +663,68 @@ export async function createWeb2Setup(
     });
     activationCommunityChecked = true;
   }
+  /** Refuse, by name, containers that installation would refuse later. Every
+   * time, because one can appear between two approvals. From the owner's
+   * installation approval on, this must not stand in the way of recovery. */
+  async function requireFreeStateStorage() {
+    if (
+      !input.installation?.stateWriterConflicts ||
+      journal.installationCommitment !== null ||
+      hasRegistration() ||
+      registrationAmbiguous()
+    )
+      return;
+    let containers;
+    try {
+      containers = await input.installation.stateWriterConflicts();
+    } catch (cause) {
+      const error = new CommunityError("web2_state_writer_check_unavailable", 503);
+      error.cause = cause;
+      throw error;
+    }
+    if (containers.length)
+      throw new CommunityError(STATE_WRITER_CODE, 409, { containers });
+  }
+  let checkingStateStorage: Promise<void> | undefined;
+  /** The same check outside an action. The host does one operation at a time,
+   * so it holds `busy`, and a second page waits for the same answer. A running
+   * action has already made the check itself. */
+  async function preflightStateStorage() {
+    if (!checkingStateStorage) {
+      if (busy) return;
+      busy = true;
+      checkingStateStorage = requireFreeStateStorage().finally(() => {
+        busy = false;
+        checkingStateStorage = undefined;
+      });
+      active = checkingStateStorage.catch(() => {});
+    }
+    await checkingStateStorage;
+  }
+  /** The host's own refusal has no names. Add them for the owner if they can
+   * still be read. */
+  async function withStateWriters(error: unknown): Promise<unknown> {
+    if (
+      !(error instanceof Error) ||
+      error.message !== STATE_WRITER_CODE ||
+      (error instanceof CommunityError && error.details)
+    )
+      return error;
+    const containers = await input.installation?.stateWriterConflicts?.().catch(() => []);
+    const named = new CommunityError(STATE_WRITER_CODE, 409, { containers: containers ?? [] });
+    named.cause = error;
+    return named;
+  }
   let approvalExpired = false;
+  /** The registrar renews only an expired approval, so nobody else can replace
+   * one that the owner may be signing. Setup waits for that moment instead. */
+  function approvalRenewal() {
+    if (enrollmentStep(journal) !== "approve" || !approvalRenewable(journal)) return undefined;
+    const at = journal.prepared!.expiresAt, left = at - clock();
+    // A policy with short approvals must still have time to offer one.
+    const hold = Math.min(APPROVAL_HOLD_SECONDS, Math.floor(policy.challengeSeconds / 2));
+    return left < hold ? { at, due: left <= 0 } : undefined;
+  }
   /** Ask the registrar for the current approval. It renews an expired one and
    * returns any other unchanged. True when there is a new one to sign. */
   async function renewApproval(): Promise<boolean> {
@@ -620,11 +787,51 @@ export async function createWeb2Setup(
       return false;
     }
   }
+  let delivery: "waiting" | "ready" = "waiting";
+  let deliveryRefusal: string | undefined;
+  /** Runs before each state read, until publishing has been prepared. */
+  async function refreshPublishingDelivery() {
+    if (!input.publishingDelivery || publishing.snapshot() !== null) return;
+    try {
+      delivery = await input.publishingDelivery();
+      deliveryRefusal = undefined;
+    } catch (error) {
+      delivery = "waiting";
+      const code = error instanceof CommunityError ? error.code : "publishing_delivery_unreadable";
+      // The page reads often. Log each reason once.
+      if (code !== deliveryRefusal) console.error(JSON.stringify({ event: "publishing_delivery_refused", code }));
+      deliveryRefusal = code;
+    }
+  }
+  let registrationService: "open" | "closed" | "outdated" = "closed";
+  let registrationServiceRefusal: string | undefined;
+  /** Installing leads straight to registering. The first approval does not need
+   * the registrar, and it stays closed until the owner has given that one. */
+  const needsRegistrar = () => ["install", "register"].includes(enrollmentStep(journal));
+  async function registrarOpen(): Promise<boolean> {
+    try {
+      registrationService = await registrar.readiness(journal.prepared!);
+      registrationServiceRefusal = undefined;
+    } catch (error) {
+      const code = error instanceof CommunityError ? error.code : "hosted_readiness_unreadable";
+      registrationService = code === "hosted_readiness_unsupported" ? "outdated" : "closed";
+      // The page reads often. Log each reason once.
+      if (code !== registrationServiceRefusal) console.error(JSON.stringify({ event: "registration_readiness_unread", code }));
+      registrationServiceRefusal = code;
+    }
+    return registrationService === "open";
+  }
+  /** Runs before each state read. An action in progress reads it itself. */
+  async function refreshRegistrationService() {
+    if (!busy && needsRegistrar()) await registrarOpen();
+  }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
       : null;
+    const renewal = approvalRenewal();
+    const publishingView = publishing.snapshot(nowSeconds);
     const view: Web2WizardView = structuredClone({
       schema: "pirate.web2-wizard-view/1",
       revision: journal.revision,
@@ -632,7 +839,10 @@ export async function createWeb2Setup(
       busy,
       signingOrigin,
       serverPublisher,
-      publishing: publishing.snapshot(nowSeconds),
+      publishing: publishingView,
+      ...(input.publishingDelivery
+        ? { publishingDelivery: publishingView === null ? delivery : ("ready" as const) }
+        : {}),
       activation: activation.snapshot(),
       mediaStorage: storageCache,
       speechCredential: speechCache,
@@ -644,6 +854,8 @@ export async function createWeb2Setup(
           : ensMirrorCache,
       ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
       communityAddress: journal.hostedOrigin?.binding.communityAddress ?? null,
+      ...(requiredController ? { requiredController } : {}),
+      walletChangeAvailable: selectionClearable(journal),
       supportedCommunityAddresses: hosted.supported,
       notice,
       policy: {
@@ -668,8 +880,10 @@ export async function createWeb2Setup(
       challenge: journal.prepared?.typedData ?? null,
       enrollment: journal.enrollment,
       enrollmentStep: enrollmentStep(journal),
+      ...(needsRegistrar() ? { registrationService } : {}),
       controllerAuthorized: Boolean(journal.controllerSignature),
       approvalExpired: approvalExpired && !journal.controllerSignature,
+      ...(renewal ? { approvalRenewal: renewal } : {}),
       registrationRetryRequired: !busy && registrationAmbiguous(),
       installationUnconfirmed: !busy && journal.pending === "install",
       fundingAvailable: Boolean(e?.allowanceId),
@@ -680,6 +894,7 @@ export async function createWeb2Setup(
             .map((r) => ({ address: r.address, value: String(r.value) }))
         : [],
       installationAvailable: Boolean(input.installation),
+      ...(input.installation?.stateWriterConflicts ? { stateWritersChecked: true as const } : {}),
       installationReselectionAvailable: canReselect(),
       installPlan: journal.installPlan,
       installationApproved: journal.installationCommitment !== null,
@@ -717,6 +932,54 @@ export async function createWeb2Setup(
     }
     return snapshot();
   }
+  /** Refuse a wallet other than the one in the services file before any network
+   * read or write. A signed selection keeps its own recovery. */
+  function requireSelectedController(action: string, body: Record<string, unknown>) {
+    if (!requiredController || journal.controllerSignature) return;
+    const retained = journal.request ?? journal.hostedOrigin?.binding;
+    const chosen =
+      action === "prepare"
+        ? body.controller
+        : ["resume-prepare", "authorize", "redeem"].includes(action)
+          ? retained?.controller
+          : undefined;
+    // The action itself refuses a missing or malformed address.
+    if (typeof chosen !== "string") return;
+    insist(
+      chosen.trim().toLowerCase() === requiredController,
+      "web2_controller_not_selected",
+      409,
+    );
+  }
+  /** Forget a wallet choice that nobody has signed. */
+  async function clearSelection(body: Record<string, unknown>) {
+    exact(body, []);
+    insist(selectionClearable(journal), "web2_wallet_change_unavailable", 409);
+    const next = {
+      ...journal,
+      request: null,
+      plan: null,
+      deployment: null,
+      prepared: null,
+      phase: "empty" as const,
+      revision: journal.revision + 1,
+    };
+    busy = true;
+    try {
+      await save(next);
+      Object.assign(journal, next);
+      approvalExpired = false;
+      // The next selection can have another community key.
+      activationCommunityChecked = false;
+    } catch (error) {
+      // A directory sync failure can follow a successful rename.
+      reopenRequired = true;
+      throw error;
+    } finally {
+      busy = false;
+    }
+    return snapshot();
+  }
   async function run(action: string, value: unknown) {
     const body = object(structuredClone(value));
     const revision = integer(body.revision, 0, Number.MAX_SAFE_INTEGER);
@@ -726,6 +989,8 @@ export async function createWeb2Setup(
       409,
     );
     delete body.revision;
+    if (action === "selection-clear") return clearSelection(body);
+    requireSelectedController(action, body);
     if (action === "identity-save") {
       insist(!journal.request && !Object.hasOwn(journal, "hostedOrigin") && journal.phase === "empty",
         "web2_original_selection_changed", 409);
@@ -752,6 +1017,7 @@ export async function createWeb2Setup(
       busy = true;
       try {
         await requireActivationCommunity();
+        await requireFreeStateStorage();
       } finally {
         busy = false;
       }
@@ -761,6 +1027,7 @@ export async function createWeb2Setup(
       insist(input.installation, "web2_installation_unavailable", 503);
       await requireVerifiedSpeech();
       checkInstallationPlan(journal.installPlan!, journal.installDraft);
+      await refreshRegistrationService();
       return snapshot();
     }
     assertWeb2InstallActionAllowed(journal, action);
@@ -981,6 +1248,13 @@ export async function createWeb2Setup(
           409,
         );
         journal.phase = "prepared";
+      } else if (action === "approval-renew") {
+        exact(body, []);
+        insist(approvalRenewal()?.due, "web2_approval_renewal_not_due", 409);
+        // Nothing was signed, so the owner is not asked to approve again.
+        await renewApproval();
+        approvalExpired = false;
+        journal.phase = "prepared";
       } else if (action === "registration-status") {
         // Status only: never redeems or tops up.
         exact(body, []);
@@ -1121,12 +1395,14 @@ export async function createWeb2Setup(
         }
         if (action === "topup")
           insist(journal.recipientProofs, "recipient_proofs_required", 409);
+        // With a closed registrar this only reads status, and the page waits.
         const reconcileFirstRegistration =
           action === "reconcile" &&
           !ambiguousBefore &&
           journal.observation?.state === "running" &&
           journal.installationCommitment !== null &&
-          !journal.enrollment?.operations.some((op) => op.kind === "registration");
+          !journal.enrollment?.operations.some((op) => op.kind === "registration") &&
+          (await registrarOpen());
         if (
           reconcileFirstRegistration ||
           (action === "redeem" && !ambiguousBefore && !hasRegistration())
@@ -1134,6 +1410,7 @@ export async function createWeb2Setup(
           await requireVerifiedSpeech();
         }
         let statusResult: HostedEnrollmentStatus | null = null;
+        let waitsForRegistrar = false;
         if (action === "redeem" && ambiguousBefore) {
           let currentStatus: HostedEnrollmentStatus;
           try {
@@ -1153,11 +1430,17 @@ export async function createWeb2Setup(
           } else {
             recheckedNoRegistration = true;
             alreadyExpiredBeforeRedeem = journal.prepared.expiresAt <= clock();
+            // The registrar has no registration and cannot make one now. The
+            // owner asked to send it again, so it goes once the registrar opens.
+            if (!(await registrarOpen())) {
+              statusResult = currentStatus;
+              waitsForRegistrar = true;
+            }
           }
         }
         if (statusResult !== null) {
           journal.enrollment = statusResult;
-          if (!hasRegistration()) keepPending = true;
+          if (!hasRegistration() && !waitsForRegistrar) keepPending = true;
         } else {
           if (action === "redeem" || reconcileFirstRegistration)
             await hosted.requireCurrent();
@@ -1239,6 +1522,7 @@ export async function createWeb2Setup(
         if (action !== "activation-reconcile") await requireVerifiedSpeech();
         const draft = enrollmentDraft();
         await activation.act(action, body, draft);
+        startActivationWatch();
       } else if (
         action === "installation-prepare" ||
         action === "install" ||
@@ -1351,7 +1635,10 @@ export async function createWeb2Setup(
             if (transition.nextPhase !== null) journal.phase = transition.nextPhase;
             if (
               transition.eligibleForInlineRedeem &&
-              (action === "install" || (await hasVerifiedSpeech()))
+              (action === "install" || (await hasVerifiedSpeech())) &&
+              // Otherwise the saved approval stays, the page waits, and this
+              // same installation registers once the registrar opens.
+              (await registrarOpen())
             ) {
               insist(
                 journal.prepared &&
@@ -1431,8 +1718,9 @@ export async function createWeb2Setup(
             error.code === "hosted_acknowledgement_unknown"
           ))
       )
-        throw error;
+        throw await withStateWriters(error);
     } finally {
+      if (needsRegistrar()) await registrarOpen();
       busy = false;
     }
     const view: Web2ActionView = snapshot();
@@ -1458,6 +1746,7 @@ export async function createWeb2Setup(
       outcome = await storage.act(action, body);
       storageCache = await storage.read();
       await refreshEnsMirror();
+      if (needsRegistrar()) await registrarOpen();
     } finally {
       busy = false;
     }
@@ -1474,6 +1763,7 @@ export async function createWeb2Setup(
     try {
       outcome = await speech.act(action, body);
       speechCache = await speech.read();
+      if (needsRegistrar()) await registrarOpen();
     } finally {
       busy = false;
     }
@@ -1652,6 +1942,7 @@ export async function createWeb2Setup(
     }
     // The browser offers Connect wallet only after this preflight passes.
     await requireActivationCommunity();
+    await preflightStateStorage();
     try {
       await (input.checkSigningOrigin ?? defaultCheckSigningOrigin)({
         signingOrigin,
@@ -1683,6 +1974,8 @@ export async function createWeb2Setup(
   };
   return {
     snapshot,
+    refreshPublishingDelivery,
+    refreshRegistrationService,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };
@@ -1694,6 +1987,8 @@ export async function createWeb2Setup(
       return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },
     async settled() {
+      settlement.stop();
+      activationWatch.stop();
       await active;
     },
   };

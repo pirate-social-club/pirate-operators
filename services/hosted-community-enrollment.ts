@@ -30,6 +30,8 @@ import {
   policyHash,
   signature,
   verifyEnrollmentProof,
+  setupView,
+  assertFreshBlock,
   wei,
   type Enrollment,
 } from "../packages/community/hosted-enrollment.ts";
@@ -62,7 +64,7 @@ export function ownHostedRuntime(input: HostedRuntime): HostedRuntime {
     funder: Object.freeze({ ...input.funder }),
   });
 }
-export async function readHostedRequest(r: HostedRuntime, request: Request) {
+function checkHostedRequest(r: HostedRuntime, request: Request) {
   insist(
     new URL(request.url).origin === r.policy.serviceOrigin,
     "wrong_host",
@@ -71,6 +73,9 @@ export async function readHostedRequest(r: HostedRuntime, request: Request) {
   insist(request.method === "POST", "post_required", 405);
   // No cookies or ambient authority; proofs are required on every action.
   insist(!request.headers.has("cookie"), "cookie_authority_not_supported", 403);
+}
+export async function readHostedRequest(r: HostedRuntime, request: Request) {
+  checkHostedRequest(r, request);
   await assertHostedSchema(r.db, r.schemaContext);
   await ensureBudgetNamespace(r.db, r.policy);
   return jsonBody(request, 128 * 1024);
@@ -103,6 +108,7 @@ export function hostedError(error: unknown) {
 export async function authenticateHostedRequest(
   r: HostedRuntime,
   body: Record<string, unknown>,
+  purpose: "setup" | "funding" = "funding",
 ): Promise<Enrollment> {
   let id: Hex, sig: Hex;
   try {
@@ -122,6 +128,7 @@ export async function authenticateHostedRequest(
       e.plan.config.controller,
       sig,
       r.now,
+      purpose,
     );
     return e;
   } catch (error) {
@@ -136,12 +143,12 @@ export async function authenticateHostedRequest(
     insist(false, "enrollment_authentication_unavailable", 503);
   }
 }
-export async function publicHostedStatus(r: HostedRuntime, e: Enrollment) {
+export async function publicHostedStatus(r: HostedRuntime, e: Enrollment, purpose: "setup" | "settle" = "settle") {
   const originalRuntime = { ...r, policy: await loadOriginalPolicy(r.db, e) };
   const ops = await allOperations(r.db, e.id),
     states = [];
   for (const op of ops) {
-    const current = await reconcileHostedOperation(originalRuntime, e, op);
+    const current = await reconcileHostedOperation(originalRuntime, e, op, purpose);
     states.push({
       kind: current.kind,
       state: current.state,
@@ -269,7 +276,7 @@ export async function verifyHostedInstallation(
     "installation_plan_commitment_mismatch",
     409,
   );
-  const safe = await r.client.getBlock({ blockTag: "safe" });
+  const safe = await setupView(r.client, r.policy, r.now);
   const valid = await verifyAccountTypedData(r.client, {
     data: installationPlanCommitmentTypedData(e.plan.profile, plan),
     address: e.plan.config.controller,
@@ -281,7 +288,24 @@ export async function verifyHostedInstallation(
     "hosted_chain_reorganized",
     503,
   );
+  assertFreshBlock(safe, r.policy, r.now());
   insist(valid, "installation_plan_commitment_invalid", 409);
+}
+
+/** Whether the registrar could sign now. It never signs, and opens nothing:
+ * redeem still makes every check of its own. */
+async function registrationState(r: HostedRuntime): Promise<"open" | "closed"> {
+  try {
+    await r.registrar.assertCanSign?.();
+    return "open";
+  } catch (error) {
+    if (
+      error instanceof CommunityError &&
+      ["hosted_effect_key_unavailable", "hosted_effect_key_mismatch"].includes(error.code)
+    )
+      return "closed";
+    throw error;
+  }
 }
 
 export function createHostedEnrollmentService(input: HostedRuntime) {
@@ -290,10 +314,23 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
     try {
       const path = new URL(request.url).pathname;
       insist(
-        ["/prepare", "/redeem", "/status"].includes(path),
+        ["/prepare", "/readiness", "/redeem", "/status"].includes(path),
         "not_found",
         404,
       );
+      if (path === "/readiness") {
+        // A page polls this, so it takes no proof, reads one row and no chain,
+        // and says nothing about the key. It answers only for a saved preparation.
+        checkHostedRequest(r, request);
+        const body = await jsonBody(request, 1024);
+        exact(body, ["enrollmentId"]);
+        const { id } = await loadEnrollment(r.db, sharedBytes32(body.enrollmentId));
+        return hostedResponse({
+          schema: "pirate.hosted-enrollment-readiness/1",
+          enrollmentId: id,
+          registration: await registrationState(r),
+        });
+      }
       const body = await readHostedRequest(r, request);
       if (path === "/prepare") {
         exact(body, [
@@ -389,7 +426,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         });
       }
       exact(body, Object.hasOwn(body, "installationCommitment") ? ["enrollmentId", "controllerSignature", "installationCommitment"] : ["enrollmentId", "controllerSignature"]);
-      const e = await authenticateHostedRequest(r, body);
+      const e = await authenticateHostedRequest(r, body, "setup");
       if (path === "/redeem") {
         insist(
           e.policyHash === policyHash(r.policy),
@@ -401,7 +438,7 @@ export function createHostedEnrollmentService(input: HostedRuntime) {
         await redeemEnrollment(r.db, e, r.now());
         await executeHostedOperation(r, e, "registration", undefined, () => verifyHostedInstallation(r, e, body.installationCommitment));
       }
-      return hostedResponse(await publicHostedStatus(r, e));
+      return hostedResponse(await publicHostedStatus(r, e, "setup"));
     } catch (error) {
       return hostedError(error);
     }

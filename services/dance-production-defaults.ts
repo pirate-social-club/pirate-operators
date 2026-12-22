@@ -55,7 +55,7 @@ export interface DanceProductionRuntimeInputs {
  * choose providers, populate projections, apply DDL or activate public posts. */
 export function createDanceProductionDefaults(input: {
   db: D1Database; bucket: R2Bucket;
-  enqueue(job: PrivateMediaJob): Promise<void>;
+  enqueue(job: PrivateMediaJob, options?: { delaySeconds: number }): Promise<void>;
   selected?: DanceProductionRuntimeInputs;
   /** Server-owned projection/config producers used only when the explicit input omits them. */
   client?: PublicClient;

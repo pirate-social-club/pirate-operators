@@ -36,7 +36,7 @@ export const CredentialForm: Story = {
       <SetupKeyForm
         title="Connect storage"
         line="Create a bucket in Filebase, then copy its key from Access Keys."
-        link={{ href: "https://console.filebase.com/keys", label: "Open Filebase" }}
+        link={{ href: "https://console.filebase.com/keys/api", label: "Open Filebase" }}
         label="Filebase key"
         value=""
         action="Save"

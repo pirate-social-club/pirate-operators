@@ -123,6 +123,8 @@ export const Choose: Story = {
     );
     const body = within(dialog);
     await expect(body.getByText("Share music. Find your people.")).toBeVisible();
+    for (const [name, path] of [["Terms", "/terms"], ["Privacy", "/privacy"]] as const)
+      await expect(body.getByRole("link", { name })).toHaveAttribute("href", path);
     await userEvent.click(body.getByRole("button", { name: "Continue" }));
     await expect(
       body.getByText("Finish in the new window, then come back here."),

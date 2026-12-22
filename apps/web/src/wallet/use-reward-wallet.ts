@@ -8,6 +8,7 @@ import {
   untrack,
 } from "solid-js";
 import QRCode from "qrcode";
+import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { rewardsData } from "../live/rewards-data.ts";
 import {
   rewardAuthorityLost,
@@ -39,6 +40,10 @@ const TERMINAL_CLAIM_ERROR_CODES = new Set([
   "reward_claim_not_available",
   "reward_verification_expired",
 ]);
+
+/** Longer than the 15 seconds the server gives Very, so its own answer comes first. */
+const CODE_REQUEST_LIMIT_MS = 20_000;
+const CODE_TIMEOUT_NOTICE = "The code took too long to load.";
 
 function isBrowserNetworkError(error: unknown): boolean {
   if (error instanceof TypeError) return true;
@@ -73,6 +78,11 @@ function walletActionNotice(
       localized: true,
     };
   }
+  if (error instanceof Error && error.message === CODE_TIMEOUT_NOTICE)
+    return {
+      text: walletStatusMessage(locale, "codeTimedOut"),
+      localized: true,
+    };
   if (error instanceof Error && error.message.trim()) {
     return { text: error.message, localized: false };
   }
@@ -88,6 +98,16 @@ function isTerminalClaimUnavailableError(error: unknown): boolean {
   const code = "code" in error ? error.code : undefined;
   if (status === 410) return true;
   return typeof code === "string" && TERMINAL_CLAIM_ERROR_CODES.has(code);
+}
+
+/** The scan arrived after its code ran out; the reward itself is still held. */
+function isExpiredCodeError(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === "object" &&
+    "code" in error &&
+    error.code === "reward_verification_expired"
+  );
 }
 
 export function useRewardWalletController(props: LiveRewardWalletProps) {
@@ -129,6 +149,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     reloadingAccount = false,
     stopped = false,
     readRequest: AbortController | undefined,
+    codeRequest: AbortController | undefined,
     pendingPopup: Window | null = null,
     timer: ReturnType<typeof setTimeout> | undefined;
   function closePopup(target?: Window | null) {
@@ -195,6 +216,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   function invalidateVerification() {
     ++verificationSerial;
     readRequest?.abort();
+    codeRequest?.abort();
     closePopup(pendingPopup);
     clearTimeout(timer);
     timer = undefined;
@@ -229,6 +251,20 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (!currentVerification(serial)) return;
     if (options?.showNotice !== false)
       setLocalizedNotice("rewardUnavailable");
+  }
+  function handleExpiredCode(creditId: string) {
+    history.replaceState(null, "", "/wallet");
+    setIntent(null);
+    setVerifyingCreditId(null);
+    setVerifierOpened(false);
+    setQr("");
+    if (deviceRunsVerifierApp()) {
+      setLocalizedNotice("verificationExpired");
+      return;
+    }
+    // Stay on the sheet. Only its New code button asks the server for another.
+    setLocalizedNotice("codeExpired");
+    setPromptCreditId(creditId);
   }
   function handleOpeningIntentRecovery(serial: number) {
     if (!currentVerification(serial)) return;
@@ -363,6 +399,14 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       }
       if (
         currentVerification(serial) &&
+        !deviceRunsVerifierApp() &&
+        isExpiredCodeError(error)
+      ) {
+        handleExpiredCode(creditId);
+        return;
+      }
+      if (
+        currentVerification(serial) &&
         isTerminalClaimUnavailableError(error)
       ) {
         await handleTerminalClaimUnavailable(serial);
@@ -428,19 +472,38 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       return;
     }
     if (next.state === "expired") {
-      history.replaceState(null, "", "/wallet");
-      setLocalizedNotice("verificationExpired");
-      setIntent(null);
-      setVerifyingCreditId(null);
-      setVerifierOpened(false);
-      setQr("");
+      handleExpiredCode(creditId);
       return;
     }
     if (currentVerification(serial))
       timer = setTimeout(() => void poll(id, creditId, serial), 3000);
   }
+  /** Settles when the answer, the time limit or a cancel comes first; later ones are lost. */
+  async function requestCode(): Promise<VerificationIntent> {
+    const request = new AbortController(),
+      { signal } = request;
+    codeRequest = request;
+    const limit = setTimeout(
+      () => request.abort(Error(CODE_TIMEOUT_NOTICE)),
+      CODE_REQUEST_LIMIT_MS,
+    );
+    try {
+      return await Promise.race([
+        data.intent(signal),
+        new Promise<never>((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          }),
+        ),
+      ]);
+    } finally {
+      clearTimeout(limit);
+      if (codeRequest === request) codeRequest = undefined;
+    }
+  }
   function launchNativeVerifierUri(uri: string) {
     if (typeof document === "undefined" || !document.body) return;
+    if (!deviceRunsVerifierApp()) return;
     const link = document.createElement("a");
     link.href = uri;
     link.style.display = "none";
@@ -492,8 +555,16 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           }
           let next: VerificationIntent;
           try {
-            next = existing ? await data.poll(existing) : await data.intent();
+            next = existing ? await data.poll(existing) : await requestCode();
           } catch (error) {
+            if (
+              currentVerification(serial) &&
+              !deviceRunsVerifierApp() &&
+              isExpiredCodeError(error)
+            ) {
+              handleExpiredCode(creditId);
+              return;
+            }
             if (
               currentVerification(serial) &&
               isTerminalClaimUnavailableError(error)
@@ -508,6 +579,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           if (next.state === "opening") {
             closePopup(handoffWindow);
             handleOpeningIntentRecovery(serial);
+            return;
+          }
+          if (next.state === "expired" && !deviceRunsVerifierApp()) {
+            handleExpiredCode(creditId);
             return;
           }
           const safeUrl = safeVerifierLaunchUrl(next.launch_url);
@@ -551,7 +626,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           );
           if (safeUrl) {
             const image = await QRCode.toDataURL(safeUrl, {
-              width: 256,
+              width: 672,
               margin: 2,
             });
             if (!currentVerification(serial)) return;
@@ -645,6 +720,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       authorityLost() || props.csrf !== capturedSession || !capturedSession,
     notice,
     noticeLocalized,
+    codeTimedOut: () => active() && notice() === t("codeTimedOut"),
     intent: () => (active() ? intent() : null),
     promptCreditId: () => (active() ? promptCreditId() : null),
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),
@@ -656,8 +732,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (busy() || !active()) return;
       let popup: Window | null = null;
       try {
+        // A computer shows the QR code instead, so it needs no window to hand off.
         popup =
-          typeof window.open === "function" ? window.open("", "_blank") : null;
+          deviceRunsVerifierApp() && typeof window.open === "function"
+            ? window.open("", "_blank")
+            : null;
       } catch {
         popup = null;
       }

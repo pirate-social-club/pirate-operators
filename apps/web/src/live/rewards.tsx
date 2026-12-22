@@ -1,5 +1,6 @@
 // Established WalletPortfolio page composition with explicit decentralized account/reward/MOSS ports.
 import { createMemo, Show } from "solid-js";
+import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { Button, Type } from "../design-system.ts";
 import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
@@ -61,6 +62,12 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
     )
       throw Error("This link is incomplete. Go back and try again.");
     wallet.openClaimPrompt(id);
+    // WalletWinnings only comes here from a click on Claim, never from a load or
+    // a return. A phone waits for the tap that opens Very; a computer has nothing
+    // to open, so that click already asks for the QR code. verify() takes over
+    // from a balance refresh still running, where startScanPalm() would refuse.
+    if (!deviceRunsVerifierApp())
+      void wallet.verify(id, { userInitiated: true });
   }
   const verifyingAmountLabel = createMemo(() => {
     const id =
@@ -213,6 +220,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             noticeLang={noticeAttrs().lang}
             noticeDir={noticeAttrs().dir}
             busy={wallet.busy()}
+            timedOut={wallet.codeTimedOut()}
             onScanPalm={() => wallet.startScanPalm(creditId())}
             onCancel={wallet.dismissClaimPrompt}
           />

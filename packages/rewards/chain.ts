@@ -76,6 +76,9 @@ export function rewardChain(): RewardChain {
       } catch {
         continue;
       }
+      // viem picks the event by its topic and ignores eventName here, so the
+      // token's Approval decodes too.
+      if (event.eventName !== "Transfer") continue;
       insist(log.logIndex !== null, "reward_transfer_index_missing", 503);
       result.push({
         chainId: 6343,

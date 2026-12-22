@@ -1,78 +1,102 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import {
   createPublicClient,
   custom,
   encodeAbiParameters,
   encodeEventTopics,
+  encodeFunctionData,
+  keccak256,
+  type Hex,
 } from "viem";
-import { readPaymentGuard } from "../packages/rewards/guard-chain.ts";
 import {
-  mossGuardAbi,
+  payOnceAbi,
+  payOnceId,
   paymentGuardNonce,
-  MOSS_GUARD_IMPLEMENTATION,
-  MOSS_GUARD_PROXY,
-  MOSS_GUARD_ORCHESTRATOR,
-} from "../packages/rewards/moss-guard.ts";
+  readPaymentGuard,
+} from "../packages/rewards/guard-chain.ts";
 import {
   rewardTestProfile as p,
   rewardHash,
 } from "./manual-rewards-fixture.ts";
 
-// Real viem RPC decoding with captured runtime pins; nonce state/history is explicitly simulated.
-test("lost hashes recover through bounded historical nonce reads and one exact guard event; missing history, changed accounts and reorgs fail closed", async () => {
-  const code = JSON.parse(
-    await readFile(
-      new URL("./fixtures/moss-6343-guard/runtime.json", import.meta.url),
-      "utf8",
+// Failures listed before the code: an unused ID read as cancelled, a record that
+// disagrees with its event, someone else's event, a lookalike contract, changed
+// code, a missing or doubled event, a failed or moved receipt, a record older
+// than the payment, and a chain that reorganizes during the read.
+// Real viem RPC decoding. The chain's answers are explicitly simulated.
+const code = "0x6001600155",
+  pin = {
+    address: "0x1000000000000000000000000000000000000005",
+    runtimeHash: keccak256(code),
+  } as const,
+  recipient = "0x1000000000000000000000000000000000000003",
+  stranger = "0x1000000000000000000000000000000000000009",
+  raw = paymentGuardNonce(p.programId, p.payoutWallet, "payment_001"),
+  id = payOnceId(raw),
+  hash = rewardHash(811),
+  blockHash = rewardHash(135);
+
+const log = (logIndex: string, topics: unknown, data: Hex) => ({
+  address: pin.address as string,
+  topics,
+  data,
+  blockNumber: "0x87",
+  blockHash,
+  transactionHash: hash,
+  transactionIndex: "0x0",
+  logIndex,
+  removed: false,
+});
+const paidLog = (payer: string = p.payoutWallet, logIndex = "0x1") =>
+  log(
+    logIndex,
+    encodeEventTopics({
+      abi: payOnceAbi,
+      eventName: "Paid",
+      args: { payer: payer as Hex, id, recipient },
+    }),
+    encodeAbiParameters(
+      [{ type: "address" }, { type: "uint256" }],
+      [p.token as Hex, 180000n],
     ),
   );
-  const raw = paymentGuardNonce(p.programId, p.payoutWallet, "payment_001"),
-    nonce = BigInt(raw),
-    hash = rewardHash(811);
-  let consumed = true,
-    changedAccount = false,
-    changedImplementation = false,
-    doubled = false,
-    logsMissing = false,
-    reorg = false,
-    unavailable = false,
-    unexpected = false;
-  let wrongReceipt = false;
-  let nonceReads = 0,
-    blockReads = 0,
-    logReads = 0;
-  const blockHash = rewardHash(135);
-  const event = {
-    address: p.payoutWallet,
-    topics: encodeEventTopics({
-      abi: mossGuardAbi,
-      eventName: "NonceInvalidated",
+const cancelledLog = () =>
+  log(
+    "0x1",
+    encodeEventTopics({
+      abi: payOnceAbi,
+      eventName: "Cancelled",
+      args: { payer: p.payoutWallet as Hex, id },
     }),
-    data: encodeAbiParameters([{ type: "uint256" }], [nonce]),
-    blockNumber: "0x87",
-    blockHash,
-    transactionHash: hash,
-    transactionIndex: "0x0",
-    logIndex: "0x1",
-    removed: false,
+    "0x",
+  );
+
+function reader() {
+  const state = {
+    record: (135n << 8n) | 1n,
+    code: code as string,
+    logs: [paidLog()],
+    receiptLogs: undefined as ReturnType<typeof log>[] | undefined,
+    receiptStatus: "0x1",
+    reorgAfter: Infinity,
+    calls: [] as string[],
+    blockReads: 0,
   };
   const client = createPublicClient({
+    cacheTime: 0,
     transport: custom(
       {
         request: async ({ method, params }) => {
           const args = params as unknown[];
+          state.calls.push(method);
           switch (method) {
             case "eth_getBlockByNumber": {
               const n = args[0] === "safe" ? 200n : BigInt(args[0] as string);
-              if (n === 135n) blockReads++;
+              const moved = n === 135n && ++state.blockReads > state.reorgAfter;
               return {
                 number: `0x${n.toString(16)}`,
-                hash:
-                  reorg && blockReads > 1
-                    ? rewardHash(999)
-                    : rewardHash(Number(n)),
+                hash: rewardHash(moved ? 999 : Number(n)),
                 timestamp: "0x1",
                 transactions: [],
                 gasLimit: "0x1",
@@ -81,31 +105,35 @@ test("lost hashes recover through bounded historical nonce reads and one exact g
                 size: "0x1",
               };
             }
-            case "eth_getCode": {
-              const address = String(args[0]).toLowerCase();
-              if (address === p.payoutWallet)
-                return changedAccount
-                  ? "0x"
-                  : `0xef0100${MOSS_GUARD_PROXY.slice(2)}`;
-              if (address === MOSS_GUARD_PROXY) return code.proxyCode;
-              if (address === MOSS_GUARD_IMPLEMENTATION)
-                return changedImplementation ? "0x00" : code.implementationCode;
-              throw Error("unexpected code address");
-            }
+            case "eth_getCode":
+              assert.equal(String(args[0]).toLowerCase(), pin.address);
+              assert.equal(BigInt(args[1] as string), 200n);
+              return state.code;
             case "eth_call": {
               const call = args[0] as { to: string; data: string };
-              if (call.to.toLowerCase() === MOSS_GUARD_ORCHESTRATOR)
-                return encodeAbiParameters(
-                  [{ type: "address" }],
-                  [MOSS_GUARD_IMPLEMENTATION],
-                );
-              assert.equal(call.to.toLowerCase(), p.payoutWallet);
-              nonceReads++;
-              const n = BigInt(args[1] as string);
-              if (unavailable && n < 200n)
-                throw Error("historical state unavailable");
-              const seq = consumed && n >= 135n ? (unexpected ? 2n : 1n) : 0n;
-              return encodeAbiParameters([{ type: "uint256" }], [nonce + seq]);
+              assert.equal(call.to.toLowerCase(), pin.address);
+              assert.equal(
+                call.data,
+                encodeFunctionData({
+                  abi: payOnceAbi,
+                  functionName: "records",
+                  args: [p.payoutWallet as Hex, id],
+                }),
+              );
+              // Older state is never needed, so a pruned node is enough.
+              assert.equal(BigInt(args[1] as string), 200n);
+              return encodeAbiParameters([{ type: "uint256" }], [state.record]);
+            }
+            case "eth_getLogs": {
+              const filter = args[0] as {
+                address: string;
+                fromBlock: string;
+                toBlock: string;
+              };
+              assert.equal(filter.address.toLowerCase(), pin.address);
+              assert.equal(filter.fromBlock, "0x87");
+              assert.equal(filter.toBlock, "0x87");
+              return state.logs;
             }
             case "eth_getTransactionReceipt":
               return {
@@ -113,20 +141,9 @@ test("lost hashes recover through bounded historical nonce reads and one exact g
                 blockHash,
                 blockNumber: "0x87",
                 transactionIndex: "0x0",
-                status: "0x1",
-                logs: wrongReceipt ? [] : [event],
+                status: state.receiptStatus,
+                logs: state.receiptLogs ?? state.logs,
               };
-            case "eth_getLogs": {
-              const filter = args[0] as { fromBlock: string; toBlock: string };
-              assert.equal(filter.fromBlock, "0x87");
-              assert.equal(filter.toBlock, "0x87");
-              logReads++;
-              return logsMissing
-                ? []
-                : doubled
-                  ? [event, { ...event, logIndex: "0x2" }]
-                  : [event];
-            }
             default:
               throw Error(`unexpected RPC ${method}`);
           }
@@ -135,43 +152,122 @@ test("lost hashes recover through bounded historical nonce reads and one exact g
       { retryCount: 0 },
     ),
   });
-  const lookup = () => readPaymentGuard(client, p, raw, "101", async () => []);
-  const proof = await lookup();
-  assert.equal(proof?.transactionHash, hash);
-  assert.equal(proof?.blockNumber, "135");
-  assert.equal(proof?.logIndex, 1);
-  assert.ok(nonceReads < 15, "binary search bounds history work");
-  assert.equal(logReads, 1);
-  consumed = false;
-  assert.equal(await lookup(), null);
-  assert.equal(logReads, 1);
-  consumed = true;
-  changedAccount = true;
-  await assert.rejects(lookup(), /changed_or_uninitialized/);
-  changedAccount = false;
-  changedImplementation = true;
-  await assert.rejects(lookup(), /implementation_changed/);
-  changedImplementation = false;
-  unexpected = true;
-  await assert.rejects(lookup(), /unexpected_sequence/);
-  unexpected = false;
-  await assert.rejects(
-    readPaymentGuard(client, p, raw, "136", async () => []),
-    /predates_payment/,
-  );
-  unavailable = true;
-  await assert.rejects(lookup(), /historical state unavailable/);
-  unavailable = false;
-  doubled = true;
-  await assert.rejects(lookup(), /event_not_unique/);
-  doubled = false;
-  logsMissing = true;
-  await assert.rejects(lookup(), /event_not_unique/);
-  logsMissing = false;
-  wrongReceipt = true;
-  await assert.rejects(lookup(), /receipt_changed/);
-  wrongReceipt = false;
-  blockReads = 0;
-  reorg = true;
-  await assert.rejects(lookup(), /reorged/);
+  return {
+    state,
+    read: (minimum = "101", id = raw, pinned: typeof pin | object = pin) =>
+      readPaymentGuard(
+        client,
+        p,
+        id,
+        minimum,
+        async () => [],
+        pinned as typeof pin,
+      ),
+  };
+}
+
+test("one safe-block record finds the payment or cancellation after every wallet reply was lost", async () => {
+  const paid = reader();
+  // Another account can use the same ID in the same block.
+  paid.state.logs = [paidLog(stranger, "0x0"), paidLog()];
+  const proof = await paid.read();
+  assert.deepEqual(proof, {
+    chainId: 6343,
+    account: p.payoutWallet,
+    nonce: raw,
+    transactionHash: hash,
+    blockHash,
+    blockNumber: "135",
+    logIndex: 1,
+    contract: pin.address,
+    paid: { token: p.token, recipient, amountAtomic: "180000" },
+    transfers: [],
+  });
+  // One read decides, and one more checks that it did not change.
+  assert.equal(paid.state.calls.filter((c) => c === "eth_call").length, 2);
+
+  const cancelled = reader();
+  cancelled.state.record = (135n << 8n) | 2n;
+  cancelled.state.logs = [cancelledLog()];
+  assert.equal((await cancelled.read())?.paid, null);
+
+  const unused = reader();
+  unused.state.record = 0n;
+  assert.equal(await unused.read(), null);
+  assert.ok(!unused.state.calls.includes("eth_getLogs"));
+});
+
+test("a payment is refused when the contract, record, event, receipt or chain does not agree", async () => {
+  const cases: [
+    string,
+    RegExp,
+    (state: ReturnType<typeof reader>["state"]) => void,
+  ][] = [
+    ["other code", /code_changed/, (s) => (s.code = "0x6002")],
+    ["no code", /code_changed/, (s) => (s.code = "0x")],
+    [
+      "unknown status",
+      /record_invalid/,
+      (s) => (s.record = (135n << 8n) | 3n),
+    ],
+    [
+      "block after safe",
+      /record_invalid/,
+      (s) => (s.record = (201n << 8n) | 1n),
+    ],
+    [
+      "cancelled record with a Paid event",
+      /receipt_changed/,
+      (s) => (s.record = (135n << 8n) | 2n),
+    ],
+    [
+      "paid record with a Cancelled event",
+      /receipt_changed/,
+      (s) => (s.logs = [cancelledLog()]),
+    ],
+    ["no event", /event_not_unique/, (s) => (s.logs = [])],
+    [
+      "two events",
+      /event_not_unique/,
+      (s) => (s.logs = [paidLog(), paidLog(p.payoutWallet, "0x2")]),
+    ],
+    [
+      "only another account's event",
+      /event_not_unique/,
+      (s) => (s.logs = [paidLog(stranger)]),
+    ],
+    ["event not in receipt", /receipt_changed/, (s) => (s.receiptLogs = [])],
+    [
+      "lookalike contract in receipt",
+      /receipt_changed/,
+      (s) => (s.receiptLogs = [{ ...paidLog(), address: stranger }]),
+    ],
+    [
+      "another payer in receipt",
+      /receipt_changed/,
+      (s) => (s.receiptLogs = [paidLog(stranger)]),
+    ],
+    [
+      "failed transaction",
+      /receipt_changed/,
+      (s) => (s.receiptStatus = "0x0"),
+    ],
+    ["reorganized", /reorged/, (s) => (s.reorgAfter = 1)],
+  ];
+  for (const [name, expected, change] of cases) {
+    const r = reader();
+    change(r.state);
+    await assert.rejects(r.read(), expected, name);
+  }
+  await assert.rejects(reader().read("136"), /predates_payment/);
+  const old = (((0x5052n << 176n) | 17n) << 64n).toString();
+  await assert.rejects(reader().read("101", old), /namespace_invalid/);
+  for (const missing of [
+    { ...pin, address: `0x${"00".repeat(20)}` },
+    { ...pin, runtimeHash: `0x${"00".repeat(32)}` },
+  ]) {
+    const r = reader();
+    await assert.rejects(r.read("101", raw, missing), /not_deployed/);
+    assert.deepEqual(r.state.calls, []);
+  }
 });

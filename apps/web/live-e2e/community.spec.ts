@@ -414,6 +414,9 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   }
   await expect(
     page.getByRole("button", { name: "Start again", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Post another song", exact: true }),
   ).toHaveCount(0);
   const writesBeforeReload = state.events.filter(
     (event) => event.method !== "GET",
@@ -447,7 +450,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="processing"]'),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Processing your song", exact: true }),
+    page.getByRole("heading", { name: "Publishing your song", exact: true }),
   ).toBeVisible();
   expect(state.reservations()).toBe(1);
   expect(state.storedUploads()).toBe(1);
@@ -468,14 +471,19 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   await expect(
     page.getByRole("button", { name: "Start again", exact: true }),
   ).toHaveCount(0);
-  expect(state.counts.resumes).toBe(0);
-  await page
-    .getByRole("button", { name: "Check again", exact: true })
-    .click();
-  await expect.poll(() => state.counts.resumes).toBe(1);
+  await expect(
+    page.getByRole("button", { name: "Post another song", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("heading", { name: "Publishing your song", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: /check|resume/i })).toHaveCount(0);
+  // The server continues the paused job; the page follows without a command.
+  state.phase("publication");
   await expect
     .poll(
       async () => (await retainedRelease(page, state.accountId))?.job?.phase,
+      { timeout: 8000 },
     )
     .toBe("publication");
   await expect(
@@ -505,7 +513,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   ).toBeVisible();
   await expect(
     page.getByRole("heading", {
-      name: "Couldn’t process this song",
+      name: "Couldn’t publish this song",
       exact: true,
     }),
   ).toBeVisible();
@@ -516,7 +524,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.getByRole("button", { name: "Check again", exact: true }),
   ).toHaveCount(0);
   expect(state.reservations()).toBe(1);
-  expect(state.counts.resumes).toBe(1);
+  expect(state.counts.resumes).toBe(0);
   await page
     .getByRole("button", { name: "Start again", exact: true })
     .click();
@@ -596,7 +604,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   await expect(page.getByText(/regist/i)).toHaveCount(0);
   expect(state.creatorCalls()).toBe(0);
   expect(state.reservations()).toBe(2);
-  expect(state.counts.resumes).toBe(1);
+  expect(state.counts.resumes).toBe(0);
   await page.screenshot({
     path: test.info().outputPath("upload-recovery.png"),
     fullPage: true,

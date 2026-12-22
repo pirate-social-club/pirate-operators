@@ -23,8 +23,8 @@ interface FieldPageProps {
 
 const CODE_ERRORS = {
   wrong: "That code didn’t work.",
-  locked: "Too many tries. Restart setup on your server for a new code.",
-  expired: "Code expired. Restart setup on your server for a new one.",
+  locked: "Too many tries. Check your private setup file when the 30-minute window ends. If you started setup in a terminal, type pair there.",
+  expired: "Code expired. Reopen your private setup file for the latest code. If you started setup in a terminal, type pair there.",
 } as const;
 
 export function CodePage(props: FieldPageProps & { error?: keyof typeof CODE_ERRORS }) {
@@ -222,7 +222,7 @@ export function StoragePage(
         error={props.error === "rejected" ? STORAGE_ERRORS.rejected : undefined}
         label="Filebase key"
         line="Create a bucket in Filebase, then copy its key from Access Keys."
-        link={{ label: "Open Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys" }}
+        link={{ label: "Open Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" }}
         note={props.error && props.error !== "rejected" ? STORAGE_ERRORS[props.error] : undefined}
         onAction={props.onContinue}
         onBack={props.onBack}

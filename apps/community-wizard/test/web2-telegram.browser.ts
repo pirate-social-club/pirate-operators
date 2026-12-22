@@ -22,6 +22,7 @@ test("installed setup requires verified speech key, then paired operator connect
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
   const signingOrigin = "https://signing.fixture.example";
   const f = await hostedWizardFixture({
+    holdRegistration: true,
     publishing: true,
     signingOrigin,
     preVerifyDns: false,
@@ -97,11 +98,16 @@ test("installed setup requires verified speech key, then paired operator connect
       if (prior) await page.setViewportSize(prior);
     };
 
-    // 1. Fresh setup: Name -> Domain DNS -> Filebase storage -> Required Speech key.
+    // 1. Fresh setup: Name -> Filebase storage -> Domain DNS -> Required Speech key.
     await page.goto(f.origin + "/?setup=linux-web2");
     await expect(heading("Name your community")).toBeVisible();
     await page.getByLabel("Community name").fill("Harbor Lights");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading("Connect storage")).toBeVisible();
+    f.filebase.accepted.set("token-alpha", 3);
+    await page.getByLabel("Filebase key").fill("token-alpha");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+
     await page.getByRole("button", { name: "Add domain", exact: true }).click();
     await page.getByLabel("Domain").fill(f.communityHostname);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
@@ -112,11 +118,6 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.getByRole("button", { name: "Check", exact: true }).click();
     await expect(heading("Addresses")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-
-    await expect(heading("Connect storage")).toBeVisible();
-    f.filebase.accepted.set("token-alpha", 3);
-    await page.getByLabel("Filebase key").fill("token-alpha");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
 
     // Setup requires a verified community speech key before Connect your wallet.
     await expect(heading("Connect speech")).toBeVisible();

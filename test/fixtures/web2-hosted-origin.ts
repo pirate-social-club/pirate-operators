@@ -236,7 +236,7 @@ export async function hostedOriginFixture(t: {
       close: async () => {},
     },
   };
-  const open = () => createWeb2Setup(directory, inputs);
+  const open = (extra: Partial<Web2SetupInputs> = {}) => createWeb2Setup(directory, { ...inputs, ...extra });
   let setup = await open();
   const send = (action: string, body: object = {}) =>
     setup.send(action, { revision: setup.snapshot().revision, ...body });

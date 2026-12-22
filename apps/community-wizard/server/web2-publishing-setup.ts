@@ -61,8 +61,12 @@ export interface Web2PublishingInputs {
   chain: Web2ChainAuthority;
   grants: ManagedOwnerGrantPort;
   renewal?: Web2PublishingRenewal;
+  /** A long-lived first-install session must stop using inclusion after settlement. */
+  initialSetupPending?(): Promise<boolean>;
+  /** Whether setup recorded the registration before its block was safe. */
+  registrationMayMove?(): Promise<boolean>;
   /** Optional request-scoped enrollment verifier used inside one attachment read. */
-  authenticateEnrollment?(draft: LinuxWeb2Draft): Promise<unknown>;
+  authenticateEnrollment?(draft: LinuxWeb2Draft, initialSetup: boolean): Promise<unknown>;
   /** Optional dynamic rev >= 2 private-practice revision binding once
    * post-enrollment activation has written web2-private-practice-activation.json. */
   resolvePrivatePracticeRevision?(): Promise<
@@ -186,13 +190,16 @@ export async function createWeb2PublishingSetup(
       }
       return { revision, activation: resolved?.activation };
     };
+    const initialSetup = chain.initialSetup === true && !options?.renewal &&
+      (!input.publishing.initialSetupPending || await input.publishing.initialSetupPending());
     const { revision: ppRev, activation } = await resolveRevision();
     const effectiveChain = ppRev
       ? ownWeb2ChainAuthority({ ...chain, privatePracticeRevision: ppRev })
       : chain;
     await (input.publishing.authenticateEnrollment
-      ? input.publishing.authenticateEnrollment(draft)
-      : authenticateWeb2Enrollment(effectiveChain, draft));
+      ? input.publishing.authenticateEnrollment(draft, initialSetup)
+      : authenticateWeb2Enrollment({ ...effectiveChain, initialSetup,
+          registrationMayMove: (await input.publishing.registrationMayMove?.()) === true }, draft));
     const config = draft.configuration;
     insist(
       config.configurationRevision === 1 &&
@@ -235,6 +242,8 @@ export async function createWeb2PublishingSetup(
         },
         chain.send,
         chain.cache,
+        undefined,
+        initialSetup ? "latest" : "safe",
       );
       if (options?.renewal && activation)
         insist(
@@ -292,6 +301,7 @@ export async function createWeb2PublishingSetup(
       scope,
       selected,
       verification: {
+        setup: initialSetup,
         client: chain.client,
         currentConfiguration,
         now: input.now,

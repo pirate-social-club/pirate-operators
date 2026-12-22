@@ -10,6 +10,7 @@ import { generatePrivateKey } from "viem/accounts";
 import { createJSON, hash, privateDirectory, safeId } from "../deploy/linux/backend-state.ts";
 import { canonicalPublicKeyIdentity, readPrivateJSON, signRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { canonical, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { infisicalEnvironment, infisicalTarget, infisicalUrl, type InfisicalTarget } from "../packages/community/infisical-target.ts";
 import { managedDigest, requireDedicatedManagedSigner } from "../packages/release/managed-publishing-admission.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import { managedPrefix } from "./managed-package.ts";
@@ -18,9 +19,6 @@ export const ROLES = ["managedInputs", "serviceIssuer", "moderationSigner", "rec
 export type Role = typeof ROLES[number];
 const ISSUERS: readonly Role[] = ["managedInputs", "serviceIssuer"];
 
-/** launch-deploy.ts accepts only this site and environment. */
-const SITE = "https://app.infisical.com";
-const ENVIRONMENT = "staging";
 const IDENTITIES = "role-identities";
 const OUTCOME = "role-outcome";
 const REQUEST_MS = 20_000;
@@ -50,6 +48,10 @@ export interface RolePlan {
   prefix: string;
   projectId: string;
   automationProjectId: string;
+  /** Where the keys are stored. Both are part of the approved digest. When a
+   * field is absent the default site or environment is used. */
+  siteUrl?: string;
+  environment?: string;
   roles: Record<Role, RoleLocation & { keyId?: string }>;
 }
 
@@ -76,7 +78,12 @@ const matches = (value: unknown, pattern: RegExp) => {
 
 export function parseRolePlan(value: unknown): RolePlan {
   const v = object(value), roles = object(v.roles);
-  exact(v, ["schema", "prefix", "projectId", "automationProjectId", "roles"]);
+  // An absent field stays absent, so the digest of an earlier plan is unchanged.
+  const target = {
+    ...("siteUrl" in v ? { siteUrl: infisicalUrl(v.siteUrl) } : {}),
+    ...("environment" in v ? { environment: infisicalEnvironment(v.environment) } : {}),
+  };
+  exact(v, ["schema", "prefix", "projectId", "automationProjectId", ...Object.keys(target), "roles"]);
   exact(roles, ROLES);
   insist(v.schema === "pirate.install-role-plan/2", codes.input);
   // The same limits as managedFreshStackIdentity in managed-package.ts.
@@ -104,7 +111,8 @@ export function parseRolePlan(value: unknown): RolePlan {
     return [role, { ...location, keyId: at.keyId }] as const;
   });
   insist(locations.size === ROLES.length && keyIds.size === ISSUERS.length, codes.input);
-  return { schema: v.schema, prefix, projectId, automationProjectId, roles: Object.fromEntries(entries) as RolePlan["roles"] };
+  return { schema: v.schema, prefix, projectId, automationProjectId, ...target,
+    roles: Object.fromEntries(entries) as RolePlan["roles"] };
 }
 
 /** Ed25519 keys are the base64 text of the stock PKCS8 DER key file. */
@@ -135,7 +143,7 @@ const sameHash = (a: string, b: string) => timingSafeEqual(Buffer.from(hash(a), 
 
 export async function createInstallRoles(
   request: { plan: string; approval: string; output: string },
-  open: (projectId: string) => Promise<RoleStore>,
+  open: (projectId: string, target: InfisicalTarget) => Promise<RoleStore>,
 ) {
   const { approval, output } = request;
   const plan = await step(codes.input, async () => {
@@ -147,7 +155,7 @@ export async function createInstallRoles(
   insist(hashJson(plan) === approval, codes.approval, 409);
   insist((await step(codes.input, () => readdir(output))).length === 0, codes.claimed, 409);
 
-  const store = await step(codes.store, () => open(plan.projectId));
+  const store = await step(codes.store, () => open(plan.projectId, infisicalTarget(plan.siteUrl, plan.environment)));
   for (const role of ROLES)
     insist(await step(codes.store, () => store.has(plan.roles[role])) === false, codes.exists, 409);
 
@@ -228,8 +236,9 @@ export const postOnce: PostOnce = (url, headers, body) => new Promise((resolve, 
 
 /** The server must refuse an existing name. USAGE.md lists what is unproven.
  * Only tests supply another post. The command always uses postOnce. */
-export function infisicalRoleStore(sdk: RoleSdk, projectId: string, post: PostOnce): RoleStore {
-  const scope = { projectId, environment: ENVIRONMENT }, direct = { includeImports: false, expandSecretReferences: false };
+export function infisicalRoleStore(sdk: RoleSdk, projectId: string, post: PostOnce,
+  { siteUrl, environment }: InfisicalTarget = infisicalTarget()): RoleStore {
+  const scope = { projectId, environment }, direct = { includeImports: false, expandSecretReferences: false };
   return {
     async has({ secretPath, secretName }) {
       const { secrets } = object(await sdk.secrets().listSecrets({
@@ -244,7 +253,7 @@ export function infisicalRoleStore(sdk: RoleSdk, projectId: string, post: PostOn
     async create({ secretPath, secretName }, secretValue) {
       const token = sdk.auth().getAccessToken();
       insist(token, codes.store);
-      const { status, body } = await post(SITE + "/api/v4/secrets/" + secretName, {
+      const { status, body } = await post(siteUrl + "/api/v4/secrets/" + secretName, {
         authorization: "Bearer " + token, "content-type": "application/json", accept: "application/json",
       }, JSON.stringify({ ...scope, secretPath, type: "shared", secretValue }));
       insist(status === 200, codes.outcome);
@@ -260,7 +269,7 @@ export function infisicalRoleStore(sdk: RoleSdk, projectId: string, post: PostOn
       }));
       // The same record checks as the launch-deploy.ts reader.
       const projects = ["workspaceId", "workspace"].filter((key) => key in item);
-      insist(item.secretKey === secretName && item.environment === ENVIRONMENT && item.secretPath === secretPath &&
+      insist(item.secretKey === secretName && item.environment === environment && item.secretPath === secretPath &&
         item.type === "shared" && projects.length > 0 && projects.every((key) => item[key] === projectId) &&
         !item.secretValueHidden && typeof item.secretValue === "string" && typeof item.version === "number", codes.store);
       return { value: item.secretValue, version: item.version };
@@ -282,9 +291,9 @@ async function main() {
     insist(plan && approval && output, codes.input);
     return { plan, approval, output };
   });
-  return createInstallRoles(request, async (projectId) => infisicalRoleStore(await preflightManagedInfisicalGate({
-    env: { ...process.env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: SITE },
-  }), projectId, postOnce));
+  return createInstallRoles(request, async (projectId, target) => infisicalRoleStore(await preflightManagedInfisicalGate({
+    env: { ...process.env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: target.siteUrl },
+  }), projectId, postOnce, target));
 }
 
 if (import.meta.main) {

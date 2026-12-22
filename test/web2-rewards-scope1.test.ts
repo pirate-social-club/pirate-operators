@@ -67,7 +67,7 @@ import {
   megapotPurchase,
   megapotWinnings,
 } from "../packages/rewards/megapot.ts";
-import { MOSS_GUARD_IMPLEMENTATION } from "../packages/rewards/moss-guard.ts";
+import { PAY_ONCE } from "../packages/rewards/pay-once.ts";
 import { decrypt, encrypt } from "../packages/rewards/very-transport.ts";
 import {
   STUDY_V5_RESULT_SCHEMA,
@@ -480,6 +480,48 @@ function createMegapot8453Rpc(options: {
     const logs: Record<string, unknown>[] = [];
     let total = 0n;
     let logIndex = 0;
+    // Other events of the same contracts do not count toward the collection.
+    for (const other of [
+      {
+        address: MEGAPOT_JACKPOT,
+        topics: encodeEventTopics({
+          abi: MEGAPOT_ABI,
+          eventName: "TicketPurchased",
+          args: {
+            recipient: claimer,
+            currentDrawingId: input.drawingId + 1n,
+            source: ("0x" + "00".repeat(32)) as Hex,
+          },
+        }),
+        data: encodeAbiParameters(
+          [
+            { type: "uint256" },
+            { type: "uint8[]" },
+            { type: "uint8" },
+            { type: "bytes32" },
+          ],
+          [999_999n, [1, 2, 3, 4, 5], 1, ("0x" + "00".repeat(32)) as Hex],
+        ),
+      },
+      {
+        address: MEGAPOT_USDC,
+        topics: encodeEventTopics({
+          abi: erc20Abi,
+          eventName: "Approval",
+          args: { owner: claimer, spender: MEGAPOT_JACKPOT },
+        }),
+        data: encodeAbiParameters([{ type: "uint256" }], [1_000_000n]),
+      },
+    ])
+      logs.push({
+        ...other,
+        blockHash: bHash,
+        blockNumber: `0x${input.blockNumber.toString(16)}`,
+        transactionHash: input.txHash,
+        transactionIndex: "0x0",
+        logIndex: `0x${(logIndex++).toString(16)}`,
+        removed: false,
+      });
     input.ticketIds.forEach((ticketId, i) => {
       const amt = input.winningsPerTicket[i]!;
       total += amt;
@@ -1661,7 +1703,12 @@ test(
             blockHash: rec.blockHash,
             blockNumber: rec.blockNumber,
             logIndex: 0,
-            implementation: MOSS_GUARD_IMPLEMENTATION,
+            contract: PAY_ONCE.address,
+            paid: {
+              token: tokenAddress.toLowerCase(),
+              recipient: rec.recipient.toLowerCase(),
+              amountAtomic: rec.amountAtomic,
+            },
             transfers: [
               {
                 chainId: 6343,

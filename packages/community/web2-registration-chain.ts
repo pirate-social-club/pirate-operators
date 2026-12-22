@@ -15,6 +15,7 @@ import {
   type TransactionSerializedEIP1559,
 } from "viem";
 import { canonical, hashText, insist } from "./common.ts";
+import { canonicalReceiptTransaction } from "./canonical-transaction.ts";
 import { address, ipfsUri } from "./manifest-core.ts";
 import {
   web2Binding,
@@ -207,6 +208,7 @@ export async function bindWeb2RegistrationTransaction(
 export async function observeWeb2Registration(
   client: PublicClient,
   original: OriginalWeb2DirectoryTransaction,
+  blockTag: "safe" | "latest" = "safe",
 ) {
   // Capture the saved expectation once; the binder synchronously reconstructs
   // and freezes the plan before its own first await. Never read original again.
@@ -245,10 +247,9 @@ export async function observeWeb2Registration(
       return { status: "pending" as const, original: operation };
     throw error;
   }
-  // Match the registry's safe-block convention, including its inclusive boundary.
-  // Missing/unsupported safe tags propagate refusal; never fall back to latest.
+  // Only setup opts into inclusion. A failed safe read never changes the selected tag.
   const [safe, block, code] = await Promise.all([
-    client.getBlock({ blockTag: "safe" }),
+    client.getBlock({ blockTag }),
     client.getBlock({ blockNumber: receipt.blockNumber }),
     client.getCode({ address: p.directory, blockNumber: receipt.blockNumber }),
   ]);
@@ -273,6 +274,9 @@ export async function observeWeb2Registration(
   );
   if (receipt.blockNumber > safeNumber)
     return { status: "pending" as const, original: operation };
+  await canonicalReceiptTransaction(client, {
+    hash: operation.transactionHash, receipt, head: safeNumber,
+  });
   async function finish() {
     const [originalBlock, confirmation] = await Promise.all([
       client.getBlock({ blockNumber: receipt.blockNumber }),

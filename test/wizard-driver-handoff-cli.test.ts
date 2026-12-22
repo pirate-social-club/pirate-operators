@@ -341,7 +341,8 @@ test("CLI subprocess generates all five STEP-ready.json files accepted by wizard
   // Exercise dns-ready through real runWizardDriverFlow hold.
   const dnsDir = join(root, "dns-handoff");
   mkdirSync(dnsDir, { mode: 0o700 });
-  const dnsScreens = ["Name your community", "Domains", "Add a domain", "Connect your domain", "Domains", "Connect storage"];
+  const dnsScreens = ["Name your community", "Connect storage", "Domains", "Add a domain", "Connect your domain",
+    "Domains", "Connect speech"];
   let dnsScreen = 0;
   const unexpected = async (): Promise<never> => assert.fail("unexpected operation");
   const dnsBrowser: DriverBrowserSession = {
@@ -366,13 +367,14 @@ test("CLI subprocess generates all five STEP-ready.json files accepted by wizard
         csrf: "fixture",
         view: {
           ...freshView,
-          dns: dnsScreen < 3
+          mediaStorage: { state: dnsScreen < 2 ? "empty" : "saved" },
+          dns: dnsScreen < 4
             ? null
             : {
                 ...dns,
                 selection: { hostname: "music.example", name: "Test" },
-                control: dnsScreen >= 4 ? "verified" : "pending",
-                verifiedHostname: dnsScreen >= 4 ? "music.example" : null,
+                control: dnsScreen >= 5 ? "verified" : "pending",
+                verifiedHostname: dnsScreen >= 5 ? "music.example" : null,
               },
         },
       },
@@ -380,7 +382,8 @@ test("CLI subprocess generates all five STEP-ready.json files accepted by wizard
   };
   const dnsResult = await runWizardDriverFlow({
     origin: "http://127.0.0.1:8000",
-    input: { mode: "fresh", pairingCode: "fixture", communityName: "Test", domain: "music.example", handoffDirectory: dnsDir },
+    input: { mode: "fresh", pairingCode: "fixture", communityName: "Test", domain: "music.example", handoffDirectory: dnsDir,
+      filebaseKey: "fixture-storage-key" },
     sound: false,
     promptTimeoutMs: 1000,
     stepTimeoutMs: 1000,
@@ -401,6 +404,7 @@ test("CLI subprocess generates all five STEP-ready.json files accepted by wizard
     notify: unexpected,
   });
   assert.equal(dnsResult.reason, "missing_input");
+  assert.equal(dnsScreen, dnsScreens.length - 1, "setup stops at the missing speech key");
 
   // Exercise enrollment-ready, registration-ready, delivery-ready, and health-ready end to end.
   const stages = [

@@ -71,6 +71,15 @@ export function isStaleSafeObserveError(error: unknown): boolean {
   );
 }
 
+/** A check before Connect wallet that names its own fault. It stops setup with
+ * that reason. Any other failure there means the signing window is unavailable. */
+export function stopsBeforeWallet(error: unknown): boolean {
+  const code = safeErrorCode((error as { code?: unknown } | null)?.code);
+  if (httpStatus(error) === 409)
+    return code === "unregistered_state_writer" || Boolean(code?.startsWith("web2_activation_"));
+  return httpStatus(error) === 503 && code === "web2_state_writer_check_unavailable";
+}
+
 /** Expected chain lag leaves the bounded observation's outage budget intact. */
 export function classifyObserveFailure(input: {
   key: string;
@@ -117,7 +126,7 @@ export function stoppedFailureFromError(error: unknown): StoppedFailureBase {
     ? safeErrorCode((error as { code?: unknown }).code)
     : undefined;
   const correction = fromRunner && error instanceof Error ? safeStoppedDetail(error.message) : undefined;
-  // The saved-install screen uses its existing short copy and error code.
+  // The saved-install screen uses its own short message below.
   const detail = code === "web2_installation_start_timeout" ? undefined : correction;
   return {
     kind: "stopped",
@@ -134,13 +143,21 @@ export interface StoppedStatusPresentation {
   detail?: string;
 }
 
-/** Projects stopped-screen props into terse display strings for StatusPage. */
+/** Shown when the runner's own text is missing or too long for the page. */
+const STOPPED_MESSAGES: Record<string, string> = {
+  web2_installation_start_timeout: "Your community didn’t answer in time. Wait a moment, then try again.",
+};
+
+/** Projects stopped-screen props into terse display strings for StatusPage. The
+ * page shows the detail. The code only marks the page for tests and support. */
 export function stoppedStatusPresentation(input: {
   code?: string;
   detail?: string;
 }): StoppedStatusPresentation {
   const code = safeErrorCode(input.code);
-  const detail = safeStoppedDetail(input.detail);
+  const detail =
+    safeStoppedDetail(input.detail) ??
+    (code ? (STOPPED_MESSAGES[code] ?? "This step did not complete.") : undefined);
   return {
     title: "Setup stopped",
     line: "Your progress is saved.",
@@ -163,6 +180,9 @@ export function shouldPollWeb2State(input: {
   if (input.failureKind === "stopped") return Boolean(input.savedInstallStopped);
   return Boolean(input.viewBusy && !input.failureKind);
 }
+
+/** How often the page checks whether publishing has been delivered. */
+export const PUBLISHING_DELIVERY_POLL_MS = 15_000;
 
 /** True when an approved install plan is durably saved and its apply has not
  * yet been confirmed running, so Try again can observe once and finish the

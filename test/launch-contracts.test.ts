@@ -212,6 +212,7 @@ test("changed or unsuitable reviewed files stop before any chain read", async (t
     ["launch_contract_chain_refused", (f) => { f.inputs.chainId = 1; }],
     ["launch_contract_fixture_sender", (f) => { f.inputs.sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"; }],
     ["launch_contract_template_pin", (f) => { f.inputs.runtimeTemplates.dance = f.hashes.posts; }],
+    ["launch_contract_signer_key_reference", (f) => { f.inputs.signerKey.environment = "bad-"; }],
     ["launch_contract_signer_key_reference", (f) => { f.inputs.signerKey.secretPath = "/synthetic/../other"; }],
     ["launch_contract_file_invalid", (f) => { Object.assign(f.inputs.signerKey, { secretValue: "synthetic" }); }],
     ["launch_contract_rpc_refused", (f) => { f.terms.learning.rpcUrl = "https://rpc.example/rpc?token=abc"; }],
@@ -359,6 +360,24 @@ test("a review is refused once its operation has expired, changed or been overta
   assert.equal(f.chain.sent.length, 1);
 });
 
+test("a review with a 30-day window sends 25 hours later, and still refuses a changed nonce", async (t) => {
+  const f = await setup(t);
+  f.terms.learning.approvalWindowSeconds = 2_592_000;
+  const files = await f.files(), send = await approve(f, files, "learning");
+  // The chain keeps producing blocks. Only the review is old.
+  f.chain.now += 25 * 3_600_000;
+  for (const tag of ["latest", "pending", "safe"] as const) f.chain.nonce[tag]++;
+  await assert.rejects(run(f, "send", send), refused("launch_contract_changed_since_approval"));
+  for (const tag of ["latest", "pending", "safe"] as const) f.chain.nonce[tag]--;
+  assert.equal(f.chain.sent.length, 0);
+  await run(f, "send", send);
+  assert.equal(f.chain.sent.length, 1);
+
+  const over = await setup(t);
+  over.terms.learning.approvalWindowSeconds = 2_592_001;
+  await assert.rejects(over.files().then((given) => run(over, "prepare", given.learning)));
+});
+
 test("only a current review and the pinned deployer key reach a signature", async (t) => {
   const f = await setup(t), files = await f.files(), send = await approve(f, files, "learning");
   f.chain.balance += 1n;
@@ -408,6 +427,27 @@ test("the signer signs only the reviewed unsigned hash, once", async (t) => {
   const raw = await signer.signTransaction(tx);
   assert.equal((await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized })).toLowerCase(), f.sender);
   await assert.rejects(signer.signTransaction(tx), refused("launch_contract_signer_request"));
+});
+
+test("the signer opens the reviewed Infisical site and refuses any other form before a login", async (t) => {
+  const f = await setup(t), infisicalUrl = "https://eu.infisical.com";
+  Object.assign(f.inputs, { infisicalUrl });
+  assert.equal((await run(f, "send", await approve(f, await f.files(), "learning"))).state, "sent");
+  assert.deepEqual(f.signer.requests, [{ site: infisicalUrl, ...f.inputs.signerKey }]);
+
+  const bad = ["http://eu.infisical.com", "https://user:pass@eu.infisical.com", "https://eu.infisical.com/",
+    "https://eu.infisical.com/api", "https://eu.infisical.com?x=1", "https://eu.infisical.com#x", "HTTPS://eu.infisical.com",
+    "eu.infisical.com", "", null, 1];
+  const opens = f.signer.opens, rpc = () => assert.fail("no chain read is allowed");
+  for (const [index, value] of bad.entries()) {
+    await assert.rejects(f.openStore({
+      key: f.inputs.signerKey, infisicalUrl: value as string, rpcUrl: f.terms.learning.rpcUrl, unsignedHash: f.inputs.genesisHash,
+    }), refused("launch_contract_signer_site"));
+    Object.assign(f.inputs, { infisicalUrl: value });
+    const { learning } = await f.files(`bad-${index}`);
+    await assert.rejects(run(f, "prepare", learning, { ...f.ports, rpc }), refused("launch_contract_signer_site"));
+  }
+  assert.equal(f.signer.opens, opens);
 });
 
 test("two sends started together broadcast once, also from two reviews", async (t) => {

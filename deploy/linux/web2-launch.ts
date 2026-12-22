@@ -60,9 +60,14 @@ import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
+import { READ_RETRY_DELAYS_MS } from "../../packages/community/chain.ts";
+import { CommunityError } from "../../packages/community/common.ts";
+import { readBounded } from "../../packages/community/ipfs.ts";
 import {
   approvalAcceptedAt,
   authenticateWeb2InstallEnrollment,
+  pendingWeb2Setup,
+  registrationRecordedOnInclusion,
   createStaleSafeWaitingError,
   isStaleSafeError,
   readWeb2HostAdmission,
@@ -78,7 +83,10 @@ import {
   type Web2NativeUpgrade,
 } from "../../packages/community/web2-native-business-binding.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
-import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
+import {
+  communityIpfsTransport,
+  type CommunityDeploymentProfile,
+} from "../../services/community-deployment-profile.ts";
 import { setTimeout as delay } from "node:timers/promises";
 
 export interface Web2LaunchConfiguration {
@@ -124,8 +132,26 @@ const launchErrors = new Set([
   "web2_host_admission_binding_changed", "web2_host_admission_expired",
   "web2_install_plan_revoked", "install_safe_view_unavailable",
   "web2_safe_block_stale", "web2_waiting_network_confirmation",
+  "web2_activation_transaction_pending", "web2_activation_receipt_mismatch", "install_chain_reorganized",
   "install_directory_unavailable",
   "install_authority_expired_during_read",
+  "install_current_authority_changed", "install_posts_source_changed",
+  "install_enrollment_authorization_changed", "install_enrollment_authorization_expired",
+  "install_registration_event_missing", "removed_install_registration_event",
+  "ambiguous_install_registration", "registration_not_confirmed", "controller_proof_invalid",
+  "original_install_registration_not_safe", "original_install_transaction_mismatch",
+  "original_install_transaction_unavailable", "unadmitted_install_deployment",
+  "web2_activation_transaction_mismatch", "wrong_application_chain", "public_ipfs_unavailable",
+  "directory_binding_changed", "directory_code_changed", "directory_not_confirmed",
+  "directory_chain_reorganized", "directory_checkpoint_reorganized",
+  "directory_registration_event_missing", "directory_registration_event_mismatch",
+  "directory_state_event_mismatch", "directory_verification_snapshot_mismatch",
+  "directory_safe_block_unavailable", "directory_receipt_authentication_failed",
+  "directory_receipt_status_unknown", "directory_registration_origin_or_registrar_missing",
+  "original_directory_transaction_mismatch", "registration_plan_changed",
+  "configuration_event_mismatch", "configuration_history_conflict", "configuration_history_missing",
+  "configuration_not_canonical", "invalid_directory_configuration",
+  "origin_configuration_event_missing", "origin_event_provenance_changed",
   "web2_live_feed_key_invalid", "web2_pirate_names_signing_key_invalid",
   "web2_drawing_key_conflict", "web2_drawing_key_location_refused",
   "web2_drawing_key_private_file_required", "web2_drawing_key_mismatch",
@@ -142,7 +168,7 @@ const launchErrors = new Set([
   "web2_upgrade_initialize_receipt_mismatch", "unexpected_web2_native_exit",
 ]);
 
-function launchDiagnostics() {
+export function launchDiagnostics() {
   const started = performance.now();
   return {
     phase: "preflight",
@@ -191,7 +217,10 @@ export interface Web2StaleSafeWaitOptions {
 }
 
 export function isTransientStaleSafeLaunchError(error: unknown): boolean {
-  return isStaleSafeError(error);
+  // A replaced block can briefly take a first activation off the chain. The
+  // signed record names that transaction, so wait for it like a late block.
+  return isStaleSafeError(error) ||
+    (error instanceof CommunityError && error.code === "web2_activation_transaction_pending");
 }
 
 async function defaultStaleSafeSleep(
@@ -280,6 +309,68 @@ export async function runWeb2Native(
     if (!progress.reported) progress.failure(error);
     throw error;
   }
+}
+
+/** The node or a gateway gave no answer. fetch reports a lost connection or
+ * body as TypeError and an attempt's own deadline as TimeoutError. */
+const unanswered = (error: unknown) => error instanceof TypeError ||
+  (error instanceof DOMException && error.name === "TimeoutError");
+
+/** Ask again a bounded number of times when a read got no answer. Any answer,
+ * including a revert, a refusal or wrong content, returns on first sight. */
+async function readAgain(
+  read: () => Promise<Response>,
+  sleep: typeof defaultStaleSafeSleep,
+  signal?: AbortSignal | null,
+) {
+  for (let attempt = 0; ; attempt++) {
+    const wait = READ_RETRY_DELAYS_MS[attempt];
+    try {
+      const response = await read();
+      if (wait === undefined || !(response.status === 429 || response.status >= 500))
+        return response;
+      await response.body?.cancel().catch(() => {});
+    } catch (error) {
+      if (wait === undefined || signal?.aborted || !unanswered(error)) throw error;
+    }
+    await sleep(wait, signal ?? undefined);
+  }
+}
+
+const RPC_ATTEMPT_MS = 10_000;
+const CONFIGURATION_BYTES = 65_536;
+
+/** Startup reads the chain and the configuration many times, so one lost read
+ * must not stop it. Callers still verify every answer. This client only reads. */
+export function startupReads(
+  deployment: CommunityDeploymentProfile,
+  send: typeof fetch,
+  sleep = defaultStaleSafeSleep,
+) {
+  return {
+    client: createPublicClient({
+      transport: http(deployment.rpcUrl, {
+        // viem would also repeat some JSON-RPC errors, which are answers.
+        retryCount: 0,
+        timeout: 35_000,
+        fetchFn: (input, init) => readAgain(async () => {
+          const deadline = AbortSignal.timeout(RPC_ATTEMPT_MS);
+          const response = await send(input, {
+            ...init,
+            signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
+          });
+          // Read the body here, so a connection lost halfway is also retried.
+          return response.ok ? new Response(await response.arrayBuffer(), response) : response;
+        }, sleep, init?.signal),
+      }),
+    }),
+    content: communityIpfsTransport(deployment, (request) => readAgain(async () => {
+      const response = await send(request);
+      return response.ok
+        ? new Response(await readBounded(response, CONFIGURATION_BYTES), response)
+        : response;
+    }, sleep, request.signal)),
+  };
 }
 
 async function launch(
@@ -449,9 +540,7 @@ async function launch(
     );
   };
   progress.step = "rpc-client";
-  const client = createPublicClient({
-    transport: http(deployment.rpcUrl, { retryCount: 0, fetchFn: send }),
-  });
+  const { client, content } = startupReads(deployment, send);
   const launchAbort = new AbortController();
   const waitSignal = options?.signal
     ? AbortSignal.any([launchAbort.signal, options.signal])
@@ -533,7 +622,13 @@ async function launch(
         return authenticateWeb2InstallEnrollment(
           {
             client,
-            send: communityIpfsTransport(deployment, send),
+            initialSetup: config.minimumGeneration === 1 && await pendingWeb2Setup(client, plan),
+            registrationMayMove: registrationRecordedOnInclusion(plan),
+            ...(config.minimumGeneration === 1 && plan.generation === 1 &&
+              activePrivatePractice?.configurationRevision === 2
+              ? { activationTransaction: activePrivatePractice.activationTransactionHash }
+              : {}),
+            send: content,
             now: () => BigInt(Math.floor(Date.now() / 1000)),
             maxSafeBlockAgeSeconds: BigInt(
               plan.registrationAuthority.maxSafeBlockAgeSeconds,

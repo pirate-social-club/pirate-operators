@@ -24,7 +24,7 @@ export const identityScreens = [
 ] as const;
 export type IdentityScreen = (typeof identityScreens)[number];
 
-const steps: RailStep[] = ["name", "addresses", "usernames", "storage", "speech", "telegram", "approve"];
+const steps: RailStep[] = ["name", "storage", "addresses", "usernames", "speech", "telegram", "approve"];
 
 const svg = (width: number, height: number, body: string) =>
   `data:image/svg+xml,${encodeURIComponent(
@@ -94,7 +94,7 @@ export function IdentityPreview(props: { start: IdentityScreen }) {
               setName(value);
               setEmpty(false);
             }}
-            // The real journey continues to Domains; this preview jumps to the Telegram step.
+            // The real journey continues to Storage; this preview jumps to the Telegram step.
             onContinue={() => (name().trim() ? go("telegram-bot-profile") : setEmpty(true))}
             images={{
               communityId: "harbor-lights",

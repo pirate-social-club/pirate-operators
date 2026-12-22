@@ -303,7 +303,11 @@ export async function installationAuthorityFixture() {
             kind: "registration",
             state: "consumed",
             transactionHash: chain.original.transactionHash,
-            receipt: { transactionHash: chain.original.transactionHash },
+            receipt: {
+              transactionHash: chain.original.transactionHash,
+              blockNumber: String(chain.enrolled.receipt.blockNumber),
+              blockHash: chain.enrolled.receipt.blockHash,
+            },
           },
         ],
       },

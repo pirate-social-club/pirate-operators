@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { request } from "node:https";
 import { setTimeout as delay } from "node:timers/promises";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
-import { canonical, CommunityError, exact, hashText, object } from "../../packages/community/common.ts";
+import { canonical, CommunityError, exact, hashJson, hashText, object } from "../../packages/community/common.ts";
 import { recoverTypedDataAddress, type Hex } from "viem";
 import {
   installationReadbackTypedData,
@@ -18,8 +18,9 @@ import {
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import {
-  assertSharedDirectories, authorityGuard, confirmSharedRedirect, openSharedIngressFiles,
-  redirectSites, requireSharedPortAccess, sharedRedirectFrom, verifySharedInputs, verifySharedListeners,
+  assertSharedDirectories, authorityGuard, confirmSharedRedirect, HnsRedirectFault, INGRESS_START_MS,
+  ingressPortsInUse, openSharedIngressFiles, ownsIngressListeners, redirectFaultReason, redirectSites,
+  reportRedirectDisabled, requireSharedPortAccess, sharedRedirectFrom, verifySharedListeners, withoutCapabilities,
 } from "./shared-ingress.ts";
 import {
   hash,
@@ -235,6 +236,10 @@ ${siteTls}${guard}  @private path /_operator /_operator/*
   handle @private {
     respond 404
   }
+  map {http.request.remote.host} {setup_peer} {
+    127.0.0.1 loopback
+    default external
+  }
   @compressible {
     not path /api/public/posts/*/audio
     not header Range *
@@ -249,6 +254,7 @@ ${siteTls}${guard}  @private path /_operator /_operator/*
       header_up -X-Pirate-Native-Request
       header_up -X-Pirate-Readback-Key
       header_up -X-Pirate-Private-Forwarder
+      header_up X-Pirate-Setup-Peer {setup_peer}
       transport http {
         tls_trust_pool file ${q(shared ? "/proc/self/fd/5" : p.upstreamCaFile)}
         tls_server_name ${q(p.upstreamServerName)}
@@ -269,16 +275,15 @@ export async function retainPublicIngress(
   await lease.assertHeld();
   await privateDirectory(p.dataDirectory);
   await privateDirectory(dirname(p.configurationFile));
-  if (p.hnsRedirect) {
+  // The bytes depend on the signed pins and not on the leaf, which each start
+  // checks. A leaf fault therefore never blocks this step.
+  if (p.hnsRedirect)
     await assertSharedDirectories(p.hnsRedirect, [lease.directory, dirname(p.configurationFile)]);
-    await verifySharedInputs(p);
-  } else {
-    assert(
-      (await realpath(p.upstreamCaFile)) === p.upstreamCaFile &&
-        hash(await readFile(p.upstreamCaFile)) === p.upstreamCaSha256,
-      "ingress_upstream_trust_changed",
-    );
-  }
+  assert(
+    (await realpath(p.upstreamCaFile)) === p.upstreamCaFile &&
+      hash(await readFile(p.upstreamCaFile)) === p.upstreamCaSha256,
+    "ingress_upstream_trust_changed",
+  );
   let file;
   try {
     file = await open(
@@ -326,9 +331,46 @@ export async function retainPublicIngress(
   return { configurationFile: p.configurationFile, sha256: hash(bytes) };
 }
 
+/** Web2 alone, from the same signed selection. Its configuration is a second
+ * file, named by the whole selection, so the signed one is never replaced and
+ * a later selection never meets an older copy. */
+function withoutRedirect({ hnsRedirect: _, ...web }: PublicIngress): PublicIngress {
+  const selection = hash(canonical({ ...web, hnsRedirect: _ })).slice(0, 16);
+  return { ...web, configurationFile: `${web.configurationFile}.web2-only-${selection}` };
+}
+
+/** A start that fails with the redirect never stops Web2. It is cleaned up and
+ * tried once more without the redirect. The next start tries both again. The
+ * retained record lets the host inspection show which one is running. */
+export async function startPublicIngress(
+  value: unknown,
+  lease: OperationLease,
+  assertCurrent: () => Promise<void>,
+) {
+  const p = publicIngressFrom(value);
+  try {
+    return await launchPublicIngress(p, lease, assertCurrent);
+  } catch (error) {
+    // This type also means that no child remains. Uncertain custody has its own.
+    if (!p.hnsRedirect || !(error instanceof HnsRedirectFault)) throw error;
+    await assertCurrent();
+    await lease.assertHeld();
+    const { hnsHostname } = p.hnsRedirect;
+    // An occupied port is no fault of the name, and Web2 alone needs it too.
+    const inUse = await ingressPortsInUse(p);
+    const reason = inUse ? "ingress_port_in_use" : redirectFaultReason(error);
+    if (inUse) process.stderr.write(JSON.stringify({ level: "error", event: reason, hnsHostname, reason,
+      action: "retry_without_redirect" }) + "\n");
+    await lease.record("public-ingress-redirect-disabled", { hnsHostname, reason });
+    const web = await launchPublicIngress(withoutRedirect(p), lease, assertCurrent);
+    if (!inUse) reportRedirectDisabled(hnsHostname, reason);
+    return web;
+  }
+}
+
 /** Foreground child of the actual installer/service owner. No detached daemon,
  * systemd mutation, root privilege change or automatic restart is performed. */
-export async function startPublicIngress(
+async function launchPublicIngress(
   value: unknown,
   lease: OperationLease,
   assertCurrent: () => Promise<void>,
@@ -358,9 +400,12 @@ export async function startPublicIngress(
   const shared = p.hnsRedirect ? await openSharedIngressFiles(p, renderPublicIngress(p)) : undefined;
   const files = shared?.files ?? [];
   const closeFiles = () => Promise.all(files.map(file => file.close()));
+  const [command, ...args] = shared
+    ? withoutCapabilities("/proc/self/fd/7", ["run", "--config", "/proc/self/fd/6", "--adapter", "caddyfile"])
+    : [p.executable, "run", "--config", p.configurationFile, "--adapter", "caddyfile"] as const;
   const launch = () => spawn(
-    shared ? "/proc/self/fd/7" : p.executable,
-    ["run", "--config", shared ? "/proc/self/fd/6" : p.configurationFile, "--adapter", "caddyfile"],
+    command,
+    args,
     {
       cwd: p.dataDirectory,
       env: {
@@ -378,7 +423,7 @@ export async function startPublicIngress(
     child = launch();
   } catch (error) {
     await closeFiles();
-    throw error;
+    throw shared ? new HnsRedirectFault(error) : error;
   }
   // Capture errors without an unhandled rejection while startup is journalling.
   const terminal = new Promise<IngressTerminal>((resolve) => {
@@ -426,6 +471,13 @@ export async function startPublicIngress(
     assert(killed, "ingress_terminal_unavailable_custody_retained");
     return killed;
   }
+  // A refused authority check must not start a second child.
+  let refused = false;
+  const authority = async (check: Promise<unknown>) => {
+    refused = true;
+    await check;
+    refused = false;
+  };
   try {
     try {
       await once(child, "spawn");
@@ -440,10 +492,11 @@ export async function startPublicIngress(
     assert(identity, "ingress_child_identity_unavailable_custody_retained");
     assert.equal(identity.hostStartTicks, birth.start);
     assertOwnedChild();
-    await lease.record("public-ingress-process", {
+    await authority(lease.record("public-ingress-process", {
       identity,
       configurationSha256: hash(renderPublicIngress(p)),
-    });
+      ...(p.hnsRedirect ? { hnsHostname: p.hnsRedirect.hnsHostname } : {}),
+    }));
     if (shared) {
       const exit = new AbortController();
       void terminal.then(() => exit.abort(new Error("ingress_start_failed")));
@@ -451,9 +504,22 @@ export async function startPublicIngress(
       assertOwnedChild();
       await verifySharedListeners(p, birth.pid);
       assertOwnedChild();
+    } else {
+      // A previous supervisor's ingress can still serve a valid HTTPS reply.
+      // Check the listener of this child while it starts, before reporting ready.
+      const ports = p.tls.kind === "public-acme" ? [p.httpsPort, p.httpPort] : [p.httpsPort];
+      const deadline = performance.now() + INGRESS_START_MS;
+      for (;;) {
+        assert(child.exitCode === null && child.signalCode === null, "ingress_start_failed");
+        assertOwnedChild();
+        if (await ownsIngressListeners(p, birth.pid, ports)) break;
+        assert(performance.now() < deadline, "ingress_listener_not_owned");
+        await delay(100);
+      }
+      assertOwnedChild();
     }
-    await assertCurrent();
-    await lease.assertHeld();
+    await authority(assertCurrent());
+    await authority(lease.assertHeld());
     assert(
       child.exitCode === null && child.signalCode === null,
       "ingress_start_failed",
@@ -475,6 +541,7 @@ export async function startPublicIngress(
         stop: stopOwned,
       });
     }
+    if (shared && !refused && !(error instanceof HnsRedirectFault)) throw new HnsRedirectFault(error);
     throw error;
   }
   const captured = identity;
@@ -499,6 +566,7 @@ export interface CommunityIngressInstallationProbe
   extends Web2InstallationReadbackBinding {
   enrollmentId: Hex;
   configuration: Web2CommunityConfig;
+  confirming?: boolean;
 }
 
 /** A real application response over verified upstream TLS, not a readiness flag. */
@@ -823,6 +891,37 @@ export async function waitForCommunityIngress(
   }
 }
 
+/** Longest pause for a new public address to answer after its first start. */
+export const FIRST_PUBLIC_ADDRESS_WAIT_MS = 20_000;
+
+/** On a first start the certificate can arrive just after the listener. Repeat
+ * the same strict public probe until it passes or the budget ends. The result
+ * is only a hint: the caller's own observation still decides the state. An
+ * answer from the application itself is final and is not retried. */
+export async function waitForFirstPublicAddress(
+  ingress: PublicIngress,
+  expectedCommunityId: string,
+  installation?: CommunityIngressInstallationProbe,
+  budgetMs = FIRST_PUBLIC_ADDRESS_WAIT_MS,
+): Promise<boolean> {
+  const deadline = performance.now() + budgetMs,
+    signal = AbortSignal.timeout(budgetMs);
+  for (;;) {
+    const attempt: CommunityIngressAttemptObservation = {
+      tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false,
+    };
+    try {
+      await inspectCommunityIngress(ingress, expectedCommunityId, true, signal, installation, attempt);
+      return true;
+    } catch {
+      if (attempt.httpStatus !== null && attempt.httpStatus < 500) return false;
+    }
+    const remaining = deadline - performance.now();
+    if (signal.aborted || remaining <= 0) return false;
+    await delay(Math.min(250, remaining));
+  }
+}
+
 export async function inspectCommunityIngress(
   ingress: PublicIngress,
   expectedCommunityId: string,
@@ -868,7 +967,12 @@ export async function inspectCommunityIngress(
         ca: bytes,
         method: "GET",
         path,
-        headers: { Host: new URL(ingress.origin).host },
+        headers: {
+          Host: new URL(ingress.origin).host,
+          ...(installation?.generation === 1 && installation.confirming
+            ? { "X-Pirate-Setup-Revision": hashJson(installation.configuration),
+                ...(!throughIngress ? { "X-Pirate-Setup-Peer": "loopback" } : {}) } : {}),
+        },
         timeout: requestTimeoutMs,
         signal,
       },
@@ -886,7 +990,15 @@ export async function inspectCommunityIngress(
         res.once("error", reject);
         res.once("end", () => {
           void (async () => {
-            if (res.statusCode === 503) {
+            let confirming = false;
+            if (res.statusCode === 503 && installation?.generation === 1 && installation.confirming) {
+              try {
+                const parsed = object(JSON.parse(body));
+                exact(parsed, ["error", "proof"]);
+                confirming = parsed.error === "community_registration_confirming";
+              } catch { /* Treat any other 503 as still booting. */ }
+            }
+            if (res.statusCode === 503 && !confirming) {
               if (!installation) {
                 try {
                   const parsed = JSON.parse(body) as unknown;
@@ -905,7 +1017,7 @@ export async function inspectCommunityIngress(
               }
               throw new ApplicationBootPending("application_boot_pending");
             }
-            assert(res.statusCode === 200, "application_readback_unavailable");
+            assert(confirming || res.statusCode === 200, "application_readback_unavailable");
             const actual: unknown = JSON.parse(body);
             if (!installation) {
               assert(
@@ -918,13 +1030,14 @@ export async function inspectCommunityIngress(
               return;
             }
             const row = object(actual);
-            exact(row, ["schema", "configuration", "proof"]);
-            assert(
-              row.schema === "pirate.web2-installation-readback-response/1" &&
-                canonical(row.configuration) ===
-                  canonical(installation.configuration),
-              "actual_application_community_changed",
-            );
+            if (!confirming) {
+              exact(row, ["schema", "configuration", "proof"]);
+              assert(
+                row.schema === "pirate.web2-installation-readback-response/1" &&
+                  canonical(row.configuration) === canonical(installation.configuration),
+                "actual_application_community_changed",
+              );
+            }
             const proof = parseInstallationReadbackProof(row.proof),
               { schema: _schema, signature, ...message } = proof;
             assert(
@@ -953,6 +1066,7 @@ export async function inspectCommunityIngress(
               ...installationReadbackTypedData(
                 installation.configuration,
                 message,
+                confirming,
               ),
               signature,
             });
@@ -993,7 +1107,20 @@ export async function inspectCommunityIngress(
   });
 }
 
+// Expected values come exclusively from the verified installation and activation.
+export interface ActivationReadback {
+  attachment: string;
+  draftDigest: Hex;
+  activationTransactionHash: Hex | null;
+  configurationSha256: Hex;
+  study: boolean;
+  karaoke: boolean;
+  dance: boolean;
+}
+
 export interface CommunityCapabilitiesObservation {
+  /** A signed first activation is running while public effects are still held. */
+  confirming?: true;
   upload: boolean;
   publication: boolean;
   study?: boolean;
@@ -1008,15 +1135,18 @@ export interface CommunityHealthObservation {
 }
 
 /** Read-only probe of /api/capabilities through the configured local HTTPS
- * ingress (loopback, Host/SNI/TLS validated for ingress.origin). Requires HTTP
- * 200 and strictly boolean upload/publication flags in the
- * pirate.community-capabilities/1 schema. TLS/socket errors propagate natively;
+ * ingress (loopback, Host/SNI/TLS validated for ingress.origin). Only a
+ * matching first-setup challenge may return a confirming 503. A ready
+ * response requires HTTP 200 and boolean upload and publication flags. TLS/socket errors propagate natively;
  * invalid JSON or schema mismatches throw web2_publishing_capabilities_invalid. */
 export async function inspectCommunityCapabilities(
   ingress: PublicIngress,
   signal?: AbortSignal,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
+  activation?: ActivationReadback,
 ): Promise<CommunityCapabilitiesObservation> {
+  const nonce = activation
+    ? randomBytes(32).toString("hex") : undefined;
   const bytes =
     ingress.tls.kind === "local-fixture-ca"
       ? await readFile(
@@ -1039,7 +1169,13 @@ export async function inspectCommunityCapabilities(
         ca: bytes,
         method: "GET",
         path: "/api/capabilities",
-        headers: { Host: origin.host },
+        headers: {
+          Host: origin.host,
+          ...(nonce && activation ? {
+            "X-Pirate-Setup-Attachment": activation.attachment,
+            "X-Pirate-Setup-Nonce": nonce,
+          } : {}),
+        },
         timeout: requestTimeoutMs,
         signal,
       },
@@ -1053,6 +1189,13 @@ export async function inspectCommunityCapabilities(
         res.once("error", reject);
         res.once("end", () => {
           void (async () => {
+            if (res.statusCode === 503 && nonce && activation) {
+              const proof = hashJson({ ...activation, nonce });
+              try {
+                if (canonical(JSON.parse(body)) === canonical({ error: "community_registration_confirming", proof }))
+                  return { upload: false, publication: false, confirming: true as const };
+              } catch { /* The ordinary boot-pending budget still applies. */ }
+            }
             if (res.statusCode === 502 || res.statusCode === 503)
               throw new ApplicationBootPending("application_boot_pending");
             if (res.statusCode !== 200)
@@ -1182,6 +1325,7 @@ export async function waitForPrivatePracticeCapabilities(
     karaoke: boolean;
     dance: boolean;
     danceOwnerContextExpiresAtSeconds?: number;
+    activation?: ActivationReadback;
   },
   budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
@@ -1203,14 +1347,15 @@ export async function waitForPrivatePracticeCapabilities(
         ingress,
         signal,
         Math.min(requestTimeoutMs, remainingMs),
+        expected.activation,
       );
-      const activitiesReady =
+      const activitiesReady = capabilities.confirming === true || (
         capabilities.upload === true &&
         capabilities.publication === true &&
         (!expected.study ||
           (capabilities.study === true &&
             capabilities.studyRuntime === "private-v5")) &&
-        (!expected.karaoke || capabilities.learningServiceMode === "internal");
+        (!expected.karaoke || capabilities.learningServiceMode === "internal"));
       if (activitiesReady) {
         const health = await inspectCommunityHealth(
           ingress,
@@ -1271,6 +1416,7 @@ export async function waitForPublishingCapabilities(
   assertCurrent: () => Promise<void>,
   budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
+  activation?: ActivationReadback,
 ): Promise<CommunityCapabilitiesObservation> {
   const deadlineAt = Date.now() + budgetMs;
   const signal = AbortSignal.timeout(budgetMs);
@@ -1286,8 +1432,9 @@ export async function waitForPublishingCapabilities(
         ingress,
         signal,
         Math.min(requestTimeoutMs, remainingMs),
+        activation,
       );
-      if (capabilities.upload === true && capabilities.publication === true) {
+      if (capabilities.confirming || (capabilities.upload === true && capabilities.publication === true)) {
         await assertCurrent();
         return capabilities;
       }

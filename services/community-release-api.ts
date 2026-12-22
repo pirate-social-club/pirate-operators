@@ -27,7 +27,7 @@ import {
   type StemSlot,
 } from "../packages/community/stems.ts";
 import { publicationExecutionProfile } from "../packages/community/publication-profile.ts";
-import { resumeUncertainJob } from "../packages/community/publication-store.ts";
+import { jobProgress, resumeUncertainJob } from "../packages/community/publication-store.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type {
   CommunityUploadView,
@@ -155,7 +155,7 @@ export async function communityReleaseApi(
     const id = text(decodeURIComponent(job[1]!), 128);
     insist(/^[A-Za-z0-9:_-]+$/.test(id), "invalid_job_identity", 400);
     const owned = await env.DB.prepare(
-      "SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?",
+      "SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code,j.authority_json,j.progress_json FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?",
     )
       .bind(id, session.account_id)
       .first<{
@@ -165,6 +165,8 @@ export async function communityReleaseApi(
         metadata_json:string;
         phase: string;
         error_code: string | null;
+        authority_json: string;
+        progress_json: string;
       }>();
     insist(owned, "publication_job_not_found", 404);
     if (job[2]) {
@@ -192,6 +194,7 @@ export async function communityReleaseApi(
     // Preserve the obligation for audit without advertising another wake for a terminal refusal.
     const refused=owned.phase==="failed" && owned.error_code!==null && originalRefusals.includes(owned.error_code);
     const obligation=!refused && JSON.parse(owned.metadata_json).acceptedPolicy===CATALOG_OWNER_POLICY_VERSION ? await catalogObligation(env.DB,id) : null;
+    const progress = jobProgress(owned);
     const view: CommunityJobView = {
       schema: "pirate.publication-job-view/1",
       jobId: owned.job_id,
@@ -200,6 +203,7 @@ export async function communityReleaseApi(
       phase: owned.phase,
       errorCode: owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
       ...(obligation ? {catalog:{state:obligation.state==="complete" ? "complete" as const : "pending" as const,stage:obligation.state}} : {}),
+      ...(progress ? { progress } : {}),
       resumable: owned.phase === "uncertain",
     };
     return reply(view);

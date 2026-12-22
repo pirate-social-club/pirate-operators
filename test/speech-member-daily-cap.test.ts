@@ -1,0 +1,407 @@
+// Failure cases written before the member limit existed: one member spends the
+// community's day; a refusal still costs units; releasing gives units back to
+// only one of the two counts; a retry is charged twice; a caller without an
+// authenticated member slips past; song alignment stops working; an already
+// signed policy no longer opens its ledger; the ledger names a wallet.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { build } from "esbuild";
+import { Miniflare } from "miniflare";
+import {
+  buildWeb2PrivatePracticeFromPolicy,
+  type Web2PrivatePracticePolicySelection,
+} from "../deploy/linux/web2-private-practice-release.ts";
+import { validateFeatureContinuity } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { digest } from "../packages/protocol/index.ts";
+import { parseSpeechAdmissionPolicy } from "../services/study-speech-admission.ts";
+import { reserveCommunitySpeech } from "../services/study-speech-reservation.ts";
+import { alignmentSpeech } from "../services/karaoke-auto-alignment.ts";
+import { privateStudyV5Profile } from "../services/study-v5-profile.ts";
+import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
+
+const ONE = "0x" + "a1".repeat(20),
+  TWO = "0x" + "b2".repeat(20),
+  PAYLOAD = "0x" + "c".repeat(64);
+const DAY = 86400;
+const capped = (perAccountDailyUnits: number, rest = {}) =>
+  speechRepairFixture({ perAccountDailyUnits, ...rest } as Parameters<
+    typeof speechRepairFixture
+  >[0]);
+type Fixture = ReturnType<typeof speechRepairFixture>;
+const speak = (
+  f: Fixture,
+  id: string,
+  member?: string | null,
+  channel: Parameters<typeof reserveCommunitySpeech>[1] = "website-study",
+  units = 1,
+) => reserveCommunitySpeech(f.env, channel, id, PAYLOAD, units, member);
+const charged = (f: Fixture) =>
+  Number(
+    f.db
+      .prepare(
+        "SELECT COALESCE(SUM(units),0) n FROM speech_reservations WHERE state IN ('reserved','dispatched','succeeded','unknown')",
+      )
+      .get()!.n,
+  );
+const LIMIT = /^Error: speech_member_daily_limit_reached$/;
+
+test("one member stops at their own limit on every channel while another continues", async () => {
+  const f = capped(3);
+  try {
+    await speak(f, "one-study", ONE);
+    await speak(f, "one-karaoke", ONE, "website-karaoke");
+    // The same wallet in another letter case is the same member.
+    await speak(f, "one-linked", "0x" + "A1".repeat(20), "telegram-linked");
+    for (const channel of [
+      "website-study",
+      "website-karaoke",
+      "telegram-linked",
+    ] as const)
+      await assert.rejects(speak(f, `one-more-${channel}`, ONE, channel), LIMIT);
+    await speak(f, "two-study", TWO);
+    // The refusals above took nothing from the community's day.
+    assert.equal(charged(f), 4);
+  } finally {
+    f.close();
+  }
+});
+
+test("a spent community day costs a member nothing, and the next UTC day starts both again", async () => {
+  const f = capped(3, { dailyUnits: 4, websiteStudyReservedUnits: 4, telegramTrialUnits: 0 });
+  try {
+    await speak(f, "one", ONE, "website-study", 3);
+    await speak(f, "two-1", TWO);
+    await assert.rejects(speak(f, "two-2", TWO), /speech_budget_exhausted/);
+    // A provider refusal returns the first member's units to the community.
+    // The second member still has everything except the unit they really used.
+    f.admission.resolve("one", "refused", digest("not charged"));
+    await speak(f, "two-3", TWO, "website-study", 2);
+    await assert.rejects(speak(f, "two-4", TWO), LIMIT);
+
+    f.advance(DAY - (f.store.now() % DAY) - 1);
+    await assert.rejects(speak(f, "two-before-midnight", TWO), LIMIT);
+    f.advance(1);
+    await speak(f, "two-after-midnight", TWO, "website-study", 3);
+  } finally {
+    f.close();
+  }
+});
+
+test("a retry is charged once, and unused reservations return to both the member and the community", async () => {
+  const f = capped(2, { dailyUnits: 2, websiteStudyReservedUnits: 2, telegramTrialUnits: 0 });
+  try {
+    // What reached the ledger is what a lost acknowledgement would resend.
+    await speak(f, "first", ONE, "website-study", 2);
+    const { schema, day, expiresAt, state, evidenceDigest, ...sent } =
+      f.admission.get("first")!;
+    assert.equal(f.admission.reserve(sent).state, "dispatched");
+    assert.equal(charged(f), 2);
+    assert.throws(
+      () => f.admission.reserve({ ...sent, memberDigest: digest("someone else") }),
+      /speech_admission_request_changed/,
+    );
+    // Work whose outcome is unknown stays charged to both.
+    f.admission.resolve("first", "unknown", digest("lost"));
+    f.advance(120);
+    await assert.rejects(speak(f, "blocked", ONE));
+    assert.equal(charged(f), 2);
+    f.admission.resolve("first", "refused", digest("refused"));
+
+    // Reserved but never sent: released once its minute is over.
+    f.admission.reserve({ ...sent, requestId: "abandoned" });
+    await assert.rejects(speak(f, "still-held", ONE));
+    f.advance(60);
+    await speak(f, "after-release", ONE, "website-study", 2);
+    assert.equal(charged(f), 2);
+    assert.equal(f.admission.get("abandoned")?.state, "cancelled");
+  } finally {
+    f.close();
+  }
+});
+
+test("with a member limit, a learner channel without an authenticated member is refused", async () => {
+  const f = capped(3);
+  try {
+    const refused = /speech_member_identity_required/;
+    for (const channel of [
+      "website-study",
+      "website-karaoke",
+      "telegram-linked",
+    ] as const)
+      for (const member of [undefined, "", "0x" + "0".repeat(40), "a-name"])
+        await assert.rejects(speak(f, `${channel}-x`, member, channel), refused);
+    // Only the community's own Karaoke work may say it has no member.
+    for (const channel of ["website-study", "telegram-linked"] as const)
+      await assert.rejects(speak(f, `${channel}-null`, null, channel), refused);
+    assert.equal(charged(f), 0);
+
+    // Alignment and Telegram guests have no member and keep their own limits.
+    const alignment = alignmentSpeech(
+      { ...f.env, KARAOKE_SERVICE_MODE: "internal" },
+      "alignment:song",
+      digest("song"),
+    );
+    for (let i = 0; i < 2; i++) await speak(f, `guest-${i}`, undefined, "telegram-trial");
+    await assert.rejects(
+      speak(f, "guest-3", undefined, "telegram-trial"),
+      /speech_trial_budget_exhausted/,
+    );
+    await alignment.beforeSend!();
+    await alignment.settle("complete");
+    assert.equal(f.admission.get("alignment:song")?.state, "succeeded");
+  } finally {
+    f.close();
+  }
+});
+
+test("the ledger holds a community-scoped digest and never the wallet", async () => {
+  const f = capped(3),
+    other = capped(3, { communityId: "0x" + "d".repeat(64) });
+  try {
+    await speak(f, "one", ONE);
+    await speak(other, "one", ONE);
+    const dump = (x: Fixture) =>
+      JSON.stringify(
+        x.db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+          .all()
+          .map((t) => x.db.prepare(`SELECT * FROM "${t.name}"`).all()),
+      ).toLowerCase();
+    assert.doesNotMatch(dump(f), /a1a1a1a1/);
+    const digests = [f, other].map(
+      (x) => x.admission.get("one")!.memberDigest as string,
+    );
+    for (const value of digests) assert.match(value, /^0x[0-9a-f]{64}$/);
+    assert.notEqual(digests[0], digests[1]);
+    assert(dump(f).includes(digests[0]!));
+  } finally {
+    f.close();
+    other.close();
+  }
+});
+
+test("a policy signed before member limits keeps its digest, its ledger and its behavior", async () => {
+  const f = speechRepairFixture();
+  try {
+    // The digest the previous release stored for this exact policy.
+    assert.equal(
+      f.db.prepare("SELECT policy FROM speech_admission_scope").get()!.policy,
+      "0xccd0a018b96a0b80d4975b818b9de0b9ed5ef390b847a1404fd1552704a9897c",
+    );
+    // A row as the previous release wrote it, retried after the upgrade.
+    const old = {
+      communityId: f.policy.communityId,
+      keyGeneration: f.policy.keyGeneration,
+      channel: "website-study" as const,
+      requestId: "before-upgrade",
+      payloadDigest: PAYLOAD,
+      units: 1,
+    };
+    const day = Math.floor(f.store.now() / DAY);
+    f.db
+      .prepare("INSERT INTO speech_reservations VALUES(?,?,?,?,?,?,?)")
+      .run(
+        old.requestId, day, old.channel, 1, "reserved", f.store.now() * 1000 + 60000,
+        JSON.stringify({
+          ...old, schema: "pirate.speech-admission/1", day,
+          expiresAt: f.store.now() * 1000 + 60000, state: "reserved", evidenceDigest: null,
+        }),
+      );
+    await speak(f, old.requestId, ONE);
+    assert.equal(f.admission.get(old.requestId)?.state, "dispatched");
+    // No limit was signed, so one member may still use the whole day, no
+    // identity is needed and none is recorded.
+    await speak(f, "rest", ONE, "website-study", 8);
+    await speak(f, "unnamed");
+    assert.equal(Object.hasOwn(f.admission.get("rest")!, "memberDigest"), false);
+    await assert.rejects(speak(f, "over", ONE), /speech_budget_exhausted/);
+  } finally {
+    f.close();
+  }
+});
+
+const address = (digit: string) => ("0x" + digit.repeat(40)) as `0x${string}`,
+  communityId = "0x" + "e".repeat(64);
+/** The practice part of a signed host policy, with or without a limit. */
+const practice = (limit?: unknown): Web2PrivatePracticePolicySelection => ({
+  schema: "pirate.web2-private-practice-policy/1",
+  learning: {
+    study: true, karaoke: true, contract: address("4"), releaseHash: "0x" + "2".repeat(64),
+    speechAdmission: {
+      keyGeneration: "gen-1", dailyUnits: 50, websiteStudyReservedUnits: 10, telegramTrialUnits: 0,
+      ...(limit === undefined ? {} : { perAccountDailyUnits: limit as number }),
+    },
+    speechBudget: { service: "operator", className: "SpeechBudget" },
+    karaokeOperator: {
+      service: "operator", stateRoot: "/srv/operator", address: address("5"), issuerAddress: address("6"),
+      communityAddress: address("7"), paymentChainId: 6343, signatureChainId: 6343, paymentToken: address("8"),
+      rpcUrl: "https://rpc.example", signerKeyFile: "/srv/signer.key", operatorKeyFile: "/srv/operator.key",
+      quoteValidFrom: 1_700_000_000, quoteValidUntil: 2_000_000_000,
+    },
+  },
+});
+/** What each service is given when the host runs that policy. */
+function release(selection: Web2PrivatePracticePolicySelection) {
+  const built = buildWeb2PrivatePracticeFromPolicy(
+      {
+        schema: "pirate.community-deployment/2",
+        origin: "https://community.example",
+        directoryProfile: { communityId, installationId: "0x" + "1".repeat(64) },
+      } as never,
+      "f".repeat(64),
+      selection,
+    ),
+    operator = built.actors.find((actor) => actor.service === "operator")!;
+  return [built.applicationBindings, operator.bindings].map((bindings) => {
+    const text = (name: string) => bindings.find((row) => row.name === name)!.text!;
+    return { config: text("SPEECH_ADMISSION_CONFIG"), profile: text("STUDY_PRIVATE_V5_PROFILE") };
+  });
+}
+
+test("a signed host policy carries the limit to both services, and unusable limits are refused", () => {
+  for (const limit of [undefined, 1, 50])
+    for (const { config, profile } of release(practice(limit))) {
+      assert.equal(parseSpeechAdmissionPolicy(config).perAccountDailyUnits, limit);
+      assert.equal(
+        privateStudyV5Profile(
+          {
+            SPEECH_ADMISSION_CONFIG: config,
+            STUDY_PRIVATE_V5_PROFILE: profile,
+            SPEECH_BUDGET: {} as never,
+          },
+          communityId,
+        ).speechPolicyHash,
+        digest(JSON.parse(config)),
+      );
+    }
+  for (const limit of [0, -1, 1.5, 51, "3", null])
+    assert.throws(() => release(practice(limit)), /web2_learning_profile_invalid/);
+});
+
+/** The real budget object on disk, restartable under another configuration. */
+async function budgetObject(config: string) {
+  const source = await build({
+    stdin: {
+      contents: `import {SpeechBudget} from './services/speech-budget.ts';
+        import {reserveCommunitySpeech} from './services/study-speech-reservation.ts';
+        export {SpeechBudget};
+        export default {async fetch(request, env) {
+          const {id, member}=await request.json();
+          try {await reserveCommunitySpeech(env,'website-study',id,${JSON.stringify(PAYLOAD)},1,member); return new Response('sent');}
+          catch(error) {return new Response(error.message,{status:409});}
+        }};`,
+      resolveDir: process.cwd(),
+      sourcefile: "speech-member-cap-fixture.ts",
+    },
+    bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
+    external: ["cloudflare:workers"], logLevel: "silent",
+  });
+  const dir = await mkdtemp(join(tmpdir(), "speech-member-cap-"));
+  const make = (text: string) =>
+    new Miniflare({
+      modules: true,
+      script: source.outputFiles[0]!.text,
+      compatibilityDate: "2026-08-06",
+      bindings: { SPEECH_DAILY_LIMIT: "0", SPEECH_ADMISSION_CONFIG: text },
+      durableObjects: { SPEECH_BUDGET: { className: "SpeechBudget", useSQLite: true } },
+      durableObjectsPersist: dir,
+    });
+  let runtime = make(config);
+  return {
+    async send(id: string, member: string) {
+      const response = await runtime.dispatchFetch("https://fixture.example/", {
+        method: "POST",
+        body: JSON.stringify({ id, member }),
+      });
+      return response.text();
+    },
+    async restart(next: string) {
+      await runtime.dispose();
+      runtime = make(next);
+    },
+    async close() {
+      await runtime.dispose();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test(
+  "an installation signed without a limit upgrades and keeps working; the upgrade cannot add, change or drop one",
+  { timeout: 30000 },
+  async () => {
+    // Policies carry the practice directly or as a template; both upgrade.
+    const upgrade = (from: unknown, to: unknown) => {
+      for (const key of ["privatePractice", "privatePracticeTemplate"])
+        validateFeatureContinuity(
+          { [key]: practice(from) } as never,
+          { [key]: practice(to) } as never,
+        );
+    };
+    upgrade(undefined, undefined);
+    upgrade(5, 5);
+    for (const [from, to] of [[undefined, 5], [5, 6], [5, undefined]]) {
+      assert.throws(
+        () => validateFeatureContinuity(
+          { privatePractice: practice(from) } as never,
+          { privatePractice: practice(to) } as never,
+        ),
+        /web2_upgrade_study_profile_changed/,
+      );
+      assert.throws(
+        () => validateFeatureContinuity(
+          { privatePracticeTemplate: practice(from) } as never,
+          { privatePracticeTemplate: practice(to) } as never,
+        ),
+        /web2_upgrade_private_practice_template_changed/,
+      );
+    }
+
+    // The configuration the previous release gave its operator for this policy.
+    const before = JSON.stringify({
+      keyGeneration: "gen-1", dailyUnits: 50, websiteStudyReservedUnits: 10,
+      telegramTrialUnits: 0, communityId,
+    });
+    const after = release(practice());
+    for (const service of after) assert.equal(service.config, before);
+
+    const budget = await budgetObject(before);
+    try {
+      for (let i = 0; i < 6; i++) assert.equal(await budget.send(`before-${i}`, ONE), "sent");
+      await budget.restart(after[1]!.config);
+      // Work from before the upgrade is remembered, so it is never sent twice.
+      assert.equal(await budget.send("before-0", ONE), "speech_dispatch_already_claimed");
+      for (let i = 0; i < 6; i++) assert.equal(await budget.send(`after-${i}`, ONE), "sent");
+    } finally {
+      await budget.close();
+    }
+  },
+);
+
+test(
+  "a fresh policy with a limit holds each member to it under simultaneous requests and after a restart",
+  { timeout: 30000 },
+  async () => {
+    const config = release(practice(5))[1]!.config,
+      budget = await budgetObject(config);
+    try {
+      const both = await Promise.all(
+        [ONE, TWO].flatMap((member, m) =>
+          Array.from({ length: 12 }, async (_, i) => ({ m, answer: await budget.send(`m${m}-${i}`, member) })),
+        ),
+      );
+      for (const m of [0, 1]) {
+        const answers = both.filter((row) => row.m === m).map((row) => row.answer);
+        assert.equal(answers.filter((answer) => answer === "sent").length, 5);
+        assert.equal(answers.filter((answer) => answer === "speech_member_daily_limit_reached").length, 7);
+      }
+      await budget.restart(config);
+      assert.equal(await budget.send("after-restart", ONE), "speech_member_daily_limit_reached");
+    } finally {
+      await budget.close();
+    }
+  },
+);

@@ -3,6 +3,7 @@ import { createPublicClient, http, sha256 } from "viem";
 import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts";
 import { bytes32, canonical, exact, hashText, insist, object, text } from "../packages/community/common.ts";
 import { parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
+import { infisicalTarget, type InfisicalTarget } from "../packages/community/infisical-target.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
 import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
 import { changeRegistrar, checkStoredService, managedCustody, registrarBinding } from "./enrollment-origin-alchemy.ts";
@@ -23,8 +24,10 @@ export async function originProviderCustodyAndToken(
   ports?: RunnerCloudflareTokenPorts & {
     openCustody?: typeof managedCustody;
   },
+  infisical: InfisicalTarget = infisicalTarget(),
 ) {
-  const custody = await (ports?.openCustody ?? managedCustody)(projectId, clean);
+  // The runner token below is read through this same custody.
+  const custody = await (ports?.openCustody ?? managedCustody)(projectId, clean, infisical);
   const access = await runnerCloudflareToken(
     { projectId, accountId, env: clean, custody },
     ports,
@@ -63,9 +66,20 @@ export function enrollmentBindingState(value: unknown, scope: {
   return armed;
 }
 
+/** The reviewed target. The site and environment are part of the review digest
+ * when the request names them. An absent one stays absent, so earlier digests hold. */
+export function originTarget<T extends object>(fields: T, source: Record<string, unknown>, infisical: InfisicalTarget) {
+  return { ...fields,
+    ...(source.infisicalUrl === undefined ? {} : { infisicalUrl: infisical.siteUrl }),
+    ...(source.infisicalEnvironment === undefined ? {} : { infisicalEnvironment: infisical.environment }) };
+}
+
 export async function originProvider(directory: string, input: unknown, rebuild: boolean): Promise<OriginPorts> {
   const source = object(input);
-  exact(source, ["accountId", "workerId", "databaseId", "projectId", "registrarReference", "packageDigest"]);
+  // Optional. An absent field selects the default site or environment.
+  const place = ["infisicalUrl", "infisicalEnvironment"].filter(key => key in source);
+  exact(source, ["accountId", "workerId", "databaseId", "projectId", "registrarReference", "packageDigest", ...place]);
+  const infisical = infisicalTarget(source.infisicalUrl, source.infisicalEnvironment);
   const accountId = identifier(source.accountId, account), workerId = identifier(source.workerId, account);
   const databaseId = identifier(source.databaseId, uuid), projectId = identifier(source.projectId, uuid);
   const registrarReference = identifier(source.registrarReference, /^[A-Z][A-Z0-9_]{1,95}(?![\s\S])/);
@@ -76,12 +90,15 @@ export async function originProvider(directory: string, input: unknown, rebuild:
   insist(policy.deployment.chainId === 6343 && new URL(configuration.rpcUrl).protocol === "https:" &&
     new URL(policy.serviceOrigin).hostname.startsWith(prefix + ".") &&
     new URL(policy.serviceOrigin).hostname.endsWith(".workers.dev"), "stock_testnet_service_required");
-  const target = { accountId, workerId, databaseId, projectId, registrarReference, prefix, packageDigest };
+  const target = originTarget({ accountId, workerId, databaseId, projectId, registrarReference, prefix, packageDigest },
+    source, infisical);
   const clean = operatorEnvironment(process.env);
   const { custody, access } = await originProviderCustodyAndToken(
     projectId,
     accountId,
     clean,
+    undefined,
+    infisical,
   );
   async function api(path: string, query?: { sql: string; params: string[] }) {
     const response = await fetch("https://api.cloudflare.com/client/v4/accounts/" + accountId + path, {

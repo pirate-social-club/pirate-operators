@@ -6,6 +6,7 @@ import { hash, rawDigest } from "../deploy/linux/backend-state.ts";
 import { readPrivateText } from "../deploy/linux/installed-records.ts";
 import { amount, bytes32, CommunityError, exact, insist, integer, object, text } from "../packages/community/common.ts";
 import { danceCapturePolicyRuntime, danceVerdictsAbi, danceVerdictsBuild } from "../packages/dance-chain/v2/abi.ts";
+import { infisicalEnvironment, infisicalTarget } from "../packages/community/infisical-target.ts";
 import { learningResultsV5Abi, learningResultsV5Build } from "../packages/protocol/generated/learning-results-v5.ts";
 import type { SecretLocator } from "./launch-deploy.ts";
 import {
@@ -26,6 +27,8 @@ export interface LaunchContractInputs {
   saltVersion: number;
   sender: Address;
   signerKey: SecretLocator;
+  /** The Infisical site that holds the signer key. Omitted means the default site. */
+  infisicalUrl?: string;
   stateDirectory: string;
   directory: PinnedContract;
   posts: PinnedContract;
@@ -34,6 +37,8 @@ export interface LaunchContractInputs {
 }
 /** Reviewed separately for each step, so Dance can take fresh values. */
 export interface LaunchTerms {
+  /** Only zero-value setup operations may use inclusion. Bound by the reviewed terms digest. */
+  confirmation?: "included";
   schema: "pirate.launch-contract-terms/1";
   step: LaunchStep;
   rpcUrl: string;
@@ -99,18 +104,20 @@ function address(value: unknown): Address {
   insist(typeof value === "string" && /^0x[0-9a-f]{40}$/.test(value) && BigInt(value) > 0n, "launch_contract_address");
   return value as Address;
 }
-async function reviewed<T>(path: string, sha256: string, check: (value: Record<string, unknown>) => T): Promise<T> {
+async function reviewed<T>(path: string, sha256: string, check: (value: Record<string, unknown>) => T | Promise<T>): Promise<T> {
   insist(isAbsolute(path) && rawDigest(sha256), "launch_contract_usage");
   const body = await fixed("launch_contract_file_unreadable", () => readPrivateText(path));
   insist(hash(body) === sha256, "launch_contract_file_digest");
   return fixed("launch_contract_file_invalid", () => check(object(JSON.parse(body))));
 }
 
-export const readInputs = (path: string, sha256: string) => reviewed(path, sha256, (value) => {
+export const readInputs = (path: string, sha256: string) => reviewed(path, sha256, async (value) => {
   exact(value, [
     "schema", "chainId", "sourceCommit", "runtimeTemplates", "genesisHash", "communityId", "saltVersion", "sender",
     "signerKey", "stateDirectory", "directory", "posts", "capturePolicy", "feeOracle",
+    ...("infisicalUrl" in value ? ["infisicalUrl"] : []),
   ]);
+  await fixed("launch_contract_signer_site", () => infisicalTarget(value.infisicalUrl));
   insist(value.schema === "pirate.launch-contract-inputs/2", "launch_contract_inputs_schema");
   insist(value.chainId === MEGAETH_TESTNET_CHAIN_ID, "launch_contract_chain_refused");
   insist(/^[0-9a-f]{40}$/.test(text(value.sourceCommit)), "launch_contract_source_commit");
@@ -126,10 +133,10 @@ export const readInputs = (path: string, sha256: string) => reviewed(path, sha25
   insist(!FIXTURE_SENDERS.has(address(value.sender)), "launch_contract_fixture_sender");
   const key = object(value.signerKey);
   exact(key, ["projectId", "environment", "secretPath", "secretName"]);
+  await fixed("launch_contract_signer_key_reference", () => infisicalEnvironment(key.environment));
   // The same forms that the stock deploy launcher accepts.
   insist(
     /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(text(key.projectId)) &&
-      /^[a-z0-9][a-z0-9-]{0,63}$/.test(text(key.environment)) &&
       /^(?:\/[A-Za-z0-9_-]{1,128}){1,16}$/.test(text(key.secretPath)) && /^[A-Z][A-Z0-9_]{0,127}$/.test(text(key.secretName)),
     "launch_contract_signer_key_reference",
   );
@@ -161,6 +168,7 @@ export const requiredBalanceWei = (terms: LaunchTerms) => stepMaximumWei(terms) 
 
 export const readTerms = (path: string, sha256: string, step: LaunchStep) => reviewed(path, sha256, (value) => {
   exact(value, [
+    ...(value.confirmation === "included" ? ["confirmation"] : []),
     "schema", "step", "rpcUrl", "maxSafeAgeSeconds", "approvalWindowSeconds", "walletBalanceCapWei", "gas",
     "maxFeePerGasWei", "maxPriorityFeePerGasWei", "dataFeeReserveWei", "danceReserveWei", "reviewedTopUpWei",
   ]);
@@ -174,7 +182,9 @@ export const readTerms = (path: string, sha256: string, step: LaunchStep) => rev
     "launch_contract_rpc_refused",
   );
   integer(value.maxSafeAgeSeconds, 1, 900);
-  integer(value.approvalWindowSeconds, 60, 900);
+  // How long the review of these terms holds. The nonce, balances and safe
+  // block are still read again before the step is sent.
+  integer(value.approvalWindowSeconds, 60, 2_592_000);
   insist(
     amount(value.gas) > 0n && amount(value.maxFeePerGasWei) > 0n && amount(value.dataFeeReserveWei) > 0n &&
       amount(value.maxPriorityFeePerGasWei) <= amount(value.maxFeePerGasWei),
@@ -182,6 +192,9 @@ export const readTerms = (path: string, sha256: string, step: LaunchStep) => rev
   );
   const reserve = amount(value.danceReserveWei), topUp = amount(value.reviewedTopUpWei);
   insist(step === "learning" ? reserve > 0n && topUp === 0n : reserve === 0n, "launch_contract_terms_reserve");
+  insist(!value.confirmation || topUp === 0n, "launch_contract_terms_reserve");
+  // The stock result carries canonical Dance source and no provisional state.
+  insist(step !== "dance" || !value.confirmation, "launch_contract_dance_requires_safe");
   const terms = value as unknown as LaunchTerms;
   insist(requiredBalanceWei(terms) <= amount(value.walletBalanceCapWei), "launch_contract_budget_exceeds_cap");
   return terms;

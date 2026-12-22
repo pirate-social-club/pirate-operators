@@ -574,7 +574,7 @@ test("production paired wizard drives consumed registration through managed atta
           schema: "pirate.linux-web2-install-plan/1", planId: scripted.planId,
           installationId: installed.installationId, generation: 1, durableScope, draft,
           releaseArtifactDigest: artifactDigest, releaseSourceDigest: sourceDigest,
-          targetDigest, hostFingerprint, enrollment: await authenticateWeb2InstallEnrollment(authority, draft),
+          targetDigest, hostFingerprint, enrollment: await authenticateWeb2InstallEnrollment({ ...authority, initialSetup: true }, draft),
           registrationAuthority: {
             registrar: authority.registrar, registrarRevision: String(authority.registrarRevision),
             maxSafeBlockAgeSeconds: String(authority.maxSafeBlockAgeSeconds),
@@ -641,6 +641,9 @@ test("production paired wizard drives consumed registration through managed atta
   assert.equal(saved.mediaStorage?.state, "saved");
   const savedSpeech = await f.send("speech-save", { requestId: randomBytes(16).toString("hex"), apiKey: "sk_fixture_speech_ok", baseGeneration: null });
   assert.equal(savedSpeech.speechCredential?.state, "saved");
+  const beforeAuthorization = await services.chain.rpc("evm_snapshot");
+  const baseHeight = BigInt(await services.chain.rpc("eth_blockNumber") as Hex);
+  await services.chain.rpc("anvil_mine", ["0x1", "0x0"]);
   view = await f.prepare();
   assert.equal(view.phase, "prepared");
   view = await f.send("authorize", { signature: await f.sign(view.challenge) });
@@ -653,6 +656,25 @@ test("production paired wizard drives consumed registration through managed atta
   const registrationOperation = view.enrollment?.operations.find(
     (operation) => operation.kind === "registration" && operation.state === "consumed");
   assert(registrationOperation?.transactionHash);
+  // The retained plan was signed before the registrar sent its transaction.
+  // Its block alone cannot settle a later registration.
+  const approval = verifyRecord(
+    await readPrivateJSON<SignedRecord<Web2InstallPlan>>(installPlanFile), installed.trust,
+  ).enrollment;
+  assert(approval.schema === "pirate.linux-web2-installation-authorization/1" && "includedBlock" in approval);
+  const registrationReceipt = await services.chain.client.getTransactionReceipt({
+    hash: registrationOperation.transactionHash as Hex,
+  });
+  const beforeRegistration = registrationReceipt.blockNumber - 1n;
+  assert(beforeRegistration >= BigInt(approval.includedBlock));
+  await services.chain.holdSafe(beforeRegistration);
+  try {
+    await f.restart();
+    assert.equal(factory?.binding.chain.initialSetup, true,
+      "the authorization block cannot settle a later registration");
+  } finally {
+    services.chain.releaseSafe();
+  }
   assert(factory?.binding.publishing);
   const grants = factory.binding.publishing.grants;
   const requestsBeforeRefusal = grantRequests;
@@ -724,6 +746,14 @@ test("production paired wizard drives consumed registration through managed atta
       "--seal-digest", sealDigest], { env: { PATH: "/usr/bin:/bin", TMPDIR: tmpdir() }, timeout: 30_000 })).stdout);
   await assert.rejects(deliver(), /install_destination_conflict/);
   await unlink(installed.installedInputsFile);
+  // The page learns only whether the delivery is ready. A packet that cannot be
+  // authenticated stays waiting, and no state read admits one.
+  const deliveryShown = async () => (await f.state()).publishingDelivery;
+  assert.equal(await deliveryShown(), "waiting");
+  const request = installed.installedInputsFile + ".attended-request";
+  await writeFile(request, "{}\n", { flag: "wx", mode: 0o600 });
+  assert.equal(await deliveryShown(), "waiting");
+  await unlink(request);
   await assert.rejects(deliver("stage-attended", hashText("unreviewed")), /install_receiver_changed/);
   await assert.rejects(grants.prepare(derived.scope), /managed_inputs_unavailable/);
   const stages = await Promise.allSettled([deliver(), deliver()]);
@@ -731,6 +761,7 @@ test("production paired wizard drives consumed registration through managed atta
   const staged = await deliver();
   assert.equal(staged.sealDigest, sealDigest);
   assert.equal(staged.admitted, false);
+  assert.equal(await deliveryShown(), "ready");
   await assert.rejects(deliver("read-attended"), /install_receipt_unavailable/);
   await assert.rejects(checkRole(), /key_channel_incomplete/);
   await assert.rejects(lstat(installed.installedInputsFile), { code: "ENOENT" });
@@ -819,6 +850,25 @@ test("production paired wizard drives consumed registration through managed atta
   assert.equal(original.managedProfileGeneration, 1);
   const plan = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(installPlanFile);
   const finalPlan = verifyRecord(plan, installed.trust);
+  // The generation-one plan still records inclusion after registration settles.
+  // A live attachment must recheck the safe chain even in that original process.
+  assert("includedBlock" in finalPlan.enrollment);
+  const registeredAttachment = factory.communityStorage?.registeredAttachment;
+  assert(registeredAttachment);
+  assert.equal((await registeredAttachment()).digest, original.attachmentDigest);
+  const settledGrants = grantRequests;
+  await services.chain.holdSafe(0n);
+  try {
+    await assert.rejects(registeredAttachment(), /original_install_registration_not_safe/);
+    assert.equal(grantRequests, settledGrants);
+  } finally {
+    services.chain.releaseSafe();
+  }
+  const tagsBeforeRead = services.chain.blockTags.length;
+  assert.equal((await registeredAttachment()).digest, original.attachmentDigest);
+  const tags = services.chain.blockTags.slice(tagsBeforeRead);
+  assert(tags.includes("safe"));
+  assert(!tags.includes("latest"));
   const nativeOriginal = canonical({
     schema: "pirate.web2-native-application-original/1", trust: installed.trust,
     durableScope: finalPlan.durableScope, record: plan,
@@ -937,11 +987,68 @@ test("production paired wizard drives consumed registration through managed atta
   const issuerPath = join(dirname(installed.keyAgentSocket), "host-issuer");
   await rename(issuerPath, issuerPath + ".held");
   await f.restart();
+  assert.equal(factory.binding.chain.initialSetup, false, "a settled generation-one restart must use safe authority");
+  const restartedTags = services.chain.blockTags.length;
   view = await f.send("publishing-reconcile", {});
+  const replayTags = services.chain.blockTags.slice(restartedTags);
+  assert(replayTags.includes("safe") && !replayTags.includes("latest"));
   assert.equal(view.publishing?.attached, true);
   assert.deepEqual(await readPrivateJSON(activationFile), updated);
   assert.equal(f.broadcasts(), 1);
 
+  // A first plan signed on inclusion keeps the block it saw. If the network
+  // then included the same registration elsewhere, attachment still recovers.
+  // Evidence recorded at safe is final.
+  const keptJournal = await readFile(f.journal, "utf8"), keptPlan = await readFile(installPlanFile, "utf8");
+  const activationFor = (draft: typeof registeredDraft) => installed.provisionSigner({ ...verifyRecord(updated, installed.trust), draftDigest: hashJson(draft) });
+  let recordedActivation = updated;
+  async function useRecordedBlock(initialSetup: boolean) {
+    const blockHash = hashText("a block the network replaced");
+    const recorded = linuxWeb2DraftFrom({ ...registeredDraft, enrollment: { ...registeredDraft.enrollment,
+      operations: registeredDraft.enrollment.operations.map(op => op.kind === "registration"
+        ? { ...op, receipt: { ...(op.receipt as object), blockHash } } : op) } });
+    const body = { ...finalPlan, draft: recorded, enrollment: {
+      ...await authenticateWeb2InstallEnrollment({ ...authority, initialSetup }, registeredDraft),
+      registrationBlockHash: blockHash } } as Web2InstallPlan;
+    // Model a separate register-first install. Its signed activation must
+    // commit to the exact same original draft as its signed install plan.
+    recordedActivation = activationFor(recorded);
+    await writeFile(activationFile, canonical(recordedActivation), { mode: 0o600 });
+    const planDigest = canonicalDigest(body), journal = JSON.parse(keptJournal) as Journal;
+    await writeFile(installPlanFile, canonical(installed.provisionSigner(body)), { mode: 0o600 });
+    await writeFile(f.journal, canonical({ ...journal, installDraft: recorded, enrollment: recorded.enrollment,
+      installPlan: { ...journal.installPlan!, planDigest,
+        summary: { ...journal.installPlan!.summary, registrationTransaction: expectedHash } },
+      observation: { ...journal.observation, planDigest } }));
+  }
+  await f.restart(() => useRecordedBlock(true));
+  assert.equal((await factory.communityStorage!.registeredAttachment!()).digest, original.attachmentDigest);
+  assert.equal((await f.send("publishing-reconcile", {})).publishing?.attached, true);
+  assert.deepEqual(await readPrivateJSON(activationFile), recordedActivation);
+  await f.restart(() => useRecordedBlock(false));
+  await assert.rejects(factory.communityStorage!.registeredAttachment!(), /install_chain_reorganized/);
+  await assert.rejects(f.send("publishing-reconcile", {}), /install_chain_reorganized/);
+  assert.equal(f.broadcasts(), 1);
+  await writeFile(activationFile, canonical(updated), { mode: 0o600 });
+  await writeFile(installPlanFile, keptPlan, { mode: 0o600 });
+  await writeFile(f.journal, keptJournal);
+
+  // Replace the authorization block in the local chain. Even after a
+  // successful settled restart the old approval may never be replayed.
+  const retainedHeight = BigInt(approval.includedBlock);
+  assert(retainedHeight > baseHeight);
+  const grantsBeforeReorg = grantRequests;
+  await assert.rejects(f.restart(async () => {
+    assert.equal(await services.chain.rpc("evm_revert", [beforeAuthorization]), true);
+    await services.chain.rpc("anvil_setBalance", [finalPlan.draft.configuration.publisher, "0x42"]);
+    await services.chain.rpc("anvil_mine", ["0x" + (retainedHeight - baseHeight + 64n).toString(16), "0x0"]);
+    const replaced = await services.chain.client.getBlock({ blockNumber: retainedHeight });
+    assert.equal(replaced.number, retainedHeight);
+    assert.notEqual(replaced.hash, approval.includedBlockHash);
+  }), /install_chain_reorganized/);
+  assert.equal(grantRequests, grantsBeforeReorg);
+  assert.equal(f.broadcasts(), 1);
+  assert.deepEqual(await readPrivateJSON(installPlanFile), plan);
   const report = join(evidence, "paired-positive.json");
   await writeFile(report, JSON.stringify({
     scope: "Production paired wizard through consumed registration, managed grant attach and activation",

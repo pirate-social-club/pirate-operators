@@ -76,7 +76,7 @@ The private mode-`0600` config JSON specifies: `schema`, `installationId`, `issu
 
 For Quicknet, the publisher in `roles.publisherCustody` must match the Karaoke issuer address in the active private practice policy or its template. This applies even when the policy defers custody to the managed registration. The operator has a separate role. A missing or mismatched issuer causes `web2_quicknet_publication_authority_conflict` before provisioning creates directories or signing requests. Check the intended public identities before preparing the host. This check alone grants no draw authority.
 
-Use the same canonical path below `/run/` for `directories.nativeRuntimeDirectory` and `bindingPolicyBody.nativeRuntimeDirectory`. Include it in the target's writable roots and mount it read-write at that exact path in the application container. Shipment import and provisioning check for a single matching bind with no overlapping mount destinations. These checks validate the declared target. Verify the running container separately. Arrange for the host to recreate this mode `0700` directory under the service UID before each boot, for example through a systemd tmpfiles entry. Keep persistent data elsewhere. Check these bindings before signing because changing the path changes the commitment.
+Use the same canonical path below `/run/` for `directories.nativeRuntimeDirectory` and `bindingPolicyBody.nativeRuntimeDirectory`. Include it in the target's writable roots and mount it read-write at that exact path in the application container. Shipment import and provisioning check for a single matching bind with no overlapping mount destinations. These checks validate the declared target. Verify the running container separately. The emitted unit recreates this mode `0700` directory under the service UID at each start, as described in [Native Runtime Directory and Start Order](#native-runtime-directory-and-start-order). Create it yourself for provisioning and the first attended boot, which both run before the unit does. Do not place it below `/run/user/`, which belongs to login sessions. Keep persistent data elsewhere. Check these bindings before signing because changing the path changes the commitment.
 
 ## Boot Chain Composition
 
@@ -95,9 +95,46 @@ At provisioning time, `web2-host-provision.ts` validates `service-secrets/backen
 
 Unprivileged operator provisioning owns mode-`0700` and mode-`0600` files under its runtime UID and cannot write directly to `/etc/systemd/system`. Systemd setup therefore uses an explicit unprivileged/privileged split without user services or `loginctl enable-linger`:
 
-1. Unprivileged provisioning renders the exact systemd system unit invoking the verified release's absolute `toolchain/node --import toolchain/node_modules/tsx/dist/loader.mjs source/deploy/linux/web2-service-boot.ts <serviceDirectory>/web2-local-installation.json` and writes it privately to `<provisionStateDirectory>/<unitName>` (mode `0600`). The unit runs as the explicit non-root operator `User=` matching the runtime UID, orders `After=network-online.target <keyAgentUnit>`, targets `WantedBy=multi-user.target`, and sets `StandardOutput=null` with `StandardError=journal`. Suppressing stdout prevents journald from capturing the fresh pairing code written by `web2-service.ts` on stdout; operators perform initial pairing from the attended boot described below rather than reading system logs.
+1. Unprivileged provisioning renders the exact systemd system unit invoking the verified release's absolute `toolchain/node --import toolchain/node_modules/tsx/dist/loader.mjs source/deploy/linux/web2-service-boot.ts <serviceDirectory>/web2-local-installation.json` and writes it privately to `<provisionStateDirectory>/<unitName>` (mode `0600`). The unit runs as the explicit non-root operator `User=` matching the runtime UID, orders `After=network-online.target docker.socket docker.service <keyAgentUnit>`, targets `WantedBy=multi-user.target`, and sets `StandardOutput=null` with `StandardError=journal`. Suppressing stdout prevents journald from capturing the fresh pairing code written by `web2-service.ts` on stdout; operators perform initial pairing from the attended boot described below rather than reading system logs.
 2. Privileged host administration (outside this CLI) installs `<provisionStateDirectory>/<unitName>` to `/etc/systemd/system/<unitName>` (mode `0644`) and enables it via `systemctl enable <unitName>`, creating `/etc/systemd/system/multi-user.target.wants/<unitName> -> /etc/systemd/system/<unitName>`.
 3. Unprivileged provisioning rechecks the installed unit and canonical `multi-user.target.wants` symlink strictly read-only (`verifySystemdSystemUnitEnabled`), requiring exact full-content match, non-writable canonical directories and unit file, alphanumeric-start unit names without `..`, and either an absolute or relative symlink resolving to the canonical unit path. It reports `enablementScope: "live"` for `/etc/systemd/system` or `enablementScope: "staged"` for an explicit offline root ending with `/etc/systemd/system`, always with `systemdExecuted: false`. Staged enablement proves `systemdUnit.enabled: true` but never claims live readiness (`pendingReasons` includes `systemd_unit_staged_only`). Read-only `status` reports handoff checks only and always includes `status_read_only_reprovision_required` in `pendingReasons` so readiness is only claimed by a verified `provision` run. When the unit or symlink is not yet installed, it explicitly reports `enabled: false` (pending/disabled) without failing unless `requireEnabled: true` is set. Arbitrary directories without `/etc/systemd/system` are refused.
+
+## Native Runtime Directory and Start Order
+
+`/run` is empty after a reboot. On a fresh host the control unit therefore carries these lines, where the name is `nativeRuntimeDirectory` relative to `/run`:
+
+```ini
+RuntimeDirectory=<name>
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+```
+
+Systemd creates the directory as root before it starts the service, owned by the unit's `User=`. The service still checks that the path is canonical, owned by its UID and private. `RuntimeDirectoryPreserve=yes` matters because application containers survive a service stop with this directory mounted. Path parts may contain only letters, digits, `.`, `_` and `-`, and may not start with `.` or `-`. Anything else is refused with `web2_provision_systemd_runtime_directory_invalid` before a commitment is recorded.
+
+The same unit has `After=` and `Wants=` for `docker.socket`, `docker.service` and the key agent unit. A missing Docker unit name is ignored. There is deliberately no `Requires=`, `BindsTo=` or `PartOf=`, so restarting Docker or the key agent does not stop the service. The key agent unit needs neither Docker nor this directory and is unchanged.
+
+A host committed before these lines existed keeps its original unit, hash and commitment. An administrator can add the same behavior with `sudo systemctl edit <unitName>`:
+
+```ini
+[Unit]
+After=docker.socket docker.service
+Wants=docker.socket docker.service
+
+[Service]
+RuntimeDirectory=<name>
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+```
+
+Readback does not inspect drop-ins. If `commitment.json` is lost, the emitted unit in `provisionStateDirectory` decides which form is rebuilt.
+
+## Key Agent Restart
+
+The running control service follows a restarted key agent by itself. Do not restart the service for it. On its next request the service requires the new socket to be a socket owned by its UID with no group or other access, inside the same private directory as before. The agent must then prove the channel key, the installation and the issuer in one authenticated exchange that carries no secret. Only then is the real request sent.
+
+A request made while no agent is listening fails, and a later one succeeds. A socket that fails any check is refused with `key_agent_changed` or a channel error, and is checked again on the next request. The agent itself must be from a release that supports this exchange. The upgrade CLI does not follow a restarted agent.
+
+If the agent dies, its replacement can reclaim its own lease after proving that the previous process is gone. With the lease held, it replaces a leftover socket only if the service user owns it, a connection is refused and the socket is unchanged on a second check. If the agent reports `web2_agent_socket_exists`, keep the file and inspect the owner and listener before retrying.
 
 ## Docker Socket Group
 
@@ -181,7 +218,11 @@ When its input has a Wizard origin, the provisioning preflight adds one `paired_
 
 ## Attended Boot for Pairing
 
-The rehearsal on release `9e4ab587` used this exact command with the service account and paths substituted below. It reached Connect wallet with the key agent running and the installed control unit inactive. Reaching that page did not show that `HOME` was right, because that release does not compare it before pairing. With the two drop-ins in place, both the boot process and the control service received the signed HOME before and after pairing. The temporary unit supplies the Docker group for this boot. An ordinary login shell does not inherit the installed unit's groups.
+[Set up a new host](../../docs/self-hosting/host-setup.md) starts this service without a terminal, and stops it. Prefer that. The command below does the same by hand. Never add `--pty`, `--pipe` or `--scope`: the service handles only `SIGINT` and `SIGTERM`, so a lost SSH connection would then end it with `SIGHUP` and leave its lease behind.
+
+systemd runs the service in its own control group, which also holds Caddy. If the main process ends unexpectedly, `KillMode=control-group` makes systemd end everything else in that group, so no old public listener stays open. The lease stays as evidence.
+
+The rehearsal on release `9e4ab587` used an earlier form of this command that was attached to a terminal. It reached Connect wallet with the key agent running and the installed control unit inactive. Reaching that page did not show that `HOME` was right, because that release does not compare it before pairing. With the two drop-ins in place, both the boot process and the control service received the signed HOME before and after pairing. The temporary unit supplies the Docker group for this boot. An ordinary login shell does not inherit the installed unit's groups.
 
 Confirm all of these first.
 
@@ -190,24 +231,39 @@ Confirm all of these first.
 3. The key agent unit is active.
 4. The configured Docker socket is a local Unix socket on this host, and Docker is running.
 5. The check in [Before the first prepare](#before-the-first-prepare) shows that the socket's group is named `docker`. If the group has another name, stop, because this command does not cover that case.
-6. The terminal is private and interactive, and its output is not recorded. The setup code appears there.
+6. No earlier output file is reused. The setup code appears only in the new file, which only the service account and root can read. A service that renews an unused code requires exactly this file: regular, owned by the service account, mode `0600`, with one link.
 7. The administrator is already authorized for `sudo` without a prompt. `sudo -n` fails instead of asking for a password.
 8. Both `home.conf` files in [Service HOME](#service-home) are in place with the signed value, and systemd has been reloaded since they were added.
 
 Replace `<service-user>` with the unit's non-root `User=`, `<release>` with the installed release root and `<service>` with `serviceDirectory`.
 
 ```sh
-sudo -n systemd-run --pty --wait --collect \
+sudo -n install -d -m 0700 /var/lib/pirate-web2-attended
+OUTPUT=$(sudo -n mktemp /var/lib/pirate-web2-attended/session-XXXXXXXX)
+sudo -n chown <service-user>: "$OUTPUT"
+sudo -n systemd-run --service-type=exec \
   --unit=pirate-web2-attended \
   --uid=<service-user> \
   --property=SupplementaryGroups=docker \
   --property=UMask=0077 \
+  --property=LimitCORE=0 \
+  --property=KillMode=control-group \
+  --property=AmbientCapabilities=CAP_NET_BIND_SERVICE \
+  --property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
+  --property=StandardInput=null \
+  --property=StandardOutput=file:"$OUTPUT" \
+  --property=StandardError=journal \
   --setenv=PATH=/usr/bin:/bin \
+  --setenv=PIRATE_WEB2_ATTENDED=1 \
   <release>/toolchain/node \
   --import <release>/toolchain/node_modules/tsx/dist/loader.mjs \
   <release>/source/deploy/linux/web2-service-boot.ts \
   <service>/web2-local-installation.json
 ```
+
+systemd does not restart this unit. `PIRATE_WEB2_ATTENDED=1` lets the service try a slow Dance renderer start up to five times instead of ending.
+
+Read the code with `sudo tail -n 1 "$OUTPUT"`. Remove the file after the service has stopped.
 
 Processes that this boot starts inherit the Docker group, as they do under the installed unit. The command changes no group membership, socket permission or installed unit. If it reports `web2_docker_socket_access_denied`, recheck the socket's group and do not widen access.
 
@@ -222,6 +278,7 @@ This section covers starting the service only. Do not use `systemctl stop` for t
 | Duplicate key reference across media, speech, or publisher roles | Role identity check | `web2_provision_role_key_ref_reused` | Zero writes |
 | Missing or mismatched `requiredRoles` vs `bindingPolicyBody.graph.requiredRoles` | Role identity check | `web2_provision_required_roles_mismatch` | Zero writes |
 | Mismatched `bindingDirectory`, `nativeRuntimeDirectory`, `stateRoots.configuration`, or `releaseRoot` | Graph/directory binding check | `web2_provision_binding_dir_mismatch` / `web2_provision_native_runtime_dir_mismatch` / `web2_provision_release_root_mismatch` | Zero writes |
+| Native runtime name that a unit file cannot carry safely | Systemd validation | `web2_provision_systemd_runtime_directory_invalid` | No commitment recorded |
 | Native runtime outside `/run/` | Boot path check | `private_run_parent_required` | Zero writes |
 | Missing, read-only, misdirected, overlapping or unapproved runtime bind | Application target preflight | `web2_provision_native_runtime_mount_invalid` | Zero writes |
 | Non-canonical, symlinked, or non-`0700` private directory | `privateDirectory` check | `backend_private_directory_required` or `backend_path_not_canonical` | Zero writes |

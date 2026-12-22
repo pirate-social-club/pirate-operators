@@ -197,9 +197,9 @@ const held: [SecretRole, SecretLocator][] = ([
   [role, { projectId, environment: "staging", secretPath, secretName }]);
 
 /** Fake ports that record each call. A secret asked for anywhere else is missing. */
-function fakes(values: Record<SecretRole, string>, start: number, token: Record<string, unknown> = {}, status = 200) {
+function fakes(values: Record<SecretRole, string>, start: number, token: Record<string, unknown> = {}, status = 200, environment = "staging") {
   const key = (at: SecretLocator) => [at.projectId, at.environment, at.secretPath, at.secretName].join("|");
-  const store = new Map(held.map(([role, at]) => [key(at), values[role]]));
+  const store = new Map(held.map(([role, at]) => [key({ ...at, environment }), values[role]]));
   const seen = {
     now: start, opened: [] as string[], reads: [] as SecretLocator[], verified: [] as [string, RequestInit][],
     dispatched: [] as Parameters<BootstrapPorts["dispatch"]>[],
@@ -267,6 +267,24 @@ test("bootstrap launcher claims one approved deploy across two secret projects",
     const f = fakes(values, now);
     await refused(await main.approve(valid, { automationProjectId: undefined }), f, "bootstrap_input_invalid");
     assert.deepEqual([f.seen.opened, f.seen.reads, f.seen.verified], [[], [], []]);
+  });
+
+  await t.test("a plan with an unsafe site or environment is refused with no reads", async () => {
+    for (const change of [{ siteUrl: "http://eu.infisical.com" }, { siteUrl: "https://user:pass@eu.infisical.com" },
+      { siteUrl: "https://eu.infisical.com/" }, { siteUrl: "https://eu.infisical.com?x=1" }, { siteUrl: undefined },
+      { environment: "Production" }, { environment: "prod/other" }, { environment: undefined }]) {
+      const f = fakes(values, now);
+      await refused(await main.approve(valid, change), f, "bootstrap_input_invalid");
+      assert.deepEqual([f.seen.opened, f.seen.reads, f.seen.verified], [[], [], []]);
+    }
+  });
+
+  await t.test("an approved plan for another site and environment reads only there", async () => {
+    // The token check refuses, so this leaves the claim for the cases below.
+    const f = fakes(values, now, {}, 403, "production");
+    await refused(await main.approve(valid, { siteUrl: "https://eu.infisical.com", environment: "production" }), f, "bootstrap_token_unverified");
+    assert.deepEqual(f.seen.opened, ["https://eu.infisical.com"]);
+    assert.deepEqual(f.seen.reads.map((at) => at.environment), Array(7).fill("production"));
   });
 
   await t.test("an expired plan is refused before any secret session", async () => {
@@ -393,7 +411,8 @@ test("bootstrap launcher claims one approved deploy across two secret projects",
     };
     await assert.rejects(launchBootstrapDeploy(approved, f.ports), { code: "bootstrap_outcome_unknown" });
     const outcome = await record(lost, "bootstrap-outcome");
-    assert.deepEqual([outcome.state, outcome.childExited, outcome.stockCode], ["unknown", false, "install_recover_by_readback"]);
+    assert.deepEqual([outcome.state, outcome.childExited, outcome.stockCode, outcome.refusal],
+      ["unknown", false, "install_recover_by_readback", "child_killed"]);
     await assert.rejects(launchBootstrapDeploy(approved, f.ports), { code: "bootstrap_already_claimed" });
     assert.equal(f.seen.dispatched.length, 1);
   });

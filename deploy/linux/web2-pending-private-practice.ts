@@ -26,6 +26,7 @@ import { learningResultsV5Abi } from "../../packages/protocol/generated/learning
 import { readPrivateText } from "./installed-records.ts";
 import {
   ownWeb2ChainAuthority,
+  pendingWeb2Activation,
   readWeb2InstallationDirectory,
   type Web2ChainAuthority,
   type Web2PrivatePracticeRevisionBinding,
@@ -58,6 +59,7 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
   privatePracticeTemplate: Web2PrivatePracticePolicySelection;
   draft: LinuxWeb2Draft;
   chain: Web2ChainAuthority;
+  firstActivation?: boolean;
 }): Promise<VerifiedPendingPrivatePracticeActivation | null> {
   // Never bypass an existing signed activation file.
   try {
@@ -207,7 +209,9 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
     }
     if (!matchedConfigEvent) return null;
 
-    const read = await readWeb2InstallationDirectory(chain, profile);
+    const included = chain.initialSetup || Boolean(input.firstActivation &&
+      await pendingWeb2Activation(chain.client, txHash));
+    const read = await readWeb2InstallationDirectory({ ...chain, initialSetup: included }, profile);
     if (
       read.eligibility.status !== "available" ||
       read.blockNumber < receipt.blockNumber ||

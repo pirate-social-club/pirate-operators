@@ -766,7 +766,7 @@ for (const viewport of [
 
           // Processing -> Published -> survives reload.
           await expect(
-            page.getByRole("heading", { name: "Processing your song" }),
+            page.getByRole("heading", { name: "Publishing your song" }),
           ).toBeVisible({ timeout: 5000 });
           state.jobPhase = "published";
           state.publishedInFeed = true;

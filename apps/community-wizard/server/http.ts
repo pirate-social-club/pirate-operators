@@ -11,7 +11,9 @@ import { SetupError } from "./model.ts";
 import type { Setup } from "./setup.ts";
 import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
+import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
+import { STATE_WRITER_CODE, stateWriterMessage } from "../../../packages/community-setup/state-writer-conflicts.ts";
 import { LinuxInputError } from "../../../packages/community-setup/shared-linux-profile.ts";
 
 async function body(req: IncomingMessage, limit = 24_576) {
@@ -51,6 +53,9 @@ export function createWizardServer(
   integrations: {
     web2?: Web2Setup;
     authorizeWeb2?: (request: IncomingMessage, action: "read" | "write") => Promise<void>;
+    /** The owner's approval of one upgrade. Such a runner serves nothing else. */
+    upgrade?: { snapshot(): Web2UpgradeApprovalView; approve(input: unknown): Promise<Web2UpgradeApprovalView> };
+    authorizeUpgrade?: (request: IncomingMessage, action: "read" | "write") => Promise<void>;
     linux?: LinuxSetup;
     authorizeLinux?: (
       request: IncomingMessage,
@@ -60,6 +65,8 @@ export function createWizardServer(
 ) {
   if (integrations.web2 && !integrations.authorizeWeb2)
     throw new SetupError("Web2 setup requires an actual paired authenticated operator channel.", 503);
+  if (integrations.upgrade && !integrations.authorizeUpgrade)
+    throw new SetupError("Upgrade approval requires an actual paired authenticated operator channel.", 503);
   if (integrations.linux && !integrations.authorizeLinux)
     throw new SetupError(
       "Linux setup requires an actual authenticated operator session or paired SSH-forwarded channel; loopback and CSRF alone are insufficient.",
@@ -76,11 +83,11 @@ export function createWizardServer(
       origin = `http://${host}`;
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Referrer-Policy", integrations.web2 ? "strict-origin" : "no-referrer");
-    if (integrations.web2) res.setHeader("Permissions-Policy", 'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")');
+    res.setHeader("Referrer-Policy", integrations.web2 || integrations.upgrade ? "strict-origin" : "no-referrer");
+    if (integrations.web2 || integrations.upgrade) res.setHeader("Permissions-Policy", 'publickey-credentials-create=(self "https://account.megaeth.com"), publickey-credentials-get=(self "https://account.megaeth.com")');
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'${integrations.web2 ? " https://*.megaeth.com; frame-src https://*.megaeth.com" : ""}; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+      `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'${integrations.web2 || integrations.upgrade ? " https://*.megaeth.com; frame-src https://*.megaeth.com" : ""}; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
     );
     const json = (status: number, value: unknown) => {
       res
@@ -119,12 +126,20 @@ export function createWizardServer(
       if (req.method === "GET" && path === "/api/linux/state") {
         if (integrations.web2) await integrations.authorizeWeb2!(req, "read");
         if (integrations.linux) await integrations.authorizeLinux!(req, "read");
+        if (integrations.upgrade) await integrations.authorizeUpgrade!(req, "read");
         json(200, await linuxState());
+        return;
+      }
+      if (integrations.upgrade && req.method === "GET" && path === "/api/upgrade/state") {
+        await integrations.authorizeUpgrade!(req, "read");
+        json(200, { csrf, view: integrations.upgrade.snapshot() });
         return;
       }
       if (req.method === "GET" && path === "/api/web2/state") {
         if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
         await integrations.authorizeWeb2!(req, "read");
+        await integrations.web2.refreshPublishingDelivery?.();
+        await integrations.web2.refreshRegistrationService?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -152,6 +167,12 @@ export function createWizardServer(
           !timingSafeEqual(Buffer.from(supplied), Buffer.from(csrf))
         )
           throw new SetupError("Setup session expired. Reload the page.", 403);
+        if (integrations.upgrade) {
+          if (path !== "/api/upgrade/approve") throw new SetupError("Unknown upgrade action.", 404);
+          await integrations.authorizeUpgrade!(req, "write");
+          json(200, { csrf, view: await integrations.upgrade.approve(await body(req, 65_536)) });
+          return;
+        }
         if (path.startsWith("/api/web2/")) {
           if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
           await integrations.authorizeWeb2!(req, "write");
@@ -258,7 +279,10 @@ export function createWizardServer(
       }
       if (req.method !== "GET")
         throw new SetupError("Method not allowed.", 405);
-      if (path === "/")
+      // The other setup pages have nothing to show on this runner.
+      if (path === "/" && integrations.upgrade && new URL(req.url ?? "/", origin).search !== "?setup=web2-upgrade")
+        res.writeHead(303, { Location: "/?setup=web2-upgrade" }).end();
+      else if (path === "/")
         await asset(res, join(dist, "index.html"), "text/html; charset=utf-8");
       else if (/^\/assets\/[a-zA-Z0-9_.-]+\.(js|css)$/.test(path))
         await asset(
@@ -289,7 +313,9 @@ export function createWizardServer(
           json(error.status, {
             code: error.code,
             error:
-              web2Corrections[error.code] ??
+              (error.code === STATE_WRITER_CODE
+                ? stateWriterMessage(error.details)
+                : web2Corrections[error.code]) ??
               "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
           });
         }
@@ -342,17 +368,26 @@ function codedAssertionError(error: unknown): string | null {
 }
 
 const web2Corrections: Record<string,string> = {
+  [STATE_WRITER_CODE]:stateWriterMessage(),
+  web2_state_writer_check_unavailable:"Couldn’t check the other containers on this server. Try again.",
   backend_home_changed:"The service on this server is running with a different HOME than its signed settings require. Stop it with the host runbook's stop procedure and correct HOME for the service. After it is started again, reconcile before retrying.",
   web2_approval_expired:"This approval expired.",
   owner_grant_outside_window:"Publishing limits expired. Update the host publishing grant to continue.",
   web2_activation_transaction_pending:"The activation transaction is submitted and waiting to be indexed on chain. Wait and reconcile before retrying.",
-  web2_activation_safe_block_pending:"The activation transaction is waiting for safe block confirmation on chain. Wait and reconcile before retrying.",
+  web2_activation_safe_block_pending:"The network is still confirming the activation transaction. Wait and reconcile before retrying.",
   web2_activation_transaction_reverted:"The activation transaction reverted on chain. Inspect the transaction before retrying.",
   web2_activation_directory_unavailable:"The directory state could not be verified on chain. Wait and reconcile before retrying.",
   web2_activation_configuration_mismatch:"The on-chain revision 2 configuration did not match the prepared activation record. Inspect the community state before retrying.",
-  web2_activation_safe_block_reorganized:"The chain safe block changed during activation verification. Reconcile before retrying.",
+  web2_activation_safe_block_reorganized:"The chain changed during activation verification. Reconcile before retrying.",
   web2_activation_onchain_effect_incomplete:"The on-chain activation did not complete every expected contract update. Inspect the community state before retrying.",
-  web2_activation_contracts_not_deployed:"The expected community activity contracts were not found on chain at the safe block.",
+  web2_activation_contracts_not_deployed:"The expected community activity contracts were not found at the checked block.",
+  web2_activation_learning_community_mismatch:"This server’s Learning contract belongs to a different community. Ask the reviewer to check the launch contracts.",
+  web2_activation_dance_community_mismatch:"This server’s Dance contract belongs to a different community. Ask the reviewer to check the launch contracts.",
+  web2_activation_dance_learning_mismatch:"This server’s Dance contract uses a different Learning contract. Ask the reviewer to check the launch contracts.",
+  web2_activation_community_check_unavailable:"Couldn’t check the Learning and Dance contracts on the network. Try again.",
+  hosted_directory_code_changed:"The community directory on the network doesn’t match this release. Ask the reviewer before continuing.",
+  hosted_chain_reorganized:"The network changed while this step was checked. Try again once. If this message returns, stop and ask the reviewer.",
+  install_chain_reorganized:"The network replaced a block that this installation was checked against. Try again once. If this message returns, stop and ask the reviewer.",
   web2_binding_policy_expired:"This host binding policy has expired. Refresh host provisioning before continuing.",
   publisher_custody_binding_unavailable:"The preprovisioned server publisher custody binding is unavailable. No new enrollment or gas allocation is authorized.",
   web2_publishing_authority_unavailable:"Authenticated Pirate grant selection and admission are unavailable. Retain this enrollment; publishing and installation are unavailable.",
@@ -386,7 +421,6 @@ const web2Corrections: Record<string,string> = {
   hosted_signing_request_changed: "The service returned different signing terms. No wallet request is authorized. Reconnect to the selected service.",
   web2_revision_changed: "Another tab or request advanced setup. Refresh the original runner before continuing.",
   invalid_community_image: "The image couldn’t be saved. Choose another image or remove it and continue.",
-  community_image_consent_required: "Confirm that the images can be shown publicly or remove them and continue.",
   web2_original_selection_changed: "This runner retains an existing community request. Reconcile that original instead of replacing it.",
   hosted_request_refused: "The hosted service refused this step or is unavailable. Keep the original request and check enrollment status.",
   hosted_status_unavailable: "Could not read enrollment status from the hosted service. Your registration request is still kept; try checking status again.",
@@ -403,8 +437,10 @@ const web2Corrections: Record<string,string> = {
   invalid_invite: "Use the complete 64-character invitation from the pilot service.",
   hosted_invitation_refused: "The service refused this invitation before preparation. You may correct it while keeping this community selection.",
   hosted_authorization_refused: "The service rejected the authorization before new effects. Select the named account and authorize again; the community request is retained.",
-  web2_safe_block_stale: "Waiting for network confirmation. Your progress is saved.",
-  web2_waiting_network_confirmation: "Waiting for network confirmation. Your progress is saved.",
+  web2_safe_block_stale: "Waiting for network confirmation.",
+  web2_waiting_network_confirmation: "Waiting for network confirmation.",
+  web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
+  web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

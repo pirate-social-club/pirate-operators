@@ -9,6 +9,9 @@ import { actor, account } from "./telegram-fixture.ts";
 import { actorKey } from "../packages/telegram/contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
 import { barrier, queuedVoice } from "./telegram-repair1-fixture.ts";
+import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
+import { reserveCommunitySpeech } from "../services/study-speech-reservation.ts";
+import { StudySpeechError } from "../packages/study/speech-transcriber.ts";
 
 async function connect(f: Awaited<ReturnType<typeof botFixture>>) {
   const flow = await f.begin();
@@ -281,6 +284,51 @@ test("returning linked learner resumes in chat without using a browser session",
   assert.ok(linked.authorityCalls() > 0);
 });
 
+test("a linked member at the daily limit is answered every time, and the same lesson works the next UTC day", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  const budget = speechRepairFixture({ perAccountDailyUnits: 1 });
+  t.after(budget.close);
+  const linked = await linkedStudyFixture(f, undefined, async (attemptId) => {
+    try {
+      await reserveCommunitySpeech(
+        budget.env,
+        "telegram-linked",
+        `study:${attemptId}`,
+        "0x" + "c".repeat(64),
+        1,
+        account.wallet,
+      );
+    } catch (error) {
+      // The operator's receipt carries this code back as a known refusal.
+      throw new StudySpeechError((error as Error).message, "known_failed");
+    }
+  });
+  await connect(f);
+  await f.choose();
+  await f.answer();
+  assert.equal(linked.calls(), 1);
+  assert.equal(f.study.session(actor).view.progress.resolved, 1);
+  const lessonId = f.study.session(actor).view.id;
+  // The clock does not move, so all of these are within one minute.
+  for (let i = 0; i < 7; i++) {
+    const from = f.sent.length;
+    await f.answer();
+    assert.deepEqual(
+      f.sent.slice(from).map(({ message }) => message.kind === "text" && message.text),
+      ["You have reached your daily speech practice limit. Try again tomorrow."],
+      `answer ${i + 1}`,
+    );
+  }
+  assert.equal(linked.calls(), 1);
+
+  f.advance(86_400_000);
+  budget.advance(86_400);
+  await f.answer();
+  assert.equal(linked.calls(), 2);
+  assert.equal(f.study.session(actor).view.id, lessonId);
+  assert.equal(f.study.session(actor).view.progress.resolved, 2);
+});
 test("missing or foreign managed lifecycle is held before connected speech", async (t) => {
   const f = await botFixture();
   t.after(f.dispose);

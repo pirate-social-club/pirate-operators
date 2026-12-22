@@ -3,12 +3,12 @@ import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 
 // The packaged browser rehearsal for community-owned DNS verification. The
-// operator starts with the community name and custom hostname — before any
-// wallet connection or enrollment preparation — sees the exact TXT and A
-// records, exercises a missing and a wrong TXT value, retries successfully,
-// and watches a hostname change invalidate the old proof. Then they continue
-// to media storage and recover a lost save reply, still without enrollment.
-test("operator proves DNS control before enrollment, then saves storage with lost-reply recovery", async ({
+// operator starts with the community name, then saves media storage and
+// recovers a lost save reply before any domain exists. With the custom hostname
+// they see the exact TXT and A records, exercise a missing and a wrong TXT
+// value, retry successfully, and watch a hostname change invalidate the old
+// proof, all before any wallet connection or enrollment preparation.
+test("operator saves storage with lost-reply recovery, then proves DNS control before enrollment", async ({
   page,
   context,
 }) => {
@@ -25,14 +25,59 @@ test("operator proves DNS control before enrollment, then saves storage with los
     const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
     await expect(heading("Name your community")).toBeVisible();
 
-    // Before anything else: media storage is not reachable; it unlocks only
-    // after control is verified.
+    // Before anything else: media storage is not reachable until the
+    // community has a name.
     await expect(heading("Connect storage")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Storage", exact: true })).toHaveCount(0);
 
-    // The community name first, as a browser draft, then the hostname.
+    // The community name first, then storage, then the hostname.
     await page.getByLabel("Community name").fill("Harbor Lights");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    // Storage with a lost save reply, still with no enrollment preparation.
+    // The reconcile that follows is also lost, so setup stops; a refresh
+    // recovers the original save by its retained request id.
+    await expect(heading("Connect storage")).toBeVisible();
+    const field = page.getByLabel("Filebase key");
+    await field.fill("token-alpha");
+    f.filebase.accepted.set("token-alpha", 3);
+    const probesBefore = f.filebase.calls.length;
+    await page.route(
+      "**/api/web2/storage-save",
+      async (route) => {
+        try {
+          const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+          expect(response.status()).toBe(200);
+        } finally {
+          await route.abort("failed");
+        }
+      },
+      { times: 1 },
+    );
+    // Keep interception active through the state read that follows the
+    // second loss. Removing the last route mid-read can stall that GET.
+    const reconcileUrl = f.origin + "/api/web2/storage-reconcile";
+    let losses = 0;
+    await page.route(reconcileUrl, (route) => {
+      losses++;
+      return route.abort("failed");
+    });
+    const [save, reconcile] = await Promise.all([
+      page.waitForEvent("requestfailed", (request) => request.url() === f.origin + "/api/web2/storage-save"),
+      page.waitForEvent("requestfailed", (request) => request.url() === reconcileUrl),
+      page.getByRole("button", { name: "Save", exact: true }).click(),
+    ]);
+    const requestId = save.postDataJSON().requestId;
+    expect(requestId).toMatch(/^[0-9a-f]{32}$/);
+    expect(reconcile.postDataJSON().requestId).toBe(requestId);
+    await expect(heading("Setup stopped")).toBeVisible();
+    await page.unroute(reconcileUrl);
+    expect(losses).toBe(1);
+    await expect(page.getByLabel("Filebase key")).toHaveCount(0);
+    await expect.poll(async () => {
+      const state = await f.state();
+      return { generation: state.mediaStorage?.generation, busy: state.busy };
+    }).toEqual({ generation: 1, busy: false });
+    await page.reload();
     await expect(heading("Addresses")).toBeVisible();
     await page.getByRole("button", { name: "Add domain", exact: true }).click();
     await page.getByLabel("Domain").fill("songs.example.com");
@@ -106,58 +151,15 @@ test("operator proves DNS control before enrollment, then saves storage with los
     await expect(heading("Addresses")).toBeVisible();
     await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
 
-    // Storage with a lost save reply, still with no enrollment preparation.
-    // The reconcile that follows is also lost, so setup stops; a refresh
-    // recovers the original save by its retained request id.
+    // Storage and the domain do not reach the wallet: the required Speech step
+    // is next, and the step list shows all five steps with Speech current.
     await page.getByRole("button", { name: "Continue", exact: true }).click();
-    await expect(heading("Connect storage")).toBeVisible();
-    const field = page.getByLabel("Filebase key");
-    await field.fill("token-alpha");
-    f.filebase.accepted.set("token-alpha", 3);
-    const probesBefore = f.filebase.calls.length;
-    await page.route(
-      "**/api/web2/storage-save",
-      async (route) => {
-        try {
-          const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
-          expect(response.status()).toBe(200);
-        } finally {
-          await route.abort("failed");
-        }
-      },
-      { times: 1 },
-    );
-    // Keep interception active through the state read that follows the
-    // second loss. Removing the last route mid-read can stall that GET.
-    const reconcileUrl = f.origin + "/api/web2/storage-reconcile";
-    let losses = 0;
-    await page.route(reconcileUrl, (route) => {
-      losses++;
-      return route.abort("failed");
-    });
-    const [save, reconcile] = await Promise.all([
-      page.waitForEvent("requestfailed", (request) => request.url() === f.origin + "/api/web2/storage-save"),
-      page.waitForEvent("requestfailed", (request) => request.url() === reconcileUrl),
-      page.getByRole("button", { name: "Save", exact: true }).click(),
-    ]);
-    const requestId = save.postDataJSON().requestId;
-    expect(requestId).toMatch(/^[0-9a-f]{32}$/);
-    expect(reconcile.postDataJSON().requestId).toBe(requestId);
-    await expect(heading("Setup stopped")).toBeVisible();
-    await page.unroute(reconcileUrl);
-    expect(losses).toBe(1);
-    await expect(page.getByLabel("Filebase key")).toHaveCount(0);
-    await expect.poll(async () => {
-      const state = await f.state();
-      return { generation: state.mediaStorage?.generation, busy: state.busy };
-    }).toEqual({ generation: 1, busy: false });
-    await page.reload();
-    // Filebase alone does not reach the wallet: the required Speech step is
-    // next, and the step list shows all five steps with Speech current.
     await expect(heading("Connect speech")).toBeVisible();
     const steps = page.getByRole("navigation", { name: "Setup steps" });
-    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Addresses$/, /^Storage$/, /^4Speech$/, /^5Approve$/]);
-    // The DNS proof survives the same refresh unchanged, read back on Addresses.
+    await expect(steps.getByRole("listitem")).toHaveText([/^Name$/, /^Storage$/, /^Addresses$/, /^4Speech$/, /^5Approve$/]);
+    // The DNS proof survives a refresh unchanged, read back on Addresses.
+    await page.reload();
+    await expect(heading("Connect speech")).toBeVisible();
     await page.getByRole("button", { name: "Addresses", exact: true }).click();
     await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
     await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();

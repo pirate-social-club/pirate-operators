@@ -13,8 +13,14 @@ The build reports `web2_release_build_release_path_invalid` or
 `web2_release_build_plan_directory_invalid`. If the packer reports
 `shipment_pack_refused` or the receiver reports `shipment_refused`, check these
 paths against the reviewed build and the host configuration. Those errors
-can also indicate other failed checks. To change an installed path, rebuild
+can also indicate other failed checks. When one of the receiver's own checks
+failed, its message also has a `code`, such as `image_id_mismatch`. Without a
+`code` the failure was unexpected, and the message says nothing more about it. To change an installed path, rebuild
 with the corrected configuration and review the new shipment.
+
+[Set up a new host](host-setup.md) runs the receiver and every later step on this
+page with one command. The packer also prints `setupSha256`, the digest of that
+command's program in the release.
 
 This handoff starts with a reviewed [paired build](../../deploy/linux/README-web2-release-build.md)
 in `build-and-smoke` mode. It ends with one verified release directory and the
@@ -212,9 +218,17 @@ The receiver preflights `release/` and refuses a top-level
 part of the verified tree. The receiver writes checked members into a new
 private sibling staging directory. It ignores archive ownership, preserves
 `0400` for the backend, `0444` for ordinary files and `0555` for directories and
-executables. It verifies the full tree, promotes with Linux
-`renameat2(RENAME_NOREPLACE)`, syncs and verifies the final tree again. Even
+executables. It verifies the full tree, then makes it durable with one checked
+`syncfs(2)` instead of a sync per file. Only then does it promote with Linux
+`renameat2(RENAME_NOREPLACE)`, sync the parent directory and verify the final
+tree again. Any sync failure refuses the import. Linux 5.8 or newer is required,
+because older kernels do not report writeback errors from `syncfs(2)`. The sync
+covers the whole filesystem, so other heavy writes there can delay it. Even
 an empty existing destination is refused. No code from the release runs.
+
+If the parent directory sync fails, the complete verified release is already at
+its path but no receipt is written, and a power loss could still undo the
+rename. `check` compares bytes and does not repeat that sync.
 
 Capture exit status and the JSON receipt outside the release and inbox.
 A missing receipt leaves completion uncertain. Preserve the original attempt

@@ -208,6 +208,16 @@ test("refused speech and re-record have no fabricated miss, streak or reward", (
       },
     },
   );
+  assert.throws(
+    () =>
+      operatorStudyResult({
+        attempt: { ...unavailable, failure: "speech_member_daily_limit_reached" },
+        lesson: initial,
+      }),
+    {
+      message: "You have reached your daily speech practice limit. Try again tomorrow.",
+    },
+  );
   const ungraded = {
     ...attempt(initial, "assessed"),
     grade: {

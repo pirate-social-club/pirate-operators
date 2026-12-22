@@ -26,7 +26,7 @@ import { createPhoneLayout } from "../reference/src/features/shell/composing-sur
 export type SavedSong =
   /** Never sent for publishing: it can be posted, or started again. */
   | { readonly kind: "unposted"; readonly startAgain: () => void }
-  /** Sent, or possibly sent, and not yet seen: it can only be checked. */
+  /** The publish request may have arrived and no job is known: it can only be checked. */
   | { readonly kind: "unconfirmed" }
   /** The job ended and its own screen is not showing. */
   | { readonly kind: "finished"; readonly published: boolean; readonly startAgain: () => void };

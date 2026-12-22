@@ -53,6 +53,9 @@ import {
   approvalAcceptedAt,
   authenticateWeb2InstallEnrollment,
   ownWeb2ChainAuthority,
+  pendingWeb2Setup,
+  pendingWeb2Activation,
+  registrationRecordedOnInclusion,
   readWeb2HostAdmission,
   type Web2ChainAuthority,
   type Web2InstallPlan,
@@ -67,6 +70,7 @@ import {
   retainPublicIngress,
   startPublicIngress,
   waitForCommunityIngress,
+  waitForFirstPublicAddress,
   waitForPublishingCapabilities,
   type CommunityIngressWaitObservation,
   type PublicIngress,
@@ -753,6 +757,10 @@ export async function createWeb2Installation(
       await optionalRecord<SignedRecord<Web2InstallPlan>>(originalPath);
     const originalPlan =
       originalRecord && verifyRecord(originalRecord, selected.trust);
+    const first = !selected.activeUpgrade && selected.minimumGeneration === 1 &&
+      retainedGeneration === 1 && (!originalPlan || originalPlan.generation === 1);
+    const initialSetup = chain.initialSetup === true && first &&
+      await pendingWeb2Setup(chain.client, originalPlan ?? null);
     if (selected.privatePracticeTemplate) {
       if (originalPlan) {
         const signedPrivatePractice =
@@ -760,11 +768,13 @@ export async function createWeb2Installation(
         if (signedPrivatePractice) {
           effectiveChain = ownWeb2ChainAuthority({
             ...chain,
+            ...(first && signedPrivatePractice.body.configurationRevision === 2
+              ? { activationTransaction: signedPrivatePractice.body.activationTransactionHash } : {}),
             privatePracticeRevision: web2PrivatePracticeRevisionBinding(
               signedPrivatePractice.body.privatePractice,
             ),
           });
-        } else if (expectTemplateRevision) {
+        } else if (expectTemplateRevision && !selected.wizardDirectory) {
           effectiveChain = ownWeb2ChainAuthority({
             ...chain,
             privatePracticeRevision: web2PrivatePracticeRevisionBinding(
@@ -777,11 +787,13 @@ export async function createWeb2Installation(
             privatePracticeActivationFile,
             privatePracticeTemplate: selected.privatePracticeTemplate,
             draft,
-            chain,
+            chain: { ...chain, initialSetup },
+            firstActivation: first,
           });
           if (pending) {
             effectiveChain = ownWeb2ChainAuthority({
               ...chain,
+              ...(first ? { activationTransaction: pending.activationTransactionHash } : {}),
               privatePracticeRevision: pending.revisionBinding,
             });
           }
@@ -790,7 +802,8 @@ export async function createWeb2Installation(
     }
     let registrationWitness: Hex | undefined;
     const evidence = await authenticateWeb2InstallEnrollment(
-      effectiveChain,
+      { ...effectiveChain, initialSetup,
+        registrationMayMove: registrationRecordedOnInclusion(originalPlan) },
       draft,
       (raw) => {
         if (needsRegistrationWitness(draft)) registrationWitness = raw;
@@ -971,14 +984,32 @@ export async function createWeb2Installation(
       },
     };
   }
+  function activationReadback(
+    body: Web2InstallPlan,
+    publishing: Web2PublishingActivation | undefined,
+    practice?: Web2PrivatePracticeActivation,
+  ) {
+    if (!publishing || body.generation !== 1 || selected.minimumGeneration !== 1 ||
+        selected.activeUpgrade || (practice && practice.configurationRevision !== 2)) return;
+    return {
+      draftDigest: hashJson(body.draft),
+      attachment: publishing.attachment.digest,
+      configurationSha256: practice?.configurationSha256 ?? hashJson(body.draft.configuration),
+      activationTransactionHash: practice?.activationTransactionHash ?? null,
+      study: Boolean(practice?.privatePractice.learning?.study),
+      karaoke: Boolean(practice?.privatePractice.learning?.karaoke),
+      dance: Boolean(practice?.privatePractice.dance),
+    };
+  }
   async function installationProbe(body: Web2InstallPlan) {
-    if (
-      body.enrollment.schema !==
-      "pirate.linux-web2-installation-authorization/1"
-    )
-      return undefined;
     const signedPrivatePractice =
       await readSignedPrivatePracticeActivation(body);
+    const first = body.generation === 1 && selected.minimumGeneration === 1 && !selected.activeUpgrade;
+    const initialSetup = first && chain.initialSetup === true && await pendingWeb2Setup(chain.client, body);
+    const confirming = initialSetup || Boolean(first && signedPrivatePractice &&
+      await pendingWeb2Activation(chain.client, signedPrivatePractice.body.activationTransactionHash));
+    if (body.enrollment.schema !== "pirate.linux-web2-installation-authorization/1" && !confirming)
+      return undefined;
     const pendingPrivatePractice =
       !signedPrivatePractice &&
       selected.privatePracticeTemplate &&
@@ -987,8 +1018,9 @@ export async function createWeb2Installation(
             wizardDirectory: selected.wizardDirectory,
             privatePracticeActivationFile,
             privatePracticeTemplate: selected.privatePracticeTemplate,
+            firstActivation: first,
             draft: body.draft,
-            chain,
+            chain: { ...chain, initialSetup },
           })
         : null;
     const configuration = signedPrivatePractice
@@ -1018,8 +1050,9 @@ export async function createWeb2Installation(
       );
     }
     return {
-      enrollmentId: body.enrollment.enrollmentId,
+      enrollmentId: body.draft.enrollment.enrollmentId,
       configuration,
+      confirming,
       generation: body.generation,
       planId: body.planId,
       durableScope: body.durableScope,
@@ -1112,12 +1145,13 @@ export async function createWeb2Installation(
     current: () => Promise<void>,
   ) {
     let ingressWait: CommunityIngressWaitObservation | undefined;
+    const probe = await installationProbe(body);
     try {
       await waitForCommunityIngress(
         ingress,
         body.draft.enrollment.communityId,
         current,
-        await installationProbe(body),
+        probe,
         { observe: (obs) => { ingressWait = obs; } },
       );
     } finally {
@@ -1128,6 +1162,7 @@ export async function createWeb2Installation(
           { mode: 0o600 },
         ).catch(() => {});
     }
+    return probe;
   }
   const service: Web2InstalledService = {
     checkRegisteredApproval: (selection, commitment, verificationScope) =>
@@ -1289,9 +1324,13 @@ export async function createWeb2Installation(
         await current();
         if (neverStarted) await checkVacancy?.(body, true);
         await controller.start(AbortSignal.timeout(120000), current);
-        await waitForUpstreamReadiness(body, current);
+        const probe = await waitForUpstreamReadiness(body, current);
         await current();
         await ensurePublicIngress(current);
+        // A running reply lets the Wizard register in this same request.
+        // An address that stays unavailable gets the ordinary observation.
+        if (neverStarted && !selected.activeUpgrade)
+          await waitForFirstPublicAddress(ingress, body.draft.enrollment.communityId, probe);
         return observation(owned, scope);
       }),
     checkPublishingActivation: (selection, verificationScope) =>
@@ -1581,13 +1620,11 @@ export async function createWeb2Installation(
             );
           }
           if (!allStopped) {
-            await assertStopBuffer();
             await controller.stopForRestart(
               AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
               assertStopBuffer,
             );
           }
-          await assertStartBuffer();
           await controller.start(
             AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
             assertStartBuffer,
@@ -1602,6 +1639,7 @@ export async function createWeb2Installation(
             ingress,
             current,
             {
+              activation: probe?.confirming ? activationReadback(body, signedActivation.body, companion.body) : undefined,
               study: Boolean(practice.learning?.study),
               karaoke: Boolean(practice.learning?.karaoke),
               dance: Boolean(practice.dance),
@@ -1615,6 +1653,8 @@ export async function createWeb2Installation(
             ingress,
             current,
             PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
+            undefined,
+            probe?.confirming ? activationReadback(body, signedActivation.body) : undefined,
           );
         const postSigned = await readSignedPublishingActivation(originalBody);
         insist(
@@ -1984,13 +2024,11 @@ export async function createWeb2Installation(
             );
           }
           if (!allStopped) {
-            await assertStopBuffer();
             await controller.stopForRestart(
               AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
               assertStopBuffer,
             );
           }
-          await assertStartBuffer();
           await controller.start(
             AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
             assertStartBuffer,
@@ -2004,6 +2042,7 @@ export async function createWeb2Installation(
           ingress,
           current,
           {
+            activation: probe?.confirming ? activationReadback(body, companion?.body, signedActivation.body) : undefined,
             study: Boolean(pp.learning?.study),
             karaoke: Boolean(pp.learning?.karaoke),
             dance: Boolean(pp.dance),

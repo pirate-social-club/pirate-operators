@@ -1,6 +1,6 @@
 # Launch contract sends
 
-`harness/launch-contracts.ts` sends `LearningResultsV5`, proves it at a safe block, then sends `DanceVerdictsV2` and proves both. It works only on chain `6343` with the standard CREATE2 factory. Each step gets one review, one claim, one signature and one broadcast.
+`harness/launch-contracts.ts` sends `LearningResultsV5`, verifies its receipt and deployed code, then sends `DanceVerdictsV2` and proves both. It works only on chain `6343` with the standard CREATE2 factory. Each step gets one review, one claim, one signature and one broadcast.
 
 Nothing here approves a live run. Each send needs its own approval from an independent reviewer, recorded outside this tool. An operation digest is not an approval and cannot replace that review. The tool cannot tell who ran `review`, so a review digest made by the operator alone is not an approval either.
 
@@ -22,22 +22,32 @@ Any change to this file after Learning is claimed blocks Dance.
 | `genesisHash`, `communityId`, `saltVersion` | Block 0, the launch community and the plan's salt version |
 | `sender` | Public address of the contract deployer |
 | `signerKey` | Where the deployer key is stored: `projectId`, `environment`, `secretPath` and `secretName`. Never the key. The reviewer checks that the environment is the intended one |
+| `infisicalUrl` | Optional. The Infisical site that holds the signer key, as a plain HTTPS origin with no path or trailing slash. Omit it for `https://app.infisical.com`. A bad value stops every action with `launch_contract_signer_site` |
 | `stateDirectory` | An existing private directory, mode `0700`, for this launch only |
-| `directory`, `posts`, `capturePolicy` | Each has `address` and `runtimeHash` |
+| `directory`, `posts`, `capturePolicy` | Each has `address` and `runtimeHash`. See the [shared contract record](shared-contracts.md) |
 | `feeOracle` | `address`, `proxyRuntimeHash`, `implementation` and `implementationRuntimeHash` |
 
 The file holds the community ID, not the community key. First confirm separately that the ID comes from the launch key.
 
 ### Terms, one file for each step
 
-Write Dance's terms after Learning is verified, with fresh values. They do not affect Learning's proof.
+By default each proof waits for the safe head. For the initial zero-value Learning deployment with no top-up, you can include `"confirmation": "included"` in the reviewed Learning terms. Omit this field for Dance. It writes the final canonical source record and requires safe confirmation of both contracts. With the Learning option set, the command uses the current head, checks the receipt’s block and the selected head again, and reports `included`. Keep the default for funding. Never treat an inclusion result as evidence that a budget has settled.
+
+Write Dance's terms after Learning is verified, with fresh values. They do not affect Learning's proof. Terms for Dance that contain `confirmation` stop with `launch_contract_dance_requires_safe`.
+
+An `included` Learning proof does not let Dance start early. Dance reads Learning again at the safe block. Until the safe block covers Learning, `prepare` for Dance stops with `launch_contract_learning_not_verified`. Wait, then run the same `prepare` again. Nothing was claimed or sent.
+
+The network can replace Learning's block before it is safe. An `included` proof also writes `included-learning.json`. With that file, Dance accepts the same transaction and contract in another block, once the new block is safe. It writes the safe proof to `settled-learning.json` and keeps `verified-learning.json` unchanged. After that, only the settled proof is accepted. The final result uses it.
+
+If the code stays after the safe block has passed Learning's block, run `verify` for Learning. `launch_contract_record_changed` means that the chain no longer matches the saved proof, for example because the transaction is now in another block. Report it. Do not edit the proof or send Learning again.
 
 | Field | Meaning |
 | --- | --- |
 | `schema`, `step` | `pirate.launch-contract-terms/1`, then `learning` or `dance` |
+| `confirmation` | Optional, for Learning only. The one accepted value is `included` |
 | `rpcUrl` | HTTPS address with no path or `/rpc`. It is printed, so a login or query is refused |
-| `maxSafeAgeSeconds` | Highest age of the safe block, up to 900 |
-| `approvalWindowSeconds` | Life of one prepared operation, from 60 to 900. Both the review and the send must fit in it |
+| `maxSafeAgeSeconds` | Highest age of the checked head, up to 900 |
+| `approvalWindowSeconds` | Life of one prepared operation, from 60 to 2592000 (30 days). Both the review and the send must fit in it. The nonce, balances and chain age are read again at the send |
 | `walletBalanceCapWei` | Highest balance the deployer may hold during this step |
 | `gas`, `maxFeePerGasWei`, `maxPriorityFeePerGasWei` | Exact limits in the signed transaction |
 | `dataFeeReserveWei` | Highest accepted quote for the data and operator fees |
@@ -85,7 +95,7 @@ LEARNING=(--step learning "${FIXED[@]}" --terms "$LEARNING_TERMS" --terms-sha256
    node harness/launch-contracts.ts --action send --approve "$REVIEW_DIGEST" "${LEARNING[@]}"
    ```
 
-5. Verify until the state is `verified`. `waiting` means that the block is not safe yet.
+5. Verify until the state is `verified`. `waiting` means that the selected head has yet to cover the receipt.
 
    ```bash
    node harness/launch-contracts.ts --action verify "${LEARNING[@]}"
@@ -107,9 +117,9 @@ Verifying Dance writes `launch-contracts-result.json` in the stock format and pr
 
 ## Signer
 
-Only `send` opens the signer. It uses the operator's existing Infisical CLI login through `openInfisicalCli` in `harness/launch-deploy.ts`. It reads the one secret named in `signerKey` and writes nothing to the provider. There is no option for a key, a key file or another source.
+Only `send` opens the signer. It uses the operator's existing Infisical CLI login through `openInfisicalCli` in `harness/launch-deploy.ts`. It reads the one secret named in `signerKey` at the site in `infisicalUrl` and writes nothing to the provider. There is no option for a key, a key file or another source.
 
-Before the signer is opened, the approved review must match its stored operation in every field. Its review time must be inside the approval window. Its observed base fee, gas estimate, data fee and safe block must be possible under the reviewed limits.
+Before the signer is opened, the approved review must match its stored operation in every field. Its review time must be inside the approval window. Its observed base fee, gas estimate, data fee and checked block must be possible under the reviewed limits.
 
 The secret is a `0x` private key of 64 lowercase hex digits. Its address must equal `sender` before the claim is made. The signer accepts only the reviewed unsigned hash, once. The key and the signed transaction stay in memory and are never printed or saved.
 
@@ -119,7 +129,7 @@ The whole state is read before the signer is opened, again just before the claim
 
 1. The nonce and balance must be exactly the prepared ones. One extra wei stops the step, although it would not change the transaction.
 2. The fee oracle must be exactly the one in the inputs. If the chain replaces it after Learning, Dance stops, and correcting the inputs does not help, because they are fixed for both steps.
-3. The approval must not have expired, and the safe block must not be too old.
+3. The approval must not have expired, and the checked block must not be too old. This is the current block for `included` Learning terms and the safe block otherwise. Both use the code `launch_contract_safe_stale`.
 
 Before the claim, a stop uses nothing up. Prepare and review again. After the claim, the same stop is a final hold. Nothing keeps time in reserve for signing, so do not start `send` close to the expiry.
 
@@ -137,7 +147,7 @@ For `not-sent`, `reason` separates a failed or malformed read (`read_failed_afte
 
 A final hold stays, even if the original transaction is later found to have succeeded. `verify` then prints the proof with `held: true`, but saves no proof or result, and Dance stays blocked. A crash before the result of `send` was saved is also a hold.
 
-`verify` only reads. If there is no receipt, `original` says whether the node knows the hash, whether the deployer's nonce is used at the safe block, and whether the target has code. `dispatch` and `attempted` show what this command recorded. If `attempted` is false, this command did not broadcast.
+`verify` only reads. If there is no receipt, `original` says whether the node knows the hash, whether the deployer's nonce is used at the checked block, and whether the target has code. The field is named `nonceUsedAtSafe` for both kinds of terms. `dispatch` and `attempted` show what this command recorded. If `attempted` is false, this command did not broadcast.
 
 No recovery is built or approved. Report a hold to the reviewer with that output. Any later decision must treat the first signature as still usable.
 
@@ -163,12 +173,12 @@ Dance stores `block.number` (`contracts/dance/DanceVerdictAuthorityV2.sol:137`).
 
 ## How a send can fail
 
-This list was written before the tests and code. Every refusal happens before the claim unless it says otherwise.
+This list was written before the tests and code. Every refusal happens before the claim unless it says otherwise. The `included` option came later. For Learning terms that use it, items 8, 10 and 37 use the current block in place of the safe block, and item 15 does not apply.
 
 ### Reviewed files
 
 1. A file differs from its approved digest, cannot be read or has the wrong fields.
-2. The inputs name another chain, a public fixture sender or another template. The RPC address could carry a token.
+2. The inputs name another chain, a public fixture sender or another template. The RPC address could carry a token. The Infisical site is not a plain HTTPS origin.
 3. The plan is an executed result, nests its contracts under `.contracts`, or says the capture policy is missing.
 4. The plan names another community, directory, posts contract or policy than the inputs.
 5. The calldata does not go to the standard factory, carries value, or does not produce the planned address.

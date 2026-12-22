@@ -4,18 +4,22 @@ import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
 import { privateDirectory } from "./backend-state.ts";
+import { reclaimDeadSocket } from "./community-dead-socket.ts";
 import { communityPinSocket } from "./community-release-path.ts";
 
 /** Host listener in the installed read-only-to-container authority mount.
- * Only signed release requests traverse this socket. The token stays in the vault. */
+ * Only signed release requests traverse this socket. The token stays in the vault.
+ * With the foreground lease, takes over from a host that was killed. */
 export async function listenCommunityRelease(
   readbackKeyFile: string,
   serviceOrigin: string,
   dispatch: (request: Request) => Promise<Response>,
+  assertHeld?: () => Promise<void>,
 ) {
   const file = communityPinSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
   assert(Buffer.byteLength(file) < 108, "community_pin_socket_path_too_long");
+  if (assertHeld) await reclaimDeadSocket(file, assertHeld);
   const origin = new URL(serviceOrigin);
   // A disconnected client can leave a pin journal write in flight after
   // server.close() finishes. Keep the journal and vault alive until it settles.

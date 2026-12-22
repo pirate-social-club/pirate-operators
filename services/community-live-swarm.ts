@@ -52,6 +52,7 @@ interface EventRow {
   confirmedAtMs?: number;
   error?: string;
 }
+type LiveFeedWriter = Pick<FeedWriter, "downloadPayload" | "uploadPayload">;
 interface Runtime {
   prepaidChecked?: boolean;
   active: Map<number, Promise<void>>;
@@ -85,7 +86,23 @@ const MEDIA_ATTEMPT_LIMIT = 8 * RETRIES;
 // No client waits for a feed POST longer than 20 s. Leave another 10 s before
 // sending the same bytes to the same slot again.
 const SOC_QUIET_MS = 30_000;
+// Bee's own timeout option does not cancel a request, so recovery sets limits.
+// A feed call must end before SOC_QUIET_MS lets the same slot be sent again.
+const FEED_CALL_MS = 20_000;
+const MEDIA_UPLOAD_MS = 60_000;
+// How long one broadcast can hold up the recovery of the next one.
+const RECOVERY_TURN_MS = 30_000;
+// A missing close is sent again at most five times. The waits after those
+// sends are 30, 60, 120, 240 and 480 seconds.
+const CLOSING_RESENDS = 5;
+const closingWait = (resends: number) => SOC_QUIET_MS * 2 ** Math.max(0, resends - 1);
+// After that, only look for a late arrival, this often, until the replay expires.
+const STOPPED_READ_MS = 600_000;
 const SOC_OUTSTANDING = "swarm_paid_soc_outstanding";
+// Saved together with a paid playlist's first slot, and replaced just before
+// its first feed POST. Only this mark proves that nothing was sent. A row
+// without it may have been sent and refused, or come from an older release.
+const SOC_UNSENT = "swarm_paid_soc_unsent";
 const LEASE_LOST = "swarm_publication_lease_lost";
 const PLAYLIST_REFERENCE_SCHEMA = "pirate.live-playlist-reference/1";
 const MAX_DIRECT_FEED_PLAYLIST_BYTES = 3_800;
@@ -99,6 +116,8 @@ interface ViewerRead {
   deadline: number;
   signal: AbortSignal;
   onSlowFeed?: () => void;
+  /** Search the feed of a live broadcast instead of reading its newest confirmed slot. */
+  search?: boolean;
 }
 
 function viewerRemaining(viewer: ViewerRead) {
@@ -126,6 +145,33 @@ function recoverySleep(ms: number) {
     const timer = setTimeout(resolve, ms) as unknown as { unref?: () => void };
     timer.unref?.();
   });
+}
+/** End a call at its limit even if it ignores cancellation. */
+async function within<T>(limitMs: number, call: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error("swarm_call_timeout");
+      reject(error);
+      controller.abort(error);
+    }, limitMs);
+  });
+  try {
+    return await Promise.race([call(controller.signal), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** Wait for the work or the limit, whichever is first. The work keeps running. */
+async function settlesWithin(work: Promise<unknown>, limitMs: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), limitMs); });
+  try {
+    return await Promise.race([work.then(() => true), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -213,6 +259,20 @@ function pastConfirmedSlots(index: FeedIndex, rows: readonly EventRow[]) {
       index = new FeedIndex(row.feedIndex).next();
   }
   return index;
+}
+/** The slot after the last confirmed playlist, if the journal alone shows that it is free. Every feed
+ * write saves its slot first, so a saved slot that is not confirmed may already be public. Any doubt
+ * returns nothing, and the caller searches the feed. */
+function journaledNextSlot(rows: readonly EventRow[], state: PublicationRow) {
+  if (state.finalSequence !== undefined || state.finalFeedIndex !== undefined) return undefined;
+  let last = "";
+  for (const row of rows) {
+    if (row.kind !== "playlist" || !row.feedIndex) continue;
+    // Saved indexes are fixed-width lowercase hex, so they sort as text.
+    if (row.status !== "confirmed" || !/^[0-9a-f]{16}$/.test(row.feedIndex) || row.feedIndex <= last) return undefined;
+    last = row.feedIndex;
+  }
+  return last ? new FeedIndex(last).next() : undefined;
 }
 function playlistMediaPaths(text: string) {
   const paths = new Set<string>();
@@ -738,8 +798,10 @@ export function createSwarmLiveTransport(
   }
   async function markUploading(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
     const fence = workerFence(broadcast, runtime);
+    // Another try does not change whether the saved slot was ever sent to.
     const marked = await db.prepare(
-      `UPDATE live_swarm_publication_events SET status='uploading', attempts=attempts+1, error=NULL
+      `UPDATE live_swarm_publication_events SET status='uploading', attempts=attempts+1,
+         error=CASE WHEN feed_index IS NOT NULL AND error='${SOC_UNSENT}' THEN error ELSE NULL END
        WHERE community_id=? AND broadcast_id=? AND sequence=? AND status IN ('pending','uploading')${fence.sql}`,
     ).bind(broadcast.communityId, broadcast.id, row.sequence, ...fence.args).run();
     if ((runtime.slice || "paidOwner" in config) && !marked.meta.changes) throw new Error(LEASE_LOST);
@@ -766,17 +828,34 @@ export function createSwarmLiveTransport(
   }
   async function setPlaylistIntent(broadcast: LiveBroadcastView, runtime: Runtime, sequence: number, feedIndex: string, payloadSha256: string, fileReference?: string) {
     const fence = workerFence(broadcast, runtime);
+    // Only a paid row's first slot is known to be unsent.
     const saved = await db.prepare(
-      `UPDATE live_swarm_publication_events SET feed_index=?, payload_sha256=?, reference=COALESCE(reference,?)
+      `UPDATE live_swarm_publication_events SET feed_index=?, payload_sha256=?, reference=COALESCE(reference,?),
+         error=CASE WHEN ? AND feed_index IS NULL THEN '${SOC_UNSENT}' ELSE error END
        WHERE community_id=? AND broadcast_id=? AND sequence=? AND status='uploading'${fence.sql}`,
-    ).bind(feedIndex, payloadSha256, fileReference ?? null, broadcast.communityId, broadcast.id, sequence, ...fence.args).run();
+    ).bind(feedIndex, payloadSha256, fileReference ?? null, "paidOwner" in config ? 1 : 0,
+      broadcast.communityId, broadcast.id, sequence, ...fence.args).run();
     // Another publisher settled this row. Never write a slot the journal does not hold.
     if (!saved.meta.changes) throw new Error(LEASE_LOST);
   }
-  function writerFor(row: PublicationRow, runtime?: Runtime) {
-    return bee.feed.makeWriter(new Topic(row.feedTopic), key, runtime && requestIO(runtime));
+  // A request slice already limits its own calls. Everything else, including
+  // scheduled recovery, gets a fresh limit for each call.
+  function writerFor(row: PublicationRow, runtime?: Runtime): LiveFeedWriter {
+    const writer = (request?: { signal: AbortSignal }) => bee.feed.makeWriter(new Topic(row.feedTopic), key, request);
+    const request = runtime && requestIO(runtime);
+    if (request) return writer(request);
+    return {
+      downloadPayload: (options) => within(FEED_CALL_MS, async signal => writer({ signal }).downloadPayload(options)),
+      uploadPayload: (batch, payload, options) =>
+        within(FEED_CALL_MS, async signal => writer({ signal }).uploadPayload(batch, payload, options)),
+    };
   }
-  async function nextFeedIndex(writer: FeedWriter) {
+  function uploadFile(limitMs: number, batch: string, bytes: Uint8Array, name: string, contentType: string, runtime?: Runtime) {
+    const upload = (request: { signal: AbortSignal }) => bee.file.upload(batch, bytes, name, { contentType }, request);
+    const request = runtime && requestIO(runtime);
+    return request ? upload(request) : within(limitMs, async signal => upload({ signal }));
+  }
+  async function nextFeedIndex(writer: LiveFeedWriter) {
     try {
       const latest = await writer.downloadPayload();
       return latest.feedIndexNext ?? latest.feedIndex.next();
@@ -785,7 +864,7 @@ export function createSwarmLiveTransport(
       throw new Error("swarm_feed_index_unconfirmed");
     }
   }
-  async function payloadState(writer: FeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
+  async function payloadState(writer: LiveFeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
     if (!indexHex || !expectedSha256) return "absent" as const;
     try {
       const result = await writer.downloadPayload({ index: new FeedIndex(indexHex) });
@@ -795,7 +874,7 @@ export function createSwarmLiveTransport(
       return "inconclusive" as const;
     }
   }
-  async function payloadMatches(writer: FeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
+  async function payloadMatches(writer: LiveFeedWriter, indexHex: string | undefined, expectedSha256: string | undefined) {
     return (await payloadState(writer, indexHex, expectedSha256)) === "match";
   }
   async function publishMedia(broadcast: LiveBroadcastView, runtime: Runtime, row: EventRow) {
@@ -815,11 +894,8 @@ export function createSwarmLiveTransport(
         const object = await bucket.get(versionKey(broadcast.communityId, broadcast.id, current));
         if (!object) throw new Error("swarm_versioned_media_missing");
         const bytes = new Uint8Array(await object.arrayBuffer());
-        const uploaded = await bee.file.upload(
-          await postageFor(broadcast), bytes, current.path,
-          { contentType: current.path.endsWith(".m4s") || current.path.endsWith(".mp4") ? "video/mp4" : "application/octet-stream" },
-          requestIO(runtime),
-        );
+        const uploaded = await uploadFile(MEDIA_UPLOAD_MS, await postageFor(broadcast), bytes, current.path,
+          current.path.endsWith(".m4s") || current.path.endsWith(".mp4") ? "video/mp4" : "application/octet-stream", runtime);
         if (closed) return;
         await finishEvent(broadcast, runtime, current.sequence, { status: "confirmed", reference: referenceHex(uploaded.reference) });
         return;
@@ -975,10 +1051,13 @@ export function createSwarmLiveTransport(
         const indirect = rewrittenBytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES;
         const paidPointer = indirect && "paidOwner" in config;
         const savedIndex = current.feedIndex;
+        const unsent = "paidOwner" in config && (!savedIndex || current.error === SOC_UNSENT);
         const selectSlot = async () => {
           const writer = writerFor(state, runtime);
+          // A search can outlast this turn, and the next turn would start it again.
           const index = savedIndex ? new FeedIndex(savedIndex)
-            : pastConfirmedSlots(await nextFeedIndex(writer), rows);
+            : ("paidOwner" in config ? journaledNextSlot(rows, state) : undefined)
+              ?? pastConfirmedSlots(await nextFeedIndex(writer), rows);
           return { writer, index };
         };
         const selected = paidPointer ? await selectSlot() : undefined;
@@ -988,11 +1067,8 @@ export function createSwarmLiveTransport(
             if (!current.feedIndex) throw new Error("swarm_pointer_intent_missing");
             playlistReference = referenceHex(current.reference);
           } else {
-            const uploadedPlaylist = await bee.file.upload(
-              await postageFor(broadcast), rewrittenBytes, `playlist-${current.sequence}.m3u8`,
-              { contentType: "application/vnd.apple.mpegurl" },
-              requestIO(runtime),
-            );
+            const uploadedPlaylist = await uploadFile(FEED_CALL_MS, await postageFor(broadcast), rewrittenBytes,
+              `playlist-${current.sequence}.m3u8`, "application/vnd.apple.mpegurl", runtime);
             playlistReference = referenceHex(uploadedPlaylist.reference);
           }
           payload = JSON.stringify({ schema: PLAYLIST_REFERENCE_SCHEMA, reference: playlistReference });
@@ -1008,7 +1084,9 @@ export function createSwarmLiveTransport(
         await setPlaylistIntent(broadcast, runtime, current.sequence, indexHex, payloadHash,
           paidPointer ? playlistReference : undefined);
         if (paidPointer && intakeClosed(runtime)) return;
-        if (current.feedIndex) {
+        // Proving a slot empty can be as slow as a search. Skip it only for a
+        // row that is marked as never sent.
+        if (current.feedIndex && !unsent) {
           const existing = await payloadState(writer, indexHex, payloadHash);
           if (existing === "match") {
             if (closed || !(await hasLease(broadcast, runtime))) throw new Error(LEASE_LOST);
@@ -1039,8 +1117,8 @@ export function createSwarmLiveTransport(
           // Write ahead of the network handoff, including on cold recovery.
           // A lost D1 reply must not fall through to the generic row reset.
           protectedSlot = true;
-          const armed = outstandingMarker();
-          await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, null, armed);
+          const armed = outstandingMarker(), before = unsent ? SOC_UNSENT : null;
+          await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, before, armed);
           let handedOff = false;
           try {
             requestIO(runtime);
@@ -1056,7 +1134,7 @@ export function createSwarmLiveTransport(
             const rejected = typeof status === "number" &&
               [400, 401, 403, 404, 409, 413, 416, 429, 503].includes(status);
             if (handedOff && !rejected) return;
-            await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, armed, null);
+            await dispatchMarker(broadcast, runtime, sequence, indexHex, payloadHash, armed, handedOff ? null : before);
             protectedSlot = false;
             throw error;
           }
@@ -1420,44 +1498,86 @@ export function createSwarmLiveTransport(
     }
     return runtime.pumpPromise;
   }
+  function feedReader(state: PublicationRow, signal: AbortSignal) {
+    return bee.feed.makeReader(new Topic(state.feedTopic), key.publicKey().address(), { signal });
+  }
+  /** The playlist in a feed payload, or in the file it names. The signed feed authenticates the
+   * pointer, not the bytes returned by the gateway. */
+  async function payloadPlaylist(payload: Uint8Array, signal: () => AbortSignal) {
+    const text = new TextDecoder().decode(payload);
+    if (text.startsWith("#EXTM3U")) return payload;
+    const decoded = JSON.parse(text);
+    if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
+    const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
+    const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
+      redirect: "manual",
+      signal: signal(),
+      ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
+    });
+    if (response.status !== 200 || response.redirected) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  /** Read back the playlist at one confirmed row's own slot. A feed search can miss a new slot, or
+   * outlast End. Returns nothing if a read fails or finds nothing, since a later read may succeed. */
+  async function slotPlaylist(state: PublicationRow, row: EventRow, until: number) {
+    if (!row.feedIndex || !row.payloadSha256) return "conflict" as const;
+    const index = new FeedIndex(row.feedIndex);
+    const limit = () => Math.min(FEED_CALL_MS, until - Date.now());
+    try {
+      let limitMs = limit();
+      if (limitMs <= 0) return undefined;
+      const { payload } = await within(limitMs, signal => feedReader(state, signal).downloadPayload({ index }));
+      const bytes = payload.toUint8Array();
+      if (await sha256Hex(bytes) !== row.payloadSha256) return "conflict" as const;
+      limitMs = limit();
+      if (limitMs <= 0) return undefined;
+      return await within(limitMs, signal => payloadPlaylist(bytes, () => signal)) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  async function confirmedSlot(broadcast: LiveBroadcastView) {
+    const row = await db.prepare(
+      `SELECT feed_index AS "index", payload_sha256 AS hash FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND status='confirmed'
+         AND feed_index IS NOT NULL AND payload_sha256 IS NOT NULL ORDER BY sequence DESC LIMIT 1`,
+    ).bind(broadcast.communityId, broadcast.id).first<{ index: string; hash: string }>();
+    return row ?? undefined;
+  }
   // Cache one immutable reconstruction only. Always fetch and hash fresh remote bytes.
   let verifiedVersion: { key: string; digest: string } | undefined;
   async function downloadPlaylist(broadcast: LiveBroadcastView, viewer?: ViewerRead) {
     try {
       const state = await ensurePublication(broadcast, viewer !== undefined);
+      // A feed search can take longer than a viewer waits, and the journal already names the slot.
+      // A sealed replay has only that slot. It never falls back to a search.
+      const sealed = state.finalSequence !== undefined;
+      if (viewer && sealed && (!state.finalFeedIndex || !state.finalPayloadSha256)) return null;
+      const slot = !viewer ? undefined
+        : sealed ? { index: state.finalFeedIndex!, hash: state.finalPayloadSha256! }
+        : viewer.search ? undefined : await confirmedSlot(broadcast);
       // A feed lookup can outlast the retry threshold. Keep it in flight
       // until a verified result wins or the shared viewer budget expires.
       const onSlowFeed = viewer?.onSlowFeed;
       const signal = viewer
         ? viewerSignal(viewer, PLAYLIST_READ_BUDGET_MS)
         : AbortSignal.timeout(20_000);
-      const reader = bee.feed.makeReader(
-        new Topic(state.feedTopic), key.publicKey().address(),
-        { signal },
-      );
+      const reader = feedReader(state, signal);
       const timer = onSlowFeed && setTimeout(onSlowFeed, VIEWER_READ_TIMEOUT_MS);
-      const result = await reader.downloadPayload().finally(() => {
+      const result = await reader.downloadPayload(slot && { index: new FeedIndex(slot.index) }).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
       });
       if (viewer) viewerRemaining(viewer);
       const payload = result.payload.toUint8Array();
       const index = result.feedIndex.toHex();
-      if (viewer && state.finalSequence !== undefined &&
-          (index !== state.finalFeedIndex || await sha256Hex(payload) !== state.finalPayloadSha256)) return null;
-      const text = new TextDecoder().decode(payload);
-      if (text.startsWith("#EXTM3U")) return payload;
-
-      // The signed feed authenticates the pointer, not the bytes returned by the gateway.
-      const decoded = JSON.parse(text);
-      if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
-      const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
-      const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
-        redirect: "manual",
-        signal: viewer ? viewerSignal(viewer) : signal,
-        ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
-      });
-      if (response.status !== 200 || response.redirected) return null;
-      const playlist = new Uint8Array(await response.arrayBuffer());
+      if (slot && (index !== slot.index || await sha256Hex(payload) !== slot.hash)) return null;
+      const playlist = await payloadPlaylist(payload, () => viewer ? viewerSignal(viewer) : signal);
+      // The slot's hash covers a playlist held in the feed itself. One found by a search still has
+      // to match a journaled version below.
+      if (!playlist || (playlist === payload && (slot || !viewer))) return playlist;
       // Recovery and sealing compare against their own pending version before committing it.
       if (viewer) {
         viewerRemaining(viewer);
@@ -1625,10 +1745,17 @@ export function createSwarmLiveTransport(
       runtime.admissionRecoveryRunning = false;
     });
   }
+  type ClosingIntent = {
+    index: string; hash: string; reference?: string; sentAtMs?: number;
+    // Resends so far, when sending stopped, and the earliest time for the next
+    // resend or, once stopped, for the next read.
+    resends?: number; nextAtMs?: number; stoppedAtMs?: number;
+  };
   type Recoverable = LiveBroadcastView & {
     hostCapture?: HostCapture;
-    recovery?: { source: number; closing: number; intent?: { index: string; hash: string } };
+    recovery?: { source: number; closing: number; intent?: ClosingIntent };
   };
+  const invalidDeadline = "live_replay_deadline_invalid";
   function recoveredBroadcast(value: unknown): Recoverable | null {
     if (!value || typeof value !== "object") return null;
     const broadcast = value as LiveBroadcastView;
@@ -1640,6 +1767,8 @@ export function createSwarmLiveTransport(
       broadcast.mediaTransport !== "swarm"
     )
       return null;
+    if (!Number.isSafeInteger(broadcast.replayUntilMs) || broadcast.replayUntilMs <= 0 ||
+        broadcast.replayUntilMs > 8_640_000_000_000_000) throw new CommunityError(invalidDeadline, 503);
     return broadcast;
   }
   // Record the immutable replay boundary before any recovery write. The one
@@ -1649,10 +1778,12 @@ export function createSwarmLiveTransport(
     if (!capture || !captureExpired(capture, Date.now())) return false;
     const state = await publication(broadcast);
     const rows = await events(broadcast);
-    const latest = rows.findLast(row => row.kind === "playlist");
+    // A newer playlist without a receipt cannot be a replay source. If it holds
+    // a feed slot, recordingBoundary still refuses to write past it.
+    const latest = rows.findLast(row => row.kind === "playlist" && row.status === "confirmed");
     const now = Date.now();
     if (state.leaseExpiresAtMs > now) return true;
-    if (!admitted && latest?.status === "confirmed" && await playlistAdmissionReady(broadcast)) {
+    if (!admitted && latest && await playlistAdmissionReady(broadcast)) {
       await reconcileAdmission(broadcast);
       return true;
     }
@@ -1829,9 +1960,111 @@ export function createSwarmLiveTransport(
     return { ...input, bytes: new TextEncoder().encode(joined.join("\n") + "\n") };
   }
 
+  // A committed intent does not say whether its request ever left. Follow the
+  // same rule as resolveDispatched: one 404 is not proof, so send only after the
+  // quiet period, repeated 404s for the exact slot and a feed still at the
+  // source. Each resend doubles the next wait. After the last one, the same
+  // proof of absence stops sending for good. See claimStoppedRead for what follows.
+  // Returns the revision to finish with, or undefined to stop here.
+  async function resendClosing(broadcast: Recoverable, revision: number, intent: ClosingIntent, expected: string,
+    state: PublicationRow, prior: EventRow) {
+    const writer = writerFor(state), resends = intent.resends ?? 0;
+    const due = intent.sentAtMs === undefined ? 0 : Math.max(intent.nextAtMs ?? 0, intent.sentAtMs + SOC_QUIET_MS);
+    for (let attempt = 0; attempt < RETRIES; attempt++) {
+      if (attempt) await sleep(500 * attempt);
+      if (closed) return;
+      const slot = await payloadState(writer, intent.index, intent.hash);
+      if (slot === "match") return revision;
+      if (slot !== "absent") return;
+      if (Date.now() < due) return;
+    }
+    if (state.finalSequence !== undefined) return;
+    const latest = await writer.downloadPayload();
+    if (latest.feedIndex.toHex() !== prior.feedIndex ||
+        await sha256Hex(latest.payload.toUint8Array()) !== prior.payloadSha256) return;
+    const payload = intent.reference
+      ? JSON.stringify({ schema: PLAYLIST_REFERENCE_SCHEMA, reference: intent.reference }) : expected;
+    if (await sha256Hex(new TextEncoder().encode(payload)) !== intent.hash) return;
+    const batch = await postageFor(broadcast);
+    const now = Date.now(), stop = resends >= CLOSING_RESENDS;
+    if (now >= broadcast.replayUntilMs) return;
+    // An intent from an older release has no send time. Start its delay now.
+    const send = !stop && intent.sentAtMs !== undefined;
+    const next: ClosingIntent = stop
+      ? { ...intent, stoppedAtMs: now, nextAtMs: now + STOPPED_READ_MS } : send
+      ? { ...intent, sentAtMs: now, resends: resends + 1, nextAtMs: now + closingWait(resends + 1) }
+      : { ...intent, sentAtMs: now, nextAtMs: now + SOC_QUIET_MS };
+    // The revision admits one sender. Count the resend before the handoff, so
+    // a crash can use up an attempt but never add one.
+    const claim = await db.prepare(
+      `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.recovery.intent',json(?)),
+         revision=revision+1, updated_at_ms=?
+       WHERE community_id=? AND broadcast_id=? AND revision=? AND admission_state='ended'
+       AND json_extract(broadcast_json,'$.recovery.intent.index')=?
+       AND json_extract(broadcast_json,'$.recovery.intent.hash')=?`,
+    ).bind(JSON.stringify(next), now, broadcast.communityId, broadcast.id, revision, intent.index, intent.hash).run();
+    if (stop && claim.meta.changes) console.error(JSON.stringify({
+      level: "error", event: "live_replay_resend_stopped", broadcastId: broadcast.id, resends,
+    }));
+    if (!claim.meta.changes || !send || closed || Date.now() >= broadcast.replayUntilMs) return;
+    try {
+      await writer.uploadPayload(batch, payload, { index: new FeedIndex(intent.index) });
+    } catch {
+      // Only verified readback can turn an uncertain send into a replay.
+    }
+    return revision + 1;
+  }
+
+  // Nothing is sent once a close has stopped, but its last request may still
+  // land. Claim each read before it starts, so workers share one schedule.
+  // Returns the revision to read with, or undefined to stop here.
+  async function claimStoppedRead(broadcast: Recoverable, revision: number, intent: ClosingIntent) {
+    const now = Date.now();
+    if (now < (intent.nextAtMs ?? 0)) return;
+    const claim = await db.prepare(
+      `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.recovery.intent.nextAtMs',?),
+         revision=revision+1, updated_at_ms=?
+       WHERE community_id=? AND broadcast_id=? AND revision=? AND admission_state='ended'`,
+    ).bind(now + STOPPED_READ_MS, now, broadcast.communityId, broadcast.id, revision).run();
+    return claim.meta.changes ? revision + 1 : undefined;
+  }
+
+  // Viewers already see an expired replay at its deadline, whatever kept it
+  // from closing. Record it as lost, so it cannot hold back upgrades or the
+  // removal of its stored files. This needs only the clock: an unreadable node,
+  // a conflicting slot or an unusable recording must not keep it pending. The
+  // recovery record stays as evidence; without replayPending nothing acts on it.
+  // Match the JS check in recoveredBroadcast. SQLite extracts false and true
+  // as 0 and 1, so a range check alone would accept a boolean deadline.
+  const deadline = "json_extract(broadcast_json,'$.replayUntilMs')";
+  const validDeadline = `COALESCE(json_type(broadcast_json,'$.replayUntilMs') IN ('integer','real')
+    AND ${deadline} BETWEEN 1 AND 8640000000000000 AND ${deadline}=CAST(${deadline} AS INTEGER),0)`;
+  async function settleExpiredReplays() {
+    const now = Date.now();
+    const lost = await db.prepare(
+      `UPDATE live_broadcasts SET broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.replayLostAtMs',?),
+         revision=revision+1, updated_at_ms=?
+       WHERE admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1
+         AND ${validDeadline} AND ${deadline}<=?
+       RETURNING broadcast_id AS broadcastId, json_extract(broadcast_json,'$.replayUntilMs') AS replayUntilMs,
+         json_extract(broadcast_json,'$.recovery.intent.resends') AS resends,
+         json_extract(broadcast_json,'$.recovery.intent.stoppedAtMs') AS stoppedAtMs`,
+    ).bind(now, now, now).all<Record<string, unknown>>();
+    for (const row of lost.results) console.error(JSON.stringify({ level: "error", event: "live_replay_lost", ...row }));
+  }
+
   async function finishExpired(broadcast: Recoverable, revision: number) {
     const boundary = broadcast.recovery;
     if (!boundary || !broadcast.replayPending || broadcast.endReason !== "grace_expired") return;
+    // Check again right before each send: the deadline can pass during a turn.
+    const expired = () => Date.now() >= broadcast.replayUntilMs;
+    if (expired()) return;
+    const stopped = boundary.intent?.stoppedAtMs !== undefined;
+    if (stopped) {
+      const current = await claimStoppedRead(broadcast, revision, boundary.intent!);
+      if (current === undefined) return;
+      revision = current;
+    }
     const snapshot = await recordingBoundary(broadcast, boundary.source);
     if (!snapshot) return;
     const { state, prior, original, rewritten, alreadyClosed, suffix, later } = snapshot;
@@ -1860,29 +2093,36 @@ export function createSwarmLiveTransport(
           httpMetadata: { contentType: "application/vnd.apple.mpegurl" }, customMetadata: { ingestsha256: digest },
         });
         const bytes = new TextEncoder().encode(expected);
-        let payload = expected;
+        const batch = await postageFor(broadcast);
+        let payload = expected, reference: string | undefined;
+        if (expired()) return;
         if (bytes.byteLength > MAX_DIRECT_FEED_PLAYLIST_BYTES) {
-          const reference = referenceHex(await bee.file.upload(await postageFor(broadcast), bytes, `playlist-${sequence}.m3u8`,
-            { contentType: "application/vnd.apple.mpegurl" }));
+          reference = referenceHex(await uploadFile(FEED_CALL_MS, batch, bytes, `playlist-${sequence}.m3u8`,
+            "application/vnd.apple.mpegurl"));
           payload = JSON.stringify({ schema: PLAYLIST_REFERENCE_SCHEMA, reference });
         }
-        intent = { index: next.toHex(), hash: await sha256Hex(new TextEncoder().encode(payload)) };
-        // Only the winner can send. After a crash or lost reply recovery only
-        // reads this exact index, even if the provider currently returns 404.
+        intent = { index: next.toHex(), hash: await sha256Hex(new TextEncoder().encode(payload)),
+          ...(reference ? { reference } : {}), sentAtMs: Date.now() };
+        // Only the winner can send. After a crash or lost reply, recovery reads
+        // this exact index first. See resendClosing for when it may send again.
         const claim = await db.prepare(
           `UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.recovery.intent',json(?)),
              revision=revision+1, updated_at_ms=?
            WHERE community_id=? AND broadcast_id=? AND revision=? AND admission_state='ended'
            AND json_extract(broadcast_json,'$.recovery.intent') IS NULL`,
         ).bind(JSON.stringify(intent), Date.now(), ...args, revision).run();
-        if (!claim.meta.changes) return;
+        if (!claim.meta.changes || expired()) return;
         revision++;
         try {
-          await writer.uploadPayload(await postageFor(broadcast), payload, { index: next });
+          await writer.uploadPayload(batch, payload, { index: next });
         } catch {
           // Only verified readback below can turn an uncertain send into a replay.
         }
       }
+    } else if ("paidOwner" in config && !stopped) {
+      const current = await resendClosing(broadcast, revision, intent, expected, state, prior);
+      if (current === undefined) return;
+      revision = current;
     }
     if (!(await payloadMatches(writer, intent.index, intent.hash))) return;
     const latest = await writer.downloadPayload();
@@ -1902,8 +2142,9 @@ export function createSwarmLiveTransport(
       db.prepare(
         `UPDATE live_swarm_publications SET final_sequence=?, final_feed_index=?, final_payload_sha256=?,
            final_confirmed_at_ms=?, next_sequence=MAX(next_sequence,?), final_error=NULL, updated_at_ms=?
-         WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL`,
-      ).bind(sequence, intent.index, intent.hash, now, sequence + 1, now, ...args),
+         WHERE community_id=? AND broadcast_id=? AND final_sequence IS NULL
+           AND EXISTS (SELECT 1 FROM live_broadcasts WHERE community_id=? AND broadcast_id=? AND revision=?)`,
+      ).bind(sequence, intent.index, intent.hash, now, sequence + 1, now, ...args, ...args, revision),
       db.prepare(
         `UPDATE live_broadcasts SET broadcast_json=json_remove(broadcast_json,'$.replayPending','$.recovery'),
            revision=revision+1, updated_at_ms=? WHERE community_id=? AND broadcast_id=? AND revision=?
@@ -1915,6 +2156,7 @@ export function createSwarmLiveTransport(
 
   // Recovery mutates ordering and can remove completed replays. Seek by the
   // last fetched key rather than offset, and count only eligible broadcasts.
+  // A stopped close is eligible when its next read is due.
   async function* recoveryCandidates() {
     const selected = new Set<string>();
     let rejected: CommunityError | undefined;
@@ -1924,10 +2166,12 @@ export function createSwarmLiveTransport(
         `SELECT broadcast_json,revision,admission_state,admission_state='ended' AS ended,
                 updated_at_ms,community_id,broadcast_id FROM live_broadcasts
          WHERE (admission_state IN ('preparing','live')
-            OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1))
+            OR (admission_state='ended' AND json_valid(broadcast_json) AND json_extract(broadcast_json,'$.replayPending')=1
+              AND (NOT ${validDeadline} OR json_extract(broadcast_json,'$.recovery.intent.stoppedAtMs') IS NULL
+                OR COALESCE(json_extract(broadcast_json,'$.recovery.intent.nextAtMs'),0)<=?)))
            AND ((admission_state='ended'),updated_at_ms,community_id,broadcast_id) > (?,?,?,?)
          ORDER BY ended,updated_at_ms,community_id,broadcast_id LIMIT 25`,
-      ).bind(...cursor).all<{
+      ).bind(Date.now(), ...cursor).all<{
         broadcast_json: string; revision: number; admission_state: string; ended: number;
         updated_at_ms: number; community_id: string; broadcast_id: string;
       }>();
@@ -1939,7 +2183,8 @@ export function createSwarmLiveTransport(
         let broadcast: Recoverable | null;
         try {
           broadcast = recoveredBroadcast(JSON.parse(row.broadcast_json));
-        } catch {
+        } catch (error) {
+          if (error instanceof CommunityError && error.code === invalidDeadline) rejected ??= error;
           continue;
         }
         if (!broadcast || ("paidAdmission" in broadcast) !== ("paidOwner" in config)) continue;
@@ -1963,53 +2208,69 @@ export function createSwarmLiveTransport(
     if (rejected) throw rejected;
   }
 
+  type RecoveryCandidate = { broadcast: Recoverable; row: { revision: number; admission_state: string } };
+  async function recoverBroadcast({ broadcast, row }: RecoveryCandidate) {
+    if (broadcast.replayPending) {
+      await finishExpired(broadcast, Number(row.revision)).catch(() => undefined);
+      return;
+    }
+    const state = await ensurePublication(broadcast);
+    if (broadcast.hostCapture && captureExpired(broadcast.hostCapture, Date.now())) {
+      if (await expireCapture(broadcast, Number(row.revision), row.admission_state === "live").catch(() => true)) return;
+    }
+    const unfinished = await db.prepare(
+      `SELECT MIN(received_at_ms) AS received_at_ms, COUNT(*) AS count FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=? AND status IN ('pending','uploading')`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+    const receivedAtMs = Number(unfinished?.received_at_ms ?? 0);
+    if (!Number(unfinished?.count ?? 0)) {
+      if (!closed) await reconcileAdmission(broadcast);
+      return;
+    }
+    if (!state.leaseOwner && state.leaseExpiresAtMs === 0 && Date.now() - receivedAtMs < UNCLAIMED_RECOVERY_DELAY_MS) return;
+    const runtime = runtimeFor(broadcast);
+    queueAdmissionRecovery(broadcast, runtime);
+    const args = [broadcast.communityId, broadcast.id];
+    await reopenFeedIntent(broadcast, `EXISTS (SELECT 1 FROM live_swarm_publications p
+      WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL)
+      AND EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=?
+      AND b.admission_state IN ('preparing','live'))`, [...args, ...args]);
+    const through = await db.prepare(
+      `SELECT COALESCE(MAX(sequence),0) AS sequence FROM live_swarm_publication_events
+       WHERE community_id=? AND broadcast_id=?`,
+    ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
+    const throughSequence = Number(through?.sequence ?? 0);
+    const running = wake(broadcast, runtime, Number.isSafeInteger(throughSequence) ? throughSequence : 0);
+    if (running) await running;
+    if (!closed) await reconcileAdmission(broadcast);
+    if (options?.releaseRecoveredLease && runtime.leaseOwner && !closed)
+      await db.prepare(
+        `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0, updated_at_ms=?
+         WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
+      ).bind(Date.now(), broadcast.communityId, broadcast.id, runtime.leaseOwner).run();
+  }
   async function recoverActiveBroadcasts() {
     if (closed) return;
     const table = await db.prepare(
       `SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'`,
     ).first<Record<string, unknown>>();
     if (!table) return;
-    for await (const { broadcast, row } of recoveryCandidates()) {
-      if (closed) return;
-      if (broadcast.replayPending) {
-        await finishExpired(broadcast, Number(row.revision)).catch(() => undefined);
-        continue;
+    await settleExpiredReplays();
+    // A broadcast that outlasts its turn keeps running while the next ones
+    // start. Wait for all of them before the caller can close this transport.
+    const unfinished: Promise<void>[] = [];
+    try {
+      for await (const candidate of recoveryCandidates()) {
+        if (closed) return;
+        const work = recoverBroadcast(candidate);
+        if (await settlesWithin(work, RECOVERY_TURN_MS)) continue;
+        work.catch(() => undefined);
+        unfinished.push(work);
       }
-      const state = await ensurePublication(broadcast);
-      if (broadcast.hostCapture && captureExpired(broadcast.hostCapture, Date.now())) {
-        if (await expireCapture(broadcast, Number(row.revision), row.admission_state === "live").catch(() => true)) continue;
-      }
-      const unfinished = await db.prepare(
-        `SELECT MIN(received_at_ms) AS received_at_ms, COUNT(*) AS count FROM live_swarm_publication_events
-         WHERE community_id=? AND broadcast_id=? AND status IN ('pending','uploading')`,
-      ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
-      const receivedAtMs = Number(unfinished?.received_at_ms ?? 0);
-      if (!Number(unfinished?.count ?? 0)) {
-        if (!closed) await reconcileAdmission(broadcast);
-        continue;
-      }
-      if (!state.leaseOwner && state.leaseExpiresAtMs === 0 && Date.now() - receivedAtMs < UNCLAIMED_RECOVERY_DELAY_MS) continue;
-      const runtime = runtimeFor(broadcast);
-      queueAdmissionRecovery(broadcast, runtime);
-      const args = [broadcast.communityId, broadcast.id];
-      await reopenFeedIntent(broadcast, `EXISTS (SELECT 1 FROM live_swarm_publications p
-        WHERE p.community_id=? AND p.broadcast_id=? AND p.final_sequence IS NULL)
-        AND EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=?
-        AND b.admission_state IN ('preparing','live'))`, [...args, ...args]);
-      const through = await db.prepare(
-        `SELECT COALESCE(MAX(sequence),0) AS sequence FROM live_swarm_publication_events
-         WHERE community_id=? AND broadcast_id=?`,
-      ).bind(broadcast.communityId, broadcast.id).first<Record<string, unknown>>();
-      const throughSequence = Number(through?.sequence ?? 0);
-      const running = wake(broadcast, runtime, Number.isSafeInteger(throughSequence) ? throughSequence : 0);
-      if (running) await running;
-      if (!closed) await reconcileAdmission(broadcast);
-      if (options?.releaseRecoveredLease && runtime.leaseOwner && !closed)
-        await db.prepare(
-          `UPDATE live_swarm_publications SET lease_owner=NULL, lease_expires_at_ms=0, updated_at_ms=?
-           WHERE community_id=? AND broadcast_id=? AND lease_owner=?`,
-        ).bind(Date.now(), broadcast.communityId, broadcast.id, runtime.leaseOwner).run();
+    } finally {
+      await Promise.allSettled(unfinished);
     }
+    await Promise.all(unfinished);
   }
   if (options?.recoverOnStart !== false)
     void (async () => {
@@ -2019,8 +2280,10 @@ export function createSwarmLiveTransport(
           await recoverActiveBroadcasts();
           return;
         } catch (error) {
-          // A rejected binding cannot be repaired by retrying the startup scan.
-          if (error instanceof CommunityError && error.code === "live_paid_writer_invalid") return;
+          // Retrying cannot repair a stored binding or deadline. The scan has
+          // already offered the other eligible recordings a recovery turn.
+          if (error instanceof CommunityError &&
+              (error.code === "live_paid_writer_invalid" || error.code === invalidDeadline)) return;
           await recoverySleep(retryDelayMs);
           retryDelayMs = Math.min(2_000, retryDelayMs * 2);
         }
@@ -2210,12 +2473,13 @@ export function createSwarmLiveTransport(
       const slow = new Promise<void>(resolve => { onSlowFeed = resolve; });
       const first = downloadPlaylist(broadcast, { ...viewer, onSlowFeed });
       async function retry() {
-        // A slow feed and a failed attempt share the same single retry.
+        // A slow feed and a failed attempt share the same single retry. For a live broadcast it
+        // searches the feed, in case the confirmed slot cannot be read.
         if (await Promise.race([first, slow])) return null;
         if (performance.now() + PLAYLIST_RETRY_DELAY_MS >= deadline) return null;
         await sleep(PLAYLIST_RETRY_DELAY_MS);
         if (viewer.signal.aborted) return null;
-        return downloadPlaylist(broadcast, viewer);
+        return downloadPlaylist(broadcast, { ...viewer, search: true });
       }
       try {
         const second = retry();
@@ -2338,13 +2602,20 @@ export function createSwarmLiveTransport(
         if (!final) throw new CommunityError("live_final_playlist_unconfirmed", 503);
         const state = await publication(broadcast);
         if (final.status === "confirmed") {
-          const writer = writerFor(state);
-          if (!(await payloadMatches(writer, final.feedIndex, final.payloadSha256)))
+          // The confirmation counts as progress, so the reads after it get a full window too.
+          deadline = Math.min(absoluteDeadline, Math.max(deadline, (final.confirmedAtMs ?? 0) + FINALIZE_TIMEOUT_MS));
+          const actualPlaylist = Date.now() < absoluteDeadline
+            ? await slotPlaylist(state, final, absoluteDeadline) : undefined;
+          if (!actualPlaylist && Date.now() < deadline) {
+            // Repeat only the reads. The next pass starts from the newest playlist in the journal.
+            await sleep(500);
+            continue;
+          }
+          if (!actualPlaylist || actualPlaylist === "conflict")
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
-          const actualPlaylist = await downloadPlaylist(broadcast);
           const settled = await events(broadcast);
           const expectedPlaylist = await rewrittenVersion(broadcast, final, settled, state, true, undefined, !!captureId);
-          if (!actualPlaylist || (await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
+          if ((await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
           // Verification used external reads. Seal only the same, settled playlist.
           const sealed = await db.prepare(

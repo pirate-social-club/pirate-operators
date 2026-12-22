@@ -17,6 +17,7 @@ import type {
   RewardCredit,
   RewardWalletView,
 } from "../../../packages/rewards/contracts.ts";
+import { PAY_ONCE } from "../../../packages/rewards/pay-once.ts";
 import type { RewardMoss } from "../src/live/reward-wallet.ts";
 import type { WalletSendAdapterV1 } from "../src/wallet/contracts.ts";
 import {
@@ -154,7 +155,7 @@ test("guarded adapter refuses changed nonce before MOSS; cancellation retains fr
       next.payment.latestAttemptId = attemptId;
       next.payment.everDispatched = true;
       if (changeNonce)
-        next.payment.guardNonce = (((0x5052n << 176n) | 18n) << 64n).toString();
+        next.payment.guardNonce = ((0x5053n << 240n) | 18n).toString();
       next.payment.attempts = [
         {
           attemptId,
@@ -181,9 +182,15 @@ test("guarded adapter refuses changed nonce before MOSS; cancellation retains fr
     open: async () => {},
     callContract: async (request) => {
       calls++;
-      assert.equal(request.maxGasAllowance, 500000000000n);
-      assert.ok(request.data.includes("b70e36f0"));
-      assert.ok(!request.data.includes("a9059cbb"));
+      // The member's own wallet is the payer, so no call may target it.
+      assert.deepEqual(request, {
+        address: PAY_ONCE.address,
+        data: `0xc4d252f5${BigInt(intent.payment.guardNonce).toString(16).padStart(64, "0")}`,
+        silent: false,
+        silentUIApproveFallback: false,
+        sponsor: false,
+        maxGasAllowance: 500000000000n,
+      });
       return { status: "cancelled" };
     },
   };

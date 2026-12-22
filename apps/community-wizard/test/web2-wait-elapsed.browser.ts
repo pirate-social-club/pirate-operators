@@ -51,6 +51,7 @@ test("setup waits show live elapsed feedback, reset on kind and step changes, an
   });
 
   const f = await hostedWizardFixture({
+    holdRegistration: true,
     publishing: true,
     scriptedInstallation: true,
     fundedEnrollment: true,

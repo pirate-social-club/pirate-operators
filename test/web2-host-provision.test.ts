@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { provisionApplication, provisionRuntime } from "./fixtures/web2-provision-runtime.ts";
+import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
 import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "../deploy/linux/web2-production-bootstrap.ts";
 import { web2TargetDigest } from "../deploy/linux/web2-runtime-binding.ts";
+import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
@@ -11,6 +13,7 @@ import { createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.ts";
 import { quicknetRuntimePin } from "../packages/rewards/validation.ts";
 import { rewardTestProfile } from "./manual-rewards-fixture.ts";
@@ -57,10 +60,8 @@ import {
   runWeb2HostProvisionCli,
 } from "../deploy/linux/web2-host-provision-cli.ts";
 
-// Root-only Linux CI shards (harness/ci/run-root-tests.mjs with isolation:"process")
-// execute each test file as uid=0. Drop privileges permanently to a real non-root
-// fixture identity (65534/nobody) before any fixtures run so production's non-root
-// systemd guard stays unweakened and every test runs genuinely as non-root.
+// Drop privileges for the whole test worker before creating any fixtures.
+// The setup subprocess also needs to read the checkout under the runner's home.
 let fixtureTempParent: string | undefined;
 if (process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0) {
   assert(
@@ -69,9 +70,10 @@ if (process.platform === "linux" && typeof process.getuid === "function" && proc
       typeof process.setuid === "function",
     "expected POSIX privilege drop primitives in root test worker",
   );
+  const { uid, gid } = checkoutAccount();
   process.setgroups([]);
-  process.setgid(65534);
-  process.setuid(65534);
+  process.setgid(gid);
+  process.setuid(uid);
   assert.notEqual(process.getuid(), 0, "expected non-root uid after privilege drop");
   assert.notEqual(process.geteuid?.(), 0, "expected non-root euid after privilege drop");
   const droppedUser = userInfo().username;
@@ -619,8 +621,133 @@ test("shared ingress is proved before signing and bound through the installed ba
     ...cfg, canonicalIngress: { ...cfg.canonicalIngress, port: 8443 },
   }), /shared_ingress_binding_changed/);
   await writeFile(h.tlsCertFile, await readFile((await sharedLeaf(f.privateRoot)).tlsCertFile));
-  await assert.rejects(validateProductionWeb2BootstrapConfiguration(cfg), /hns_tls_cert_changed/);
+  // Preparing refuses a leaf that a restart of the installed site only reports.
+  const other = structuredClone(f.config);
+  other.directories.provisionStateDirectory += "-again";
+  await f.writeConfig(other);
+  await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), /hns_tls_cert_changed/);
+  const report = t.mock.method(process.stderr, "write", () => true);
+  assert.deepEqual((await validateProductionWeb2BootstrapConfiguration(cfg)).bindingPolicy, bindingPolicy);
+  await rm(tlsDir, { recursive: true });
+  assert.deepEqual((await validateProductionWeb2BootstrapConfiguration(cfg)).bindingPolicy, bindingPolicy);
+  const reasons = report.mock.calls.map(call => JSON.parse(String(call.arguments[0])).reason);
+  report.mock.restore();
+  assert.deepEqual(reasons, ["hns_tls_cert_changed", "ENOENT"]);
+  await assert.rejects(validateProductionWeb2BootstrapConfiguration({ ...cfg, wizardDirectory: tlsDir }), /shared_ingress_tls_exposed/);
   t.diagnostic("Validated shared ingress target " + digest);
+});
+
+test("the commitment names the exact ENS admission beside a shared HNS redirect, and a swapped file is refused before signing", async (t) => {
+  const f = await createProvisionFixture(t), policy = f.config.bindingPolicyBody;
+  const cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi", folder = join(f.root, "ens");
+  await mkdir(folder, { mode: 0o700 });
+  const file = join(folder, "admission.json");
+  const record = (keyLabel: string) => JSON.stringify(signRecord({
+    schema: "pirate.web2-ens-mirror-admission/1", installationId: f.config.installationId, canonicalOrigin: policy.origin,
+    receipt: { schema: "pirate.listener-offline-check/1", canonicalOrigin: policy.origin, expectedCommunityId: "0x" + "1".repeat(64),
+      sourceCommit: "c".repeat(40), rootCid: cid, carSha256: "d".repeat(64), releaseManifestSha256: "e".repeat(64) },
+    carFile: join(folder, "site.car"),
+    ensConfig: { rpcUrl: "https://ens-rpc.example", keyLabel, allowCreate: true },
+  }, f.issuer.trust, f.issuer.privateKey));
+  const approved = record("approved-listener"), swapped = record("another-listener");
+  const put = async (text: string, mode = 0o600) => {
+    await rm(file, { force: true });
+    await writeFile(file, text, { mode });
+    await chmod(file, mode);
+  };
+  f.config.tls.canonicalIngressPort = 443;
+  policy.ingress = { ...policy.ingress, httpPort: 80, httpsPort: 443, hnsRedirect: await sharedLeaf(f.root),
+    tls: { kind: "public-acme", directory: "https://acme.example/directory" } };
+  f.config.ensMirrorAdmissionFile = file;
+  const state = f.config.directories.provisionStateDirectory;
+  const refused = async (reason: string) => {
+    await f.writeConfig();
+    await assert.rejects(runWeb2HostProvision(f.configPath, "prepare"), { message: reason });
+    await assert.rejects(lstat(state), { code: "ENOENT" });
+  };
+  await put(approved);
+  await refused("web2_provision_ens_mirror_admission_digest_required");
+  policy.ensMirrorAdmissionSha256 = SHA(approved);
+  await put(swapped);
+  await refused("web2_provision_ens_mirror_admission_changed");
+
+  await put(approved);
+  await f.writeConfig();
+  const attemptId = "both-names";
+  const { commitmentDigest } = await runWeb2HostProvision(f.configPath, "prepare", { attemptId }) as { commitmentDigest: string };
+  const provision = (sign = true) => runWeb2HostProvision(f.configPath, "provision", { attemptId,
+    collectSignature: async req => sign ? signRecord(req.body, f.issuer.trust, f.issuer.privateKey) : assert.fail("signed too early") });
+  for (const [damage, reason] of [[() => put(swapped), "changed"], [() => rm(file), "invalid"], [() => put(approved, 0o644), "invalid"]] as const) {
+    await damage();
+    await assert.rejects(provision(false), { message: "web2_provision_ens_mirror_admission_" + reason });
+  }
+  // Naming the other file in the policy is another commitment.
+  await put(swapped);
+  await f.writeConfig({ ...f.config, bindingPolicyBody: { ...policy, ensMirrorAdmissionSha256: SHA(swapped) } });
+  await assert.rejects(provision(false), /web2_provision_prior_commitment_mismatch/);
+
+  await put(approved);
+  await f.writeConfig();
+  const { receipt } = await provision() as { receipt: { commitmentDigest: string } };
+  assert.equal(receipt.commitmentDigest, commitmentDigest);
+  const backend = await readPrivateJSON<unknown>(join(f.config.directories.serviceDirectory, "service-secrets", "backend.json"));
+  // The start's own check accepts every later fault, also beside the redirect.
+  for (const damage of [() => put(approved), () => put(swapped), () => put(approved, 0o644), () => rm(file),
+    () => symlink(join(folder, "nowhere"), file)]) {
+    await damage();
+    const { cfg, bindingPolicy } = await validateProductionWeb2BootstrapConfiguration(backend);
+    assert.equal(cfg.ensMirrorAdmissionFile, file);
+    assert.equal(bindingPolicy.ensMirrorAdmissionSha256, SHA(approved));
+    assert.deepEqual(bindingPolicy.ingress.hnsRedirect, policy.ingress.hnsRedirect);
+  }
+
+  // Setup's next step provisions again, with its own node() and the packaged command.
+  const again = async (cfg: Web2HostProvisionConfig = f.config) => {
+    await writeFile(join(f.privateRoot, "provision.json"), canonical(cfg) + "\n", { mode: 0o600 });
+    const linux = join(import.meta.dirname, "../deploy/linux");
+    return JSON.parse((await promisify(execFile)("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1] + "/web2-host-setup-cli.py"); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+class Machine(m.Host):
+    def tools(self, release): return [sys.argv[2]], Path(sys.argv[1])
+    def identity(self): return {}
+setup = m.Setup(Machine(), {"hostname": "community.example"})
+setup.release, setup.host = Path("/"), Path(sys.argv[3])
+try: print(json.dumps(setup.provision("provision")))
+except m.Stop as stop: print(json.dumps(stop.report))
+`, linux, process.execPath, f.privateRoot])).stdout) as { receipt?: unknown; reason?: string };
+  };
+  const leaf = policy.ingress.hnsRedirect!.tlsCertFile, cert = await readFile(leaf);
+  for (const [name, damage] of Object.entries<() => Promise<unknown>>({
+    "admission path that leads nowhere": async () => undefined,
+    "missing admission": () => rm(file),
+    "another admission": () => put(swapped),
+    "missing leaf": async () => { await put(approved); await rm(leaf); },
+    "damaged leaf": () => writeFile(leaf, "damaged", { mode: 0o600 }),
+    "both missing": async () => { await rm(leaf); await rm(file); },
+  })) {
+    await damage();
+    assert.deepEqual((await again()).receipt, receipt, name);
+  }
+  // Everything else stays as strict as before, also while both names are off.
+  const other = structuredClone(f.config);
+  other.bindingPolicyBody.ensMirrorAdmissionSha256 = SHA(swapped);
+  assert.equal((await again(other)).reason, "web2_provision_ens_mirror_admission_invalid");
+  await put(swapped);
+  await writeFile(leaf, cert, { mode: 0o600 });
+  assert(!(await again(other)).receipt);
+  await assert.rejects(runWeb2HostProvision(join(f.privateRoot, "provision.json"), "provision"), /web2_provision_prior_commitment_mismatch/);
+  await rm(file);
+  await rm(leaf);
+  const exposed = structuredClone(f.config);
+  exposed.directories.wizardDirectory = join(dirname(leaf), "wizard");
+  assert.equal((await again(exposed)).reason, "shared_ingress_tls_exposed");
+  const moved = structuredClone(f.config);
+  moved.rpcTransportUrl = "https://another-rpc.testnet.example";
+  assert(!(await again(moved)).receipt);
+  await writeFile(f.config.tls.upstreamCaFile, "changed");
+  assert.equal((await again()).reason, "web2_provision_tls_digest_mismatch");
 });
 
 test("provisioning rejects a private non-bootable runtime before creating any signing state", async (t) => {
@@ -736,7 +863,7 @@ test("end-to-end CLI flow: prepare, 10y ms window, external signing, systemd han
   const emittedText = await readFile(parsed1.diagnostics.systemdUnit.emittedUnitPath, "utf8");
   assert(emittedText.includes("StandardOutput=null"));
   assert(emittedText.includes("StandardError=journal"));
-  assert(emittedText.includes("After=network-online.target pirate-managed-key-agent.service"));
+  assert(emittedText.includes("After=network-online.target docker.socket docker.service pirate-managed-key-agent.service"));
   assert(emittedText.includes("WantedBy=multi-user.target"));
   assert(emittedText.includes("web2-service-boot.ts"));
 

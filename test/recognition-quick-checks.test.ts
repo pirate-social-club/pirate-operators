@@ -160,20 +160,27 @@ test("a recording that never becomes ready stops being checked quickly and is le
   } finally { await f.dispose(); }
 });
 
-test("a paid verification that came back inconclusive is never repeated at the quick pace", async () => {
+test("an inconclusive verification is repeated at the quick pace at most five times", async () => {
   const f = await reservationFixture();
   try {
     await indexing(f);
     f.flags.indexing = false;
     f.flags.inconclusive = true;
+    f.sends.length = 0;
     await f.deliverShared();
-    assert.equal(f.counts.identifies, 2);
-    assert.equal((await state(f)).state, "processing");
+    assert.equal(f.counts.identifies, 2, "the original check and the first verification");
+    for (let more = 1; more <= 5; more++) {
+      assert.equal((await state(f)).state, "processing");
+      assert.equal(f.wakes.length, 1, "exactly one re-check is outstanding");
+      await f.deliverShared();
+      assert.equal(f.counts.identifies, 2 + more, "each re-check pays for one verification");
+    }
+    assert.ok(f.sends.every(s => s.delaySeconds >= 5 && s.delaySeconds <= 10), JSON.stringify(f.sends));
     assert.equal(f.wakes.length, 0, "the next paid verification waits for the cron");
     f.flags.inconclusive = false;
     await f.runRecording((await state(f)).recording_id);
     assert.equal((await state(f)).state, "ready");
-    assert.equal(f.counts.identifies, 3);
+    assert.equal(f.counts.identifies, 8);
   } finally { await f.dispose(); }
 });
 

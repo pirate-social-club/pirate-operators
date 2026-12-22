@@ -18,8 +18,9 @@ import {
   Type,
   cn,
 } from "../design-system.ts";
+import { SETUP_STEPS, type SetupStep } from "./setup-order.ts";
 
-export type SetupStep = "name" | "addresses" | "storage" | "speech" | "approve";
+export type { SetupStep };
 
 export type RailStep = SetupStep | "usernames" | "telegram";
 
@@ -32,9 +33,6 @@ const LABELS: Record<RailStep, string> = {
   speech: "Speech",
   approve: "Approve",
 };
-
-/** The steps supported by the installed Web2 controller. */
-const STEPS: SetupStep[] = ["name", "addresses", "storage", "speech", "approve"];
 
 /** Only finished steps allowed by the current journey can be reopened. */
 export const SetupNav = createContext<{
@@ -88,7 +86,7 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
 
 export function SetupRail(props: { step: RailStep }) {
   const nav = useContext(SetupNav);
-  const steps = () => nav.steps ?? STEPS;
+  const steps = () => nav.steps ?? SETUP_STEPS;
   const current = () => steps().indexOf(props.step);
   const reopen = (step: RailStep) => {
     if (nav.revisit) return () => nav.revisit?.(step);

@@ -10,7 +10,7 @@ import type {
   RewardsProfile,
 } from "../packages/rewards/contracts.ts";
 
-/** Resolve at most ten payment nonce guards, even after a lost callback. Never submit or retry. */
+/** Resolve at most ten open payments, even after a lost callback. Never submit or retry. */
 export async function reconcileRewardPayments(
   db: D1Database,
   profile: RewardsProfile,

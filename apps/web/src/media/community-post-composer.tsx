@@ -42,9 +42,6 @@ export interface SongComposerPort {
   };
   /** Actual coordinator submit/reconciliation; never an optimistic receipt. */
   readonly publish: () => Promise<SongSubmissionHandover>;
-  readonly resume?: (submissionId: string) => void;
-  readonly resuming?: () => boolean;
-  readonly resumeError?: () => string | null;
   /** How to clear a finished song's saved copy, when that is possible. */
   readonly startAgain?: (submissionId: string) => (() => void) | undefined;
   readonly chooseFile: (file: File) => void;
@@ -305,9 +302,6 @@ function ComposerSession(props: CommunityPostComposerProps) {
           onClose={close}
           onCheck={props.song!.owner.check}
           onRetry={props.song!.owner.retry}
-          onResume={props.song?.resume}
-          resuming={props.song?.resuming?.()}
-          resumeError={props.song?.resumeError?.()}
           onStartAgain={props.song?.startAgain?.(item().submissionId)}
           onBindOriginal={props.song!.owner.bindOriginal}
           onRetryOriginal={props.song!.owner.retryOriginal}

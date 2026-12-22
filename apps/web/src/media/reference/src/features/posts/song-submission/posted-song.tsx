@@ -5,7 +5,6 @@ import { Match, Show, Switch, createMemo } from "solid-js";
 import {
   Button,
   Card,
-  FormNote,
   IconButton,
   IconCheckCircle,
   IconWarningCircle,
@@ -16,7 +15,14 @@ import {
   cn,
 } from "../../../../../../design-system.ts";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
-import { audioRefusalMessage, PendingSongs, songWaitText } from "./pending-songs.tsx";
+import {
+  audioRefusalMessage,
+  PendingSongs,
+  SONG_PUBLISHING_TEXT,
+  SONG_UNREACHABLE_TEXT,
+  SongProgressBar,
+  songWaitText,
+} from "./pending-songs.tsx";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
 /** The song a page's after-Post state names: who posted it, and which one. */
@@ -57,9 +63,6 @@ export interface PostedSongProps {
   readonly onClose: () => void;
   readonly onCheck: (submissionId: string) => void;
   readonly onRetry: (submissionId: string) => void;
-  readonly onResume?: (submissionId: string) => void;
-  readonly resuming?: boolean;
-  readonly resumeError?: string | null;
   /** Drops the saved copy of a finished song, to post again or post another. */
   readonly onStartAgain?: () => void;
   readonly onRetryOriginal?: (submissionId: string) => void;
@@ -74,8 +77,11 @@ export interface PostedSongProps {
  * pending card does, so closing it while the song is still being processed
  * leaves that card in the feed to carry the song from there.
  *
- * Paper draws processing, published and failed. The states it does not draw (naming an original song, blocked, ended) keep the
- * pending card's own wording and controls inside this page.
+ * From Post until the song is public there is one state: a pause the server
+ * clears by itself looks the same as work, and nothing asks the author to
+ * check. Paper draws processing, published and failed. The states it does not
+ * draw (naming an original song, blocked, ended) keep the pending card's own
+ * wording and controls inside this page.
  */
 export function PostedSong(props: PostedSongProps): JSX.Element {
   const phone = createPhoneLayout();
@@ -173,56 +179,10 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               aria-hidden="true"
               class="size-14 text-destructive-text"
             />,
-            "Couldn’t process this song",
+            "Couldn’t publish this song",
             audioRefusalMessage(view()) ?? "Nothing was published.",
             "alert",
           )}
-        </Match>
-        <Match
-          when={
-            view().status === "reconciling" &&
-            (view() as Extract<typeof view extends () => infer V ? V : never, { status: "reconciling" }>).resumable === true
-          }
-        >
-          <div
-            aria-busy="false"
-            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
-            role="status"
-          >
-            <IconWarningCircle aria-hidden="true" class="size-14 text-warning" />
-            <div class="flex flex-col items-center gap-1">
-              <Type as="h3" variant="h3">
-                Couldn’t confirm your song
-              </Type>
-              <Type class="text-muted-foreground" variant="body">
-                Your song is saved.
-              </Type>
-            </div>
-            <Show when={props.resumeError}>
-              {(message) => (
-                <div role="alert" class="mt-1">
-                  <FormNote tone="warning">{message()}</FormNote>
-                </div>
-              )}
-            </Show>
-          </div>
-        </Match>
-        <Match when={view().status === "reconciling"}>
-          <div
-            aria-busy="true"
-            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
-            role="status"
-          >
-            <Spinner class="size-14 text-primary" decorative size="lg" />
-            <div class="flex flex-col items-center gap-1">
-              <Type as="h3" variant="h3">
-                Confirming publication
-              </Type>
-              <Type class="text-muted-foreground" variant="body">
-                Checking the community feed. You can leave this page.
-              </Type>
-            </div>
-          </div>
         </Match>
         <Match when={true}>
           <div
@@ -233,24 +193,17 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             <Spinner class="size-14 text-primary" decorative size="lg" />
             <div class="flex flex-col items-center gap-1">
               <Type as="h3" variant="h3">
-                {songWaitText(props.item.view) ?? "Processing your song"}
+                {songWaitText(props.item.view) ?? SONG_PUBLISHING_TEXT}
               </Type>
               <Type class="text-muted-foreground" variant="body">
                 You can leave this page.
               </Type>
             </div>
+            <SongProgressBar class="w-56 max-w-full" view={props.item.view} />
             <Show when={props.item.slow}>
               <Type class="text-muted-foreground" variant="caption">
-                Checking on this song is taking longer than usual. Still trying.
+                {SONG_UNREACHABLE_TEXT}
               </Type>
-              <Button
-                onClick={() => props.onCheck(props.item.submissionId)}
-                size="sm"
-                type="button"
-                variant="outline"
-              >
-                Check now
-              </Button>
             </Show>
           </div>
         </Match>
@@ -309,6 +262,15 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
         </>
       );
     }
+    // Published, and the feed has not shown the song for a minute: the host
+    // offers another post so that this one cannot block it.
+    if (current.status === "reconciling" && props.onStartAgain) {
+      return (
+        <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="outline">
+          Post another song
+        </Button>
+      );
+    }
     if (
       (current.status === "processing_failed" || current.status === "manual_review") &&
       props.onStartAgain
@@ -316,24 +278,6 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       return (
         <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button">
           Start again
-        </Button>
-      );
-    }
-    if (
-      current.status === "reconciling" &&
-      current.resumable === true &&
-      props.onResume
-    ) {
-      return (
-        <Button
-          class={wide()}
-          disabled={props.resuming === true || props.item.rerunning}
-          loading={props.resuming === true || props.item.rerunning}
-          onClick={() => props.onResume?.(props.item.submissionId)}
-          size="lg"
-          type="button"
-        >
-          Check again
         </Button>
       );
     }

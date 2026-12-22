@@ -20,7 +20,7 @@
  * from backend.json, as the installed one does. The stand-in Wizard claims a
  * match on every reply. */
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -133,7 +133,7 @@ export const createWeb2RuntimeBinder = async () => {
     schema: "pirate.web2-local-installation/1", release, trust, runtimeProfileFile,
   } as unknown as Web2LocalInstallationConfiguration;
 
-  const serviceUrl = new URL(`../deploy/linux/web2-service.ts?home-indication=${frontPort}`, import.meta.url).href;
+  const serviceUrl = new URL(`../deploy/linux/web2-service.ts?home-indication=${randomUUID()}`, import.meta.url).href;
   const shims = new Map([
     ["./installed-release.ts", pathToFileURL(releaseShim).href],
     ["./web2-runtime-binding.ts", pathToFileURL(binderShim).href],

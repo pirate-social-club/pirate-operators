@@ -9,7 +9,7 @@ import {
   StoragePage,
 } from "./setup-pages.tsx";
 import { SpeechPage } from "./speech-pages.tsx";
-import { StatusPage, WaitPage } from "./setup-states.tsx";
+import { PublishingGapPage, StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, installRows, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
 // Setup with activity activation enabled. All four approvals belong to the same installation.
@@ -68,9 +68,27 @@ export const Installing: Story = {
   name: "installing",
   render: () => <WaitPage kind="installing" />,
 };
+export const ApprovalRenewal: Story = {
+  name: "approval-renewal",
+  render: () => (
+    <WaitPage kind="approval-renewal" line="Leave this page open. Setup continues by itself at 2:30 PM." />
+  ),
+};
+export const RegistrationClosed: Story = {
+  name: "registration-closed",
+  render: () => <WaitPage kind="registration-closed" />,
+};
+export const RegistrationOutdated: Story = {
+  name: "registration-outdated",
+  render: () => <WaitPage kind="registration-outdated" />,
+};
 export const Registering: Story = {
   name: "registering",
   render: () => <WaitPage kind="registering" />,
+};
+export const PublishingGap: Story = {
+  name: "publishing-gap",
+  render: () => <PublishingGapPage />,
 };
 export const PublishApprove: Story = {
   name: "publish-approve",

@@ -249,6 +249,20 @@ export function createCommunityComposerRuntime(
           }
       },
     );
+    // Reads slow down while they fail, and a hidden tab's timers slow down too.
+    // Read again as soon as either ends, so nobody has to ask for it.
+    const readNow = () => {
+      if (!active() || document.visibilityState === "hidden") return;
+      for (const item of items()) observer.check(item.submissionId);
+    };
+    if (typeof window !== "undefined" && typeof document !== "undefined") {
+      window.addEventListener("online", readNow);
+      document.addEventListener("visibilitychange", readNow);
+      onCleanup(() => {
+        window.removeEventListener("online", readNow);
+        document.removeEventListener("visibilitychange", readNow);
+      });
+    }
     const bind = (draft: CommunitySongDraft) => {
       const id = draft.submissionId!;
       let job = jobs.get(id);
@@ -298,6 +312,14 @@ export function createCommunityComposerRuntime(
       setSelectedId(draft.submissionId);
       return handover;
     };
+    /** The server has the song and one read of it was lost. The observer keeps
+     * reading until it answers, so nothing is asked of the author. */
+    const unread = (submissionId: string): SongSubmissionView => ({
+      status: "reconciling",
+      submissionId,
+      resumable: false,
+      reasonCode: null,
+    });
     let main: Promise<unknown> | null = null;
     /** What a failed step says beside the button that tries it again. */
     const explain = (failure: unknown) => {
@@ -315,6 +337,8 @@ export function createCommunityComposerRuntime(
         ].includes(code)
       )
         return "Still finishing the last upload. Try again in a few minutes.";
+      if (code === "release_processing_unavailable")
+        return "Posting is unavailable right now. Your song is saved. Try again.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
       if (!latest) return "Couldn’t upload. Try again.";
@@ -351,8 +375,18 @@ export function createCommunityComposerRuntime(
           const draft = await controller!.restore();
           owner.assert();
           if (draft?.jobId) {
-            const job = bind(draft),
+            const job = bind(draft);
+            let view: SongSubmissionView | null;
+            try {
               view = await job.source.refresh();
+            } catch {
+              // One lost read must not leave an accepted song unwatched: hand it
+              // to the observer, which keeps reading until the server answers.
+              owner.assert();
+              if (items().some((item) => item.submissionId === draft.submissionId))
+                return;
+              view = unread(draft.submissionId!);
+            }
             if (view) adopt(draft, view);
           }
         },
@@ -472,10 +506,18 @@ export function createCommunityComposerRuntime(
           setPublishing(false);
           setUploadProgress(null);
           try {
-            const c = requireController(),
+            const c = requireController();
+            let view: SongSubmissionView;
+            try {
               view = await c.post(input, () => {
                 if (active()) setPublishing(true);
               });
+            } catch (failure) {
+              owner.assert();
+              const accepted = c.current;
+              if (!accepted?.jobId || !accepted.submissionId) throw failure;
+              view = unread(accepted.submissionId);
+            }
             owner.assert();
             return adopt(c.current!, view);
           } finally {
@@ -507,21 +549,6 @@ export function createCommunityComposerRuntime(
             view = await c.publish();
           owner.assert();
           return adopt(c.current!, view);
-        }),
-      resume: (id: string) =>
-        run(async () => {
-          const job = jobs.get(id);
-          if (!job || !items().some((item) => item.submissionId === id))
-            throw new Error("The owned job is unavailable.");
-          observer.pause();
-          try {
-            const view = await job.source.retry();
-            owner.assert();
-            observer.dismiss(id);
-            adopt(job.controller.current!, view);
-          } finally {
-            if (active()) observer.resume(owner.accountId);
-          }
         }),
       /** Start again, or post another: drop the saved copy. Only a published
        * song empties the form; otherwise what was filled in stays. */

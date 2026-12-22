@@ -1,3 +1,4 @@
+import type { StateWriterConflict } from "./state-writer-conflicts.ts";
 import { communityImagesFrom, type CommunityImages } from "./community-images.ts";
 import type { Hex } from "viem";
 import { canonical, exact, insist, object, text } from "../community/common.ts";
@@ -57,6 +58,14 @@ export interface LinuxWeb2Draft {
     controllerSignature: Hex;
   };
 }
+/** A pending operation can locate the original registration. A reverted
+ * operation or a partial receipt must never be promoted by recovery. */
+export function recoverableWeb2Registration(draft: LinuxWeb2Draft) {
+  return draft.authorization !== undefined && draft.enrollment.operations.every(
+    (op) => op.kind !== "registration" ||
+      (op.state !== "consumed" && op.state !== "reverted" && op.receipt === null),
+  );
+}
 export interface LinuxWeb2PlanSelection {
   planId: string;
   planDigest: string;
@@ -101,6 +110,9 @@ export interface LinuxWeb2Installation {
     prior: LinuxWeb2PlanSummary,
     commitment: Web2InstallationPlanCommitment,
   ): Promise<LinuxWeb2Successor>;
+  /** Read-only: containers outside this installation that can write to its
+   * storage. Installation refuses them, so ask before the owner approves. */
+  stateWriterConflicts?(): Promise<StateWriterConflict[]>;
   /** Validate approval against the exact signed host plan before the Wizard retains it. */
   checkRegisteredApproval?(selection: LinuxWeb2PlanSelection, commitment: Web2InstallationPlanCommitment): Promise<void>;
   prepare(value: unknown, reselection?: LinuxWeb2Reselection): Promise<LinuxWeb2PlanSummary>;

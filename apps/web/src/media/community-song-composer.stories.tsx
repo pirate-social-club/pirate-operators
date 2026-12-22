@@ -278,12 +278,13 @@ export const CouldNotProcess: Story = {
   },
 };
 
-export const CouldNotConfirm: Story = {
+// The server pauses and clears the pause itself: still one state, no button.
+export const PausedOnServer: Story = {
   render: () => <HostPreview prepare={(server) => { server.state.phase = "uncertain"; }} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await expect(await canvas.findByRole("heading", { name: "Couldn’t confirm your song" })).toBeVisible();
-    await expect(canvas.getByRole("button", { name: "Check again" })).toBeVisible();
+    await expect(await canvas.findByRole("heading", { name: "Publishing your song" })).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Check again" })).toBeNull();
   },
 };
 

@@ -24,7 +24,7 @@ try {
     const wallet=createWeb2Wallet();
     try {
       if(captured.purpose==="connect") {
-        const before=await wallet.connect();
+        const before=captured.data===null?await wallet.connect():await wallet.connectAnother!();
         if(finished)return;
         const after=await wallet.connect();
         if(before.address!==after.address||before.network!=="testnet"||after.network!=="testnet")throw Error("web2_wallet_account_changed");

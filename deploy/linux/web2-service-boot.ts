@@ -33,7 +33,9 @@ function sanitizedBootEnvironment(
   base: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const key of ["PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL", "USER", "LOGNAME"]) {
+  for (const key of ["PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL", "USER", "LOGNAME",
+    // Set only on the attended start, which systemd does not restart.
+    "PIRATE_WEB2_ATTENDED"]) {
     const value = base[key];
     if (typeof value === "string" && value.length > 0) env[key] = value;
   }
@@ -110,7 +112,7 @@ export async function resolveWeb2ServiceBootCommand(
 }
 
 /** Run the verified packaged web2-service.ts selected by configurationFile,
- * forwarding SIGINT/SIGTERM and returning the child exit code or signal. */
+ * forwarding SIGINT/SIGTERM/SIGHUP and returning the child exit code or signal. */
 export async function runInstalledWeb2Service(
   configurationFile: string,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
@@ -126,8 +128,10 @@ export async function runInstalledWeb2Service(
   };
   const onSigint = () => forward("SIGINT");
   const onSigterm = () => forward("SIGTERM");
+  const onSighup = () => forward("SIGHUP");
   process.on("SIGINT", onSigint);
   process.on("SIGTERM", onSigterm);
+  process.on("SIGHUP", onSighup);
   try {
     return await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolve, reject) => {
@@ -138,6 +142,7 @@ export async function runInstalledWeb2Service(
   } finally {
     process.removeListener("SIGINT", onSigint);
     process.removeListener("SIGTERM", onSigterm);
+    process.removeListener("SIGHUP", onSighup);
   }
 }
 

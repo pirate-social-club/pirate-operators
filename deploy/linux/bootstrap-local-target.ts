@@ -28,7 +28,7 @@ export interface PairedOperatorRuntime {
 }
 export interface PairedOperatorInputs {
   installationId:string;frontPort:number;innerPort:number;pairingSecret:Uint8Array;pairingNonceDirectory:string;
-  setup?:"linux"|"linux-web2";
+  setup?:"linux"|"linux-web2"|"web2-upgrade";
   /** True only if this service compared the HOME it received with its signed target and they matched. */
   serviceHomeMatched?:boolean;
   clock?:PairedOperatorClock;
@@ -45,8 +45,11 @@ export class PairedOperatorStartupFailure extends AggregateError {
     super(errors,"paired_runtime_cleanup_failed");this.close=close;
   }
 }
+const RETURNING_HTML =
+  "<p>If you used this page before, your setup is saved. The setup service restarted or your session ended, so you need a new code. Ask the administrator of this server for it.</p>";
 const PAIRING_REQUIRED_HTML =
-  '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Your community keeps running. Type <code>pair</code> in the server terminal, then open the pairing page.</p><p><a href="/">Open pairing page</a></p></main>';
+  '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Your community keeps running.</p>' + RETURNING_HTML +
+  '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code.</p><p><a href="/">Open pairing page</a></p></main>';
 /** Only this proxy may set it. web2-provisioning-preflight.ts reads it. */
 const SERVICE_HOME_HEADER = "x-pirate-service-home";
 
@@ -105,7 +108,7 @@ function writeOperatorDenied(
 export async function startPairedOperator(value:PairedOperatorInputs){
   const input={...value,pairingSecret:Buffer.from(value.pairingSecret)};
   assert(input.frontPort!==input.innerPort && input.pairingSecret.length===32);
-  assert(input.setup===undefined || input.setup==="linux" || input.setup==="linux-web2");
+  assert(input.setup===undefined || input.setup==="linux" || input.setup==="linux-web2" || input.setup==="web2-upgrade");
   const clock=input.clock??defaultPairedOperatorClock;
   let activeRuntime:PairedOperatorRuntime|undefined;
   let activeProxy:ReturnType<typeof createServer>|undefined;
@@ -141,7 +144,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     res.setHeader("Cache-Control","no-store");res.setHeader("Referrer-Policy","same-origin");
     if(sessionState.canServePairingForm() && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
       res.setHeader("Content-Type","text/html; charset=utf-8");
-      res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>');return;
+      res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title>'+RETURNING_HTML+'<form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>');return;
     }
     if(req.method==="POST" && req.url==="/pair"){
       assert(req.headers.origin===origin);
@@ -187,6 +190,13 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     async reissuePairing(){
       await input.assertHeld();
       return sessionState.reissuePairing();
+    },
+    pairingRenewal:()=>sessionState.pairingRenewal(),
+    /** Unlike reissuePairing, this never clears a browser session. It returns
+     * null unless the code expired unused, checked after the lease is confirmed. */
+    async renewExpiredPairing(canIssue:()=>boolean){
+      await input.assertHeld();
+      return sessionState.renewExpiredPairing(canIssue);
     },
     close(beforeRuntimeClose?:()=>Promise<void>){
       if(!closeRequested){closeRequested=true;beforeClose=beforeRuntimeClose;}

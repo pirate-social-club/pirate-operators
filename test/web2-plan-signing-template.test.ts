@@ -667,6 +667,13 @@ test("active template gen-2 upgrade verifies directly and through real managed-k
     fx.handoffDir,
   );
 
+  assert("safeBlock" in fx.rev2Plan.enrollment);
+  const { safeBlock, safeBlockHash, ...identity } = fx.rev2Plan.enrollment;
+  await assert.rejects(verifyWeb2PlanForSigning({
+    ...fx.rev2Plan,
+    enrollment: { ...identity, includedBlock: safeBlock, includedBlockHash: safeBlockHash },
+  }, fx.planAdmission, fx.trust, fx.handoffDir), /included_evidence_requires_first_generation/);
+
   // Exercise the exact real managed-key-agent Unix socket path.
   const agentDir = join(fx.root, "agent");
   const leaseDir = join(fx.root, "lease");

@@ -55,15 +55,15 @@ export function parseOperatorInput(raw: string): OperatorInput {
 type View = Record<string, any>;
 
 // How far setup has progressed. Each stage includes all earlier stages.
-const FRESH = 0, NAMED = 1, SELECTED = 2, VERIFIED = 3, STORED = 4, SPOKEN = 5;
+const FRESH = 0, NAMED = 1, STORED = 2, SELECTED = 3, VERIFIED = 4, SPOKEN = 5;
 
 /** The stage the host shows. stateRefusal then checks every field against it. */
 function savedStage(v: View): number {
   if (!v.identity?.name) return FRESH;
-  if (!v.dns?.selection) return NAMED;
+  if (v.mediaStorage?.state !== "saved") return NAMED;
+  if (!v.dns?.selection) return STORED;
   if (v.dns.control !== "verified") return SELECTED;
-  if (v.mediaStorage?.state !== "saved") return VERIFIED;
-  return v.speechCredential?.state !== "saved" ? STORED : SPOKEN;
+  return v.speechCredential?.state !== "saved" ? VERIFIED : SPOKEN;
 }
 
 const hostIdentity = ({ csrf, view }: PairedStateSnapshot) => ({
@@ -234,21 +234,32 @@ export async function runOperatorPairFlow(options: OperatorFlowOptions): Promise
     const start = await started();
     await idle(start);
 
-    if (start <= NAMED) {
+    if (start === FRESH) {
       enter("name");
       await arrive(["Name your community"]);
       await session.fill("Community name", input.communityName);
-      arm("/api/web2/identity-save", start, NAMED);
+      arm("/api/web2/identity-save", FRESH, NAMED);
       await session.click("Continue");
-      const addresses = await arrive(["Addresses", "Domains"]);
-      // Every save counts as a change, also when the same name is saved again.
+      await arrive(["Connect storage"]);
       revision += 1;
+    }
 
+    if (start <= NAMED) {
+      await arrive(["Connect storage"]);
+      enter("storage");
+      await session.fill("Filebase key", input.filebaseKey);
+      arm("/api/web2/storage-save", NAMED, STORED);
+      await session.click("Save");
+    }
+    input.filebaseKey = "";
+
+    if (start <= STORED) {
+      const addresses = await arrive(["Addresses", "Domains"], start <= NAMED ? "storage_rejected" : "setup_stopped");
       enter("add_domain");
       await session.click(addresses === "Domains" ? "Add Web2 domain" : "Add domain");
       await arrive(["Add a domain"]);
       await session.fill("Domain", input.domain);
-      arm("/api/web2/dns-select", NAMED, SELECTED);
+      arm("/api/web2/dns-select", STORED, SELECTED);
       await session.click("Continue");
     }
 
@@ -269,24 +280,15 @@ export async function runOperatorPairFlow(options: OperatorFlowOptions): Promise
     }
 
     if (start <= VERIFIED) {
-      enter("storage");
-      await arrive(["Connect storage"]);
-      await session.fill("Filebase key", input.filebaseKey);
-      arm("/api/web2/storage-save", VERIFIED, STORED);
-      await session.click("Save");
-    }
-    input.filebaseKey = "";
-
-    if (start <= STORED) {
-      await arrive(["Connect speech"], "storage_rejected");
+      await arrive(["Connect speech"]);
       enter("speech");
       await session.fill("ElevenLabs key", input.elevenLabsKey);
-      arm("/api/web2/speech-save", STORED, SPOKEN);
+      arm("/api/web2/speech-save", VERIFIED, SPOKEN);
       armSigningCheck();
       await session.click("Save");
     }
     input.elevenLabsKey = "";
-    await arrive(["Connect your wallet"], start <= STORED ? "speech_rejected" : "setup_stopped");
+    await arrive(["Connect your wallet"], start <= VERIFIED ? "speech_rejected" : "setup_stopped");
 
     enter("connect_wallet");
     const connectReady = async () => {

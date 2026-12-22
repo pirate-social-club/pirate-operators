@@ -67,6 +67,36 @@ test("repeated provider refusals preserve the same take and first-pass facts, wi
   }
 });
 
+test("a member's daily limit neither starts, hides nor resets the speech service cooldown", async () => {
+  const f = await lessonFixture();
+  try {
+    let lesson = await f.start();
+    const ids = new Set<string>();
+    const refuse = async (code: string) => {
+      f.fail("known_failed", code);
+      const result = await f.answer(lesson, true);
+      assert.equal(result.attempt.failure, code);
+      ids.add(result.attempt.attemptId);
+      lesson = result.lesson;
+      return lesson.speechRetryAfter;
+    };
+    const limit = "speech_member_daily_limit_reached";
+    for (let i = 0; i < 2; i++) await refuse("speech_unavailable");
+    for (let i = 0; i < 7; i++) assert.equal(await refuse(limit), undefined);
+    // The third real failure still pauses the lesson, however many limits came between.
+    assert.equal(await refuse("speech_unavailable"), f.clock() + 60000);
+    assert.equal(ids.size, 10);
+    await assert.rejects(
+      f.lessons.openAttempt(f.owner, lesson.lessonId, 1, 1),
+      /study_speech_retry_later/,
+    );
+    assert.equal(lesson.current?.takeNumber, 1);
+    assert.equal(lesson.progress.presentations, 0);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("v5 grants exactly one uncounted rerecord and freezes open v4 lessons across activation", async () => {
   const f = await lessonFixture();
   try {

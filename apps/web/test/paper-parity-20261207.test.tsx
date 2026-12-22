@@ -419,7 +419,105 @@ describe("Paper parity 2026-12-07: Shared status glyphs (ECM-0)", () => {
   });
 });
 
+const IPHONE_SAFARI =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
+const ANDROID_CHROME =
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
+const MAC_SAFARI =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
+const WINDOWS_CHROME =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+const NATIVE_VERIFIER_URL =
+  "veros://verify?sessionId=fixture-device&action=verify";
+
+function stubDevice(userAgent: string, maxTouchPoints: number) {
+  Object.defineProperties(navigator, {
+    userAgent: { configurable: true, value: userAgent },
+    maxTouchPoints: { configurable: true, value: maxTouchPoints },
+  });
+}
+
+const pendingNativeCode = async () => ({
+  ...(await createWalletStoryData("verify-claim").intent()),
+  launch_url: NATIVE_VERIFIER_URL,
+});
+
+/** Mounts the wallet with a veros:// verifier and records every launch of it. */
+function nativeWallet(
+  overrides: Partial<ReturnType<typeof createWalletStoryData>> = {},
+) {
+  const intent = vi.fn(overrides.intent ?? pendingNativeCode);
+  const openWindow = vi.spyOn(window, "open").mockReturnValue(null);
+  const launched: string[] = [];
+  const intercept = (event: MouseEvent) => {
+    const href = (event.target as HTMLElement | null)
+      ?.closest?.("a")
+      ?.getAttribute("href");
+    if (!href?.startsWith("veros:")) return;
+    event.preventDefault();
+    launched.push(href);
+  };
+  document.addEventListener("click", intercept, true);
+  disposers.push(() => document.removeEventListener("click", intercept, true));
+  const host = mount(() => (
+    <LiveRewardWallet
+      csrf="csrf-wallet-device"
+      onExit={() => {}}
+      data={{
+        ...createWalletStoryData("verify-claim"),
+        poll: pendingNativeCode,
+        ...overrides,
+        intent,
+      }}
+    />
+  ));
+  return { host, intent, launched, openWindow };
+}
+
+async function press(root: ParentNode, label: string) {
+  const button = await vi.waitFor(() => {
+    const found = Array.from(root.querySelectorAll("button")).find(
+      (b) =>
+        b.textContent?.trim() === label ||
+        b.getAttribute("aria-label") === label,
+    );
+    expect(found).not.toBeUndefined();
+    expect(found!.disabled).toBe(false);
+    return found!;
+  });
+  button.click();
+}
+
+const qrSheet = () =>
+  vi.waitFor(() => {
+    const sheet = document.body.querySelector<HTMLElement>(
+      '[role="dialog"] [data-claim-sheet-state="ready"]',
+    );
+    expect(sheet).not.toBeNull();
+    expect(
+      sheet!.querySelector('img[alt="Scan with Very to verify this claim"]'),
+    ).not.toBeNull();
+    return sheet!;
+  });
+
+const codeSheet = (text: string) =>
+  vi.waitFor(() => {
+    const sheet = document.body.querySelector<HTMLElement>(
+      '[role="dialog"] [data-claim-sheet-state="code"]',
+    );
+    expect(sheet?.textContent).toContain(text);
+    return sheet!;
+  });
+
 describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2XE-0)", () => {
+  // The established flow is the phone one; a computer never opens Very.
+  beforeEach(() => stubDevice(IPHONE_SAFARI, 5));
+  afterEach(() => {
+    // Drop the own properties so the environment's own getters show again.
+    Reflect.deleteProperty(navigator, "userAgent");
+    Reflect.deleteProperty(navigator, "maxTouchPoints");
+  });
+
   test("Scan palm performs user-initiated verifier handoff into Waiting state, and rejects unsafe schemes", async () => {
     window.history.replaceState(null, "", "/wallet");
     expect(safeVerifierLaunchUrl("https://verify.example/palm?intent=1")).toBe(
@@ -684,6 +782,295 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     });
     expect(host.textContent).not.toContain("Verifier unreachable");
   });
+
+  for (const [device, userAgent, maxTouchPoints, narrow] of [
+    ["a Mac", MAC_SAFARI, 0, false],
+    ["a Windows touch laptop", WINDOWS_CHROME, 10, false],
+    ["a narrow computer window", WINDOWS_CHROME, 0, true],
+  ] as const) {
+    test(`on ${device}, Claim shows the QR code directly and never follows an app link`, async () => {
+      stubDevice(userAgent, maxTouchPoints);
+      if (narrow) {
+        const matchMedia = window.matchMedia;
+        vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+          ...matchMedia(query),
+          matches: query.includes("max-width"),
+        }));
+      }
+      window.history.replaceState(null, "", "/wallet");
+      const wallet = nativeWallet();
+      await vi.waitFor(() =>
+        expect(wallet.host.textContent).toContain("Held for you"),
+      );
+      expect(wallet.intent).not.toHaveBeenCalled();
+
+      await press(wallet.host, "Claim");
+      const sheet = await qrSheet();
+      expect(wallet.intent).toHaveBeenCalledTimes(1);
+      expect(sheet.textContent).toContain("Claim 5.00 test USDm");
+      expect(sheet.textContent).toContain(
+        "You need a palm scan before you can claim. It takes about a minute.",
+      );
+      expect(sheet.textContent).toContain("Scan with your phone");
+      expect(sheet.textContent).not.toContain("Open Very");
+      expect(sheet.textContent).not.toContain("Scan palm");
+      expect(sheet.querySelector("a")).toBeNull();
+      expect(wallet.launched).toEqual([]);
+      expect(wallet.openWindow).not.toHaveBeenCalled();
+
+      await press(sheet, "Cancel");
+      await vi.waitFor(() =>
+        expect(document.body.querySelector('[role="dialog"]')).toBeNull(),
+      );
+      expect(wallet.intent).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  for (const [device, userAgent, maxTouchPoints, phone] of [
+    ["a computer", WINDOWS_CHROME, 0, false],
+    ["a phone", IPHONE_SAFARI, 5, true],
+  ] as const) {
+    /** Claims with every code request held open until the test answers it. */
+    async function heldCode() {
+      stubDevice(userAgent, maxTouchPoints);
+      window.history.replaceState(null, "", "/wallet");
+      const requests: { answer(id: string): void; signal?: AbortSignal }[] = [];
+      const wallet = nativeWallet({
+        intent: async (signal) => {
+          const id = await new Promise<string>((answer) =>
+            requests.push({ answer, signal }),
+          );
+          return { ...(await pendingNativeCode()), intent_id: id };
+        },
+      });
+      await press(wallet.host, "Claim");
+      if (phone) await press(document.body, "Scan palm");
+      const sheet = await vi.waitFor(() => {
+        const found = document.body.querySelector<HTMLElement>('[role="dialog"]');
+        expect(found?.textContent).toContain(
+          phone ? "Opening Very…" : "Loading QR code…",
+        );
+        return found!;
+      });
+      expect(requests).toHaveLength(1);
+      return { wallet, requests, sheet };
+    }
+
+    test(`on ${device}, a code request with no answer ends after 20 seconds and late answers are ignored`, async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const { wallet, requests, sheet } = await heldCode();
+        await vi.advanceTimersByTimeAsync(18_000);
+        expect(sheet.textContent).not.toContain("too long");
+        expect(requests[0]!.signal?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(sheet.textContent).toContain("The code took too long to load.");
+        expect(requests[0]!.signal?.aborted).toBe(true);
+        expect(requests).toHaveLength(1);
+
+        await press(sheet, "New code");
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requests).toHaveLength(2);
+
+        // The first answer arrives while the second request is still open.
+        requests[0]!.answer("intent-late-1");
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(document.body.querySelector("[data-very-verifier-panel]")).toBeNull();
+        expect(location.pathname).toBe("/wallet");
+        expect(wallet.launched).toEqual([]);
+
+        requests[1]!.answer("intent-newer-1");
+        await qrSheet();
+        expect(new URL(location.href).searchParams.get("intent")).toBe(
+          "intent-newer-1",
+        );
+        expect(requests).toHaveLength(2);
+        expect(wallet.launched).toEqual(phone ? [NATIVE_VERIFIER_URL] : []);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    for (const control of ["Cancel", "Close"] as const) {
+      test(`on ${device}, ${control} works while the code loads and a late answer changes nothing`, async () => {
+        const { wallet, requests, sheet } = await heldCode();
+        await press(sheet, control);
+        await vi.waitFor(() =>
+          expect(document.body.querySelector('[role="dialog"]')).toBeNull(),
+        );
+        expect(requests[0]!.signal?.aborted).toBe(true);
+
+        requests[0]!.answer("intent-late-1");
+        await new Promise((done) => setTimeout(done, 50));
+        expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+        expect(location.pathname + location.search).toBe("/wallet");
+        expect(wallet.host.textContent).toContain("Held for you");
+        expect(wallet.host.textContent).not.toContain("aborted");
+        expect(wallet.launched).toEqual([]);
+        expect(requests).toHaveLength(1);
+      });
+    }
+  }
+
+  test("on a computer, a failed code request stays on the sheet until New code is pressed", async () => {
+    stubDevice(WINDOWS_CHROME, 0);
+    window.history.replaceState(null, "", "/wallet");
+    let failures = 1;
+    const wallet = nativeWallet({
+      intent: async () => {
+        if (failures-- > 0) throw Error("Verifier unreachable");
+        return pendingNativeCode();
+      },
+    });
+    await press(wallet.host, "Claim");
+    const sheet = await codeSheet("Verifier unreachable");
+    expect(sheet.textContent).toContain("Claim 5.00 test USDm");
+    expect(sheet.textContent).not.toContain("Scan palm");
+    expect(wallet.intent).toHaveBeenCalledTimes(1);
+
+    await press(sheet, "New code");
+    await qrSheet();
+    expect(wallet.intent).toHaveBeenCalledTimes(2);
+    expect(wallet.launched).toEqual([]);
+  });
+
+  for (const [ending, expire] of [
+    [
+      "an expired state",
+      async () => ({
+        intent_id: "intent-story-verify-1",
+        state: "expired" as const,
+        expires_at: Date.now() - 1,
+        launch_url: null,
+      }),
+    ],
+    [
+      "a scan that came too late",
+      async () => {
+        throw Object.assign(Error("Too late"), {
+          status: 409,
+          code: "reward_verification_expired",
+        });
+      },
+    ],
+  ] as const) {
+    test(`on a computer, ${ending} offers New code and asks for one only when pressed`, async () => {
+      stubDevice(WINDOWS_CHROME, 0);
+      window.history.replaceState(null, "", "/wallet");
+      let expired = true;
+      const wallet = nativeWallet({
+        poll: () => (expired ? expire() : pendingNativeCode()),
+      });
+      await press(wallet.host, "Claim");
+      const sheet = await codeSheet("This code expired. Your winnings stay held.");
+      expect(sheet.querySelector("img")).toBeNull();
+      expect(wallet.intent).toHaveBeenCalledTimes(1);
+
+      expired = false;
+      await press(sheet, "New code");
+      await qrSheet();
+      expect(wallet.intent).toHaveBeenCalledTimes(2);
+      expect(wallet.launched).toEqual([]);
+    });
+  }
+
+  for (const [ending, expire] of [
+    [
+      "an expired code",
+      async () => ({
+        ...(await pendingNativeCode()),
+        state: "expired" as const,
+        launch_url: null,
+      }),
+    ],
+    [
+      "a scan that came too late",
+      async () => {
+        throw Object.assign(Error("Too late"), {
+          status: 409,
+          code: "reward_verification_expired",
+        });
+      },
+    ],
+  ] as const) {
+    test(`on a computer, returning to ${ending} asks for nothing until New code is pressed`, async () => {
+      stubDevice(WINDOWS_CHROME, 0);
+      window.history.replaceState(
+        null,
+        "",
+        "/verify/very?purpose=reward_claim&return_to=%2Fwallet%3Fclaim%3Dcredit-story-1&intent=intent-story-verify-1",
+      );
+      let expired = true;
+      const poll = vi.fn(() => (expired ? expire() : pendingNativeCode()));
+      const wallet = nativeWallet({ poll });
+      const sheet = await codeSheet("This code expired. Your winnings stay held.");
+      expect(poll).toHaveBeenCalledTimes(1);
+      expect(wallet.intent).not.toHaveBeenCalled();
+      expect(wallet.host.textContent).not.toContain("no longer available");
+
+      expired = false;
+      await press(sheet, "New code");
+      await qrSheet();
+      expect(wallet.intent).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  test("on a computer, Claim still shows the QR code when a balance refresh is running", async () => {
+    stubDevice(WINDOWS_CHROME, 0);
+    window.history.replaceState(null, "", "/wallet");
+    const story = createWalletStoryData("verify-claim");
+    let hold = false;
+    let answerClaim!: () => void;
+    const claimAnswer = new Promise<void>((resolve) => (answerClaim = resolve));
+    const wallet = nativeWallet({
+      wallet: async () => {
+        if (!hold) return story.wallet();
+        hold = false;
+        return new Promise(() => {});
+      },
+      claim: async (id) => {
+        await claimAnswer;
+        return story.claim(id);
+      },
+    });
+    await press(wallet.host, "Claim");
+    // The refresh starts after Claim and never answers.
+    hold = true;
+    wallet.host
+      .querySelector<HTMLButtonElement>('button[aria-label="Refresh balances"]')!
+      .click();
+    await vi.waitFor(() => expect(hold).toBe(false));
+    answerClaim();
+    await qrSheet();
+    expect(wallet.intent).toHaveBeenCalledTimes(1);
+  });
+
+  for (const [device, userAgent, maxTouchPoints] of [
+    ["an iPhone", IPHONE_SAFARI, 5],
+    ["an Android phone", ANDROID_CHROME, 5],
+    ["an iPad reporting as a Mac", MAC_SAFARI, 5],
+  ] as const) {
+    test(`on ${device}, Scan palm opens Very once and keeps the QR code as a fallback`, async () => {
+      stubDevice(userAgent, maxTouchPoints);
+      window.history.replaceState(null, "", "/wallet");
+      const wallet = nativeWallet();
+      await press(wallet.host, "Claim");
+      await vi.waitFor(() =>
+        expect(
+          document.body.querySelector('[data-claim-sheet-state="prompt"]'),
+        ).not.toBeNull(),
+      );
+      expect(wallet.intent).not.toHaveBeenCalled();
+      expect(wallet.launched).toEqual([]);
+
+      await press(document.body, "Scan palm");
+      const sheet = await qrSheet();
+      expect(wallet.launched).toEqual([NATIVE_VERIFIER_URL]);
+      expect(
+        sheet.querySelector('a[href^="veros://verify"]')?.textContent?.trim(),
+      ).toBe("Open Very");
+    });
+  }
 
   test("native veros://verify handoff closes blank popup, keeps QR/link in wallet without target=_blank, and never auto-launches on reload", async () => {
     window.history.replaceState(null, "", "/wallet");
