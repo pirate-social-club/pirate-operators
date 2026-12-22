@@ -779,7 +779,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     },
     async claimFromRow(id: string) {
       if (!active())
-        throw Error("The account or wallet changed. Reopen your wallet.");
+        throw Error("This changed. Reopen your wallet.");
       const serial = verificationSerial;
       let result: { outcome: ClaimOutcome; credit: RewardCredit };
       try {
@@ -837,7 +837,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         }
       }
       if (!currentVerification(serial))
-        throw Error("The account or wallet changed. Reopen your wallet.");
+        throw Error("This changed. Reopen your wallet.");
       return result;
     },
     async resumeVerification() {

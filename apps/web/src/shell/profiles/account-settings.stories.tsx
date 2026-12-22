@@ -35,7 +35,7 @@ export const SignOutFails: Story = {
       await canvas.findByRole("button", { name: "Sign out" }),
     );
     await expect(
-      await canvas.findByText("Sign out failed. Please try again."),
+      await canvas.findByText("That didn’t work. Try again."),
     ).toBeInTheDocument();
   },
 };

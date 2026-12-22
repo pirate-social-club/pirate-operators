@@ -236,7 +236,7 @@ export function createWalletStoryData(scenario: WalletStoryScenario): RewardsDat
             ? async () => {
                 currentCredit = expiredCredit;
                 throw new CommunityRequestError(
-                  "This step could not complete. Retry the same step.",
+                  "That didn’t work. Try again.",
                   410,
                   "reward_credit_expired",
                 );

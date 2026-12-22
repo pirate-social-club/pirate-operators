@@ -195,10 +195,10 @@ export function dollarInput(value: string, decimals: number): string {
     throw Error("Enter a dollar amount, such as 1.11.");
   const [whole, fraction = ""] = value.split(".");
   if (fraction.length > decimals)
-    throw Error("The amount has too many decimal places.");
+    throw Error("Use fewer decimals.");
   const amount =
     BigInt(whole) * 10n ** BigInt(decimals) +
     BigInt(fraction.padEnd(decimals, "0") || "0");
-  if (amount >= 2n ** 256n) throw Error("The amount is too large.");
+  if (amount >= 2n ** 256n) throw Error("Enter a smaller amount.");
   return amount.toString();
 }

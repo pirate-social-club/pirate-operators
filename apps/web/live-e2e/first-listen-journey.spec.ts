@@ -566,9 +566,7 @@ test("real 200 capabilities with upload=false and publication=false hides Post o
       0,
     );
     await expect(
-      page.getByText(
-        "Song publishing is currently unavailable in this community.",
-      ),
+      page.getByText("Not available here", { exact: true }),
     ).toBeVisible();
     await expect(page.locator("[data-community-post-slot]")).toHaveCount(0);
 
@@ -589,9 +587,7 @@ test("real 200 capabilities with upload=false and publication=false hides Post o
       });
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(
-        page.getByText(
-          "Song publishing is currently unavailable in this community.",
-        ),
+        page.getByText("Not available here", { exact: true }),
       ).toBeVisible();
       await expect(page.locator('input[type="file"]')).toHaveCount(0);
     }

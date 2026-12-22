@@ -294,8 +294,7 @@ export const ProfileRetryableError: Story = {
       failure={{
         tone: "retryable",
         title: "Couldn’t load your profile",
-        description:
-          "Your community profile is temporarily unavailable. Try again.",
+        description: "",
         actionLabel: "Try again",
         onAction: fn(),
       }}
@@ -323,7 +322,7 @@ export const CommunityUnavailable: Story = {
       failure={{
         tone: "retryable",
         title: "Couldn’t load this community",
-        description: "The community is temporarily unavailable. Please try again.",
+        description: "",
         actionLabel: "Try again",
         onAction: fn(),
       }}

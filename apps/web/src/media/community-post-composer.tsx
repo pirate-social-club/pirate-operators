@@ -229,7 +229,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
                     !props.accountId
                       ? "Choose your active community profile before posting."
                       : !textAllowed() && !songOrVideo() && !props.onLive
-                        ? "Posting isn’t available right now."
+                        ? "Not available here."
                         : undefined
                   }
                   textUnavailable={!textAllowed() && (songOrVideo() || Boolean(props.onLive))}

@@ -33,7 +33,7 @@ const walletEn = {
     "Your palm scan could not be used to claim yet. Try verifying again.",
   amountHeldSupport: "Your amount stays held.",
   codeExpired: "This code expired. Your winnings stay held.",
-  codeTimedOut: "The code took too long to load.",
+  codeTimedOut: "Couldn’t load the code. Try again.",
 } as const;
 
 export type WalletStatusKey = keyof typeof walletEn;
@@ -66,7 +66,7 @@ const walletAr: MessageCatalog<WalletStatusKey> = {
     "لا يمكن استخدام مسح راحة يدك للمطالبة بالمكافأة بعد. حاول التحقّق مرة أخرى.",
   amountHeldSupport: "يبقى مبلغك محفوظًا.",
   codeExpired: "انتهت صلاحية هذا الرمز. تبقى مكافأتك محفوظة.",
-  codeTimedOut: "استغرق تحميل الرمز وقتًا طويلًا.",
+  codeTimedOut: "تعذّر تحميل الرمز. حاول مجددًا.",
 };
 
 export function walletStatusCatalog(

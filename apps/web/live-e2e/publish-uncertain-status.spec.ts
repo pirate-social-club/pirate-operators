@@ -445,7 +445,7 @@ test("reopening the page while its first status read fails still ends at View so
 
 for (const [name, code, reason] of [
   ["a music match", "recognition_music_match", "The audio matched an existing recording. Nothing was published."],
-  ["an unresolved audio check", "recognition_original_unresolved", "We couldn't check this song's audio. Nothing was published."],
+  ["an unresolved audio check", "recognition_original_unresolved", "We couldn’t check this song’s audio. Nothing was published."],
 ] as const) test(`${name} ends the wait without retrying or showing provider details`, async ({ page }) => {
   const state = {
     jobPhase: "catalog_reserve",

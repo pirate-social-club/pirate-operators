@@ -288,8 +288,8 @@ export function CommunityPages(props: CommunityPagesProps) {
         <details>
           <summary>
             {offer.ticketCount === 1
-              ? "Share today's Megapot ticket"
-              : `Share today's Megapot tickets · ${offer.ticketCount} tickets bought`}
+              ? "Share today’s Megapot ticket"
+              : `Share today’s Megapot tickets · ${offer.ticketCount} tickets bought`}
           </summary>
           <p>
             Practice rewards have no cash value in this pilot.
@@ -615,7 +615,7 @@ export function CommunityPages(props: CommunityPagesProps) {
       <Show when={props.view === "missing"}>
         <main class="mx-auto w-full max-w-3xl px-4 py-8">
           <Type as="h1" variant="h2">
-            Post unavailable
+            This isn’t here
           </Type>
           <a class={buttonVariants({ variant: "secondary" })} href="/#/">
             Go home

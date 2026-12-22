@@ -28,7 +28,7 @@ const heading = studyHeading;
 const lessonParam = (page: Page) =>
   new URL(page.url()).searchParams.get("lesson");
 const changed =
-  "You are signed in with a different account. Reload to continue.";
+  "This changed. Reload to continue.";
 
 test("another tab signing in as another account clears the open lesson; reload shows only that account's own lesson", async ({
   page,

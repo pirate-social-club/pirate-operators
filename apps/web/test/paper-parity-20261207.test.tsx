@@ -864,7 +864,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         expect(sheet.textContent).not.toContain("too long");
         expect(requests[0]!.signal?.aborted).toBe(false);
         await vi.advanceTimersByTimeAsync(2_000);
-        expect(sheet.textContent).toContain("The code took too long to load.");
+        expect(sheet.textContent).toContain("Couldn’t load the code. Try again.");
         expect(requests[0]!.signal?.aborted).toBe(true);
         expect(requests).toHaveLength(1);
 

@@ -89,9 +89,9 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
     const pendingStatus = root.querySelector('[data-surface="pending"] [role="status"]');
     const pendingBar = root.querySelector('[data-surface="pending"] [role="progressbar"]');
     const postedHeading = root.querySelector('[data-surface="posted"] h3');
-    expect(pendingStatus?.textContent).toBe("Waiting for lower network fees.");
-    expect(pendingBar?.getAttribute("aria-valuetext")).toBe("Waiting for lower network fees.");
-    expect(postedHeading?.textContent).toBe("Waiting for lower network fees.");
+    expect(pendingStatus?.textContent).toBe("Waiting for lower fees.");
+    expect(pendingBar?.getAttribute("aria-valuetext")).toBe("Waiting for lower fees.");
+    expect(postedHeading?.textContent).toBe("Waiting for lower fees.");
   });
 
   setItem(normalProcessingItem);
@@ -134,7 +134,7 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
   // Both audio refusals name their reason on both surfaces and offer no retry.
   for (const [reasonCode, reason] of [
     ["recognition_music_match", "The audio matched an existing recording. Nothing was published."],
-    ["recognition_original_unresolved", "We couldn't check this song's audio. Nothing was published."],
+    ["recognition_original_unresolved", "We couldn’t check this song’s audio. Nothing was published."],
   ] as const) {
     setItem({ ...feeWaitItem, view: { status: "processing_failed", submissionId, reasonCode, retryable: false } });
     await vi.waitFor(() => {

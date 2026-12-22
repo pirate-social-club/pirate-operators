@@ -727,7 +727,7 @@ export class CommunitySongController {
         error instanceof CommunityPortError &&
         [400, 409, 413, 415].includes(error.status)
       )
-        throw new SongFormError("That cover art wasn’t accepted. Replace or remove it.");
+        throw new SongFormError("That image didn’t work. Choose another.");
       throw error;
     } finally {
       this.uploadAbort = undefined;

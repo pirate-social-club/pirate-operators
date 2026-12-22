@@ -39,7 +39,7 @@ export async function assertProfileReadRetry(page: Page) {
 export async function assertSourceLogoutRecovery(page: Page) {
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
-    "Sign out failed. Please try again.",
+    "That didn’t work. Try again.",
   );
   await expect(
     page.getByRole("button", { name: "Sign out", exact: true }),

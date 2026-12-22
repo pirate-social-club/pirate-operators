@@ -115,7 +115,7 @@ export function rewardsData(csrf: string) {
         for (const item of value.items) {
           if (ids.has(item.credit_id))
             throw Error(
-              "The reward list changed while loading. Refresh to check again.",
+              "This changed. Refresh to check again.",
             );
           ids.add(item.credit_id);
           items.push(item);
@@ -123,10 +123,10 @@ export function rewardsData(csrf: string) {
         cursor = value.next_cursor;
         if (cursor === null) return items;
         if (seen.has(cursor))
-          throw Error("The reward list could not be loaded completely.");
+          throw Error("Couldn’t load the rewards.");
         seen.add(cursor);
       }
-      throw Error("The reward list could not be loaded completely.");
+      throw Error("Couldn’t load the rewards.");
     },
     claim: (id: string) =>
       post<{ outcome: ClaimOutcome; credit: RewardCredit }>(
@@ -206,7 +206,7 @@ function drawingStatus(value: DrawingStatus): DrawingStatus {
       (!songKey || opensAt === undefined || cutoffAt === undefined ||
         sealBeforeMs === undefined || opensAt >= cutoffAt || cutoffAt >= sealBeforeMs))
   )
-    throw Error("The drawing could not be read.");
+    throw Error("Couldn’t load the drawing.");
   return {
     phase, offerId, songKey, opensAt, cutoffAt, sealBeforeMs, next, retryAfterMs,
     ...(gas && { gas: { address: gas.address, remaining: gas.remaining } }),

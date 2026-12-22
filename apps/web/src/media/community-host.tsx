@@ -98,7 +98,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                       error
                       headingLevel="h1"
                       tone="blocked"
-                      title="Can’t open composer"
+                      title="Couldn’t load this page"
                       description={scope.status() ?? undefined}
                     />
                   </div>

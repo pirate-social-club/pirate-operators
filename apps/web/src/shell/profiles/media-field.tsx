@@ -72,7 +72,7 @@ export function ProfileMediaField(props: {
         when={props.available}
         fallback={
           <FormNote>
-            Avatar and cover image uploads are unavailable in this community.
+            Not available here.
           </FormNote>
         }
       >

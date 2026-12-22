@@ -53,6 +53,7 @@ import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
+import { ShownError } from "../ui/readable-error.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -142,7 +143,7 @@ const mossWallet: KaraokeWallet = {
     if (signed.status === "error")
       signed = await mega.signData({ data: { ...typed, value: message } });
     if (signed.status !== "success" || !signed.signature)
-      throw new Error("Your score wasn't signed.");
+      throw new ShownError("Your score wasn’t signed.");
     return signed.signature;
   },
 };
@@ -375,7 +376,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
       community && sessionReady() && !settling() ? {route, community, session: session()} : null;
   });
-  const sessionRetryMessage = "Couldn’t check your sign-in. Please try again.";
+  const sessionRetryMessage = "Couldn’t check your sign-in. Try again.";
   const featureContext = (): ShellFeatureContext => ({
     version: 1,
     communityId: boot()?.communityId ?? "",
@@ -1147,7 +1148,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? "Couldn’t read the community’s response. Try again."
               : failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError")
                 ? "Check your connection and try again."
-                : "The community is temporarily unavailable. Please try again.",
+                : "",
         );
       }
     } finally {
@@ -1543,9 +1544,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return {
         tone: "retryable",
         title: "Couldn’t load this community",
-        description:
-          loadError() ||
-          "The community is temporarily unavailable. Please try again.",
+        description: loadError() ?? "",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),
         onAction: () => {
@@ -1564,9 +1563,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ) {
       return {
         tone: "blocked",
-        title: "Publishing isn’t available",
-        description:
-          "Song publishing is currently unavailable in this community.",
+        title: "Not available here",
+        description: "",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),
         onAction: () => void refresh(),
@@ -1585,8 +1583,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         return {
           tone: "retryable",
           title: "Couldn’t load your profile",
-          description:
-            "Your community profile is temporarily unavailable. Try again.",
+          description: "",
           actionLabel: "Try again",
           actionDisabled: false,
           onAction: () => {
@@ -2109,7 +2106,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           onRetry={() => void refresh()}
           onSignIn={signInAvailable() ? () => void startFreshSignIn() : undefined}
           onSignOut={(gateRoute() === "settings" || gateRoute() === "profile") && viewer()
-            ? () => void profileLogout().catch(() => toast.error("Sign out failed. Please try again."))
+            ? () => void profileLogout().catch(() => toast.error("That didn’t work. Try again."))
             : undefined}
           onClose={() => navigateInApp("/#/community")}
         />

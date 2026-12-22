@@ -861,7 +861,7 @@ for (const [label, deviceTest, loading] of [
     expect(f.intents()).toBe(2);
     await page.clock.runFor(20_000);
     await expect(
-      sheet.getByText("The code took too long to load.", { exact: true }),
+      sheet.getByText("Couldn’t load the code. Try again.", { exact: true }),
     ).toBeVisible();
     answerLate();
     const renew = sheet.getByRole("button", { name: "New code", exact: true });

@@ -51,7 +51,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
       target.pathname !== "/verify/very" ||
       !returnTo
     )
-      throw Error("This link is incomplete. Go back and try again.");
+      throw Error("This isn’t here.");
     const resume = new URL(returnTo, location.origin),
       id = resume.searchParams.get("claim");
     if (
@@ -60,7 +60,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
       !id ||
       !/^[a-zA-Z0-9_-]{8,128}$/.test(id)
     )
-      throw Error("This link is incomplete. Go back and try again.");
+      throw Error("This isn’t here.");
     wallet.openClaimPrompt(id);
     // WalletWinnings only comes here from a click on Claim, never from a load or
     // a return. A phone waits for the tap that opens Very; a computer has nothing

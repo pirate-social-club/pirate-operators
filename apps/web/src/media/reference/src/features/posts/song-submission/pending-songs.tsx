@@ -45,7 +45,7 @@ export const SONG_PUBLISHING_TEXT = "Publishing your song";
 /** Reads of the song's state are going unanswered; they repeat by themselves. */
 export const SONG_UNREACHABLE_TEXT = "Can’t reach the server. Still trying.";
 
-export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower network fees.";
+export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower fees.";
 
 export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
 
@@ -56,7 +56,7 @@ export function audioRefusalMessage(view: SongSubmissionView): string | null {
     case "recognition_music_match":
       return "The audio matched an existing recording. Nothing was published.";
     case "recognition_original_unresolved":
-      return "We couldn't check this song's audio. Nothing was published.";
+      return "We couldn’t check this song’s audio. Nothing was published.";
     default:
       return null;
   }
@@ -170,12 +170,12 @@ function attention(
       return {
         text: view.retryable
           ? "Publishing stopped before this song was public."
-          : audioRefusalMessage(view) ?? "This song couldn't be published.",
+          : audioRefusalMessage(view) ?? "This song couldn’t be published.",
         tone: "alert",
       };
     case "blocked":
       return {
-        text: "This song was blocked by policy and wasn't published.",
+        text: "This song was blocked by policy and wasn’t published.",
         tone: "alert",
       };
     case "abandoned":
@@ -334,7 +334,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                     }
                     inputmode="url"
                     required
-                    placeholder="Paste the song's link"
+                    placeholder="Paste the song’s link"
                   />
                 </label>
                 <Type variant="caption">

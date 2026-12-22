@@ -216,7 +216,7 @@ test("a cover the community will not take can be removed, and the song goes on",
   await stems(page);
   state.refuseArtwork("artwork_type_unsupported");
   await post(page).click();
-  await expect(page.getByText("That cover art wasn’t accepted. Replace or remove it.", { exact: true })).toBeVisible();
+  await expect(page.getByText("That image didn’t work. Choose another.", { exact: true })).toBeVisible();
   // The release is saved; only its cover is still open.
   await expect(page.locator("#song-track-title")).toBeDisabled();
   await page.reload();

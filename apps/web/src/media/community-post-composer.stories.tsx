@@ -25,7 +25,7 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-const noPosting = "Posting isn’t available right now.";
+const noPosting = "Not available here.";
 const song = (allowed: boolean) =>
   ({
     owner: { items: () => [] },

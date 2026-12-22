@@ -370,7 +370,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
         claimCalls += 1;
         expired = true;
         throw new CommunityRequestError(
-          "This step could not complete. Retry the same step.",
+          "That didn’t work. Try again.",
           410,
           "reward_credit_expired",
         );
@@ -430,7 +430,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
         intentCalls += 1;
         expired = true;
         throw new CommunityRequestError(
-          "This step could not complete. Retry the same step.",
+          "That didn’t work. Try again.",
           410,
           "reward_credit_expired",
         );
@@ -501,7 +501,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
         if (pollCalls >= 2) {
           expired = true;
           throw new CommunityRequestError(
-            "This step could not complete. Retry the same step.",
+            "That didn’t work. Try again.",
             410,
             "reward_credit_expired",
           );

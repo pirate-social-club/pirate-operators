@@ -222,7 +222,7 @@ for (const fail of [false, true]) {
       window.rewardVerificationFixture.claim(),
     );
     expect(claim).toEqual({
-      error: "The account or wallet changed. Reopen your wallet.",
+      error: "This changed. Reopen your wallet.",
     });
     await page.evaluate(() => {
       window.rewardVerificationFixture.resume();
@@ -266,7 +266,7 @@ test("a claim result requested by the original owner is not returned after accou
             .lateVerificationClaim,
       ),
     )
-    .toEqual({ error: "The account or wallet changed. Reopen your wallet." });
+    .toEqual({ error: "This changed. Reopen your wallet." });
   expect((await snapshot(page)).claims).toEqual([
     { id: "credit_0001", owner: "original" },
   ]);

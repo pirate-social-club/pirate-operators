@@ -336,7 +336,7 @@ for (const failure of [503, 403, "transport"] as const) {
       await activityLink(page, "Study").click();
       await expect(page).toHaveURL(songUrl);
       release();
-      await expect(page.getByText("Couldn’t check your sign-in. Please try again.")).toBeVisible();
+      await expect(page.getByText("Couldn’t check your sign-in. Try again.")).toBeVisible();
       await expect(page).toHaveURL(songUrl);
       await expect(study(page)).toHaveCount(0);
       expect(fixture.counts.walletLoads).toBe(0);

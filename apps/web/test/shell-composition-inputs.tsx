@@ -226,7 +226,7 @@ export function ShellCompositionPreview(props: {
           }
           feedErrorMessage={
             props.scenario === "community-initial-error"
-              ? "The community is temporarily unavailable. Please try again."
+              ? "Couldn’t load the community."
               : null
           }
           study={!songOnlyWeb2()}
