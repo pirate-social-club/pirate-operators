@@ -207,7 +207,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     ...(props.study
       ? [
           {
-            id: "study",
+            id: "study" as const,
             label: "Study",
             href: `/?study=${songId}`,
             onClick: props.onLearningLink,
@@ -217,7 +217,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     ...(props.karaoke !== false
       ? [
           {
-            id: "karaoke",
+            id: "karaoke" as const,
             label: "Karaoke",
             href: `/?sing=${songId}`,
             onClick: props.onLearningLink,
@@ -227,7 +227,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     ...(props.integrations?.danceNavigation
       ? [
           {
-            id: "dance",
+            id: "dance" as const,
             label: "Dance",
             href: props.integrations.danceNavigation.postHref(songId),
             onClick: props.integrations.danceNavigation.open,
