@@ -222,7 +222,7 @@ export function StoragePage(
         error={props.error === "rejected" ? STORAGE_ERRORS.rejected : undefined}
         label="Filebase key"
         line="Create a bucket in Filebase, then copy its key from Access Keys."
-        link={{ label: "Open Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys" }}
+        link={{ label: "Open Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" }}
         note={props.error && props.error !== "rejected" ? STORAGE_ERRORS[props.error] : undefined}
         onAction={props.onContinue}
         onBack={props.onBack}
