@@ -94,7 +94,7 @@ export class PublicResultStore {
 
   private async check<T>(key: string, verify: () => Promise<T>): Promise<T> {
     const run = { startedAt: this.now() };
-    const runs = this.running.get(key) ?? new Set();
+    const runs = this.running.get(key) ?? new Set<{ readonly startedAt: number }>();
     this.running.set(key, runs.add(run));
     const current = () => this.running.get(key)?.has(run) === true;
     try {
