@@ -20,6 +20,11 @@ import {
 
 export const CONTAINER_STOP_BUDGET_MS = 45_000;
 export const CONTAINER_START_BUDGET_MS = 45_000;
+/** Docker keeps container output without a limit unless each container sets one.
+ * These land in HostConfig.LogConfig, which neither the signed configuration
+ * digest nor the ownership checks cover, so a container created without them
+ * is still accepted until an upgrade replaces it. */
+export const CONTAINER_LOG_LIMITS = ["--log-driver=json-file","--log-opt=max-size=50m","--log-opt=max-file=3"] as const;
 
 export interface InstalledContainer {
   key:string;name:string;imageId:string;configurationDigest:string;ingress:boolean;
@@ -173,7 +178,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         }
         const identity=await resolveSpecImage(spec,signal);
         const args=["container","create","--pull=never","--name",spec.name,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
-          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--security-opt=no-new-privileges","--restart=no",...CONTAINER_LOG_LIMITS,"--user",spec.user,"--network",spec.network,
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const m of spec.mounts)args.push("--mount","type=bind,src="+m.source+",dst="+m.target+(m.readOnly?",readonly":""));
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
@@ -413,7 +418,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         // via a zero-mount, non-starting probe container removed immediately in finally.
         const probeName=`${spec.name.slice(0,72)}-pf-${randomBytes(6).toString("hex")}`;
         const args=["container","create","--pull=never","--name",probeName,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
-          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--security-opt=no-new-privileges","--restart=no",...CONTAINER_LOG_LIMITS,"--user",spec.user,"--network",spec.network,
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}
         args.push("--entrypoint",spec.argv[0]!,identity.daemonImageId,...spec.argv.slice(1));
@@ -551,7 +556,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           assert.equal(await realpath(mount.source),mount.source);
         }
         const args=["container","create","--pull=never","--name",spec.name,"--hostname",spec.name,"--read-only","--cap-drop=ALL",
-          "--security-opt=no-new-privileges","--restart=no","--user",spec.user,"--network",spec.network,
+          "--security-opt=no-new-privileges","--restart=no",...CONTAINER_LOG_LIMITS,"--user",spec.user,"--network",spec.network,
           "--label","io.pirate.installation="+config.installationId,"--label","io.pirate.resource="+spec.key];
         for(const m of spec.mounts)args.push("--mount","type=bind,src="+m.source+",dst="+m.target+(m.readOnly?",readonly":""));
         for(const p of spec.ports){assert(/^[0-9.]+$/.test(p.ip) && p.host>0 && p.host<=65535 && p.container>0 && p.container<=65535);args.push("--publish",p.ip+":"+p.host+":"+p.container);}

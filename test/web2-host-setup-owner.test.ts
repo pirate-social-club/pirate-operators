@@ -49,6 +49,7 @@ def work(name, value):
         return value
     return action
 class Invented(m.Setup):
+    def space(self): pass  # The invented shipment has no sizes.
     def compose(self): return {}
     def recognition(self): pass
     def preflight(self): pass

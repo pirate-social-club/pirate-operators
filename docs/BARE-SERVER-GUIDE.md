@@ -66,7 +66,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Speech allowance | For example `80` units a day, `30` of them kept for Study and `5` for Telegram trials | Operator |
 | Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. The setup program asks for three times the size of the shipment plus 2 GB, which is about 6 GB free for a 1.3 GB shipment. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 2 GB, which is about 6 GB free for a 1.3 GB shipment. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 

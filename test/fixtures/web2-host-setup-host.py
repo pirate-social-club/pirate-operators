@@ -84,6 +84,9 @@ class Machine(setup.Host):
     def own(self, path):
         pass
 
+    def space(self, path):
+        return 1, 2 ** 50  # One large filesystem, whatever the test host has.
+
     def identity(self):
         return {}
 
