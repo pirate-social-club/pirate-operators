@@ -33,7 +33,9 @@ function sanitizedBootEnvironment(
   base: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const key of ["PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL", "USER", "LOGNAME"]) {
+  for (const key of ["PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL", "USER", "LOGNAME",
+    // Set only on the attended start, which systemd does not restart.
+    "PIRATE_WEB2_ATTENDED"]) {
     const value = base[key];
     if (typeof value === "string" && value.length > 0) env[key] = value;
   }

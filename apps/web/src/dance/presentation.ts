@@ -25,9 +25,9 @@ export function danceStatus(r: AnyDanceReview): { title: string; detail: string 
       detail: !o
         ? "Approved performance without a reward offer."
         : ms < o.opensAtMs || ms >= o.cutoffAtMs
-          ? "Approved performance. Its on-chain review was outside the offer window, so there is no eligible reward."
+          ? "Approved performance. Its review was recorded outside the offer window, so there is no eligible reward."
           : r.canonical.finality === "latest"
-            ? "Review recorded on chain; safe confirmation and reward-source admission are still pending."
+            ? "Review recorded; final confirmation and reward-source admission are still pending."
             : "Review safely confirmed. Reward eligibility still requires the exact admitted source and offer.",
     };
   }
