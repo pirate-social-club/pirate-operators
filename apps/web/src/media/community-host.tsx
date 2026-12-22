@@ -1,4 +1,10 @@
-import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  Show,
+} from "solid-js";
 import {
   CommunityPostComposer,
   type SongComposerPort,
@@ -382,8 +388,11 @@ function CommunityHostView(
   const [reconcileTimedOut, setReconcileTimedOut] = createSignal(false, {
     ownedWrite: true,
   });
-  createEffect(
+  const waitingForFeed = createMemo(
     () => reconciling() && r.record()?.job?.phase === "published",
+  );
+  createEffect(
+    () => waitingForFeed(),
     (waiting) => {
       setReconcileTimedOut(false);
       if (!waiting) return;
