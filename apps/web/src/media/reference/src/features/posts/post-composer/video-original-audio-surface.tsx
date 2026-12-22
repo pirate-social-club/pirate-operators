@@ -278,7 +278,7 @@ function OriginalVideoUploadSurface(props: OriginalVideoCaptureSurfaceProps) {
       header={
         <MobilePageHeader
           class="relative z-10"
-          title="Upload video"
+          title="Video"
           backAriaLabel="Back to song"
           onBackClick={() => (props.onBack ?? props.onClose)?.()}
         />
@@ -425,7 +425,7 @@ export function OriginalVideoReviewSurface(
       header={
         <MobilePageHeader
           class="relative z-10"
-          title="Review video"
+          title="Review"
           backAriaLabel="Back to capture"
           onBackClick={() => props.onBack?.()}
         />

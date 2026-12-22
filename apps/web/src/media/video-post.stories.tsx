@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, waitFor, within } from "storybook/test";
-import { canvasStream, storyGuide } from "../../test/media-reference/story-doubles.ts";
+import { canvasStream, captureDouble, storyGuide } from "../../test/media-reference/story-doubles.ts";
 import { toneWavUrl } from "../../test/media-reference/story-fixtures-media.ts";
 import { mediaClient } from "./client.ts";
 import { CommunityPostComposer } from "./community-post-composer.tsx";
@@ -69,6 +69,7 @@ function ports(): VideoComposerPorts {
     device: {
       createGuideAudio: () => storyGuide(),
       openPreview: async () => canvasStream(),
+      startCapture: captureDouble(),
       inspectFile: async (file) => file,
       measureDuration: async () => 12_000,
     },
@@ -163,6 +164,16 @@ export const Camera: Story = {
   },
 };
 
+export const Recording: Story = {
+  ...phone,
+  render: () => <VideoPost song />,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await button(canvasElement, "Next"));
+    await userEvent.click(await button(canvasElement, "Start recording"));
+    await button(canvasElement, "Stop recording");
+  },
+};
+
 export const Review: Story = {
   ...phone,
   render: () => <VideoPost song />,
@@ -174,6 +185,7 @@ export const Review: Story = {
       new File([new Uint8Array(8)], "take.mp4", { type: "video/mp4" }),
     );
     await button(canvasElement, "Post");
+    await expect(within(canvasElement).getByText("Review", { selector: "h1, h2, div, span, p" })).toBeInTheDocument();
   },
 };
 

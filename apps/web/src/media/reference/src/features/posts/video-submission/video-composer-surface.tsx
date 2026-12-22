@@ -374,7 +374,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           header={
             <MobilePageHeader
               class="relative z-10"
-              title="Upload video"
+              title="Video"
               onBackClick={props.onExit}
             />
           }
