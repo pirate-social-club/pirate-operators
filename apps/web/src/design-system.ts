@@ -98,6 +98,7 @@ export {
   TokenUSDT,
 } from "@/components/media/web3-icons";
 
+export { Skeleton } from "@/components/feedback/skeleton/skeleton";
 export { Spinner } from "@/components/feedback/spinner/spinner";
 export {
   DropdownMenu,

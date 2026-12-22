@@ -113,3 +113,63 @@ export const Done: Story = {
     primaryAction: { label: "Done", onClick: fn() },
   },
 };
+
+/** Paper Patterns/States/PageStates: nothing to do is one line and a calm mark. */
+export const PageNothingYet: Story = {
+  name: "Page, nothing yet",
+  args: {
+    page: true,
+    title: "Nothing yet",
+    description: undefined,
+    tone: "calm",
+    error: false,
+    primaryAction: undefined,
+  },
+};
+
+export const PageCouldNotLoad: Story = {
+  name: "Page, couldn't load",
+  args: {
+    page: true,
+    title: "Couldn’t load songs",
+    description: undefined,
+    tone: "failed",
+    primaryAction: { label: "Try again", onClick: fn() },
+  },
+};
+
+export const PageSignIn: Story = {
+  name: "Page, you can fix it",
+  args: {
+    page: true,
+    title: "Sign in to see this",
+    description: undefined,
+    tone: "recoverable",
+    error: false,
+    primaryAction: { label: "Sign in", onClick: fn() },
+  },
+};
+
+export const PageNotPassed: Story = {
+  name: "Page, didn't pass",
+  args: {
+    page: true,
+    title: "Your dance didn’t pass",
+    description: undefined,
+    tone: "calm",
+    error: false,
+    primaryAction: { label: "Try again", onClick: fn() },
+  },
+};
+
+export const PageUnconfirmed: Story = {
+  name: "Page, couldn't confirm",
+  args: {
+    page: true,
+    title: "Couldn’t confirm it",
+    description: undefined,
+    tone: "uncertain",
+    error: false,
+    primaryAction: { label: "Check again", onClick: fn() },
+  },
+};

@@ -16,6 +16,7 @@ export type StatusGlyphKind =
   | "held"
   | "failed"
   | "recoverable"
+  | "calm"
   | "done";
 
 export type ErrorStateTone =
@@ -42,6 +43,8 @@ export function resolveStatusGlyphKind(
     case "recoverable":
     case "retryable":
       return "recoverable";
+    case "calm":
+      return "calm";
     case "done":
       return "done";
     default:
@@ -49,10 +52,63 @@ export function resolveStatusGlyphKind(
   }
 }
 
+/**
+ * The larger marks of Paper Patterns/States/PageStates, drawn as Paper draws
+ * them. A calm mark means nothing to do, red a real fault, amber something the
+ * reader can put right or check.
+ */
+const PAGE_MARKS: Partial<
+  Record<StatusGlyphKind, { tone: string; path: string; dot?: number }>
+> = {
+  calm: { tone: "text-muted-foreground", path: "M28 26 V40", dot: 18 },
+  failed: { tone: "text-destructive-text", path: "M20 20 L36 36 M36 20 L20 36" },
+  recoverable: { tone: "text-warning", path: "M28 16 V31", dot: 39 },
+  uncertain: {
+    tone: "text-warning",
+    path: "M22 23 A6 6 0 1 1 30 28.6 Q28 29.6 28 33",
+    dot: 40,
+  },
+};
+
 /** Shared status marks matching Paper Parts/States/StatusState (ECM-0). */
-export function StatusGlyph(props: { kind: StatusGlyphKind; class?: string }) {
+export function StatusGlyph(props: {
+  kind: StatusGlyphKind;
+  class?: string;
+  size?: "page";
+}) {
+  const pageMark = () =>
+    props.size === "page" ? PAGE_MARKS[props.kind] : undefined;
   return (
     <Switch>
+      <Match when={pageMark()}>
+        {(mark) => (
+          <span
+            aria-hidden="true"
+            data-status-glyph={props.kind}
+            class={cn("inline-flex size-14 shrink-0", mark().tone, props.class)}
+          >
+            <svg
+              aria-hidden="true"
+              width="56"
+              height="56"
+              viewBox="0 0 56 56"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="28" cy="28" r="24" />
+              <path d={mark().path} />
+              <Show when={mark().dot}>
+                {(dot) => (
+                  <circle cx="28" cy={dot()} r="2.5" fill="currentColor" stroke="none" />
+                )}
+              </Show>
+            </svg>
+          </span>
+        )}
+      </Match>
       <Match when={props.kind === "waiting"}>
         <span
           aria-hidden="true"
@@ -143,6 +199,32 @@ export function StatusGlyph(props: { kind: StatusGlyphKind; class?: string }) {
           </svg>
         </span>
       </Match>
+      <Match when={props.kind === "calm"}>
+        <span
+          aria-hidden="true"
+          data-status-glyph="calm"
+          class={cn(
+            "inline-flex size-10 shrink-0 items-center justify-center rounded-full border-2 border-muted-foreground text-muted-foreground",
+            props.class,
+          )}
+        >
+          <svg
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 18 18"
+            fill="none"
+          >
+            <path
+              d="M9 8v5"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+            />
+            <circle cx="9" cy="4.5" r="1.2" fill="currentColor" />
+          </svg>
+        </span>
+      </Match>
       <Match when={props.kind === "done"}>
         <span
           aria-hidden="true"
@@ -176,6 +258,11 @@ export interface ErrorStateProps {
   secondaryAction?: ErrorStateAction;
   headingLevel?: "h1" | "h2";
   centered?: boolean;
+  /**
+   * The state of a whole page or list (Paper Patterns/States/PageStates): a
+   * large mark, one line and at most the button that changes something.
+   */
+  page?: boolean;
   error?: boolean;
   icon?: JSX.Element;
   lang?: string;
@@ -191,19 +278,25 @@ export function ErrorState(props: ErrorStateProps) {
   const glyphKind = () => resolveStatusGlyphKind(props.tone, props.error);
   return (
     <div
-      role={failure() ? "alert" : undefined}
+      role={failure() ? "alert" : props.page ? "status" : undefined}
       lang={props.lang}
       dir={props.dir}
       class={cn(
         "flex flex-col gap-4",
-        props.centered ? "items-center text-center" : "items-start",
+        props.page
+          ? "min-h-[50dvh] w-full items-center justify-center px-6 py-12 text-center"
+          : props.centered
+            ? "items-center text-center"
+            : "items-start",
       )}
     >
       <Show
         when={props.icon}
         fallback={
           <Show when={glyphKind()}>
-            {(kind) => <StatusGlyph kind={kind()} />}
+            {(kind) => (
+              <StatusGlyph kind={kind()} size={props.page ? "page" : undefined} />
+            )}
           </Show>
         }
       >
@@ -217,7 +310,7 @@ export function ErrorState(props: ErrorStateProps) {
         <Type role="status" variant="caption">{props.status}</Type>
       </Show>
       <Show when={props.primaryAction || props.secondaryAction}>
-        <div class="flex flex-wrap gap-3">
+        <div class={cn("flex flex-wrap gap-3", props.page && "justify-center")}>
           <Show when={props.primaryAction}>
             {(action) => (
               <Show
