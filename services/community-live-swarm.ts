@@ -1496,6 +1496,47 @@ export function createSwarmLiveTransport(
     }
     return runtime.pumpPromise;
   }
+  function feedReader(state: PublicationRow, signal: AbortSignal) {
+    return bee.feed.makeReader(new Topic(state.feedTopic), key.publicKey().address(), { signal });
+  }
+  /** The playlist in a feed payload, or in the file it names. The signed feed authenticates the
+   * pointer, not the bytes returned by the gateway. */
+  async function payloadPlaylist(payload: Uint8Array, signal: () => AbortSignal) {
+    const text = new TextDecoder().decode(payload);
+    if (text.startsWith("#EXTM3U")) return payload;
+    const decoded = JSON.parse(text);
+    if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
+    const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
+    const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
+      redirect: "manual",
+      signal: signal(),
+      ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
+    });
+    if (response.status !== 200 || response.redirected) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  /** Read back the playlist at one confirmed row's own slot. A feed search can miss a new slot, or
+   * outlast End. Returns nothing if a read fails or finds nothing, since a later read may succeed. */
+  async function slotPlaylist(state: PublicationRow, row: EventRow, until: number) {
+    if (!row.feedIndex || !row.payloadSha256) return "conflict" as const;
+    const index = new FeedIndex(row.feedIndex);
+    const limit = () => Math.min(FEED_CALL_MS, until - Date.now());
+    try {
+      let limitMs = limit();
+      if (limitMs <= 0) return undefined;
+      const { payload } = await within(limitMs, signal => feedReader(state, signal).downloadPayload({ index }));
+      const bytes = payload.toUint8Array();
+      if (await sha256Hex(bytes) !== row.payloadSha256) return "conflict" as const;
+      limitMs = limit();
+      if (limitMs <= 0) return undefined;
+      return await within(limitMs, signal => payloadPlaylist(bytes, () => signal)) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
   // Cache one immutable reconstruction only. Always fetch and hash fresh remote bytes.
   let verifiedVersion: { key: string; digest: string } | undefined;
   async function downloadPlaylist(broadcast: LiveBroadcastView, viewer?: ViewerRead) {
@@ -1507,10 +1548,7 @@ export function createSwarmLiveTransport(
       const signal = viewer
         ? viewerSignal(viewer, PLAYLIST_READ_BUDGET_MS)
         : AbortSignal.timeout(20_000);
-      const reader = bee.feed.makeReader(
-        new Topic(state.feedTopic), key.publicKey().address(),
-        { signal },
-      );
+      const reader = feedReader(state, signal);
       const timer = onSlowFeed && setTimeout(onSlowFeed, VIEWER_READ_TIMEOUT_MS);
       const result = await reader.downloadPayload().finally(() => {
         if (timer !== undefined) clearTimeout(timer);
@@ -1520,20 +1558,8 @@ export function createSwarmLiveTransport(
       const index = result.feedIndex.toHex();
       if (viewer && state.finalSequence !== undefined &&
           (index !== state.finalFeedIndex || await sha256Hex(payload) !== state.finalPayloadSha256)) return null;
-      const text = new TextDecoder().decode(payload);
-      if (text.startsWith("#EXTM3U")) return payload;
-
-      // The signed feed authenticates the pointer, not the bytes returned by the gateway.
-      const decoded = JSON.parse(text);
-      if (decoded?.schema !== PLAYLIST_REFERENCE_SCHEMA || typeof decoded.reference !== "string") return null;
-      const reference = validHex(decoded.reference, 64, "invalid_swarm_playlist_reference");
-      const response = await fetch(`${config.nodeUrl.replace(/\/+$/, "")}/bzz/${reference}/`, {
-        redirect: "manual",
-        signal: viewer ? viewerSignal(viewer) : signal,
-        ...(nodeAuthHeaders ? { headers: nodeAuthHeaders } : {}),
-      });
-      if (response.status !== 200 || response.redirected) return null;
-      const playlist = new Uint8Array(await response.arrayBuffer());
+      const playlist = await payloadPlaylist(payload, () => viewer ? viewerSignal(viewer) : signal);
+      if (!playlist || playlist === payload) return playlist;
       // Recovery and sealing compare against their own pending version before committing it.
       if (viewer) {
         viewerRemaining(viewer);
@@ -2557,13 +2583,20 @@ export function createSwarmLiveTransport(
         if (!final) throw new CommunityError("live_final_playlist_unconfirmed", 503);
         const state = await publication(broadcast);
         if (final.status === "confirmed") {
-          const writer = writerFor(state);
-          if (!(await payloadMatches(writer, final.feedIndex, final.payloadSha256)))
+          // The confirmation counts as progress, so the reads after it get a full window too.
+          deadline = Math.min(absoluteDeadline, Math.max(deadline, (final.confirmedAtMs ?? 0) + FINALIZE_TIMEOUT_MS));
+          const actualPlaylist = Date.now() < absoluteDeadline
+            ? await slotPlaylist(state, final, absoluteDeadline) : undefined;
+          if (!actualPlaylist && Date.now() < deadline) {
+            // Repeat only the reads. The next pass starts from the newest playlist in the journal.
+            await sleep(500);
+            continue;
+          }
+          if (!actualPlaylist || actualPlaylist === "conflict")
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
-          const actualPlaylist = await downloadPlaylist(broadcast);
           const settled = await events(broadcast);
           const expectedPlaylist = await rewrittenVersion(broadcast, final, settled, state, true, undefined, !!captureId);
-          if (!actualPlaylist || (await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
+          if ((await sha256Hex(actualPlaylist)) !== (await sha256Hex(expectedPlaylist)))
             throw new CommunityError("live_final_playlist_unconfirmed", 503);
           // Verification used external reads. Seal only the same, settled playlist.
           const sealed = await db.prepare(
