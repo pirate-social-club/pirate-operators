@@ -417,7 +417,7 @@ export function LinuxProfileForm(props: {
               reviewed deployment. Contract, issuer and resource IDs are
               discovered and shown under Advanced.
             </p>
-            <div class="grid">
+            <div class="form-grid">
               {input(
                 "Daily speech admission units (defined by selected service)",
                 String(props.value.limits.speechDaily),

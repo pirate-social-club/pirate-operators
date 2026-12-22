@@ -36,7 +36,7 @@ PARTS = {
     "compose": "9ee1b0455fe330596be9411a7b74d3ec1d989f38fcaf14b395a7d9b46948a3c3",
     "approval": "659f159edf5a17de31ab90740d9bedf2a5b31763c0f7c5576abfedfbd4cdfffb",
     "units": "ec965a0874dc8e43c92b762034712a58b37ea3470706dc46b3c805eca0750d2f",
-    "attended": "5de3888bbdd90a17ab18790f235889e0a109d669d55b15b59c996c443d7b12ae",
+    "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 

@@ -4,6 +4,7 @@
 @import "@pirate/web-solid-ui/styles/index.css" source(none);
 @source "./";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/actions/button";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/actions/icon-button";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/avatar";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/type";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/feedback/skeleton";

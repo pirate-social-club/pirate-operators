@@ -3,6 +3,7 @@ import {
   Checkbox,
   CheckboxLabel,
   FormNote,
+  IconButton,
   IconImage,
   IconX,
   Type,
@@ -109,15 +110,15 @@ export function ProfileMediaField(props: {
               </button>
             </Show>
             <Show when={hasCover()}>
-              <button
-                type="button"
-                class="absolute end-3 top-3 grid size-10 cursor-pointer place-items-center rounded-full bg-background/85 text-foreground hover:bg-background focus-visible:ring-2 focus-visible:ring-ring"
+              <IconButton
+                class="absolute end-3 top-3 size-10 bg-background/85 hover:bg-background"
                 disabled={props.locked}
                 onClick={() => cover.reset(null)}
+                variant="ghost"
               >
                 <IconX class="size-5" />
                 <span class="sr-only">Remove cover</span>
-              </button>
+              </IconButton>
             </Show>
           </div>
           <button

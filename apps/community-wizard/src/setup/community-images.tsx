@@ -4,7 +4,7 @@
 // keeps the preview URL. Nothing here uploads. The picker follows the song
 // composer's cover field in apps/web (media/community-ui/cover-field.tsx).
 import { createUniqueId, Show } from "solid-js";
-import { CommunityAvatar, IconImage, IconX, cn } from "../design-system.ts";
+import { CommunityAvatar, IconButton, IconImage, IconX, cn } from "../design-system.ts";
 import { SetupAction, SetupField, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 export type CommunityImageKind = "avatar" | "cover";
@@ -85,14 +85,14 @@ export function CommunityImagesField(props: CommunityImagesProps) {
             </Show>
           </button>
           <Show when={props.coverSrc}>
-            <button
+            <IconButton
               aria-label="Remove cover"
-              class="absolute end-3 top-3 grid size-10 cursor-pointer place-items-center rounded-full bg-background/85 text-foreground transition-colors hover:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              class="absolute end-3 top-3 size-10 bg-background/85 hover:bg-background"
               onClick={() => props.onRemove?.("cover")}
-              type="button"
+              variant="ghost"
             >
               <IconX class="size-5" />
-            </button>
+            </IconButton>
           </Show>
         </div>
         <button
@@ -154,7 +154,6 @@ export interface NameImagesPageProps {
   busy?: boolean;
   error?: "empty" | "long";
   disabled?: boolean;
-  consent?: { checked: boolean; onChange: (checked: boolean) => void };
   images: Omit<CommunityImagesProps, "name">;
 }
 
@@ -171,20 +170,6 @@ export function NameImagesPage(props: NameImagesPageProps) {
         value={props.value}
       />
       <CommunityImagesField {...props.images} name={props.value} />
-      <Show when={props.consent}>
-        {(consent) => (
-          <label class="flex items-start gap-2 text-sm leading-5">
-            <input
-              type="checkbox"
-              class="mt-1"
-              disabled={props.busy}
-              checked={consent().checked}
-              onChange={(event) => consent().onChange(event.currentTarget.checked)}
-            />
-            I agree to show these images publicly on the installed community.
-          </label>
-        )}
-      </Show>
       <SetupAction label="Continue" disabled={props.disabled} loading={props.busy} onClick={props.onContinue} />
     </SetupShell>
   );

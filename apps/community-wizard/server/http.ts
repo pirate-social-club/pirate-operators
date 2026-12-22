@@ -415,7 +415,6 @@ const web2Corrections: Record<string,string> = {
   hosted_signing_request_changed: "The service returned different signing terms. No wallet request is authorized. Reconnect to the selected service.",
   web2_revision_changed: "Another tab or request advanced setup. Refresh the original runner before continuing.",
   invalid_community_image: "The image couldn’t be saved. Choose another image or remove it and continue.",
-  community_image_consent_required: "Confirm that the images can be shown publicly or remove them and continue.",
   web2_original_selection_changed: "This runner retains an existing community request. Reconcile that original instead of replacing it.",
   hosted_request_refused: "The hosted service refused this step or is unavailable. Keep the original request and check enrollment status.",
   hosted_status_unavailable: "Could not read enrollment status from the hosted service. Your registration request is still kept; try checking status again.",
