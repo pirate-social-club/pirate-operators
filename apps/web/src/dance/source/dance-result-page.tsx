@@ -170,7 +170,7 @@ export function DanceResultPage(props: {
           <div class="flex flex-1 flex-col items-center justify-center py-12">
             <ErrorState
               page
-              title="Your dance result could not be loaded."
+              title="Couldn’t load your result"
               tone="recoverable"
               error
               primaryAction={{

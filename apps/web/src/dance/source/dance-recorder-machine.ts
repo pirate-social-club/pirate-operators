@@ -159,7 +159,7 @@ export function createDanceRecorderMachine(operations: Operations) {
         error: () =>
           new VideoCaptureError(
             "interrupted",
-            "The recording stopped because you left the page. Record again.",
+            "The recording stopped. Record again.",
           ),
       }),
     },

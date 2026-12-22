@@ -208,7 +208,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
           <Card>
             <CardContent class="flex flex-col gap-3 p-6">
               <Type role="alert" variant="body">
-                Community posts are temporarily unavailable.
+                Couldn’t load posts.
               </Type>
               <Button variant="outline" onClick={load}>
                 Try again
@@ -262,7 +262,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
             <Card>
               <CardContent class="flex flex-col gap-4 p-6">
                 <Type as="h1" variant="h2">
-                  Page not found
+                  This isn’t here
                 </Type>
                 <Type variant="body">
                   This mirror serves the public community feed and songs.
@@ -320,7 +320,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                     fallback={
                       <Type variant="body">
                         {snapshot()?.skippedPostCount
-                          ? "Posts are unavailable on this mirror."
+                          ? "Not available here."
                           : "No posts in this community yet."}
                       </Type>
                     }
@@ -387,7 +387,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                   <Card>
                     <CardContent class="flex flex-col gap-3 p-6">
                       <Type as="h1" variant="h2">
-                        Post unavailable
+                        This isn’t here
                       </Type>
                       <a
                         class={buttonVariants({ variant: "secondary" })}
@@ -421,7 +421,7 @@ if (root) {
           <Card>
             <CardContent class="p-6">
               <Type as="h1" variant="h2">
-                Mirror configuration unavailable
+                Something went wrong
               </Type>
               <Type class="mt-2" role="alert" variant="body">
                 This listener mirror does not declare a valid canonical HTTPS

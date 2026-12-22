@@ -52,8 +52,8 @@ export function DancePageMount(props: {
           <Type as="h1" variant="h2">Dance</Type>
           <p role={props.loading ? "status" : "alert"} aria-busy={props.loading ? "true" : "false"}>
             {props.loading ? "Loading dances…" : props.route.kind === "invalid"
-              ? "This dance link is invalid."
-              : "Dance is unavailable in this community. Go back and try again."}
+              ? "This isn’t here."
+              : "Not available here."}
           </p>
           <Button variant="secondary" onClick={props.onBack}>Back to song</Button>
         </main>

@@ -174,7 +174,7 @@ test("publish route surfaces single actionable retry on failed first load, clear
     await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
     await expect(page.getByText("Loading composer")).toHaveCount(0);
     await expect(
-      page.getByText("Reconnect your private community profile"),
+      page.getByText("Sign in again to continue."),
     ).toHaveCount(0);
 
     // 2. Retry held pending on /api/feed -> ONLY Loading composer… (no stale error banner!)
@@ -189,7 +189,7 @@ test("publish route surfaces single actionable retry on failed first load, clear
     await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
     await expect(page.getByText("Couldn’t load this page")).toHaveCount(0);
     await expect(
-      page.getByText("Reconnect your private community profile"),
+      page.getByText("Sign in again to continue."),
     ).toHaveCount(0);
 
     // Release /api/feed -> profile still delayed -> Loading composer… then composer mounts

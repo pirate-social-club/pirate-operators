@@ -61,8 +61,8 @@ export function isLearningAuthorityLoss(error: unknown): boolean {
 }
 export function learningAuthorityMessage(error: unknown): string {
   return (error as { code?: string } | null)?.code === "study_account_changed"
-    ? "You are signed in with a different account. Reload to continue."
-    : "Sign in again to continue.";
+    ? "This changed. Reload to continue."
+    : "You were signed out. Sign in again.";
 }
 export async function learningRequest<T>(
   path: string,
@@ -89,7 +89,7 @@ export async function learningRequest<T>(
         : "learning_response_uncertain",
       error instanceof LearningServiceError
         ? error.message
-        : "This step's outcome could not be confirmed. Check the same step again.",
+        : "Couldn’t confirm it. Check before you try again.",
       {
         stage,
         path,
@@ -109,15 +109,15 @@ export async function learningRequest<T>(
         response.status,
         "learning_session_unavailable",
         response.status === 401 || response.status === 403
-          ? "Sign in again to continue."
-          : "Your account could not be checked. Retry the same step.",
+          ? "You were signed out. Sign in again."
+          : "That didn’t work. Try again.",
       );
     const session = (await response.json()) as { mossAddress?: string } | null;
     if (session?.mossAddress?.toLowerCase() !== options.account.toLowerCase())
       throw new LearningServiceError(
         401,
         "study_account_changed",
-        "You are signed in with a different account. Reload to continue.",
+        "This changed. Reload to continue.",
       );
   }
   // Existing MOSS session, never central auth. The post-read check prevents a
@@ -157,7 +157,7 @@ export async function learningRequest<T>(
       throw new LearningServiceError(
         response.status,
         "learning_authority_lost",
-        "Sign in again to continue.",
+        "You were signed out. Sign in again.",
       );
     value = await response.json();
   } catch (error) {
@@ -174,14 +174,14 @@ export async function learningRequest<T>(
       response.status === 401
         ? "Sign in to continue."
         : code === "karaoke_authorization_pending"
-          ? "Your sign-in is still being confirmed. Try again in a moment."
+          ? "Still working. Try again in a moment."
           : code === "study_account_changed"
-            ? "You are signed in with a different account. Reload to continue."
+            ? "This changed. Reload to continue."
             : code === "speech_budget_exhausted"
-              ? "Speech practice has reached today's community limit."
+              ? "Practice is used up today. Try again tomorrow."
               : code === "sponsor_exhausted"
-                ? "Sponsored practice is paused because the community allowance is exhausted."
-                : "This step could not complete. Retry the same step.";
+                ? "Sponsored practice is paused."
+                : "That didn’t work. Try again.";
     throw new LearningServiceError(response.status, code, message, {
       stage:
         method === "POST" &&

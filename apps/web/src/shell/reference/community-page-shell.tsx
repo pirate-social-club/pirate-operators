@@ -726,7 +726,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                             <ErrorState
                               page
                               error
-                              title="Community posts are temporarily unavailable."
+                              title="Couldn’t load posts"
                               description={
                                 props.feedErrorDescription ??
                                 "Check your connection and try again."

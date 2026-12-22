@@ -567,7 +567,7 @@ test("after a takeover the old camera closes without ending the new host’s str
   await page.route(origin + "/api/live/broadcast/*/heartbeat", route =>
     route.fulfill({status: 409, json: {error: "live_capture_changed"}}));
   await button(page, "Go live").click();
-  await expect(page.getByRole("alert")).toContainText("This camera is no longer broadcasting.");
+  await expect(page.getByRole("alert")).toContainText("This camera stopped broadcasting.");
   await expect(page.getByText("You are live")).toHaveCount(0);
   await expect(button(page, "End live")).toHaveCount(0);
   await expect(button(page, "Close")).toBeFocused();

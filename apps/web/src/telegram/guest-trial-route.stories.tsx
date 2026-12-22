@@ -212,7 +212,7 @@ export const GradingServiceFailurePreservesSubmission: Story = {
     await chooseMidnightWaves(canvas);
     await submitFixtureRecording(canvas, /correct fixture recording/);
     await expect(
-      await canvas.findByText("The grading service is unavailable. Try again."),
+      await canvas.findByText("That didn’t work. Try again."),
     ).toBeInTheDocument();
     expect(promptState(canvasElement)).toEqual({
       lineIndex: "0",

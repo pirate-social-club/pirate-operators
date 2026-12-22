@@ -90,7 +90,7 @@ async function expectRecordingOutcomeUnknownWarning(
     await canvas.findByRole("heading", { name: "Couldn't get your result" }),
   ).toBeInTheDocument();
   await expect(
-    canvas.getByText("This lesson can't continue. Start a new one."),
+    canvas.getByText("This lesson ended. Start a new one."),
   ).toBeInTheDocument();
   await expect(canvas.getByRole("alert")).toHaveTextContent(
     "Couldn't get your result",
@@ -134,7 +134,7 @@ async function expectLoadFailureWarning(
   canvasElement: HTMLElement,
 ) {
   await expect(
-    await canvas.findByRole("heading", { name: "Study unavailable" }),
+    await canvas.findByRole("heading", { name: "Couldn’t load this lesson" }),
   ).toBeInTheDocument();
   await expect(
     canvas.getByText("Connection lost while loading the lesson."),
@@ -379,7 +379,7 @@ export const LoadFailure: Story = {
     await expect(
       await canvas.findByRole("button", { name: "Record" }),
     ).toBeEnabled();
-    await expect(canvas.queryByText("Study unavailable")).toBeNull();
+    await expect(canvas.queryByText("Couldn’t load this lesson")).toBeNull();
     await canvas.findByText("Yo no sé por qué te fuiste tan temprano");
   },
 };

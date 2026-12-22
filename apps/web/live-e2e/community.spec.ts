@@ -1187,10 +1187,10 @@ test("intentional owner-profile refusal remains unavailable rather than an inven
   });
   await page.goto(origin + "/#/account");
   await expect(
-    page.getByRole("heading", { name: "Profile unavailable", exact: true }),
+    page.getByRole("heading", { name: "Couldn’t load this profile", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("alert")).toContainText(
-    "The profile could not be loaded.",
+    "Couldn’t load this profile",
   );
   await expect(page.locator("[data-profile-layout]")).toHaveCount(0);
   await page.getByRole("link", { name: "Settings", exact: true }).click();
@@ -1433,6 +1433,6 @@ test("a returning Live host waits for interruption and explicitly resumes the or
   await expect(action).toBeEnabled({ timeout: 8000 });
   expect(writes).toEqual([]);
   await action.click();
-  await expect(panel.getByText("Couldn’t resume. Check the other page and try again.")).toBeVisible();
+  await expect(panel.getByText("Couldn’t resume. Check your other page.")).toBeVisible();
   expect(writes).toEqual(["/api/live/broadcast/returning/resume"]);
 });

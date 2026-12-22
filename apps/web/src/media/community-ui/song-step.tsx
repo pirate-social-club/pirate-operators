@@ -95,7 +95,7 @@ export function SongStep(props: {
       }));
     } catch {
       if (live && selection === fileSelection)
-        setFileError("The audio file could not be read. Choose it again.");
+        setFileError("Choose the audio file again.");
     } finally {
       if (selection === fileSelection) setReadingFile(false);
     }

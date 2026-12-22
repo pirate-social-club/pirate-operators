@@ -31,7 +31,7 @@ export async function assertEmptyProfile(page: Page) {
 }
 export async function assertProfileReadRetry(page: Page) {
   await expect(page.getByRole("alert")).toContainText(
-    "The profile could not be loaded.",
+    "Couldn’t load this profile",
   );
   await page.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(page.locator("[data-profile-layout]")).toBeVisible();
@@ -69,7 +69,7 @@ export async function assertActivityRetryAndSupportedSettingsOnly(page: Page) {
 
 export async function assertLogoutSurvivesProfileReadFailure(page: Page) {
   await expect(
-    page.getByText("Your account could not be checked.", { exact: true }),
+    page.getByText("Couldn’t load your account.", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Check again", exact: true }),

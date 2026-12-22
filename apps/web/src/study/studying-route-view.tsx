@@ -330,7 +330,7 @@ function LoadedStudyingLesson(
               selectedOptionId: undefined,
               submitError: errorMessage(
                 rejection,
-                "Couldn't save your answer",
+                "Couldn’t save. Try again.",
               ),
               submitting: false,
             },
@@ -384,7 +384,7 @@ function LoadedStudyingLesson(
         surface: {
           ...latest,
           phase: "idle" as const,
-          submitError: "Voice recording is not available in this browser.",
+          submitError: "This browser can’t record. Try another browser.",
         },
       }));
       return;
@@ -435,7 +435,7 @@ function LoadedStudyingLesson(
             phase: "idle" as const,
             submitError: errorMessage(
               rejection,
-              "Voice recording is not available in this browser.",
+              "This browser can’t record. Try another browser.",
             ),
           },
         }));
@@ -640,7 +640,7 @@ function LoadedStudyingLesson(
         }
       >
         <ActivityStatusShell
-          title="Couldn't get your result"
+          title="Couldn’t load your result"
           description={STUDY_PROVIDER_REVIEW_MESSAGE}
           tone="blocked"
           error
@@ -678,7 +678,7 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
   const [authRequired, setAuthRequired] = createSignal(false);
   const restartError = () =>
     loadError() && !loading()
-      ? "A new lesson could not start. Try again."
+      ? "That didn’t work. Try again."
       : undefined;
   const [authDescription, setAuthDescription] = createSignal<string>();
   const holdForAuth = (rejection: StudyingAttemptRejection) => {
@@ -686,7 +686,7 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
     // Never preserve a response message, lesson body or disposed page action.
     setAuthDescription(
       rejection.code === "study_account_changed"
-        ? "You are signed in with a different account. Reload to continue."
+        ? "This changed. Reload to continue."
         : undefined,
     );
     setAuthRequired(true);
@@ -710,7 +710,7 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
               code === "study_account_changed"
             )
               setAuthDescription(
-                "You are signed in with a different account. Reload to continue.",
+                "This changed. Reload to continue.",
               );
           })
           .catch(() => {});
@@ -786,11 +786,11 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
             <StudyRouteLoadFailureState
               description={errorMessage(
                 loadError(),
-                "This study session couldn't be loaded.",
+                "Try again.",
               )}
               onGoHome={props.onExit}
               onRetry={() => load()}
-              title="Study unavailable"
+              title="Couldn’t load this lesson"
             />
           </Show>
         }
@@ -817,7 +817,7 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
                     loaded.resolved_count !== undefined &&
                     loaded.served_count !== undefined
                       ? `You finished ${loaded.resolved_count} of ${loaded.served_count} cards.`
-                      : "This lesson is no longer available."
+                      : "This isn’t here."
                   }
                   tone="blocked"
                   exitIcon="close"

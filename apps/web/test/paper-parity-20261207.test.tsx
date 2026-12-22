@@ -279,7 +279,7 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
     }
   });
 
-  test("renders Profile unavailable with ErrorState recoverable glyph and working Try again", async () => {
+  test("renders a profile that did not load with ErrorState recoverable glyph and working Try again", async () => {
     const host = mount(() => {
       const integration = makeProfileIntegration({ unavailable: true });
       return (
@@ -303,7 +303,7 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
     });
 
     const alert = host.querySelector('[role="alert"]');
-    expect(alert?.textContent).toContain("The profile could not be loaded.");
+    expect(alert?.textContent).toContain("Couldn’t load this profile");
     expect(
       host.querySelector('[data-status-glyph="recoverable"]'),
     ).not.toBeNull();

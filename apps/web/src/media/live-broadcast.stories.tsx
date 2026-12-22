@@ -196,7 +196,7 @@ export const CameraReplaced: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(await canvas.findByRole("button", { name: "Go live" }));
-    await expect(await canvas.findByRole("alert")).toHaveTextContent("This camera is no longer broadcasting.");
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("This camera stopped broadcasting.");
     await expect(canvas.queryByRole("button", { name: "End live" })).toBeNull();
     await expect(canvas.getByRole("button", { name: "Close" })).toBeEnabled();
   },

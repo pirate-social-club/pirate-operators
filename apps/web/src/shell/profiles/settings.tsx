@@ -62,7 +62,7 @@ export function CommunityAccountSettings(
         setError(
           action === "private-history" &&
             (error as { code?: string })?.code === "study_history_expired"
-            ? "This private history has expired."
+            ? "This isn’t here."
             : failure,
         );
     } finally {
@@ -115,7 +115,7 @@ export function CommunityAccountSettings(
                   busy={pending()}
                   onSignIn={
                     props.canSignIn
-                      ? () => void run(props.signIn, "Sign in could not be completed.")
+                      ? () => void run(props.signIn, "Couldn’t sign in. Try again.")
                       : undefined
                   }
                 />
@@ -124,7 +124,7 @@ export function CommunityAccountSettings(
                 <ListSkeleton label="Checking your account" rows={4} />
               </Show>
               <Show when={props.integration.state().view.kind === "unavailable"}>
-                <Type class="text-muted-foreground">Your account could not be checked.</Type>
+                <Type class="text-muted-foreground">Couldn’t load your account.</Type>
               </Show>
               <div class="flex flex-wrap items-center gap-3">
                 <Show
@@ -149,7 +149,7 @@ export function CommunityAccountSettings(
                     onClick={() =>
                       void run(
                         props.logout,
-                        "Sign out failed. Please try again.",
+                        "That didn’t work. Try again.",
                         "sign-out",
                       )
                     }
@@ -248,7 +248,7 @@ export function CommunityAccountSettings(
                     onClick={() =>
                       void run(
                         props.services!.privateHistory!,
-                        "Private history could not be downloaded. Try again.",
+                        "That didn’t work. Try again.",
                         "private-history",
                       )
                     }
@@ -318,7 +318,7 @@ export function CommunityAccountSettings(
               onClick={() =>
                 void run(
                   props.logout,
-                  "Sign out failed. Please try again.",
+                  "That didn’t work. Try again.",
                   "sign-out",
                 )
               }

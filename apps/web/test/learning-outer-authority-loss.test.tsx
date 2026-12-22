@@ -371,7 +371,7 @@ test("Study positively detects account replacement in outer poll without reading
   await vi.advanceTimersByTimeAsync(3000);
   await vi.waitFor(() => studyMasked(app));
   expect(app.node.textContent).toContain(
-    "You are signed in with a different account. Reload to continue.",
+    "This changed. Reload to continue.",
   );
   expect(api.calls.filter((call) => call.path !== "/api/session")).toHaveLength(
     before,

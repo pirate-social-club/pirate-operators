@@ -387,7 +387,7 @@ export function TelegramGuestTrialRoute(props: {
         setWebsite({
           ...current,
           kind: "failed",
-          error: readableError(failure, "The connection could not finish."),
+          error: readableError(failure, "That didn’t work. Try again."),
         });
       });
   }
@@ -482,7 +482,7 @@ export function TelegramGuestTrialRoute(props: {
           <AudioControl src={boundary.mediaUrl("song", props2.songId)} label={`Play ${song().title}`} />
         </div>
         <Show when={props2.reward?.kind === "failed"}>
-          <p class="mt-3 text-sm leading-5 text-muted-foreground">Reward information is unavailable.</p>
+          <p class="mt-3 text-sm leading-5 text-muted-foreground">Couldn’t load rewards.</p>
         </Show>
         <Show when={props2.reward?.kind === "testnet-linking-unavailable"}>
           <p class="mt-3 text-sm leading-5 text-muted-foreground">
@@ -597,7 +597,7 @@ export function TelegramGuestTrialRoute(props: {
     if (event.kind === "grading-failure")
       return (
         <p class="w-full max-w-[320px] rounded-2xl bg-card px-4 py-3 text-sm text-muted-foreground shadow-sm" role="alert">
-          The grading service is unavailable. Try again.
+          That didn’t work. Try again.
         </p>
       );
     if (event.kind === "result") return <ResultBubble {...event} />;

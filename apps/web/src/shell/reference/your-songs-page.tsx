@@ -366,7 +366,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
           </Show>
           <Show when={props.loadMoreFailed}>
             <Type role="alert">
-              More songs could not be loaded. Try Load more again.
+              Couldn’t load more songs. Try Load more again.
             </Type>
           </Show>
           <Show when={props.onLoadMore}>
@@ -411,7 +411,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
             <ListSkeleton label="Loading songs" rows={3} />
           </Show>
           <Show when={props.trendingState === "unavailable"}>
-            <Type>Songs to learn could not be loaded.</Type>
+            <Type>Couldn’t load your songs.</Type>
             <Button variant="outline" onClick={props.onTrendingRetry}>
               Try again
             </Button>

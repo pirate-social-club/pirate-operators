@@ -261,7 +261,7 @@ test("an open that never arrived retries as the same drawing, and changed terms 
   s.write = lost;
   p.click("Open drawing");
   await settle();
-  expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("connection was lost");
+  expect(p.panel().querySelector("[role=alert]")!.textContent).toContain("Check your connection.");
   await settle(5 * minute);
   p.click("Open drawing");
   await settle();
@@ -309,7 +309,7 @@ test("two clicks in one tick send one request", async () => {
   finish({ body: { ...drawing, phase: "sealed", next: "wait" } });
   await settle();
   expect(s.writes).toEqual([{ action: "close", offerId: drawing.offerId }]);
-  expect(p.text()).toContain("Waiting for the random result");
+  expect(p.text()).toContain("Still working. You can leave and come back.");
 });
 
 test("an older read cannot replace the state after an action", async () => {
@@ -324,7 +324,7 @@ test("an older read cannot replace the state after an action", async () => {
   finish({ body: { ...drawing, phase: "open", next: "close" } });
   await settle();
   expect(p.buttons()).toEqual([]);
-  expect(p.text()).toContain("Waiting for the random result");
+  expect(p.text()).toContain("Still working. You can leave and come back.");
 });
 
 test("Close is withdrawn at the seal deadline until the server answers again", async () => {
@@ -335,7 +335,7 @@ test("Close is withdrawn at the seal deadline until the server answers again", a
   s.read = lost;
   await settle(6100);
   expect(p.buttons()).toEqual(["Check again"]);
-  expect(p.text()).toContain("Could not check the drawing");
+  expect(p.text()).toContain("Couldn’t load the drawing");
   s.read = null;
   s.state = { ...s.state, phase: "missed", next: "recover" };
   p.click("Check again");
@@ -436,7 +436,7 @@ test("a refused continuation that has not advanced the opening reports the refus
 test("blocked before the first drawing is visible and rereads without sending", async () => {
   const s = server({ phase: "blocked", next: "wait", retryAfterMs: 5000 });
   const p = await page();
-  expect(p.text()).toContain("The drawing cannot continue yet.");
+  expect(p.text()).toContain("Still working. You can leave and come back.");
   expect(p.buttons()).toEqual([]);
   s.state = { phase: "idle", next: "open" };
   await settle(5100);

@@ -73,7 +73,7 @@ test("Karaoke's shared consent links retain V2 and require matching V3 publicity
         target: { ...target, version: 2 },
         domain: { version: "3" },
       } as never),
-    /disclosure changed/,
+    /This changed/,
   );
 });
 test("wallet cancellation never submits; pending consent and wrong generation never sign", async () => {

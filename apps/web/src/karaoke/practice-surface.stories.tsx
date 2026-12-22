@@ -271,7 +271,7 @@ export const EndedWithoutSummary: Story = {
   play: async ({ canvasElement }) => {
     await expect(
       within(canvasElement).getByText(
-        "Your score for this take wasn't received.",
+        "Your score didn’t arrive.",
       ),
     ).toBeInTheDocument();
   },

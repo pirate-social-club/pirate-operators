@@ -288,8 +288,7 @@ export function CommunityProfilePage(
                 }
               >
                 <ErrorState
-                  title="Profile unavailable"
-                  description="The profile could not be loaded."
+                  title="Couldn’t load this profile"
                   tone="retryable"
                   error
                   headingLevel="h1"
@@ -354,7 +353,7 @@ export function CommunityProfilePage(
                         label: "Sign out",
                         run: () => {
                           void props.logout().catch(() => {
-                            toast.error("Sign out failed. Please try again.");
+                            toast.error("That didn’t work. Try again.");
                           });
                         },
                       },

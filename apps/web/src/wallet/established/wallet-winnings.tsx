@@ -179,7 +179,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
         class="mx-auto mt-4 flex w-full max-w-[640px] flex-col gap-3 border-t border-border-soft pt-3"
       >
         <Show when={failed()}>
-          <Type role="alert">Your winnings could not be loaded.</Type>
+          <Type role="alert">Couldn’t load your winnings.</Type>
           <Button variant="outline" onClick={() => void load()}>
             Try again
           </Button>

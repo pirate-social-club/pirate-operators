@@ -148,7 +148,7 @@ for (const [width, height] of [[390, 844], [1280, 900]] as const)
     for (const [name, type, buffer, why] of [
       ["cover.svg", "image/svg+xml", Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>"), "Choose a JPEG, PNG or WebP image."],
       ["cover.png", "image/png", Buffer.from("<!doctype html>"), "Choose a JPEG, PNG or WebP image."],
-      ["cover.png", "image/png", red.subarray(0, 60), "That image couldn’t be read. Choose another."],
+      ["cover.png", "image/png", red.subarray(0, 60), "That image didn’t work. Choose another."],
       ["huge.png", "image/png", Buffer.concat([red, Buffer.alloc(10 * 1024 * 1024)]), "Choose an image up to 10 MB."],
     ] as const) {
       await choose(name, type, buffer);

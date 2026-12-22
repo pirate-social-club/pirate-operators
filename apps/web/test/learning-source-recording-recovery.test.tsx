@@ -196,7 +196,7 @@ test("an expired lesson without counts does not invent progress", async () => {
     expect(container.textContent).toContain("This lesson has ended"),
   );
   expect(container.textContent).toContain(
-    "This lesson is no longer available.",
+    "This isn’t here.",
   );
   expect(container.textContent).not.toContain("cards");
   expect(container.textContent).not.toContain("Your progress is saved");
@@ -235,7 +235,7 @@ test.each([353, 999])(
     ));
     await recordAndSubmit(container);
     await vi.waitFor(() =>
-      expect(container.textContent).toContain("Record for at least one second"),
+      expect(container.textContent).toContain("Record at least one second"),
     );
     expect(button(container, "Record")?.disabled).toBe(false);
     expect(api.submitAttempt).not.toHaveBeenCalled();
@@ -304,10 +304,10 @@ test("an unknown provider outcome blocks recording and offers only an explicit n
     expect(button(container, "New lesson")?.disabled).toBe(false),
   );
   expect(container.querySelector('[role="alert"]')?.textContent).toContain(
-    "Couldn't get your result",
+    "Couldn’t load your result",
   );
   expect(container.textContent).toContain(
-    "This lesson can't continue. Start a new one.",
+    "This lesson ended. Start a new one.",
   );
   expect(button(container, "Recording paused")).toBeUndefined();
   expect(button(container, "Leave Study")).toBeUndefined();

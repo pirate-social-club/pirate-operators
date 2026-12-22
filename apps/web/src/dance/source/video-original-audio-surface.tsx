@@ -83,9 +83,9 @@ export function OriginalVideoCaptureSurface(
                 <Match when={status() === "camera_denied"}>
                   <CaptureMessage
                     action="Try again"
-                    body="Camera or microphone access is off. Allow it in your browser settings, then try again, or upload a video instead."
+                    body="Allow it, then try again."
                     icon={<IconWarningCircle class="size-7" />}
-                    title="Camera unavailable"
+                    title="Camera or microphone is off"
                     onAction={props.onRetake}
                     onSecondaryAction={props.onUpload}
                     secondaryAction="Choose a video instead"
@@ -94,18 +94,18 @@ export function OriginalVideoCaptureSurface(
                 <Match when={status() === "capability_unavailable"}>
                   <CaptureMessage
                     action="Upload a video"
-                    body="This browser can’t record video. You can upload a video from your device instead."
+                    body="Try another browser."
                     icon={<IconWarningCircle class="size-7" />}
-                    title="Recording isn’t available here"
+                    title="This browser can’t record"
                     onAction={props.onUpload}
                   />
                 </Match>
                 <Match when={status() === "recording_failed"}>
                   <CaptureMessage
                     action="Try again"
-                    body="The recording ended before it finished, so nothing was saved. Try again, or upload a video instead."
+                    body="Record again."
                     icon={<IconWarningCircle class="size-7" />}
-                    title="Recording stopped"
+                    title="The recording stopped"
                     onAction={props.onRetake}
                     onSecondaryAction={props.onUpload}
                     secondaryAction="Upload a video"
@@ -123,9 +123,9 @@ export function OriginalVideoCaptureSurface(
                 <Match when={status() === "guide_interrupted"}>
                   <CaptureMessage
                     action="Record again"
-                    body="The recording stopped. Record a new video."
+                    body="Record again."
                     icon={<IconArrowsClockwise class="size-7" />}
-                    title="Recording interrupted"
+                    title="The recording stopped"
                     onAction={props.onRetake}
                   />
                 </Match>

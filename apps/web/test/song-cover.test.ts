@@ -179,7 +179,7 @@ test("a chosen picture is redrawn, or refused with the reason", async () => {
     async () => new Blob(),
     async () => new Blob([new Uint8Array(3 * 1024 * 1024)]),
   ])
-    assert.equal(await refusal(file(png), draw), "That image couldn’t be read. Choose another.");
+    assert.equal(await refusal(file(png), draw), "That image didn’t work. Choose another.");
 });
 
 // The real release controller against a service that keeps what it accepts.

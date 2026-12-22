@@ -164,7 +164,7 @@ function CommunityHostView(
       ? songCapability(owner.current)
       : {
           allowed: false,
-          reason: "Reconnect your private community profile before continuing.",
+          reason: "Sign in again to continue.",
         };
   const policy = () =>
     r.record()?.body.acceptedPolicy ??

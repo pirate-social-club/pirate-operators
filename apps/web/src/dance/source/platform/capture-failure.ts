@@ -29,10 +29,10 @@ export function cameraFailure(error: unknown): VideoCaptureError {
       ? String(error.name)
       : "";
   if (name === "NotAllowedError" || name === "SecurityError")
-    return new VideoCaptureError("camera_denied", "Camera or microphone access is off.");
+    return new VideoCaptureError("camera_denied", "Camera or microphone is off. Allow it, then try again.");
   if (name === "NotFoundError" || name === "OverconstrainedError")
     return new VideoCaptureError("camera_missing", "No camera or microphone found.");
-  return new VideoCaptureError("camera_unavailable", "The camera couldn’t start.");
+  return new VideoCaptureError("camera_unavailable", "Couldn’t start the camera. Close other apps.");
 }
 
 /** What is wrong with a chosen or recorded video, in words a person can act
@@ -71,7 +71,7 @@ export function videoAdmissionProblem(facts: {
     facts.width < 1 ||
     facts.height < 1
   ) {
-    return "That video’s dimensions couldn’t be read. Choose another video.";
+    return "That video didn’t work. Choose another.";
   }
   // Match api-next's video-ingest-policy-v1; the server still verifies the file.
   if (Math.max(facts.width, facts.height) > 1_920) {
@@ -81,7 +81,7 @@ export function videoAdmissionProblem(facts: {
   // peak instantaneous rate or the camera's advertised capture rate.
   const frameRateMillihertz = Math.round(facts.averageFrameRate * 1_000);
   if (!Number.isSafeInteger(frameRateMillihertz) || frameRateMillihertz < 1) {
-    return "That video’s frame rate couldn’t be read. Choose another video.";
+    return "That video didn’t work. Choose another.";
   }
   if (frameRateMillihertz > 60_000) {
     return "Choose a video at 60 frames per second or lower.";
@@ -114,9 +114,7 @@ export function createCaptureFailureBoundary(input: {
     const changed = input.dimensionsChanged();
     sourceError = new VideoCaptureError(
       changed ? "orientation_lost" : "encoder_failed",
-      changed
-        ? "Capture dimensions changed. Retake in one orientation."
-        : "Recording failed. Try again or upload a video.",
+      "The recording stopped. Record again.",
     );
     fail(sourceError.reason, sourceError.message);
   }

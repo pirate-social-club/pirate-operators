@@ -45,36 +45,36 @@ export function mediaErrorText(code: string) {
     media_public_posting_not_permitted:
       "Public video posting is not enabled for this account.",
     media_processor_unavailable:
-      "Video processing is unavailable. Your private upload is saved; retry when the community is ready.",
+      "Your recording is saved. Try again later.",
     media_processing_failed:
-      "The video could not be processed. Try again or choose a different clip.",
+      "That video didn’t work. Choose another.",
     media_source_too_short:
       "The recording must cover the entire selected song segment.",
     media_video_too_short:
       "The picture must cover the entire selected song segment. A longer audio track does not extend the video.",
     media_commit_outcome_unknown:
-      "Your request could not be confirmed. Resume it without making a new submission.",
+      "Couldn’t confirm it. Check before you try again.",
     media_private_policy_unconfigured:
-      "Recording isn’t available for this dance right now.",
+      "Not available here.",
     media_video_invalid:
       "Choose an MP4, MOV or WebM video with a valid picture.",
     media_recording_mismatch:
-      "The uploaded file did not match. Please choose it again.",
+      "That video didn’t work. Choose another.",
     media_song_revision_changed:
-      "This song has changed. Reopen the song and choose its current version.",
+      "This changed. Reload to continue.",
     media_account_inactive:
       "Reconnect your community account before continuing.",
     media_upload_expired:
-      "This upload expired. Start again with the same recording.",
+      "The upload didn’t finish. Continue with your saved recording.",
     media_too_large: "Choose a video smaller than 32 MiB.",
     media_retry_unavailable:
-      "This video cannot be retried. Start a new upload.",
+      "That video didn’t work. Choose another.",
     media_capacity_full:
       "The community's video storage allowance is full. Withdraw an unused recording or try later.",
   };
   return (
     messages[code] ??
-    "The community could not complete this video request. Please try again."
+    "That didn’t work. Try again."
   );
 }
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */

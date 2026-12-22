@@ -29,7 +29,7 @@ async function expectNoPublicationPanel(page: Page) {
   ).toHaveCount(0);
   await expect(
     study.getByText(
-      /public learning result|public result publication|Publication needs operator review|saved privately|This result was kept private|This result is published|Publication is pending/i,
+      /public learning result|public result publication|Publication needs operator review|saved privately|This result was kept private|This result is published|Still working\.|Couldn’t confirm it/i,
     ),
   ).toHaveCount(0);
 }
@@ -75,10 +75,10 @@ test("an inconsistent disclosure cannot prompt a signature or start a Study less
   await page.goto(state.url);
   await expect(
     page.getByText(
-      "This enrollment disclosure changed. Reload and try again.",
+      "This changed. Reload to continue.",
       { exact: true },
     ),
-  ).toHaveText("This enrollment disclosure changed. Reload and try again.");
+  ).toHaveText("This changed. Reload to continue.");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(state.counts.signatures).toBe(0);
   expect(state.counts.enrollmentSubmissions).toBe(0);
@@ -304,7 +304,7 @@ test("a lost lesson-start response resumes the saved lesson without a second enr
   const state = await serveStudy(page, { loseStart: true });
   await page.goto(state.url);
   await expect(
-    page.getByRole("heading", { name: "Study unavailable" }),
+    page.getByRole("heading", { name: "Couldn’t load this lesson" }),
   ).toBeVisible();
   expect(state.counts.starts).toBe(1);
   await page.reload();
@@ -383,7 +383,7 @@ test("a rejected restart keeps the completed first-pass result and displays its 
   });
   await page.getByRole("button", { name: "Study again", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
-    "A new lesson could not start. Try again.",
+    "That didn’t work. Try again.",
   );
   await expect(page.getByText("3/4", { exact: true })).toBeVisible();
   await expectNoPublicationPanel(page);

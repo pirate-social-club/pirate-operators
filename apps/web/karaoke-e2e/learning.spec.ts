@@ -268,7 +268,7 @@ test("one enrollment sponsors repeated terminal publications and history export"
           return "pending";
         if (
           state === "confirming" &&
-          words === "Publication is awaiting confirmation." &&
+          words === "Still working." &&
           check
         )
           return "confirming";

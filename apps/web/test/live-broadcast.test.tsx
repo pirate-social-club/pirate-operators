@@ -433,7 +433,7 @@ test("flip failure while broadcasting retains previous camera and cleans up aban
   expect(reopenedFront.stopped).toBe(false);
   expect(ui.mic.stopped).toBe(false);
   expect(ui.replaceVideoTrack).toHaveBeenCalledWith(reopenedFront);
-  expect(ui.host.textContent).toContain("The other camera could not be opened.");
+  expect(ui.host.textContent).toContain("Couldn’t start the camera. Close other apps.");
 
   // Failure 2: openPreview returns streams without usable video tracks -> stray audio is cleaned up and first camera reopens.
   const strayAudio1 = new FakeTrack("audio", "stray-audio-1");
@@ -460,7 +460,7 @@ test("flip failure while broadcasting retains previous camera and cleans up aban
   expect(reopenedFront2.stopped).toBe(false);
   expect(ui.mic.stopped).toBe(false);
   expect((ui.video().srcObject as unknown as MediaStream).getVideoTracks()).toEqual([reopenedFront2]);
-  expect(ui.host.textContent).toContain("The other camera could not be opened.");
+  expect(ui.host.textContent).toContain("Couldn’t start the camera. Close other apps.");
 
   // Facing mode stayed "user", so the next retry still asks for "environment".
   const workingRear = new FakeTrack("video", "working-rear");
@@ -516,7 +516,7 @@ test("an upload reporting takeover shuts the camera even if the next heartbeat i
   await advance();
   expect(ui.frontVideo.stopped).toBe(true);
   expect(ui.mic.stopped).toBe(true);
-  expect(ui.host.textContent).toContain("This camera is no longer broadcasting");
+  expect(ui.host.textContent).toContain("This camera stopped broadcasting");
   expect(ui.endBroadcast).not.toHaveBeenCalled();
 });
 
@@ -536,7 +536,7 @@ test("a late interrupted heartbeat cannot replace an acknowledged End", async ()
   finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui.host.textContent).toContain("Live ended");
-  expect(ui.host.textContent).not.toContain("This camera is no longer broadcasting");
+  expect(ui.host.textContent).not.toContain("This camera stopped broadcasting");
 });
 
 test("a stopped camera removes the live indicator but retains the end action", async () => {
@@ -626,7 +626,7 @@ test("in-flight flip completion or error during End live or after authority loss
   finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui1.host.querySelector("[data-live-ended]")).toBeTruthy();
-  expect(ui1.host.textContent).not.toContain("The other camera could not be opened.");
+  expect(ui1.host.textContent).not.toContain("Couldn’t start the camera. Close other apps.");
 
   unmount();
 
@@ -648,7 +648,7 @@ test("in-flight flip completion or error during End live or after authority loss
   finishEnd2({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui2.host.querySelector("[data-live-ended]")).toBeTruthy();
-  expect(ui2.host.textContent).not.toContain("The other camera could not be opened.");
+  expect(ui2.host.textContent).not.toContain("Couldn’t start the camera. Close other apps.");
 
   unmount();
 
@@ -662,7 +662,7 @@ test("in-flight flip completion or error during End live or after authority loss
 
   ui3.heartbeat.mockRejectedValueOnce(new Error("live_capture_changed"));
   await advance(3_000);
-  expect(ui3.host.textContent).toContain("This camera is no longer broadcasting.");
+  expect(ui3.host.textContent).toContain("This camera stopped broadcasting.");
 
   const lateRear3 = new FakeTrack("video", "late-auth-rear");
   resolveFlip3(fakeStream([lateRear3]));
@@ -670,8 +670,8 @@ test("in-flight flip completion or error during End live or after authority loss
 
   expect(lateRear3.stopped).toBe(true);
   expect(ui3.replaceVideoTrack).not.toHaveBeenCalled();
-  expect(ui3.host.textContent).toContain("This camera is no longer broadcasting.");
-  expect(ui3.host.textContent).not.toContain("The other camera could not be opened.");
+  expect(ui3.host.textContent).toContain("This camera stopped broadcasting.");
+  expect(ui3.host.textContent).not.toContain("Couldn’t start the camera. Close other apps.");
 
   unmount();
 
@@ -687,14 +687,14 @@ test("in-flight flip completion or error during End live or after authority loss
 
   ui4.heartbeat.mockRejectedValueOnce(new Error("live_capture_changed"));
   await advance(3_000);
-  expect(ui4.host.textContent).toContain("This camera is no longer broadcasting.");
+  expect(ui4.host.textContent).toContain("This camera stopped broadcasting.");
 
   rejectReplace4(new Error("live_capture_closed"));
   await advance();
 
   expect(rear4.stopped).toBe(true);
-  expect(ui4.host.textContent).toContain("This camera is no longer broadcasting.");
-  expect(ui4.host.textContent).not.toContain("The other camera could not be opened.");
+  expect(ui4.host.textContent).toContain("This camera stopped broadcasting.");
+  expect(ui4.host.textContent).not.toContain("Couldn’t start the camera. Close other apps.");
 });
 
 test("flip camera is disabled until the initial preview resolves, preventing concurrent pre-preview pulls", async () => {
@@ -769,7 +769,7 @@ test("when neither camera can be opened in the preview, the kept microphone is s
   await advance();
 
   expect(openPreview).toHaveBeenCalledTimes(4); // initial + held attempt + retry + first camera again
-  expect(host.textContent).toContain("Camera or microphone access is off.");
+  expect(host.textContent).toContain("Camera or microphone is off.");
   expect(frontVideo.stopped).toBe(true);
   expect(mic.stopped).toBe(true);
 });
@@ -785,13 +785,13 @@ test("while broadcasting normally, a heartbeat returning live_broadcast_ended du
   ui.endButton().click();
   await advance(3_000);
   expect(ui.heartbeat).toHaveBeenCalledTimes(2);
-  expect(ui.host.textContent).not.toContain("This camera is no longer broadcasting");
+  expect(ui.host.textContent).not.toContain("This camera stopped broadcasting");
 
   finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui.host.querySelector("[data-live-ended]")).toBeTruthy();
   expect(ui.host.textContent).toContain("Live ended");
-  expect(ui.host.textContent).not.toContain("This camera is no longer broadcasting");
+  expect(ui.host.textContent).not.toContain("This camera stopped broadcasting");
 });
 
 test("stop() failure with unacknowledged files skips endBroadcast, keeps heartbeats running, and succeeds on retry", async () => {
@@ -826,7 +826,7 @@ test("stop() failure with unacknowledged files skips endBroadcast, keeps heartbe
   ui.endButton().click();
   await advance();
   expect(ui.endBroadcast).not.toHaveBeenCalled();
-  expect(ui.host.textContent).toContain("The live could not be ended safely.");
+  expect(ui.host.textContent).toContain("That didn’t work. Try End live again.");
   expect(ui.frontVideo.stopped).toBe(false);
 
   await advance(3_000);
@@ -912,7 +912,7 @@ test("only closing live.m3u8 unacknowledged ends with incomplete notice for ordi
     } else {
       expect(endBroadcast).not.toHaveBeenCalled();
       expect(host.querySelector("[data-live-ended]")).toBeNull();
-      expect(host.textContent).toContain("The live could not be ended safely.");
+      expect(host.textContent).toContain("That didn’t work. Try End live again.");
     }
     unmount();
   };
@@ -984,7 +984,7 @@ test("endBroadcast returning endReason grace_expired closes the camera with the 
   expect(ui.mic.stopped).toBe(true);
   expect(ui.host.querySelector("video")).toBeNull();
   expect(ui.host.querySelector("[data-live-ended]")).toBeNull();
-  expect(ui.host.textContent).toContain("This camera is no longer broadcasting");
+  expect(ui.host.textContent).toContain("This camera stopped broadcasting");
 });
 
 test("broadcasting holds a screen wake lock and releases it when the stream ends", async () => {
@@ -1068,7 +1068,7 @@ test("when both flip attempts fail, reopening the first camera keeps the broadca
   expect(ui.replaceVideoTrack).toHaveBeenCalledWith(reopenedFront);
   expect(ui.heartbeat.mock.calls.some(([, failed]) => failed)).toBe(false);
   expect(ui.host.textContent).toContain("You are live");
-  expect(ui.host.textContent).toContain("The other camera could not be opened.");
+  expect(ui.host.textContent).toContain("Couldn’t start the camera. Close other apps.");
 });
 
 test("only when neither the second camera nor reopening the first succeeds does a flip interrupt the broadcast", async () => {
@@ -1097,6 +1097,6 @@ test("a browser with no camera access says so instead of failing while setup is 
   dispose = render(() => <LiveBroadcastFlow ports={ports} onClose={() => {}} />, host);
   await vi.waitFor(() => {
     flush();
-    expect(host.textContent).toContain("Camera or microphone access is off.");
+    expect(host.textContent).toContain("Camera or microphone is off.");
   });
 });

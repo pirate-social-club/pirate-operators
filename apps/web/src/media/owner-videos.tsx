@@ -84,7 +84,7 @@ function VideoList(
     ) {
       setItems([]);
       setCursor(null);
-      setError("Your account could not be verified. Reload and sign in again.");
+      setError("You were signed out. Reload and sign in again.");
     } else {
       setError(fallback);
     }
@@ -159,7 +159,7 @@ function VideoList(
     } catch (cause) {
       report(
         cause,
-        "Couldn’t confirm withdrawal. Try again or reopen Your videos to check.",
+        "Couldn’t confirm it. Try again or reopen Your videos to check.",
       );
     } finally {
       pending = false;

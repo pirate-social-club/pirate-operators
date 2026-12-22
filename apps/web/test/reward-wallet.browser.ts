@@ -356,7 +356,7 @@ test("Close entries stays disabled after wall cutoff until safe-head confirmatio
     page.getByRole("button", { name: "Close entries" }),
   ).toBeDisabled();
   await expect(
-    page.getByText(/Waiting for the chain to confirm the cutoff/),
+    page.getByText(/Still working\. Entries have not closed/),
   ).toBeVisible();
   await page.evaluate(() => dispatchEvent(new Event("fixture-confirm")));
   await expect(

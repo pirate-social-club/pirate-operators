@@ -227,7 +227,7 @@ export function DanceRecorderPanel(props: {
       if (value.upload.kind === "original_command_missing")
         return "The original upload details aren’t on this device. No new upload has been started.";
       if (value.upload.kind === "unavailable")
-        return "This recording is unavailable.";
+        return "This isn’t here.";
     }
     const error = state()?.context.error;
     const held = originalHoldCopy(error);
@@ -239,7 +239,7 @@ export function DanceRecorderPanel(props: {
       (error.message === "dance_recorder_funded_unavailable" ||
         error.message === "dance_terms_admission_held")
     )
-      return "Recording isn’t available for this dance right now.";
+      return "Not available here.";
     return "Your recording was interrupted. Resume to continue with the saved recording, if one exists.";
   };
   // Paper Flows/Dance/Take: the failures a dancer can put right carry an amber
@@ -282,7 +282,7 @@ export function DanceRecorderPanel(props: {
   const connectionLost = () => !!state()?.matches({ processing: "interrupted" });
   const status = () => {
     if (state()?.matches({ processing: "resting" }))
-      return "Your recording is still being prepared. You can leave and return later.";
+      return "Still working. You can leave and come back.";
     if (processing()) return "Your recording is being prepared.";
     if (matches("capturing"))
       return {
@@ -294,7 +294,7 @@ export function DanceRecorderPanel(props: {
     if (matches("resuming")) return "Resuming your upload…";
     if (matches("recovery")) return errorMessage();
     if (matches("paused"))
-      return "Recording paused while this screen is hidden.";
+      return "Keep this screen open while recording.";
     return "Preparing your camera and song…";
   };
   function deny() {
@@ -322,7 +322,7 @@ export function DanceRecorderPanel(props: {
   return (
     <Show
       when={!denied()}
-      fallback={<p role="alert">This recording is not available.</p>}
+      fallback={<p role="alert">This isn’t here.</p>}
     >
       <section
         role={review() ? undefined : "main"}

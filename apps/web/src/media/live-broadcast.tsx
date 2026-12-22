@@ -133,7 +133,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setHost({ phase: "blocked", message });
   }
   function lostCamera() {
-    leaveCamera("This camera is no longer broadcasting. Close Live to check the stream.");
+    leaveCamera("This camera stopped broadcasting. Close Live to check the stream.");
   }
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
@@ -160,7 +160,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if (version !== refreshVersion) return;
     if (props.resumeHost && current !== undefined && current?.id !== props.resumeHost.id) {
       setPrevious({ ...props.resumeHost, interrupted: false });
-      setError("This stream can no longer be resumed. Close the camera and check again.");
+      setError("This live can’t be resumed. Close the camera.");
       return;
     }
     if (current !== undefined) setPrevious(current);
@@ -198,7 +198,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (stopped || disposed || phase() === "ending") return;
       stop();
       setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true } : state);
-      setError("The live upload stopped. End the live and try again.");
+      setError("The live upload stopped. End the live.");
       void heartbeat?.(id, true).catch(failure => {
         if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera();
       });
@@ -259,7 +259,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       setStream(opened);
     } catch {
-      if (!disposed) setError("Camera or microphone access is off.");
+      if (!disposed) setError("Camera or microphone is off. Allow it, then try again.");
     }
   })();
   createEffect(stream, (current) => {
@@ -401,7 +401,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       if (!flipStillValid()) return;
       if (previousVideoTracks.some((track) => track.readyState !== "ended")) {
-        setError("The other camera could not be opened.");
+        setError("Couldn’t start the camera. Close other apps.");
         return;
       }
       const restored = await openCamera(previousFacing);
@@ -410,7 +410,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         const result = await installCamera(restored, previousFacing);
         if (result === "aborted") return;
         if (result === "installed") {
-          setError("The other camera could not be opened.");
+          setError("Couldn’t start the camera. Close other apps.");
           return;
         }
       }
@@ -421,7 +421,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         // Nothing holds the kept microphone once the stream is cleared.
         stopTracks(existingAudioTracks);
         setStream(null);
-        setError("Camera or microphone access is off.");
+        setError("Camera or microphone is off. Allow it, then try again.");
       }
     } finally {
       for (const track of previousVideoTracks) switchingVideoTracks.delete(track);
@@ -436,7 +436,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const prior = previous();
     if (phase() !== "preview" || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
-      setError("Camera or microphone access is off.");
+      setError("Camera or microphone is off. Allow it, then try again.");
       return;
     }
     stopRefreshing();
@@ -535,7 +535,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setHost({ phase: "preview" });
       setError(failure instanceof LiveStorageCheckFailed
         ? "Couldn’t check the purchase. Nothing started. Try again."
-        : prior ? "Couldn’t resume. Check the other page and try again." : "Couldn’t start the stream. Try again.");
+        : prior ? "Couldn’t resume. Check your other page." : "Couldn’t start the stream. Try again.");
       if (!broadcast()) void refreshActive();
     }
   };
@@ -588,7 +588,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setHost({ ...state, phase: "interrupted", incomplete: state.incomplete });
       setError(
         drainFailed
-          ? "The live could not be ended safely. Try End live again."
+          ? "That didn’t work. Try End live again."
           : "Couldn’t confirm that the stream ended. Try End live again.",
       );
     } finally {
@@ -674,7 +674,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       {(live) => (
         <div class="grid gap-2" role="status">
           <span class="break-words font-medium">{live().title}</span>
-          <span>{live().interrupted ? "Live interrupted. Resume with this camera." : "Broadcasting on another page."}</span>
+          <span>{live().interrupted ? "Live stopped. Resume with this camera." : "Broadcasting on another page."}</span>
         </div>
       )}
     </Show>

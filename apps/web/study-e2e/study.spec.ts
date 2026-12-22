@@ -309,7 +309,7 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   expect(empty.nativeBytes).toBeGreaterThan(0);
   expect(empty.deliveredBytes).toBe(0);
   await expect(page.getByRole("alert")).toHaveText(
-    "The Study recording is empty or too large. Record a shorter answer.",
+    "Record a shorter answer.",
   );
   let state = await (await request.get("/__fixture")).json();
   expect(state.calls).toBe(0);
@@ -325,7 +325,7 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   expect(short.elapsedMs).toBeGreaterThan(0);
   expect(short.elapsedMs).toBeLessThan(1000);
   await expect(page.getByRole("alert")).toHaveText(
-    "Record for at least one second, then try again.",
+    "Record at least one second.",
   );
   state = await (await request.get("/__fixture")).json();
   expect(state.calls).toBe(0);
@@ -355,11 +355,11 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   await request.patch("/__fixture", { data: { failure: "unknown" } });
   await record(page);
   await expect(
-    page.getByText("This lesson can't continue. Start a new one."),
+    page.getByText("This lesson ended. Start a new one."),
   ).toBeVisible();
   await page.reload();
   await expect(
-    page.getByText("This lesson can't continue. Start a new one."),
+    page.getByText("This lesson ended. Start a new one."),
   ).toBeVisible();
   state = await (await request.get("/__fixture")).json();
   expect(state.lesson.progress.presentations).toBe(0);
@@ -425,7 +425,7 @@ for (const width of [390, 1440]) {
     await request.patch("/__fixture", { data: { failure: "unknown" } });
     await record(page);
     await expect(
-      page.getByText("This lesson can't continue. Start a new one."),
+      page.getByText("This lesson ended. Start a new one."),
     ).toBeVisible();
     await expectLearningActivityFrame(frame);
     await page.getByRole("button", { name: "New lesson" }).click();
@@ -593,7 +593,7 @@ test("a start refused while sign-in is being recorded retries the same request i
     page.getByRole("button", { name: "Record", exact: true }),
   ).toBeEnabled({ timeout: 15000 });
   await expect(
-    page.getByRole("heading", { name: "Study unavailable", exact: true }),
+    page.getByRole("heading", { name: "Couldn’t load this lesson", exact: true }),
   ).toHaveCount(0);
   const state = await (await request.get("/__fixture")).json();
   expect(state.starts).toBe(3);
@@ -621,7 +621,7 @@ test("the pending-sign-in retry is bounded and then shows the existing failure",
   await page.clock.install();
   await page.goto("/");
   await expect(
-    page.getByRole("heading", { name: "Study unavailable", exact: true }),
+    page.getByRole("heading", { name: "Couldn’t load this lesson", exact: true }),
   ).toBeVisible({
     timeout: 20000,
   });

@@ -119,7 +119,7 @@ export function createCommunityComposerRuntime(
     let latest: CommunitySongDraft | null = null;
     const refreshed = new Set<string>();
     const invalidate = (
-      reason = "Reconnect your private community profile before continuing.",
+      reason = "Sign in again to continue.",
     ) => {
       if (revoked || disposed) return;
       revoked = true;

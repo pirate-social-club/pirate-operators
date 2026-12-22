@@ -170,7 +170,7 @@ export const WithdrawFailureRecovery: Story = {
       canvas.getByRole("button", { name: "Confirm withdrawal" }),
     );
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "Couldn’t confirm withdrawal. Try again or reopen Your videos to check.",
+      "Couldn’t confirm it. Try again or reopen Your videos to check.",
     );
     await expect(canvas.getByText("Evening song")).toBeVisible();
     await expect(
@@ -186,7 +186,7 @@ export const SessionExpired: Story = {
     const canvas = within(canvasElement);
     await userEvent.click(canvas.getByRole("button", { name: "Your videos" }));
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "Your account could not be verified. Reload and sign in again.",
+      "You were signed out. Reload and sign in again.",
     );
     await expect(canvas.queryByRole("button", { name: "Try again" })).toBeNull();
   },

@@ -253,8 +253,8 @@ test("a pending publication says so plainly, and Check again re-reads the same r
 test.each([
   [{ state: "published" }, "Your result is published.", false],
   [{ state: "published", confirmed: true }, "Your result is published.", false],
-  [{ state: "published", confirmed: false }, "Publication is awaiting confirmation.", true],
-  [{ state: "failed" }, "Your result is saved but could not be published.", false],
+  [{ state: "published", confirmed: false }, "Still working.", true],
+  [{ state: "failed" }, "Saved, but not published.", false],
   // Kept private before anything was sent: the operator never reads it again.
   [{ state: "private", revision: 1, reason: "authorization_withdrawn" }, "Your result is saved but not published.", false],
   // Withheld after a transaction was allocated: re-read from chain, may publish.
@@ -500,7 +500,7 @@ test("an unresolved Karaoke start centers the check failure and Check again rech
 // failure clears the results they were looking at; a retry after the failure
 // is refused or charges nothing new.
 const offline =
-  "This step's outcome could not be confirmed. Check the same step again.";
+  "Couldn’t confirm it. Check before you try again.";
 const singAgain = (host: HTMLElement) =>
   [...host.querySelectorAll("button")].find(
     (node) => node.textContent?.trim() === "Sing again",

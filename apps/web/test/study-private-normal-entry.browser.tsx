@@ -105,7 +105,7 @@ export async function runStudyPrivateNormalEntryBrowserCase(host: HTMLElement, s
     await settle(() => !!host.querySelector('nav[aria-label="Song activities"] a[href*="?study="]'), "Normal Study action missing");
     host.querySelector<HTMLAnchorElement>('nav[aria-label="Song activities"] a[href*="?study="]')!.click();
     if (scenario === "lost-ack") {
-      await settle(() => starts.length === 1 && host.textContent?.includes("Study unavailable") === true, "Lost ACK did not retain explicit retry state");
+      await settle(() => starts.length === 1 && host.textContent?.includes("Couldn’t load this lesson") === true, "Lost ACK did not retain explicit retry state");
       const retry = [...host.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent?.trim() === "Try again");
       ensure(retry, "Actual Study retry control missing"); retry.click();
       await settle(() => starts.length === 2, "Explicit retry did not reconcile the original start");

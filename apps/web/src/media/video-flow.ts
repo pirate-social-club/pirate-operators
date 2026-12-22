@@ -118,7 +118,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       signal,
     );
     if (response.song_post_id !== input.body.song_post_id)
-      throw new ShownError("The song couldn’t be confirmed. Nothing was uploaded.");
+      throw new ShownError("That didn’t work. Nothing was uploaded.");
     if (response.state !== "ready") return response;
     const interval = input.body.interval;
     const policy = {
@@ -582,21 +582,21 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
           : record()?.pending
             ? snapshot().matches("submitting")
               ? "Uploading video…"
-              : "This upload couldn’t be confirmed yet. Your video is saved here. Try again to resume the same upload."
+              : "Couldn’t confirm it. Your video is saved here. Try again to resume the same upload."
             : ["withdrawn", "revoked", "expired"].includes(
                   record()?.status?.state ?? "",
                 )
-              ? "This video is no longer available. Start over."
+              ? "This isn’t here. Start over."
               : record()?.status?.state === "failed" &&
                   !record()?.status?.canRetry
-                ? "This video couldn’t be processed. Start over."
+                ? "That video didn’t work. Choose another."
                 : record()?.rejection
-                  ? "This video wasn’t accepted."
+                  ? "That video didn’t work. Choose another."
                   : completedUpload()
                     ? "Your video has uploaded."
                     : busy()
                       ? "Uploading video…"
-                      : "Your video couldn’t upload. Try again.",
+                      : "That didn’t work. Try again.",
     posted: exit,
     clearPreviewUrls,
     openSongSheet: () => send({ type: "OPEN_SONG" }),

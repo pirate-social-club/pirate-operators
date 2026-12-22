@@ -41,10 +41,10 @@ function microphoneFailure(error: unknown): Error {
       : "";
   return new Error(
     name === "NotAllowedError" || name === "SecurityError"
-      ? "Microphone access is blocked"
+      ? "Microphone is off. Allow it, then try again."
       : name === "NotFoundError" || name === "OverconstrainedError"
         ? "No microphone found"
-        : "Couldn't start audio capture",
+        : "Couldn’t use the microphone. Try again.",
     { cause: error },
   );
 }
@@ -122,7 +122,7 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
         !globalThis.navigator?.mediaDevices ||
         typeof MediaRecorder === "undefined"
       ) {
-        throw new Error("Voice recording is not available in this browser.");
+        throw new Error("This browser can’t record. Try another browser.");
       }
       const myGeneration = ++generation;
       oversize = false;
@@ -230,7 +230,7 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
       if (oversize) {
         release();
         throw new Error(
-          "The Study recording is empty or too large. Record a shorter answer.",
+          "Record a shorter answer.",
         );
       }
       const current = recorder;
@@ -257,7 +257,7 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
           () => {
             release();
             reject(
-              new Error("The browser could not finish the Study recording."),
+              new Error("The recording stopped. Record again."),
             );
           },
           { once: true },
@@ -276,7 +276,7 @@ export function createStudyingBrowserRecorder(): StudyingRecorder {
             ) {
               reject(
                 new Error(
-                  "The Study recording is empty or too large. Record a shorter answer.",
+                  "Record a shorter answer.",
                 ),
               );
               return;

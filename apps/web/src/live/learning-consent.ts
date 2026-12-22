@@ -28,7 +28,7 @@ export function enrollmentDisclosure(request: KaraokeConsentRequest) {
         String(request.message.publicityPolicy).toLowerCase()
     )
       throw new Error(
-        "This enrollment disclosure changed. Reload and try again.",
+        "This changed. Reload to continue.",
       );
     return disclosure;
   }

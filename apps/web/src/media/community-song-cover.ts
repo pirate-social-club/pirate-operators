@@ -16,7 +16,7 @@ const COVER_EDGE = 1000;
 const SOURCE_BYTES = 10 * 1024 * 1024;
 const REFUSED = "Choose a JPEG, PNG or WebP image.";
 const TOO_LARGE = "Choose an image up to 10 MB.";
-const UNREADABLE = "That image couldn’t be read. Choose another.";
+const UNREADABLE = "That image didn’t work. Choose another.";
 
 /** Refused for a reason to show beside the cover. */
 export class CoverError extends Error {}
