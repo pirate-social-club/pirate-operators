@@ -43,6 +43,8 @@ import {
 
 /** A validation message written for the song form. */
 export class SongFormError extends Error {}
+/** The community is still working on an earlier attempt, or clearing it away. */
+export const STILL_FINISHING = "Still finishing the last upload. Try again in a few minutes.";
 /** The author stopped the post, or left while it was running. Nothing went wrong. */
 export class ReleaseStopped extends Error {
   constructor() {
@@ -722,6 +724,14 @@ export class CommunitySongController {
         },
       );
     } catch (error) {
+      // The song is sealed or its upload is being removed, so no other cover
+      // would do better. A later try finds out which.
+      if (
+        error instanceof CommunityPortError &&
+        error.status === 409 &&
+        error.code === "artwork_already_final"
+      )
+        throw new SongFormError(STILL_FINISHING);
       // The author can change the cover; trying the same one again cannot work.
       if (
         error instanceof CommunityPortError &&

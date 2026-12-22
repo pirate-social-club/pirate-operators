@@ -563,6 +563,29 @@ describe("an upload the community has since deleted", () => {
     expect(server.requests).toContain("PUT /api/uploads/submission-2/audio");
   });
 
+  test("says the last upload is still finishing when a new cover comes too late", async () => {
+    drawsPictures();
+    const { server, open, shut } = setup();
+    const first = open();
+    await first.fill("Late cover");
+    server.fail("vocals", 503);
+    await first.tap("Post");
+    await until(() => first.alert(), "the failure");
+    shut(first);
+    const second = open();
+    await until(() => second.text().includes("Not posted yet."), "the saved song");
+    second.choose("Upload cover art", picture());
+    await until(() => second.button("Replace cover art"), "the cover");
+    server.fail("cover", { error: "artwork_already_final" });
+    await second.tap("Post");
+    await until(
+      () => second.alert() === "Still finishing the last upload. Try again in a few minutes.",
+      "the busy sentence",
+    );
+    expect(server.publishes()).toBe(0);
+    expect(second.button("Replace cover art")).toBeDefined();
+  });
+
   test("goes straight on with a new upload in the same press", async () => {
     const { server, page } = await partWay("Deleted while open");
     server.cleanUp();

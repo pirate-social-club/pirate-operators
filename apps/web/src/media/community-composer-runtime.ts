@@ -27,6 +27,7 @@ import {
   ReleaseStopped,
   SavedCopyGone,
   SongFormError,
+  STILL_FINISHING,
   type CommunitySongDraft,
   type SongReleaseInput,
 } from "./community-song-controller.ts";
@@ -336,7 +337,7 @@ export function createCommunityComposerRuntime(
           "master_upload_required",
         ].includes(code)
       )
-        return "Still finishing the last upload. Try again in a few minutes.";
+        return STILL_FINISHING;
       if (code === "release_processing_unavailable")
         return "Posting is unavailable right now. Your song is saved. Try again.";
       if (code === "unfinished_upload_limit")
