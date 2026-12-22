@@ -344,7 +344,7 @@ export const PlaybackInterrupted: Story = {
   play: async ({ canvasElement, args }) => {
     const canvas = within(canvasElement);
     await expect(
-      canvas.getByText("Audio paused"),
+      canvas.getByText("Playback stopped"),
     ).toBeVisible();
     await expect(
       canvas.queryByRole("button", { name: /^Start$/ }),

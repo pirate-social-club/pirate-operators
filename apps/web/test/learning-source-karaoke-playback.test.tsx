@@ -163,7 +163,7 @@ test("centers an ordinary pause and waits for a running context before restartin
   setStatus("active");
   setInterrupted(true);
   await vi.waitFor(() => expect(button(host, "Resume")).toBeDefined());
-  expect(host.textContent).toContain("Audio paused");
+  expect(host.textContent).toContain("Playback stopped");
   expect(host.textContent).not.toContain("Meet me by the old harbor");
   expect(host.querySelector('[role="alert"]')).toBeNull();
   button(host, "Resume")!.click();
