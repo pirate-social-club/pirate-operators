@@ -80,33 +80,34 @@ async function pressed(host: HTMLElement, label: string) {
 }
 
 test.each([
-  ["take_stopped", "The recording stopped. Record again."],
-  ["take_turned", "The phone turned while recording. Hold it upright and record again."],
-  ["take_left", "The recording stopped when you left the page. Record again."],
-  ["take_unusable", "The recording couldn’t be used. Record again."],
-  ["storage_full", "Your phone is out of space. Free up some space, then resume saving."],
-] as [TakeFailureMode, string][])(
+  ["take_stopped", "Recording stopped", "Record again.", "Record again"],
+  ["take_turned", "Phone turned", "Hold it upright and record again.", "Record again"],
+  ["take_left", "Recording stopped", "You left the page. Record again.", "Record again"],
+  ["take_unusable", "Couldn’t use the recording", "Record again.", "Record again"],
+  ["storage_full", "Phone is out of space", "Free some space, then save again.", "Save again"],
+] as [TakeFailureMode, string, string, string][])(
   "a take that fails in %s mode says what happened and what to do",
-  async (mode, shown) => {
+  async (mode, title, line, action) => {
     const host = document.createElement("div");
     document.body.append(host);
     disposers.push(render(() => <DanceStory mode={mode} />, host));
     await pressed(host, "Open Dance 1 · 8.013 s");
     await pressed(host, "Do this dance");
     await pressed(host, "Record");
-    await vi.waitFor(() => expect(host.textContent).toContain(shown), {
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toBe(title + line), {
       timeout: 5000,
     });
+    expect([...host.querySelectorAll("button")].some((node) => node.textContent?.trim() === action)).toBe(true);
     expect(host.textContent).not.toContain("Before you record");
     expect(host.textContent).not.toContain("Accept and continue");
     expect(host.textContent).not.toContain("Your recording was interrupted");
     expect(host.textContent).not.toContain("browser text");
     expect(host.textContent).not.toContain("Choose an MP4");
-    expect(host.textContent).not.toContain("access is off");
+    expect(host.textContent).not.toContain("Camera is off");
     // Like the real recorder, the story keeps a take that could not be saved,
     // and resuming saves it rather than recording again.
     if (mode === "storage_full") {
-      await pressed(host, "Resume recording");
+      await pressed(host, "Save again");
       await vi.waitFor(
         () =>
           expect(

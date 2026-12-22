@@ -591,7 +591,7 @@ test("passive load of an existing submitted take when observe returns 409 dance_
   window.dispatchEvent(new Event("online"));
   await waitFor(() => observeCalls >= 2, "second observe on passive refresh");
   await waitFor(
-    () => Boolean(host.textContent?.includes("Couldn’t check your recording")),
+    () => Boolean(host.textContent?.includes("Couldn’t check your dance")),
     "non-fatal read refresh notice",
   );
   expect(host.textContent).toContain("Submitted");
@@ -637,11 +637,12 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     const accessBefore = getCaptureAccessCalls();
     let backCalls = 0;
     const remounted = mountPage(ports, { onBack: () => backCalls++ });
+    // The first read is refused here, so the button reads Continue.
     await waitFor(
-      () => Boolean(remounted.button("Resume submission")),
+      () => Boolean(remounted.button("Continue")),
       "Resume offered on remount without reviewId",
     );
-    remounted.button("Resume submission")!.click();
+    remounted.button("Continue")!.click();
     await waitFor(
       () =>
         Boolean(
@@ -712,10 +713,10 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     let backCalls = 0;
     const remounted = mountPage(ports, { onBack: () => backCalls++ });
     await waitFor(
-      () => Boolean(remounted.button("Resume submission")),
+      () => Boolean(remounted.button("Continue")),
       "Resume offered for stored durable 409",
     );
-    remounted.button("Resume submission")!.click();
+    remounted.button("Continue")!.click();
     await waitFor(
       () =>
         Boolean(

@@ -126,14 +126,14 @@ test("a take that runs out of space is kept, and resuming saves that take", asyn
   await press("Record");
   await vi.waitFor(() =>
     expect(host.textContent).toContain(
-      "Your phone is out of space. Free up some space, then resume saving.",
+      "Free some space, then save again.",
     ),
   );
   expect(host.textContent).not.toContain("record again");
   expect(host.textContent).not.toContain("browser text");
   expect(recordings.records.size).toBe(0);
 
-  await press("Resume recording");
+  await press("Save again");
   await vi.waitFor(() =>
     expect(
       [...host.querySelectorAll("button")].some(
