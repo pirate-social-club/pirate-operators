@@ -985,8 +985,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function readLive() {
     const read = ++feedReads;
     liveReadOpen = true;
-    // Due on the third tick of the timer below, however early that one is.
-    liveDueAt = performance.now() + 2_500;
+    // A failed read waits as long as the songs do, which bring them as well.
+    let wait = FEED_FRESH_MS;
+    // A server from before this read refuses it, but reads the chain first,
+    // and may take longer over that than this waits for an answer.
+    let missing = false;
     try {
       const response = await fetch("/api/live/posts", {
         credentials: "same-origin",
@@ -994,12 +997,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         cache: "no-store",
         signal: AbortSignal.timeout(10_000),
       });
-      // A server from before this read refuses it, and reads the chain first.
-      // Its broadcasts still come with the songs.
-      if (response.status === 404 || response.status === 405)
-        liveDueAt = liveMissingUntil = performance.now() + 60_000;
+      missing = response.status === 404 || response.status === 405;
       if (!response.ok) return;
       const answer = (await response.json()) as CommunityLivePosts;
+      // Due on the third tick of the timer below, however early that one is.
+      wait = 2_500;
       const before = feed();
       if (
         !before || read < liveShown ||
@@ -1010,9 +1012,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ) return;
       liveShown = read;
       setFeed(renewFeed(before, { ...before, livePosts: answer.livePosts }));
-    } catch {
+    } catch (failure) {
       // What is on show stays until the next read.
+      missing = failure instanceof DOMException && failure.name === "TimeoutError";
     } finally {
+      // Counted from the end, so a slow answer is not followed at once.
+      liveDueAt = performance.now() + (missing ? 60_000 : wait);
+      if (missing) liveMissingUntil = liveDueAt;
       liveReadOpen = false;
     }
   }
