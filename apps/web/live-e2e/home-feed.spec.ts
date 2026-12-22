@@ -425,7 +425,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       const down = new Set(["/api/media/feed"]);
       await using site = await home({ down });
       await page.goto(site.origin);
-      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      await expect(page.getByText("Couldn’t load the feed")).toBeVisible();
       down.clear();
       await page.getByRole("button", { name: "Try again" }).click();
       await plays(page, 1).toBe(true);
@@ -507,7 +507,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
           .length;
       const again = page.getByRole("button", { name: "Try again" });
       await page.goto(site.origin);
-      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      await expect(page.getByText("Couldn’t load the feed")).toBeVisible();
       down.clear();
       down.add("/api/media/feed?cursor=3");
       await again.click();

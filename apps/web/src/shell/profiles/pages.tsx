@@ -12,8 +12,16 @@ import {
 } from "solid-js";
 import { isServer, type JSX } from "@solidjs/web";
 import type { PublicProfile } from "../../../../../packages/community-profile/contracts.ts";
-import { Button, toast, Type, buttonVariants } from "../../design-system.ts";
+import {
+  Button,
+  MobilePageHeader,
+  Skeleton,
+  toast,
+  Type,
+  buttonVariants,
+} from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import { shareCommunityLink } from "../reference/community-more-menu.tsx";
 import {
   ProfileLayout,
@@ -129,7 +137,8 @@ export function CommunityProfilePage(
   },
 ) {
   const [publicState, setPublicState] = createSignal<
-    | { kind: "loading" | "unavailable" }
+    | { kind: "loading" }
+    | { kind: "unavailable"; gone?: boolean }
     | { kind: "ready"; profile: PublicProfile }
   >({ kind: "loading" });
   const [retry, setRetry] = createSignal(0);
@@ -162,9 +171,13 @@ export function CommunityProfilePage(
           if (!abort.signal.aborted && current === generation)
             setPublicState({ kind: "ready", profile });
         },
-        () => {
+        (error: unknown) => {
           if (!abort.signal.aborted && current === generation)
-            setPublicState({ kind: "unavailable" });
+            setPublicState({
+              kind: "unavailable",
+              // A 404 is a profile that is not there; anything else is a fault.
+              gone: error instanceof ProfileRequestError && error.status === 404,
+            });
         },
       );
     },
@@ -197,6 +210,10 @@ export function CommunityProfilePage(
         )
       : undefined;
   });
+  const gone = () => {
+    const current = view();
+    return current.kind === "unavailable" && "gone" in current && current.gone === true;
+  };
   const owns = () => {
     const state = props.integration.state();
     return (
@@ -235,28 +252,52 @@ export function CommunityProfilePage(
             class="mx-auto flex w-full max-w-[640px] flex-col gap-4 px-5 py-8"
             data-persona-profile-state={view().kind}
           >
+            <Show when={props.authorId}>
+              <MobilePageHeader
+                class="md:hidden"
+                density="compact"
+                title="Profile"
+                onBackClick={() => props.navigate("/#/community")}
+              />
+            </Show>
             <Show
               when={view().kind === "unavailable"}
               fallback={
-                <Type as="h1" variant="h1">
-                  Loading profile
-                </Type>
+                <ListSkeleton label="Loading profile" rows={5} class="pt-10">
+                  <div aria-hidden="true" class="flex flex-col gap-3 pb-2">
+                    <Skeleton class="size-20 rounded-full" />
+                    <Skeleton class="h-5 w-1/2" />
+                    <Skeleton class="h-3 w-1/3" />
+                  </div>
+                </ListSkeleton>
               }
             >
-              <ErrorState
-                title="Profile unavailable"
-                description="The profile could not be loaded."
-                tone="retryable"
-                error
-                headingLevel="h1"
-                primaryAction={{
-                  label: "Try again",
-                  onClick: () =>
-                    props.authorId
-                      ? setRetry((value) => value + 1)
-                      : void props.integration.controller()?.load(),
-                }}
-              />
+              <Show
+                when={!gone()}
+                fallback={
+                  <ErrorState
+                    page
+                    tone="calm"
+                    headingLevel="h1"
+                    title="This profile is unavailable"
+                  />
+                }
+              >
+                <ErrorState
+                  title="Profile unavailable"
+                  description="The profile could not be loaded."
+                  tone="retryable"
+                  error
+                  headingLevel="h1"
+                  primaryAction={{
+                    label: "Try again",
+                    onClick: () =>
+                      props.authorId
+                        ? setRetry((value) => value + 1)
+                        : void props.integration.controller()?.load(),
+                  }}
+                />
+              </Show>
             </Show>
             <Show when={!props.authorId && props.canSignOut}>
               <a

@@ -101,8 +101,8 @@ export async function assertLibraryFacts(page: Page, known: boolean) {
 export async function assertProfileRecovery(page: Page) {
   await expect(page.locator("[data-profile-layout]")).toBeVisible();
   const activity = page.locator("[data-profile-activity]");
-  await expect(activity.getByRole("alert")).toHaveText(
-    "Posts could not be loaded.",
+  await expect(activity.getByRole("alert").getByRole("heading")).toHaveText(
+    "Couldn’t load posts",
   );
   await activity
     .getByRole("button", { name: "Try again", exact: true })

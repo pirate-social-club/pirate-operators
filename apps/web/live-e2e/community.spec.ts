@@ -675,7 +675,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
     page.getByRole("heading", { name: "Notifications", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText("Nothing yet.", { exact: true }),
+    page.getByText("Nothing yet", { exact: true }),
   ).toBeVisible();
   await nav.getByRole("link", { name: "Profile", exact: true }).click();
   await expect(
@@ -685,7 +685,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   // Real owner/profile and an explicitly empty current catalogue for this author.
   await expect(page.locator("[data-profile-activity]")).toBeVisible();
   await expect(
-    page.getByText("No posts to show.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(/followers|following/i)).toHaveCount(0);
   await page.getByRole("link", { name: "Settings", exact: true }).click();
@@ -897,7 +897,7 @@ test("mobile community, library, post and composer use the accepted route chrome
       page.getByRole("heading", { name: "Notifications", exact: true }),
     ).toBeVisible();
     await expect(
-      page.getByText("Nothing yet.", { exact: true }),
+      page.getByText("Nothing yet", { exact: true }),
     ).toBeVisible();
     await footer.getByRole("button", { name: "Profile", exact: true }).click();
     await expect(

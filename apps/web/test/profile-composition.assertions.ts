@@ -11,7 +11,7 @@ export async function assertEmptyProfile(page: Page) {
     "private-fixture-account",
   );
   await expect(
-    page.getByText("No posts to show.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   const current = new URL(page.url());
   expect(current.search).toBe("?fixture=profile&case=empty");
@@ -53,11 +53,11 @@ export async function assertSourceLogoutRecovery(page: Page) {
 
 export async function assertActivityRetryAndSupportedSettingsOnly(page: Page) {
   await expect(
-    page.locator("[data-profile-activity]").getByRole("alert"),
-  ).toHaveText("Posts could not be loaded.");
+    page.locator("[data-profile-activity]").getByRole("alert").getByRole("heading"),
+  ).toHaveText("Couldn’t load posts");
   await page.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(
-    page.getByText("No posts to show.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: /delete.*recordings/i }),
