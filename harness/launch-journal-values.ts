@@ -263,9 +263,11 @@ export async function associationEvidence(input: unknown, path: string, digest: 
  * leftover, and the refusal names the one that is there. */
 export async function competingWorkers(reply: Replies, base: string, custody: Row, others: Row[], deployedAt: number) {
   const writer = custody.writer as string;
-  const workers = await everyPage(reply, base + "/workers/workers"), names = workers.map((row) => row.name as string);
-  insist(names.every((name) => matches(name, /^[A-Za-z0-9_-]{1,255}(?![\s\S])/)) && new Set(names).size === names.length,
-    "journal_values_readback_unconfirmed");
+  const workers = (await everyPage(reply, base + "/workers/workers")).map(({ name, deployed_on }) => {
+    insist(matches(name, /^[A-Za-z0-9_-]{1,255}(?![\s\S])/), "journal_values_readback_unconfirmed");
+    return { name, deployed_on };
+  });
+  insist(new Set(workers.map((row) => row.name)).size === workers.length, "journal_values_readback_unconfirmed");
   // Count every list entry above. Only an explicit null proves there is no deployment.
   const active = workers.filter((row) => row.deployed_on !== null), holders: string[] = [];
   const undeployedWorkers = workers.length - active.length;

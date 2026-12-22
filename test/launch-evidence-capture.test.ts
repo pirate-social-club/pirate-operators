@@ -172,6 +172,9 @@ test("a capture of the catalog and the account follows every page and keeps no s
     if (read.url.includes("/queues?")) for (const queue of read.response.result)
       if (queue.queue_name === writer + "-jobs") Object.assign(queue, { producers: null, producers_total_count: 1 });
   } });
+  await refuses("journal_values_readback_unconfirmed", { ...empty, edit(read) {
+    if (read.url.includes("/workers/workers?")) read.response.result[0].name = 17;
+  } });
   await refuses("journal_values_other_writer", { ...full, holders: [writer, other(204)] }); // Only on the third page.
   await refuses("journal_values_writer_worker_present_without_queue", { ...full, queues: [other(1)] });
   await refuses("journal_values_writer_queue_present_without_worker", { ...full, workers: [other(1)], holders: [] });
