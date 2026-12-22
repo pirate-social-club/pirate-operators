@@ -3,8 +3,8 @@
 // server checks the name and the exact page again.
 import { Show } from "solid-js";
 import type { EnsCheckOutcome, EnsPublishOutageCode } from "../../server/web2-ens-mirror.ts";
-import { Button, IconGlobe } from "../design-system.ts";
-import { ENS_BLOCKED, ENS_FAILED, type EnsBlocked } from "./ens-mirror-model.ts";
+import { Button, IconGlobe, cn } from "../design-system.ts";
+import { ENS_BLOCKED, ENS_FAILED, ensValidity, type EnsBlocked } from "./ens-mirror-model.ts";
 import { RecordRow } from "./setup-pages.tsx";
 import { SetupAction, SetupAlert, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
@@ -23,10 +23,28 @@ export interface EnsNameProps {
   content?: string;
   /** The last read of the name's Content record. */
   check?: EnsCheckOutcome | null;
+  /** Seconds that the published record still lasts, by the server's clock. */
+  validForSeconds?: number;
+  /** The server has a newer page than the published one. */
+  newVersion?: boolean;
 }
 
+const NEW_VERSION = "New version not published yet.";
+
 const statusText = (props: EnsNameProps) =>
-  !props.content ? "Not published" : props.check === "found" ? "Connected" : "Published";
+  !props.content ? "Not published" : props.newVersion ? NEW_VERSION : props.check === "found" ? "Connected" : "Published";
+
+function Validity(props: { seconds?: number }) {
+  return (
+    <Show when={ensValidity(props.seconds)}>
+      {(validity) => (
+        <p class={cn("text-sm leading-5", validity().urgent ? "text-destructive-text" : "text-muted-foreground")}>
+          {validity().text}
+        </p>
+      )}
+    </Show>
+  );
+}
 
 /** One row on Status that opens the page. */
 export function EnsRow(props: EnsNameProps & { onOpen?: () => void }) {
@@ -38,6 +56,7 @@ export function EnsRow(props: EnsNameProps & { onOpen?: () => void }) {
       <div class="min-w-0 flex-1">
         <p class="text-base font-semibold leading-6 [overflow-wrap:anywhere]">{props.name}</p>
         <p class="text-sm leading-5 text-muted-foreground">{statusText(props)}</p>
+        <Validity seconds={props.validForSeconds} />
       </div>
       <Button aria-label={`Open ${props.name}`} onClick={props.onOpen} size="sm" variant="outline">
         Open
@@ -66,6 +85,7 @@ export function EnsPage(
   const canPublish = () =>
     props.onPublish && !props.blocked && !unconfirmed() && !(failure() && FINAL.includes(failure()!));
   const canCheck = () => Boolean(props.content && props.onCheck && !unconfirmed());
+  const publishFirst = () => !canCheck() || props.newVersion || props.check === "found";
   const alert = () => {
     const code = failure();
     if (code) return ENS_FAILED[code];
@@ -77,7 +97,13 @@ export function EnsPage(
       {/* A name can be one long word. */}
       <div class="[overflow-wrap:anywhere]">
         <SetupHeading
-          line={props.content ? "Set Content to this value in the ENS app." : "Publish your community’s page for this name."}
+          line={
+            !props.content
+              ? "Publish your community’s page for this name."
+              : props.newVersion
+                ? NEW_VERSION
+                : "Set Content to this value in the ENS app."
+          }
           onBack={props.onBack}
           title={props.name}
         />
@@ -101,6 +127,7 @@ export function EnsPage(
           Open ENS app
         </a>
       </Show>
+      <Validity seconds={props.validForSeconds} />
       <Show when={props.content && props.check}>
         <p class="text-base leading-6 text-muted-foreground" role="status">
           {props.check === "found"
@@ -117,7 +144,8 @@ export function EnsPage(
       </Show>
       <Show when={canPublish() || canCheck()}>
         <div class="flex flex-wrap justify-end gap-3 pt-2">
-          {/* One main action: checking, until the name is connected. */}
+          {/* One main action: a new version first, else checking until the
+              name is connected. */}
           <Show when={canPublish()}>
             <Button
               class="px-7"
@@ -125,7 +153,7 @@ export function EnsPage(
               loading={props.publish?.state === "publishing"}
               onClick={props.onPublish}
               size="lg"
-              variant={canCheck() && props.check !== "found" ? "outline" : "default"}
+              variant={publishFirst() ? "default" : "outline"}
             >
               {props.content ? "Publish update" : "Publish"}
             </Button>
@@ -137,7 +165,7 @@ export function EnsPage(
               loading={props.checking}
               onClick={props.onCheck}
               size="lg"
-              variant={canPublish() && props.check === "found" ? "outline" : "default"}
+              variant={canPublish() && publishFirst() ? "outline" : "default"}
             >
               Check
             </Button>
