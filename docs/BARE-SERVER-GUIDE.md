@@ -52,6 +52,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Value | Rule or example | Who chooses |
 | --- | --- | --- |
 | Hostname | A domain or new subdomain you control, lowercase | Owner |
+| Handshake name, optional | One name of two labels that redirects to the hostname, such as `club.18p`. Choose it together with the hostname, before the first setup run, because it cannot be added or changed later without a new signature | Owner |
 | `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
 | Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
 | Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. No release document says how to create one, so ask the operator of the signing site, and open it once before the setup day | Owner |
@@ -360,7 +361,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 `verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
 
-Write `choices.json` beside the program. Leave out the activities you do not want, and keep `communityKey` from step 2. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
+Write `choices.json` beside the program. Set `hostname`, and beside it `hnsHostname` if the site will have a Handshake name. Leave out the activities you do not want, and keep `communityKey` from step 2. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
 
 ```json
 {
@@ -383,7 +384,7 @@ A community with a Handshake or ENS name can add two more fields here. Leave bot
 
 | Optional field | Meaning |
 | --- | --- |
-| `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. Choose it before the first run, and [open the low ports](#open-the-low-ports-for-a-handshake-name) first. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone |
+| `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. After the first run has recorded the choices, setup refuses to add or change it, with `choices_changed`. [Open the low ports](#open-the-low-ports-for-a-handshake-name) before that run. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone |
 | `ensMirrorAdmissionFile` | Path of the host-signed admission of an ENS mirror. The file can only be made after setup stops at `awaiting_services`, so add this field in step 6, together with `mirrors` in step 5. See [ENS mirror](self-hosting/host-setup.md#ens-mirror-from-the-first-day) |
 
 ### Open the low ports for a Handshake name
