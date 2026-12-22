@@ -192,13 +192,13 @@ export function PostActions(props: {
   thread: Discussion;
   title: string;
   onComment: () => void;
-  activities: readonly SongEarnActivity[];
+  activities?: readonly SongEarnActivity[];
 }) {
   return (
     <div class="flex flex-wrap items-center gap-2 [&>button:focus-visible]:ring-2 [&>button:focus-visible]:ring-ring max-[360px]:[&>button]:px-3">
       <Votes thread={props.thread} id="post" label={props.title} score={18} />
       <CommentPill count={props.thread.count()} onComment={props.onComment} />
-      <Show when={props.activities.length}><Rewards earnActivities={props.activities} /></Show>
+      <Show when={props.activities?.length}><Rewards earnActivities={props.activities!} /></Show>
     </div>
   );
 }
@@ -243,8 +243,9 @@ export function PlannedSong(props: SongDetailScreenProps & {
   return (
     <SongDetailScreen {...props}
       mainClass={props.mainClass ?? (target() ? "pb-36 md:pb-12" : "pb-24 md:pb-12")}
+      // The screen draws its own rewards button for earnActivities.
       cardActions={<PostActions thread={props.thread} title={props.post?.mediaTitle ?? props.post?.title ?? "song"}
-        activities={props.earnActivities} onComment={() => compose()} />}
+        onComment={() => compose()} />}
       discussion={<>
         <div class="fixed inset-x-0 bottom-0 z-30 border-t border-border-soft bg-background px-5 pb-[calc(1rem+env(safe-area-inset-bottom))] md:static md:border-0 md:px-0 md:pb-1">
           <Show when={target()}>

@@ -128,6 +128,7 @@ export async function claimBrowserReward(input: {
       assert.ok(telegramSongLink === origin + "/#song-" + postId);
       await navigate(telegramSongLink);
       await page.getByRole("heading", { name: title, level: 1, exact: true }).waitFor();
+      await page.getByRole("button", { name: /^Rewards, \d+ activit(y|ies)$/ }).click();
       const nav = page.getByRole("navigation", { name: "Song activities", exact: true });
       const study = nav.getByRole("link", { name: "Study", exact: true });
       const sing = nav.getByRole("link", { name: "Karaoke", exact: true });

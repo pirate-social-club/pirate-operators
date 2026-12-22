@@ -22,6 +22,7 @@ import { SongPlaybackProvider } from "./player/playback-context.tsx";
 import {
   SongDetailScreen,
   type SongDetailActivity,
+  type SongEarnActivity,
 } from "./song-detail-screen.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
@@ -209,7 +210,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     ...(props.study
       ? [
           {
-            id: "study",
+            id: "study" as const,
             label: "Study",
             href: `/?study=${songId}`,
             onClick: props.onLearningLink,
@@ -219,7 +220,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     ...(props.karaoke !== false
       ? [
           {
-            id: "karaoke",
+            id: "karaoke" as const,
             label: "Karaoke",
             href: `/?sing=${songId}`,
             onClick: props.onLearningLink,
@@ -230,7 +231,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     props.integrations.danceNavigation.available(songId)
       ? [
           {
-            id: "dance",
+            id: "dance" as const,
             label: "Dance",
             href: props.integrations.danceNavigation.postHref(songId),
             onClick: props.integrations.danceNavigation.open,
@@ -238,6 +239,80 @@ export function CommunityPages(props: CommunityPagesProps) {
         ]
       : []),
   ];
+  const songActivities = () =>
+    cardPost() ? detailActivities(cardPost()!.id) : [];
+  // With rewards on, the session decides between the gift button and the plain
+  // links. Until it is known, show neither, so nothing swaps under a finger.
+  const activitiesPending = () =>
+    props.rewards &&
+    !props.session &&
+    props.sessionPending === true &&
+    songActivities().length > 0;
+  const songOffers = () =>
+    props.session && props.rewards && cardPost()
+      ? (props.offers?.offers.filter(
+          (offer) => offer.postId === cardPost()!.id,
+        ) ?? [])
+      : [];
+  const drawRewards = (): SongEarnActivity["rewards"] =>
+    songOffers()
+      .filter(
+        (offer) =>
+          offer.mode === "quicknet-6343" && offer.cutoffAt > Date.now(),
+      )
+      .slice(0, 1)
+      .map((offer) => ({
+        label: "Lottery",
+        kind: "lottery" as const,
+        terms: {
+          title: "Karaoke draw",
+          content: () => <KaraokeDraw cutoffAt={offer.cutoffAt} />,
+        },
+      }));
+  // Offers need a session, so a visitor keeps the plain activity links.
+  // Only the Karaoke draw names the activity it pays. Label nothing else.
+  const songEarn = (): SongEarnActivity[] =>
+    props.session && props.rewards
+      ? songActivities().map(({ id, label, href, onClick }) => ({
+          kind: id,
+          label,
+          href,
+          onClick,
+          rewards: id === "karaoke" ? drawRewards() : [],
+        }))
+      : [];
+  // These offers name no activity, so no pill can carry their terms.
+  const ticketTerms = () => (
+    <For each={songOffers().filter((offer) => offer.mode !== "quicknet-6343")}>
+      {(offer) => (
+        <details>
+          <summary>
+            {offer.ticketCount === 1
+              ? "Share today's Megapot ticket"
+              : `Share today's Megapot tickets · ${offer.ticketCount} tickets bought`}
+          </summary>
+          <p>
+            Practice rewards have no cash value in this pilot.
+            Complete an eligible song activity in the entry
+            window to qualify. One entry per account.
+          </p>
+          <p>
+            Complete your activity between{" "}
+            {new Date(offer.opensAt).toLocaleString()} and{" "}
+            {new Date(offer.cutoffAt).toLocaleString()}.
+            Winnings are shared equally among qualifying
+            accounts. There may be no prize. Any remainder stays
+            with the operator.
+          </p>
+          <p>
+            Winning shares appear in your wallet. Scan your palm
+            to claim; payments are approved daily. If nobody
+            qualifies, winnings stay with the operator.
+          </p>
+        </details>
+      )}
+    </For>
+  );
   return (
     <SongPlaybackProvider scopeKey={props.communityId || "anonymous"}>
       <Show when={props.view === "telegram"}>
@@ -391,7 +466,9 @@ export function CommunityPages(props: CommunityPagesProps) {
           language={post()?.manifest.language}
           loading={!props.feed && !props.error}
           error={!props.feed && props.error}
-          activities={cardPost() ? detailActivities(cardPost()!.id) : []}
+          activities={songActivities()}
+          activitiesPending={activitiesPending()}
+          earnActivities={songEarn()}
           menuActions={
             cardPost()
               ? [
@@ -477,46 +554,8 @@ export function CommunityPages(props: CommunityPagesProps) {
                   );
                 }}
               </Show>
-              <Show when={cardPost() && props.session && props.rewards && props.offers}>
-                <For
-                  each={props.offers?.offers.filter(
-                    (offer) => offer.postId === cardPost()!.id,
-                  )}
-                >
-                  {(offer) => offer.mode === "quicknet-6343" ? (
-                    <Show when={props.karaoke !== false}>
-                      <KaraokeDraw cutoffAt={offer.cutoffAt} />
-                    </Show>
-                  ) : (
-                    <details>
-                      <summary>
-                        {offer.ticketCount === 1
-                          ? "Share today's Megapot ticket"
-                          : `Share today's Megapot tickets · ${offer.ticketCount} tickets bought`}
-                      </summary>
-                      <p>
-                        Practice rewards have no cash value in this pilot.
-                        Complete an eligible song activity in the entry
-                        window to qualify. One entry per account.
-                      </p>
-                      <p>
-                        Complete your activity between{" "}
-                        {new Date(offer.opensAt).toLocaleString()} and{" "}
-                        {new Date(offer.cutoffAt).toLocaleString()}.
-                        Winnings are shared equally among qualifying
-                        accounts. There may be no prize. Any remainder stays
-                        with the operator.
-                      </p>
-                      <p>
-                        Winning shares appear in your wallet. Scan your palm
-                        to claim; payments are approved daily. If nobody
-                        qualifies, winnings stay with the operator.
-                      </p>
-                    </details>
-                  )}
-                </For>
-              </Show>
-              <Show when={cardPost() && props.session && props.rewards}>
+              {ticketTerms()}
+              <Show when={cardPost() && props.session && props.rewards && songEarn().length === 0}>
                 <a class={buttonVariants({ variant: "secondary", class: "md:hidden" })} href="/wallet">
                   Wallet
                 </a>
