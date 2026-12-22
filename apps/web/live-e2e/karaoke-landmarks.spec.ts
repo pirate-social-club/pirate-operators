@@ -308,8 +308,8 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await page.route(origin + "/api/karaoke/posts/" + postId + "/instrumental", (route) =>
     route.fulfill({ contentType: "audio/wav", body: silentBacking() }));
   await page.goto(origin + "/#song-" + postId);
-  // The song page offers one rewards button. Activities, draw terms and Wallet
-  // open from it, and never sit loose under the player.
+  // The song page offers one rewards button. Activities open from it, and the
+  // draw terms from the Lottery pill. Nothing sits loose under the player.
   const rewards = page.getByRole("article")
     .getByRole("group", { name: "Post actions" })
     .getByRole("button", { name: "Rewards, 2 activities", exact: true });
@@ -325,9 +325,17 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await expect(activities.getByRole("link")).toHaveCount(2);
   await expect(activities.getByRole("link", { name: "Study", exact: true })).toHaveAttribute("href", "/?study=" + postId);
   // Only Karaoke enters this draw, so Study must not claim a reward.
-  await expect(activities.getByText("Lottery", { exact: true })).toHaveCount(1);
-  await expect(activities.getByRole("link", { name: "Karaoke", exact: true })).toContainText("Lottery");
+  const pill = activities.getByRole("button", { name: "Lottery terms", exact: true });
+  await expect(activities.getByRole("button")).toHaveCount(1);
+  await expect(pill).toHaveText("Lottery");
   await expect(sheet.getByText("Each activity pays its own rewards.")).toHaveCount(0);
+  await expect(draw).toHaveCount(0);
+  await expect(sheet.getByRole("link", { name: "Wallet" })).toHaveCount(0);
+  await pill.click();
+  const terms = page.getByRole("dialog", { name: "Karaoke draw" });
+  await expect(terms).toBeVisible();
+  await expect(activities).toHaveCount(0);
+  await expect(page.locator(":focus")).toHaveCount(1);
   await expect(draw).toHaveCount(1);
   await expect(draw).toContainText("One shared chance per song per draw");
   await expect(draw).toContainText("Finish a recorded Karaoke performance while entry is open.");
@@ -341,15 +349,16 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await expect(draw).not.toContainText(/Megapot|ticket|prize|deadline|30 days|[0-9]:[0-9]/i);
   await expect(draw.getByRole("button")).toHaveCount(0);
   const sing = activities.getByRole("link", { name: "Karaoke", exact: true });
-  await expect(sing).toHaveAttribute("href", "/?sing=" + postId);
-  const wallet = sheet.getByRole("link", { name: "Wallet", exact: true });
   if (phase === "closed") {
     await page.clock.fastForward(61000);
     await expect(draw).toContainText("Entry closed");
-    await expect(wallet).toBeVisible();
     await expect(draw).not.toContainText("automatically");
     await expect(draw).not.toContainText("Finish a recorded Karaoke performance");
   }
+  await terms.getByRole("button", { name: "Back to rewards", exact: true }).click();
+  await expect(sheet).toBeVisible();
+  await expect(draw).toHaveCount(0);
+  await expect(sing).toHaveAttribute("href", "/?sing=" + postId);
   await sing.click();
   await expect(overlay(page).getByRole("button", { name: "Start", exact: true })).toBeEnabled();
   expect(new URL(page.url()).searchParams.get("sing")).toBe(postId);
@@ -375,9 +384,7 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     await expect(activities.getByRole("link", { name: "Karaoke", exact: true })).toBeVisible();
     await expect(activities.getByText("Lottery", { exact: true })).toHaveCount(0);
     await expect(draw).toHaveCount(0);
-    await expect(wallet).toHaveAttribute("href", "/wallet");
-    await wallet.click();
-    await expect(page).toHaveURL(origin + "/wallet");
+    await page.goto(origin + "/wallet");
     await expect(page.getByRole("button", { name: "Refresh balances" })).toBeVisible();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     expect(writes).toEqual([]);

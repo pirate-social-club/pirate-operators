@@ -203,7 +203,13 @@ export const AppRoute: Story = {
     const sheet = within(await within(document.body).findByRole("dialog", { name: "Rewards" }));
     await expect(sheet.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
     await expect(sheet.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=a");
-    await expect(sheet.getByRole("region", { name: "Karaoke draw" })).toBeVisible();
+    await expect(sheet.queryByRole("region", { name: "Karaoke draw" })).toBeNull();
+    await expect(sheet.queryByRole("link", { name: "Wallet" })).toBeNull();
+    await userEvent.click(sheet.getByRole("button", { name: "Lottery terms" }));
+    const terms = within(await within(document.body).findByRole("dialog", { name: "Karaoke draw" }));
+    await expect(terms.getByRole("region", { name: "Karaoke draw" })).toBeVisible();
+    await userEvent.click(terms.getByRole("button", { name: "Back to rewards" }));
+    await expect(await within(document.body).findByRole("dialog", { name: "Rewards" })).toBeVisible();
   },
 };
 
