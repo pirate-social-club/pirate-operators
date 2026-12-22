@@ -143,7 +143,7 @@ function SongTileControls(props: {
               <h1 class="break-words text-base leading-6 font-semibold text-foreground">{title()}</h1>
             }
           >
-            <span class="line-clamp-2 break-words text-base leading-6 font-semibold text-foreground">
+            <span class="truncate text-base leading-6 font-medium text-foreground">
               {title()}
             </span>
           </Show>
