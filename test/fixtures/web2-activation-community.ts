@@ -24,6 +24,7 @@ import { directoryInstanceId } from "../../packages/community/shared-identity.ts
 import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
 import { prepareWeb2Registration } from "../../packages/community/web2-registration-chain.ts";
 import type { LinuxWeb2Draft, LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
+import type { StateWriterConflict } from "../../packages/community-setup/state-writer-conflicts.ts";
 import { danceVerdictsAbi } from "../../packages/dance-chain/v2/abi.ts";
 import { a, h } from "./web2-directory.ts";
 import { wizardInputs } from "./web2-wizard-inputs.ts";
@@ -162,8 +163,13 @@ export async function host(t: TestContext, firstActivation?: () => Promise<boole
     /** Null loses the reply, as a dropped connection would. */
     registration: null as "dispatched" | "consumed" | null,
     applyFails: false,
+    /** The installer refuses with this assertion, as the controller does. */
+    applyRefusal: undefined as string | undefined,
+    onApply: () => {},
     hostedRequests: 0,
     probes: 0,
+    /** Other containers that use the community's storage. */
+    stateWriters: [] as StateWriterConflict[],
   };
   let identity: Record<string, unknown> = {};
   const transport: typeof fetch = async (url, init) => {
@@ -251,6 +257,7 @@ export async function host(t: TestContext, firstActivation?: () => Promise<boole
         }),
       } as unknown as CommunitySpeechCredential,
       installation: {
+        stateWriterConflicts: async () => service.stateWriters,
         async prepare(value) {
           const draft = value as LinuxWeb2Draft,
             planId = "plan-1";
@@ -283,7 +290,9 @@ export async function host(t: TestContext, firstActivation?: () => Promise<boole
           return plan;
         },
         async apply() {
+          service.onApply();
           if (service.applyFails) throw new Error("simulated interruption");
+          assert(!service.applyRefusal, service.applyRefusal);
           return observed();
         },
         status: async () => observed(),

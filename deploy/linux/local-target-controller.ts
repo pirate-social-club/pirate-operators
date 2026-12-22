@@ -8,6 +8,7 @@ import {privateFile,privateDirectory,syncDirectory,hash,createJSON,processIdenti
 import {assertStartAllowed,createMaintenanceGuard} from "./maintenance-guard.ts";
 import {containerProcessEvidence,requireObserverHostFrame,requireLifetimeAbsent} from "./writer-evidence.ts";
 import {readPrivateJSON,canonicalDigest,evidenceId} from "./installed-records.ts";
+import type {StateWriterConflict} from "../../packages/community-setup/state-writer-conflicts.ts";
 import {
   assertContainerMatchesSpecImage,
   classifyDockerStoreMode,
@@ -83,7 +84,10 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   async function all(signal:AbortSignal):Promise<any[]> {
     return (await allWithEngine(signal)).rows;
   }
-  const overlaps=(a:string,b:string)=>a===b || a.startsWith(b+"/") || b.startsWith(a+"/");
+  // Only a bind or volume mount reaches host files. Docker reports a tmpfs with
+  // an empty source, which matches nothing. The whole disk matches every root.
+  const writesTo=(m:any,root:string)=>m.RW && (m.Type==="bind" || m.Type==="volume") && m.Source!=="" &&
+    (m.Source==="/" || m.Source===root || m.Source.startsWith(root+"/") || root.startsWith(m.Source+"/"));
   async function resolveStoreMode(signal:AbortSignal):Promise<DockerStoreMode> {
     if(lastDaemonInfo===null)await daemon(signal);
     return classifyDockerStoreMode(lastDaemonInfo);
@@ -121,14 +125,24 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   async function inspectStateRootWriters(signal:AbortSignal) {
     const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
     return rows
-      .filter(row=>row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r))))
+      .filter(row=>row.Mounts.some((m:any)=>roots.some(r=>writesTo(m,r))))
       .map(row=>({id:String(row.Id),name:String(row.Name)}));
+  }
+  // The rule that inspectWithEngine refuses on, reported with names so that the
+  // owner can be told before an approval. This refuses and changes nothing.
+  async function inspectStateWriterConflicts(signal:AbortSignal):Promise<StateWriterConflict[]> {
+    const rows=await all(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+    return rows
+      .filter(row=>!config.containers.some(x=>row.Name==="/"+x.name))
+      .map(row=>({id:String(row.Id),name:String(row.Name).replace(/^\//,""),
+        paths:[...new Set<string>(row.Mounts.filter((m:any)=>roots.some(r=>writesTo(m,r))).map((m:any)=>String(m.Source)))].sort()}))
+      .filter(row=>row.paths.length>0);
   }
   async function inspectWithEngine(signal:AbortSignal) {
     const {engine,rows}=await allWithEngine(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
     await resolveStoreMode(signal);
     for(const row of rows) {
-      const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
+      const touches=row.Mounts.some((m:any)=>roots.some(r=>writesTo(m,r)));
       assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
     }
     const resources=[];
@@ -141,7 +155,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     return (await inspectWithEngine(signal)).result;
   }
   return {
-    config,command,inspect,inspectStateRootWriters,
+    config,command,inspect,inspectStateRootWriters,inspectStateWriterConflicts,
     async inspectHost(signal:AbortSignal) {
       const {engine,result}=await inspectWithEngine(signal),operatingSystem=await readFile("/etc/os-release","utf8");
       // Distribution branding is evidence, not an application capability. The
@@ -497,7 +511,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await resolveStoreMode(signal);
       let anyAlreadyStarted=false;
       for(const row of rows) {
-        const touches=row.Mounts.some((m:any)=>m.RW && roots.some(r=>overlaps(m.Source,r)));
+        const touches=row.Mounts.some((m:any)=>roots.some(r=>writesTo(m,r)));
         assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
       }
       for(const spec of config.containers) {

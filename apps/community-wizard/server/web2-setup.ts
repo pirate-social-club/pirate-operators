@@ -126,6 +126,7 @@ import {
   type LinuxWeb2Observation,
   type LinuxWeb2PlanSummary,
 } from "../../../packages/community-setup/linux-web2-profile.ts";
+import { STATE_WRITER_CODE } from "../../../packages/community-setup/state-writer-conflicts.ts";
 import type { Web2CommunityDeploymentProfile } from "../../../services/community-deployment-profile.ts";
 
 /** How often the Wizard offers a lost activation again on its own. */
@@ -200,6 +201,9 @@ export interface Web2WizardView {
   fundingAuthorized: boolean;
   recipients: Array<{ address: Hex; value: string }>;
   installationAvailable: boolean;
+  /** This host can name other containers that use the community's storage, so
+   * a reloaded page must check before it shows a saved approval. */
+  stateWritersChecked?: true;
   installationReselectionAvailable?: boolean;
   installPlan: LinuxWeb2PlanSummary | null;
   installationApproved: boolean;
@@ -648,6 +652,58 @@ export async function createWeb2Setup(
     });
     activationCommunityChecked = true;
   }
+  /** Refuse, by name, containers that installation would refuse later. Every
+   * time, because one can appear between two approvals. From the owner's
+   * installation approval on, this must not stand in the way of recovery. */
+  async function requireFreeStateStorage() {
+    if (
+      !input.installation?.stateWriterConflicts ||
+      journal.installationCommitment !== null ||
+      hasRegistration() ||
+      registrationAmbiguous()
+    )
+      return;
+    let containers;
+    try {
+      containers = await input.installation.stateWriterConflicts();
+    } catch (cause) {
+      const error = new CommunityError("web2_state_writer_check_unavailable", 503);
+      error.cause = cause;
+      throw error;
+    }
+    if (containers.length)
+      throw new CommunityError(STATE_WRITER_CODE, 409, { containers });
+  }
+  let checkingStateStorage: Promise<void> | undefined;
+  /** The same check outside an action. The host does one operation at a time,
+   * so it holds `busy`, and a second page waits for the same answer. A running
+   * action has already made the check itself. */
+  async function preflightStateStorage() {
+    if (!checkingStateStorage) {
+      if (busy) return;
+      busy = true;
+      checkingStateStorage = requireFreeStateStorage().finally(() => {
+        busy = false;
+        checkingStateStorage = undefined;
+      });
+      active = checkingStateStorage.catch(() => {});
+    }
+    await checkingStateStorage;
+  }
+  /** The host's own refusal has no names. Add them for the owner if they can
+   * still be read. */
+  async function withStateWriters(error: unknown): Promise<unknown> {
+    if (
+      !(error instanceof Error) ||
+      error.message !== STATE_WRITER_CODE ||
+      (error instanceof CommunityError && error.details)
+    )
+      return error;
+    const containers = await input.installation?.stateWriterConflicts?.().catch(() => []);
+    const named = new CommunityError(STATE_WRITER_CODE, 409, { containers: containers ?? [] });
+    named.cause = error;
+    return named;
+  }
   let approvalExpired = false;
   /** Ask the registrar for the current approval. It renews an expired one and
    * returns any other unchanged. True when there is a new one to sign. */
@@ -793,6 +849,7 @@ export async function createWeb2Setup(
             .map((r) => ({ address: r.address, value: String(r.value) }))
         : [],
       installationAvailable: Boolean(input.installation),
+      ...(input.installation?.stateWriterConflicts ? { stateWritersChecked: true as const } : {}),
       installationReselectionAvailable: canReselect(),
       installPlan: journal.installPlan,
       installationApproved: journal.installationCommitment !== null,
@@ -915,6 +972,7 @@ export async function createWeb2Setup(
       busy = true;
       try {
         await requireActivationCommunity();
+        await requireFreeStateStorage();
       } finally {
         busy = false;
       }
@@ -1595,7 +1653,7 @@ export async function createWeb2Setup(
             error.code === "hosted_acknowledgement_unknown"
           ))
       )
-        throw error;
+        throw await withStateWriters(error);
     } finally {
       busy = false;
     }
@@ -1816,6 +1874,7 @@ export async function createWeb2Setup(
     }
     // The browser offers Connect wallet only after this preflight passes.
     await requireActivationCommunity();
+    await preflightStateStorage();
     try {
       await (input.checkSigningOrigin ?? defaultCheckSigningOrigin)({
         signingOrigin,
