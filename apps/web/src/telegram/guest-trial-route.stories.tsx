@@ -285,7 +285,7 @@ export const SongMenuPreservesLessonAndResolvesContext: Story = {
     expect(details).toHaveTextContent("Midnight Waves");
     expect(details.querySelector("audio")).toBeInTheDocument();
     expect(details).not.toHaveTextContent(/reward/i);
-    expect(details).not.toHaveTextContent("Reward information is unavailable.");
+    expect(details).not.toHaveTextContent("Couldn’t load rewards.");
     expect(promptState(canvasElement)).toEqual(before);
   },
 };
@@ -588,7 +588,7 @@ export const RewardReadFailed: Story = {
       await canvas.findByRole("button", { name: /\/song\s+Full song & details/ }),
     );
     await expect(
-      await canvas.findByText("Reward information is unavailable."),
+      await canvas.findByText("Couldn’t load rewards."),
     ).toBeInTheDocument();
   },
 };

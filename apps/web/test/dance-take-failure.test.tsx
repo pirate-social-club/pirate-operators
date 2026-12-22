@@ -102,7 +102,7 @@ test.each([
     expect(host.textContent).not.toContain("Accept and continue");
     expect(host.textContent).not.toContain("Your recording was interrupted");
     expect(host.textContent).not.toContain("browser text");
-    expect(host.textContent).not.toContain("Choose an MP4");
+    expect(host.textContent).not.toContain("format isn’t supported");
     expect(host.textContent).not.toContain("Camera is off");
     // Like the real recorder, the story keeps a take that could not be saved,
     // and resuming saves it rather than recording again.

@@ -16,7 +16,7 @@ for (const status of [401, 403]) {
       context.mock.method(globalThis, "fetch", async () => response);
       await assert.rejects(
         get("/api/session"),
-        /Sign in|temporarily unavailable/,
+        /Sign in|Couldn’t load the community/,
       );
       assert.equal(reads, 0);
     },

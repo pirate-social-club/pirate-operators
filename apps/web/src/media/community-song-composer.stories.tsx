@@ -306,9 +306,9 @@ export const ProfileAuthRequired: Story = {
   render: () => (
     <UnavailablePreview
       failure={{
-        tone: "blocked",
-        title: "Sign in required",
-        description: "Sign in again to open the song composer.",
+        tone: "calm",
+        title: "You were signed out",
+        description: "",
         actionLabel: "Sign in",
         onAction: fn(),
       }}

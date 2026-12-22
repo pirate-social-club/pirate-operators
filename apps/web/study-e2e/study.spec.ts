@@ -383,7 +383,7 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   // The card names the failure in the app's words; the browser's own
   // exception text, which the stub above stands in for, is never shown.
   await expect(denied.getByRole("alert")).toContainText(
-    "Microphone access is blocked",
+    "Microphone is off. Allow it, then try again.",
   );
   await expect(denied.getByRole("alert")).not.toContainText("refused");
   await expect(
@@ -556,7 +556,7 @@ test("a page left open when the session changes account clears its lesson instea
   await record(page);
   await expect(
     page.getByText(
-      "You are signed in with a different account. Reload to continue.",
+      "This changed. Reload to continue.",
     ),
   ).toBeVisible();
   for (const text of lineTexts)

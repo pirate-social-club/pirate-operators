@@ -272,7 +272,7 @@ test("saved history after exit refuses a late response from the prior private ac
   state.releaseHistory();
   await (await response).finished();
   await expect(page.getByRole("alert")).toHaveText(
-    "Private history could not be downloaded. Try again.",
+    "That didn’t work. Try again.",
   );
   expect(downloads).toBe(0);
   await expect(

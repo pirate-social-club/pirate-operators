@@ -708,7 +708,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await expect(page.locator("[data-profile-layout]")).toBeVisible();
   await page.goto(origin + "/#/unknown");
   await expect(
-    page.getByRole("heading", { name: "Post unavailable" }),
+    page.getByRole("heading", { name: "This isn’t here" }),
   ).toBeVisible();
 });
 

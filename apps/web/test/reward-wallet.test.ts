@@ -157,7 +157,7 @@ test("wrong accounts cannot dispatch; Send opens the same testnet wallet without
       },
       async () => moss,
     ),
-    new RegExp(`From account ${sender}`),
+    new RegExp(`Open account ${sender}`),
   );
   assert.equal(dispatchCount, 0);
   const view: RewardWalletView = {
