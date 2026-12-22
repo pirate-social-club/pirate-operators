@@ -1044,6 +1044,8 @@ sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
 
 Run the second only after the first prints `attended_released`. It sends one `SIGTERM` to the main process and waits up to 5 minutes. The page after an expired code also mentions typing `pair` in a terminal. That does not apply here, because the service has none.
 
+Only when setup was started in the foreground of a private terminal: type `pair` there and press Enter, reload the page, and enter the fresh code. This also works after “Setup session ended”.
+
 ## Step 7. Name the community and connect providers
 
 The owner does this in the browser, except where another role is named.
