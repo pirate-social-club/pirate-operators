@@ -519,6 +519,7 @@ export async function checkAddedTelegramStorage(
     throw error;
   }
   await privateDirectory(stateRoot);
+  assert(![LINUX_TMPFS_MAGIC, LINUX_RAMFS_MAGIC].includes((await statfs(stateRoot)).type), "web2_telegram_state_root_volatile");
   // The one storage folder that workerd makes here (full-native-config.ts).
   const own = "telegram-signup-free-v1-" + successor.graph.durableScope;
   for (const entry of await readdir(stateRoot, { withFileTypes: true }))
