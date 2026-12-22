@@ -7,6 +7,9 @@ import { CopyValue } from "./copy-value.tsx";
 import { PageActions } from "./page-actions.tsx";
 import type { RewardAccounts } from "./reward-tasks.ts";
 
+/** A result takes the place of what had focus, so its title takes it. */
+const focusSoon = (element: HTMLElement) => queueMicrotask(() => element.focus());
+
 export function GasPage(props: { readonly accounts: RewardAccounts }) {
   return (
     <div class="flex flex-col gap-5">
@@ -97,7 +100,13 @@ export function PrizeMoney(props: PrizeMoneyProps) {
     >
       {(result) => (
         <>
-          <ErrorState page tone="done" title={`Added ${result().added}`} description={`${result().balance} in the account.`} />
+          <ErrorState
+            page
+            tone="done"
+            titleRef={focusSoon}
+            title={`Added ${result().added}`}
+            description={`${result().balance} in the account.`}
+          />
           <PageActions>
             <Button onClick={() => props.onDone()}>Done</Button>
           </PageActions>
@@ -144,6 +153,7 @@ export function PaymentCheck(props: {
         <ErrorState
           page
           tone="calm"
+          titleRef={focusSoon}
           title="Don’t pay this person again"
           description="Drawings and payouts stay paused until this is recorded."
         />

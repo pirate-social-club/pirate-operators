@@ -1,6 +1,6 @@
 // Paper Flows/Rewards/Manage, the Tickets, TicketProblems and Win groups: one
 // Review and one approval. Full screen on a phone, a dialog on desktop.
-import { createSignal, Match, Show, Switch, untrack } from "solid-js";
+import { createEffect, createSignal, Match, Show, Switch, untrack } from "solid-js";
 import {
   ActionFooterShell,
   Button,
@@ -23,7 +23,10 @@ export interface RewardPaymentProps {
   readonly accounts: RewardAccounts;
   /** One wallet approval. A failure counts as uncertain. */
   readonly onPay: (task: RewardTask) => Promise<RewardOutcome>;
-  /** Looks again for a payment that may be out. */
+  /**
+   * Looks again for a payment that may be out. Answer `cancelled` only when it
+   * certainly did not go out; any other answer but `done` keeps the check open.
+   */
   readonly onCheck?: (task: RewardTask) => Promise<RewardOutcome>;
   /**
    * Winners only. Wire this only where a second send cannot pay twice, such as
@@ -51,14 +54,19 @@ export function RewardPayment(props: RewardPaymentProps) {
   const [step, setStep] = createSignal<Step>(
     untrack(() => (props.task.checking ? "uncertain" : "review")),
   );
-  const [declined, setDeclined] = createSignal(false);
+  const [declined, setDeclined] = createSignal(
+    untrack(() => props.task.kind === "winners" && !!props.task.open?.declined),
+  );
+  /** What the last "Check again" or "Send again" answered. */
+  const [answer, setAnswer] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [cancelFailed, setCancelFailed] = createSignal(false);
   /** Where the add-money screen was opened from. */
   const [addFrom, setAddFrom] = createSignal<"not_enough" | "done">("not_enough");
   const copy = () => taskCopy(props.task);
   const winners = () => props.task.kind === "winners";
-  const unfinished = () => props.task.kind === "winners" && !!props.task.unfinished;
+  const unfinished = () =>
+    props.task.kind === "winners" && !!props.task.open && !props.task.checking;
   /** A payment already set up can be withdrawn instead of approved. */
   const withdrawable = () => declined() || unfinished();
   // Signal writes are batched, so plain flags stop a second press.
@@ -88,19 +96,45 @@ export function RewardPayment(props: RewardPaymentProps) {
       setBusy(false);
     }
   }
+  const wrongAccount = () =>
+    winners()
+      ? "Wrong account. Open the payout account in your wallet."
+      : "Wrong account. Open the ticket wallet in your wallet.";
   const check = () =>
     once(async () => {
+      setAnswer("");
       const outcome = await ask(() => props.onCheck!(props.task));
-      if (outcome === "done") setStep("done");
-      else if (outcome === "cancelled") {
+      if (outcome === "done") return void setStep("done");
+      // Only a payment that certainly did not go out may be offered again.
+      if (outcome === "cancelled") {
         sent = false;
-        setStep("review");
+        setDeclined(true);
+        return void setStep("review");
       }
+      setAnswer(
+        outcome === "wrong_account"
+          ? wrongAccount()
+          : outcome === "not_enough"
+            ? "Not enough money. Still checking."
+            : "Still checking.",
+      );
     });
-  // The first payment may be out, so a second send never opens Pay again.
+  // The first payment may be out, whatever the second send answers: it never
+  // opens Pay again.
   const resend = () =>
     once(async () => {
-      if ((await ask(() => props.onResend!(props.task))) === "done") setStep("done");
+      setAnswer("");
+      const outcome = await ask(() => props.onResend!(props.task));
+      if (outcome === "done") return void setStep("done");
+      setAnswer(
+        outcome === "wrong_account"
+          ? wrongAccount()
+          : outcome === "cancelled"
+            ? "You declined. Nothing new was sent."
+            : outcome === "not_enough"
+              ? "Not enough prize money to send again."
+              : "Still checking.",
+      );
     });
   const cancel = () =>
     once(async () => {
@@ -142,11 +176,26 @@ export function RewardPayment(props: RewardPaymentProps) {
     setStep("add");
   }
 
+  // The button just used leaves with its step: focus moves to the new title.
+  let header: HTMLElement | undefined;
+  let outcome: HTMLElement | undefined;
+  let shown: Step | undefined;
+  createEffect(
+    () => step(),
+    (next) => {
+      const changed = shown !== undefined && shown !== next;
+      shown = next;
+      const reads = next === "review" || next === "wrong_account" || next === "add";
+      if (changed) queueMicrotask(() => (reads ? header : outcome)?.focus());
+    },
+  );
+
   const state = (mark: { tone: ErrorStateTone; title: string; detail: string; error?: boolean }) => (
-    <div class="grid min-h-64 flex-1 place-items-center px-6 py-8" aria-live="polite">
+    <div class="grid min-h-64 flex-1 place-items-center px-6 py-8">
       <ErrorState
         centered
         page={!desktop()}
+        titleRef={(element) => (outcome = element)}
         tone={mark.tone}
         error={mark.error}
         title={mark.title}
@@ -221,11 +270,7 @@ export function RewardPayment(props: RewardPaymentProps) {
           </Show>
         </Match>
         <Match when={step() === "wrong_account"}>
-          <p role="alert" class="text-center text-sm text-destructive-text">
-            {winners()
-              ? "Wrong account. Open the payout account in your wallet."
-              : "Wrong account. Open the ticket wallet in your wallet."}
-          </p>
+          <p role="alert" class="text-center text-sm text-destructive-text">{wrongAccount()}</p>
           <CopyValue
             label={winners() ? "Payout account" : "Ticket wallet"}
             value={winners() ? props.accounts.payoutAccount : props.accounts.ticketWallet}
@@ -233,6 +278,7 @@ export function RewardPayment(props: RewardPaymentProps) {
           <Button class="w-full" onClick={() => void pay()}>Try again</Button>
         </Match>
         <Match when={step() === "uncertain"}>
+          <p role="status" class="text-center text-sm text-warning empty:sr-only">{answer()}</p>
           <Show
             when={props.onCheck}
             fallback={<Button class="w-full" onClick={() => props.onClose()}>Done</Button>}
@@ -287,7 +333,9 @@ export function RewardPayment(props: RewardPaymentProps) {
             footerClass={step() === "sending" || step() === "add" ? "hidden" : undefined}
           >
             <main class="flex flex-1 flex-col">
-              <h1 class="sr-only">{title()}</h1>
+              <h1 ref={(element) => (header = element)} tabindex={-1} class="sr-only">
+                {title()}
+              </h1>
               {body()}
             </main>
           </ActionFooterShell>
@@ -296,7 +344,9 @@ export function RewardPayment(props: RewardPaymentProps) {
     >
       <Modal open onOpenChange={(open) => { if (!open) props.onClose(); }}>
         <ModalContent class="flex max-w-[440px] flex-col gap-4" aria-label={title()}>
-          <ModalTitle variant="h4">{title()}</ModalTitle>
+          <ModalTitle variant="h4">
+            <span ref={(element) => (header = element)} tabindex={-1}>{title()}</span>
+          </ModalTitle>
           {body()}
           {footer()}
         </ModalContent>

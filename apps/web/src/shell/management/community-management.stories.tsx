@@ -51,7 +51,7 @@ function ManagementFixture(props: FixtureProps) {
     if (start.money) return [];
     const all = taskFixtures(start.oneAtATime);
     if (!start.unfinished) return all;
-    return all.flatMap((task) => (task.kind === "winners" ? [{ ...task, unfinished: true }] : []));
+    return all.flatMap((task) => (task.kind === "winners" ? [{ ...task, open: {} }] : []));
   };
   const [section, setSection] = createSignal<ManagementSection | null>(start.section);
   const [queue, setQueue] = createSignal<ListState>(start.queue);
@@ -129,7 +129,7 @@ function ManagementFixture(props: FixtureProps) {
         onResend: async () => "uncertain",
         onCancel: async (task) => {
           setTasks((items) =>
-            items.map((item) => (item.id === task.id ? { ...item, unfinished: false } : item)),
+            items.map((item) => (item.id === task.id ? { ...item, open: undefined } : item)),
           );
         },
       }}

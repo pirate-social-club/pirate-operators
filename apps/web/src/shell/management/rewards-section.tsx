@@ -200,11 +200,17 @@ const winnerStatus: Record<WinnerStatus, { label: string; class: string }> = {
 /** Everyone a drawing owes, and how each one stands. */
 export function RewardWinners(props: {
   readonly task: Extract<RewardTask, { kind: "winners" }>;
+  /** A payment for another task is open. */
+  readonly blocked?: boolean;
   readonly onReview: () => void;
   readonly onPayOne: (winner: RewardWinner) => void;
+  /** Goes back to this task's open payment. */
+  readonly onOpen: () => void;
 }) {
   const paying = () => props.task.winners.some((winner) => winner.status === "paying");
   const payable = () => props.task.winners.some((winner) => winner.status === "ready");
+  // One payment at a time: nothing else is offered while one is out.
+  const held = () => !!props.blocked || !!props.task.open || !!props.task.checking || paying();
   return (
     <div class="flex flex-1 flex-col gap-4">
       <ul class="flex flex-col divide-y divide-border-soft border-b border-border-soft">
@@ -214,7 +220,10 @@ export function RewardWinners(props: {
               <Avatar size="sm" class="size-8 shrink-0" fallback={winner.name} fallbackSeed={winner.id} />
               <span class="min-w-0 flex-1 truncate font-medium">{winner.name}</span>
               <Show
-                when={props.task.oneAtATime && winner.status === "ready"}
+                when={
+                  props.task.oneAtATime &&
+                  (winner.status === "ready" || props.task.open?.winnerId === winner.id)
+                }
                 fallback={
                   <span class="flex shrink-0 flex-col items-end">
                     <span class={cn("font-semibold", winner.status === "expired" && "text-muted-foreground")}>
@@ -227,14 +236,31 @@ export function RewardWinners(props: {
                 }
               >
                 <span class="shrink-0 font-semibold">{winner.amount}</span>
-                <Button size="sm" aria-label={`Pay ${winner.name}`} onClick={() => props.onPayOne(winner)}>
-                  Pay
-                </Button>
+                <Show
+                  when={props.task.open?.winnerId === winner.id}
+                  fallback={
+                    <Button
+                      size="sm"
+                      aria-label={`Pay ${winner.name}`}
+                      disabled={held()}
+                      onClick={() => props.onPayOne(winner)}
+                    >
+                      Pay
+                    </Button>
+                  }
+                >
+                  <Button size="sm" variant="secondary" onClick={() => props.onOpen()}>
+                    {props.task.checking ? "Check" : "Finish"}
+                  </Button>
+                </Show>
               </Show>
             </li>
           )}
         </For>
       </ul>
+      <Show when={props.blocked}>
+        <p class="text-sm text-muted-foreground">Finish the other payment first.</p>
+      </Show>
       <Show when={props.task.winners.some((winner) => winner.status === "on_hold")}>
         <p class="text-sm text-muted-foreground">
           On hold: their check is tied to another account or wallet.
@@ -242,7 +268,7 @@ export function RewardWinners(props: {
       </Show>
       <Show when={!props.task.oneAtATime && (payable() || paying())}>
         <PageActions>
-          <Button disabled={paying()} onClick={() => props.onReview()}>
+          <Button disabled={held()} onClick={() => props.onReview()}>
             {paying() ? `Paying ${props.task.amount}` : `Review ${props.task.amount}`}
           </Button>
         </PageActions>

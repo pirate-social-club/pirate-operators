@@ -1,15 +1,16 @@
 // The Rewards section's state: which page is open inside Management and which
-// payment is on screen. Payments that went out, or may have, stay locked here.
-import { createMemo, createSignal, Match, Show, Switch } from "solid-js";
+// payment is on screen. What became of each payment is kept in payment-holds.
+import { createSignal, Match, Show, Switch } from "solid-js";
 import { GasPage, PaymentCheck, PrizeMoney, type PaymentAnswer, type PrizeMoneyProps } from "./account-pages.tsx";
 import { RewardPayment, type RewardPaymentProps } from "./reward-payment.tsx";
+import { createPaymentHolds } from "./payment-holds.ts";
 import {
   accountCopy,
+  openPayment,
+  payOne,
   type AccountTask,
-  type RewardOutcome,
   type RewardSong,
   type RewardTask,
-  type RewardWinner,
 } from "./reward-tasks.ts";
 import { RewardRows, RewardsHome, RewardWinners, type RewardsHomeProps } from "./rewards-section.tsx";
 
@@ -29,36 +30,18 @@ export interface RewardsPagesProps {
 type Winners = Extract<RewardTask, { kind: "winners" }>;
 type MoneyPage = AccountTask | { readonly kind: "prize_money" };
 
-/**
- * One winner of a payment that cannot cover everyone. It keeps the task's id:
- * nothing else in that task may be paid while this payment is unclear.
- */
-function payOne(task: Winners, winner: RewardWinner): RewardTask {
-  return {
-    ...task,
-    amount: winner.amount,
-    winners: [winner],
-    rows: [
-      { label: "Person", value: winner.name },
-      { label: "Amount", value: winner.amount },
-      ...task.rows.filter((row) => row.label === "From"),
-    ],
-  };
-}
-
 export function createRewardsPages(props: RewardsPagesProps) {
   const [songId, setSongId] = createSignal<string | null>(null);
-  const [winners, setWinners] = createSignal<Winners | null>(null);
+  const [winnersId, setWinnersId] = createSignal<string | null>(null);
   const [moneyPage, setMoneyPage] = createSignal<MoneyPage | null>(null);
   // Held apart from the list: a finished task leaves the list while its
   // result is still on screen.
   const [paying, setPaying] = createSignal<RewardTask | null>(null);
-  // Payments that went out, or may have. The server's `checking` covers a
-  // reload; this covers the time before its list catches up.
-  const [locked, setLocked] = createSignal<ReadonlySet<string>>(new Set());
-  const tasks = createMemo(() =>
-    props.tasks.map((task) => (locked().has(task.id) ? { ...task, checking: true } : task)),
-  );
+  const holds = createPaymentHolds(() => props.tasks);
+  const tasks = holds.tasks;
+  // The list is read again each time, so it shows what is true now.
+  const winners = () =>
+    tasks().find((task): task is Winners => task.kind === "winners" && task.id === winnersId());
   const song = () => props.songs.find((item) => item.id === songId()) ?? null;
   const check = () => {
     const page = moneyPage();
@@ -72,38 +55,8 @@ export function createRewardsPages(props: RewardsPagesProps) {
 
   function leave() {
     setSongId(null);
-    setWinners(null);
+    setWinnersId(null);
     setMoneyPage(null);
-  }
-
-  /** Holds a task while its payment is out, or may be. */
-  async function send(
-    task: RewardTask,
-    work: (task: RewardTask) => Promise<RewardOutcome>,
-  ): Promise<RewardOutcome> {
-    setLocked((ids) => new Set(ids).add(task.id));
-    const outcome = await work(task);
-    if (outcome === "cancelled" || outcome === "wrong_account" || outcome === "not_enough")
-      release(task.id);
-    return outcome;
-  }
-  const release = (id: string) =>
-    setLocked((ids) => new Set([...ids].filter((item) => item !== id)));
-  async function checkPayment(task: RewardTask): Promise<RewardOutcome> {
-    const outcome = await props.payments.onCheck!(task);
-    if (outcome === "done" || outcome === "cancelled") release(task.id);
-    return outcome;
-  }
-  // Wire `onResend` only where a second send cannot pay twice (a payout the
-  // contract pays once). Without that guard this would pay someone again.
-  async function resendPayment(task: RewardTask): Promise<RewardOutcome> {
-    const outcome = await props.payments.onResend!(task);
-    if (outcome === "done") release(task.id);
-    return outcome;
-  }
-  async function cancelPayment(task: RewardTask) {
-    await props.payments.onCancel!(task);
-    release(task.id);
   }
 
   function Page() {
@@ -135,8 +88,10 @@ export function createRewardsPages(props: RewardsPagesProps) {
           {(task) => (
             <RewardWinners
               task={task()}
+              blocked={holds.openId() !== undefined && holds.openId() !== task().id}
               onReview={() => setPaying(task())}
               onPayOne={(winner) => setPaying(payOne(task(), winner))}
+              onOpen={() => setPaying(openPayment(task()))}
             />
           )}
         </Match>
@@ -150,8 +105,8 @@ export function createRewardsPages(props: RewardsPagesProps) {
             onAccountTask={setMoneyPage}
             onTask={(task) => {
               // An unclear or unfinished payment opens on itself, not on the list to pay from.
-              if (task.kind === "winners" && !task.checking && !task.unfinished) setWinners(task);
-              else setPaying(task);
+              if (task.kind === "winners" && !task.checking && !task.open) setWinnersId(task.id);
+              else setPaying(openPayment(task));
             }}
             onSong={(item) => setSongId(item.id)}
           />
@@ -171,13 +126,29 @@ export function createRewardsPages(props: RewardsPagesProps) {
               balance: props.money?.balance,
               onCheckTransaction: props.money?.onCheckTransaction,
             }}
-            onPay={(item) => send(item, props.payments.onPay)}
-            onCheck={props.payments.onCheck ? checkPayment : undefined}
-            onResend={props.payments.onResend ? resendPayment : undefined}
-            onCancel={props.payments.onCancel ? cancelPayment : undefined}
+            onPay={(item) => holds.send(item, props.payments.onPay)}
+            onCheck={
+              props.payments.onCheck
+                ? (item) => holds.check(item, props.payments.onCheck!)
+                : undefined
+            }
+            // Wire `onResend` only where a second send cannot pay twice (a
+            // payout the contract pays once). Without that guard this would pay
+            // someone again.
+            onResend={
+              props.payments.onResend
+                ? (item) => holds.resend(item, props.payments.onResend!)
+                : undefined
+            }
+            onCancel={
+              props.payments.onCancel
+                ? (item) => holds.cancel(item, props.payments.onCancel!)
+                : undefined
+            }
             onClose={() => {
               setPaying(null);
-              leave();
+              // One at a time keeps its list: the next Pay is there.
+              if (!winners()?.oneAtATime) leave();
             }}
           />
         )}

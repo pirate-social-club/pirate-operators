@@ -52,6 +52,7 @@ const supportPaths = [
   "src/shell/management/copy-value.tsx",
   "src/shell/management/dance-queue.tsx",
   "src/shell/management/management-shell.tsx",
+  "src/shell/management/payment-holds.ts",
   "src/shell/management/page-actions.tsx",
   "src/shell/management/reward-payment.tsx",
   "src/shell/management/reward-tasks.ts",
