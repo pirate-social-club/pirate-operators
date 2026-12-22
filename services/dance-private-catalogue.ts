@@ -213,6 +213,10 @@ export async function danceConfigurationFence(
   };
 }
 
+const ACCOUNT_BINDINGS =
+    "FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id",
+  WALLET_BINDING = "b.namespace='moss' AND b.network=6343";
+
 /** An account that signed in here with its wallet. No Dance policy is involved. */
 export async function activeCommunityAccount(
   db: D1Database,
@@ -220,11 +224,26 @@ export async function activeCommunityAccount(
 ) {
   const row = await db
     .prepare(
-      "SELECT 1 AS active FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND b.namespace='moss' AND b.network=6343",
+      `SELECT 1 AS active ${ACCOUNT_BINDINGS} WHERE a.account_id=? AND ${WALLET_BINDING}`,
     )
     .bind(actor.accountId)
     .first();
   return !!row;
+}
+
+/** Those of the given accounts for which activeCommunityAccount says yes, in
+ * one query however many they are. An account that is not in it is not active. */
+export async function activeCommunityAccounts(
+  db: D1Database,
+  accountIds: readonly string[],
+): Promise<ReadonlySet<string>> {
+  const { results } = await db
+    .prepare(
+      `SELECT DISTINCT a.account_id ${ACCOUNT_BINDINGS} WHERE a.account_id IN (SELECT value FROM json_each(?)) AND ${WALLET_BINDING}`,
+    )
+    .bind(JSON.stringify([...new Set(accountIds)]))
+    .all<{ account_id: string }>();
+  return new Set(results.map((row) => row.account_id));
 }
 
 /** The account and wallet binding that signed in, unchanged since. */

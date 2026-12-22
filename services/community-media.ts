@@ -47,8 +47,24 @@ import {
 } from "./community-media-jobs.ts";
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 
+/** What the chain has proved about one public clip. */
+export interface ProvedClip {
+  readonly title: string;
+  /** The published bytes, for a clip that is itself on the chain. */
+  readonly published?: Awaited<ReturnType<typeof verifiedVideo>>;
+}
+/** Proofs that may stand in for a chain read, each only for the exact rows it
+ * was made with. The community's own database is still asked every time. */
+export interface PublicClipReuse {
+  proof(record: MediaRecord): Promise<ProvedClip | undefined>;
+  /** Which authors of one page are active now, asked once for all of them. */
+  activeAuthors?(accountIds: readonly string[]): Promise<ReadonlySet<string>>;
+}
+
 export class CommunityMedia {
   readonly ports: CommunityMediaPorts;
+  /** Set for one public request that is answered from proofs already made. */
+  reuse?: PublicClipReuse;
   constructor(ports: CommunityMediaPorts) {
     this.ports = ports;
   }
@@ -467,25 +483,60 @@ export class CommunityMedia {
   /** Opens playback. A permanent public clip and its song are proved together,
    * so the song is not proved a second time for the same bytes. */
   async openPlayback(id: string, actor: MediaActor | null) {
-    const record = await this.ports.repository.get(id),
-      video = this.ports.video;
+    if (this.reuse) return this.reusedClip(id, this.reuse);
+    const record = await this.ports.repository.get(id);
     if (!record.publicationConsent || record.purpose === "private-review")
       return { record: await this.playbackRecord(id, actor) };
-    // What the community's own records refuse is answered before any proof, so
-    // a failing proof never hides the reason.
+    const { published } = await this.publishedClip(record);
+    return { record, published };
+  }
+  /** What the community's own records refuse. Asked before any proof, so a
+   * failing proof never hides the reason. */
+  private async presentable(record: MediaRecord, activeAuthors?: ReadonlySet<string>) {
     requireMedia(
       !terminal(record) && this.ports.now() < record.expiresAt,
       "media_unavailable",
       410,
     );
-    await this.actor({ accountId: record.accountId });
+    if (activeAuthors)
+      requireMedia(activeAuthors.has(record.accountId), "media_account_inactive", 403);
+    else await this.actor({ accountId: record.accountId });
     requireMedia(
       record.state === "ready" && record.renditionKey && record.rendition,
       "media_not_ready",
       409,
     );
+  }
+  private async reusedClip(id: string, reuse: PublicClipReuse) {
+    const record = await this.ports.repository.get(id);
+    await this.presentable(record);
+    const proof = await reuse.proof(record);
+    requireMedia(proof?.published, "media_unavailable", 410);
+    return { record, published: proof.published };
+  }
+  /** Everything a public clip needs from the chain, for the feed and playback. */
+  async provePublicClip(id: string): Promise<{ record: MediaRecord; clip: ProvedClip }> {
+    const record = await this.ports.repository.get(id);
+    requireMedia(record.purpose === "public-feed", "media_not_found", 404);
+    if (record.publicationConsent) {
+      const { song, published } = await this.publishedClip(record);
+      return { record, clip: { title: song.title, published } };
+    }
+    await this.presentable(record);
+    const song = await this.usable(record);
+    requireMedia(
+      (await this.visibility({ accountId: record.accountId }, song)).allowed,
+      "media_unavailable",
+      410,
+    );
+    return { record, clip: { title: song.title } };
+  }
+  private async publishedClip(record: MediaRecord) {
+    await this.presentable(record);
+    const video = this.ports.video;
     requireMedia(video, "media_publication_unavailable", 503);
     let refusal: unknown;
+    const proved: { song?: PublishedMediaSong } = {};
     try {
       const published = await verifiedVideo(
         record,
@@ -500,6 +551,7 @@ export class CommunityMedia {
               "media_unavailable",
               410,
             );
+            proved.song = song;
             return song;
           } catch (error) {
             refusal = error;
@@ -507,13 +559,15 @@ export class CommunityMedia {
           }
         },
       );
-      return { record, published };
+      requireMedia(proved.song, "media_unavailable", 410);
+      return { song: proved.song, published };
     } catch (error) {
       // The reader reports any song failure as its own. Keep the real refusal.
       throw refusal ?? error;
     }
   }
   async playbackRecord(id: string, actor: MediaActor | null) {
+    if (this.reuse) return (await this.reusedClip(id, this.reuse)).record;
     const record = await this.ports.repository.get(id),
       song = await this.usable(record);
     requireMedia(record.state === "ready", "media_not_ready", 409);
@@ -596,9 +650,16 @@ export class CommunityMedia {
   async feed(limit = 20, cursor?: string): Promise<MediaFeedPage> {
     const position = mediaPosition(limit, cursor);
     const rows = await this.ports.repository.feed(limit, position),
+      activeAuthors = await this.reuse?.activeAuthors?.(rows.map((row) => row.accountId)),
       items: MediaFeedPage["items"] = [];
     for (const record of rows) {
       try {
+        if (this.reuse) {
+          await this.presentable(record, activeAuthors);
+          const proof = await this.reuse.proof(record);
+          if (proof) items.push(feedItem(record, proof.title));
+          continue;
+        }
         let song: PublishedMediaSong | undefined;
         if (record.publicationConsent) {
           const video = this.ports.video;
@@ -617,18 +678,7 @@ export class CommunityMedia {
         }
         if (!song || !(await this.visibility({ accountId: record.accountId }, song)).allowed)
           continue;
-        items.push({
-          id: record.id,
-          ...(record.videoPost?.transactionHash
-            ? { postId: record.videoPost.postId }
-            : {}),
-          songKey: record.songKey,
-          songRevision: record.songRevision,
-          title: song.title,
-          readyAt: record.readyAt!,
-          durationMs: record.rendition!.durationMs,
-          playbackUrl: `/api/media/${record.id}/playback`,
-        });
+        items.push(feedItem(record, song.title));
       } catch {
         /* Fail closed on unavailable publication authority. */
       }
@@ -644,6 +694,17 @@ export class CommunityMedia {
     };
   }
 }
+
+const feedItem = (record: MediaRecord, title: string): MediaFeedPage["items"][number] => ({
+  id: record.id,
+  ...(record.videoPost?.transactionHash ? { postId: record.videoPost.postId } : {}),
+  songKey: record.songKey,
+  songRevision: record.songRevision,
+  title,
+  readyAt: record.readyAt!,
+  durationMs: record.rendition!.durationMs,
+  playbackUrl: `/api/media/${record.id}/playback`,
+});
 
 function mediaPosition(limit: number, cursor?: string) {
   requireMedia(
