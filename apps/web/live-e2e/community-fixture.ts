@@ -388,6 +388,8 @@ export async function serveCommunity(
         communityId,
         livePosts: liveFeedPosts(),
       });
+    if (path === "/api/media/feed")
+      return json({ error: "not_found" }, 404);
     if (path === "/api/feed")
       return feedDown
         ? json({ error: "fixture_feed_unavailable" }, 503)
