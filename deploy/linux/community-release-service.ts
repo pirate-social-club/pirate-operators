@@ -152,25 +152,23 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           configReadMs += Date.now() - t0;
         }
       };
-      // One live opening config snapshot for this request; pre-add (authorizePurchase
-      // + beforePurchase) and closing non-confirmed responses re-read live authority.
+      // One live opening config snapshot for this request. beforePurchase proves
+      // live authority again directly before an add, and closing non-confirmed
+      // responses re-read it.
       const openingConfig = await readFreshConfiguration();
-      let activeConfig = openingConfig;
+      const scopedConfiguration = async () => openingConfig;
       let serviceConfigCalls = 0;
-      const serviceCurrentConfiguration = async () => {
-        serviceConfigCalls++;
-        if (serviceConfigCalls === 1) return openingConfig;
-        const fresh = await readFreshConfiguration();
-        activeConfig = fresh;
-        return fresh;
+      const serviceCurrentConfiguration = async () =>
+        ++serviceConfigCalls === 1 ? openingConfig : readFreshConfiguration();
+      const requireUnchangedConfiguration = async () => {
+        const live = await readFreshConfiguration();
+        insist(
+          canonical(live) === canonical(openingConfig),
+          "community_authority_changed",
+          403,
+        );
+        return live;
       };
-      const scopedConfiguration = async () => activeConfig;
-      const freshOwnerVerification = input.source.chain.ownerVerification
-        ? {
-            ...input.source.chain.ownerVerification,
-            currentConfiguration: readFreshConfiguration,
-          }
-        : undefined;
       const scopedOwnerVerification = input.source.chain.ownerVerification
         ? {
             ...input.source.chain.ownerVerification,
@@ -194,33 +192,30 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
             "community_pin_grant_inactive",
             403,
           );
-          const freshConfig = await readFreshConfiguration();
-          insist(
-            canonical(freshConfig) === canonical(openingConfig),
-            "community_authority_changed",
-            403,
-          );
-          activeConfig = freshConfig;
+          // The one proof this add rests on: the controller's signature, then
+          // a full Directory read as the last remote call before the add.
+          let directoryRead = false;
           await requireAuthorizedOwner(
             attachment.authorization,
-            freshConfig,
+            openingConfig,
             grant.ownerWallet,
             undefined,
-            freshOwnerVerification,
+            input.source.chain.ownerVerification && {
+              ...input.source.chain.ownerVerification,
+              currentConfiguration: async () => {
+                const live = await requireUnchangedConfiguration();
+                directoryRead = true;
+                return live;
+              },
+            },
           );
+          insist(directoryRead, "community_authority_unproved", 503);
           beforePurchaseCompleted = true;
         } finally {
           beforePurchaseMs += Date.now() - t0;
         }
       };
-      const checkClosingConfiguration = async () => {
-        const closing = await readFreshConfiguration();
-        insist(
-          canonical(closing) === canonical(openingConfig),
-          "community_authority_changed",
-          403,
-        );
-      };
+      const checkClosingConfiguration = requireUnchangedConfiguration;
       if (url.pathname === VIDEO_PIN_PATH) {
         const response = await input.pins.video(
           request,
