@@ -184,6 +184,11 @@ export interface Web2WizardView {
   challenge: unknown | null;
   enrollment: HostedEnrollmentStatus | null;
   enrollmentStep: EnrollmentStep;
+  /** Whether the registrar can register now, from the first approval until a
+   * registration is sent. A service that cannot be read is closed. One without
+   * this check, or with another form of it, is outdated and must be upgraded.
+   * Absent where setup does not need the registrar. */
+  registrationService?: "open" | "closed" | "outdated";
   controllerAuthorized: boolean;
   /** The last approval expired, and the one in `challenge` replaces it. */
   approvalExpired: boolean;
@@ -718,6 +723,28 @@ export async function createWeb2Setup(
       deliveryRefusal = code;
     }
   }
+  let registrationService: "open" | "closed" | "outdated" = "closed";
+  let registrationServiceRefusal: string | undefined;
+  /** Installing leads straight to registering. The first approval does not need
+   * the registrar, and it stays closed until the owner has given that one. */
+  const needsRegistrar = () => ["install", "register"].includes(enrollmentStep(journal));
+  async function registrarOpen(): Promise<boolean> {
+    try {
+      registrationService = await registrar.readiness(journal.prepared!);
+      registrationServiceRefusal = undefined;
+    } catch (error) {
+      const code = error instanceof CommunityError ? error.code : "hosted_readiness_unreadable";
+      registrationService = code === "hosted_readiness_unsupported" ? "outdated" : "closed";
+      // The page reads often. Log each reason once.
+      if (code !== registrationServiceRefusal) console.error(JSON.stringify({ event: "registration_readiness_unread", code }));
+      registrationServiceRefusal = code;
+    }
+    return registrationService === "open";
+  }
+  /** Runs before each state read. An action in progress reads it itself. */
+  async function refreshRegistrationService() {
+    if (!busy && needsRegistrar()) await registrarOpen();
+  }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
@@ -770,6 +797,7 @@ export async function createWeb2Setup(
       challenge: journal.prepared?.typedData ?? null,
       enrollment: journal.enrollment,
       enrollmentStep: enrollmentStep(journal),
+      ...(needsRegistrar() ? { registrationService } : {}),
       controllerAuthorized: Boolean(journal.controllerSignature),
       approvalExpired: approvalExpired && !journal.controllerSignature,
       registrationRetryRequired: !busy && registrationAmbiguous(),
@@ -863,6 +891,7 @@ export async function createWeb2Setup(
       insist(input.installation, "web2_installation_unavailable", 503);
       await requireVerifiedSpeech();
       checkInstallationPlan(journal.installPlan!, journal.installDraft);
+      await refreshRegistrationService();
       return snapshot();
     }
     assertWeb2InstallActionAllowed(journal, action);
@@ -1223,12 +1252,14 @@ export async function createWeb2Setup(
         }
         if (action === "topup")
           insist(journal.recipientProofs, "recipient_proofs_required", 409);
+        // With a closed registrar this only reads status, and the page waits.
         const reconcileFirstRegistration =
           action === "reconcile" &&
           !ambiguousBefore &&
           journal.observation?.state === "running" &&
           journal.installationCommitment !== null &&
-          !journal.enrollment?.operations.some((op) => op.kind === "registration");
+          !journal.enrollment?.operations.some((op) => op.kind === "registration") &&
+          (await registrarOpen());
         if (
           reconcileFirstRegistration ||
           (action === "redeem" && !ambiguousBefore && !hasRegistration())
@@ -1236,6 +1267,7 @@ export async function createWeb2Setup(
           await requireVerifiedSpeech();
         }
         let statusResult: HostedEnrollmentStatus | null = null;
+        let waitsForRegistrar = false;
         if (action === "redeem" && ambiguousBefore) {
           let currentStatus: HostedEnrollmentStatus;
           try {
@@ -1255,11 +1287,17 @@ export async function createWeb2Setup(
           } else {
             recheckedNoRegistration = true;
             alreadyExpiredBeforeRedeem = journal.prepared.expiresAt <= clock();
+            // The registrar has no registration and cannot make one now. The
+            // owner asked to send it again, so it goes once the registrar opens.
+            if (!(await registrarOpen())) {
+              statusResult = currentStatus;
+              waitsForRegistrar = true;
+            }
           }
         }
         if (statusResult !== null) {
           journal.enrollment = statusResult;
-          if (!hasRegistration()) keepPending = true;
+          if (!hasRegistration() && !waitsForRegistrar) keepPending = true;
         } else {
           if (action === "redeem" || reconcileFirstRegistration)
             await hosted.requireCurrent();
@@ -1454,7 +1492,10 @@ export async function createWeb2Setup(
             if (transition.nextPhase !== null) journal.phase = transition.nextPhase;
             if (
               transition.eligibleForInlineRedeem &&
-              (action === "install" || (await hasVerifiedSpeech()))
+              (action === "install" || (await hasVerifiedSpeech())) &&
+              // Otherwise the saved approval stays, the page waits, and this
+              // same installation registers once the registrar opens.
+              (await registrarOpen())
             ) {
               insist(
                 journal.prepared &&
@@ -1536,6 +1577,7 @@ export async function createWeb2Setup(
       )
         throw error;
     } finally {
+      if (needsRegistrar()) await registrarOpen();
       busy = false;
     }
     const view: Web2ActionView = snapshot();
@@ -1561,6 +1603,7 @@ export async function createWeb2Setup(
       outcome = await storage.act(action, body);
       storageCache = await storage.read();
       await refreshEnsMirror();
+      if (needsRegistrar()) await registrarOpen();
     } finally {
       busy = false;
     }
@@ -1577,6 +1620,7 @@ export async function createWeb2Setup(
     try {
       outcome = await speech.act(action, body);
       speechCache = await speech.read();
+      if (needsRegistrar()) await registrarOpen();
     } finally {
       busy = false;
     }
@@ -1787,6 +1831,7 @@ export async function createWeb2Setup(
   return {
     snapshot,
     refreshPublishingDelivery,
+    refreshRegistrationService,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };

@@ -191,9 +191,11 @@ export function driverHandoffs(options: RunWizardDriverFlowOptions) {
     return checkpoint;
   }
 
+  /** Arming changes only what the view says about the registration service. */
   async function unchanged(view: Row) {
     const current = await browser.readState();
-    assert(current.ok && hashJson(current.snapshot.view) === hashJson(view));
+    const compared = ({ registrationService: _, ...rest }: Row) => hashJson(rest);
+    assert(current.ok && compared(current.snapshot.view as Row) === compared(view));
   }
 
   function verifyOriginal(v: Row) {

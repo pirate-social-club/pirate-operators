@@ -5,8 +5,9 @@
 // Ways this can fail, written before the code:
 //  1. The host shows another community, publisher, address, signing origin or
 //     installation, and an approval is still released.
-//  2. An approval is released for an enrollment that was not armed, with too
-//     little time left, or after the owner already approved.
+//  2. An approval is released with too little time left or after the owner
+//     already approved, Approval 1 waits for arming, or Approval 2 is released
+//     before this enrollment is armed and the page reads registration as open.
 //  3. The signers were never compared by a person, or the operator is never
 //     shown both addresses.
 //  4. The publishing limits are reported as compared before the page shows them.
@@ -29,6 +30,7 @@ import { LaunchStop } from "../harness/wizard-operator-launch-drive.ts";
 import {
   ARMED,
   CODE,
+  COMPARED,
   connectedView,
   driveResult,
   HARD_STOP,
@@ -182,16 +184,26 @@ test("no approval is released while funding or an earlier approval is wrong", as
   ]) assert.equal(await refusedAt(t, "before-install", set(change)), "setup_not_at_this_step", JSON.stringify(change));
 });
 
-test("the enrollment must be armed for this exact ID before Approval 1 and stay the same before Approval 2", async (t) => {
-  assert.equal(await refusedAt(t, "prepared", () => {}, { ...ARMED, enrollmentId: OTHER_ENROLLMENT }), "identity_mismatch");
-  // An answer that does not say it is armed, or names no exact ID, is not accepted at all.
-  for (const answer of [{ ...ARMED, enrollmentArmed: false }, { ...ARMED, enrollmentId: "0xEE" }, { ...ARMED, gasBalanceWei: 1 }])
+test("Approval 1 is released unarmed, and Approval 2 only once this exact enrollment is armed and open", async (t) => {
+  // Registration must not be open while the owner decides on Approval 1.
+  for (const answer of [{ ...COMPARED, enrollmentArmed: true }, { ...COMPARED, enrollmentArmed: false }, { ...COMPARED, gasBalanceWei: 1 }])
     assert.equal(await refusedAt(t, "prepared", () => {}, answer), "answer_refused");
+  assert.equal(await refusedAt(t, "before-install", () => {}, { ...ARMED, enrollmentId: OTHER_ENROLLMENT }), "identity_mismatch");
+  // An answer that does not say it is armed, or names no exact ID, is not accepted at all.
+  for (const answer of [{ enrollmentId: PLANNED.id }, { ...ARMED, enrollmentArmed: false }, { ...ARMED, enrollmentId: "0xEE" }])
+    assert.equal(await refusedAt(t, "before-install", () => {}, answer), "answer_refused");
+  // The operator's word is not enough. The page must have read it too.
+  for (const [registrationService, reason] of [["closed", "registration_closed"], [undefined, "registration_closed"],
+    ["outdated", "registration_service_outdated"]] as const)
+    assert.equal(await refusedAt(t, "before-install", set({ registrationService })), reason);
+  const { rechecks } = await sit(t, [...upTo("before-install"), ["before-install", ARMED, set({ registrationService: "closed" })],
+    ["before-install", ARMED, set({ registrationService: "open" })], ["before-delivery", HARD_STOP]]);
+  assert.deepEqual(rechecks, ["registration_closed"]);
   const otherPlan = (v: Row) => { v.installPlan = { ...v.installPlan, planId: "web2-" + "f".repeat(64) }; };
   const otherMessage = (v: Row) => { v.challenge.message.enrollmentId = OTHER_ENROLLMENT; };
   for (const change of [
     otherMessage, otherPlan,
-    // Both agree with each other, but not with what was armed.
+    // Both agree with each other, but not with what was offered.
     (v: Row) => { otherMessage(v); otherPlan(v); },
     (v: Row) => { v.challenge.message.expiresAt = String(nowSeconds() + 7_200); },
     (v: Row) => { v.selection = { ...v.selection, controller: OTHER_ADDRESS }; },
@@ -234,8 +246,8 @@ test("the operator gets the enrollment, both signers and the time left, and no e
 
 test("the operator's balance read must cover at least the recorded gas cost", async (t) => {
   for (const gasBalanceWei of ["0", "1109999999999"])
-    assert.equal(await refusedAt(t, "prepared", () => {}, { ...ARMED, gasBalanceWei }), "gas_too_low");
-  const { rechecks } = await sit(t, [...upTo("prepared"), ["prepared", { ...ARMED, gasBalanceWei: "1110000000000" }],
+    assert.equal(await refusedAt(t, "prepared", () => {}, { ...COMPARED, gasBalanceWei }), "gas_too_low");
+  const { rechecks } = await sit(t, [...upTo("prepared"), ["prepared", { ...COMPARED, gasBalanceWei: "1110000000000" }],
     ["before-install", HARD_STOP]]);
   assert.deepEqual(rechecks, []);
 });

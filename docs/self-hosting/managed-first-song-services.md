@@ -371,7 +371,7 @@ initialization. Historical, managed-web2 and operator-signing-only selections ke
 their prior resources. This profile collects only HostedDatabase and HostedService;
 no media, queue, cron, helper assets, issuer, admin, publisher or verifier key.
 
-The Worker exposes exactly POST /prepare, /redeem, /status and /initial-topup using
+The Worker exposes exactly POST /prepare, /readiness, /redeem, /status and /initial-topup using
 the existing factories, proofs, immutable-original operation logic, safe-chain
 receipt observation and budget rules. Requests cannot choose policy, RPC, keys,
 transport or schema context. There is no HTTP invitation/admin/signing/debug or

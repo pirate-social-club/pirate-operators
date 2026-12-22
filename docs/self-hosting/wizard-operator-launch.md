@@ -127,8 +127,8 @@ All answers below are `true` unless another value is shown.
 | `preflight`, green | `firstRecorded`, `secondRecorded`, and `evaluatedAtIso` copied from the report | Both reports are recorded |
 | `preflight`, not green | `again` | The cause is fixed. The preflight then runs again |
 | `connected` | `ownerConnected` | The reviewer invited Connect and the owner has finished it |
-| `prepared` | `enrollmentArmed`, `signersCompared`, `enrollmentId`, `gasBalanceWei` | Enrollment is armed for this ID, and both signer addresses match the launch record |
-| `before-install` | `enrollmentStillArmed` | Approval 1 is done and a fresh `observe` shows nothing else changed |
+| `prepared` | `signersCompared`, `gasBalanceWei` | Both signer addresses match the launch record. Enrollment is not armed |
+| `before-install` | `enrollmentArmed`, `enrollmentId` | Approval 1 is done, enrollment is armed for this ID, and a fresh `observe` shows nothing else changed |
 | `before-delivery` | `windowLeftOpen`, `enrollmentClosed` | Approval 2 is done, the registration is safe, and enrollment is disarmed and observed as closed |
 | `pair-again` | The new pairing code, with `--code` | Stopped-host delivery is done, the service has restarted and the forward is open again |
 | `before-publishing` | `deliveryRecorded`, `agentStartedFirst` | Delivery is recorded and the key agent started first. The limits are still closed |
@@ -143,7 +143,9 @@ All answers below are `true` unless another value is shown.
 
 At `prepared`, the answer tool prints the `controller` and `publisher` addresses. Compare both with the launch record. The page shows only the community name and address there.
 
-`enrollmentId` and `gasBalanceWei` are strings. The enrollment ID is in the question's own file, `prepared-1.json`, in the handoff directory. Read the balance from the chain. Never ask the owner for it. `handle` is `names_not_configured` or `handle_already_settled`. To stop at `confirm-start`, answer `{"stop": true}`.
+`enrollmentId` and `gasBalanceWei` are strings. The enrollment ID is in the file of an earlier question, `prepared-1.json`, in the handoff directory. Read the balance from the chain. Never ask the owner for it. `handle` is `names_not_configured` or `handle_already_settled`. To stop at `confirm-start`, answer `{"stop": true}`.
+
+Plan and arm only after Approval 1, while `before-install` is waiting. An answer to `prepared` that contains `enrollmentArmed` is refused. Until arming, the owner's page shows “Waiting for registration to open”, and `before-install` refuses with `registration_closed`. The page reads the change within 15 seconds and then offers Approval 2 by itself, but the owner still waits for the invitation. `registration_service_outdated` means that the enrollment service must be upgraded first.
 
 While enrollment is armed, `observe` reports `prepared`. Only the reply to `arm-service` reports `armed`. If disarming gives no clear result, do not repeat it and tell the reviewer.
 
@@ -156,9 +158,9 @@ While enrollment is armed, `observe` reports `prepared`. Only the reply to `arm-
 
 For Approval 1, the answer tool shows the time while the next question, `before-install`, is waiting. For Approval 2, it shows it while `before-delivery` is waiting.
 
-Invite Approval 1 soon after arming. If it is invited with only 900 seconds left, just 300 remain for signing, preparing the plan and the operator's answer, because `before-install` needs 600.
+Invite Approval 1 as early as possible. Planning, review and arming now follow it, and `before-install` still needs 600 seconds after them. If Approval 1 is invited with only 900 seconds left, just 300 remain for all of that. In the recorded runs `plan` took 51 seconds and `arm-service` up to 142, without the review between them.
 
-The approval time starts when the owner connects. Before Connect is invited, have everything ready for arming, the signer comparison, the balance read and the safe-block check, so that they can be done without delay once the owner has connected.
+The approval time starts when the owner connects. Before Connect is invited, have everything ready for the signer comparison, the balance read, the safe-block check and arming, so that they can be done without delay.
 
 ## The restart before Approval 3
 

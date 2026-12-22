@@ -9,6 +9,8 @@
 export type WaitKind =
   | "preparing"
   | "installing"
+  | "registration-closed"
+  | "registration-outdated"
   | "registering"
   | "activating"
   | "activating-activities"

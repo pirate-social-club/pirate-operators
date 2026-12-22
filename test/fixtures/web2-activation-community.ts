@@ -202,6 +202,8 @@ export async function host(t: TestContext, firstActivation?: () => Promise<boole
         typedData: wire(enrollmentTypedData(enrollment)),
       });
     }
+    if (path === "/readiness")
+      return Response.json({ schema: "pirate.hosted-enrollment-readiness/1", enrollmentId: body.enrollmentId, registration: "open" });
     assert(path === "/redeem" || path === "/status", `unexpected hosted path ${path}`);
     if (service.registration === null) throw new Error("simulated lost reply");
     return Response.json({
