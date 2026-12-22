@@ -1554,6 +1554,8 @@ test("the report says which optional name is off, why, and only for the service 
         text: JSON.stringify(report) };
     };
     const enabled = { status: "enabled", reason: null };
+    await tagLock(fx.root, "web2-service");
+    await put("e0.json", "ens-mirror-enabled", 2, {});
     // An earlier boot had a fault. Its process is gone.
     const old = join(control, "service-boot-old");
     await mkdir(old, { mode: 0o700 });
@@ -1594,6 +1596,78 @@ test("the report says which optional name is off, why, and only for the service 
 
     await put("ingress-evidence.json", "public-ingress-process", 13, { identity: dead });
     assert.deepEqual((await names()).hnsRedirect, { hnsHostname: "club.18p", status: "not_running", reason: null });
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+const NAMED_HOST = { names: { hnsRedirect: { hnsHostname: "club.18p" }, ensMirrorAdmissionSha256: "a".repeat(64) } };
+async function tagLock(root: string, ownerKind: string | undefined, holder?: object) {
+  const path = join(root, "control/active-web2-service.json");
+  await writePrivateJson(path, { ...JSON.parse(await readFile(path, "utf8")), ownerKind, ...(holder ? { holder } : {}) });
+}
+async function nameStates(fx: Awaited<ReturnType<typeof createInstalledHostFixture>>) {
+  const { names } = await inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+  return { redirect: [names.hnsRedirect?.status, names.hnsRedirect?.reason], mirror: [names.ensMirror?.status, names.ensMirror?.reason] };
+}
+const NOT_RUNNING = { redirect: ["not_running", null], mirror: ["not_running", null] };
+
+// The lock alone does not mean that the site runs: an upgrade, a restore and the
+// other offline tools hold the same lock while the site is stopped.
+test("a tool that holds the lock of a stopped site leaves both names not running", async () => {
+  const fx = await createInstalledHostFixture(NAMED_HOST);
+  try {
+    const boot = join(fx.root, "control/service-boot-abc123");
+    // A restore takes the lock as an offline tool. A host agent is no web server either.
+    for (const hnsHostname of ["club.18p", undefined]) {
+      await writePrivateJson(join(boot, "ingress-evidence.json"), { phase: "public-ingress-process", sequence: 1,
+        facts: { identity: await processIdentity(process.pid), hnsHostname } });
+      for (const kind of ["web2-upgrade-cli", "web2-offline-tool", "web2-host-agent"]) {
+        await tagLock(fx.root, kind);
+        assert.deepEqual(await nameStates(fx), NOT_RUNNING, kind);
+      }
+    }
+    await rm(boot, { recursive: true });
+    assert.deepEqual(await nameStates(fx), NOT_RUNNING, "a tool without a boot folder yet");
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+// This inspector can read the whole identity of the holder, as root can.
+test("a readable running service without its records shows unknown names, never enabled", async () => {
+  const fx = await createInstalledHostFixture(NAMED_HOST);
+  try {
+    const boot = join(fx.root, "control/service-boot-abc123");
+    await writePrivateJson(join(boot, "ingress-evidence.json"), { phase: "public-ingress-process", sequence: 1,
+      facts: { identity: await processIdentity(process.pid), hnsHostname: "club.18p" } });
+    await tagLock(fx.root, "web2-service");
+    const enabled = ["enabled", null];
+    assert.deepEqual(await nameStates(fx), { redirect: enabled, mirror: ["unknown", "ens_mirror_state_not_recorded"] });
+    await writePrivateJson(join(boot, "mirror.json"), { phase: "ens-mirror-enabled", sequence: 2, facts: {} });
+    assert.deepEqual(await nameStates(fx), { redirect: enabled, mirror: enabled });
+    // A lock of an older release names no kind, so nothing proves a web service.
+    await tagLock(fx.root, undefined);
+    const unproven = ["unknown", "service_process_unverified"];
+    assert.deepEqual(await nameStates(fx), { redirect: unproven, mirror: unproven });
+    await tagLock(fx.root, "web2-service");
+    await rm(join(boot, "ingress-evidence.json"));
+    assert.deepEqual(await nameStates(fx), { redirect: ["unknown", "ingress_state_not_recorded"], mirror: enabled });
+    await rm(boot, { recursive: true });
+    assert.deepEqual(await nameStates(fx), { redirect: unproven, mirror: unproven }, "the lock comes before the boot folder");
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+test("a leftover redirect notice without a running web server is not reported as disabled", async () => {
+  const fx = await createInstalledHostFixture(NAMED_HOST);
+  try {
+    const control = join(fx.root, "control");
+    await writePrivateJson(join(control, "service-boot-abc123/notice.json"),
+      { phase: "public-ingress-redirect-disabled", sequence: 1, facts: { reason: "ENOENT" } });
+    await tagLock(fx.root, "web2-service");
+    assert.deepEqual((await nameStates(fx)).redirect, ["disabled", "ENOENT"], "the service still runs");
+    await tagLock(fx.root, "web2-upgrade-cli");
+    assert.deepEqual(await nameStates(fx), NOT_RUNNING, "a tool holds the lock");
+    await tagLock(fx.root, "web2-service", { ...await processIdentity(process.pid), hostStartTicks: "1" });
+    assert.deepEqual(await nameStates(fx), NOT_RUNNING, "the holder of the lock is dead");
+    await rm(join(control, "active-web2-service.json"));
+    assert.deepEqual(await nameStates(fx), NOT_RUNNING, "the lock was released");
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
 

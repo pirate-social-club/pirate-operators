@@ -8,9 +8,9 @@ import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { serviceBootId } from "./web2-service-takeover.ts";
 
 export interface BootNameRecords {
-  /** `recorded`: Linux hides the namespaces of this service from the inspector,
-   * so only what the service itself recorded counts. `unverified`: it may run. */
-  service: "alive" | "recorded" | "unverified" | "stopped";
+  /** `running`: the web service holds the lock now, and only what it recorded
+   * itself counts. `unverified`: it may run. `stopped`: also when a tool holds it. */
+  service: "running" | "unverified" | "stopped";
   /** The ingress processes that this boot recorded. */
   ingress: { process: RecordedProcess; redirectServed: boolean }[];
   names: { phase: NameRecordPhase; sequence: unknown; facts: unknown }[];
@@ -50,10 +50,8 @@ export function inspectOptionalNames(
   policy: Web2RuntimeBindingPolicy, admissionFile: unknown, boots: readonly BootNameRecords[],
   explanations: ExplanationItem[],
 ) {
-  // One live process can own two boot folders. Its running ingress shows the current one.
-  const alive = boots.filter(row => row.service === "alive");
-  const boot = alive.find(row => row.ingress.some(({ process }) => process === "present")) ?? alive[0] ??
-    boots.find(row => row.service === "recorded") ?? boots.find(row => row.service === "unverified");
+  // Only the boot folder that the lock names can be other than stopped.
+  const boot = boots.find(row => row.service !== "stopped");
   // One service can start its ingress again, so the last record counts.
   const last = (...phases: NameRecordPhase[]) => boot?.names.filter(row => phases.includes(row.phase))
     .sort((a, b) => Number(b.sequence) - Number(a.sequence))[0];
@@ -68,7 +66,7 @@ export function inspectOptionalNames(
     const served = boot.ingress.find(row => row.process === "present");
     if (served) return served.redirectServed ? enabled : disabled(off);
     if (boot.ingress.some(row => row.process === "unproven")) return unknown("ingress_process_unverified");
-    if (boot.service === "alive" || boot.ingress.length) return notRunning;
+    if (boot.ingress.length) return notRunning;
     return off ? disabled(off) : unknown("ingress_state_not_recorded");
   };
   const describeMirror = () => {
@@ -76,8 +74,8 @@ export function inspectOptionalNames(
     if (boot.service === "unverified") return unknown("service_process_unverified");
     const row = last("ens-mirror-disabled", "ens-mirror-enabled");
     if (row?.phase === "ens-mirror-disabled") return disabled(row);
-    // Releases before the positive record left nothing for a mirror that opened.
-    return row || boot.service === "alive" ? enabled : unknown("ens_mirror_state_not_recorded");
+    // Nothing is recorded before the mirror opens, or by an older release.
+    return row ? enabled : unknown("ens_mirror_state_not_recorded");
   };
   const redirect = policy.ingress?.hnsRedirect;
   const hnsRedirect = redirect === undefined ? null : { hnsHostname: redirect.hnsHostname, ...describeRedirect() };

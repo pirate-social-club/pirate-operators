@@ -566,6 +566,17 @@ async function inspectLeasesAndProcesses(
   const publicIngressProcesses = [];
   const nameRecords: BootNameRecords[] = [];
   let lockMatched = false;
+  // An upgrade, a restore and other offline tools take the same lock while the
+  // site is stopped. A lock without a kind does not prove a web service.
+  const lockKind = controlLockRaw?.ownerKind;
+  const lockState = async (raw: unknown, lifetime: string | undefined): Promise<BootNameRecords["service"]> => {
+    if (!controlLockRaw || controlHolder?.lifetime === "dead" ||
+        (lockKind !== undefined && lockKind !== "web2-service")) return "stopped";
+    const found = lifetime === "alive" ? "present" : lifetime === "uncertain"
+      ? await recordedProcess(raw as ProcessIdentity, controlLockRaw.bootId) : "gone";
+    if (found === "gone") return "stopped";
+    return found === "present" && lockKind === "web2-service" ? "running" : "unverified";
+  };
   for (const entry of controlEntries) {
     if (!entry.isDirectory() || !entry.name.startsWith("service-boot-")) continue;
     const bootDir = join(controlDirectory, entry.name);
@@ -577,11 +588,9 @@ async function inspectLeasesAndProcesses(
     nameRecords.push(names);
     if (opRaw) {
       const holder = await inspectLifetime(opRaw.holder);
-      if (holder?.lifetime === "alive") names.service = "alive";
       // A released lock, or one of another start, means that this boot ended.
-      else if (holder?.lifetime === "uncertain" && controlLockRaw && opRaw.operationId === controlLockRaw.operationId) {
-        const found = await recordedProcess(opRaw.holder as ProcessIdentity, controlLockRaw.bootId);
-        names.service = found === "present" ? "recorded" : found === "unproven" ? "unverified" : "stopped";
+      if (controlLockRaw && opRaw.operationId === controlLockRaw.operationId) {
+        names.service = await lockState(opRaw.holder, holder?.lifetime);
         lockMatched = true;
       }
       operationLeases.push({
@@ -610,8 +619,7 @@ async function inspectLeasesAndProcesses(
     }
   }
   // The lock is written before the boot folder, so a start can be this early.
-  if (controlLockRaw && controlHolder?.lifetime === "uncertain" && !lockMatched &&
-      await recordedProcess(controlLockRaw.holder as ProcessIdentity, controlLockRaw.bootId) !== "gone") {
+  if (!lockMatched && await lockState(controlLockRaw?.holder, controlHolder?.lifetime) !== "stopped") {
     nameRecords.push({ service: "unverified", ingress: [], names: [] });
   }
 
