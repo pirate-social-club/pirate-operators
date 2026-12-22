@@ -238,7 +238,7 @@ Confirm all of these first.
 Replace `<service-user>` with the unit's non-root `User=`, `<release>` with the installed release root and `<service>` with `serviceDirectory`.
 
 ```sh
-sudo -n install -d -m 0755 /var/lib/pirate-web2-attended
+sudo -n install -d -m 0700 /var/lib/pirate-web2-attended
 OUTPUT=$(sudo -n mktemp /var/lib/pirate-web2-attended/session-XXXXXXXX)
 sudo -n chown <service-user>: "$OUTPUT"
 sudo -n systemd-run --service-type=exec \

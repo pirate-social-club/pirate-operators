@@ -120,15 +120,16 @@ test("setup accepts Caddy only as a regular file with the pinned digest", async 
   await symlink(good, link);
   await run("/usr/bin/mkfifo", [pipe]);
   const script = `
-import importlib.util, json, sys
+import importlib.util, json, os, sys
 from pathlib import Path
+os.umask(0o077)
 spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
 release = sys.modules["web2_host_setup_release"]
 release.CADDY = sys.argv[4]
 site = release.ReleaseSteps.__new__(release.ReleaseSteps)
-site.h, site.c, site.root, site.library = setup.Host(), {"caddy": sys.argv[2]}, Path(sys.argv[3]), Path(sys.argv[3]) / "library"
+site.h, site.c, site.root, site.library = setup.Host(), {"caddy": sys.argv[2]}, Path(sys.argv[3]), Path(sys.argv[3]) / "library" / "site"
 try:
     print(json.dumps({"installed": site.caddy()}))
 except setup.Stop as stop:
@@ -136,7 +137,7 @@ except setup.Stop as stop:
 `;
   const install = async (source: string) => JSON.parse((await run("/usr/bin/python3",
     ["-I", "-B", "-c", script, program, source, base, hash(Buffer.from(body))], { timeout: 10_000 })).stdout);
-  const target = join(base, "library/caddy");
+  const target = join(base, "library/site/caddy");
   for (const source of [link, pipe, base, join(base, "absent")])
     assert.deepEqual(await install(source), { error: "caddy_file_unsafe", path: source });
   assert.deepEqual(await install(other), { error: "caddy_digest_mismatch" });
@@ -145,8 +146,16 @@ except setup.Stop as stop:
   const info = await lstat(target);
   assert(info.isFile());
   assert.equal(info.mode & 0o7777, 0o755);
-  // An installed link is refused too, even when it leads to the pinned bytes.
+  assert.equal((await lstat(join(base, "library"))).mode & 0o7777, 0o755);
+  await chmod(target, 0o644);
+  assert.deepEqual(await install(good), { installed: target });
+  assert.equal((await lstat(target)).mode & 0o7777, 0o755);
   await rm(target);
+  await mkdir(target);
+  assert.deepEqual(await install(good), { error: "caddy_file_unsafe", path: target });
+  assert((await lstat(target)).isDirectory());
+  await rm(target, { recursive: true });
+  // An installed link is refused too, even when it leads to the pinned bytes.
   await symlink(good, target);
   assert.deepEqual(await install(good), { error: "caddy_file_unsafe", path: target });
 });

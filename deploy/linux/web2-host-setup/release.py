@@ -106,19 +106,25 @@ class ReleaseSteps(Record):
 
     def caddy(self):
         target = self.directory(self.library, private=False) / "caddy"
-        require(not target.is_symlink(), "caddy_file_unsafe", path=str(target))
-        if not (target.is_file() and sha256(target) == CADDY):
-            with tempfile.TemporaryDirectory(dir=self.root) as work:
-                binary = Path(work) / "caddy"
-                if "caddy" in self.c:
-                    self.copy_caddy(self.c["caddy"], binary)
-                else:
-                    archive = Path(work) / "caddy.tar.gz"
-                    download(CADDY_URL, archive, CADDY_TAR, limit=128 * MIB)
-                    with tarfile.open(archive, "r:gz") as tar, open(binary, "wb") as out:
-                        shutil.copyfileobj(tar.extractfile("caddy"), out)
-                require(sha256(binary) == CADDY, "caddy_digest_mismatch")
-                self.write(target, binary.read_bytes(), 0o755)
+        if os.path.lexists(target):
+            info = target.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1,
+                    "caddy_file_unsafe", path=str(target))
+            if sha256(target) == CADDY:
+                if stat.S_IMODE(info.st_mode) != 0o755:
+                    target.chmod(0o755)
+                return str(target)
+        with tempfile.TemporaryDirectory(dir=self.root) as work:
+            binary = Path(work) / "caddy"
+            if "caddy" in self.c:
+                self.copy_caddy(self.c["caddy"], binary)
+            else:
+                archive = Path(work) / "caddy.tar.gz"
+                download(CADDY_URL, archive, CADDY_TAR, limit=128 * MIB)
+                with tarfile.open(archive, "r:gz") as tar, open(binary, "wb") as out:
+                    shutil.copyfileobj(tar.extractfile("caddy"), out)
+            require(sha256(binary) == CADDY, "caddy_digest_mismatch")
+            self.write(target, binary.read_bytes(), 0o755)
         return str(target)
 
     def copy_caddy(self, source, binary):
