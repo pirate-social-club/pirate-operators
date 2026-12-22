@@ -3,6 +3,7 @@
 //
 // Ways this can fail:
 // - public clips, the feed or the verdict list go dark until a new policy is installed;
+// - the page is told there are no videos, or that people may post one;
 // - a private clip, which has the same playback address, plays without the policy;
 // - a new take, a review or a new upload is accepted without the policy;
 // - a hidden clip, or a clip of a revoked publisher, comes back.
@@ -67,6 +68,12 @@ test("after a new revision published clips stay, and everything private or new n
     bytes = await before.arrayBuffer();
   assert.equal(before.status, 200);
   assert.deepEqual(await errorOf(await play(clips, taken)), [401, "media_authentication_required"]);
+  const told = async (path: string) => {
+    const response = await f.application.fetch(path);
+    assert.equal(response.status, 200, await response.clone().text());
+    return (await response.json()) as Record<string, unknown>;
+  };
+  assert.equal((await told("/api/capabilities")).publicVideo, true);
 
   await f.chain.nextRevision();
   assert.equal(f.application.configuration().configurationRevision, old + 1);
@@ -80,6 +87,13 @@ test("after a new revision published clips stay, and everything private or new n
     const part = await play(clips, ids[0]!, { headers: { range: "bytes=2-5" } });
     assert.equal(part.status, 206);
     assert.deepEqual(await part.arrayBuffer(), bytes.slice(2, 6));
+  });
+  await t.test("the page is told to show videos and to offer no posting or Dance", async () => {
+    assert.equal((await told("/.well-known/pirate-client.json")).publicVideo, true);
+    const capabilities = await told("/api/capabilities");
+    assert.equal(capabilities.publicVideo, true);
+    assert.equal(capabilities.publicVideoPublishing, false);
+    assert.equal(capabilities.dance, undefined);
   });
   await t.test("the published verdicts can be read", async () => {
     const response = await f.application.fetch("/api/public/dance/verdicts");

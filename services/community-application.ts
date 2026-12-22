@@ -2478,10 +2478,28 @@ async function communityFetchBusiness(
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */
     const danceRuntime = () => resolveDanceRuntime(config);
+    /** Whether people can still watch public videos when that runtime is null.
+     * Watching needs no Dance policy; posting, takes and reviews do. */
+    const watchesWithoutPolicy = async () => {
+      if (
+        !web2 ||
+        !ports.privateDance ||
+        env.DANCE_PRODUCTION_INPUTS ||
+        !privatePractice?.activities.dance ||
+        !(hasProvidedDance || hasWeb2PrivateDanceV2Bindings(env))
+      )
+        return false;
+      try {
+        return (await ports.privateDance(config, true)).hasPublicPosting;
+      } catch {
+        return false;
+      }
+    };
     if (
       request.method === "GET" &&
       url.pathname === "/.well-known/pirate-client.json"
     ) {
+      const dance = await danceRuntime();
       const boot: CommunityClientConfig = {
         schema: "pirate.community-client-config/1",
         communityId: config.communityId,
@@ -2491,7 +2509,7 @@ async function communityFetchBusiness(
         defaultLanguage: "en",
         supportedLanguages: ["en"],
         mirrors: configuredMirrors(env.COMMUNITY_MIRRORS_JSON),
-        ...((await danceRuntime())?.hasPublicPosting ? { publicVideo: true } : {}),
+        ...((dance ? dance.hasPublicPosting : await watchesWithoutPolicy()) ? { publicVideo: true } : {}),
       };
       return reply(boot);
     }
@@ -2510,7 +2528,11 @@ async function communityFetchBusiness(
       let danceSongs: CommunityCapabilities["danceSongs"] | undefined;
       const checkDance = async () => {
         const runtime = await danceRuntime();
-        if (!runtime) return;
+        if (!runtime) {
+          // publicVideoPublishing stays false: people watch, nobody posts.
+          publicVideo = await watchesWithoutPolicy();
+          return;
+        }
         // The entry point is account-wide. The selected song and member
         // authority are checked again before a public release.
         publicVideo = runtime.hasPublicPosting;
