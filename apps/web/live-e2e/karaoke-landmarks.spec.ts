@@ -381,5 +381,15 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     await expect(page.getByRole("button", { name: "Refresh balances" })).toBeVisible();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     expect(writes).toEqual([]);
+
+    // A visitor has no offers to read, so the song keeps its plain links.
+    state.signedInAs(null);
+    await page.goto(origin + "/#song-" + postId);
+    await page.reload();
+    await expect(activities.getByRole("link")).toHaveCount(2);
+    await expect(activities.getByRole("link", { name: "Study", exact: true })).toHaveAttribute("href", "/?study=" + postId);
+    await expect(activities.getByRole("link", { name: "Karaoke", exact: true })).toHaveAttribute("href", "/?sing=" + postId);
+    await expect(rewards).toHaveCount(0);
+    await expect(draw).toHaveCount(0);
   }
 });

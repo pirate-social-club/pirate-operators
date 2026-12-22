@@ -243,9 +243,10 @@ export function CommunityPages(props: CommunityPagesProps) {
           (offer) => offer.postId === cardPost()!.id,
         ) ?? [])
       : [];
+  // Offers need a session, so a visitor keeps the plain activity links.
   // Only the Karaoke draw names the activity it pays. Label nothing else.
   const songEarn = (): SongEarnActivity[] =>
-    props.rewards
+    props.session && props.rewards
       ? songActivities().map(({ id, label, href, onClick }) => ({
           kind: id,
           label,

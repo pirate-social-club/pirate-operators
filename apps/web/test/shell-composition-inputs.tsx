@@ -24,6 +24,7 @@ export const shellCompositionCases = [
   "community-publisher",
   "song-detail",
   "song-detail-rewards",
+  "song-detail-rewards-visitor",
   "song-detail-web2-long-title",
   "song-detail-unavailable",
   "library-unknown-history",
@@ -116,6 +117,7 @@ export function ShellCompositionPreview(props: {
       "community-long-title",
       "song-detail-web2-long-title",
       "song-detail-unavailable",
+      "song-detail-rewards-visitor",
     ].includes(props.scenario)
       ? null
       : account;
@@ -227,9 +229,9 @@ export function ShellCompositionPreview(props: {
           karaoke={!songOnlyWeb2()}
           publisher={props.scenario === "community-publisher"}
           canSignIn
-          rewards={props.scenario === "song-detail-rewards"}
+          rewards={props.scenario.startsWith("song-detail-rewards")}
           offers={
-            props.scenario === "song-detail-rewards"
+            props.scenario.startsWith("song-detail-rewards")
               ? {
                   practiceOnly: true,
                   offers: [

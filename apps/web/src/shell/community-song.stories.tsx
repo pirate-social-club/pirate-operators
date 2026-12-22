@@ -207,6 +207,18 @@ export const AppRoute: Story = {
   },
 };
 
+export const AppRouteVisitor: Story = {
+  parameters: { controls: { disable: true } },
+  render: () => <ShellCompositionPreview scenario="song-detail-rewards-visitor" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const activities = within(page.getByRole("navigation", { name: "Song activities" }));
+    await expect(activities.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
+    await expect(activities.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=a");
+    await expect(page.queryByRole("button", { name: /^Rewards, / })).toBeNull();
+  },
+};
+
 export const AppRouteWithoutRewards: Story = {
   parameters: { controls: { disable: true } },
   render: () => <ShellCompositionPreview scenario="song-detail" />,

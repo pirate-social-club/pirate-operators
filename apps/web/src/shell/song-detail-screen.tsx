@@ -103,7 +103,7 @@ export interface SongDetailScreenProps {
   readonly ageLabel?: string;
   readonly loading?: boolean;
   readonly error?: boolean;
-  /** Plain activity links, for a community without rewards. */
+  /** Plain activity links, for a visitor or a community without rewards. */
   readonly activities?: readonly SongDetailActivity[];
   /** Optional engagement pills and earn sheet matching Paper Screens/Posts/Post (BWD-0). */
   readonly voteCount?: number;
