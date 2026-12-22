@@ -263,23 +263,25 @@ export async function associationEvidence(input: unknown, path: string, digest: 
  * leftover, and the refusal names the one that is there. */
 export async function competingWorkers(reply: Replies, base: string, custody: Row, others: Row[], deployedAt: number) {
   const writer = custody.writer as string;
-  const names = (await everyPage(reply, base + "/workers/workers")).map((row) => row.name as string);
+  const workers = await everyPage(reply, base + "/workers/workers"), names = workers.map((row) => row.name as string);
   insist(names.every((name) => matches(name, /^[A-Za-z0-9_-]{1,255}(?![\s\S])/)) && new Set(names).size === names.length,
     "journal_values_readback_unconfirmed");
-  const holders: string[] = [];
-  for (const name of names) {
+  // Count every list entry above. Only an explicit null proves there is no deployment.
+  const active = workers.filter((row) => row.deployed_on !== null), holders: string[] = [];
+  const undeployedWorkers = workers.length - active.length;
+  for (const { name } of active) {
     const { bindings } = object(cloudflare(await reply.take(`${base}/workers/scripts/${name}/settings`)));
-    if (rows(bindings, "journal_values_readback_unconfirmed").some((binding) => binding.name === "ACRCLOUD_CATALOG_TOKEN")) holders.push(name);
+    if (rows(bindings ?? [], "journal_values_readback_unconfirmed").some((binding) => binding.name === "ACRCLOUD_CATALOG_TOKEN")) holders.push(name);
   }
   const queues = await everyPage(reply, base + "/queues");
   insist(queues.every((row) => typeof row.queue_name === "string") &&
     new Set(queues.map((row) => row.queue_name)).size === queues.length, "journal_values_readback_unconfirmed");
-  const queue = queues.find((row) => row.queue_name === writer + "-jobs"), present = names.includes(writer);
+  const queue = queues.find((row) => row.queue_name === writer + "-jobs"), present = active.some((row) => row.name === writer);
   insist(queue || !present, "journal_values_writer_worker_present_without_queue", 409);
   insist(present || !queue, "journal_values_writer_queue_present_without_worker", 409);
   insist(queue || !deployedAt, "journal_values_writer_missing_after_deploy", 409);
   if (queue) for (const side of ["producers", "consumers"]) {
-    const list = rows(queue[side], "journal_values_readback_unconfirmed"), count = queue[side + "_total_count"];
+    const list = rows(queue[side] ?? [], "journal_values_readback_unconfirmed"), count = queue[side + "_total_count"];
     insist(count === undefined || count === list.length, "journal_values_readback_incomplete");
     insist(list.every((x) => x.type === "worker" && (x.script_name ?? x.script) === writer), "journal_values_other_writer", 409);
   }
@@ -293,7 +295,7 @@ export async function competingWorkers(reply: Replies, base: string, custody: Ro
       other.bucketId !== bucketId && other.worker !== writer && holders.includes(other.worker as string), "journal_values_other_catalog_invalid");
   }
   insist(holders.every((name) => name === writer || others.some((other) => other.worker === name)), "journal_values_other_writer", 409);
-  return { phase: queue ? "deployed" as const : "before_deploy" as const };
+  return { undeployedWorkers, phase: queue ? "deployed" as const : "before_deploy" as const };
 }
 
 const alone = (v: Row) => writerLists.every((name) => Array.isArray(v[name]) && (v[name] as unknown[]).length === 0);
@@ -311,6 +313,10 @@ export async function custodyRecord(files: { config: string; custody: string }) 
   insist(matches(custody.accountId, account) && installationReference(custody.installationId as string), "journal_values_custody_invalid");
   insist(prefixed(custody.writer, "-recognition"), "journal_values_prefix_invalid");
   insist(alone(custody), "journal_values_other_writer", 409);
+  const binding = catalogBinding(custody.binding, "required"), expected = object(config.custody);
+  insist(custody.accountId === config.accountId && custody.installationId === config.installationId &&
+    hashJson(binding) === expected.bindingDigest && Array.isArray(expected.writers) && expected.writers.length === 1 &&
+    expected.writers[0] === custody.writer, "journal_values_custody_changed", 409);
   const receipt = await artifact(join(config.stateDir, "deployment-verified.json")).catch((error) => {
     if (error.code === "ENOENT") return undefined;
     throw error;

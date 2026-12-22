@@ -36,7 +36,7 @@ async function operation(t: TestContext) {
   // The directory does not exist, so an accepted request always stops there, before any network use.
   const refusal = async (args: string[], value: object) => {
     await writeFile(file, JSON.stringify(value), { mode: 0o600 });
-    const error = await bootstrapCommand([args[0]!, file, ...args.slice(1)], { dependencies: undefined as never, transport })
+    const error = await bootstrapCommand([args[0]!, file, ...args.slice(1)], { transport })
       .then(() => null, (reason) => reason);
     assert(error, "the command must stop");
     return (error.code ?? error.message) as string;

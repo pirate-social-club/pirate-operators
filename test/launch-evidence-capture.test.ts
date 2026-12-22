@@ -47,6 +47,12 @@ test("a capture of both databases proves the journal values", async (t) => {
   const outputs = (name: string) => ({ config: f.paths.config, publishing: f.files.path(name + "-publishing.json"),
     recognition: f.files.path(name + "-recognition.json") });
 
+  const aliases = outputs("aliases"), unused = provider(from(all()));
+  await assert.rejects(captureDatabases({ ...aliases, recognition: aliases.publishing.replace(/\/([^/]+)$/, "/./$1") },
+    unused.ports), { message: "launch_output_exists" });
+  assert.equal(unused.requests.length, 0);
+  await absent(aliases.publishing);
+
   const good = outputs("good"), { ports, requests } = provider(from(all()));
   await captureDatabases(good, ports);
   const half = f.reads("publishing").length;
@@ -77,6 +83,12 @@ test("a capture of the catalog and the account follows every page and keeps no s
   const catalog = (change: (reads: Read[]) => unknown = () => {}) => {
     const reads = catalogReads();
     reads[0]!.response.data.access_secret = "synthetic-project-secret";
+    for (const read of reads) {
+      read.response.trace = "synthetic-opaque";
+      read.response.data.unexpected = "synthetic-opaque";
+    }
+    reads[0]!.response.data.buckets[0].auth = "synthetic-opaque";
+    reads[2]!.response.data.File[0].nodes.private = "synthetic-opaque";
     change(reads);
     return provider((url) => reads.find((read) => read.url === url));
   };
@@ -84,13 +96,15 @@ test("a capture of the catalog and the account follows every page and keeps no s
   await captureCatalog({ binding, output: readback }, acr.ports);
   const captured = await saved(readback, acr.requests);
   assert(!captured.text.includes("synthetic-project-secret"));
+  assert(!captured.text.includes("synthetic-opaque"));
   assert(!captured.text.includes(accessKey));
   assert(!captured.text.includes("access_key"));
   assert.equal(captured.reads[0].response.data.accessKeySha256, draft.accessKeySha256);
   const { associationEvidenceSha256 } = await associationEvidence(draft, readback);
 
   const lists = { httpWriters: [], scheduledWriters: [], queueWriters: [], externalWriters: [] }, profileHash = hashText("profile");
-  const paths = { config: await files.save("config.json", { profileHash, stateDir }), others: await files.save("others.json", { otherCatalogs: [] }),
+  const paths = { config: await files.save("config.json", { profileHash, stateDir, accountId, installationId,
+    custody: { writers: [writer], bindingDigest: hashJson({ ...draft, associationEvidenceSha256 }) } }), others: await files.save("others.json", { otherCatalogs: [] }),
     custody: await files.save("custody.json", { schema: "pirate.managed-catalog-custody/1", accountId, installationId, profileHash,
       binding: { ...draft, associationEvidenceSha256 }, writer, ...lists }) };
   // 205 other Workers and 101 other queues, so both lists have more than one page.
@@ -107,6 +121,8 @@ test("a capture of the catalog and the account follows every page and keeps no s
       read = { url, response: ok({ bindings: [{ type: "plain_text", name: "NOTE", text: "synthetic-plain-variable" },
         ...holders.includes(name) ? [{ type: "secret_text", name: "ACRCLOUD_CATALOG_TOKEN" }] : []] }) };
     }
+    read.response.additional = "synthetic-extra";
+    if (Array.isArray(read.response.result)) for (const row of read.response.result) row.metadata = { internal: "synthetic-extra" };
     edit?.(read);
     return read;
   });
@@ -117,12 +133,30 @@ test("a capture of the catalog and the account follows every page and keeps no s
   assert.equal((await captureInventory({ ...paths, output: inventory }, cloud.ports)).phase, "deployed");
   const pages = (path: string) => cloud.requests.filter((r) => r.url.startsWith(base + path)).map((r) => r.url.split("&page=")[1]);
   assert.deepEqual([pages("/workers/workers?"), pages("/queues?")], [["1", "2", "3"], ["1", "2"]]);
-  assert(!(await saved(inventory, cloud.requests)).text.includes("synthetic-plain-variable"));
+  assert.doesNotMatch((await saved(inventory, cloud.requests)).text, /synthetic-plain-variable|synthetic-extra/);
   assert.equal((await custodyEvidence({ ...paths, readback, inventory })).phase, "deployed");
 
   const fresh = files.path("fresh.json"), empty = { workers: [other(1)], queues: [], holders: [] };
   assert.equal((await captureInventory({ ...paths, output: fresh }, account(empty).ports)).phase, "before_deploy");
   assert.equal((await custodyEvidence({ ...paths, readback, inventory: fresh })).phase, "before_deploy");
+
+  // No settings endpoint exists for an undeployed Worker. Its name must still count on its page.
+  for (const absent of [false, true]) {
+    const optional = account({ workers: [other(7), other(8), writer], queues: [writer + "-jobs"], holders: [writer],
+      edit(read) {
+        if (read.url.includes("/workers/workers?")) read.response.result[0].deployed_on = null;
+        if (read.url.includes("/unrelated-8/settings")) read.response.result = absent ? {} : { bindings: null };
+        if (read.url.includes("/queues?")) read.response.result[0] = { queue_name: writer + "-jobs",
+          ...absent ? {} : { producers: null, consumers: null } };
+      } });
+    const output = files.path("optional-" + Number(absent) + ".json");
+    const captured = await captureInventory({ ...paths, output }, optional.ports);
+    assert.equal(captured.phase, "deployed");
+    assert.equal(captured.undeployedWorkers, 1);
+    assert(!optional.requests.some((r) => r.url.includes("/unrelated-7/settings")));
+    assert(optional.requests.some((r) => r.url.includes("/unrelated-8/settings")));
+    assert.equal((await custodyEvidence({ ...paths, readback, inventory: output })).phase, "deployed");
+  }
 
   // A refused capture leaves no file.
   const refusedFile = files.path("refused.json");
@@ -130,6 +164,14 @@ test("a capture of the catalog and the account follows every page and keeps no s
     await assert.rejects(captureInventory({ ...paths, output: refusedFile }, account(value).ports), { message: code }, code);
     await absent(refusedFile);
   };
+  await refuses("journal_values_writer_queue_present_without_worker", { ...full, edit(read) {
+    if (read.url.includes("/workers/workers?")) for (const worker of read.response.result)
+      if (worker.name === writer) worker.deployed_on = null;
+  } });
+  await refuses("journal_values_readback_incomplete", { ...full, edit(read) {
+    if (read.url.includes("/queues?")) for (const queue of read.response.result)
+      if (queue.queue_name === writer + "-jobs") Object.assign(queue, { producers: null, producers_total_count: 1 });
+  } });
   await refuses("journal_values_other_writer", { ...full, holders: [writer, other(204)] }); // Only on the third page.
   await refuses("journal_values_writer_worker_present_without_queue", { ...full, queues: [other(1)] });
   await refuses("journal_values_writer_queue_present_without_worker", { ...full, workers: [other(1)], holders: [] });

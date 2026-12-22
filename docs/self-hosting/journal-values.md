@@ -91,7 +91,7 @@ The replies must show the project, its private empty bucket and one ready index 
 
 ## Custody evidence
 
-Write `catalog-custody.json` with all its [fields](managed-install.md#inputs-and-custody) except `evidenceDigest`. `CONFIG` needs its `profileHash` and `stateDir` at this point, but not yet its `custody.inventoryDigest`. Save `OTHER_CATALOGS` as `{"otherCatalogs": []}`, or with the entries described below. Then capture the inventory, run `custody` and add the `evidenceDigest` it prints. Run `custody` again on the finished file. It then also checks the saved digest.
+Write `catalog-custody.json` with all its [fields](managed-install.md#inputs-and-custody) except `evidenceDigest`. Before capturing the inventory, set `accountId`, `installationId`, `profileHash`, `stateDir`, `custody.bindingDigest` and the single `custody.writers` entry in `CONFIG`. The inventory digest comes later. Save `OTHER_CATALOGS` as `{"otherCatalogs": []}`, or with the entries described below. Then capture the inventory, run `custody` and add the `evidenceDigest` it prints. Run `custody` again on the finished file. It then also checks the saved digest.
 
 ```bash
 node harness/launch-evidence-capture.ts inventory --config "$CONFIG" --custody "$STATE_DIR/catalog-custody.json" \
@@ -100,7 +100,7 @@ node harness/launch-journal-values.ts custody --config "$CONFIG" --custody "$STA
   --readback "$ACRCLOUD_READBACK" --inventory "$CLOUDFLARE_INVENTORY"
 ```
 
-`profileHash` in `catalog-custody.json` must equal the one in the config. The command repeats the association check and requires the same readback file. Every shared field of the inventory must equal `catalog-custody.json`, and every writer list must be empty. It then looks for the binding `ACRCLOUD_CATALOG_TOKEN` in every Worker. Any holder other than the designated writer is refused.
+`profileHash` in `catalog-custody.json` must equal the one in the config. The command repeats the association check and requires the same readback file. Every shared field of the inventory must equal `catalog-custody.json`, and every writer list must be empty. It checks the installation account, installation ID, binding digest and sole writer against the config. It counts Workers with `deployed_on` explicitly set to null separately because they have no settings endpoint. It looks for the binding `ACRCLOUD_CATALOG_TOKEN` in every other Worker. Any holder other than the designated writer is refused.
 
 The result has a `phase`, which depends on the writer Worker and its queue `<writer>-jobs`.
 

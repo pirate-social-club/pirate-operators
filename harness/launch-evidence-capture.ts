@@ -2,6 +2,7 @@
 // UTC time of each read, and writes them to one new private file. The same
 // checks choose the reads and run on every reply, so a refused capture leaves no
 // file. The bearer tokens come from the environment and are never written.
+import { resolve } from "node:path";
 import { CommunityError, hashJson, insist, object } from "../packages/community/common.ts";
 import { artifact, catalogBinding, cloudflareAccounts, competingWorkers, custodyRecord, deployedInstallation, emptyCatalog,
   emptyDatabase, writerLists, type Replies, type Row } from "./launch-journal-values.ts";
@@ -17,18 +18,73 @@ interface Read { url: string; sql?: string; capturedAtMs: number; response: Row 
 const live: CapturePorts = { fetch: (url, init) => fetch(url, init), now: Date.now, token: (name) => process.env[name] };
 const maxBytes = 16 * 1024 ** 2;
 
-/** What may be saved. ACRCloud returns the project's secret, and a Worker's plain
- * variables can hold anything, so of each binding only the name and type stay. */
-function withoutSecrets(url: string, reply: Row): Row {
-  if (/\/workers\/scripts\/[^/]+\/settings$/.test(url)) {
-    const { bindings } = object(reply.result);
-    insist(Array.isArray(bindings), "evidence_capture_reply_invalid", 503);
-    return { success: reply.success, errors: reply.errors, result: { bindings: bindings.map((binding) => {
-      const { name, type } = object(binding);
-      return { name, type };
-    }) } };
+// Only evidence fields may cross the file boundary. Never copy an opaque
+// provider object, even under a known field name.
+function fields(input: unknown, names: string[]): Row {
+  const value = object(input), out: Row = {};
+  for (const name of names) if (Object.hasOwn(value, name)) {
+    const field = value[name];
+    insist(field === null || ["string", "boolean", "number"].includes(typeof field), "evidence_capture_reply_invalid", 503);
+    out[name] = field;
   }
-  return JSON.parse(JSON.stringify(reply, (key, value) => /secret|token|password|^access_key$/i.test(key) ? undefined : value));
+  return out;
+}
+
+function list(input: unknown, select: (row: Row) => Row) {
+  insist(Array.isArray(input), "evidence_capture_reply_invalid", 503);
+  return input.map((item) => select(object(item)));
+}
+
+function catalogReply(url: string, reply: Row, catalog: Row) {
+  const api = catalog.catalogOrigin + "/api/";
+  insist(!(reply.links as Row | undefined)?.next && Number((reply.meta as Row | undefined)?.last_page ?? 1) <= 1,
+    "journal_values_readback_incomplete");
+  const bucketIds = (input: unknown) => list(input, (row) => fields(row, ["id"]));
+  if (url === api + "base-projects/" + catalog.projectId) {
+    const project = object(reply.data), accessKey = project.access_key;
+    insist(typeof accessKey === "string" && accessKey, "journal_values_access_key_missing", 409);
+    const accessKeySha256 = hashJson({ accessKey });
+    insist(accessKeySha256 === catalog.accessKeySha256, "journal_values_catalog_changed", 409);
+    return { data: { ...fields(project, ["id", "uid", "state", "region"]), buckets: bucketIds(project.buckets), accessKeySha256 } };
+  }
+  if (url === api + "buckets/" + catalog.bucketId)
+    return { data: fields(reply.data, ["id", "uid", "state", "region", "type", "access_permission", "num", "size"]) };
+  insist(url === api + "base-projects/" + catalog.projectId + "/buckets-status", "evidence_capture_reply_invalid");
+  return { data: { File: list(object(reply.data ?? reply).File, (index) =>
+    ({ nodes: fields(index.nodes, ["status"]), buckets: bucketIds(index.buckets) })) } };
+}
+
+function cloudflareReply(url: string, reply: Row, sql?: string): Row {
+  insist(reply.success === true && (reply.errors === null || Array.isArray(reply.errors) && !reply.errors.length),
+    "journal_values_readback_unconfirmed");
+  const page = reply.result_info;
+  const out: Row = { success: true, errors: [] };
+  if (page != null) {
+    const info = object(page);
+    insist(!info.cursor && !info.cursors, "journal_values_readback_incomplete");
+    out.result_info = fields(info, ["total_count", "total_pages", "count", "page", "per_page"]);
+  }
+  const path = new URL(url).pathname, result = reply.result;
+  if (path.endsWith("/workers/workers")) {
+    out.result = list(result, (row) => fields(row, ["name", "deployed_on"]));
+  } else if (path.endsWith("/settings")) {
+    out.result = { bindings: list(object(result).bindings ?? [], (row) => fields(row, ["name", "type"])) };
+  } else if (path.endsWith("/queues")) {
+    const endpoints = (v: unknown) => list(v ?? [], (row) => fields(row, ["type", "script", "script_name"]));
+    out.result = list(result, (queue) => ({
+      ...fields(queue, ["queue_name", "consumers_total_count", "producers_total_count"]),
+      producers: endpoints(queue.producers), consumers: endpoints(queue.consumers),
+    }));
+  } else if (sql !== undefined && path.endsWith("/query")) {
+    const columns = sql.startsWith("SELECT id,name,hash ") ? ["id", "name", "hash"] :
+      sql.startsWith("SELECT name ") ? ["name"] : ["n"];
+    out.result = list(result, (query) => ({ ...fields(query, ["success"]), meta: fields(query.meta, ["served_by_primary"]),
+      results: list(query.results, (row) => fields(row, columns)) }));
+  } else {
+    insist(path.includes("/d1/database/"), "evidence_capture_reply_invalid");
+    out.result = fields(result, ["uuid", "name"]);
+  }
+  return out;
 }
 
 function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0], catalog?: Row) {
@@ -48,15 +104,7 @@ function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0
         insist(bytes.byteLength <= maxBytes, "evidence_capture_provider_refused");
         reply = object(JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes)));
       } catch { throw new CommunityError("evidence_capture_provider_refused", 503); }
-      const response = withoutSecrets(url, reply);
-      if (catalog && url === catalog.catalogOrigin + "/api/base-projects/" + catalog.projectId) {
-        const accessKey = object(reply.data).access_key;
-        insist(typeof accessKey === "string" && accessKey, "journal_values_access_key_missing", 409);
-        const digest = hashJson({ accessKey });
-        insist(digest === catalog.accessKeySha256, "journal_values_catalog_changed", 409);
-        // Never trust a digest supplied by the provider in place of the key.
-        object(response.data).accessKeySha256 = digest;
-      }
+      const response = catalog ? catalogReply(url, reply, catalog) : cloudflareReply(url, reply, sql);
       insist(!JSON.stringify(response).includes(token), "evidence_capture_has_secret");
       reads.push({ url, ...(sql === undefined ? {} : { sql }), capturedAtMs, response });
       return response;
@@ -70,7 +118,7 @@ const readbackFile = (reads: Read[]) => ({ schema: "pirate.provider-readback/1",
 /** Both deployed D1 databases, one file each. */
 export async function captureDatabases(files: { config: string; publishing: string; recognition: string }, ports = live) {
   const { base, services } = await deployedInstallation(files.config);
-  insist(files.publishing !== files.recognition, "launch_output_exists", 409);
+  insist(resolve(files.publishing) !== resolve(files.recognition), "launch_output_exists", 409);
   const outputs = [["publishing", await destination(files.publishing)], ["recognition", await destination(files.recognition)]] as const;
   const captured = [];
   for (const [service, write] of outputs) {
@@ -97,13 +145,13 @@ export async function captureInventory(files: { config: string; custody: string;
   const { custody, deployedAt } = await custodyRecord(files), others = (await artifact(files.others)).value.otherCatalogs;
   insist(Array.isArray(others), "journal_values_other_catalog_invalid");
   const write = await destination(files.output), { source, reads } = recorder(ports, "CLOUDFLARE_API_TOKEN");
-  const { phase } = await competingWorkers(source, cloudflareAccounts + custody.accountId, custody,
+  const { phase, undeployedWorkers } = await competingWorkers(source, cloudflareAccounts + custody.accountId, custody,
     others.map((other) => object(other)), deployedAt);
   const { namespace, projectId, bucketId } = object(custody.binding);
   const { sha256 } = await write({ schema: "pirate.catalog-writer-inventory/1", accountId: custody.accountId,
     installationId: custody.installationId, namespace, projectId, bucketId, writer: custody.writer,
     ...Object.fromEntries(writerLists.map((name) => [name, custody[name]])), otherCatalogs: others, reads });
-  return { phase, sha256 };
+  return { phase, undeployedWorkers, sha256 };
 }
 
 if (import.meta.main) await report(async () => {

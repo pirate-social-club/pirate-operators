@@ -163,7 +163,10 @@ test("the evidence digests need the real files, and every custody field must agr
         listed(base + "/workers/workers", workers.map((w) => ({ id: "0".repeat(32), name: w.url.split("/").at(-2) })), i + 1, size)),
       ...workers, listed(base + "/queues", queues)]) as Read[] });
 
-  const stateDir = files.path("state"), receipt = join(stateDir, "deployment-verified.json"), config = { profileHash: custody.profileHash, stateDir };
+  const stateDir = files.path("state"), receipt = join(stateDir, "deployment-verified.json"), config = {
+    profileHash: custody.profileHash, stateDir, accountId, installationId,
+    custody: { bindingDigest: hashJson(binding), writers: [writer] },
+  };
   await mkdir(stateDir, { mode: 0o700 });
   const paths = { config: await files.save("config.json", config), custody: await files.save("catalog-custody.json", custody), readback, inventory: await files.save("inventory.json", inventory()) };
   const first = await run("custody", paths);
@@ -183,6 +186,15 @@ test("the evidence digests need the real files, and every custody field must agr
   await refuses("journal_values_evidence_changed", "a digest that was typed", { custody: { ...custody, evidenceDigest: hashText("typed") } });
   await replaced(paths.custody, custody);
 
+  // The custody record and inventory can agree with each other but name another installation.
+  for (const [label, change] of Object.entries({
+    account: { accountId: "c".repeat(32) },
+    installation: { installationId: "pirate-another" },
+    digest: { custody: { ...config.custody, bindingDigest: hashText("foreign") } },
+    writer: { custody: { ...config.custody, writers: [other] } },
+    extra: { custody: { ...config.custody, writers: [writer, other] } },
+  })) await refuses("journal_values_custody_changed", label, { config: { ...config, ...change } });
+
   // One changed field at a time, in the inventory and in catalog-custody.json.
   for (const [name, value] of Object.entries({ accountId: "b".repeat(32), installationId: "other-host", namespace: hashText("other"),
     projectId: "3", bucketId: "4", writer: other }))
@@ -191,7 +203,7 @@ test("the evidence digests need the real files, and every custody field must agr
     await refuses("journal_values_custody_changed", "custody " + name, { custody: { ...custody, [name]: value } });
   await refuses("journal_values_custody_changed", "custody namespace", { custody: { ...custody, binding: { ...binding, namespace: hashText("other") } } });
   for (const name of ["projectId", "bucketId"])
-    await refuses("journal_values_readback_missing", "custody " + name, { custody: { ...custody, binding: { ...binding, [name]: "7" } } });
+    await refuses("journal_values_custody_changed", "custody " + name, { custody: { ...custody, binding: { ...binding, [name]: "7" } } });
   for (const name of Object.keys(lists)) {
     await refuses("journal_values_other_writer", "inventory " + name, { inventory: { ...inventory(), [name]: [other] } });
     await refuses("journal_values_other_writer", "custody " + name, { custody: { ...custody, [name]: [other] } });
