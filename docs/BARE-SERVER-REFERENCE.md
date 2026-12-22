@@ -1931,7 +1931,7 @@ The attended service is different. Setup never removes a lease or a socket, and 
 | The controller, the launcher’s child | `<state>/control/active-web2-service.json` and the `community-*.sock` files in `<state>/inputs`. Caddy and the ports are closed with the group | `attended_not_released`, with the names of what is left |
 | The whole server | The same files. The permanent unit then starts at boot and takes them over | `controller_already_running` |
 
-These are the expected outcomes from the source. Verify the units and the public site after any interruption. The full installation still needs a reboot test.
+The first two rows were seen in an isolated Ubuntu 24.04 virtual machine with the real setup program, systemd, Caddy and lease code, and a stand-in for the Wizard. After the controller was killed, starting the permanent unit took over the lease, and the page answered. For the third row, a clean reboot during the attended session gave `controller_already_running`. A power loss during the attended session was not tried. None of this has been seen on a real server.
 
 Before approval 2 a new attended session is allowed when setup itself accepts it. After approval 2 the reviewer decides, even if nothing is left, because the owner’s session is broken. The application container keeps running in every case. That alone does no harm.
 

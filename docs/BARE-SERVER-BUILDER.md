@@ -274,7 +274,7 @@ The winner claims the prize in their wallet page and passes the Very palm check.
 | Registration commands not qualified live | Partly closed. One staging installation completed `plan`, `create`, `arm-service`, `observe` and `disarm` with an earlier release and the retained folder. The committed lock, `observe-inclusion` and every refusal have no live record |
 | No published contract record | Closed by `shared-contracts-6343.v1.json`, checked live by two readers |
 | No fresh pairing code | Closed. The service adds a new code to its private file until the first pairing |
-| Recovery after a crash or power loss | Closed in the source for the permanent service and the key agent. Not yet seen on a server. A leftover of the attended service still needs the reviewer |
+| Recovery after a crash or power loss | A guest test covered the permanent units, socket checks and lease takeover with stand-in services. Recovery on the installed server and power loss with unwritten data remain untested. Ask the reviewer to check files left by an interrupted attended session |
 | Publisher gas | Open. The operator sends it by hand |
 | Service key creation | Open. Four keys were created and read back once on staging. Refusal of a duplicate name is unqualified, and the command’s page forbids real use until a recorded test passes |
 | Recognition signer | Open. One staging installation used it, with a key file on an ordinary disk. The command stays labelled rehearsal-only, and the custody command has no live record |

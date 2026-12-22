@@ -1530,13 +1530,16 @@ Require `new_boot`, `active` for both units and `directory 700 1000:1000`. `/run
 
 After an unexpected stop, let systemd start the permanent units. Each service can reclaim its own lease after it proves that the old process is gone. It checks any leftover sockets before replacing them. A maintenance guard, an active listener or an unverifiable owner can still prevent startup. If the site is not back after 5 minutes, delete nothing and read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit).
 
-The times below refer to a full installation. A test with stand-in services cannot establish how long the installed application will take to recover.
+These times come from one run in an isolated Ubuntu 24.04 virtual machine on 22 December 2026. It ran Caddy 2.11.9 with the setup program, systemd units and lease and socket checks from `8a9f044b`. The Wizard, chain check, application container and key agent used stand-ins. Recovery time for the full installation is still unknown.
 
-| Wait | Time | Act when |
+| Wait | Time in the virtual machine | Act when |
 | --- | --- | --- |
-| Clean reboot until both units are `active` | Not measured | After 5 minutes, read the journal |
-| Crash of the service until the page answers | Not measured. systemd waits 5 seconds before the restart | After 5 minutes |
-| Power loss until the page answers | Not measured | After 5 minutes |
+| Clean reboot until the page answers | 19 seconds | After 5 minutes, read the journal |
+| Crash of the service until the page answers | 6 seconds once and 28 seconds once. systemd waits 5 of them. The reason for the longer time is not known | After 5 minutes |
+| Crash of the key agent until it runs again | 6 seconds. The service stayed active | After 5 minutes |
+| Forced reset until the page answers | At most 11 seconds | After 5 minutes |
+
+The forced reset restarted the kernel without a clean stop. A power cut can also lose pending writes. This run did not test that case.
 
 ## Run a live stream
 
@@ -1635,4 +1638,4 @@ It must print nothing. If a command stops with `ERR_MODULE_NOT_FOUND` or `ENOENT
 
 ## What has not been shown
 
-Nobody has followed this text on a bare server yet. The commands were read against the source of `0647af563dd4e337c753479025033e070cea4c1a`, and the builders for the registration, package, config and receiver files were compared with the records of one real installation. The setup program, the committed-lock registration, the capture commands, the three small Cloudflare tokens and the custody command have not run against live services. The takeover after a crash or power loss has automated tests with real processes, but no record on a server. The recorded times come from one scripted run of `586a9e81` on a server that already held other sites, on 21 December 2026.
+Nobody has followed this text on a bare server yet. The commands were read against the source of `0647af563dd4e337c753479025033e070cea4c1a`, and the builders for the registration, package, config and receiver files were compared with the records of one real installation. The setup program, the committed-lock registration, the capture commands, the three small Cloudflare tokens and the custody command have not run against live services. The takeover after a crash or a forced reset has automated tests and passed once in a virtual machine with a stand-in for the service, but has no record on a server. The recorded times come from one scripted run of `586a9e81` on a server that already held other sites, on 21 December 2026.
