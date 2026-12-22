@@ -54,7 +54,7 @@ const MAX_RECEIPT_BYTES = 65_536;
 const MAX_CAR_BYTES = 64 * 1024 * 1024;
 const SAFE_ERROR_CODE = /^[a-z][a-z0-9_]{2,96}$/;
 const USAGE =
-  "usage: web2-ens-mirror-admission-issuer.ts --issuer-dir <abs-dir> --installation-id <id> --canonical-origin <https-origin> --receipt <abs-json> --car-file <abs-car> --rpc-url <https-url> --key-label <label> [--expected-ipns <k51...>] --allow-create <true|false> --out <abs-json>";
+  "usage: web2-ens-mirror-admission-issuer.ts --issuer-dir <abs-dir> --installation-id <id> --canonical-origin <https-origin> --receipt <abs-json> --car-file <abs-car> --rpc-url <https-url> --key-label <label> [--expected-ipns <k51...>] --allow-create <true|false> [--ens <name.eth>] --out <abs-json>";
 
 function absPath(value: unknown, code: string): string {
   assert(
@@ -273,6 +273,7 @@ export function parseWeb2EnsMirrorAdmissionIssuerArgs(
   let keyLabel: string | undefined;
   let expectedIpns: string | undefined;
   let allowCreateRaw: string | undefined;
+  let ens: string | undefined;
   let outFile: string | undefined;
   const seen = new Set<string>();
 
@@ -295,6 +296,7 @@ export function parseWeb2EnsMirrorAdmissionIssuerArgs(
     else if (flag === "--key-label") keyLabel = value;
     else if (flag === "--expected-ipns") expectedIpns = value;
     else if (flag === "--allow-create") allowCreateRaw = value;
+    else if (flag === "--ens") ens = value;
     else if (flag === "--out") outFile = value;
     else assert.fail("web2_ens_admission_cli_args_invalid");
   }
@@ -327,6 +329,7 @@ export function parseWeb2EnsMirrorAdmissionIssuerArgs(
       keyLabel,
       ...(expectedIpns !== undefined ? { expectedIpns } : {}),
       allowCreate: allowCreateRaw === "true",
+      ...(ens !== undefined ? { ens } : {}),
     },
     outFile,
   };

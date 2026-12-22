@@ -111,7 +111,8 @@ class ComposeSteps(Record):
         chosen = self.ens_choice()
         if chosen is None:
             require("prepare" not in self.done or "ens" not in self.done, "inputs_changed_after_prepare")
-            self.done.pop("ens", None)
+            if self.done.pop("ens", None):
+                self.write(self.root / "steps.json", json.dumps(self.done))
             return
         if "prepare" in self.done:
             require(self.done.get("ens", {}).get("chosen") == chosen, "inputs_changed_after_prepare")

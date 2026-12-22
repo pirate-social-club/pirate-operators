@@ -10,7 +10,7 @@
 // tests prove the page. The host key and its signature are real.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -99,6 +99,12 @@ test("one page is packed and signed for the chosen name, and a later run finds i
   await rm(made.admissionFile);
   assert.deepEqual(await prepareHostEns(f.request, free), made);
   assert.equal(await f.packed(), 3);
+  // A signed page that is lost or changed is refused, never replaced unseen.
+  await writeFile(signed!.carFile, "another archive");
+  await assert.rejects(prepareHostEns(f.request, free), /ens_mirror_car_digest_mismatch/);
+  await rm(signed!.carFile);
+  await assert.rejects(prepareHostEns(f.request, free), { code: "ENOENT" });
+  assert.equal(await f.packed(), 3);
 });
 
 test("nothing is packed or signed without a clear answer, for another key, or from a changed release", async t => {
@@ -122,6 +128,14 @@ test("nothing is packed or signed without a clear answer, for another key, or fr
     assert.equal(await f.packed(), 0);
     await writeFile(path, before);
   }
+  const packer = f.at("release/listener/pack-listener.mjs");
+  await rename(packer, f.at("moved.mjs"));
+  await symlink(f.at("moved.mjs"), packer);
+  await assert.rejects(prepareHostEns(f.request, free), /host_setup_ens_page_changed/, "a link to the same bytes");
+  await rm(packer);
+  await rename(f.at("moved.mjs"), packer);
+  await assert.rejects(prepareHostEns({ ...f.request, release: f.at("other") }, free), /host_setup_ens_page_changed/);
+  assert.equal(await f.packed(), 0);
   // The named key is kept, and no other key can be created.
   const kept = await prepareHostEns({ ...f.request, ensKey: { label: "my-listener", ipns } }, points({ kind: "ipns", ipns }));
   assert(kept.state === "ready" && kept.content === "ipns");
@@ -156,6 +170,7 @@ except m.Stop as stop: print(json.dumps({**stop.report, "asked": len(asked)}))
   assert.equal((await step({ ensName }, { ens }, ready)).asked, 1);
   assert.equal((await step({ ensName: "other-test.eth" }, { ens }, ready)).name, "other-test.eth");
   assert.deepEqual(await step({}, { ens }, {}), { ens: null, file: null, asked: 0, name: null });
+  assert(!("ens" in JSON.parse(await readFile(join(base, "a-community-example/steps.json"), "utf8"))), "the removal is saved at once");
   // The reviewer has the files now, so nothing is read or changed any more.
   assert.deepEqual(await step({ ensName }, { ens, prepare }, {}), { ens, file: "/k/admission.json", asked: 0, name: null });
   for (const [chosen, done] of [[{ ensName: "other-test.eth" }, { ens, prepare }], [{}, { ens, prepare }], [{ ensName }, { prepare }]] as const)

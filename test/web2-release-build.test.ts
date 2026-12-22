@@ -193,6 +193,8 @@ async function createSyntheticReleaseBuildFixture() {
     addSymlinkInSecondBuild?: boolean;
     tamperSecondInventorySha?: boolean;
     normalizedInputDriftOnly?: boolean;
+    /** The built .eth page, and whether its recorded digest is wrong. */
+    listener?: "carried" | "changed";
   }) => {
     let calls = 0;
     const seenCalls: Array<{
@@ -275,6 +277,9 @@ async function createSyntheticReleaseBuildFixture() {
           content: Buffer.from("<!doctype html>\n"),
           mode: 0o444,
         },
+        ...(overrides?.listener
+          ? [{ rel: "listener/inventory.json", content: Buffer.from("{}\n"), mode: 0o444 }]
+          : []),
         {
           rel: "workerd",
           content: WORKERD_CONTENT,
@@ -353,6 +358,17 @@ async function createSyntheticReleaseBuildFixture() {
             sha256: files["wizard/index.html"]!,
           },
         ],
+        ...(overrides?.listener
+          ? {
+              listenerFiles: [
+                {
+                  source: join(prefix, "listener/inventory.json"),
+                  path: "inventory.json",
+                  sha256: overrides.listener === "changed" ? "0".repeat(64) : files["listener/inventory.json"]!,
+                },
+              ],
+            }
+          : {}),
         nativeModules: [],
         node: {
           path: join(prefix, "bin/node"),
@@ -776,6 +792,17 @@ describe("Offline paired Web2 release build comparator and OCI recipe runner", (
         }),
       /web2_release_build_paired_drift/,
     );
+
+    // The .eth page is optional. A carried one must have its recorded bytes.
+    for (const listener of ["carried", "changed"] as const) {
+      const fxPage = await createSyntheticReleaseBuildFixture();
+      t.after(() => fxPage.cleanup());
+      const built = buildAndVerifyWeb2Release(fxPage.configFile, {
+        builder: fxPage.makeSyntheticBuilder({ listener }).builder,
+      });
+      if (listener === "carried") await built;
+      else await assert.rejects(() => built, /web2_release_build_inventory_disk_mismatch/);
+    }
 
     // 3. Wrong release-tree mode (source/backend.ts 0444 instead of 0400).
     const fx2 = await createSyntheticReleaseBuildFixture();

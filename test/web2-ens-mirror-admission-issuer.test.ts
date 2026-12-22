@@ -45,6 +45,7 @@ import {
 } from "../deploy/linux/web2-ens-mirror.ts";
 import {
   issueWeb2EnsMirrorAdmission,
+  parseWeb2EnsMirrorAdmissionIssuerArgs,
   runWeb2EnsMirrorAdmissionIssuerCli,
 } from "../deploy/linux/web2-ens-mirror-admission-issuer.ts";
 import { initWeb2HostIssuer } from "../deploy/linux/web2-host-issuer.ts";
@@ -385,6 +386,11 @@ test("issues signed admission, opens production ENS mirror, renews, and derives 
   );
   assert.equal(cliOutcome.ok, true);
   assert.equal(JSON.parse(cliStdout).outFile, cliOutFile);
+  // The name is optional, and only one that is given is signed.
+  assert(!("ens" in JSON.parse(await readFile(cliOutFile, "utf8")).body.ensConfig));
+  const named = parseWeb2EnsMirrorAdmissionIssuerArgs(["--issuer-dir", "/i", "--installation-id", INSTALLATION_ID, "--canonical-origin", CANONICAL_ORIGIN,
+    "--receipt", "/r", "--car-file", "/c", "--rpc-url", RPC_URL, "--key-label", KEY_LABEL, "--allow-create", "true", "--ens", "community-test.eth", "--out", "/o"]);
+  assert.deepEqual(named.ensConfig, { rpcUrl: RPC_URL, keyLabel: KEY_LABEL, allowCreate: true, ens: "community-test.eth" });
 
   // Round-trip through openProductionWeb2EnsMirror (select, publish, renew).
   let nowSeconds = 1_750_000_000;
