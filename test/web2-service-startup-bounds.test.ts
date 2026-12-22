@@ -88,7 +88,7 @@ import {
   type Web2InstallationReadbackProof,
 } from "../packages/community/web2-installation-readback.ts";
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
-import { availablePort } from "./fixtures/linux-web2-installation.ts";
+import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { web2Controller, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
 const execute = promisify(execFile);
@@ -657,12 +657,9 @@ async function createServiceHarness(t: TestContext, shared?: { hnsHostname: stri
     await mkdir(dir, { recursive: true, mode: 0o700 });
   }
 
-  const upstreamPort = await availablePort();
-  const publicHttpsPort = await availablePort();
-  const publicHttpPort = await availablePort();
-  const frontPort = await availablePort();
-  let innerPort = await availablePort();
-  while (innerPort === frontPort) innerPort = await availablePort();
+  // Drawn together, so no two are the same: the ingress refuses equal ports.
+  const [upstreamPort, publicHttpsPort, publicHttpPort, frontPort, innerPort] =
+    (await availablePorts(5)) as [number, number, number, number, number];
   const origin = `https://${shared ? "community.test" : "127.0.0.1"}:${publicHttpsPort}`;
 
   const cert = await createSelfSignedCert(sandbox, "tls");
