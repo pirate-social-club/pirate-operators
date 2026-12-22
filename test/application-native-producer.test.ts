@@ -11,6 +11,7 @@ import {MEDIA_VERSION,type MediaRecord} from "../packages/community-media/contra
 import {accountSession} from "../packages/community/accounts.ts";
 import {nativeLearningFences} from "../packages/community/native-business-fences.ts";
 import {reserveOwnerSubmission} from "../packages/community/submissions.ts";
+import {cleanupUnfinishedUploads} from "../services/unfinished-upload-cleanup.ts";
 import {validateOwnerAuthorization} from "../packages/community/owner-authorization.ts";
 import {UNREGISTERED_OWNER_POLICY_VERSION} from "../packages/community/owner-policy.ts";
 
@@ -73,6 +74,27 @@ test("owner media upload readback joins real reservation, checksum-validated R2 
   assert.equal(proof.requestId,upload.requestId);assert.equal(proof.outcome,"uploaded");
   const retained=await f.db.prepare("SELECT request_id,proof_json FROM native_business_bindings WHERE kind='submission'").first<{request_id:string;proof_json:string}>();
   assert.equal(retained?.request_id,upload.requestId);assert.equal(JSON.parse(retained!.proof_json).requestHash,upload.row.request_hash);
+ }finally{await f.dispose();}
+});
+test("cleanup of an old unfinished upload also removes its native binding",async()=>{
+ const f=await nativeProducerFixture(true,true);try{
+  const upload=await ownerUpload(f),id=upload.row.submission_id,community=f.profile.infrastructure.configuration.communityId;
+  const bindings=async()=>(await f.db.prepare("SELECT record_id FROM native_business_bindings WHERE kind='submission'").all()).results.length;
+  assert.equal((await f.call("/api/uploads/"+id+"/audio",{method:"PUT",headers:{Cookie:upload.login.cookie,Origin:f.profile.settings.origin,
+    "X-CSRF-Token":upload.session.csrf_token,"Content-Type":"audio/mpeg"},body:upload.bytes})).status,200);
+  await f.db.prepare("INSERT INTO media_stems(submission_id,slot,sha256,byte_length,state,created_at) VALUES(?,'vocals',?,1,'reserved',?)").bind(id,hashText("stem"),Date.now()).run();
+  assert.equal(await bindings(),1);
+  const later=Date.now()+8*24*60*60*1000;
+  assert.deepEqual(await cleanupUnfinishedUploads(f.db,f.env.MEDIA,community,()=>later),{removed:1,files:1});
+  assert.equal(await bindings(),0);
+  assert.equal((await f.db.prepare("SELECT submission_id FROM media_submissions").all()).results.length,0);
+  assert.equal((await f.db.prepare("SELECT submission_id FROM media_stems").all()).results.length,0);
+  // The posting form relies on both: this exact answer, and one new upload for the same request.
+  const gone=await f.call("/api/uploads/"+id,{headers:{Cookie:upload.login.cookie}});
+  assert.equal(gone.status,404);assert.equal(object(await gone.json()).error,"submission_not_found");
+  const again=await ownerUpload(f);assert.notEqual(again.row.submission_id,id);assert.equal(again.requestId,upload.requestId);
+  assert.equal((await ownerUpload(f)).row.submission_id,again.row.submission_id);
+  assert.equal(await bindings(),1);
  }finally{await f.dispose();}
 });
 test("authenticated media readback refuses another account's real reservation without accepting a body identity",async()=>{
