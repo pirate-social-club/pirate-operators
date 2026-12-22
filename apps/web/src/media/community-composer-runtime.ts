@@ -190,6 +190,36 @@ export function createCommunityComposerRuntime(
         throw new Error(fault() ?? "Safe release storage is unavailable.");
       return controller;
     };
+    /** Something is filled in. */
+    const drafting = () => {
+      const value = song();
+      return Boolean(
+        value.primaryAudioUpload || value.instrumentalAudioUpload ||
+          value.vocalAudioUpload || value.coverUpload || value.title?.trim() ||
+          lyrics().trim(),
+      );
+    };
+    // Leaving the page loses what is not saved in the browser yet, and ends an
+    // upload. The browser's own warning is shown only then.
+    createEffect(
+      () => {
+        const saved = record();
+        if (fault()) return false;
+        if (uploading()) return true;
+        if (!saved) return drafting();
+        // A new cover on a saved song is kept only once Post runs.
+        return !saved.jobId && (song().coverUpload ?? null) !== (saved.cover?.file ?? null);
+      },
+      (unsaved) => {
+        if (!unsaved || typeof window === "undefined") return;
+        const warn = (event: BeforeUnloadEvent) => {
+          event.preventDefault();
+          event.returnValue = "";
+        };
+        window.addEventListener("beforeunload", warn);
+        return () => window.removeEventListener("beforeunload", warn);
+      },
+    );
     const items = (): readonly SongSubmissionItem[] =>
       active()
         ? observer
@@ -381,6 +411,7 @@ export function createCommunityComposerRuntime(
       uploading,
       uploadProgress,
       error,
+      drafting,
       selectedId,
       draftVersion,
       observer,

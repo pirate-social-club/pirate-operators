@@ -247,7 +247,11 @@ export async function until(check: () => unknown, what = "condition") {
 }
 
 /** One browser tab showing the composer. */
-export function tab(server: ReturnType<typeof service>, store: ReturnType<typeof browser>) {
+export function tab(
+  server: ReturnType<typeof service>,
+  store: ReturnType<typeof browser>,
+  options: { video?: boolean } = {},
+) {
   const host = document.createElement("div");
   document.body.append(host);
   const [context, setContext] = createSignal(hostContext(), { ownedWrite: true });
@@ -260,7 +264,15 @@ export function tab(server: ReturnType<typeof service>, store: ReturnType<typeof
       platform: store.platform,
       observeIntervalMs: 60_000,
     });
-    return <CommunityComposerHost scope={scope} open={open()} onOpenChange={setOpen} />;
+    return (
+      <CommunityComposerHost
+        scope={scope}
+        open={open()}
+        onOpenChange={setOpen}
+        // Only the New post picker asks whether video can be posted here.
+        video={options.video ? ({} as never) : undefined}
+      />
+    );
   }, host);
   const buttons = () => [...host.querySelectorAll("button")];
   const button = (name: string) =>
@@ -309,6 +321,13 @@ export function tab(server: ReturnType<typeof service>, store: ReturnType<typeof
     alert: () => host.querySelector('[role="alert"]')?.textContent ?? "",
     signIn(csrf: string) {
       setContext(hostContext(csrf));
+      flush();
+    },
+    /** Leave the composer and come back to it in the same page. */
+    async reopen() {
+      self.press("Close composer");
+      await until(() => !button("Close composer"), "the composer to close");
+      setOpen(true);
       flush();
     },
     close: dispose,

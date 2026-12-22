@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
 import {
   CommunityPostComposer,
   type SongComposerPort,
@@ -279,17 +279,26 @@ function CommunityHostView(
     },
     composer,
     chooseFile: (file) => {
+      chose = true;
       if (r.record()) {
         r.setError(
           "Continue the saved release before choosing another recording.",
         );
         return;
       }
-      const title = file.name.replace(/\.mp3$/i, "");
+      // Choosing the recording again keeps everything else already filled in.
+      const before = r.song(),
+        kept = before.title?.trim(),
+        title = kept ? before.title! : file.name.replace(/\.mp3$/i, "");
       r.setSong({
+        ...before,
         primaryAudioUpload: file,
         primaryAudioLabel: file.name,
         title,
+        // A cover that came out of the old recording goes with it.
+        ...(before.coverSource === "embedded"
+          ? { coverUpload: null, coverLabel: undefined, coverSource: undefined }
+          : {}),
       });
       // Then what the recording says about itself, unless the author already
       // said otherwise.
@@ -304,7 +313,7 @@ function CommunityHostView(
             return;
           r.setSong({
             ...song,
-            title: song.title === title ? tags.title : song.title,
+            title: !kept && song.title === title ? tags.title : song.title,
             ...(song.coverSource === "upload"
               ? {}
               : {
@@ -380,6 +389,20 @@ function CommunityHostView(
         !r.record()?.pending &&
         capability().allowed,
     );
+  // A draft comes back on the song form, not on the New post picker. Choosing a
+  // recording here must not remount the form, so only a copy restored from the
+  // browser moves the view afterwards.
+  let chose = false;
+  const [onSong, setOnSong] = createSignal(
+    untrack(() => !!r.record() || !!r.selectedId() || r.drafting()),
+    { ownedWrite: true },
+  );
+  createEffect(
+    () => !!r.record() || !!r.selectedId(),
+    (restored) => {
+      if (restored && !chose) setOnSong(true);
+    },
+  );
   const client = mediaClient(() => {
     owner.assert();
     return owner.current.session.csrf;
@@ -426,7 +449,7 @@ function CommunityHostView(
         initialMode={
           video && props.initialVideo
             ? "video"
-            : video && !r.selectedId() && !r.record()
+            : video && !onSong() && !r.draftVersion()
               ? "text"
               : "song"
         }

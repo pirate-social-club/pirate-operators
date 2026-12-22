@@ -3,7 +3,7 @@
 // or a publish from a form whose saved copy another tab has finished with.
 
 import { afterEach, describe, expect, test } from "vitest";
-import { browser, service, tab, until } from "./support/song-post.tsx";
+import { browser, mp3, service, tab, until } from "./support/song-post.tsx";
 
 const tabs: ReturnType<typeof tab>[] = [];
 afterEach(() => {
@@ -269,5 +269,64 @@ describe("one Post", () => {
     release();
     await until(() => page.posted(), "the posted song");
     expect(server.publishes()).toBe(1);
+  });
+});
+
+/** Would the browser warn before this page is left? */
+function warns() {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+describe("a draft", () => {
+  test("keeps the cover, title, parts and lyrics when the recording is chosen again", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill("Kept title");
+    page.press("Remove audio");
+    page.choose("Upload audio", mp3("second-take"));
+    await until(() => page.text().includes("second-take.mp3"), "the second recording");
+    expect(page.title()).toBe("Kept title");
+    expect(page.text()).toContain("instrumental.mp3");
+    expect(page.text()).toContain("vocals.mp3");
+    expect(page.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("Fixture lyrics");
+    expect(server.writes()).toBe(0);
+  });
+
+  test("comes back on the song form after the composer is closed", async () => {
+    const server = service(), store = browser();
+    const page = tab(server, store, { video: true });
+    tabs.push(page);
+    const chooser = () => page.host.querySelector<HTMLInputElement>('input[aria-label="Choose a song file"]');
+    await until(chooser, "the New post picker");
+    const picker = chooser()!;
+    Object.defineProperty(picker, "files", { configurable: true, value: [mp3("from-picker")] });
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+    await until(() => page.title() === "from-picker", "the song form");
+    page.type("song-track-title", "Still here");
+    await page.reopen();
+    await until(() => page.title() === "Still here", "the same draft");
+    expect(page.text()).toContain("from-picker.mp3");
+  });
+
+  test("warns before the page is left only while something would be lost", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await until(() => page.button("Post"), "the form");
+    expect(warns()).toBe(false);
+    await page.fill();
+    expect(warns()).toBe(true);
+    const release = server.hold("audio");
+    await page.tap("Post");
+    await until(() => server.sent("audio") === 1, "the file");
+    expect(warns()).toBe(true);
+    await page.tap("Stop");
+    release();
+    // Saved in the browser now: leaving loses nothing.
+    await until(() => !warns(), "no warning for a saved song");
+    await page.tap("Post");
+    await until(() => page.posted(), "the posted song");
+    expect(warns()).toBe(false);
   });
 });
