@@ -874,3 +874,143 @@ test("an error leaves no focusable playback toggle behind the notice", async () 
   expect(host.querySelector('[role="alert"]')).toBeTruthy();
   expect(host.querySelector('button:not(:disabled)')).toBeNull();
 });
+
+test("tapping Play on a paused For You video invokes video.play() synchronously inside the click", async () => {
+  const { host, video, play } = await controlledPlayer(true);
+  const state: MediaState = { paused: true };
+  installPausedGetter(video, state);
+  play.mockImplementation(() => {
+    state.paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(play).toHaveBeenCalledTimes(1);
+
+  // Pause the video.
+  surfaceButton(host).click();
+  await settle();
+  expect(state.paused).toBe(true);
+  expect(surfaceButton(host).getAttribute("aria-label")).toBe("Play video");
+
+  // Click Play: play() must fire synchronously before flush() or microtasks.
+  play.mockClear();
+  surfaceButton(host).click();
+  expect(play).toHaveBeenCalledTimes(1);
+});
+
+test("swiping to the next For You video when unmuted autoplay is refused falls back to muted playback and shows muted", async () => {
+  const item1 = makeItem(1);
+  const item2 = makeItem(2);
+  const stateByEl = new WeakMap<HTMLMediaElement, MediaState>();
+  const stateOf = (el: HTMLMediaElement) => {
+    let state = stateByEl.get(el);
+    if (!state) {
+      state = { paused: true };
+      stateByEl.set(el, state);
+    }
+    return state;
+  };
+  const playCalls: Array<{ src: string; muted: boolean }> = [];
+
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    stateOf(this).paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    const src = this.getAttribute("src") ?? "";
+    playCalls.push({ src, muted: this.muted });
+    if (src === item2.playbackUrl && !this.muted) {
+      return Promise.reject(
+        new DOMException("Unmuted autoplay blocked", "NotAllowedError"),
+      );
+    }
+    stateOf(this).paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    stateOf(this).paused = true;
+  });
+
+  const { host } = mountFeed({
+    feed: async () => ({
+      version: MEDIA_VERSION,
+      items: [item1, item2],
+      cursor: null,
+    }),
+  });
+  await settle();
+
+  const video1 = host.querySelector<HTMLVideoElement>(
+    `[data-media-post="${item1.id}"] video`,
+  )!;
+  const video2 = host.querySelector<HTMLVideoElement>(
+    `[data-media-post="${item2.id}"] video`,
+  )!;
+  installPausedGetter(video1, stateOf(video1));
+  installPausedGetter(video2, stateOf(video2));
+  video1.dispatchEvent(new Event("loadedmetadata"));
+  video2.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+
+  // Unmute video 1 via the phone More sheet.
+  const more = host.querySelector<HTMLButtonElement>(
+    `[data-media-post="${item1.id}"] [data-media-more="phone"] button`,
+  )!;
+  expect(more).not.toBeNull();
+  more.click();
+  await settle();
+  const unmuteBtn = [
+    ...document.querySelectorAll<HTMLElement>('[data-media-more-row="mute"]'),
+  ].find((el) => el.textContent?.trim() === "Unmute")!;
+  expect(unmuteBtn).toBeDefined();
+  unmuteBtn.click();
+  await settle();
+  expect(video1.muted).toBe(false);
+
+  // Swipe to item 2: unmuted play is refused, so it falls back to muted and keeps playing.
+  const region = host.querySelector<HTMLElement>(
+    '[role="region"][aria-label="Videos"]',
+  )!;
+  Object.defineProperty(region, "scrollTo", {
+    configurable: true,
+    value: () => {},
+  });
+  playCalls.length = 0;
+  region.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+  );
+  flush();
+  await settle();
+
+  expect(playCalls).toEqual([
+    { src: item2.playbackUrl, muted: false },
+    { src: item2.playbackUrl, muted: true },
+  ]);
+  expect(video2.muted).toBe(true);
+  expect(stateOf(video2).paused).toBe(false);
+  const btn2 = host.querySelector<HTMLButtonElement>(
+    `[data-media-post="${item2.id}"] button[aria-label="Pause video"]`,
+  );
+  expect(btn2).not.toBeNull();
+
+  // More control on item 2 must also reflect muted state ("Unmute" offered).
+  const more2 = host.querySelector<HTMLButtonElement>(
+    `[data-media-post="${item2.id}"] [data-media-more="phone"] button`,
+  )!;
+  more2.click();
+  await settle();
+  const unmuteBtn2 = [
+    ...document.querySelectorAll<HTMLElement>('[data-media-more-row="mute"]'),
+  ].find((el) => el.textContent?.trim() === "Unmute");
+  expect(unmuteBtn2).toBeDefined();
+});

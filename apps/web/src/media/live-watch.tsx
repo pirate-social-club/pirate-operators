@@ -480,7 +480,9 @@ export function LiveWatchPage(props: {
               <Button
                 class="rounded-full bg-black/60 text-white hover:bg-black/80"
                 onClick={() => {
-                  setMuted(!muted());
+                  const nextMuted = !muted();
+                  if (video) video.muted = nextMuted;
+                  setMuted(nextMuted);
                   void video?.play().catch(() => undefined);
                 }}
                 type="button"

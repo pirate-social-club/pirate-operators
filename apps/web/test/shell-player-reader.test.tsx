@@ -244,3 +244,13 @@ test("switching back to a cached public track loads the source in the new audio 
   expect(reader).toHaveBeenCalledTimes(2);
   expect(play).toHaveBeenCalledTimes(3);
 });
+
+test("first Play on an uncached card primes audio.load() synchronously before awaiting the grant", async () => {
+  const { host, load, click, state } = mount();
+  await vi.waitFor(() => expect(host.querySelector("audio")).not.toBeNull());
+  load.mockClear();
+
+  click("Play Fixture same post");
+  expect(load).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(state().dataset.aCalls).toBe("1"));
+});

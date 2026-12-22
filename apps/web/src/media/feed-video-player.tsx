@@ -1,6 +1,6 @@
 // URL-only feed surface adapted from @pirate/web-solid-ui c7cb8783,
 // patterns/engagement/vertical-feed/video-player.tsx.
-import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createSignal, flush, onCleanup, Show, untrack } from "solid-js";
 import { IconPlay, Spinner, cn } from "../design-system.ts";
 
 interface Props {
@@ -10,6 +10,7 @@ interface Props {
   readonly priorityLoad: boolean;
   readonly onTogglePlay: () => void;
   readonly onPlayFailed?: () => void;
+  readonly onMutedFallback?: () => void;
 }
 
 const retryDelays = [100, 250];
@@ -21,6 +22,7 @@ export function FeedVideoPlayer(props: Props) {
   let generation = 0;
   let pending = false;
   let ready = false; // DOM events can run before the loading signal has flushed.
+  let inUserGesture = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   // Rejections from a prior source, user pause or swipe must never start
@@ -38,18 +40,40 @@ export function FeedVideoPlayer(props: Props) {
     if (!video || !video.paused || pending || timer !== undefined) return;
     if (!untrack(() => props.isPlaying) || !ready) return;
     const current = generation;
-    video.muted = untrack(() => props.isMuted);
+    const fromGesture = inUserGesture;
+    const wantedMuted = untrack(() => props.isMuted);
+    video.muted = wantedMuted;
     pending = true;
     try {
       await video.play();
     } catch (error) {
       if (current !== generation || !props.isPlaying || !video.paused) return;
-      if (typeof error === "object" && error !== null && "name" in error &&
-          error.name === "AbortError" && attempt < retryDelays.length) {
+      const errorName =
+        typeof error === "object" && error !== null && "name" in error
+          ? String(error.name)
+          : "";
+      if (errorName === "AbortError" && attempt < retryDelays.length) {
         timer = setTimeout(() => {
           timer = undefined;
           if (current === generation && props.isPlaying) void play(attempt + 1);
         }, retryDelays[attempt]);
+      } else if (
+        errorName === "NotAllowedError" &&
+        !wantedMuted &&
+        !fromGesture &&
+        props.onMutedFallback
+      ) {
+        video.muted = true;
+        try {
+          await video.play();
+          if (current === generation && props.isPlaying) {
+            props.onMutedFallback();
+          }
+        } catch {
+          if (current === generation && props.isPlaying && video.paused) {
+            props.onPlayFailed?.();
+          }
+        }
       } else {
         props.onPlayFailed?.();
       }
@@ -100,9 +124,15 @@ export function FeedVideoPlayer(props: Props) {
         onClick={event => {
           event.stopPropagation();
           const wasPlaying = props.isPlaying;
-          props.onTogglePlay();
-          if (wasPlaying) cancel();
-          else void play(); // Keep play within the browser's user gesture.
+          inUserGesture = true;
+          try {
+            props.onTogglePlay();
+            flush();
+            if (wasPlaying) cancel();
+            else void play(); // Keep play within the browser's user gesture.
+          } finally {
+            inUserGesture = false;
+          }
         }}
       >
         <Show when={!props.isPlaying}>

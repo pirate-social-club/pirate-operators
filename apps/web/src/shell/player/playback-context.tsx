@@ -221,7 +221,7 @@ export function createTrackSession(
       );
     });
   };
-  const renew = async (): Promise<void> => {
+  const renew = async (fromGesture = false): Promise<void> => {
     if (busy() || disposed) return;
     clearTimer();
     ++playAttempt;
@@ -250,6 +250,7 @@ export function createTrackSession(
     const previousSource = audio.currentSrc || audio.src;
     shouldResume = true;
     audio.pause();
+    if (fromGesture && !previousSource) audio.load();
     setWaiting(true);
     try {
       const response = await options.reader(options.postId);
@@ -397,7 +398,7 @@ export function createTrackSession(
       (current.renew_after !== undefined && current.renew_after <= now()) ||
       (issue() && issue() !== "blocked")
     ) {
-      void renew();
+      void renew(true);
       return;
     }
     setIssue(undefined);

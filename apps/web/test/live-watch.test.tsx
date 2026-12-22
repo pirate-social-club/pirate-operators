@@ -534,3 +534,22 @@ test("without ?lang=ar, Live watch ignores navigator.languages and saved prefere
     history.replaceState(null, "", originalUrl);
   }
 });
+
+test("tapping Unmute sets video.muted to false on the element before calling play()", async () => {
+  const ui = await watch();
+  const video = ui.video()!;
+  expect(video.muted).toBe(true);
+  const mutedAtPlay: boolean[] = [];
+  ui.play.mockImplementation(function (this: HTMLMediaElement) {
+    mutedAtPlay.push(this.muted);
+    return Promise.resolve();
+  });
+
+  const unmute = [...ui.host.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "Unmute",
+  )!;
+  expect(unmute).toBeTruthy();
+  unmute.click();
+  expect(mutedAtPlay).toEqual([false]);
+  expect(video.muted).toBe(false);
+});

@@ -163,6 +163,7 @@ function FeedVideo(props: {
               setPaused(playing());
             }}
             onPlayFailed={() => setPaused(true)}
+            onMutedFallback={() => props.context.reportMuteToggle(true)}
           />
           {/* What is written over a video stays readable on a bright one. */}
           <div
