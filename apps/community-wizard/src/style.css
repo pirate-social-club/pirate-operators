@@ -215,7 +215,7 @@ h3 {
   font-size: 13px;
   margin: -4px 0 20px;
 }
-.grid {
+.form-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 20px;
@@ -489,7 +489,7 @@ footer span {
   .navigation h1 {
     font-size: 36px;
   }
-  .grid {
+  .form-grid {
     grid-template-columns: 1fr;
     gap: 0;
   }
