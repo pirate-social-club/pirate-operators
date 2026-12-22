@@ -1165,6 +1165,7 @@ export async function createWeb2Installation(
     return probe;
   }
   const service: Web2InstalledService = {
+    handshakeRedirectServed: () => edge?.servesRedirect(),
     checkRegisteredApproval: (selection, commitment, verificationScope) =>
       exclusive(async () => {
         const { body, selectedBody } = await load(structuredClone(selection));
