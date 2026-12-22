@@ -307,6 +307,8 @@ function CommunityHostView(
       return capability();
     },
     composer,
+    hasSong: () =>
+      !!r.record() || r.drafting() || r.items().some((item) => item.submissionId === r.selectedId()),
     chooseFile: (file) => {
       chose = true;
       if (r.record()) {
@@ -399,12 +401,14 @@ function CommunityHostView(
     }
     if (current) props.onOpenChange(open);
   };
-  // Start again and Post another stay on the form they were pressed on; opening
-  // the composer afresh goes back to New post when nothing is filled in.
+  // Start again and Post another stay on the form they were pressed on, and a
+  // song's Status button opens that song.
   const openedAt = untrack(() => r.draftVersion());
-  // A draft comes back on the song form, not on the New post picker. Choosing a
-  // recording here must not remount the form, so only a copy restored from the
-  // browser moves the view afterwards.
+  const asked = r.takeStatusRequest();
+  // Otherwise a live host always starts at New post, where Song returns to a
+  // draft. Anyone else finds a draft on the song form. Choosing a recording
+  // here must not remount that form, so only a copy restored from the browser
+  // moves the view afterwards.
   let chose = false;
   const [onSong, setOnSong] = createSignal(
     untrack(() => !!r.record() || !!r.selectedId() || r.drafting()),
@@ -447,10 +451,11 @@ function CommunityHostView(
       initialMode={
         video && props.initialVideo
           ? "video"
-          // A live host picks what to post before any form.
-          : (video || (props.onLive && liveHost())) && !onSong() && r.draftVersion() === openedAt
-            ? "text"
-            : "song"
+          : asked || r.draftVersion() !== openedAt
+            ? "song"
+            : (props.onLive && liveHost()) || (video && !onSong())
+              ? "text"
+              : "song"
       }
       initialVideo={props.initialVideo}
       isCurrent={lease.active}

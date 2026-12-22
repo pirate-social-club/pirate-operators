@@ -393,11 +393,19 @@ export function createCommunityComposerRuntime(
       owner.assert();
       observer.dismiss(id); /* memory observation only, never storage.remove */
     };
+    /** A song's Status button asked for it; the next view takes the request. */
+    let asked = false;
     const openStatus = (id: string) => {
       if (!active() || !items().some((item) => item.submissionId === id))
         return false;
+      asked = true;
       setSelectedId(id);
       return true;
+    };
+    const takeStatusRequest = () => {
+      const value = asked;
+      asked = false;
+      return value;
     };
     const dispose = () => {
       if (disposed) return;
@@ -548,6 +556,7 @@ export function createCommunityComposerRuntime(
       retry,
       dismiss,
       openStatus,
+      takeStatusRequest,
       invalidate,
       dispose,
       get viewOpen() {

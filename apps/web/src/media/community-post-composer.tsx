@@ -48,6 +48,8 @@ export interface SongComposerPort {
   /** How to clear a finished song's saved copy, when that is possible. */
   readonly startAgain?: (submissionId: string) => (() => void) | undefined;
   readonly chooseFile: (file: File) => void;
+  /** A song is already begun or sent, so Song returns to it. */
+  readonly hasSong?: () => boolean;
   readonly unresolved: () => boolean;
   /** Owned backend-specific composition; defaults to the preserved reference. */
   readonly render?: (events: {
@@ -197,16 +199,20 @@ function ComposerSession(props: CommunityPostComposerProps) {
   const textAllowed = () => props.text?.capability.allowed === true;
   const songOrVideo = () =>
     props.song?.capability.allowed === true || Boolean(props.video);
+  // A live host's New post stays up even when a restored song turns out to be
+  // sent already; Song is how they get to it.
   const postedSong = () =>
-    props.song?.owner
-      .items()
-      .find(
-        (item) =>
-          item.submissionId ===
-            (submittedSongId() ?? props.initialSongSubmissionId) &&
-          item.accountId === props.accountId &&
-          item.communityId === props.community.id,
-      );
+    mode() === "text" && props.onLive
+      ? undefined
+      : props.song?.owner
+          .items()
+          .find(
+            (item) =>
+              item.submissionId ===
+                (submittedSongId() ?? props.initialSongSubmissionId) &&
+              item.accountId === props.accountId &&
+              item.communityId === props.community.id,
+          );
   return (
     <Show
       when={postedSong()}
@@ -239,6 +245,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
                         }
                       : undefined
                   }
+                  onResumeSong={props.song?.hasSong?.() ? () => setMode("song") : undefined}
                   onVideo={props.video ? () => setMode("video") : undefined}
                 />
               }

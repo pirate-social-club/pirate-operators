@@ -30,14 +30,19 @@ export async function until(check: () => unknown, what = "condition") {
 export function tab(
   server: ReturnType<typeof service>,
   store: ReturnType<typeof browser>,
-  options: { video?: boolean } = {},
+  options: { video?: boolean; liveHost?: boolean } = {},
 ) {
   const host = document.createElement("div");
   document.body.append(host);
-  const [context, setContext] = createSignal(hostContext(), { ownedWrite: true });
+  const contextFor = (csrf?: string) => {
+    const value = hostContext(csrf);
+    return options.liveHost ? { ...value, session: { ...value.session, liveHost: true } } : value;
+  };
+  const [context, setContext] = createSignal(contextFor(), { ownedWrite: true });
   const [open, setOpen] = createSignal(true, { ownedWrite: true });
+  let scope!: ReturnType<typeof createCommunityComposerScope>;
   const dispose = render(() => {
-    const scope = createCommunityComposerScope({
+    scope = createCommunityComposerScope({
       current: context,
       refreshFeed: async () => {},
       transport: server.transport,
@@ -51,6 +56,7 @@ export function tab(
         onOpenChange={setOpen}
         // Only the New post picker asks whether video can be posted here.
         video={options.video ? ({} as never) : undefined}
+        onLive={options.liveHost ? () => {} : undefined}
       />
     );
   }, host);
@@ -69,6 +75,11 @@ export function tab(
     field.value = value;
     field.dispatchEvent(new Event("input", { bubbles: true }));
     flush();
+  };
+  /** The composer's close, whichever screen it is showing. */
+  const leave = async () => {
+    self.press(button("Close composer") ? "Close composer" : "Close song status");
+    await until(() => !button("Close composer") && !button("Close song status"), "the composer to close");
   };
   const self = {
     host,
@@ -100,13 +111,23 @@ export function tab(
     posted: () => host.querySelector("[data-posted-song]"),
     alert: () => host.querySelector('[role="alert"]')?.textContent ?? "",
     signIn(csrf: string) {
-      setContext(hostContext(csrf));
+      setContext(contextFor(csrf));
       flush();
     },
+    /** The New post picker is up, with no song form. */
+    newPost: () => !!host.querySelector("[data-text-post-panel]"),
+    /** A file picker stands behind Song only when there is nothing to return to. */
+    picksFile: () => !!input("Choose a song file"),
     /** Leave the composer and come back to it in the same page. */
     async reopen() {
-      self.press("Close composer");
-      await until(() => !button("Close composer"), "the composer to close");
+      await leave();
+      setOpen(true);
+      flush();
+    },
+    /** The feed's Status button for a sent song, then the composer it opens. */
+    async status(id: string) {
+      await leave();
+      scope.openStatus(id);
       setOpen(true);
       flush();
     },

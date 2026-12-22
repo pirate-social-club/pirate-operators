@@ -5,8 +5,9 @@
 //  3. The broadcast sits inside the composer, so a composer refusal stops it.
 //  4. A session check that fails for a passing reason signs the member out and
 //     stops the camera, or a real refusal does not.
+//  5. Going live and back loses the song the host had begun.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { browser } from "./support/song-post.tsx";
+import { browser, mp3 } from "./support/song-post.tsx";
 
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
 
@@ -149,4 +150,31 @@ test("someone who is not the live host is offered no Live", async () => {
   await until(() => host.querySelector("#song-track-title"));
   expect(button("Live")).toBeUndefined();
   expect(broadcast()).toBeNull();
+});
+
+test("back from the broadcast the host is on New post, and Song returns to the draft", async () => {
+  await open();
+  await until(() => button("Live"));
+  const field = <T extends Element>(selector: string) => host.querySelector<T>(selector);
+  const press = (label: string) => field<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click();
+  const picker = () => field<HTMLInputElement>('input[aria-label="Choose a song file"]');
+  Object.defineProperty(picker()!, "files", { configurable: true, value: [mp3("master")] });
+  picker()!.dispatchEvent(new Event("change", { bubbles: true }));
+  const title = await until(() => field<HTMLTextAreaElement>("#song-track-title"));
+  title.value = "Tonight";
+  title.dispatchEvent(new Event("input", { bubbles: true }));
+
+  // Out to the community and back to posting, then live and out again.
+  press("Close composer");
+  await until(() => !field("#song-track-title"));
+  location.hash = "#/publish";
+  (await until(() => button("Live"))).click();
+  await until(broadcast);
+  (await until(() => field<HTMLButtonElement>('button[aria-label="Close live setup"]'))).click();
+  await until(() => !broadcast() && button("Live"));
+  expect(text()).toContain("New post");
+  expect(picker()).toBeNull();
+
+  press("Post a song");
+  await until(() => field<HTMLTextAreaElement>("#song-track-title")?.value === "Tonight");
 });
