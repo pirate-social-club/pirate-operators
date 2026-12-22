@@ -158,3 +158,9 @@ test("a valid-looking refusal on 401/403 is masked before parsing, never retaine
     assert.deepEqual(h.auth, [status]);
   }
 });
+
+test("a request the browser could not make shows our words, never the browser's", async () => {
+  const h = harness(() => { throw new TypeError("Failed to fetch"); });
+  await h.controller.loadJoin();
+  assert.equal(h.controller.state().error, "Check the original request again.");
+});

@@ -10,6 +10,7 @@ import type { VideoCaptureSession } from "./capture.ts";
 import type { PendingVideo } from "./coordinator.ts";
 import type { GuideAudio } from "./video-composer-media.ts";
 import type { SongChoice, SongPlanState } from "./song-reference.ts";
+import { readableError } from "../../../../../../ui/readable-error.ts";
 
 export type CaptureIssue =
   | "camera_denied"
@@ -162,8 +163,7 @@ export interface ComposerOperations {
   readonly discardPrepared: () => void;
 }
 
-const message = (failure: unknown, fallback: string) =>
-  failure instanceof Error ? failure.message : fallback;
+const message = (failure: unknown, fallback: string) => readableError(failure, fallback);
 
 export function createVideoComposerMachine(
   operations: ComposerOperations,

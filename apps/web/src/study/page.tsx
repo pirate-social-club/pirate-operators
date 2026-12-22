@@ -22,6 +22,7 @@ import {
   ensureStudyEnrollment,
   type StudyEnrollmentView,
 } from "../live/study-enrollment.ts";
+import { readableError } from "../ui/readable-error.ts";
 
 export interface StudyPageProps {
   postId: string;
@@ -189,11 +190,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       );
     } catch (error) {
       if (!current() || generation !== revision) return;
-      setError(
-        error instanceof Error
-          ? error.message
-          : "This study session couldn't be loaded.",
-      );
+      setError(readableError(error, "This study session couldn't be loaded."));
     }
   }
   function observe(lesson: StudyLesson) {

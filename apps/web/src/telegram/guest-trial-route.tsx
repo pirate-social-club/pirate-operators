@@ -16,6 +16,7 @@ import {
   type TelegramTrialSong,
 } from "./guest-trial-contract.ts";
 import { createTelegramGuestTrialPreviewBoundary } from "./guest-trial-boundary.ts";
+import { readableError } from "../ui/readable-error.ts";
 
 type Language = "en" | "ar";
 
@@ -386,7 +387,7 @@ export function TelegramGuestTrialRoute(props: {
         setWebsite({
           ...current,
           kind: "failed",
-          error: failure instanceof Error ? failure.message : "The connection could not finish.",
+          error: readableError(failure, "The connection could not finish."),
         });
       });
   }

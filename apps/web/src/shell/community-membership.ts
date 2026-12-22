@@ -1,4 +1,5 @@
 import type { CommunityJoinView } from "../api-contract.ts";
+import { readableError } from "../ui/readable-error.ts";
 
 export interface MemberOwner {
   /** Local generation identity only. Never sent as ownership authority. */
@@ -145,7 +146,7 @@ export function createCommunityMembership(options: {
     ownerScope = value.ownerScope;
     joinRevision = value.revision;
   }
-  const message = (error: unknown) => error instanceof Error ? error.message : "Check the original request again.";
+  const message = (error: unknown) => readableError(error, "Check the original request again.");
   const stale = (error: unknown) => error instanceof MemberActionError &&
     (error.code === "stale" || error.code === "sign_in");
   async function readJoin(guard: () => MemberOwner) {

@@ -21,6 +21,7 @@ import {
   MobilePageHeader,
   Spinner,
 } from "../design-system.ts";
+import { readableError } from "../ui/readable-error.ts";
 
 export interface MediaUploadProps {
   client: MediaClient;
@@ -109,11 +110,7 @@ export function MediaUpload(props: MediaUploadProps) {
       await action();
     } catch (value) {
       if (!disposed)
-        setError(
-          value instanceof Error
-            ? value.message
-            : "Your request could not be confirmed. Resume it without making a new submission.",
-        );
+        setError(readableError(value, "Your request could not be confirmed. Resume it without making a new submission."));
     } finally {
       if (!disposed) setBusy(false);
     }
