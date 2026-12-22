@@ -1,7 +1,7 @@
 // A listener bundle is the release-built half of the .eth page: compiled
 // browser files, the packer and an inventory. The host adds only its web
 // origin and community ID.
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseListenerConfig } from "../../src/listener/model.ts";
@@ -65,6 +65,20 @@ export function listenerInventory(input: {
   };
 }
 
+/** A link or a folder others can write to could swap files under the check. */
+async function requireOwnBundle(bundleDir: string) {
+  for (const [path, directory] of [
+    [bundleDir, true],
+    [join(bundleDir, "app"), true],
+    [join(bundleDir, INVENTORY_FILE), false],
+  ] as const) {
+    const info = await lstat(path);
+    if (directory ? !info.isDirectory() : !info.isFile())
+      throw new Error("bundle_link_refused");
+    if (info.mode & 0o022) throw new Error("bundle_writable_by_others");
+  }
+}
+
 /** Read each file once and keep those bytes, so a checked file cannot change
  * before it is packed. */
 async function readBundle(bundleDir: string, pins: BundlePins) {
@@ -72,6 +86,7 @@ async function readBundle(bundleDir: string, pins: BundlePins) {
     throw new Error("inventory_digest_required");
   if (!/^[0-9a-f]{40}$/.test(pins.sourceCommit))
     throw new Error("full_commit_required");
+  await requireOwnBundle(bundleDir);
   const inventoryBytes = await readFile(join(bundleDir, INVENTORY_FILE));
   if (sha256Hex(inventoryBytes) !== pins.inventorySha256)
     throw new Error("bundle_inventory_mismatch");
@@ -123,7 +138,8 @@ export async function packListenerBundle(input: {
   if (!config.expectedCommunityId) throw new Error("community_id_required");
   const { inventory, client } = await readBundle(input.bundleDir, input.pins);
   const { version, sourceCommit, entry, assets } = inventory;
-  await mkdir(input.outDir);
+  // Exclusive, so an existing folder or link is refused, and private.
+  await mkdir(input.outDir, { mode: 0o700 });
   try {
     // The page title is always the web hostname. The host cannot choose one.
     const packed = await packListenerSite({

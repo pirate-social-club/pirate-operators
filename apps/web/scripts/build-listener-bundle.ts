@@ -1,5 +1,5 @@
 // Build the listener bundle for a release. Run from a clean apps/web checkout.
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -28,6 +28,21 @@ export async function buildListenerBundle(input: {
   const { sourceCommit } = input;
   const version = await listenerVersion(sourceCommit);
   const outDir = await allocateBuildOutDir(input.outDir);
+  try {
+    return await writeBundle({ sourceCommit, version, outDir });
+  } catch (error) {
+    // This run created the directory. Half a bundle must not look like one.
+    await rm(outDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function writeBundle(input: {
+  readonly sourceCommit: string;
+  readonly version: string;
+  readonly outDir: string;
+}) {
+  const { sourceCommit, version, outDir } = input;
   const clientDir = join(outDir, "client");
   const client = await buildListenerClient(clientDir);
   const inventory = listenerInventory({ version, sourceCommit, client });
@@ -63,6 +78,9 @@ export async function buildListenerBundle(input: {
       },
     },
   });
+  // The packer refuses files that others can write to, whatever the umask.
+  for (const path of [outDir, join(outDir, "app")]) await chmod(path, 0o755);
+  await chmod(join(outDir, INVENTORY_FILE), 0o644);
   return {
     outDir,
     version,
@@ -77,12 +95,15 @@ if (
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
   refuseInheritedSource();
-  const { values } = parseArgs({
+  const { values, tokens } = parseArgs({
+    tokens: true,
     options: {
       "source-commit": { type: "string" },
       "out-dir": { type: "string" },
     },
   });
+  if (tokens.length !== Object.keys(values).length)
+    throw new Error("duplicate_option");
   const sourceCommit = values["source-commit"];
   const outDir = values["out-dir"];
   if (!sourceCommit || !/^[0-9a-f]{40}$/.test(sourceCommit))

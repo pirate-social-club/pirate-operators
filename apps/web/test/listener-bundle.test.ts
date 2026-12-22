@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   appendFile,
+  chmod,
   cp,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -30,7 +33,8 @@ import { sha256Hex } from "../scripts/lib/release.ts";
 // 3. A changed, extra or linked bundle file is packed, or the bundle vouches
 //    for itself with a rewritten inventory or release.json.
 // 4. The page names another site or community, or a title the host chose.
-// 5. It overwrites an earlier archive, or leaves half of one behind.
+// 5. It overwrites an earlier archive, leaves half of one behind, or lets
+//    other accounts read or change one.
 // 6. The page grows past the initial JavaScript limit unnoticed.
 
 const sourceCommit = "b".repeat(40);
@@ -121,6 +125,14 @@ test("the shipped packer makes one reproducible .eth archive from pinned files o
     await rm(asset);
     await symlink(join(copies[0], inventory.styles[0]), asset);
   });
+  for (const part of ["app", "inventory.json"])
+    await refuses(/bundle_link_refused/, async (dir) => {
+      await rename(join(dir, part), join(dir, "moved"));
+      await symlink("moved", join(dir, part));
+    });
+  await symlink(copies[0], join(host, "linked"));
+  assert.match(pack(join(host, "linked"), "refused").stderr, /bundle_link_refused/);
+  await refuses(/bundle_writable_by_others/, (dir) => chmod(join(dir, "app"), 0o775));
   // The bundle cannot rewrite its own inventory to match a changed file.
   await refuses(/bundle_inventory_mismatch/, async (dir) => {
     await writeFile(join(dir, inventory.entry), "changed");
@@ -139,6 +151,14 @@ test("the shipped packer makes one reproducible .eth archive from pinned files o
   await refuses(/https/i, undefined, { "canonical-origin": "http://music.example" });
   await refuses(/community_id/, undefined, { "expected-community-id": "0x12" });
 
+  const repeated = spawnSync(
+    process.execPath,
+    [join(copies[0], "pack-listener.mjs"), "--version", "1", "--version", "2"],
+    { encoding: "utf8", env: { PATH: "" } },
+  );
+  assert.match(repeated.stderr, /duplicate_option/);
+
+  assert.equal((await stat(join(host, "out-0"))).mode & 0o777, 0o700);
   const again = pack(copies[0], "out-0");
   assert.equal(again.status, 1);
   assert.match(again.stderr, /EEXIST/);
