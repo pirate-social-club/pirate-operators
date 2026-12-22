@@ -133,11 +133,15 @@ const button = (root: HTMLElement, name: string) =>
     { timeout: 5_000 },
   );
 
+const title = (root: HTMLElement) =>
+  root.querySelector("[data-song-choice-screen]")?.getAttribute("aria-label");
+
 export const ChooseSong: Story = {
   ...phone,
   render: () => <VideoPost />,
   play: async ({ canvasElement }) => {
     await expect(await within(canvasElement).findByText("North Pier")).toBeInTheDocument();
+    await expect(title(canvasElement)).toBe("Song");
   },
 };
 
@@ -146,6 +150,7 @@ export const ChooseStart: Story = {
   render: () => <VideoPost song />,
   play: async ({ canvasElement }) => {
     await button(canvasElement, "Next");
+    await expect(title(canvasElement)).toBe("Start");
   },
 };
 

@@ -558,7 +558,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     playbackFailed: () => model().playbackFailed,
     panelShown: () => model().issue !== null,
     songActive: () => model().songChoice.kind !== "none",
-    songSheetTitle: () => (selection() ? "Song" : "Choose a song"),
+    // Paper Flows/Posts/Video: Song until one is picked, then Start.
+    songSheetTitle: () => (model().songChoice.kind === "none" ? "Song" : "Start"),
     songLabel: () => selection()?.title,
     approvedSelection: () => approvedFor(model()),
     clipProblem: () => clipProblemFor(model()),
