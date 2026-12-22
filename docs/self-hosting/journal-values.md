@@ -37,7 +37,7 @@ The capture command sends each read itself, follows every page of a list and rec
 | `inventory` | Every Worker and queue of the Cloudflare account | `CLOUDFLARE_API_TOKEN` |
 | `databases` | Both deployed D1 databases, from the primary | `CLOUDFLARE_API_TOKEN` |
 
-Set the token only for this command, from the secret store and never as an argument. The command does not print or save it. It leaves out every ACRCloud or Cloudflare field whose name contains `secret`, `token` or `password`, and keeps only the name and type of each Worker binding. The ACRCloud `access_key` stays in the file, because its hash is checked. Keep the file private.
+Set the token only for this command, from the secret store and never as an argument. The command does not print or save it. It leaves out every ACRCloud or Cloudflare field whose name contains `secret`, `token` or `password`, and keeps only the name and type of each Worker binding. The capture command checks the ACRCloud access key in memory and saves only its verified digest in `accessKeySha256`. Keep the file private.
 
 A readback has this form. Do not edit it.
 
@@ -87,7 +87,7 @@ node harness/launch-evidence-capture.ts catalog --binding "$BINDING" --output "$
 node harness/launch-journal-values.ts association --binding "$BINDING" --readback "$ACRCLOUD_READBACK"
 ```
 
-The replies must show the project, its private empty bucket and one ready index that holds only this bucket. The project reply must have an `access_key` whose hash is `accessKeySha256`. The digest is the SHA-256 of the readback file. It is signed before the deployment, so no deploy time applies to it. ACRCloud does not report `namespace` or `identifyHost`, so compare those with the terms and the console.
+The replies must show the project, its private empty bucket and one ready index that holds only this bucket. The project must supply `access_key` at capture time. The saved digest must match the binding. Capture a fresh reply if the file contains the key itself. The digest is the SHA-256 of the readback file. It is signed before the deployment, so no deploy time applies to it. ACRCloud does not report `namespace` or `identifyHost`, so compare those with the terms and the console.
 
 ## Custody evidence
 

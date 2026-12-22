@@ -128,8 +128,16 @@ test("the journal command refuses a trailing hyphen, one epoch for both services
   }));
 });
 
+function catalogEvidence() {
+  const reads = catalogReads();
+  const project = reads[0]!.response.data;
+  delete project.access_key;
+  project.accessKeySha256 = hashJson({ accessKey });
+  return reads;
+}
+
 test("the evidence digests need the real files, and every custody field must agree", async (t) => {
-  const files = await privateFiles(t), readback = await files.save("readback.json", readbackOf(catalogReads(), catalogAt));
+  const files = await privateFiles(t), readback = await files.save("readback.json", readbackOf(catalogEvidence(), catalogAt));
   const { associationEvidenceSha256: _, ...stock } = (await syntheticCommunity()).recognitionBody({}).binding;
   const draft = { ...stock, accessKeySha256: hashJson({ accessKey }) };
   const writer = "pirate-synthetic-recognition", other = "pirate-other-recognition";
@@ -167,7 +175,7 @@ test("the evidence digests need the real files, and every custody field must agr
   assert.equal((await custodyEvidence(paths)).evidenceDigest, evidenceDigest);
 
   const refuses = async (code: string, name: string, change: Partial<Record<keyof typeof paths, unknown>>) => {
-    const originals = { config, custody, readback: readbackOf(catalogReads(), catalogAt), inventory: inventory() };
+    const originals = { config, custody, readback: readbackOf(catalogEvidence(), catalogAt), inventory: inventory() };
     for (const [key, value] of Object.entries(change)) await replaced(paths[key as keyof typeof paths], value);
     await assert.rejects(custodyEvidence(paths), { message: code }, name);
     for (const key of Object.keys(change)) await replaced(paths[key as keyof typeof paths], originals[key as keyof typeof paths]);
@@ -258,15 +266,16 @@ test("the evidence digests need the real files, and every custody field must agr
   for (const [name, code, change] of [
     ["bucket of another account", "journal_values_catalog_changed", (r: Read[]) => { r[1]!.response.data.uid = 8; }],
     ["index of another bucket", "journal_values_catalog_changed", (r: Read[]) => { r[2]!.response.data.File[0].buckets[0].id = 3; }],
-    ["another access key", "journal_values_catalog_changed", (r: Read[]) => { r[0]!.response.data.access_key = "other"; }],
-    ["no access key", "journal_values_access_key_missing", (r: Read[]) => { delete r[0]!.response.data.access_key; }],
-    ["an empty access key", "journal_values_access_key_missing", (r: Read[]) => { r[0]!.response.data.access_key = ""; }],
+    ["another access key", "journal_values_catalog_changed", (r: Read[]) => { r[0]!.response.data.accessKeySha256 = hashJson({ accessKey: "other" }); }],
+    ["no access key", "journal_values_access_key_missing", (r: Read[]) => { delete r[0]!.response.data.accessKeySha256; }],
+    ["an empty access key", "journal_values_access_key_missing", (r: Read[]) => { r[0]!.response.data.accessKeySha256 = ""; }],
     ["a reply with more pages", "journal_values_readback_incomplete", (r: Read[]) => { r[2]!.response.meta = { last_page: 2 }; }],
     ["songs in the bucket", "journal_values_nonempty_catalog", (r: Read[]) => { r[1]!.response.data.num = 1; }],
+    ["a saved access key", "journal_values_readback_has_secret", (r: Read[]) => { r[0]!.response.data.access_key = accessKey; }],
     ["a saved secret", "journal_values_readback_has_secret", (r: Read[]) => { r[0]!.response.data.access_secret = "synthetic"; }],
     ["another file than the binding names", "journal_values_evidence_changed", (r: Read[]) => { r[0]!.response.data.name = "renamed"; }],
   ] as const) {
-    const reads = catalogReads();
+    const reads = catalogEvidence();
     change(reads);
     await refuses(code, name, { readback: readbackOf(reads) });
   }

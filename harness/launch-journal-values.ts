@@ -221,8 +221,7 @@ export function catalogBinding(input: unknown, digest: "required" | "optional" =
   return v;
 }
 
-/** The same membership rules as catalog() in managed-install-cloud.ts, but the
- * project reply must also show the access key. */
+/** The captured project must include the digest verified during capture. */
 export async function emptyCatalog(reply: Replies, binding: Row) {
   const { bucketId, projectId } = binding, api = binding.catalogOrigin + "/api/";
   // Each of the three is one object. A reply with more pages would be cut.
@@ -235,15 +234,15 @@ export async function emptyCatalog(reply: Replies, binding: Row) {
   const bucket = object((await read("buckets/" + bucketId)).data);
   const status = await read("base-projects/" + projectId + "/buckets-status");
   reply.finish();
-  insist(!Object.hasOwn(project, "access_secret"), "journal_values_readback_has_secret");
-  insist(typeof project.access_key === "string" && project.access_key, "journal_values_access_key_missing", 409);
+  insist(!Object.hasOwn(project, "access_secret") && !Object.hasOwn(project, "access_key"), "journal_values_readback_has_secret");
+  insist(typeof project.accessKeySha256 === "string" && project.accessKeySha256, "journal_values_access_key_missing", 409);
   const indexes = rows(object(status.data ?? status).File, "journal_values_catalog_changed"), index = indexes[0];
   const indexed = index ? rows(index.buckets, "journal_values_catalog_changed") : [];
   insist(String(project.id) === projectId && String(bucket.id) === bucketId && project.uid && project.uid === bucket.uid &&
     project.state === 1 && bucket.state === 1 && project.region === bucket.region && bucket.type === "File" &&
     bucket.access_permission === "private" && rows(project.buckets, "journal_values_catalog_changed").some((b) => String(b.id) === bucketId) &&
     indexes.length === 1 && object(index!.nodes).status === 1 && indexed.length === 1 && String(indexed[0]!.id) === bucketId &&
-    hashJson({ accessKey: project.access_key }) === binding.accessKeySha256,
+    project.accessKeySha256 === binding.accessKeySha256,
     "journal_values_catalog_changed", 409);
   insist(bucket.num === 0 && bucket.size === 0, "journal_values_nonempty_catalog", 409);
 }

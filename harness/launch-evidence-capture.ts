@@ -2,7 +2,7 @@
 // UTC time of each read, and writes them to one new private file. The same
 // checks choose the reads and run on every reply, so a refused capture leaves no
 // file. The bearer tokens come from the environment and are never written.
-import { CommunityError, insist, object } from "../packages/community/common.ts";
+import { CommunityError, hashJson, insist, object } from "../packages/community/common.ts";
 import { artifact, catalogBinding, cloudflareAccounts, competingWorkers, custodyRecord, deployedInstallation, emptyCatalog,
   emptyDatabase, writerLists, type Replies, type Row } from "./launch-journal-values.ts";
 import { destination, options, report } from "./launch-cli.ts";
@@ -28,10 +28,10 @@ function withoutSecrets(url: string, reply: Row): Row {
       return { name, type };
     }) } };
   }
-  return JSON.parse(JSON.stringify(reply, (key, value) => /secret|token|password/i.test(key) ? undefined : value));
+  return JSON.parse(JSON.stringify(reply, (key, value) => /secret|token|password|^access_key$/i.test(key) ? undefined : value));
 }
 
-function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0]) {
+function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0], catalog?: Row) {
   const token = ports.token(name), reads: Read[] = [];
   insist(token && token.length >= 8 && !/[^\x21-\x7e]/.test(token), "evidence_capture_token_required");
   const source: Replies = {
@@ -49,6 +49,14 @@ function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0
         reply = object(JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes)));
       } catch { throw new CommunityError("evidence_capture_provider_refused", 503); }
       const response = withoutSecrets(url, reply);
+      if (catalog && url === catalog.catalogOrigin + "/api/base-projects/" + catalog.projectId) {
+        const accessKey = object(reply.data).access_key;
+        insist(typeof accessKey === "string" && accessKey, "journal_values_access_key_missing", 409);
+        const digest = hashJson({ accessKey });
+        insist(digest === catalog.accessKeySha256, "journal_values_catalog_changed", 409);
+        // Never trust a digest supplied by the provider in place of the key.
+        object(response.data).accessKeySha256 = digest;
+      }
       insist(!JSON.stringify(response).includes(token), "evidence_capture_has_secret");
       reads.push({ url, ...(sql === undefined ? {} : { sql }), capturedAtMs, response });
       return response;
@@ -78,7 +86,7 @@ export async function captureDatabases(files: { config: string; publishing: stri
 /** The ACRCloud project, bucket and index of the binding. */
 export async function captureCatalog(files: { binding: string; output: string }, ports = live) {
   const binding = catalogBinding((await artifact(files.binding)).value), write = await destination(files.output);
-  const { source, reads } = recorder(ports, "ACRCLOUD_CATALOG_TOKEN");
+  const { source, reads } = recorder(ports, "ACRCLOUD_CATALOG_TOKEN", binding);
   await emptyCatalog(source, binding);
   return { sha256: (await write(readbackFile(reads))).sha256 };
 }

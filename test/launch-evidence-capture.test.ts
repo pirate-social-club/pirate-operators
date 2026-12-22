@@ -82,7 +82,11 @@ test("a capture of the catalog and the account follows every page and keeps no s
   };
   const readback = files.path("readback.json"), acr = catalog();
   await captureCatalog({ binding, output: readback }, acr.ports);
-  assert(!(await saved(readback, acr.requests)).text.includes("synthetic-project-secret"));
+  const captured = await saved(readback, acr.requests);
+  assert(!captured.text.includes("synthetic-project-secret"));
+  assert(!captured.text.includes(accessKey));
+  assert(!captured.text.includes("access_key"));
+  assert.equal(captured.reads[0].response.data.accessKeySha256, draft.accessKeySha256);
   const { associationEvidenceSha256 } = await associationEvidence(draft, readback);
 
   const lists = { httpWriters: [], scheduledWriters: [], queueWriters: [], externalWriters: [] }, profileHash = hashText("profile");
@@ -136,6 +140,15 @@ test("a capture of the catalog and the account follows every page and keeps no s
 
   for (const [code, { ports }] of [
     ["journal_values_access_key_missing", catalog((reads) => { delete reads[0]!.response.data.access_key; })],
+    ["journal_values_access_key_missing", catalog((reads) => { reads[0]!.response.data.access_key = ""; })],
+    ["journal_values_access_key_missing", catalog((reads) => {
+      delete reads[0]!.response.data.access_key;
+      reads[0]!.response.data.accessKeySha256 = draft.accessKeySha256;
+    })],
+    ["journal_values_catalog_changed", catalog((reads) => {
+      reads[0]!.response.data.access_key = "different";
+      reads[0]!.response.data.accessKeySha256 = draft.accessKeySha256;
+    })],
     ["evidence_capture_provider_refused", catalog((reads) => { reads.pop(); })],
     ["evidence_capture_token_required", { ports: { ...acr.ports, token: () => undefined } }],
     ["evidence_capture_provider_refused", { ports: { ...acr.ports, fetch: () => Promise.reject(new Error(tokens.ACRCLOUD_CATALOG_TOKEN)) } }],
