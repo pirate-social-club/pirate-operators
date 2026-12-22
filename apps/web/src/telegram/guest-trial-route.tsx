@@ -583,8 +583,8 @@ export function TelegramGuestTrialRoute(props: {
     if (event.kind === "mismatch")
       return (
         <section class="w-full max-w-[320px] rounded-2xl bg-card px-4 py-3 shadow-sm">
-          <h3 class="text-sm font-semibold text-destructive-text">Incorrect. Try again.</h3>
-          <p class="mt-1 text-sm text-muted-foreground">You said “{event.transcript}”</p>
+          <span class="sr-only">Incorrect.</span>
+          <p class="text-sm text-muted-foreground">Heard: “{event.transcript}”</p>
         </section>
       );
     if (event.kind === "unintelligible")

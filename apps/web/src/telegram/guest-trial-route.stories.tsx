@@ -168,8 +168,7 @@ export const RetryStatesPreservePositionAndTakes: Story = {
     );
 
     await submitFixtureRecording(canvas, /mismatch fixture recording/);
-    await expect(await canvas.findByText("Incorrect. Try again.")).toBeInTheDocument();
-    await expect(canvas.getByText("You said “And the night is slow.”")).toBeInTheDocument();
+    await expect(await canvas.findByText("Heard: “And the night is slow.”")).toBeInTheDocument();
     expect(canvas.getAllByText("And the light is low").length).toBeGreaterThan(0);
     expect(canvasElement.querySelector("[data-reference-audio] audio")).toBeInTheDocument();
     expect(promptState(canvasElement)).toEqual({
@@ -390,7 +389,7 @@ export const ConversationControlsRemainReachable: Story = {
     const canvas = within(canvasElement);
     await chooseMidnightWaves(canvas);
     await submitFixtureRecording(canvas, /mismatch fixture recording/);
-    await expect(await canvas.findByText("Incorrect. Try again.")).toBeInTheDocument();
+    await expect(await canvas.findByText(/^Heard: /)).toBeInTheDocument();
     await userEvent.click(await canvas.findByRole("button", { name: "Menu" }));
     await userEvent.click(
       await canvas.findByRole("button", { name: /\/language\s+Language/ }),
