@@ -70,6 +70,7 @@ import type {
   DnsView,
   Web2DnsSetup,
 } from "./web2-dns-setup.ts";
+import { openOptionalNames, type OptionalNamesView } from "./web2-optional-names.ts";
 import type { PublisherProofSigner } from "../../../deploy/linux/web2-operator-inputs.ts";
 import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import {
@@ -231,6 +232,8 @@ export interface Web2WizardView {
   /** Nothing is signed yet, so the owner can still choose another wallet. */
   walletChangeAvailable: boolean;
   supportedCommunityAddresses: CommunityAddress["kind"][];
+  /** Names entered beside the verified web address. Null without one. */
+  optionalNames: OptionalNamesView | null;
 }
 /** What an action reply adds to the view: storage, speech and Telegram
  * actions carry their typed outcome alongside the composed snapshot, so the
@@ -376,6 +379,14 @@ export async function createWeb2Setup(
       clock,
       ports,
     );
+  const optionalNames = await openOptionalNames(directoryInput);
+  /** The web address that optional names belong to. */
+  const webHostname = () =>
+    journal.hostedOrigin
+      ? null
+      : journal.request
+        ? new URL(journal.request.origin).hostname
+        : (input.dns?.snapshot().verifiedHostname ?? null);
   const { journal, save, checkInstallationPlan, checkObservation, enrollmentDraft } = store;
   const hosted = hostedOriginSetup(
     journal,
@@ -758,6 +769,7 @@ export async function createWeb2Setup(
       ...(requiredController ? { requiredController } : {}),
       walletChangeAvailable: selectionClearable(journal),
       supportedCommunityAddresses: hosted.supported,
+      optionalNames: optionalNames.view(webHostname()),
       notice,
       policy: {
         chainId: policy.deployment.chainId,
@@ -1726,6 +1738,19 @@ export async function createWeb2Setup(
     }
     return snapshot();
   }
+  /** Saves entered names only. It never touches the enrollment journal. */
+  async function runNames(action: string, value: unknown) {
+    insist(action === "names-save", "web2_action_unknown", 400);
+    const body = object(structuredClone(value));
+    delete body.revision;
+    busy = true;
+    try {
+      await optionalNames.save(webHostname(), body);
+    } finally {
+      busy = false;
+    }
+    return snapshot();
+  }
   async function readBoundedUtf8(response: Response, maxBytes: number): Promise<string> {
     if (!response.body) throw new CommunityError("web2_signing_unavailable", 503);
     const reader = response.body.getReader();
@@ -1839,6 +1864,8 @@ export async function createWeb2Setup(
           ? runTelegram(action, value)
           : action.startsWith("dns-")
             ? runDns(action, value)
+            : action.startsWith("names-")
+              ? runNames(action, value)
             : action.startsWith("ens-")
               ? runEnsMirror(action, value)
               : run(action, value);

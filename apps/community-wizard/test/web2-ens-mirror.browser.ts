@@ -214,7 +214,8 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
       revision,
       phase: "running",
       busy: false,
-      walletChangeAvailable: false,
+      optionalNames: null,
+    walletChangeAvailable: false,
       signingOrigin: CANONICAL_ORIGIN,
       serverPublisher: null,
       publishing: {

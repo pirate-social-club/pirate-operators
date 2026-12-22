@@ -6,7 +6,7 @@ export function TextAction(props: ParentProps<{ onClick?: () => void; label?: st
   return (
     <button
       type="button"
-      class="shrink-0 cursor-pointer text-sm font-medium text-primary-text hover:underline"
+      class="shrink-0 cursor-pointer text-sm font-medium text-primary-text enabled:hover:underline disabled:cursor-not-allowed disabled:opacity-50"
       disabled={props.disabled}
       aria-label={props.label}
       onClick={props.onClick}
