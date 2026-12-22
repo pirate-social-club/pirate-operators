@@ -234,3 +234,32 @@ test("a check that fails before it waits leaves the next one free to run", async
   );
   await f.hold("one");
 });
+
+test("20 visitors on an empty store: the first leaves, 19 are answered by at most two checks", async () => {
+  const f = setup();
+  void f.read(); // Its check never ends.
+  const others = Array.from({ length: 19 }, () => f.read());
+  f.pass(2_999);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 1, "they watch the first check for 3 s");
+  f.pass(1);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 2);
+  f.pass(5_000);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 2, "nobody adds a third");
+  f.runs[1]!.resolve("one");
+  assert.deepEqual(await Promise.all(others), Array(19).fill("one"));
+});
+
+test("a first check that was slow, not lost, still answers those who watch it", async () => {
+  const f = setup();
+  const all = Array.from({ length: 5 }, () => f.read());
+  f.pass(3_000);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 2);
+  f.runs[0]!.resolve("one");
+  for (let i = 0; i < 5; i++) await settle();
+  f.runs[1]!.resolve("one");
+  assert.deepEqual(await Promise.all(all), Array(5).fill("one"));
+});

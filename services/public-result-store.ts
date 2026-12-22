@@ -12,6 +12,10 @@ interface Entry {
 /** A check that has not ended by now belongs to a request that went away. */
 const LOST_MS = PUBLIC_RESULT_MAX_MS;
 const POLL_MS = 50;
+/** How long a request watches another one's check before it makes its own. */
+const PATIENCE_MS = 3_000;
+/** Checks of one answer at a time, so a burst cannot flood the chain service. */
+const MAX_CHECKS = 2;
 
 /** Fully verified answers to public, signed-out reads, in this process only.
  *
@@ -23,7 +27,7 @@ const POLL_MS = 50;
  * waits on a promise another one started. It watches this memory instead. */
 export class PublicResultStore {
   private readonly entries = new Map<string, Entry>();
-  private readonly running = new Map<string, { readonly startedAt: number }>();
+  private readonly running = new Map<string, Set<{ readonly startedAt: number }>>();
   private readonly now: () => number;
   private readonly unreachable: (error: unknown) => boolean;
   private readonly wait: (ms: number) => Promise<void>;
@@ -54,17 +58,27 @@ export class PublicResultStore {
       if (!this.held(key, PUBLIC_RESULT_FRESH_MS - 1)) background(this.refresh(key, verify));
       return entry.value as T;
     }
-    while (this.busy(key)) {
+    const since = this.now();
+    for (;;) {
+      const checks = this.checks(key);
+      if (
+        checks === 0 ||
+        (checks < MAX_CHECKS && this.now() - since >= PATIENCE_MS)
+      )
+        break;
       await this.wait(POLL_MS);
       const found = this.held(key, PUBLIC_RESULT_MAX_MS);
       if (found) return found.value as T;
     }
-    return this.check(key, verify);
+    const answer = this.check(key, verify);
+    // Finish it for the others even if this visitor leaves.
+    background(answer.catch(() => {}));
+    return answer;
   }
 
   /** Verifies again unless a check is running. Never rejects. */
   async refresh(key: string, verify: () => Promise<unknown>): Promise<void> {
-    if (this.busy(key)) return;
+    if (this.checks(key)) return;
     try {
       await this.check(key, verify);
     } catch {
@@ -80,27 +94,35 @@ export class PublicResultStore {
 
   private async check<T>(key: string, verify: () => Promise<T>): Promise<T> {
     const run = { startedAt: this.now() };
-    this.running.set(key, run);
+    const runs = this.running.get(key) ?? new Set();
+    this.running.set(key, runs.add(run));
+    const current = () => this.running.get(key)?.has(run) === true;
     try {
       const value = await verify();
       // Dropped while this ran: what it read may predate the reason.
-      if (this.running.get(key) === run)
+      if (current())
         this.keep(key, { value, verifiedAt: run.startedAt });
       return value;
     } catch (error) {
-      if (this.running.get(key) === run && !this.unreachable(error))
+      if (current() && !this.unreachable(error))
         this.entries.delete(key);
       throw error;
     } finally {
-      if (this.running.get(key) === run) this.running.delete(key);
+      runs.delete(run);
+      if (!runs.size && this.running.get(key) === runs) this.running.delete(key);
     }
   }
 
-  private busy(key: string) {
-    const run = this.running.get(key);
-    if (!run) return false;
-    const age = this.now() - run.startedAt;
-    return age >= 0 && age <= LOST_MS;
+  /** How many checks of this answer run now. Forgets those that were lost. */
+  private checks(key: string) {
+    const runs = this.running.get(key);
+    if (!runs) return 0;
+    for (const run of runs) {
+      const age = this.now() - run.startedAt;
+      if (age < 0 || age > LOST_MS) runs.delete(run);
+    }
+    if (!runs.size) this.running.delete(key);
+    return runs.size;
   }
 
   /** A clock that went back proves nothing about age. */
@@ -111,6 +133,8 @@ export class PublicResultStore {
   }
 
   private keep(key: string, entry: Entry) {
+    // The second of two checks may end after a newer one.
+    if ((this.entries.get(key)?.verifiedAt ?? -Infinity) > entry.verifiedAt) return;
     this.entries.delete(key);
     this.entries.set(key, entry);
     for (const oldest of this.entries.keys()) {
