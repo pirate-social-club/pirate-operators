@@ -37,6 +37,9 @@ const supportPaths = [
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
   "test/song-engagement.tsx",
+  // Generated tone, picture and guide clock for the video post stories.
+  "test/media-reference/story-doubles.ts",
+  "test/media-reference/story-fixtures-media.ts",
   // Planned display components the app does not import yet. Listed so their
   // stories are allowed; the check fails once production imports one, which
   // is when its line goes.
