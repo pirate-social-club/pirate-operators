@@ -58,6 +58,7 @@ export type Web2Action =
   | "telegram-check"
   | "telegram-disconnect"
   | "identity-save"
+  | "selection-clear"
   | "dns-select"
   | "dns-clear"
   | "dns-check"
@@ -102,6 +103,7 @@ const actions: readonly string[] = [
   "telegram-check",
   "telegram-disconnect",
   "identity-save",
+  "selection-clear",
   "dns-select",
   "dns-clear",
   "dns-check",

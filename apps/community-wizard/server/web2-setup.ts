@@ -74,6 +74,7 @@ import type { PublisherProofSigner } from "../../../deploy/linux/web2-operator-i
 import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import {
   createWeb2Journal,
+  selectionClearable,
   web2Wire as wire,
   type SelectionInput,
   type Phase,
@@ -225,6 +226,10 @@ export interface Web2WizardView {
   /** A retained choice can still be awaiting allocation. Only selection.origin
    * is the authenticated application origin. */
   communityAddress: CommunityAddress | null;
+  /** The only wallet this server accepts, when its services file names one. */
+  requiredController?: Hex;
+  /** Nothing is signed yet, so the owner can still choose another wallet. */
+  walletChangeAvailable: boolean;
   supportedCommunityAddresses: CommunityAddress["kind"][];
 }
 /** What an action reply adds to the view: storage, speech and Telegram
@@ -241,6 +246,8 @@ export type Web2ActionView = Web2WizardView & {
 };
 export interface Web2SetupInputs {
   policy: HostedPolicy;
+  /** The controller in the host's services file. No other wallet is accepted. */
+  controller?: string;
   /** Exact public HTTPS helper origin, from authenticated host configuration. */
   signingOrigin?:string;
   /** Optional pinned helper closure digest when supplied by signed host inputs.
@@ -357,6 +364,8 @@ export async function createWeb2Setup(
     input.preassignedCommunityKey !== undefined
       ? bytes32(input.preassignedCommunityKey.toLowerCase())
       : undefined;
+  const requiredController =
+    input.controller === undefined ? undefined : inputAddress(input.controller, "controller");
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
   const ports = ownHostedOriginPorts(input.hostedOrigin);
   const store =
@@ -746,6 +755,8 @@ export async function createWeb2Setup(
           : ensMirrorCache,
       ...(!journal.request && journal.identity ? { identity: journal.identity } : {}),
       communityAddress: journal.hostedOrigin?.binding.communityAddress ?? null,
+      ...(requiredController ? { requiredController } : {}),
+      walletChangeAvailable: selectionClearable(journal),
       supportedCommunityAddresses: hosted.supported,
       notice,
       policy: {
@@ -819,6 +830,54 @@ export async function createWeb2Setup(
     }
     return snapshot();
   }
+  /** Refuse a wallet other than the one in the services file before any network
+   * read or write. A signed selection keeps its own recovery. */
+  function requireSelectedController(action: string, body: Record<string, unknown>) {
+    if (!requiredController || journal.controllerSignature) return;
+    const retained = journal.request ?? journal.hostedOrigin?.binding;
+    const chosen =
+      action === "prepare"
+        ? body.controller
+        : ["resume-prepare", "authorize", "redeem"].includes(action)
+          ? retained?.controller
+          : undefined;
+    // The action itself refuses a missing or malformed address.
+    if (typeof chosen !== "string") return;
+    insist(
+      chosen.trim().toLowerCase() === requiredController,
+      "web2_controller_not_selected",
+      409,
+    );
+  }
+  /** Forget a wallet choice that nobody has signed. */
+  async function clearSelection(body: Record<string, unknown>) {
+    exact(body, []);
+    insist(selectionClearable(journal), "web2_wallet_change_unavailable", 409);
+    const next = {
+      ...journal,
+      request: null,
+      plan: null,
+      deployment: null,
+      prepared: null,
+      phase: "empty" as const,
+      revision: journal.revision + 1,
+    };
+    busy = true;
+    try {
+      await save(next);
+      Object.assign(journal, next);
+      approvalExpired = false;
+      // The next selection can have another community key.
+      activationCommunityChecked = false;
+    } catch (error) {
+      // A directory sync failure can follow a successful rename.
+      reopenRequired = true;
+      throw error;
+    } finally {
+      busy = false;
+    }
+    return snapshot();
+  }
   async function run(action: string, value: unknown) {
     const body = object(structuredClone(value));
     const revision = integer(body.revision, 0, Number.MAX_SAFE_INTEGER);
@@ -828,6 +887,8 @@ export async function createWeb2Setup(
       409,
     );
     delete body.revision;
+    if (action === "selection-clear") return clearSelection(body);
+    requireSelectedController(action, body);
     if (action === "identity-save") {
       insist(!journal.request && !Object.hasOwn(journal, "hostedOrigin") && journal.phase === "empty",
         "web2_original_selection_changed", 409);

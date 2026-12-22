@@ -85,6 +85,14 @@ gesture. No operator/pairing token, key, login or service authority enters the
 helper. Normal SDK initialization/connect/signData runs only after review in
 that HTTPS window. Enrollment and owner publishing remain separate prompts.
 
+MOSS returns the last account without asking. The enrollment page therefore shows
+the connected address, and "Use another wallet" connects a different one. In one
+window it clears the unsigned choice on the host, then calls `mega.disconnect()`
+and connects again. The host refuses the clear once anything is signed, pending or
+later saved, and then MOSS stays signed in. The sign-out request is the `connect`
+purpose with `data: {disconnect: true}`. A helper built before this change refuses
+that request, so deploy the matching helper and update its closure digest.
+
 The Wizard Vite build emits `moss-signing.html` and `.vite/manifest.json`.
 Native's managed publishing Worker must map the fixed public GET route
 `/operator-signing` to that HTML and serve its manifest entry's complete recursive

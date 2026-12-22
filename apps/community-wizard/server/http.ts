@@ -433,6 +433,8 @@ const web2Corrections: Record<string,string> = {
   hosted_authorization_refused: "The service rejected the authorization before new effects. Select the named account and authorize again; the community request is retained.",
   web2_safe_block_stale: "Waiting for network confirmation.",
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
+  web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
+  web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

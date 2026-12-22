@@ -162,7 +162,7 @@ export interface Web2HostProvisionConfig {
   };
   runtime: { frontPort: number; innerPort: number };
   ensMirrorAdmissionFile?: string;
-  wizard: { notice: string; deployment: unknown; configuration: unknown; policy: unknown };
+  wizard: { controller?: string; notice: string; deployment: unknown; configuration: unknown; policy: unknown };
   bootstrapBody: Web2BootstrapRelease;
   bindingPolicyBody: Omit<Web2RuntimeBindingPolicy, "issuedAt" | "expiresAt"> & {
     issuedAt?: number;

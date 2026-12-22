@@ -80,7 +80,7 @@ interface Configuration {
   dns: { serverIpv4: string };
   canonicalIngress: { port: number; caFile: string };
   ensMirrorAdmissionFile?: string;
-  wizard: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration"> & { policy: unknown };
+  wizard: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration" | "controller"> & { policy: unknown };
 }
 
 /** Disposable in-process test seam only. The installed factory never receives

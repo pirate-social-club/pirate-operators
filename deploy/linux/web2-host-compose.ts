@@ -419,7 +419,7 @@ export async function composeHost(input: {
     runtime: { frontPort: ports.front, innerPort: ports.inner },
     ...(ensMirror?.admissionFile ? { ensMirrorAdmissionFile: ensMirror.admissionFile } : {}),
     wizard: {
-      notice: services.notice, policy,
+      controller: services.controller, notice: services.notice, policy,
       deployment: { ...deployment, rpcUrl: services.rpcUrl },
       configuration: { operatorPayments: ZERO, signingKeyId: services.signingKeyId, policies: {
         admission: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
