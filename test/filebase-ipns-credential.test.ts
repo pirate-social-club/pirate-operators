@@ -76,7 +76,9 @@ test("anything named like the token file outranks the storage key, and a damaged
     "a dangling link": () => symlink(join(f.directory, "absent"), f.file),
     "a folder": () => mkdir(f.file, { mode: 0o700 }),
     "two lines": () => writeFile(f.file, "file-token\nsecond\n", { mode: 0o600 }),
-    "too long": () => writeFile(f.file, "a".repeat(1025), { mode: 0o600 }),
+    "too long": () => writeFile(f.file, "a".repeat(1026), { mode: 0o600 }),
+    // The size of the longest token with a line break, but without one.
+    "one byte too long": () => writeFile(f.file, "a".repeat(1025), { mode: 0o600 }),
   };
   for (const [fault, make] of Object.entries(place)) {
     // The same open credential sees each change, so nothing is remembered.
@@ -85,7 +87,7 @@ test("anything named like the token file outranks the storage key, and a damaged
     await make();
     await assert.rejects(f.credential.useIpnsToken(echo), REFUSED, fault);
     // The Wizard reads metadata only, so it cannot see a wrong content.
-    if (fault !== "two lines") assert.equal(await f.credential.isConfigured(), false, fault);
+    if (!["two lines", "one byte too long"].includes(fault)) assert.equal(await f.credential.isConfigured(), false, fault);
     assert.equal(f.state.lent, lent, fault + ": the storage key stays unused");
     await rm(f.file, { recursive: true });
   }
