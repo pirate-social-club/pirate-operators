@@ -12,21 +12,80 @@ import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 import {
   publishVideo,
   projectVideoRoutine,
+  videoAwaitsReceipt,
 } from "./community-video-publication.ts";
+import { reportPostTiming, StageTimes, timingCode } from "./post-timing.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 
-async function publish(service: CommunityMedia, record: MediaRecord) {
+// A sent transaction counts one block behind the head, so the look right after
+// the broadcast nearly always comes too early. Ask for these further looks, then
+// leave the video to the minute sweep.
+const RECEIPT_WAKE_SECONDS = [2, 3, 5, 10] as const;
+
+/** Save the request before sending it, so the count holds across restarts and
+ * concurrent deliveries. Returns the delay, or null when the sweep decides. */
+async function pendingPublication(service: CommunityMedia, saved: MediaRecord) {
+  const { repository } = service.ports;
+  if (saved.state !== "publishing") return null;
+  const wakes = saved.receiptWakes ?? 0;
+  const delay = RECEIPT_WAKE_SECONDS[wakes];
+  // Only a transaction that was sent and is still inside its resend deadline:
+  // looking again then observes it and cannot send anything.
+  const look =
+    delay !== undefined &&
+    videoAwaitsReceipt(saved, service.ports.now() + delay * 1000);
+  // A durable publishing row is retried by the same scheduled sweep as queued
+  // renders. Never re-render or replace a prepared transaction.
+  if (!look && saved.error) return null;
   try {
-    await publishVideo(service, record);
+    await repository.save(saved, {
+      error: saved.error ?? "media_publication_pending",
+      ...(look ? { receiptWakes: wakes + 1 } : {}),
+    });
+    if (!look) return null;
+    await service.ports.enqueue(saved.id, delay);
+    return delay;
   } catch {
-    // A durable publishing row is retried by the same scheduled sweep as
-    // queued renders. Never re-render or replace a prepared transaction.
-    const saved = await service.ports.repository.get(record.id);
-    if (saved.state === "publishing" && !saved.error)
-      await service.ports.repository
-        .save(saved, { error: "media_publication_pending" })
-        .catch(() => {});
+    return null; // Another delivery moved it on, or the sweep will.
   }
+}
+
+async function publish(
+  service: CommunityMedia,
+  record: MediaRecord,
+  times = new StageTimes(),
+) {
+  const { repository, postTiming } = service.ports;
+  const now = () => service.ports.now();
+  const waitedMs =
+    record.readyAt === undefined ? null : Math.max(0, now() - record.readyAt);
+  let code: string | null = null;
+  let nextWakeSeconds: number | null = null;
+  try {
+    await publishVideo(service, record, times);
+  } catch (error) {
+    code = timingCode(error);
+    nextWakeSeconds = await pendingPublication(
+      service,
+      await repository.get(record.id),
+    );
+  }
+  const after = await repository.get(record.id).catch(() => record);
+  reportPostTiming(postTiming, () => ({
+    event: "community_post_timing",
+    kind: "video",
+    id: record.id,
+    step: "publishing",
+    outcome: after.state,
+    code,
+    revision: after.revision,
+    sincePostMs:
+      record.sealedAt === undefined ? null : Math.max(0, now() - record.sealedAt),
+    waitedMs,
+    elapsedMs: times.elapsed(),
+    stages: times.stages,
+    nextWakeSeconds,
+  }));
 }
 
 export const MEDIA_LEASE_MS = 120_000;
@@ -52,6 +111,7 @@ export async function processCommunityMedia(
     return;
   } // Another consumer owns this generation.
   const outputKey = `${service.prefix(id)}rendition/${claim}.mp4`;
+  const times = new StageTimes();
   try {
     const song = await service.usable(record);
     if (record.purpose === "public-feed") {
@@ -106,7 +166,10 @@ export async function processCommunityMedia(
       "media_recording_mismatch",
       422,
     );
-    const output = await service.ports.processor.render(input, record, song);
+    const { processor } = service.ports;
+    const rendering = record;
+    const output = await times.measure("render", () =>
+      processor.render(input, rendering, song));
     requireMedia(
       output.bytes.byteLength <= 32 * 1024 * 1024 &&
         output.bytes.byteLength === output.facts.bytes &&
@@ -149,7 +212,7 @@ export async function processCommunityMedia(
       leaseUntil: undefined,
     });
     if (readyRecord.state === "publishing")
-      return await publish(service, readyRecord);
+      return await publish(service, readyRecord, times);
     if (
       readyRecord.purpose === "public-feed" &&
       readyRecord.danceIntent === "new_choreography"

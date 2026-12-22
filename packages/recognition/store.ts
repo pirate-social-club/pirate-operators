@@ -20,6 +20,11 @@ import {
   type RecordingState,
   type VerifiedPublication,
 } from "./model.ts";
+import { verificationFromReceipt } from "./verification.ts";
+
+/** Paid verifications that may follow a first inconclusive one at the quick
+ * pace. After these the minute cron decides. */
+const QUICK_VERIFICATIONS = 5;
 
 /** A request/worker-local primary session; no global mutable database state. */
 export class RecognitionStore {
@@ -275,18 +280,31 @@ export class RecognitionStore {
     return row ? row.kind === "intent" ? acceptedIntent(JSON.parse(row.source_json)) : verifiedPublication(JSON.parse(row.source_json)) : null;
   }
   /** The run a quick re-check would follow, or null when the minute cron should
-   * decide. Quick runs only look in the Console again: once a verification has
-   * answered, another run could pay for a second one, so those keep the cron's
-   * pace, as do withdrawals and every settled recording. */
+   * decide. The Console can report a file ready before identification can see
+   * it, so a verification may answer "not found" for a few seconds. Only while
+   * every retained answer says exactly that may a few more follow quickly; each
+   * is still charged and authorized as its own verification. Any other answer,
+   * an unclear send, a withdrawal and every settled recording keep the cron's
+   * pace. */
   async quickCheckAttempt(id: string): Promise<number | null> {
     const row = await this.get(id);
     if (!row || !["pending", "upload_unknown", "processing"].includes(row.state)) return null;
     if (!(await this.source(id))) return null;
-    const answered = await this.db
-      .prepare("SELECT 1 FROM shared_recognition_events WHERE recording_id=? AND kind='receipt:verify' LIMIT 1")
-      .bind(id)
-      .first();
-    return answered ? null : row.attempt;
+    const answers = await this.db
+      .prepare(
+        "SELECT evidence_json FROM shared_recognition_events WHERE recording_id=? AND kind='receipt:verify' ORDER BY event_id LIMIT ?",
+      )
+      .bind(id, QUICK_VERIFICATIONS + 1)
+      .all<{ evidence_json: string }>();
+    if (answers.results.length > QUICK_VERIFICATIONS) return null;
+    try {
+      for (const { evidence_json } of answers.results)
+        if (verificationFromReceipt(row, JSON.parse(evidence_json).receipt).outcome !== "waiting")
+          return null;
+    } catch {
+      return null; // An answer that cannot be read is not known to be inconclusive.
+    }
+    return row.attempt;
   }
   /** Reservations that were waiting for this recording to become ready. */
   async waitingReservations(id: string): Promise<string[]> {
