@@ -1,14 +1,19 @@
-// Paper Flows/Rewards/Manage.
+// Paper Flows/Rewards/Manage: the shared daily drawing, what needs the owner
+// today, each song's entries and the drawings before.
 import type { JSX } from "@solidjs/web";
-import { For, Show } from "solid-js";
-import { Avatar, Button, IconCaretRight } from "../../design-system.ts";
+import { For, Match, Show, Switch } from "solid-js";
+import { Avatar, Button, IconCaretRight, cn } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import { PageActions } from "./page-actions.tsx";
 import {
   taskCopy,
+  type PastDrawing,
   type RewardRow,
   type RewardSong,
   type RewardTask,
+  type RewardWinner,
+  type WinnerStatus,
 } from "./reward-tasks.ts";
 
 function Group(props: { label: string; children: JSX.Element }) {
@@ -26,15 +31,14 @@ function Row(props: {
   title: string;
   detail: string;
   media?: JSX.Element;
-  disabled?: boolean;
+  value?: string;
   onClick: () => void;
 }) {
   return (
     <li>
       <button
         type="button"
-        class="flex w-full items-center gap-3 px-4 py-3 text-start enabled:hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        disabled={props.disabled}
+        class="flex w-full items-center gap-3 px-4 py-3 text-start hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         onClick={() => props.onClick()}
       >
         {props.media}
@@ -42,8 +46,8 @@ function Row(props: {
           <span class="truncate font-medium">{props.title}</span>
           <span class="truncate text-sm text-muted-foreground">{props.detail}</span>
         </span>
-        <Show when={!props.disabled}>
-          <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
+        <Show when={props.value} fallback={<IconCaretRight class="size-5 shrink-0 text-muted-foreground" />}>
+          <span class="shrink-0 text-sm text-muted-foreground">{props.value}</span>
         </Show>
       </button>
     </li>
@@ -65,65 +69,127 @@ export function RewardRows(props: { rows: readonly RewardRow[] }) {
   );
 }
 
-/** What needs the owner today, then every song that has or had rewards. */
-export function RewardsHome(props: {
-  readonly tasks: readonly RewardTask[];
-  readonly songs: readonly RewardSong[];
-  readonly onTask: (task: RewardTask) => void;
-  readonly onSong: (song: RewardSong) => void;
-}) {
+function PastDrawings(props: { past: readonly PastDrawing[] }) {
   return (
-    <Show
-      when={props.tasks.length || props.songs.length}
-      fallback={
-        <div class="grid flex-1 place-items-center">
-          <ErrorState centered title="No rewards yet" description="Boost a song to start one." />
-        </div>
-      }
-    >
-      <Show when={props.tasks.length}>
-        <Group label="To do">
-          <For each={props.tasks}>
-            {(task) => (
-              <Row
-                title={taskCopy(task).title}
-                detail={task.checking ? `${task.song} · Checking payment` : taskCopy(task).detail}
-                disabled={task.checking}
-                onClick={() => props.onTask(task)}
-              />
-            )}
-          </For>
-        </Group>
-      </Show>
-      <Show when={props.songs.length}>
-        <Group label="Songs">
-          <For each={props.songs}>
-            {(song) => (
-              <Row
-                title={song.title}
-                detail={song.summary}
-                media={
-                  <span class="size-10 shrink-0 overflow-hidden rounded-lg bg-muted">
-                    <Show when={song.coverSrc}>
-                      {(src) => <img src={src()} alt="" class="size-full object-cover" />}
-                    </Show>
-                  </span>
-                }
-                onClick={() => props.onSong(song)}
-              />
-            )}
-          </For>
-        </Group>
-      </Show>
-    </Show>
+    <section class="flex flex-col gap-2" aria-label="Past drawings">
+      <h2 class="text-sm font-medium text-muted-foreground">Past drawings</h2>
+      <ul class="flex flex-col divide-y divide-border-soft overflow-hidden rounded-xl bg-card">
+        <For each={props.past}>
+          {(drawing) => (
+            <li class="flex gap-3 px-4 py-2 text-sm">
+              <span class="w-24 shrink-0 py-1 text-muted-foreground">{drawing.date}</span>
+              <ul class="flex min-w-0 flex-1 flex-col">
+                <For each={drawing.results}>
+                  {(result) => (
+                    <li class="flex justify-between gap-3 py-1">
+                      <span class="min-w-0 truncate">{result.song}</span>
+                      <span class="shrink-0 text-muted-foreground">{result.outcome}</span>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </li>
+          )}
+        </For>
+      </ul>
+    </section>
   );
 }
 
-/** Who one payment covers. Next leads to a single Review for all of them. */
+export interface RewardsHomeProps {
+  readonly state?: "ready" | "loading" | "failed";
+  readonly onRetry?: () => void;
+  /** "Closes 18:00", "Picking winners" or "Result is late". */
+  readonly drawing: string;
+  readonly tasks: readonly RewardTask[];
+  readonly songs: readonly RewardSong[];
+  readonly past: readonly PastDrawing[];
+  readonly onTask: (task: RewardTask) => void;
+  readonly onSong: (song: RewardSong) => void;
+}
+
+export function RewardsHome(props: RewardsHomeProps) {
+  return (
+    <Switch>
+      <Match when={props.state === "loading"}>
+        <ListSkeleton label="Loading rewards" rows={7} />
+      </Match>
+      <Match when={props.state === "failed"}>
+        <ErrorState
+          page
+          error
+          tone="failed"
+          title="Couldn’t load rewards"
+          primaryAction={{ label: "Try again", onClick: () => props.onRetry?.() }}
+        />
+      </Match>
+      <Match when={!props.tasks.length && !props.songs.length}>
+        <ErrorState page tone="calm" title="No rewards yet" description="Boost a song to start one." />
+      </Match>
+      <Match when={true}>
+        <div class="flex items-center justify-between gap-4">
+          <h2 class="font-semibold">Today’s drawing</h2>
+          <span class="text-muted-foreground">{props.drawing}</span>
+        </div>
+        <Show when={props.tasks.length}>
+          <Group label="To do">
+            <For each={props.tasks}>
+              {(task) => (
+                <Row
+                  title={taskCopy(task).title}
+                  detail={task.checking ? "Checking payment" : taskCopy(task).detail}
+                  onClick={() => props.onTask(task)}
+                />
+              )}
+            </For>
+          </Group>
+        </Show>
+        <Show when={props.songs.length}>
+          <Group label="Songs">
+            <For each={props.songs}>
+              {(song) => (
+                <Row
+                  title={song.title}
+                  detail={song.summary}
+                  value={song.left}
+                  media={
+                    <span class="size-10 shrink-0 overflow-hidden rounded-lg bg-muted">
+                      <Show when={song.coverSrc}>
+                        {(src) => <img src={src()} alt="" class="size-full object-cover" />}
+                      </Show>
+                    </span>
+                  }
+                  onClick={() => props.onSong(song)}
+                />
+              )}
+            </For>
+          </Group>
+        </Show>
+        <Show when={props.past.length}>
+          <PastDrawings past={props.past} />
+        </Show>
+      </Match>
+    </Switch>
+  );
+}
+
+const winnerStatus: Record<WinnerStatus, { label: string; class: string }> = {
+  ready: { label: "Ready", class: "text-primary" },
+  paying: { label: "Paying", class: "text-muted-foreground" },
+  unclaimed: { label: "Not claimed yet", class: "text-muted-foreground" },
+  on_hold: { label: "On hold", class: "text-warning" },
+  paid: { label: "Paid", class: "text-success" },
+  expired: { label: "Expired", class: "text-muted-foreground" },
+};
+
+/** Everyone a drawing owes, and how each one stands. */
 export function RewardWinners(props: {
   readonly task: Extract<RewardTask, { kind: "winners" }>;
-  readonly onNext: () => void;
+  readonly onReview: () => void;
+  readonly onPayOne: (winner: RewardWinner) => void;
 }) {
+  const paying = () => props.task.winners.some((winner) => winner.status === "paying");
+  const payable = () => props.task.winners.some((winner) => winner.status === "ready");
   return (
     <div class="flex flex-1 flex-col gap-4">
       <ul class="flex flex-col divide-y divide-border-soft border-b border-border-soft">
@@ -132,21 +198,40 @@ export function RewardWinners(props: {
             <li class="flex items-center gap-3 py-3">
               <Avatar size="sm" class="size-8 shrink-0" fallback={winner.name} fallbackSeed={winner.id} />
               <span class="min-w-0 flex-1 truncate font-medium">{winner.name}</span>
-              <span class="font-semibold">{winner.amount}</span>
+              <Show
+                when={props.task.oneAtATime && winner.status === "ready"}
+                fallback={
+                  <span class="flex shrink-0 flex-col items-end">
+                    <span class={cn("font-semibold", winner.status === "expired" && "text-muted-foreground")}>
+                      {winner.amount}
+                    </span>
+                    <span class={cn("text-sm", winnerStatus[winner.status].class)}>
+                      {winnerStatus[winner.status].label}
+                    </span>
+                  </span>
+                }
+              >
+                <span class="shrink-0 font-semibold">{winner.amount}</span>
+                <Button size="sm" aria-label={`Pay ${winner.name}`} onClick={() => props.onPayOne(winner)}>
+                  Pay
+                </Button>
+              </Show>
             </li>
           )}
         </For>
       </ul>
-      <Show when={props.task.unclaimed}>
-        {(count) => (
-          <p class="text-sm text-muted-foreground">
-            {count() === 1 ? "1 hasn't claimed yet." : `${count()} haven't claimed yet.`}
-          </p>
-        )}
+      <Show when={props.task.winners.some((winner) => winner.status === "on_hold")}>
+        <p class="text-sm text-muted-foreground">
+          On hold: their check is tied to another account or wallet.
+        </p>
       </Show>
-      <PageActions>
-        <Button onClick={() => props.onNext()}>Next</Button>
-      </PageActions>
+      <Show when={!props.task.oneAtATime && (payable() || paying())}>
+        <PageActions>
+          <Button disabled={paying()} onClick={() => props.onReview()}>
+            {paying() ? `Paying ${props.task.amount}` : `Review ${props.task.amount}`}
+          </Button>
+        </PageActions>
+      </Show>
     </div>
   );
 }

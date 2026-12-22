@@ -1,112 +1,47 @@
-import { createSignal } from "solid-js";
+import { createSignal, untrack } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { CommunityManagement } from "./community-management.tsx";
 import type { CommunitySettings } from "./community-settings.ts";
 import type { ManagementSection } from "./management-shell.tsx";
-import type { RewardOutcome, RewardSong, RewardTask } from "./reward-tasks.ts";
+import type { RewardOutcome } from "./reward-tasks.ts";
+import { ACCOUNTS, DANCES, PAST, SETTINGS, SONGS, tasks as taskFixtures } from "./community-management.fixtures.ts";
 
-// Paper Screens/Community/Management (launch) and Flows/Rewards/Manage.
-const FROM = { label: "From", value: "Harbor · 0x12…c4f1" };
-// The review queue never says who danced.
-const DANCES = [
-  { id: "dance-1", song: "Harbor Lights", detail: "Review by 21 December, 09:00" },
-  { id: "dance-2", song: "Midnight Waves", detail: "Review by 21 December, 12:00" },
-  { id: "dance-3", song: "Harbor Lights", detail: "Review by 21 December, 14:00" },
-];
-const TASKS: readonly RewardTask[] = [
-  {
-    id: "ticket-harbor",
-    kind: "ticket",
-    song: "Harbor Lights",
-    amount: "$1",
-    rows: [
-      { label: "Song", value: "Harbor Lights" },
-      { label: "Drawing", value: "Tonight" },
-      { label: "Tickets", value: "1" },
-      { label: "Amount", value: "$1" },
-      FROM,
-      { label: "Fee", value: "About $0.02" },
-    ],
-  },
-  {
-    id: "prize-midnight",
-    kind: "prize",
-    song: "Midnight Waves",
-    amount: "$120",
-    rows: [
-      { label: "Song", value: "Midnight Waves" },
-      { label: "Prize", value: "$120" },
-      { label: "Winners", value: "6" },
-      { label: "To", value: FROM.value },
-      { label: "Fee", value: "About $0.02" },
-    ],
-  },
-  {
-    id: "winners-low-tide",
-    kind: "winners",
-    song: "Low Tide",
-    amount: "$80",
-    winners: ["nightowl", "wavemaker", "tidewatcher", "loop"].map((name) => ({
-      id: name,
-      name: `${name}.pirate`,
-      amount: "$20",
-    })),
-    unclaimed: 2,
-    rows: [
-      { label: "Song", value: "Low Tide" },
-      { label: "Winners", value: "4" },
-      { label: "Amount", value: "$80" },
-      FROM,
-      { label: "Fee", value: "About $0.08" },
-    ],
-  },
-];
-const SONGS: readonly RewardSong[] = [
-  {
-    id: "harbor-lights",
-    title: "Harbor Lights",
-    summary: "$8 left · ends 11 November",
-    facts: [
-      { label: "Left", value: "$8" },
-      { label: "Ends", value: "11 November" },
-      { label: "Tickets bought", value: "2" },
-      { label: "Entered today", value: "4" },
-      { label: "Won", value: "$0" },
-    ],
-  },
-  { id: "midnight-waves", title: "Midnight Waves", summary: "$3 left · ends 2 December", facts: [] },
-  { id: "low-tide", title: "Low Tide", summary: "Ended", facts: [] },
-];
-
-const SETTINGS: CommunitySettings = {
-  profile: { name: "Harbor Collective", description: "Sea songs, sung badly and together." },
-  links: [
-    { id: "songbook", name: "Songbook", url: "https://harbor.example/songbook" },
-    { id: "instagram", name: "Instagram", url: "https://instagram.com/harborsongs" },
-  ],
-  address: { main: "harbor.club" },
-  connections: { elevenlabs: true, storage: true, telegram: "@harborbot" },
-  hiddenPosts: [{ id: "thread", title: "Weekly listening thread", detail: "Hidden 20 December" }],
-};
+// Paper Screens/Community/Management (C84-0) and Flows/Rewards/Manage (a1JRE).
+type ListState = "ready" | "loading" | "failed" | "empty";
 
 interface FixtureProps {
   section: ManagementSection | null;
+  queue?: ListState;
+  rewards?: ListState;
+  verdict?: "saved" | "failed" | "already_reviewed";
   outcome?: RewardOutcome;
+  oneAtATime?: boolean;
+  /** Some recordings behind the queue have been removed. */
+  someGone?: boolean;
   onPay?: (id: string) => void;
   onExit?: () => void;
 }
 
 /** Holds the lists a server would; no wallet or network runs. */
 function ManagementFixture(props: FixtureProps) {
-  const [section, setSection] = createSignal<ManagementSection | null>(props.section);
-  const [tasks, setTasks] = createSignal(TASKS);
+  const start = untrack(() => ({
+    section: props.section,
+    queue: props.queue ?? "ready",
+    rewards: props.rewards ?? "ready",
+    oneAtATime: props.oneAtATime,
+  }));
+  const [section, setSection] = createSignal<ManagementSection | null>(start.section);
+  const [queue, setQueue] = createSignal<ListState>(start.queue);
+  const [rewards, setRewards] = createSignal<ListState>(start.rewards);
+  const [tasks, setTasks] = createSignal(taskFixtures(start.oneAtATime));
   const [dances, setDances] = createSignal(DANCES);
-  const [settings, setSettings] = createSignal(SETTINGS);
+  const [settings, setSettings] = createSignal<CommunitySettings>(SETTINGS);
   const change = async (next: (current: CommunitySettings) => Partial<CommunitySettings>) => {
     setSettings((current) => ({ ...current, ...next(current) }));
     return null;
   };
+  const listState = (state: ListState) => (state === "empty" ? "ready" : state);
   return (
     <CommunityManagement
       communityId="harbor-collective"
@@ -133,22 +68,42 @@ function ManagementFixture(props: FixtureProps) {
         openAddress: fn(),
       }}
       section={section()}
-      dances={dances()}
-      tasks={tasks()}
-      songs={SONGS}
+      dances={queue() === "empty" ? [] : dances()}
+      queue={{
+        state: listState(queue()),
+        someGone: props.someGone,
+        onRetry: () => setQueue("ready"),
+        onLoadMore: queue() === "empty" ? undefined : fn(),
+      }}
+      tasks={rewards() === "empty" ? [] : tasks()}
+      songs={rewards() === "empty" ? [] : SONGS}
+      rewards={{
+        state: listState(rewards()),
+        drawing: "Closes 18:00",
+        past: rewards() === "empty" ? [] : PAST,
+        onRetry: () => setRewards("ready"),
+      }}
+      testMoney
+      payments={{
+        accounts: ACCOUNTS,
+        onPay: (task) => {
+          props.onPay?.(task.id);
+          const outcome = props.outcome ?? "done";
+          if (outcome === "done") setTasks((items) => items.filter((item) => item.id !== task.id));
+          return Promise.resolve(outcome);
+        },
+        onCheck: async () => "uncertain",
+        onResend: async () => "uncertain",
+        onCancel: async () => {},
+      }}
       renderDance={() => <div class="size-full bg-muted" />}
       renderReference={() => <div class="size-full bg-card" />}
       onSection={setSection}
       onVerdict={async (id) => {
+        if (props.verdict === "failed") throw new Error("not saved");
         setDances((items) => items.filter((item) => item.id !== id));
+        return props.verdict === "already_reviewed" ? "already_reviewed" : undefined;
       }}
-      onPay={(task) => {
-        props.onPay?.(task.id);
-        const outcome = props.outcome ?? "done";
-        if (outcome === "done") setTasks((items) => items.filter((item) => item.id !== task.id));
-        return Promise.resolve(outcome);
-      }}
-      onAddFunds={fn()}
       onExit={props.onExit ?? fn()}
     />
   );
@@ -173,28 +128,134 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+/** Payment screens sit outside the canvas, on the phone's full screen or in a dialog. */
+const whole = (canvasElement: HTMLElement) => within(canvasElement.ownerDocument.body);
+
 export const Queue: Story = {
   args: { section: "queue" },
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: /09:00/ }));
-    await userEvent.click(await canvas.findByRole("button", { name: "Pass" }));
-    await expect(await canvas.findByRole("button", { name: /12:00/ })).toBeVisible();
-    await expect(canvas.queryByRole("button", { name: /09:00/ })).not.toBeInTheDocument();
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /09:00/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Read all" }));
+    await expect(await page.findByText("Judge 0:00 to 0:30. No count-in needed.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Close" }));
+    await userEvent.click(await page.findByRole("button", { name: "Pass" }));
+    await expect(await page.findByRole("button", { name: /12:00/ })).toBeVisible();
+    await expect(page.queryByRole("button", { name: /09:00/ })).not.toBeInTheDocument();
+  },
+};
+
+export const DanceNotSaved: Story = {
+  args: { section: "queue", verdict: "failed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /09:00/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pass" }));
+    await expect(await page.findByRole("alert")).toHaveTextContent("Couldn’t save. Choose again.");
+    await expect(page.getByRole("button", { name: "Pass" })).toBeEnabled();
+  },
+};
+
+export const DanceAlreadyReviewed: Story = {
+  args: { section: "queue", verdict: "already_reviewed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /09:00/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Not passed" }));
+    await expect(await page.findByRole("heading", { name: "Already reviewed" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Back to queue" }));
+    await expect(await page.findByRole("button", { name: /12:00/ })).toBeVisible();
+  },
+};
+
+export const QueueSomeGone: Story = { args: { section: "queue", someGone: true } };
+
+export const QueueEmpty: Story = { args: { section: "queue", queue: "empty" } };
+
+export const QueueLoading: Story = { args: { section: "queue", queue: "loading" } };
+
+export const QueueCouldNotLoad: Story = {
+  args: { section: "queue", queue: "failed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Try again" }));
+    await expect(await page.findByRole("button", { name: /09:00/ })).toBeVisible();
   },
 };
 
 export const Rewards: Story = {};
 
-/** Everyone listed is paid by one approval. */
+export const RewardsEmpty: Story = { args: { rewards: "empty" } };
+
+export const RewardsLoading: Story = { args: { rewards: "loading" } };
+
+export const RewardsCouldNotLoad: Story = {
+  args: { rewards: "failed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Try again" }));
+    await expect(await page.findByRole("button", { name: /Pay winners/ })).toBeVisible();
+  },
+};
+
+export const BuyTickets: Story = {
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Buy today’s tickets/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay $3" }));
+    await expect(await page.findByText("3 tickets for today’s drawing.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByRole("button", { name: /Collect prize/ })).toBeVisible();
+    await expect(page.queryByRole("button", { name: /Buy today’s tickets/ })).not.toBeInTheDocument();
+  },
+};
+
+export const NotEnoughMoney: Story = {
+  args: { outcome: "not_enough" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Buy today’s tickets/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay $3" }));
+    await userEvent.click(await page.findByRole("button", { name: "Add USDC" }));
+    await expect(await page.findByText("Send USDC on Base to the ticket wallet.")).toBeVisible();
+    // The page beneath has its own Back; the payment's comes after it.
+    await userEvent.click(page.getAllByRole("button", { name: "Back" }).at(-1)!);
+    await expect(await page.findByRole("button", { name: "Pay $3" })).toBeEnabled();
+  },
+};
+
+export const CollectPrize: Story = {
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Collect prize/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Collect $120" }));
+    await expect(await page.findByRole("heading", { name: "Collected" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Add prize money" }));
+    await expect(await page.findByText("Send prize money to this address.")).toBeVisible();
+  },
+};
+
+/** Everyone ready is paid by one approval. */
 export const PayWinners: Story = {
   play: async ({ canvasElement, args }) => {
-    const page = within(canvasElement.ownerDocument.body);
+    const page = whole(canvasElement);
     await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
-    await userEvent.click(await page.findByRole("button", { name: "Next" }));
-    await userEvent.click(await page.findByRole("button", { name: "Pay $80" }));
-    await expect(await page.findByText("$80 sent to 4 people.")).toBeVisible();
+    await userEvent.click(await page.findByRole("button", { name: "Review $60" }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByText("$60 sent to 2 people.")).toBeVisible();
     await expect(args.onPay).toHaveBeenCalledOnce();
+  },
+};
+
+/** When one payment cannot cover everyone, each ready person is paid on their own. */
+export const PayOneAtATime: Story = {
+  args: { oneAtATime: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay nightowl.pirate" }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByText("$30 sent to 1 person.")).toBeVisible();
   },
 };
 
@@ -202,12 +263,15 @@ export const PayWinners: Story = {
 export const PaymentUncertain: Story = {
   args: { outcome: "uncertain" },
   play: async ({ canvasElement, args }) => {
-    const page = within(canvasElement.ownerDocument.body);
-    await userEvent.click(page.getByRole("button", { name: /Buy today's ticket/ }));
-    await userEvent.click(await page.findByRole("button", { name: "Pay $1" }));
-    await expect(await page.findByRole("heading", { name: "We can't tell if it sent" })).toBeVisible();
-    await userEvent.click(page.getByRole("button", { name: "Done" }));
-    await expect(await page.findByRole("button", { name: /Checking payment/ })).toBeDisabled();
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Buy today’s tickets/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay $3" }));
+    await expect(await page.findByRole("heading", { name: "Checking this payment" })).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Pay $3" })).not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Close" }));
+    await userEvent.click(await page.findByRole("button", { name: /Checking payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
+    await expect(page.queryByRole("button", { name: "Pay $3" })).not.toBeInTheDocument();
     await expect(args.onPay).toHaveBeenCalledOnce();
   },
 };

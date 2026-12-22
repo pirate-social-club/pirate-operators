@@ -49,12 +49,22 @@ export interface ManagementShellProps {
   readonly active: ManagementSection | null;
   /** Names a page inside a section, such as one song. */
   readonly title?: string;
+  /** A short mark beside the heading, such as "Test money". */
+  readonly badge?: string;
   readonly onSection: (section: ManagementSection) => void;
   /** Steps back one page. */
   readonly onBack: () => void;
   /** Returns to the community. */
   readonly onExit: () => void;
   readonly children?: JSX.Element;
+}
+
+function Badge(props: { text: string }) {
+  return (
+    <span class="whitespace-nowrap rounded-full border border-border-soft px-3 py-1 text-sm font-medium text-muted-foreground">
+      {props.text}
+    </span>
+  );
 }
 
 /** The sections as a grouped list: how a phone reaches one. */
@@ -155,6 +165,7 @@ export function ManagementShell(props: ManagementShellProps) {
           closeAriaLabel="Close management"
           onCloseClick={props.active === null ? () => props.onExit() : undefined}
           onBackClick={() => props.onBack()}
+          trailingAction={props.badge ? <Badge text={props.badge} /> : undefined}
         />
         <main class="flex min-w-0 flex-1 flex-col p-5 md:p-8">
           <div class="flex w-full max-w-[640px] flex-1 flex-col gap-6">
@@ -171,6 +182,13 @@ export function ManagementShell(props: ManagementShellProps) {
                 </IconButton>
               </Show>
               <Type as="h1" variant="h2">{heading()}</Type>
+              <Show when={props.badge}>
+                {(badge) => (
+                  <span class="ms-auto max-md:hidden">
+                    <Badge text={badge()} />
+                  </span>
+                )}
+              </Show>
             </div>
             <Show
               when={props.active !== null}

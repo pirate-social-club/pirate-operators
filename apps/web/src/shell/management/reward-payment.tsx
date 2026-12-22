@@ -1,7 +1,6 @@
-// Paper Flows/Rewards/Manage, the Parts/Payments/PayStep screens: one Review
-// and one approval. Full screen on a phone, a dialog on desktop.
-import type { JSX } from "@solidjs/web";
-import { createSignal, Match, Show, Switch } from "solid-js";
+// Paper Flows/Rewards/Manage, the Tickets, TicketProblems and Win groups: one
+// Review and one approval. Full screen on a phone, a dialog on desktop.
+import { createSignal, Match, Show, Switch, untrack } from "solid-js";
 import {
   ActionFooterShell,
   Button,
@@ -11,106 +10,250 @@ import {
   ModalTitle,
   createMediaQuery,
 } from "../../design-system.ts";
-import { ErrorState } from "../../ui/error-state.tsx";
-import { taskCopy, type RewardOutcome, type RewardTask } from "./reward-tasks.ts";
+import { ErrorState, type ErrorStateTone } from "../../ui/error-state.tsx";
+import { CopyValue } from "./copy-value.tsx";
+import { taskCopy, type RewardAccounts, type RewardOutcome, type RewardTask } from "./reward-tasks.ts";
 import { RewardRows } from "./rewards-section.tsx";
 
-type Step = "review" | "sending" | Exclude<RewardOutcome, "cancelled">;
+type Step = "review" | "wrong_account" | "sending" | "done" | "uncertain" | "not_enough" | "add";
 
-export function RewardPayment(props: {
+export interface RewardPaymentProps {
   readonly task: RewardTask;
-  /** One wallet approval. A rejection counts as uncertain. */
+  readonly accounts: RewardAccounts;
+  /** One wallet approval. A failure counts as uncertain. */
   readonly onPay: (task: RewardTask) => Promise<RewardOutcome>;
-  readonly onAddFunds: () => void;
+  /** Looks again for a payment that may be out. */
+  readonly onCheck?: (task: RewardTask) => Promise<RewardOutcome>;
+  /** Winners only, and only where a second send cannot pay twice. */
+  readonly onResend?: (task: RewardTask) => Promise<RewardOutcome>;
+  /** Winners only: withdraws a payment that was declined or has not cleared. */
+  readonly onCancel?: (task: RewardTask) => Promise<void>;
   readonly onClose: () => void;
-}) {
+}
+
+async function ask(send: () => Promise<RewardOutcome>): Promise<RewardOutcome> {
+  try {
+    return await send();
+  } catch {
+    return "uncertain";
+  }
+}
+
+export function RewardPayment(props: RewardPaymentProps) {
   const desktop = createMediaQuery("(min-width: 768px)");
-  const [step, setStep] = createSignal<Step>("review");
+  const [step, setStep] = createSignal<Step>(
+    untrack(() => (props.task.checking ? "uncertain" : "review")),
+  );
+  const [declined, setDeclined] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+  const [cancelFailed, setCancelFailed] = createSignal(false);
+  /** Where the add-money screen was opened from. */
+  const [addFrom, setAddFrom] = createSignal<"not_enough" | "done">("not_enough");
   const copy = () => taskCopy(props.task);
-  const title = () =>
-    step() === "review" ? "Review" : props.task.kind === "prize" ? "Collect" : "Pay";
-  // Signal writes are batched, so a plain flag stops a second press.
+  const winners = () => props.task.kind === "winners";
+  // Signal writes are batched, so plain flags stop a second press.
   let sent = false;
+  let working = false;
+
   async function pay() {
     if (sent) return;
     sent = true;
     setStep("sending");
-    let outcome: RewardOutcome;
-    try {
-      outcome = await props.onPay(props.task);
-    } catch {
-      outcome = "uncertain";
-    }
+    const outcome = await ask(() => props.onPay(props.task));
     // Only a payment that certainly did not go out may be tried again.
-    if (outcome === "cancelled") {
+    if (outcome === "cancelled" || outcome === "wrong_account") {
       sent = false;
-      setStep("review");
+      setDeclined(outcome === "cancelled");
+      setStep(outcome === "cancelled" ? "review" : "wrong_account");
     } else setStep(outcome);
   }
-  const state = (content: JSX.Element) => (
+  async function once(work: () => Promise<void>) {
+    if (working) return;
+    working = true;
+    setBusy(true);
+    try {
+      await work();
+    } finally {
+      working = false;
+      setBusy(false);
+    }
+  }
+  const check = () =>
+    once(async () => {
+      const outcome = await ask(() => props.onCheck!(props.task));
+      if (outcome === "done") setStep("done");
+      else if (outcome === "cancelled") {
+        sent = false;
+        setStep("review");
+      }
+    });
+  // The first payment may be out, so a second send never opens Pay again.
+  const resend = () =>
+    once(async () => {
+      if ((await ask(() => props.onResend!(props.task))) === "done") setStep("done");
+    });
+  const cancel = () =>
+    once(async () => {
+      setCancelFailed(false);
+      try {
+        await props.onCancel!(props.task);
+      } catch {
+        setCancelFailed(true);
+        return;
+      }
+      props.onClose();
+    });
+
+  const adding = () => {
+    if (addFrom() === "done" || props.task.kind === "winners")
+      return {
+        title: "Prize money",
+        line: "Send prize money to this address.",
+        label: "Payout account",
+        value: props.accounts.payoutAccount,
+      };
+    return {
+      title: props.task.kind === "tickets" ? "Add USDC" : "Add funds",
+      line:
+        props.task.kind === "tickets"
+          ? "Send USDC on Base to the ticket wallet."
+          : "Send a little ETH on Base to the ticket wallet.",
+      label: "Ticket wallet",
+      value: props.accounts.ticketWallet,
+    };
+  };
+  const reviewing = () => step() === "review" || step() === "wrong_account";
+  const title = () => (step() === "add" ? adding().title : reviewing() ? "Review" : copy().header);
+  const back = () => reviewing() || step() === "add";
+  function goBack() {
+    if (step() !== "add") return props.onClose();
+    if (addFrom() === "done") return void setStep("done");
+    // Nothing was sent, so paying may be tried again.
+    sent = false;
+    setDeclined(false);
+    setStep("review");
+  }
+  function openAdd(from: "not_enough" | "done") {
+    setAddFrom(from);
+    setStep("add");
+  }
+
+  const state = (mark: { tone: ErrorStateTone; title: string; detail: string; error?: boolean }) => (
     <div class="grid min-h-64 flex-1 place-items-center px-6 py-8" aria-live="polite">
-      {content}
+      <ErrorState
+        centered
+        page={!desktop()}
+        tone={mark.tone}
+        error={mark.error}
+        title={mark.title}
+        description={mark.detail}
+      />
     </div>
   );
   const body = () => (
     <Switch>
-      <Match when={step() === "review"}>
+      <Match when={reviewing()}>
         <RewardRows rows={props.task.rows} />
       </Match>
       <Match when={step() === "sending"}>
-        {state(
-          <ErrorState
-            centered
-            tone="waiting"
-            title={
-              props.task.kind === "prize"
-                ? `Collecting ${props.task.amount}`
-                : `Sending ${props.task.amount}`
-            }
-            description="You can leave this page."
-          />,
-        )}
+        {state({ tone: "waiting", title: copy().sending, detail: "You can leave this page." })}
       </Match>
       <Match when={step() === "done"}>
-        {state(
-          <ErrorState centered tone="done" title={copy().doneTitle} description={copy().doneDetail} />,
-        )}
+        {state({ tone: "done", title: copy().doneTitle, detail: copy().doneDetail })}
       </Match>
       <Match when={step() === "not_enough"}>
-        {state(
-          <ErrorState
-            centered
-            tone="failed"
-            error
-            title="Not enough USDC"
-            description="Add USDC to this wallet, then pay again. Nothing was sent."
-          />,
-        )}
+        {state({ tone: "recoverable", title: copy().shortTitle, detail: copy().shortDetail, error: true })}
       </Match>
       <Match when={step() === "uncertain"}>
-        {state(
-          <ErrorState
-            centered
-            tone="uncertain"
-            title="We can't tell if it sent"
-            description="We're checking. Don't send again yet."
-          />,
-        )}
+        {state({
+          tone: winners() ? "calm" : "uncertain",
+          title: copy().checkingTitle,
+          detail:
+            winners() && !props.onResend
+              ? "Nothing else can be paid until it clears."
+              : copy().checkingDetail,
+        })}
+      </Match>
+      <Match when={step() === "add"}>
+        <div class="flex flex-col gap-5">
+          <p class="text-muted-foreground">{adding().line}</p>
+          <CopyValue label={adding().label} value={adding().value} />
+        </div>
       </Match>
     </Switch>
   );
+  const cancelButton = () => (
+    <Show when={winners() && props.onCancel}>
+      <Button class="w-full" variant="ghost" disabled={busy()} onClick={() => void cancel()}>
+        Cancel payment
+      </Button>
+      <Show when={cancelFailed()}>
+        <p role="alert" class="text-center text-sm text-destructive-text">Couldn’t cancel. Try again.</p>
+      </Show>
+    </Show>
+  );
   const footer = () => (
-    <Switch>
-      <Match when={step() === "review"}>
-        <Button class="w-full" onClick={() => void pay()}>{copy().action}</Button>
-      </Match>
-      <Match when={step() === "not_enough"}>
-        <Button class="w-full" onClick={() => props.onAddFunds()}>Add USDC</Button>
-      </Match>
-      <Match when={step() === "done" || step() === "uncertain"}>
-        <Button class="w-full" onClick={() => props.onClose()}>Done</Button>
-      </Match>
-    </Switch>
+    <div class="flex w-full flex-col gap-2">
+      <Switch>
+        <Match when={step() === "review"}>
+          <Show when={declined()}>
+            <p role="status" class="text-center text-sm text-warning">You declined. Nothing was sent.</p>
+          </Show>
+          <Button class="w-full" onClick={() => void pay()}>{copy().action}</Button>
+          <Show when={declined()}>
+            {cancelButton()}
+            <Show when={winners() && props.onCancel}>
+              <p class="text-center text-sm text-muted-foreground">
+                Cancelling also needs approval in your wallet.
+              </p>
+            </Show>
+          </Show>
+        </Match>
+        <Match when={step() === "wrong_account"}>
+          <p role="alert" class="text-center text-sm text-destructive-text">
+            {winners()
+              ? "Wrong account. Open the payout account in your wallet."
+              : "Wrong account. Open the ticket wallet in your wallet."}
+          </p>
+          <CopyValue
+            label={winners() ? "Payout account" : "Ticket wallet"}
+            value={winners() ? props.accounts.payoutAccount : props.accounts.ticketWallet}
+          />
+          <Button class="w-full" onClick={() => void pay()}>Try again</Button>
+        </Match>
+        <Match when={step() === "uncertain"}>
+          <Show
+            when={props.onCheck}
+            fallback={<Button class="w-full" onClick={() => props.onClose()}>Done</Button>}
+          >
+            <Button class="w-full" disabled={busy()} onClick={() => void check()}>
+              {busy() ? "Checking" : "Check again"}
+            </Button>
+          </Show>
+          <Show when={winners() && props.onResend}>
+            <Button class="w-full" variant="secondary" disabled={busy()} onClick={() => void resend()}>
+              Send again
+            </Button>
+          </Show>
+          {cancelButton()}
+        </Match>
+        <Match when={step() === "not_enough"}>
+          <Button class="w-full" onClick={() => openAdd("not_enough")}>{copy().addLabel}</Button>
+        </Match>
+        <Match when={step() === "done"}>
+          <Show
+            when={props.task.kind === "prize"}
+            fallback={<Button class="w-full" onClick={() => props.onClose()}>Done</Button>}
+          >
+            <Button class="w-full" onClick={() => openAdd("done")}>Add prize money</Button>
+            <Button class="w-full" variant="ghost" onClick={() => props.onClose()}>Done</Button>
+          </Show>
+        </Match>
+        <Match when={step() === "add" && desktop()}>
+          <Button class="w-full" variant="secondary" onClick={goBack}>Back</Button>
+        </Match>
+      </Switch>
+    </div>
   );
   return (
     <Show
@@ -124,13 +267,13 @@ export function RewardPayment(props: {
                 class="static"
                 density="compact"
                 title={title()}
-                onBackClick={step() === "review" ? () => props.onClose() : undefined}
-                onCloseClick={step() === "review" ? undefined : () => props.onClose()}
+                onBackClick={back() ? goBack : undefined}
+                onCloseClick={back() ? undefined : () => props.onClose()}
               />
             }
             bodyClass="flex flex-col px-5 pt-2"
             footer={footer()}
-            footerClass={step() === "sending" ? "hidden" : undefined}
+            footerClass={step() === "sending" || step() === "add" ? "hidden" : undefined}
           >
             <main class="flex flex-1 flex-col">
               <h1 class="sr-only">{title()}</h1>

@@ -10,6 +10,8 @@ export function ListSkeleton(
     label?: string;
     rows?: number;
     class?: string;
+    /** Rows that lead with a 48px picture rather than a round avatar. */
+    tile?: boolean;
   }>,
 ) {
   return (
@@ -29,7 +31,7 @@ export function ListSkeleton(
           data-list-skeleton-row
           class="flex items-center gap-3 border-b border-border-soft py-3"
         >
-          <Skeleton class="size-9 shrink-0 rounded-full" />
+          <Skeleton class={cn("shrink-0", props.tile ? "size-12 rounded-lg" : "size-9 rounded-full")} />
           <div class="flex min-w-0 flex-1 flex-col gap-2">
             <Skeleton class="h-3 w-[62%]" />
             <Skeleton class="h-2.5 w-[38%]" />

@@ -44,6 +44,18 @@ const supportPaths = [
   "src/verification/verify-sheet-locale.ts",
   "src/shell/notifications-content.tsx",
   "src/shell/install-sheets.tsx",
+  // Management is drawn but not mounted: the app has no route to it.
+  "src/shell/management/community-management.fixtures.ts",
+  "src/shell/management/community-management.tsx",
+  "src/shell/management/community-settings.ts",
+  "src/shell/management/copy-value.tsx",
+  "src/shell/management/dance-queue.tsx",
+  "src/shell/management/management-shell.tsx",
+  "src/shell/management/page-actions.tsx",
+  "src/shell/management/reward-payment.tsx",
+  "src/shell/management/reward-tasks.ts",
+  "src/shell/management/rewards-section.tsx",
+  "src/shell/management/settings-pages.tsx",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {

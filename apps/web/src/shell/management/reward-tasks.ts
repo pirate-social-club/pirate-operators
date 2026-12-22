@@ -1,79 +1,120 @@
 // What the Rewards section shows. Amounts arrive formatted: this layer never
 // does money arithmetic.
-export interface RewardSong {
-  readonly id: string;
-  readonly title: string;
-  readonly coverSrc?: string;
-  /** "$8 left · ends 11 November", or "Ended". */
-  readonly summary: string;
-  readonly facts: readonly RewardRow[];
-}
-
 export interface RewardRow {
   readonly label: string;
   readonly value: string;
 }
 
+export interface RewardSong {
+  readonly id: string;
+  readonly title: string;
+  readonly coverSrc?: string;
+  /** "4 entered · 2 tickets", or "6 entered · No ticket today". */
+  readonly summary: string;
+  /** "$8 left". */
+  readonly left: string;
+  readonly facts: readonly RewardRow[];
+}
+
+export interface PastDrawing {
+  readonly date: string;
+  readonly results: readonly { readonly song: string; readonly outcome: string }[];
+}
+
+export type WinnerStatus = "ready" | "paying" | "unclaimed" | "on_hold" | "paid" | "expired";
+
 export interface RewardWinner {
   readonly id: string;
   readonly name: string;
   readonly amount: string;
+  readonly status: WinnerStatus;
 }
 
 interface RewardTaskBase {
   readonly id: string;
-  readonly song: string;
   readonly amount: string;
-  /** A payment may already be out. The task stays listed but cannot be paid. */
+  /** A payment may already be out. The task opens on that check and cannot be paid. */
   readonly checking?: boolean;
   /** Review rows, in order. */
   readonly rows: readonly RewardRow[];
 }
 
 export type RewardTask =
-  | (RewardTaskBase & { readonly kind: "ticket" })
-  | (RewardTaskBase & { readonly kind: "prize" })
+  | (RewardTaskBase & { readonly kind: "tickets"; readonly songs: number; readonly tickets: number })
+  | (RewardTaskBase & { readonly kind: "prize"; readonly song: string })
   | (RewardTaskBase & {
       readonly kind: "winners";
-      /** Only people who have claimed. */
       readonly winners: readonly RewardWinner[];
-      readonly unclaimed: number;
+      /** Each ready person is paid on their own, when one payment cannot cover them. */
+      readonly oneAtATime?: boolean;
     });
 
 /**
- * How one wallet approval ended. `uncertain` means it may have been sent, so
- * the screen must not offer to pay again.
+ * How one wallet approval ended. `cancelled` and `wrong_account` mean nothing
+ * was sent. `uncertain` means it may have been, so the screen must not offer a
+ * second payment.
  */
-export type RewardOutcome = "done" | "cancelled" | "not_enough" | "uncertain";
+export type RewardOutcome = "done" | "cancelled" | "wrong_account" | "not_enough" | "uncertain";
 
-export const people = (count: number) => (count === 1 ? "1 person" : `${count} people`);
+/** The two accounts money is sent to. */
+export interface RewardAccounts {
+  readonly ticketWallet: string;
+  readonly payoutAccount: string;
+}
+
+const count = (value: number, one: string, many: string) =>
+  `${value} ${value === 1 ? one : many}`;
+export const people = (value: number) => count(value, "person", "people");
+export const ready = (winners: readonly RewardWinner[]) =>
+  winners.filter((winner) => winner.status === "ready" || winner.status === "paying").length;
 
 export function taskCopy(task: RewardTask) {
   switch (task.kind) {
-    case "ticket":
+    case "tickets":
       return {
-        title: "Buy today's ticket",
-        detail: `${task.song} · ${task.amount}`,
+        title: "Buy today’s tickets",
+        detail: `${count(task.songs, "song", "songs")} · ${task.amount}`,
         action: `Pay ${task.amount}`,
-        doneTitle: "Ticket bought",
-        doneDetail: `${task.song} is in tonight's drawing.`,
+        header: "Pay",
+        sending: `Sending ${task.amount}`,
+        doneTitle: "Tickets bought",
+        doneDetail: `${count(task.tickets, "ticket", "tickets")} for today’s drawing.`,
+        checkingTitle: "Checking this payment",
+        checkingDetail: "Nothing else can be bought until it clears.",
+        shortTitle: "Not enough USDC",
+        shortDetail: "Add USDC to the ticket wallet, then pay. Nothing was sent.",
+        addLabel: "Add USDC",
       };
     case "prize":
       return {
         title: "Collect prize",
         detail: `${task.song} · ${task.amount}`,
         action: `Collect ${task.amount}`,
+        header: "Collect",
+        sending: `Collecting ${task.amount}`,
         doneTitle: "Collected",
-        doneDetail: `${task.amount} is in your wallet.`,
+        doneDetail: `${task.amount} is in the ticket wallet. Add prize money before you pay winners.`,
+        checkingTitle: "Checking this collection",
+        checkingDetail: "Don’t collect again until it clears.",
+        shortTitle: "Can’t pay the fee",
+        shortDetail: "The ticket wallet needs a little ETH. Nothing was sent.",
+        addLabel: "Add funds",
       };
     case "winners": {
-      const count = people(task.winners.length);
+      const paid = people(ready(task.winners));
       return {
         title: "Pay winners",
-        detail: `${task.song} · ${count} · ${task.amount}`,
-        action: `Pay ${task.amount}`,
+        detail: `${paid} · ${task.amount}`,
+        action: "Approve in wallet",
+        header: "Pay",
+        sending: `Sending ${task.amount}`,
         doneTitle: "Paid",
-        doneDetail: `${task.amount} sent to ${count}.`,
+        doneDetail: `${task.amount} sent to ${paid}.`,
+        checkingTitle: "Checking this payment",
+        checkingDetail: "Nothing else can be paid until it clears. Sending again can’t pay twice.",
+        shortTitle: "Not enough prize money",
+        shortDetail: "Add prize money, then pay. Nothing was sent.",
+        addLabel: "Add prize money",
       };
     }
   }

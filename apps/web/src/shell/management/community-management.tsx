@@ -2,12 +2,18 @@
 // wizard's choices kept editable.
 import type { JSX } from "@solidjs/web";
 import { createMemo, createSignal, Match, Show, Switch } from "solid-js";
-import { DanceQueue, DanceVerdict, type QueuedDance } from "./dance-queue.tsx";
+import {
+  DanceAlreadyReviewed,
+  DanceQueue,
+  DanceVerdict,
+  type DanceQueueProps,
+  type QueuedDance,
+} from "./dance-queue.tsx";
 import type { CommunitySettings, CommunitySettingsActions, ConnectionId } from "./community-settings.ts";
 import { ManagementShell, type ManagementGroup, type ManagementSection } from "./management-shell.tsx";
-import { RewardPayment } from "./reward-payment.tsx";
-import type { RewardOutcome, RewardSong, RewardTask } from "./reward-tasks.ts";
-import { RewardRows, RewardsHome, RewardWinners } from "./rewards-section.tsx";
+import { RewardPayment, type RewardPaymentProps } from "./reward-payment.tsx";
+import type { RewardOutcome, RewardSong, RewardTask, RewardWinner } from "./reward-tasks.ts";
+import { RewardRows, RewardsHome, RewardWinners, type RewardsHomeProps } from "./rewards-section.tsx";
 import {
   AddressPage,
   ConnectionPage,
@@ -25,15 +31,41 @@ export interface CommunityManagementProps {
   readonly actions: CommunitySettingsActions;
   readonly section: ManagementSection | null;
   readonly dances: readonly QueuedDance[];
+  readonly queue?: Pick<DanceQueueProps, "state" | "someGone" | "onRetry" | "onLoadMore">;
   readonly tasks: readonly RewardTask[];
   readonly songs: readonly RewardSong[];
+  readonly rewards: Pick<RewardsHomeProps, "drawing" | "past" | "state" | "onRetry">;
+  /** Money in these rewards is not real. */
+  readonly testMoney?: boolean;
+  readonly payments: Pick<RewardPaymentProps, "accounts" | "onPay" | "onCheck" | "onResend" | "onCancel">;
   readonly renderDance: (id: string) => JSX.Element;
   readonly renderReference?: (id: string) => JSX.Element;
   readonly onSection: (section: ManagementSection | null) => void;
-  readonly onVerdict: (id: string, verdict: "pass" | "not_passed") => Promise<void>;
-  readonly onPay: (task: RewardTask) => Promise<RewardOutcome>;
-  readonly onAddFunds: () => void;
+  readonly onVerdict: (
+    id: string,
+    verdict: "pass" | "not_passed",
+  ) => Promise<"already_reviewed" | void>;
   readonly onExit: () => void;
+}
+
+/**
+ * One winner of a payment that cannot cover everyone. It keeps the task's id:
+ * nothing else in that task may be paid while this payment is unclear.
+ */
+function payOne(
+  task: Extract<RewardTask, { kind: "winners" }>,
+  winner: RewardWinner,
+): RewardTask {
+  return {
+    ...task,
+    amount: winner.amount,
+    winners: [winner],
+    rows: [
+      { label: "Person", value: winner.name },
+      { label: "Amount", value: winner.amount },
+      ...task.rows.filter((row) => row.label === "From"),
+    ],
+  };
 }
 
 export function CommunityManagement(props: CommunityManagementProps) {
@@ -52,7 +84,11 @@ export function CommunityManagement(props: CommunityManagementProps) {
   const tasks = createMemo(() =>
     props.tasks.map((task) => (locked().has(task.id) ? { ...task, checking: true } : task)),
   );
-  const [deciding, setDeciding] = createSignal(false);
+  const [savingId, setSavingId] = createSignal<string | null>(null);
+  const [failedId, setFailedId] = createSignal<string | null>(null);
+  const [reviewed, setReviewed] = createSignal(false);
+  // Signal writes are batched, so a plain set stops a second press.
+  const saving = new Set<string>();
   const dance = () => props.dances.find((item) => item.id === danceId()) ?? null;
   const song = () => props.songs.find((item) => item.id === songId()) ?? null;
 
@@ -106,24 +142,58 @@ export function CommunityManagement(props: CommunityManagementProps) {
     setLinkId(null);
     setReplacing(false);
   }
-  async function pay(task: RewardTask): Promise<RewardOutcome> {
+  /** Holds a task while its payment is out, or may be. */
+  async function send(
+    task: RewardTask,
+    work: (task: RewardTask) => Promise<RewardOutcome>,
+  ): Promise<RewardOutcome> {
     setLocked((ids) => new Set(ids).add(task.id));
-    const outcome = await props.onPay(task);
-    if (outcome === "cancelled" || outcome === "not_enough")
+    const outcome = await work(task);
+    if (outcome === "cancelled" || outcome === "wrong_account" || outcome === "not_enough")
       setLocked((ids) => new Set([...ids].filter((id) => id !== task.id)));
     return outcome;
   }
+  const release = (id: string) =>
+    setLocked((ids) => new Set([...ids].filter((item) => item !== id)));
+  async function checkPayment(task: RewardTask): Promise<RewardOutcome> {
+    const outcome = await props.payments.onCheck!(task);
+    if (outcome === "done" || outcome === "cancelled") release(task.id);
+    return outcome;
+  }
+  async function resendPayment(task: RewardTask): Promise<RewardOutcome> {
+    const outcome = await props.payments.onResend!(task);
+    if (outcome === "done") release(task.id);
+    return outcome;
+  }
+  async function cancelPayment(task: RewardTask) {
+    await props.payments.onCancel!(task);
+    release(task.id);
+  }
+  function openDance(id: string | null) {
+    setFailedId(null);
+    setDanceId(id);
+  }
   async function decide(id: string, verdict: "pass" | "not_passed") {
-    if (deciding()) return;
-    setDeciding(true);
+    if (saving.has(id)) return;
+    saving.add(id);
+    setSavingId(id);
+    setFailedId(null);
     try {
-      await props.onVerdict(id, verdict);
-      setDanceId(null);
+      const result = await props.onVerdict(id, verdict);
+      // The owner may have left this dance while it saved.
+      if (danceId() === id) {
+        if (result === "already_reviewed") setReviewed(true);
+        setDanceId(null);
+      }
+    } catch {
+      setFailedId(id);
     } finally {
-      setDeciding(false);
+      saving.delete(id);
+      setSavingId((current) => (current === id ? null : current));
     }
   }
   return (
+    <Show when={!reviewed()} fallback={<DanceAlreadyReviewed onBack={() => setReviewed(false)} />}>
     <Show
       when={dance()}
       fallback={
@@ -137,6 +207,9 @@ export function CommunityManagement(props: CommunityManagementProps) {
             groups={groups()}
             active={props.section}
             title={pageTitle()}
+            badge={
+              props.testMoney && props.section === "rewards" && !pageTitle() ? "Test money" : undefined
+            }
             onSection={(section) => {
               leavePages();
               props.onSection(section);
@@ -149,7 +222,7 @@ export function CommunityManagement(props: CommunityManagementProps) {
           >
             <Switch>
               <Match when={props.section === "queue"}>
-                <DanceQueue dances={props.dances} onOpen={setDanceId} />
+                <DanceQueue {...props.queue} dances={props.dances} onOpen={openDance} />
               </Match>
               <Match when={props.section === "hidden"}>
                 <HiddenPostsPage
@@ -197,15 +270,23 @@ export function CommunityManagement(props: CommunityManagementProps) {
                 )}
               </Match>
               <Match when={winners()}>
-                {(task) => <RewardWinners task={task()} onNext={() => setPaying(task())} />}
+                {(task) => (
+                  <RewardWinners
+                    task={task()}
+                    onReview={() => setPaying(task())}
+                    onPayOne={(winner) => setPaying(payOne(task(), winner))}
+                  />
+                )}
               </Match>
               <Match when={song()}>{(current) => <RewardRows rows={current().facts} />}</Match>
               <Match when={props.section === "rewards"}>
                 <RewardsHome
+                  {...props.rewards}
                   tasks={tasks()}
                   songs={props.songs}
                   onTask={(task) => {
-                    if (task.kind === "winners") setWinners(task);
+                    // An unclear payment opens on its check, not on the list to pay from.
+                    if (task.kind === "winners" && !task.checking) setWinners(task);
                     else setPaying(task);
                   }}
                   onSong={(item) => setSongId(item.id)}
@@ -218,8 +299,11 @@ export function CommunityManagement(props: CommunityManagementProps) {
             {(task) => (
               <RewardPayment
                 task={task()}
-                onPay={pay}
-                onAddFunds={props.onAddFunds}
+                accounts={props.payments.accounts}
+                onPay={(item) => send(item, props.payments.onPay)}
+                onCheck={props.payments.onCheck ? checkPayment : undefined}
+                onResend={props.payments.onResend ? resendPayment : undefined}
+                onCancel={props.payments.onCancel ? cancelPayment : undefined}
                 onClose={() => {
                   setPaying(null);
                   leavePages();
@@ -235,11 +319,13 @@ export function CommunityManagement(props: CommunityManagementProps) {
           dance={current()}
           video={props.renderDance(current().id)}
           reference={props.renderReference?.(current().id)}
-          busy={deciding()}
+          saving={savingId() === current().id}
+          saveFailed={failedId() === current().id}
           onVerdict={(verdict) => void decide(current().id, verdict)}
-          onBack={() => setDanceId(null)}
+          onBack={() => openDance(null)}
         />
       )}
+    </Show>
     </Show>
   );
 }
