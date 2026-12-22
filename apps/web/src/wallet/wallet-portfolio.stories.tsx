@@ -3,6 +3,7 @@ import { onCleanup } from "solid-js";
 import { expect, fn, userEvent, within } from "storybook/test";
 import { LiveRewardWallet } from "../live/rewards.tsx";
 import { WalletPage, type WalletPageProps } from "../live/wallet-page.tsx";
+import { VerifySheet } from "../verification/verify-sheet.tsx";
 import type { LocaleCode } from "../locale.ts";
 import {
   createWalletStoryData,
@@ -59,6 +60,26 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Ready: Story = {};
+
+// The shared check over the Wallet. The claim and send screens are unchanged.
+export const ProveHumanOverWallet: Story = {
+  name: "Prove you're human over the Wallet (planned)",
+  render: (args) => (
+    <>
+      <WalletRouteFixture {...args} />
+      <VerifySheet
+        state={{ step: "start" }}
+        device={window.matchMedia("(max-width: 767px)").matches ? "iphone" : "desktop"}
+        onChoose={fn()}
+        onOpenApp={fn()}
+        onBack={fn()}
+        onCancel={fn()}
+        onRetry={fn()}
+        onClose={fn()}
+      />
+    </>
+  ),
+};
 
 export const Loading: Story = {
   args: { scenario: "loading" },
