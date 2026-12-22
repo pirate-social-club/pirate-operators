@@ -433,7 +433,7 @@ test("flip failure while broadcasting retains previous camera and cleans up aban
   expect(reopenedFront.stopped).toBe(false);
   expect(ui.mic.stopped).toBe(false);
   expect(ui.replaceVideoTrack).toHaveBeenCalledWith(reopenedFront);
-  expect(ui.host.textContent).toContain("Couldn’t start the camera. Close other apps.");
+  expect(ui.host.textContent).toContain("Couldn’t switch cameras.");
 
   // Failure 2: openPreview returns streams without usable video tracks -> stray audio is cleaned up and first camera reopens.
   const strayAudio1 = new FakeTrack("audio", "stray-audio-1");
@@ -460,7 +460,7 @@ test("flip failure while broadcasting retains previous camera and cleans up aban
   expect(reopenedFront2.stopped).toBe(false);
   expect(ui.mic.stopped).toBe(false);
   expect((ui.video().srcObject as unknown as MediaStream).getVideoTracks()).toEqual([reopenedFront2]);
-  expect(ui.host.textContent).toContain("Couldn’t start the camera. Close other apps.");
+  expect(ui.host.textContent).toContain("Couldn’t switch cameras.");
 
   // Facing mode stayed "user", so the next retry still asks for "environment".
   const workingRear = new FakeTrack("video", "working-rear");
@@ -626,7 +626,7 @@ test("in-flight flip completion or error during End live or after authority loss
   finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui1.host.querySelector("[data-live-ended]")).toBeTruthy();
-  expect(ui1.host.textContent).not.toContain("Couldn’t start the camera. Close other apps.");
+  expect(ui1.host.textContent).not.toContain("Couldn’t switch cameras.");
 
   unmount();
 
@@ -648,7 +648,7 @@ test("in-flight flip completion or error during End live or after authority loss
   finishEnd2({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui2.host.querySelector("[data-live-ended]")).toBeTruthy();
-  expect(ui2.host.textContent).not.toContain("Couldn’t start the camera. Close other apps.");
+  expect(ui2.host.textContent).not.toContain("Couldn’t switch cameras.");
 
   unmount();
 
@@ -671,7 +671,7 @@ test("in-flight flip completion or error during End live or after authority loss
   expect(lateRear3.stopped).toBe(true);
   expect(ui3.replaceVideoTrack).not.toHaveBeenCalled();
   expect(ui3.host.textContent).toContain("This camera stopped broadcasting.");
-  expect(ui3.host.textContent).not.toContain("Couldn’t start the camera. Close other apps.");
+  expect(ui3.host.textContent).not.toContain("Couldn’t switch cameras.");
 
   unmount();
 
@@ -694,7 +694,7 @@ test("in-flight flip completion or error during End live or after authority loss
 
   expect(rear4.stopped).toBe(true);
   expect(ui4.host.textContent).toContain("This camera stopped broadcasting.");
-  expect(ui4.host.textContent).not.toContain("Couldn’t start the camera. Close other apps.");
+  expect(ui4.host.textContent).not.toContain("Couldn’t switch cameras.");
 });
 
 test("flip camera is disabled until the initial preview resolves, preventing concurrent pre-preview pulls", async () => {
@@ -1068,7 +1068,7 @@ test("when both flip attempts fail, reopening the first camera keeps the broadca
   expect(ui.replaceVideoTrack).toHaveBeenCalledWith(reopenedFront);
   expect(ui.heartbeat.mock.calls.some(([, failed]) => failed)).toBe(false);
   expect(ui.host.textContent).toContain("You are live");
-  expect(ui.host.textContent).toContain("Couldn’t start the camera. Close other apps.");
+  expect(ui.host.textContent).toContain("Couldn’t switch cameras.");
 });
 
 test("only when neither the second camera nor reopening the first succeeds does a flip interrupt the broadcast", async () => {

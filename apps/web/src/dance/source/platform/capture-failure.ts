@@ -114,7 +114,7 @@ export function createCaptureFailureBoundary(input: {
     const changed = input.dimensionsChanged();
     sourceError = new VideoCaptureError(
       changed ? "orientation_lost" : "encoder_failed",
-      "The recording stopped. Record again.",
+      changed ? "Don’t turn your phone while recording. Record again." : "The recording stopped. Record again.",
     );
     fail(sourceError.reason, sourceError.message);
   }

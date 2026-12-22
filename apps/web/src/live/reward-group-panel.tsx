@@ -267,17 +267,17 @@ export function RewardGroupPanel(props: {
         return `Entries open at ${time(opensAt)}.`;
       if (cutoffAt !== undefined && now() < cutoffAt)
         return `Entries close at ${time(cutoffAt)}.`;
-      return "Still working. You can leave and come back.";
+      return "Waiting for the closing time to be confirmed.";
     }
     if (phase === "sealing")
       return `Sealing the entries. The deadline is ${time(sealBeforeMs)}.`;
     if (phase === "sealed")
       return next === "settle"
         ? "The random result is ready."
-        : "Still working. You can leave and come back.";
+        : "Entries are closed. Waiting for the result.";
     if (phase === "missed")
       return "The seal deadline passed. This drawing pays nobody.";
-    if (phase === "blocked") return "Still working. You can leave and come back.";
+    if (phase === "blocked") return "The drawing can’t continue yet.";
     const record = props.offers.find((o) => o.offerId === value.offerId);
     return record?.state === "no_prize"
       ? "The drawing is settled with no prize."

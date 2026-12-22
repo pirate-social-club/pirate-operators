@@ -401,7 +401,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       if (!flipStillValid()) return;
       if (previousVideoTracks.some((track) => track.readyState !== "ended")) {
-        setError("Couldn’t start the camera. Close other apps.");
+        setError("Couldn’t switch cameras.");
         return;
       }
       const restored = await openCamera(previousFacing);
@@ -410,7 +410,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         const result = await installCamera(restored, previousFacing);
         if (result === "aborted") return;
         if (result === "installed") {
-          setError("Couldn’t start the camera. Close other apps.");
+          setError("Couldn’t switch cameras.");
           return;
         }
       }

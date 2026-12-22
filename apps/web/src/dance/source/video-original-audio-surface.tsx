@@ -94,7 +94,7 @@ export function OriginalVideoCaptureSurface(
                 <Match when={status() === "capability_unavailable"}>
                   <CaptureMessage
                     action="Upload a video"
-                    body="Try another browser."
+                    body="Upload a video instead."
                     icon={<IconWarningCircle class="size-7" />}
                     title="This browser can’t record"
                     onAction={props.onUpload}

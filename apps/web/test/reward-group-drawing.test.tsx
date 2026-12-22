@@ -309,7 +309,7 @@ test("two clicks in one tick send one request", async () => {
   finish({ body: { ...drawing, phase: "sealed", next: "wait" } });
   await settle();
   expect(s.writes).toEqual([{ action: "close", offerId: drawing.offerId }]);
-  expect(p.text()).toContain("Still working. You can leave and come back.");
+  expect(p.text()).toContain("Entries are closed. Waiting for the result.");
 });
 
 test("an older read cannot replace the state after an action", async () => {
@@ -324,7 +324,7 @@ test("an older read cannot replace the state after an action", async () => {
   finish({ body: { ...drawing, phase: "open", next: "close" } });
   await settle();
   expect(p.buttons()).toEqual([]);
-  expect(p.text()).toContain("Still working. You can leave and come back.");
+  expect(p.text()).toContain("Entries are closed. Waiting for the result.");
 });
 
 test("Close is withdrawn at the seal deadline until the server answers again", async () => {
@@ -436,7 +436,7 @@ test("a refused continuation that has not advanced the opening reports the refus
 test("blocked before the first drawing is visible and rereads without sending", async () => {
   const s = server({ phase: "blocked", next: "wait", retryAfterMs: 5000 });
   const p = await page();
-  expect(p.text()).toContain("Still working. You can leave and come back.");
+  expect(p.text()).toContain("The drawing can’t continue yet.");
   expect(p.buttons()).toEqual([]);
   s.state = { phase: "idle", next: "open" };
   await settle(5100);

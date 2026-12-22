@@ -93,7 +93,7 @@ export function createCommunityMembership(options: {
       sync();
       if (!owner || g !== generation || current.key !== owner.key ||
         current.csrf !== owner.csrf)
-        throw new MemberActionError("stale", "This changed. Check the original request.");
+        throw new MemberActionError("stale", "This changed. Check again.");
       return current;
     };
   }
@@ -146,7 +146,7 @@ export function createCommunityMembership(options: {
     ownerScope = value.ownerScope;
     joinRevision = value.revision;
   }
-  const message = (error: unknown) => readableError(error, "Check the original request again.");
+  const message = (error: unknown) => readableError(error, "Check again.");
   const stale = (error: unknown) => error instanceof MemberActionError &&
     (error.code === "stale" || error.code === "sign_in");
   async function readJoin(guard: () => MemberOwner) {

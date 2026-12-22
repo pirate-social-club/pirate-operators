@@ -59,13 +59,13 @@ export function mediaErrorText(code: string) {
     media_video_invalid:
       "Choose an MP4, MOV or WebM video with a valid picture.",
     media_recording_mismatch:
-      "That video didn’t work. Choose another.",
+      "That file didn’t match. Choose it again.",
     media_song_revision_changed:
       "This changed. Reload to continue.",
     media_account_inactive:
       "Reconnect your community account before continuing.",
     media_upload_expired:
-      "The upload didn’t finish. Continue with your saved recording.",
+      "The upload expired. Start again with the same recording.",
     media_too_large: "Choose a video smaller than 32 MiB.",
     media_retry_unavailable:
       "That video didn’t work. Choose another.",

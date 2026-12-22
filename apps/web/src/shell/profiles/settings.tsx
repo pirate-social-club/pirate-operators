@@ -62,7 +62,7 @@ export function CommunityAccountSettings(
         setError(
           action === "private-history" &&
             (error as { code?: string })?.code === "study_history_expired"
-            ? "This isn’t here."
+            ? "This history has expired."
             : failure,
         );
     } finally {

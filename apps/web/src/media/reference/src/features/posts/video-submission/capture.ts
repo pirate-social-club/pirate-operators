@@ -766,7 +766,7 @@ export async function startOriginalVideoCapture(
         const failure = new VideoCaptureError(
           changed ? "orientation_lost" : "encoder_failed",
           changed
-            ? "Capture dimensions changed. Retake in one orientation."
+            ? "Don’t turn your phone while recording. Record again."
             : "Recording failed. Try again or upload a video.",
         );
         encodeError ??= failure;
