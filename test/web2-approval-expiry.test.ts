@@ -222,6 +222,60 @@ test("a registrar that cannot renew leaves setup stopped and intact", async () =
   }
 });
 
+test("an unsigned approval with little time left is held, renewed at its end and signed once", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  const at = (view: Awaited<ReturnType<Fixture["state"]>>) =>
+    Number((view.challenge as { message: { expiresAt: string } }).message.expiresAt);
+  const renew = () => f.post("approval-renew", {});
+  try {
+    const first = await earlier(() => f.send("prepare", f.prepareInput), 1900);
+    assert.equal(first.approvalRenewal, undefined);
+    // 910 of its 1800 seconds have passed.
+    const held = await earlier(() => f.state(), 990);
+    assert.deepEqual(held.approvalRenewal, { at: at(first), due: false });
+    const early = await earlier(renew, 990);
+    assert.equal(early.status, 409);
+    assert.equal(early.body.code, "web2_approval_renewal_not_due");
+    assert.equal(at(await earlier(() => f.state(), 990)), at(first), "nobody can end it early");
+
+    assert.deepEqual((await f.state()).approvalRenewal, { at: at(first), due: true });
+    let view = await f.send("approval-renew", {});
+    assert.equal(view.approvalRenewal, undefined);
+    assert.equal(view.approvalExpired, false, "nothing was signed, so nothing is asked for again");
+    assert(at(view) > at(first));
+    assert.equal((await renew()).status, 409);
+    view = await f.send("authorize", { signature: await f.sign(view.challenge) });
+    assert.equal(view.enrollmentStep, "install");
+    assert.equal((await renew()).status, 409, "a signed approval is never replaced");
+    assert.deepEqual((await saved(f)).rejectedAuthorizations, []);
+    await f.install();
+    assert.equal(f.broadcasts(), 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("approval 1 still works 25 hours later, after registration opens", async () => {
+  const f = await hostedWizardFixture({ scriptedInstallation: true, challengeSeconds: 2_592_000 });
+  try {
+    f.closeRegistrar();
+    await earlier(() => approve(f), 25 * 3600);
+    const { controllerSignature } = await saved(f);
+    assert(controllerSignature);
+    await f.restart();
+    assert.equal((await f.state()).registrationService, "closed");
+    f.openRegistrar();
+    assert.equal((await f.state()).registrationService, "open");
+    await f.install();
+    const journal = await saved(f);
+    assert.equal(journal.controllerSignature, controllerSignature);
+    assert.deepEqual(journal.rejectedAuthorizations, []);
+    assert.equal(f.broadcasts(), 1);
+  } finally {
+    await f.close();
+  }
+});
+
 test("signing after the deadline asks for the renewed approval", async () => {
   const f = await hostedWizardFixture({ scriptedInstallation: true });
   try {

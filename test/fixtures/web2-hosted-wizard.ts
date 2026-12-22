@@ -105,6 +105,8 @@ export async function hostedWizardFixture(
     /** Seed only the service-admitted funding enrollment preparation. The test
      * still uses the Wizard's real authorize/install/registration sequence. */
     fundedEnrollment?: boolean;
+    /** Seconds that an enrollment approval lasts. */
+    challengeSeconds?: number;
     /** Keep the submitted registration in the mempool until the test calls mine(). */
     holdRegistration?: boolean;
     invalidDeployment?: boolean;
@@ -259,8 +261,8 @@ export async function hostedWizardFixture(
       funder: web2Other.address.toLowerCase() as Address,
       registrarRevision: "1",
       noticeSha256: hashText(notice),
-      inviteMaxSeconds: 3600,
-      challengeSeconds: 1800,
+      inviteMaxSeconds: Math.max(3600, options.challengeSeconds ?? 0),
+      challengeSeconds: options.challengeSeconds ?? 1800,
       maxSafeBlockAgeSeconds: 600,
       broadcastRetrySeconds: 10,
       maxBroadcastAttempts: 3,

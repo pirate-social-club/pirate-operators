@@ -135,10 +135,13 @@ const OWNER_APPROVAL_ACTIONS = [
   "prepare",
   "resume-prepare",
   "authorize",
+  "approval-renew",
   "redeem",
   "installation-prepare",
   "install",
 ];
+/** An unsigned approval with less time than this is not offered. */
+const APPROVAL_HOLD_SECONDS = 900;
 function inputAddress(value: unknown, role: "controller" | "publisher") {
   insist(
     typeof value === "string" &&
@@ -192,6 +195,9 @@ export interface Web2WizardView {
   controllerAuthorized: boolean;
   /** The last approval expired, and the one in `challenge` replaces it. */
   approvalExpired: boolean;
+  /** Too little time is left to offer the first approval. It is renewed once
+   * `at` (Unix seconds) has passed, which is when it becomes `due`. */
+  approvalRenewal?: { at: number; due: boolean };
   /** A first registration attempt ended without an acknowledgement and no
    * registration is recorded. Only registration-status (read-only) or an
    * explicit redeem may follow; nothing redeems on its own. */
@@ -645,6 +651,15 @@ export async function createWeb2Setup(
     activationCommunityChecked = true;
   }
   let approvalExpired = false;
+  /** The registrar renews only an expired approval, so nobody else can replace
+   * one that the owner may be signing. Setup waits for that moment instead. */
+  function approvalRenewal() {
+    if (enrollmentStep(journal) !== "approve" || !approvalRenewable(journal)) return undefined;
+    const at = journal.prepared!.expiresAt, left = at - clock();
+    // A policy with short approvals must still have time to offer one.
+    const hold = Math.min(APPROVAL_HOLD_SECONDS, Math.floor(policy.challengeSeconds / 2));
+    return left < hold ? { at, due: left <= 0 } : undefined;
+  }
   /** Ask the registrar for the current approval. It renews an expired one and
    * returns any other unchanged. True when there is a new one to sign. */
   async function renewApproval(): Promise<boolean> {
@@ -750,6 +765,7 @@ export async function createWeb2Setup(
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
       : null;
+    const renewal = approvalRenewal();
     const publishingView = publishing.snapshot(nowSeconds);
     const view: Web2WizardView = structuredClone({
       schema: "pirate.web2-wizard-view/1",
@@ -800,6 +816,7 @@ export async function createWeb2Setup(
       ...(needsRegistrar() ? { registrationService } : {}),
       controllerAuthorized: Boolean(journal.controllerSignature),
       approvalExpired: approvalExpired && !journal.controllerSignature,
+      ...(renewal ? { approvalRenewal: renewal } : {}),
       registrationRetryRequired: !busy && registrationAmbiguous(),
       installationUnconfirmed: !busy && journal.pending === "install",
       fundingAvailable: Boolean(e?.allowanceId),
@@ -1111,6 +1128,13 @@ export async function createWeb2Setup(
           "web2_controller_proof_required",
           409,
         );
+        journal.phase = "prepared";
+      } else if (action === "approval-renew") {
+        exact(body, []);
+        insist(approvalRenewal()?.due, "web2_approval_renewal_not_due", 409);
+        // Nothing was signed, so the owner is not asked to approve again.
+        await renewApproval();
+        approvalExpired = false;
         journal.phase = "prepared";
       } else if (action === "registration-status") {
         // Status only: never redeems or tops up.

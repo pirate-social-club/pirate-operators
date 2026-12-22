@@ -78,7 +78,7 @@ Never reload the setup tab. Some setup pages send their next step by themselves 
 
 The TXT value exists only after the tool has saved the domain. The answer tool below shows the hold, and `dns.json` in the handoff directory holds the record to publish.
 
-The hold can wait as long as the paired session and the domain challenge last, which is seven days. This is a technical limit and not a deadline for the owner.
+The hold can wait as long as the domain challenge lasts, which is seven days. The paired session lasts 30. This is a technical limit and not a deadline for the owner.
 
 The tool clicks Check only once, and a failed check ends the run. Before answering, confirm both of these.
 
@@ -153,12 +153,12 @@ While enrollment is armed, `observe` reports `prepared`. Only the reply to `arm-
 
 1. Finish the check that belongs to the hold.
 2. Use the separate safe-block check in the launch order. Run `connect` for Connect and Approvals 1 and 2, then `prompt` for Approvals 3 and 4 and site sign-in. The browser tool does not check the age for an invitation.
-3. Before Approvals 1 and 2, run the answer tool once more and read `secondsLeft`. Approval 1 needs 900 seconds and Approval 2 needs 600. The wait in item 2 uses up this time, so an earlier reading does not count.
+3. Before Approvals 1 and 2, run the answer tool once more and read `secondsLeft`. Approval 1 needs 900 seconds and Approval 2 needs 600. Below 900 before Approval 1, the page waits for the end of the approval and renews it by itself, and the answer tool says `approval_renewing`. Answer the same question again once the page offers Approval 1. The wait in item 2 uses up this time, so an earlier reading does not count.
 4. Report both numbers to the reviewer, who then invites the owner or holds.
 
 For Approval 1, the answer tool shows the time while the next question, `before-install`, is waiting. For Approval 2, it shows it while `before-delivery` is waiting.
 
-Invite Approval 1 as early as possible. Planning, review and arming now follow it, and `before-install` still needs 600 seconds after them. If Approval 1 is invited with only 900 seconds left, just 300 remain for all of that. In the recorded runs `plan` took 51 seconds and `arm-service` up to 142, without the review between them.
+With a policy of 30 days there is time for a pause after Approval 1. With a short one, invite Approval 1 as early as possible. Planning, review and arming now follow it, and `before-install` still needs 600 seconds after them. If Approval 1 is invited with only 900 seconds left, just 300 remain for all of that. In the recorded runs `plan` took 51 seconds and `arm-service` up to 142, without the review between them.
 
 The approval time starts when the owner connects. Before Connect is invited, have everything ready for the signer comparison, the balance read, the safe-block check and arming, so that they can be done without delay.
 
@@ -175,7 +175,7 @@ Stop the attended service by the host runbook, not with `systemctl stop`. When t
 3. Open the forward again on the same local port. The tool is tied to that address and refuses any other.
 4. Start the attended boot and send the new code with `--code`.
 
-At `pair-again`, `connection_lost` means the tool stopped before clicking Connect. Only in that case can the operator submit the same unused code once the forward works. Never reuse a code after any other result. For an expired or refused code, type `pair` in the attended boot terminal and press Enter. It prints a fresh 30-minute code without another restart. Never request a code after `pairing_unconfirmed`.
+At `pair-again`, `connection_lost` means the tool stopped before clicking Connect. Only in that case can the operator submit the same unused code once the forward works. Never reuse a code after any other result. For an expired or refused code, type `pair` in the attended boot terminal and press Enter. It prints a fresh 24-hour code without another restart. Never request a code after `pairing_unconfirmed`.
 
 If the tool cannot establish the result of the click, `pairing_unconfirmed` closes the remaining write permissions. The tool asks for no further code. Keep `finish` open and report the stop to the reviewer. It accepts only `hard_stop`.
 
@@ -197,10 +197,10 @@ Only `hard_stop` remains in these cases. After `pairing_unconfirmed`, `finish` r
 
 | Situation | Where it stops |
 | --- | --- |
-| The approval was renewed before Approval 1 | `connected` or `prepared`, `approval_expired` |
-| Fewer than 900 seconds remain before Approval 1 | `prepared`, `approval_time_short` |
+| The approval ended and the host cannot renew it, or it was signed too late | `connected` or `prepared`, `approval_expired` |
+| Fewer than 900 seconds remain before Approval 1 and the host does not renew it | `prepared`, `approval_time_short` |
 | Approval 1 is signed, but less than 600 seconds remain | `before-install`, `approval_time_short` |
-| The enrollment approval was renewed after `prepared` passed | `before-install`, `identity_mismatch` |
+| The enrollment is another one than `prepared` accepted, or its approval ends earlier | `before-install`, `identity_mismatch` |
 | The second pairing may have used the code and its outcome is unknown | `finish`, `pairing_unconfirmed` |
 | The limits are opened before the restart | `before-delivery` or `pair-again`, `publishing_too_early` |
 | The limits are opened before `before-publishing` passes | `before-publishing`, `publishing_too_early` |

@@ -268,7 +268,7 @@ The configuration has mode `0600` and the schema `pirate.web2-upgrade-approval-p
 
 Both actions first prepare the upgrade again in a temporary folder inside `directory` and refuse if the plan, request or review differs. This reads both build archives in full, so keep them on the server until the upgrade has started. The temporary folder is removed afterwards, also after a refusal. Only a killed process can leave a `check-*` folder behind. It holds no secret and can be deleted. `directory` must be separate from every folder of the installation.
 
-The forwarding command, the address and the pairing code are in `owner-access.txt` in that directory, and never in the output. An unused code is replaced after 30 minutes.
+The forwarding command, the address and the pairing code are in `owner-access.txt` in that directory, and never in the output. An unused code is replaced after 24 hours, or 30 minutes after ten wrong tries.
 
 The command exits 0 when the approval is saved, 2 when it was closed first and 1 when it refused. Then `--action verify` with the same configuration checks the saved approval against the installed records, the release approver's signature and deadline, and the chain. Its output field `commitment` is the record for `controllerApprovalFile`.
 

@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
-import { OPERATOR_SESSION_TTL_MS, PAIRING_CODE_TTL_MS } from "../deploy/linux/paired-operator-session.ts";
+import { OPERATOR_SESSION_TTL_MS, PAIRING_CODE_TTL_MS, PAIRING_LOCKOUT_MS } from "../deploy/linux/paired-operator-session.ts";
 import { startUnattendedPairingRenewal } from "../deploy/linux/web2-service.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { createEchoRuntime, createGate, createManualClock, pairBrowser, withTimeout } from "./fixtures/wizard-pairing.ts";
@@ -157,7 +157,7 @@ test("a request exactly at expiry clears the code, and renewal still issues one 
   assert.equal((await pairBrowser(s.paired.origin, last.code)).status, 303);
 });
 
-test("ten bad attempts do not bring a new code early, and the code issued after expiry starts a new count", async (t) => {
+test("ten bad attempts bring a new code after 30 minutes and not before, and it starts a new count", async (t) => {
   const s = await start(t);
   s.renew(openPrivate(t, s.outputFile));
   const bad = async () => {
@@ -167,18 +167,32 @@ test("ten bad attempts do not bring a new code early, and the code issued after 
   for (let i = 0; i < 10; i++) await bad();
   assert.equal((await pairBrowser(s.paired.origin, s.initialCode)).status, 403, "the limit was reached");
   await s.moreChecks();
-  s.advance(PAIRING_CODE_TTL_MS - 1);
+  assert.equal(PAIRING_LOCKOUT_MS, 30 * 60_000);
+  s.advance(PAIRING_LOCKOUT_MS - 1);
   await s.moreChecks();
-  assert.equal(s.written(), "", "no code before expiry");
+  assert.equal(s.written(), "", "no code before the lockout ends");
 
   s.advance(1);
   await until(() => s.written() !== "", "renewed code");
   for (let i = 0; i < 9; i++) await bad();
   const [renewed] = renewedCodes(s.written());
   assert.equal((await pairBrowser(s.paired.origin, renewed!.code)).status, 303, "nine failures leave one attempt");
+  s.advance(PAIRING_LOCKOUT_MS);
+  assert.equal(await s.paired.renewExpiredPairing(() => true), null, "the tenth attempt paired, so no code follows");
 });
 
-test("renewal never resumes after the seven-day session ends", async (t) => {
+test("ten bad attempts near the end of a code do not delay the next one", async (t) => {
+  const s = await start(t);
+  s.advance(PAIRING_CODE_TTL_MS - 60_000);
+  for (let i = 0; i < 10; i++)
+    assert.equal((await pairBrowser(s.paired.origin, randomBytes(32).toString("base64url"))).status, 403);
+  s.advance(60_000 - 1);
+  assert.equal(s.paired.pairingRenewal(), "waiting");
+  s.advance(1);
+  assert.equal(s.paired.pairingRenewal(), "due");
+});
+
+test("renewal never resumes after the 30-day session ends", async (t) => {
   const s = await start(t);
   const reply = await pairBrowser(s.paired.origin, s.initialCode);
   assert.equal(reply.status, 303);

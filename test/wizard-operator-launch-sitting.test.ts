@@ -205,7 +205,8 @@ test("Approval 1 is released unarmed, and Approval 2 only once this exact enroll
     otherMessage, otherPlan,
     // Both agree with each other, but not with what was offered.
     (v: Row) => { otherMessage(v); otherPlan(v); },
-    (v: Row) => { v.challenge.message.expiresAt = String(nowSeconds() + 7_200); },
+    // A renewal can only move the end later.
+    (v: Row) => { v.challenge.message.expiresAt = String(Number(v.challenge.message.expiresAt) - 1); },
     (v: Row) => { v.selection = { ...v.selection, controller: OTHER_ADDRESS }; },
   ]) assert.equal(await refusedAt(t, "before-install", (w) => change(w.view)), "identity_mismatch");
 });
@@ -228,6 +229,31 @@ test("Approval 1 needs 900 seconds and Approval 2 needs 600, by the later of the
     }), "approval_expired");
   for (const expiresAt of [undefined, 1_900_000_000, "soon", "0", "9".repeat(20)])
     assert.equal(await refusedAt(t, "connected", (w) => { w.view.challenge.message.expiresAt = expiresAt; }), "setup_not_at_this_step");
+});
+
+test("an unsigned approval that is being renewed is a wait, before and after it was offered", async (t) => {
+  const endsIn = (seconds: number) => (w: World) => {
+    const at = nowSeconds() + seconds;
+    w.view.challenge.message.expiresAt = String(at);
+    w.view.approvalRenewal = { at, due: seconds <= 0 };
+  };
+  const renewed = (w: World) => {
+    w.view.challenge.message.expiresAt = String(nowSeconds() + 7_200);
+    delete w.view.approvalRenewal;
+  };
+  const waited = await sit(t, [
+    ...upTo("connected"),
+    ["connected", usual("connected"), endsIn(0)], ["connected", usual("connected"), renewed],
+    ["prepared", usual("prepared"), endsIn(600)], ["prepared", usual("prepared"), endsIn(0)],
+    ["prepared", usual("prepared"), renewed],
+    // Renewed once more after it was offered, and signed after that.
+    ["before-install", ARMED, (w) => { w.view.challenge.message.expiresAt = String(nowSeconds() + 9_000); }],
+    ["before-delivery", HARD_STOP],
+  ]);
+  assert.deepEqual(waited.rechecks, ["approval_renewing", "approval_renewing", "approval_renewing"]);
+  // The host does not renew this one, so waiting would not help.
+  assert.equal(await refusedAt(t, "prepared", (w) => { endsIn(600)(w); delete w.view.approvalRenewal; }), "approval_time_short");
+  assert.equal(await refusedAt(t, "connected", (w) => { endsIn(0)(w); w.view.approvalExpired = true; }), "approval_expired");
 });
 
 test("the operator gets the enrollment, both signers and the time left, and no event carries them", async (t) => {
