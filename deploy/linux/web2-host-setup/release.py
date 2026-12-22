@@ -108,7 +108,8 @@ class ReleaseSteps(Record):
         target = self.directory(self.library, private=False) / "caddy"
         if os.path.lexists(target):
             info = target.lstat()
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1,
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                    and (info.st_mode & 0o7022) == 0,
                     "caddy_file_unsafe", path=str(target))
             if sha256(target) == CADDY:
                 if stat.S_IMODE(info.st_mode) != 0o755:

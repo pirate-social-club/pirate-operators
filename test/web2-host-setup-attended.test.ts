@@ -147,6 +147,12 @@ except setup.Stop as stop:
   assert(info.isFile());
   assert.equal(info.mode & 0o7777, 0o755);
   assert.equal((await lstat(join(base, "library"))).mode & 0o7777, 0o755);
+  // Even a matching digest cannot make shared write access or special mode bits safe.
+  for (const mode of [0o775, 0o757, 0o4755, 0o2755, 0o1755]) {
+    await chmod(target, mode);
+    assert.deepEqual(await install(good), { error: "caddy_file_unsafe", path: target });
+    assert.equal((await lstat(target)).mode & 0o7777, mode);
+  }
   await chmod(target, 0o644);
   assert.deepEqual(await install(good), { installed: target });
   assert.equal((await lstat(target)).mode & 0o7777, 0o755);
