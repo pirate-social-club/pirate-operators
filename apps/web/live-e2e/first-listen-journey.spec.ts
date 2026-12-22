@@ -66,6 +66,7 @@ async function startFirstListenServer(options: {
   failCapabilities?: boolean;
   communityIdOverride?: string;
   fixtureBootstrap?: boolean;
+  publishedAt?: number;
 } = {}) {
   let origin = "";
   const audioBytes = makeWav(3);
@@ -82,6 +83,7 @@ async function startFirstListenServer(options: {
       rating: "general",
       declarationSource: "operator_declared",
       automatedContent: "deferred",
+      ...(options.publishedAt ? { publishedAt: options.publishedAt } : {}),
     },
     audioUrl: `/api/public/posts/${POST_ID}/audio`,
     postUrl: `/#song-${POST_ID}`,
@@ -1652,3 +1654,23 @@ for (const viewport of [
     }
   });
 }
+
+test("a song shows its publish age on the feed and its page, and none without a publish time", async ({ page }) => {
+  const publishedAt = Math.floor(Date.now() / 1000) - 2 * 3600 - 60;
+  for (const time of [publishedAt, undefined]) {
+    const srv = await startFirstListenServer({ signedIn: false, publishedAt: time });
+    try {
+      for (const path of ["/", `/#song-${POST_ID}`]) {
+        await page.goto(srv.origin + path);
+        const post = page.locator("[data-community-post]");
+        await expect(post.getByRole("button", { name: `Play ${LONG_TITLE}`, exact: true })).toBeVisible();
+        if (time) {
+          await expect(post.locator("time")).toHaveText("2h");
+          await expect(post.locator("time")).toHaveAttribute("datetime", new Date(time * 1000).toISOString());
+        } else await expect(post.locator("time")).toHaveCount(0);
+      }
+    } finally {
+      await srv.close();
+    }
+  }
+});
