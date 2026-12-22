@@ -4,6 +4,7 @@
 import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
+import { CommunityProfilePage } from "../src/shell/profiles/pages.tsx";
 import { YourSongsPage } from "../src/shell/reference/your-songs-page.tsx";
 import { SongDetailScreen } from "../src/shell/song-detail-screen.tsx";
 import { ErrorState } from "../src/ui/error-state.tsx";
@@ -104,4 +105,29 @@ test.each([
   expect(live).toHaveLength(1);
   expect(live[0]!.getAttribute("role")).toBe(role);
   expect(live[0]!.textContent).toBe("HeadingOne line.");
+});
+
+test("a loading profile keeps its page heading, outside the live region", async () => {
+  // Another person's profile with no answer yet.
+  const integration = {
+    client: () => undefined,
+    controller: () => undefined,
+    state: () => ({ view: { kind: "loading" } }),
+  } as unknown as Parameters<typeof CommunityProfilePage>[0]["integration"];
+  const host = await mount(() => (
+    <CommunityProfilePage
+      integration={integration}
+      communityId="harbor"
+      authorityKey="scope"
+      authorId="someone"
+      navigate={() => {}}
+      signIn={async () => {}}
+      logout={async () => {}}
+      canSignIn
+      canSignOut
+    />
+  ));
+  const headings = [...host.querySelectorAll("h1")].filter((node) => node.textContent === "Loading profile");
+  expect(headings).toHaveLength(1);
+  expect(headings[0]!.closest('[role="status"]')).toBeNull();
 });

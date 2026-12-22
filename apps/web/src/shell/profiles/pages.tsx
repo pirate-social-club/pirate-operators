@@ -263,13 +263,17 @@ export function CommunityProfilePage(
             <Show
               when={view().kind === "unavailable"}
               fallback={
-                <ListSkeleton label="Loading profile" rows={5} class="pt-10">
-                  <div aria-hidden="true" class="flex flex-col gap-3 pb-2">
-                    <Skeleton class="size-20 rounded-full" />
-                    <Skeleton class="h-5 w-1/2" />
-                    <Skeleton class="h-3 w-1/3" />
-                  </div>
-                </ListSkeleton>
+                <>
+                  {/* The heading stays while loading; the rows below announce it. */}
+                  <h1 class="sr-only">Loading profile</h1>
+                  <ListSkeleton label="Loading profile" rows={5} class="pt-10">
+                    <div aria-hidden="true" class="flex flex-col gap-3 pb-2">
+                      <Skeleton class="size-20 rounded-full" />
+                      <Skeleton class="h-5 w-1/2" />
+                      <Skeleton class="h-3 w-1/3" />
+                    </div>
+                  </ListSkeleton>
+                </>
               }
             >
               <Show
