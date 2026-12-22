@@ -288,17 +288,20 @@ test("paired shipment reaches the signed installed verifier without a checkout",
   run("import", 1);
   assert.deepEqual(readdirSync(root), []);
   rmSync(root, { recursive: true });
-  const compete = () => new Promise<{ code: number; output: string }>((done, reject) => {
+  const compete = () => new Promise<{ code: number; output: string; errors: string }>((done, reject) => {
     execFile("/usr/bin/python3", ["-I", "-B", join(output, receiver), "import", output, shipmentSha256,
       provision, pin(provision), projection, pin(projection)], { cwd: base, env: { PATH: "/usr/bin:/bin" } },
     (err, stdout, stderr) => {
       if (err && (err.code !== 1 || !stderr.includes("shipment_refused"))) return reject(err);
-      done({ code: err ? 1 : 0, output: stdout });
+      done({ code: err ? 1 : 0, output: stdout, errors: stderr });
     });
   });
   const attempts = await Promise.all([compete(), compete()]);
   assert.deepEqual(attempts.map(x => x.code).sort(), [0, 1]);
-  const receipt = JSON.parse(attempts.find(x => x.code === 0)!.output);
+  const winner = attempts.find(x => x.code === 0)!;
+  const receipt = JSON.parse(winner.output);
+  assert.deepEqual(winner.errors.trim().split("\n").map(line => JSON.parse(line).part),
+    ["hash_files", "hash_layers", "read_archive", "write_tree", "check_stage", "sync_stage", "check_tree"]);
   assert.equal(receipt.shipmentSha256, shipmentSha256);
   assert.equal(receipt.imageId, inspect.Id);
   assert.equal(receipt.fileCount, paths.length);

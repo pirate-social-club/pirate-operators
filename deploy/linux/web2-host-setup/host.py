@@ -70,8 +70,9 @@ class Host:
     def environment(self, home):
         return {"HOME": home, "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
 
-    def run(self, argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None):
-        # `feed` reaches the command only through a pipe.
+    def run(self, argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None, heard=None):
+        # `feed` reaches the command only through a pipe. `heard` gets the error
+        # output of a command that ended as allowed.
         given = {"stdin": subprocess.DEVNULL} if feed is None else {"input": feed}
         done = subprocess.run(argv, **given, stdout=out or subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds,
                               cwd="/", env=self.environment(self.home if user else "/root"), umask=0o077 if user else 0o022,
@@ -81,6 +82,8 @@ class Host:
             code = re.search(rb'"error":"([a-z][a-z0-9_]{2,96})"', done.stderr or b"")
             raise Stop("command_failed", command=os.path.basename(next((a for a in argv if a.endswith((".ts", ".py"))), argv[0])),
                        exit=done.returncode, **({"reason": code[1].decode()} if code else {}))
+        if heard is not None:
+            heard(done.stderr or b"")
         return done.returncode, (done.stdout or b"").decode()
 
     def root(self, argv, **options):
