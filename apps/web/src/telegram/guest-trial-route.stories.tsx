@@ -604,7 +604,7 @@ export const TestnetRewardAndUnavailableLinkingEnding: Story = {
     );
     await expect(
       await canvas.findByText(
-        "Testnet reward. Requires linked Study. Linking is unavailable in this trial.",
+        "Test reward. Requires linked Study. Linking is unavailable in this trial.",
       ),
     ).toBeInTheDocument();
     await finishMidnightLesson(canvas, canvasElement, true);

@@ -485,7 +485,7 @@ export function TelegramGuestTrialRoute(props: {
         </Show>
         <Show when={props2.reward?.kind === "testnet-linking-unavailable"}>
           <p class="mt-3 text-sm leading-5 text-muted-foreground">
-            Testnet reward. Requires linked Study. Linking is unavailable in this trial.
+            Test reward. Requires linked Study. Linking is unavailable in this trial.
           </p>
         </Show>
       </article>
