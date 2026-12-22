@@ -66,7 +66,7 @@ export function browser() {
   };
 }
 
-export type Step = "reserve" | "audio" | "instrumental" | "vocals" | "seal" | "job" | "list";
+export type Step = "reserve" | "audio" | "instrumental" | "vocals" | "seal" | "job" | "list" | "item" | "cover";
 type Fault = "drop" | "lose" | number | { error: string };
 
 export function service() {
@@ -81,6 +81,8 @@ export function service() {
     leased: Set<string>;
   }
   const uploads: Upload[] = [];
+  // Uploads the community has deleted.
+  const removed = new Set<string>();
   const requests: string[] = [];
   const faults = new Map<Step, Fault[]>();
   const holds = new Map<Step, Promise<void>>();
@@ -92,6 +94,8 @@ export function service() {
     if (method === "PUT" && path.endsWith("/vocals")) return "vocals";
     if (path.endsWith("/seal")) return "seal";
     if (path.startsWith("/api/jobs/")) return "job";
+    if (path.endsWith("/artwork")) return "cover";
+    if (method === "GET" && /^\/api\/uploads\/[^/]+$/.test(path)) return "item";
     return null;
   };
   const answer = (path: string, method: string, init?: RequestInit): Response => {
@@ -102,7 +106,7 @@ export function service() {
         const n = uploads.length + 1;
         upload = {
           submissionId: `submission-${n}`,
-          postId: "0x" + String(n).repeat(64),
+          postId: "0x" + String(n).repeat(64).slice(0, 64),
           key,
           title: JSON.parse(String(init?.body)).title,
           audio: false,
@@ -114,9 +118,10 @@ export function service() {
       }
       return Response.json({ submissionId: upload.submissionId, postId: upload.postId, state: "reserved" });
     }
+    // The list holds only the latest twenty.
     if (path === "/api/uploads")
       return Response.json({
-        uploads: uploads.map((row) => ({
+        uploads: uploads.filter((row) => !removed.has(row.submissionId)).slice(-20).reverse().map((row) => ({
           submissionId: row.submissionId,
           postId: row.postId,
           title: row.title,
@@ -138,6 +143,14 @@ export function service() {
     }
     const [, , , submissionId, kind, slot] = path.split("/");
     const upload = uploads.find((row) => row.submissionId === submissionId)!;
+    if (!upload || removed.has(upload.submissionId))
+      return Response.json({ error: "submission_not_found" }, { status: 404 });
+    if (!kind)
+      return Response.json({
+        submissionId: upload.submissionId,
+        postId: upload.postId,
+        state: upload.jobId ? "sealed" : upload.audio ? "uploaded" : "reserved",
+      });
     if (kind === "audio") {
       upload.audio = true;
       return Response.json({ uploaded: true });
@@ -153,6 +166,15 @@ export function service() {
     }
     upload.stems[slot]!.state = "sealed";
     return Response.json({ sealed: true });
+  };
+  const cover = async (path: string, method: string, init?: RequestInit) => {
+    if (removed.has(path.split("/")[3]!))
+      return Response.json({ error: "submission_not_found" }, { status: 404 });
+    if (method === "DELETE") return Response.json({ artwork: null });
+    const bytes = await (init!.body as File).arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const sha256 = "0x" + [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    return Response.json({ artwork: { sha256 } });
   };
   const transport: typeof fetch = async (input, init) => {
     const path = String(input), method = init?.method ?? "GET";
@@ -173,7 +195,8 @@ export function service() {
       if (upload?.leased.has(at))
         return Response.json({ error: "upload_in_progress" }, { status: 409 });
     }
-    const reply = answer(path, method, init);
+    const reply =
+      at === "cover" ? await cover(path, method, init) : answer(path, method, init);
     if (at && holds.has(at)) await holds.get(at);
     if (fault === "lose") throw new TypeError("Failed to fetch");
     return reply;
@@ -191,6 +214,29 @@ export function service() {
     sent: (step: "audio" | "instrumental" | "vocals") => count(new RegExp(`^PUT .*/${step}$`)),
     fail(at: Step, ...next: Fault[]) {
       faults.set(at, [...(faults.get(at) ?? []), ...next]);
+    },
+    /** The cleanup of old uploads: everything never sent for publishing. */
+    cleanUp() {
+      for (const upload of uploads) if (!upload.jobId) removed.add(upload.submissionId);
+    },
+    remove(submissionId: string) {
+      removed.add(submissionId);
+    },
+    /** The same account's newer songs, which push older ones off the list. */
+    newerSongs(count: number) {
+      for (let i = 0; i < count; i++) {
+        const n = uploads.length + 1;
+        uploads.push({
+          submissionId: `submission-${n}`,
+          postId: "0x" + String(n).padStart(64, "0"),
+          key: `newer-${n}`,
+          title: `Newer ${n}`,
+          audio: false,
+          stems: {},
+          jobId: null,
+          leased: new Set(),
+        });
+      }
     },
     expireLeases() {
       for (const upload of uploads) upload.leased.clear();

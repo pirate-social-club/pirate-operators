@@ -2,13 +2,15 @@
 // wrong: a second upload of the same song, a second job, a publish after Stop,
 // or a publish from a form whose saved copy another tab has finished with.
 
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { browser, mp3, service, tab, until } from "./support/song-post.tsx";
 
 const tabs: ReturnType<typeof tab>[] = [];
 afterEach(() => {
   tabs.splice(0).forEach((open) => open.close());
   document.body.replaceChildren();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 function setup() {
   const server = service(), store = browser();
@@ -475,4 +477,165 @@ test("after Post another song the form stays, and the next visit starts at New p
   expect(chooser()).toBeNull();
   await page.reopen();
   await until(chooser, "the picker again");
+});
+
+/** jsdom cannot decode or draw a picture; the composer only needs a result. */
+function drawsPictures() {
+  vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close() {} }));
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+    { fillRect() {}, drawImage() {}, fillStyle: "" } as unknown as CanvasRenderingContext2D,
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) =>
+    done(new Blob(["drawn"], { type: "image/jpeg" })),
+  );
+}
+
+const picture = () =>
+  new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])], "art.jpg", {
+    type: "image/jpeg",
+  });
+
+describe("an upload the community has since deleted", () => {
+  const reserved = (server: ReturnType<typeof service>) =>
+    server.requests.filter((request) => request === "POST /api/uploads").length;
+
+  /** A saved song whose upload stopped part way, never sent for publishing. */
+  async function partWay(title: string) {
+    const made = setup();
+    const page = made.open();
+    await page.fill(title);
+    made.server.fail("vocals", 500);
+    await page.tap("Post");
+    await until(() => page.alert(), "the failure");
+    return { ...made, page };
+  }
+
+  test("reads as not posted, keeps the song, and Post uploads it anew with its cover", async () => {
+    drawsPictures();
+    const { server, open, shut } = setup();
+    const first = open();
+    await first.fill("Old draft");
+    first.choose("Upload cover art", picture());
+    await until(() => first.button("Replace cover art"), "the cover");
+    server.fail("vocals", 500);
+    await first.tap("Post");
+    await until(() => first.alert(), "the failure");
+    shut(first);
+    server.cleanUp();
+    const second = open();
+    await until(() => second.text().includes("Not posted yet."), "the saved song");
+    expect(second.title()).toBe("Old draft");
+    expect(second.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("Fixture lyrics");
+    expect(second.button("Replace cover art")).toBeDefined();
+    expect(reserved(server)).toBe(1);
+    await second.tap("Post");
+    await until(() => second.posted(), "the posted song");
+    expect(reserved(server)).toBe(2);
+    expect(server.publishes()).toBe(1);
+    expect(server.requests).toContain("PUT /api/uploads/submission-2/artwork");
+    expect(server.requests).toContain("PUT /api/uploads/submission-2/audio");
+  });
+
+  test("goes straight on with a new upload in the same press", async () => {
+    const { server, page } = await partWay("Deleted while open");
+    server.cleanUp();
+    await page.tap("Try again");
+    await until(() => page.posted(), "the posted song");
+    expect(reserved(server)).toBe(2);
+    expect(server.publishes()).toBe(1);
+    expect(server.jobs()).toBe(1);
+  });
+
+  test("leaves Check again when the publish request made no job, and publishes once", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill("Never sent");
+    server.fail("seal", 503);
+    await page.tap("Post");
+    await until(() => page.button("Check again") && !page.button("Check again")!.disabled, "Check again");
+    server.cleanUp();
+    await page.tap("Check again");
+    await until(() => page.posted(), "the posted song");
+    expect(page.button("Check again")).toBeUndefined();
+    expect(server.jobs()).toBe(1);
+    expect(reserved(server)).toBe(2);
+    expect(server.requests.filter((request) => request === "POST /api/uploads/submission-2/seal")).toHaveLength(1);
+  });
+
+  test("resumes an older upload that is no longer listed, without starting another", async () => {
+    const { server, page } = await partWay("Older than the list");
+    server.newerSongs(20);
+    await page.tap("Try again");
+    await until(() => page.posted(), "the posted song");
+    expect(server.requests).toContain("GET /api/uploads/submission-1");
+    expect(reserved(server)).toBe(1);
+    expect([server.sent("audio"), server.sent("instrumental")]).toEqual([1, 1]);
+    expect(server.publishes()).toBe(1);
+  });
+
+  test("forgets nothing when the read of the upload fails", async () => {
+    const { server, page } = await partWay("Kept through failures");
+    server.cleanUp();
+    // A server fault, a lost connection and a different 404: none says "deleted".
+    server.fail("item", 503, "lose", 404);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await page.tap("Try again");
+      await until(
+        () => server.requests.filter((request) => request === "GET /api/uploads/submission-1").length === attempt &&
+          page.button("Try again")?.disabled === false,
+        `failed read ${attempt}`,
+      );
+      expect(reserved(server)).toBe(1);
+      expect(server.publishes()).toBe(0);
+    }
+    await page.tap("Try again");
+    await until(() => page.posted(), "the posted song");
+    expect(reserved(server)).toBe(2);
+    expect(server.publishes()).toBe(1);
+  });
+
+  for (const status of [401, 403])
+    test(`forgets nothing when the read is refused with ${status}`, async () => {
+      const { server, page } = await partWay("Kept while signed out");
+      server.cleanUp();
+      server.fail("item", status);
+      await page.tap("Try again");
+      await until(() => !page.button("Try again") && !page.button("Stop"), "the composer to close");
+      expect(reserved(server)).toBe(1);
+      page.signIn("csrf-2");
+      // Signed in again, the next read is answered and the song goes up anew.
+      await until(() => page.title() === "Kept while signed out", "the saved form");
+      await page.tap("Post");
+      await until(() => page.posted(), "the posted song");
+      expect(reserved(server)).toBe(2);
+    });
+
+  test("makes one new upload for two tabs", async () => {
+    const { server, open, page: first } = await partWay("Two tabs, one upload");
+    const second = open();
+    await until(() => second.title() === "Two tabs, one upload", "the saved form");
+    server.cleanUp();
+    await until(() => first.button("Try again") && second.button("Post") && !second.button("Post")!.disabled, "both tabs");
+    first.press("Try again");
+    second.press("Post");
+    await until(() => first.posted() && second.posted(), "both tabs to show the job");
+    expect(reserved(server)).toBe(2);
+    expect(server.publishes()).toBe(1);
+    expect(server.jobs()).toBe(1);
+  });
+
+  test("never forgets a song that has a job", async () => {
+    const { server, open, shut } = setup();
+    const first = open();
+    await first.fill("Already sent");
+    await first.tap("Post");
+    await until(() => first.posted(), "the posted song");
+    shut(first);
+    server.remove("submission-1");
+    const second = open();
+    await until(() => second.posted() || second.alert(), "the sent song");
+    expect(second.button("Post")).toBeUndefined();
+    expect(reserved(server)).toBe(1);
+    expect(server.publishes()).toBe(1);
+  });
 });
