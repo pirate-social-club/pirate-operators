@@ -1403,6 +1403,8 @@ node harness/launch-digest.ts record --file "$BOOTSTRAP_PLAN" --sha256 "$(sha256
 
 The plan is valid for 30 days. `STATE_DIR` must hold exactly `catalog-custody.json` and `installation.json`. The reviewer checks the plan and approves its `canonicalDigest` as `BOOTSTRAP_APPROVAL`.
 
+The deployment checks the digest of `catalog-custody.json` but not its age. If the plan has been waiting, for example overnight, the operator captures the Cloudflare inventory again and rewrites `catalog-custody.json` just before the deployment. Do this only while `STATE_DIR` has no `bootstrap-dispatch.json`. First move `installation.json` from `STATE_DIR` to `RUN_OUT`, and give `CLOUDFLARE_INVENTORY` a new file name. Then repeat [the custody commands](#prove-that-nobody-else-writes-to-the-catalog) from `write_custody ""` to `intent`. This changes `MANAGED_COMMITMENT`, so write `BOOTSTRAP_PLAN` again and have the reviewer repeat the `custody` command and approve the new plan. The old approval is refused.
+
 ```sh
 node harness/launch-deploy.ts --plan "$BOOTSTRAP_PLAN" --approval "$BOOTSTRAP_APPROVAL" --commitment "$MANAGED_COMMITMENT"
 ```
