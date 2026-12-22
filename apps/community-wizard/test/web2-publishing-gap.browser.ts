@@ -1,0 +1,140 @@
+import { test, expect } from "@playwright/test";
+import { fileURLToPath } from "node:url";
+import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { setupLayoutProblems } from "./setup-layout.ts";
+import { enroll } from "./web2-live.ts";
+
+// The owner may leave once registration is recorded, and comes back for
+// approval 3 when the operator has delivered publishing. The real Wizard server
+// reads a scripted delivery here. The production check of the staged packet is
+// covered by test/web2-production-paired-entry.test.ts.
+test("the owner can leave after registration, and the page notices when publishing is ready", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(180_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  let delivery: "waiting" | "ready" | "invalid" = "waiting";
+  const f = await hostedWizardFixture({
+    holdRegistration: true,
+    publishing: true,
+    scriptedInstallation: true,
+    async publishingDelivery() {
+      if (delivery === "invalid") throw Error("fixture packet is invalid");
+      return delivery;
+    },
+  });
+  try {
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await context.clock.install();
+    let stateReads = 0;
+    let actions = 0;
+    page.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (pathname === "/api/web2/state") stateReads += 1;
+      else if (pathname.startsWith("/api/web2/")) actions += 1;
+    });
+    const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+    const text = (value: string) => page.getByText(value, { exact: true });
+    const reviewLimits = page.getByRole("button", { name: "Review limits", exact: true });
+    const ordinaryTitle = "Set up your community · Pirate";
+    const show = (visibility: "hidden" | "visible") =>
+      page.evaluate((value) => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, value });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, visibility);
+    const nextRead = async (trigger: () => Promise<unknown>) => {
+      const before = stateReads;
+      await trigger();
+      // Real time also passes, so a slow run may add a read of its own.
+      await expect.poll(() => stateReads).toBeGreaterThan(before);
+    };
+    const tick = () => context.clock.fastForward(15_000);
+
+    // Approval 2 is done, but this page still has to send the registration.
+    await enroll(f);
+    await f.install();
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect(heading("Registering your community")).toBeVisible();
+    await expect
+      .poll(async () => (await f.state()).enrollment?.operations.some((op) => op.kind === "registration"))
+      .toBe(true);
+    await expect(heading("You can leave now")).toHaveCount(0);
+    await f.mine();
+
+    // The registration is recorded and publishing is not delivered.
+    await expect(heading("You can leave now")).toBeVisible({ timeout: 15_000 });
+    await expect(text("We’ll need you for approval 3. Come back in this browser.")).toBeVisible();
+    await expect(text("Preparing publishing")).toBeVisible();
+    await expect(reviewLimits).toHaveCount(0);
+    await expect(page).toHaveTitle(ordinaryTitle);
+    for (const [width, height] of [[1440, 900], [390, 844]] as const) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(setupLayoutProblems, { rail: false }), `gap at ${width}`).toEqual([]);
+    }
+
+    // A reload keeps the page. It then only reads: not before 15 seconds, and
+    // at once when the tab is shown again.
+    await page.reload();
+    await expect(heading("You can leave now")).toBeVisible();
+    actions = 0;
+    const opened = stateReads;
+    await context.clock.fastForward(5_000);
+    expect(stateReads).toBe(opened);
+    await nextRead(tick);
+    const hidden = stateReads;
+    await show("hidden");
+    expect(stateReads).toBe(hidden);
+    await nextRead(() => show("visible"));
+
+    // A lost read keeps the page and says so until the next read succeeds.
+    await page.route("**/api/web2/state", (route) => route.abort(), { times: 1 });
+    await nextRead(tick);
+    await expect(text("Reconnecting. Your setup is saved.")).toBeVisible();
+    await expect(heading("You can leave now")).toBeVisible();
+    await nextRead(tick);
+    await expect(text("Preparing publishing")).toBeVisible();
+
+    // A delivery that cannot be authenticated is not ready.
+    delivery = "invalid";
+    await nextRead(tick);
+    expect((await f.state()).publishingDelivery).toBe("waiting");
+    await expect(heading("You can leave now")).toBeVisible();
+
+    // An ended login says what to do, and stops the reads.
+    await page.route("**/api/web2/state", (route) => route.fulfill({ status: 401, body: "Unavailable" }), { times: 1 });
+    await nextRead(() => show("visible"));
+    await expect(heading("Setup session ended")).toBeVisible();
+    await expect(text("You’re signed out of setup. Contact your operator to continue.")).toBeVisible();
+    await expect(page).toHaveTitle(ordinaryTitle);
+    const ended = stateReads;
+    await context.clock.fastForward(30_000);
+    expect(stateReads).toBe(ended);
+    await page.getByRole("button", { name: "Reload", exact: true }).click();
+    await expect(heading("You can leave now")).toBeVisible();
+
+    // Publishing becomes ready while the page is open.
+    delivery = "ready";
+    await expect(page).toHaveTitle(ordinaryTitle);
+    await nextRead(tick);
+    await expect(heading("Turn on publishing")).toBeVisible();
+    await expect(reviewLimits).toBeVisible();
+    await expect(page).toHaveTitle("Ready for approval 3");
+    expect(actions).toBe(0);
+    const ready = stateReads;
+    await context.clock.fastForward(30_000);
+    expect(stateReads).toBe(ready);
+
+    // An owner who comes back later needs no tab title.
+    await page.reload();
+    await expect(heading("Turn on publishing")).toBeVisible();
+    await expect(page).toHaveTitle(ordinaryTitle);
+    await reviewLimits.click();
+    await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeVisible();
+    expect((await f.state()).publishingDelivery).toBe("ready");
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});

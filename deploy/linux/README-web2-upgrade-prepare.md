@@ -107,7 +107,7 @@ The external release approver computes three binding digests from the actual can
 
 1. `fileModesDigest` is `canonicalDigest(fileModes)` where `fileModes` maps each archive-relative file path to its 4-digit octal mode string (`0400` for `source/backend.ts`, `0555` for executables, `0444` for all other files).
 2. `targetDigest` is `web2TargetDigest(derivedTarget, publicIngressFrom(priorPolicy.ingress), priorPolicy.nativeRuntimeDirectory)` for the exact successor container specs, `imageId`, and `installedReleaseRoot`.
-3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), ...(maintenanceTransition ? { maintenanceTransition } : {}), ...(live ? { live } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit absent Telegram, maintenance and Live selections. Normalize the other optional fields to `null` and use the normalized service speech selection.
+3. Compute `parametersDigest` with `canonicalDigest({ ...(expectedTelegram ? { expectedTelegram } : {}), ...(maintenanceTransition ? { maintenanceTransition } : {}), ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}), ...(live ? { live } : {}), ...(telegram ? { telegram } : {}), issuedAt, expiresAt, restartDeadlineAt, mirrors, privatePractice, extraStateRoots, serviceSpeech })`. Omit absent Telegram, maintenance, Docker and Live selections. `telegram` is the opt-in described below, and `expectedTelegram` is the expected bot. Normalize the other optional fields to `null` and use the normalized service speech selection.
 
 ### Enabling Live on an installed community
 
@@ -135,6 +135,36 @@ This option cannot rotate an existing Live policy or enable a staged Bee client.
 An installation with paid Live leaves it out and inherits its selection; see
 [Upgrading an installation with paid Live](README-web2-upgrade.md#upgrading-an-installation-with-paid-live).
 
+### Adding Telegram to an installed community
+
+An upgrade never adds Telegram by itself. To add it to an installation without
+it, supply `candidate.telegram` with `mode` set to `wizard-managed`. In the
+same configuration set `candidate.expectedTelegram` to `disconnected` set to
+true and `generation` 0.
+
+The folder is not a choice. It is always `<state>/data/telegram`, where
+`<state>` is `target.stateRoot` of the installed policy, as on a new site. You
+may name it in `stateRoot`, but any other value is refused. The serving
+container must have `<state>/data` itself as a writable mount, with no other
+mount above or below it on that path. Setup makes that mount. The folder must
+be on a disk that survives a restart, and not under `/run`.
+
+Pin `approval.expectedTrustPublicKeySha256`. Pass the same selection to
+`deriveWeb2SuccessorInputs`. The approval parameters include both objects. The
+target digest does not change, so compare `addedTelegram` in `review-diff.json`
+with the approved selection.
+
+Preparation checks the folder, and the runner checks it again and creates it
+before it stops the application. `<state>/data` must be a private folder of the
+service account. An existing Telegram folder is accepted only if it is private
+and is empty or holds only this community's own Telegram storage, for example
+after a rollback. Anything else stops the upgrade with
+`web2_telegram_state_root_foreign`.
+
+The owner connects the bot in the Wizard after the upgrade. On later upgrades
+omit `candidate.telegram`, because an enabled bot is inherited and this option
+refuses to replace it.
+
 ### Shortening the installed scheduler interval
 
 By default an upgrade keeps the current maintenance interval. For a running
@@ -154,6 +184,28 @@ Omit the selection on later upgrades. They inherit the new interval.
 
 Review the [restore limitation](README-web2-upgrade.md#scheduler-recovery)
 before approving this step.
+
+### Changing the Docker client
+
+The signed target accepts one exact `/usr/bin/docker`. To take a Docker
+update, put the SHA-256 of the new file in `candidate.dockerSha256` for one
+upgrade. Read it from the reviewed package, without installing it:
+
+```sh
+dpkg-deb --fsys-tarfile <package>.deb | tar -xO ./usr/bin/docker | sha256sum
+```
+
+Omit the field to keep the installed client. A different digest adds
+`target.dockerBinaryTransition`, which names the predecessor policy, the two
+adjacent generations, the exact release artifact, the path and both digests.
+Pin `approval.expectedTrustPublicKeySha256`. The approval binds the
+transition through both digests above, and the controller signs the target
+digest. Check in `review-diff.json` that `successorSha256` is the reviewed
+value. No other target field outside the ordinary successor can change with
+it. Later upgrades keep the new client and omit the field.
+
+Follow [the installation order](README-web2-upgrade.md#changing-the-docker-client)
+when you run the upgrade.
 
 ### Upgrading an already shipped Bee client
 

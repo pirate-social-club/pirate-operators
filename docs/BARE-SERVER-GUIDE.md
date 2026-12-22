@@ -339,6 +339,8 @@ getent passwd 1000
 sudo ufw status
 ```
 
+If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
+
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, note its name. On a fresh Ubuntu server it is often the administrator’s own account. That works, and you name it as `serviceUser` below. If it belongs to something else, use another server.
 
 Copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
@@ -358,7 +360,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 `verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
 
-Write `choices.json` beside the program. Leave out the activities you do not want, and keep `communityKey` from step 2. For Rewards, also set `"drawingSender": true`.
+Write `choices.json` beside the program. Leave out the activities you do not want, and keep `communityKey` from step 2. For Rewards, also set `"drawingSender": true`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
 
 ```json
 {
@@ -374,6 +376,8 @@ Write `choices.json` beside the program. Leave out the activities you do not wan
 ```
 
 `installDocker` installs Ubuntu’s `docker.io` when Docker is missing. Setup downloads the pinned Caddy 2.11.9 from GitHub and checks it. To use a copy you already have, add its path as `caddy`. Local ports default to `8789` for the Wizard, `8790` behind it and `29443` for the application. Change them with `ports` only if one is in use.
+
+Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. Setup only reads and never holds a package itself. With `installDocker` this normally happens once, right after the installation: run the command, then setup again. Held packages get no security updates on their own, so plan them as [an approved Docker change](../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
 
 A community with a Handshake or ENS name can add two more fields here. Leave both out otherwise.
 
@@ -1006,12 +1010,13 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
 
    The file belongs to the service account, has mode `0600` and is new for each start. A code lasts 30 minutes. If nobody has paired by then, the service adds a new code as the last line of the same file within about 15 seconds, with its expiry time. The last line is always the current one, so later use `sudo tail -n 1 "$OUTPUT"`. After the first pairing no new code is ever written.
 
-2. The owner runs this on their computer, with their normal SSH destination and the port they were given, and leaves it open. An owner without a login on the server gets one from the administrator first. It needs no `sudo`.
+2. The owner runs this on their computer, with their normal SSH destination and the port they were given, and leaves it open. An owner without a login on the server gets one from the administrator first. It needs no `sudo`. The command prints nothing while it works.
 
    ```sh
    PORT='<port from the administrator>'
    SSH_DESTINATION='<you@your-server>'
-   ssh -L "$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
+   ssh -N -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o ExitOnForwardFailure=yes \
+     -L "$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
    ```
 
 3. The owner opens `http://127.0.0.1:<port>`, pastes the code into “Private operator pairing code” and chooses Connect. The Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
@@ -1038,6 +1043,8 @@ sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
 ```
 
 Run the second only after the first prints `attended_released`. It sends one `SIGTERM` to the main process and waits up to 5 minutes. The page after an expired code also mentions typing `pair` in a terminal. That does not apply here, because the service has none.
+
+Only when setup was started in the foreground of a private terminal: type `pair` there and press Enter, reload the page, and enter the fresh code. This also works after “Setup session ended”.
 
 ## Step 7. Name the community and connect providers
 
@@ -1158,7 +1165,7 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
 
 1. The operator runs `setup` and checks that at least 10 minutes remain. The owner reviews the installation and approves. The page starts the service, for up to 5½ minutes. The recorded run needed up to 115 seconds.
 2. The page then sends the registration and shows “Registering your community”. It checks every 3 seconds for up to 15 minutes. In this release it moves on when the transaction is included, normally within seconds. On `586a9e81` it waited 8:52 for a safe block. If it shows “Setup stopped”, choose “Try again” once. That follows the same registration for another 15 minutes.
-3. When the page shows “Turn on publishing” with a “Review limits” button, the owner stops there. The operator closes registration at once.
+3. When the page shows “You can leave now”, the owner’s first part is done. The operator closes registration at once.
 
    ```sh
    node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
@@ -1169,7 +1176,7 @@ The owner chooses “Connect wallet” and checks the signing origin, account an
 
 An error from these commands has exit code 2 and can follow a real change. Repeat only the same command with the same values. Never delete the journal, and never arm again after a registration was sent. If the page or a command says `install_chain_reorganized`, try once more, then stop and call the reviewer.
 
-The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. The tab, tunnel and computer stay on, so turn off sleep. Tell the owner the state every 15 minutes.
+The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. Once the page shows “You can leave now”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
 
 ## Step 9. Deliver publishing in the same session
 
@@ -1481,13 +1488,13 @@ DELIVERY=(--config "$WORK/receiver.json" --commitment "$RECEIVER_COMMITMENT" --p
 release_run web2-managed-delivery-cli.ts --action stage-attended "${DELIVERY[@]}"
 ```
 
-It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to choose “Review limits”.
+It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to come back to the setup page in the same browser. An open page changes to “Turn on publishing” by itself. Then they choose “Review limits”.
 
 ## Step 10. Publishing, activation and the permanent site
 
 ### Approval 3, “Turn on publishing”
 
-1. The owner chooses “Review limits” in the same tab. This admits the packet and shows the terms. It approves nothing. The recorded page needed 15 seconds. Wait up to 5 minutes, then look at the page’s message.
+1. The owner chooses “Review limits” in the same browser. This admits the packet and shows the terms. It approves nothing. The recorded page needed 15 seconds. Wait up to 5 minutes, then look at the page’s message.
 2. When the page shows dates and limits, and before the owner approves, the administrator collects the receipt.
 
    ```sh
@@ -1588,7 +1595,7 @@ jq -e '.installation.configurationRevision.activeRevision == 2' "$OUT/inspect-be
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
 ```
 
-The middle command must print `true`. The last one sends one `SIGTERM` to the main process only, waits up to 5 minutes, and checks that the lease, the sockets and ports 80 and 443 are free. It prints `attended_released` and the name of the permanent unit. A normal time was not recorded. If it prints `attended_still_stopping`, run it once more. If that also takes 5 minutes, or it prints `attended_stop_failed` or `attended_not_released`, change nothing and read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit).
+The middle command must print `true`. The last one sends one `SIGTERM` to the main process only, waits up to 5 minutes, and checks that the lease is gone, that no socket can still be in use and that ports 80 and 443 are free. A Dance or Telegram socket file that refuses connections may stay, because the next start replaces it. It prints `attended_released` and the name of the permanent unit. A normal time was not recorded. If it prints `attended_still_stopping`, run it once more. If that also takes 5 minutes, or it prints `attended_stop_failed` or `attended_not_released`, change nothing and read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit).
 
 Read the publisher’s balance once more as in step 6. Then start the site.
 
@@ -1698,7 +1705,9 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “Install was not confirmed.” or “Your community is not running on this server.” | The administrator runs `systemctl is-active pirate-web2-attended.service "$AGENT_UNIT"`. Both must be `active`. Then choose “Try again” |
 | An error after choosing “Review limits” too early | Nothing was admitted. Finish staging, then try again in the same tab |
-| The tab, tunnel or setup service is lost after approval 2 | Do not start a new session. The operator and the reviewer compare the records first. Only the reviewer allows a new start |
+| The tab or tunnel is lost after approval 2 | Run the same `ssh` command with the same port again and open the same address in the same browser. The setup is saved. If the page had not yet shown “You can leave now”, do this at once and tell the operator |
+| “Setup session ended”, or the owner’s browser lost its cookies | Do not start a new session. Call the operator, who decides with the reviewer |
+| The setup service is lost after approval 2 | Do not start a new session. The operator and the reviewer compare the records first. Only the reviewer allows a new start |
 | The key agent stopped | systemd starts it again after 5 seconds, and the running service finds it by itself. Check `systemctl is-active "$AGENT_UNIT"`, then choose “Try again”. Do not restart the setup service for it |
 | The server rebooted, or setup says `controller_already_running` before the end | The permanent unit runs in place of the setup service. Follow the two cases before “Open the Wizard” |
 | The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |

@@ -15,6 +15,8 @@ import { hash } from "../deploy/linux/backend-state.ts";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { composeHost, refusePlaceholders, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
 import { hostComposeError } from "../deploy/linux/web2-host-compose-cli.ts";
+import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
+import { applyWeb2TelegramToGraph } from "../deploy/linux/web2-telegram-release.ts";
 import { evaluateProvisioningInputsPreflight, type ProvisioningInputsBundle } from "../deploy/linux/web2-provisioning-preflight.ts";
 import { createDrawingSender, createHostIdentities, createServiceCredential } from "../deploy/linux/web2-host-keys.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
@@ -221,6 +223,63 @@ test("every feature composes into files that pass the stock policy checks and co
       return Response.json({ jsonrpc: "2.0", id: 1, result: method === "eth_chainId" ? "0x18c7" : { timestamp: "0x" + (now - age).toString(16) } });
     } });
   assert.deepEqual(report.rows.filter(row => row.section === "rpc").map(row => row.status), ["PASS", "PASS"]);
+});
+
+// Ways this check can fail:
+// 1. Setup refuses the choice, or accepts a misspelt one.
+// 2. The state folder is missing, or appears on a site that did not choose Telegram.
+test("setup accepts telegram as a choice and makes its state folder only then", async t => {
+  const base = await root(t), file = join(base, "choices.json");
+  const setup = async (features: string[]) => {
+    await rm(join(base, "state"), { recursive: true, force: true });
+    await writeFile(file, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10",
+      shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) }, features }));
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+made = []
+class Checked(m.Setup):
+    def write(self, path, data, *args, **options): path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data if type(data) is bytes else data.encode())
+    def directory(self, path, *args, **options): made.append(str(path)); return Path(path)
+    def claim(self): pass
+class Machine(m.Host):
+    setup = keys = library = tmpfiles = Path(sys.argv[2]); roots = ()
+    def root(self, *args): pass
+try:
+    s = Checked(Machine(), m.load_choices(sys.argv[3]))
+    s.recorded()
+    s.place({"release": sys.argv[2] + "/release/r", "plans": sys.argv[2] + "/state/plans"})
+    s.folders()
+    print(json.dumps({"made": [path for path in made if path.startswith(str(s.state))], "state": str(s.state)}))
+except m.Stop as stop: print(json.dumps(stop.report))
+`, join(linux, "web2-host-setup-cli.py"), base, file]);
+    return JSON.parse(stdout) as { made: string[]; state: string; error?: string };
+  };
+  const plain = await setup([]), chosen = await setup(["telegram"]);
+  assert(plain.made.includes(join(plain.state, "data/readiness")));
+  assert.deepEqual(chosen.made.filter(path => !plain.made.includes(path)), [join(chosen.state, "data/telegram")]);
+  assert.deepEqual(await setup(["Telegram"]), { error: "choices_features_invalid" });
+});
+
+// Ways this check can fail:
+// 1. The signed policy leaves Telegram out, so the Wizard never offers the step.
+// 2. A site that did not choose it gets it.
+// 3. The state folder is one that the container cannot write or that the graph refuses.
+// 4. The unsigned graph already names Telegram, which the release refuses.
+test("the composed policy has Wizard-managed Telegram only when it was chosen", async t => {
+  const { base, compose } = await composed(t, ["study"]);
+  const plain = (await compose()).provision.bindingPolicyBody;
+  assert(!Object.hasOwn(plain, "telegram"));
+  const policy = (await compose({}, { features: ["study", "telegram"] })).provision.bindingPolicyBody;
+  const stateRoot = join(base, "state/data/telegram");
+  assert.deepEqual(policy.telegram, { schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed", stateRoot });
+  assert.deepEqual(policy.graph.stateRoots, plain.graph.stateRoots);
+  assert.deepEqual(policy.graph.requiredRoles, plain.graph.requiredRoles);
+  assert(policy.target.containers[0]!.mounts.some(m => !m.readOnly && stateRoot.startsWith(m.target + "/")));
+  const { graph } = applyWeb2TelegramToGraph(policy.graph as NativeGraph, policy.telegram);
+  assert.equal(graph.stateRoots.telegram, stateRoot);
+  assert(graph.requiredRoles.includes("telegram"));
 });
 
 // Ways this check can fail:
@@ -576,6 +635,76 @@ try:
 except setup.Stop as stop:
     print(json.dumps(stop.report))`, join(linux, "web2-host-setup-cli.py"), child]);
   assert.deepEqual(JSON.parse(stdout), { error: "command_failed", command: "python3", exit: 1, reason: "some_fixed_code" });
+});
+
+// The real check before setup first uses Docker. The package tools' replies are
+// invented, in their real formats, and the next command shows that it passed.
+const HOLDS = `
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+says, seen, step, real = json.loads(sys.argv[2]), [], sys.argv[3], m.os.path.exists
+m.os.path.exists = lambda p: says["present"] if p == "/usr/bin/dpkg-query" else p == "/usr/bin/docker" or real(p)
+class Machine(m.Host):
+    def run(self, argv, *, allow=(0,), **options):
+        seen.append(argv)
+        name = argv[0].split("/")[-1] + (" " + argv[1] if argv[0].endswith("systemctl") else "")
+        if name == "systemctl enable": raise m.Stop("reached_docker")
+        code, text = says[name]
+        if code not in allow: raise m.Stop("command_failed")
+        return code, text
+    def tools(self, release): raise m.Stop("reached_preflight")
+setup = m.Setup(Machine(), {"hostname": "a.example", "installDocker": False})
+setup.release, setup.host = m.Path("/r"), m.Path("/h")
+try: getattr(setup, step)()
+except m.Stop as stop: print(json.dumps({"report": stop.report, "seen": seen}))
+`;
+
+test("setup refuses Docker packages that automatic updates could replace, and changes none itself", async () => {
+  const packages = (...names: string[]) => [1, names.map(name => name + " installed\n").join("") + "runc not-installed\n"];
+  const ubuntu = {
+    present: true, "dpkg-query": packages("unattended-upgrades", "docker.io", "containerd"),
+    "apt-config": [0, 'APT "";\nAPT::Periodic "";\nAPT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n'],
+    "systemctl is-enabled": [0, "enabled\n"], "systemctl is-active": [0, "active\n"],
+    "apt-mark": [0, ""],
+  };
+  const owner = (name: string) => [0, name + ": /usr/bin/docker\n"];
+  const check = async (change: object, owned: unknown = owner("docker.io"), step = "engine") => {
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", HOLDS,
+      join(linux, "web2-host-setup-cli.py"), JSON.stringify({ ...ubuntu, dpkg: owned, ...change }), step]);
+    const { report, seen } = JSON.parse(stdout) as { report: Record<string, unknown>; seen: string[][] };
+    for (const [program, action] of seen)
+      assert(["dpkg-query", "dpkg", "apt-config"].some(name => program === "/usr/bin/" + name) || action === "showhold" ||
+        action!.startsWith("is-") || report.error === "reached_docker", program + " " + action);
+    return report;
+  };
+  const passed = { error: "reached_docker" };
+  const loose = (...names: string[]) => ({ error: "docker_packages_not_held", packages: names, remedy: "sudo apt-mark hold " + names.join(" ") });
+
+  assert.deepEqual(await check({}), loose("containerd", "docker.io"));
+  assert.deepEqual(await check({ "apt-mark": [0, "docker.io\n"] }), loose("containerd"));
+  assert.deepEqual(await check({ "apt-mark": [0, "containerd\ndocker.io\n"] }), passed);
+  assert.deepEqual(await check({}, undefined, "preflight"), loose("containerd", "docker.io"));
+  assert.deepEqual(await check({ "apt-mark": [0, "containerd\ndocker.io\n"] }, undefined, "preflight"), { error: "reached_preflight" });
+
+  // Docker's own packages split the client from the daemon.
+  const upstream = { "dpkg-query": packages("unattended-upgrades", "docker-ce", "docker-ce-cli", "containerd.io") };
+  assert.deepEqual(await check({ ...upstream, "apt-mark": [0, "docker-ce\n"] }, owner("docker-ce-cli:amd64")), loose("containerd.io", "docker-ce-cli"));
+  assert.deepEqual(await check({ ...upstream, "apt-mark": [0, "containerd.io\ndocker-ce\ndocker-ce-cli\n"] }, owner("docker-ce-cli")), passed);
+  // The owner counts even when setup does not know its name.
+  assert.deepEqual(await check({ "apt-mark": [0, "containerd\ndocker.io\n"] }, owner("another-docker")), loose("another-docker"));
+  for (const reply of [[1, ""], [0, "diversion by other from: /usr/bin/docker\ndocker.io: /usr/bin/docker\n"]])
+    assert.deepEqual(await check({}, reply), { error: "docker_package_owner_unknown", path: "/usr/bin/docker",
+      remedy: "Use a Docker client that a package manages, from docker.io or docker-ce-cli. Verify its owner with: " +
+        "dpkg -S /usr/bin/docker. Leave unattended-upgrades on for the other packages." });
+  assert.deepEqual(await check({ "apt-config": [100, ""] }), { error: "command_failed" });
+
+  // Nothing updates Docker here, so nothing has to be held.
+  const off = (name: string, value: string) => ({ "apt-config": [0, ubuntu["apt-config"][1] + `APT::Periodic::${name} "${value}";\n`] });
+  for (const change of [{ present: false }, { "dpkg-query": packages("docker.io", "containerd") }, off("Unattended-Upgrade", "0"),
+    off("Enable", "0"), { "systemctl is-enabled": [1, "disabled\n"], "systemctl is-active": [3, "inactive\n"] }])
+    assert.deepEqual(await check(change), passed, JSON.stringify(change));
+  // A timer that is disabled but still running can fire once more.
+  assert.equal((await check({ "systemctl is-enabled": [1, "disabled\n"] })).error, "docker_packages_not_held");
 });
 
 test("funding is read from the right chain and never sent", async t => {

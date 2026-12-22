@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -22,6 +23,8 @@ CADDY = "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf"
 # communities. This file in it says which setup the folder belongs to.
 OWNER, OWNER_SCHEMA = "installation-owner.json", "pirate.web2-state-owner/1"
 OWNER_LIMIT = 512
+# Each of these can replace the Docker client or restart its daemon.
+RUNTIME = ("docker.io", "docker-ce", "docker-ce-cli", "containerd", "containerd.io", "runc")
 BASE_INSPECT = ("{" + ",".join('"%s":{{json .%s}}' % row for row in (
     ("Id", "Id"), ("Os", "Os"), ("Architecture", "Architecture"), ("User", "Config.User"),
     ("Entrypoint", "Config.Entrypoint"), ("Cmd", "Config.Cmd"))) + "}")
@@ -83,6 +86,7 @@ class ReleaseSteps(Record):
             require(self.c["installDocker"], "docker_missing")
             self.h.root(["/usr/bin/apt-get", "update"])
             self.h.root(["/usr/bin/apt-get", "install", "--yes", "--no-install-recommends", "docker.io"], seconds=1800)
+        self.docker_held()
         self.h.root(["/usr/bin/systemctl", "enable", "--now", "docker.service"])
         info = os.lstat(self.h.socket)
         require(os.path.realpath(self.h.socket) == self.h.socket and stat.S_ISSOCK(info.st_mode) and info.st_gid != 0
@@ -91,6 +95,44 @@ class ReleaseSteps(Record):
         row = json.loads(self.docker("info", "--format", "{{json .}}")[1])
         require(row["Name"] == socket.gethostname() and row["OSType"] == "linux", "docker_is_not_this_host")
         return {"daemonId": row["ID"], "gid": info.st_gid, "Driver": row["Driver"], "DriverStatus": row["DriverStatus"]}
+
+    def docker_held(self):
+        """The signed policy accepts one exact Docker client. An automatic
+        update would replace it, and the service could not start again. This
+        only reads. The operator holds the packages."""
+        if not os.path.exists("/usr/bin/dpkg-query"):
+            return  # No Debian packages, so nothing here updates them.
+        # Status 1 only means that some of the names are not installed.
+        _, text = self.h.root(["/usr/bin/dpkg-query", "--show", "--showformat=${Package} ${db:Status-Status}\\n",
+                               "unattended-upgrades", *RUNTIME], allow=(0, 1))
+        installed = {row[0] for row in map(str.split, text.splitlines()) if len(row) == 2 and row[1] != "not-installed"
+                     and row[1] != "config-files"}
+        if "unattended-upgrades" not in installed or not self.updates_active():
+            return
+        _, text = self.h.root(["/usr/bin/dpkg", "-S", self.h.docker], allow=(0, 1))
+        owners = set()
+        for row in text.splitlines():
+            names, _, path = row.rpartition(": ")
+            if path == self.h.docker and re.fullmatch(r"[a-z0-9][a-z0-9+.:-]*(, [a-z0-9][a-z0-9+.:-]*)*", names):
+                owners.update(name.removesuffix(":amd64") for name in names.split(", "))
+        # A diversion or a copy without a package leaves no name to hold.
+        require(owners and "diversion by" not in text, "docker_package_owner_unknown", path=self.h.docker,
+                remedy="Use a Docker client that a package manages, from docker.io or docker-ce-cli. Verify its owner with: "
+                       "dpkg -S " + self.h.docker + ". Leave unattended-upgrades on for the other packages.")
+        held = {name.removesuffix(":amd64") for name in self.h.root(["/usr/bin/apt-mark", "showhold"])[1].split()}
+        loose = sorted((owners | installed & set(RUNTIME)) - held)
+        require(not loose, "docker_packages_not_held", packages=loose, remedy="sudo apt-mark hold " + " ".join(loose))
+
+    def updates_active(self):
+        """Automatic updates are off only if APT or systemd says so."""
+        text = self.h.root(["/usr/bin/apt-config", "dump"])[1]
+        periodic = {name.lower(): value for name, value in re.findall(r'(?im)^APT::Periodic::([a-z-]+) "(.*)";$', text)}
+        if periodic.get("enable", "1") == "0" or periodic.get("unattended-upgrade", "0") in ("", "0"):
+            return False
+        timer = "apt-daily-upgrade.timer"
+        enabled = self.h.root(["/usr/bin/systemctl", "is-enabled", timer], allow=(0, 1, 4))[1].strip()
+        active = self.h.root(["/usr/bin/systemctl", "is-active", timer], allow=(0, 3, 4))[1].strip()
+        return not (enabled in ("disabled", "masked", "masked-runtime", "not-found", "") and active == "inactive")
 
     def image(self):
         store, verified = self.done["engine"], self.done["verify"]
@@ -249,7 +291,8 @@ class ReleaseSteps(Record):
         self.claim()
         for name in ("plans", "inputs", "admission", "maintenance", "resources", "output", "docker-config", "native", "ingress-data",
                      "control", "wizard", "pairing", "provision", "service", "service/service-secrets", "data", "data/db", "data/objects",
-                     "data/jobs", "data/scheduler", "data/readiness", "data/operator", "data/dance-renderer"):
+                     "data/jobs", "data/scheduler", "data/readiness", "data/operator", "data/dance-renderer",
+                     *(["data/telegram"] if "telegram" in self.c["features"] else [])):
             self.directory(self.state / name)
         self.directory(self.release.parent)
         for name in ("", "roles", "agent", "agent/socket", "agent/control", "agent/handoff", "signed", "drawing",

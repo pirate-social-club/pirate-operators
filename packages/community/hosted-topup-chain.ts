@@ -51,6 +51,9 @@ export interface HostedSigner {
   address: Address;
   /** Signing only. Must not broadcast, allocate a nonce, or adjust any field. */
   signTransaction(transaction: HostedUnsignedTransaction): Promise<Hex>;
+  /** Rejects when signTransaction would refuse for want of a usable key. A
+   * signer whose key can be absent must provide it. It never signs. */
+  assertCanSign?(): Promise<void>;
 }
 export interface HostedRuntime {
   readonly schemaContext?: HostedSchemaContext;
@@ -430,6 +433,10 @@ export async function executeHostedOperation(
     503,
   );
   if (!op) {
+    // A request that arrives before the signer is armed must leave no
+    // reservation and no planned operation. Either would change the ledger
+    // that arming compares with its review.
+    await signer.assertCanSign?.();
     // Cap refusal must not allocate a nonce. This reservation is replay-safe;
     // a crash before allocation holds it conservatively for this original ID.
     const provisional: HostedOperation = {

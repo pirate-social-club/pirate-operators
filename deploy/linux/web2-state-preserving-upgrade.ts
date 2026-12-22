@@ -7,6 +7,10 @@ import assert from "node:assert/strict";
 import {
   deriveMaintenanceTransition, requireMaintenanceContinuity, requireMaintenanceGraph,
 } from "./web2-maintenance-transition.ts";
+import {
+  deriveDockerBinaryTransition, policyDockerBinary, requireDockerBinaryContinuity,
+  requireInstalledDockerBinary, withDockerBinary,
+} from "./web2-docker-transition.ts";
 import { verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { randomBytes } from "node:crypto";
 import { open, readFile, realpath, rename, rm } from "node:fs/promises";
@@ -93,6 +97,7 @@ import {
   verifyWeb2LiveSecretCustody, type Web2LiveOptIn,
 } from "./web2-live-release.ts";
 import { requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import {
   ensureWeb2PirateNamesSigningKey,
@@ -105,10 +110,13 @@ import {
 } from "./web2-private-practice-release.ts";
 import { verifyWeb2DrawingKeySelection } from "./web2-drawing-key.ts";
 import {
+  ensureAddedTelegramStateRoot,
+  telegramUpgradeSelection,
   validateWeb2TelegramPolicy,
   verifyWeb2TelegramSecretCustody,
+  type Web2TelegramOptIn,
 } from "./web2-telegram-release.ts";
-import { createMaintenanceGuard } from "./maintenance-guard.ts";
+import { assertStartAllowed, createMaintenanceGuard } from "./maintenance-guard.ts";
 import {
   publicIngressFrom,
   renderPublicIngress,
@@ -167,6 +175,8 @@ import {
 const READBACK_TIMEOUT_MS = 120_000;
 
 export type Web2UpgradePhase =
+  /** A Docker update stopped the predecessor, and the upgrade may be starting it. */
+  | "starting_predecessor"
   | "prepared"
   | "staged"
   | "stopping"
@@ -365,6 +375,7 @@ export interface Web2StatePreservingUpgradeOutcome {
 }
 
 const PHASE_ORDER: Record<Web2UpgradePhase, number> = {
+  starting_predecessor: -1,
   prepared: 0,
   staged: 1,
   stopping: 2,
@@ -755,6 +766,7 @@ async function validatePolicyContinuity(
     409,
   );
   requireMaintenanceContinuity(prior, successor);
+  requireDockerBinaryContinuity(prior, successor);
   requireLiveContinuity(prior, successor);
   await verifyBeeSuccessor(prior, successor, bootstrap);
   validateFeatureContinuity(prior, successor);
@@ -1932,6 +1944,27 @@ async function validateAndPlanServiceBootPromotion(input: {
  * the pre-stop predecessor baseline + optional caller expectations, cross-origin
  * /api/session isolation, and optional runtime-only private session/profile
  * continuity read from a mode-0600 cookie file without persisting any secrets). */
+interface StartedContainerState {
+  running: boolean;
+  text: string;
+}
+
+async function startedContainerStates(
+  target: Web2RuntimeBindingPolicy["target"],
+  lease: Parameters<typeof createLocalController>[1],
+): Promise<StartedContainerState[]> {
+  const controller = await createLocalController(target, lease);
+  try {
+    return (await controller.inspectRollbackSafety(AbortSignal.timeout(45_000))).map(({ spec, actual }) => ({
+      running: actual?.State.Running === true,
+      text: !actual ? `${spec.name} absent` : actual.State.Running === true ? `${spec.name} running`
+        : `${spec.name} ${actual.State.Status}, exit code ${actual.State.ExitCode}`,
+    }));
+  } finally {
+    await controller.dispose();
+  }
+}
+
 async function verifyStartedUpstreamReadback(input: {
   ingress: PublicIngress;
   readinessDirectory: string;
@@ -1953,6 +1986,7 @@ async function verifyStartedUpstreamReadback(input: {
   expectedProfileDisplayName?: string;
   timeoutMs: number;
   checkLive: () => Promise<void>;
+  containerStates?: () => Promise<StartedContainerState[]>;
 }) {
   assert(
     (await realpath(input.ingress.upstreamCaFile)) ===
@@ -2021,9 +2055,14 @@ async function verifyStartedUpstreamReadback(input: {
       try {
         const initReceipt =
           await optionalWeb2Record<Web2InitializeReceipt>(initReceiptPath);
+        // The receipt of an earlier generation stays until this one replaces it.
         insist(
-          initReceipt !== null &&
-            initReceipt.schema === "pirate.web2-initialize-receipt/1" &&
+          initReceipt !== null && !(initReceipt.generation < input.generation),
+          "web2_upgrade_initialize_receipt_missing",
+          503,
+        );
+        insist(
+          initReceipt.schema === "pirate.web2-initialize-receipt/1" &&
             initReceipt.installationId === input.installationId &&
             initReceipt.durableScope === input.durableScope &&
             initReceipt.generation === input.generation &&
@@ -2034,7 +2073,7 @@ async function verifyStartedUpstreamReadback(input: {
             initReceipt.reply?.upgraded === true &&
             initReceipt.reply?.generation === input.generation &&
             initReceipt.reply?.upgradeDigest === input.upgradeDigest,
-          "web2_upgrade_initialize_receipt_missing_or_mismatch",
+          "web2_upgrade_initialize_receipt_mismatch",
           503,
         );
         const clientRes = await fetchUpstreamHttps(
@@ -2291,9 +2330,19 @@ async function verifyStartedUpstreamReadback(input: {
         await delay(100);
       }
     }
-    throw lastError instanceof Error
+    const failure = lastError instanceof Error
       ? lastError
       : new Error("web2_upgrade_readback_failed");
+    // The last look alone cannot tell a slow start from a container that ended.
+    const containers = await input.containerStates?.().catch(() => undefined);
+    if (!containers) throw failure;
+    const state = containers.map((row) => row.text).join("; ");
+    if (containers.some((row) => !row.running)) {
+      throw new CommunityError("web2_upgrade_container_stopped", 503, { readback: failure.message, containers: state });
+    }
+    throw failure instanceof CommunityError
+      ? new CommunityError(failure.code, failure.status, { ...failure.details, containers: state })
+      : failure;
   } finally {
     sessionCookieBuffer?.fill(0);
     sessionCookieHeader = undefined;
@@ -2824,6 +2873,16 @@ async function runWeb2StatePreservingUpgrade(
     bootstrap,
     lease.installationId,
   );
+  // The reviewed Docker client must already be installed. The predecessor's
+  // commands then run it under the successor's signed digest, never its own.
+  const dockerBinaryTransition = policyDockerBinary(successorPolicy);
+  if (dockerBinaryTransition) {
+    await requireInstalledDockerBinary(
+      successorPolicy.target, dockerBinaryTransition.successorSha256,
+      "web2_upgrade_docker_binary_not_rotated",
+    );
+  }
+  const priorTarget = withDockerBinary(priorPolicy.target, successorPolicy.target.dockerSha256);
   await validateWeb2SuccessorFeatures(priorPolicy, successorPolicy, bootstrap);
   await verifyOperatorSigner(priorPolicy, successorPolicy);
   await verifyWeb2DrawingKeySelection(
@@ -3310,6 +3369,7 @@ async function runWeb2StatePreservingUpgrade(
         insist(false, "web2_upgrade_activation_receipt_unsettled", 409);
       }
       await verifyStartedUpstreamReadback({
+        containerStates: () => startedContainerStates(successorPolicy.target, lease),
         ingress,
         readinessDirectory: successorPolicy.graph.stateRoots.readiness!,
         installationId: lease.installationId,
@@ -3519,7 +3579,10 @@ async function runWeb2StatePreservingUpgrade(
 
   let predecessorBaseline: Web2UpgradePredecessorBaseline;
   let activationPin: Web2UpgradeActivationPin | undefined;
-  if (journal) {
+  // This phase precedes the baseline, so its retry repeats the preflight.
+  const startingPredecessor = journal !== null &&
+    (journal.phase === "rolling_back" ? journal.rollbackFromPhase : journal.phase) === "starting_predecessor";
+  if (journal && !startingPredecessor) {
     const {
       phase: _p,
       upgradeDigest: _u,
@@ -3605,11 +3668,18 @@ async function runWeb2StatePreservingUpgrade(
       }
     }
   } else {
+    if (journal) {
+      const {
+        phase, predecessorDigest: _pd, rollbackFromPhase: _r, rollbackEffectsApplied, ...savedBase
+      } = journal;
+      insist(canonical(savedBase) === canonical(baseJournal), "web2_upgrade_journal_conflict", 409);
+      insist(phase !== "rolling_back" || rollbackEffectsApplied === false, "web2_upgrade_rollback_in_progress", 409);
+    }
     // Run host fingerprint check and capture the live predecessor baseline
     // (single bounded post/proof/fixed-range audio digest or legitimately empty
     // feed, zero secrets) BEFORE creating journal or stopping anything.
     const preflightController = await createLocalController(
-      priorPolicy.target,
+      priorTarget,
       lease,
     );
     try {
@@ -3626,6 +3696,39 @@ async function runWeb2StatePreservingUpgrade(
         planDirectory,
         resolvedWizardDirectory,
       );
+      if (dockerBinaryTransition && host.resources.every((r) => r.actual !== null) &&
+          host.resources.some((r) => r.actual.State.Running !== true)) {
+        // Updating Docker can restart its daemon, which ends the predecessor.
+        // Its own service refuses the new client, so only this can start it.
+        // Another operation's guard forbids that. Refuse before the journal,
+        // whose rollback would remove the guard.
+        await assertStartAllowed(priorPolicy.target.maintenanceDirectory);
+        await danceRenderer.require(captured.priorPolicy, captured.trust);
+        // The journal comes first. From here only this operation's retry or
+        // its rollback may start a generation.
+        if (predecessor) {
+          await retainWeb2Record(
+            planDirectory,
+            "web2-upgrade-predecessor-" + canonicalDigest(predecessor),
+            JSON.parse(canonical(predecessor)),
+          );
+        }
+        journal = {
+          ...baseJournal,
+          ...(predecessor ? { predecessorDigest: canonicalDigest(predecessor) } : {}),
+          phase: "starting_predecessor",
+        };
+        await writeAtomicPrivateJson(journalPath, journal);
+        await lease.record("web2-upgrade-starting-predecessor", journal);
+        if (inputs.onPhasePersisted) await inputs.onPhasePersisted("starting_predecessor", journal);
+        await preflightController.start(
+          signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+          checkLive,
+        );
+        await awaitRestartedDanceApplication(priorPolicy, checkLive);
+        // The successor's own renderer opens later, before the stop.
+        await danceRenderer.close();
+      }
       const hasAppliedReceipt =
         Boolean(activePrivatePractice) ||
         (await hasAppliedActivationReceipts(planDirectory));
@@ -3944,12 +4047,14 @@ async function runWeb2StatePreservingUpgrade(
         publicKeyFile: successorPolicy.pirateNames.publicKeyFile,
         ...(successorGraph.fixtureTransport ? { allowVolatileForTest: true } : {}),
       });
+    await ensureAddedTelegramStateRoot(priorPolicy, successorPolicy);
     for (const root of Object.values(successorGraph.stateRoots))
       await privateDirectory(root);
     await verifyWeb2TelegramSecretCustody(successorGraph);
     await verifyWeb2LiveSecretCustody(successorGraph);
     // Refuse while the writer still runs, so a capture is never cut off here.
     await requireSettledPaidLive(priorPolicy, now());
+    await requireNoOldRewardPayment(priorPolicy);
     await verifyWeb2PirateNamesSecretCustody(
       successorGraph,
       originalPlan.draft.enrollment.communityId,
@@ -3980,7 +4085,7 @@ async function runWeb2StatePreservingUpgrade(
         lease,
       );
     const priorController = await createLocalController(
-      priorPolicy.target,
+      priorTarget,
       lease,
     );
     try {
@@ -4015,6 +4120,7 @@ async function runWeb2StatePreservingUpgrade(
     // Work may have begun between the first check and the stop barrier. Nothing
     // has been retired yet, so the ordinary rollback restarts this generation.
     await requireSettledPaidLive(priorPolicy, now());
+    await requireNoOldRewardPayment(priorPolicy);
     if (journal.phase !== "backing_up") {
       await advance("backing_up", upgradeDigest);
     }
@@ -4146,7 +4252,7 @@ async function runWeb2StatePreservingUpgrade(
     if (journal.phase !== "retiring_prior")
       await advance("retiring_prior", upgradeDigest);
     const priorController = await createLocalController(
-      priorPolicy.target,
+      priorTarget,
       lease,
     );
     try {
@@ -4315,6 +4421,7 @@ async function runWeb2StatePreservingUpgrade(
   // on the started generation N+1 container before writing the durable completion
   // receipt or cleaning up staging files.
   await verifyStartedUpstreamReadback({
+    containerStates: () => startedContainerStates(successorPolicy.target, lease),
     ingress,
     readinessDirectory: successorPolicy.graph.stateRoots.readiness!,
     installationId: lease.installationId,
@@ -4514,6 +4621,7 @@ async function runStoppedWeb2Rollback(
   // initialization could have begun or committed ahead of web2-initialize-receipt.json.
   // Never allow rollback at or past "starting" even when the receipt is absent!
   const rollbackAllowedPhases = new Set<Web2UpgradePhase>([
+    "starting_predecessor",
     "prepared",
     "staged",
     "stopping",
@@ -4645,14 +4753,23 @@ async function runStoppedWeb2Rollback(
       actual.State.StartedAt.length > 0 &&
       !actual.State.StartedAt.startsWith("0001-01-01"));
 
+  // The restored service accepts only the predecessor's Docker client, so the
+  // operator puts that back first. Refuse here, while a forward retry is open.
+  await requireInstalledDockerBinary(
+    priorPolicy.target, priorPolicy.target.dockerSha256,
+    "web2_upgrade_rollback_prior_docker_binary_required",
+  );
+  const successorTarget = successorPolicy &&
+    withDockerBinary(successorPolicy.target, priorPolicy.target.dockerSha256);
+
   // S4 zero-effect preflight: BEFORE writing "rolling_back" to the journal,
   // inspect successor containers read-only. If any successor container has ever
   // started (e.g. started outside the orchestrator while the journal still says
   // "created"), refuse with ZERO disk, journal, or container mutations so exact
   // forward recovery remains viable.
-  if (pastRetirement && successorPolicy) {
+  if (pastRetirement && successorTarget) {
     const preflightSuccessor = await createLocalController(
-      successorPolicy.target,
+      successorTarget,
       lease,
     );
     try {
@@ -4709,9 +4826,9 @@ async function runStoppedWeb2Rollback(
     // Remove any unstarted successor container created before D1 transitioned.
     // If a start raced between our pre-write read-only inspect and removal,
     // revert the zero-effect rolling_back journal so forward recovery stays viable.
-    if (successorPolicy) {
+    if (successorTarget) {
       const successorController = await createLocalController(
-        successorPolicy.target,
+        successorTarget,
         lease,
       );
       try {
@@ -5304,6 +5421,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
   }
 
   await verifyStartedUpstreamReadback({
+    containerStates: () => startedContainerStates(successorPolicy.target, lease),
     ingress,
     readinessDirectory: successorPolicy.graph.stateRoots.readiness!,
     installationId: lease.installationId,
@@ -5936,9 +6054,18 @@ async function runWeb2BackupRestore(
   // Never swap a database beneath a worker expecting a different identity.
   if (successorPolicy) {
     requireMaintenanceContinuity(priorPolicy, successorPolicy);
+    requireDockerBinaryContinuity(priorPolicy, successorPolicy);
     requireLiveContinuity(priorPolicy, successorPolicy);
     insist(!successorPolicy.target.maintenanceTransition,
       "web2_restore_maintenance_transition_forward_only", 409);
+  }
+  // Restore ends at the predecessor, whose service accepts only its own Docker
+  // client. The operator puts that back first, and it then serves both.
+  const dockerSha256 = priorPolicy.target.dockerSha256;
+  if (successorPolicy && policyDockerBinary(successorPolicy)) {
+    await requireInstalledDockerBinary(
+      priorPolicy.target, dockerSha256, "web2_restore_prior_docker_binary_required",
+    );
   }
   const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
   const planDirectory = priorPolicy.bindingDirectory;
@@ -6342,7 +6469,7 @@ async function runWeb2BackupRestore(
     }
     if (successorPolicy) {
       const succController = await createLocalController(
-        successorPolicy.target,
+        withDockerBinary(successorPolicy.target, dockerSha256),
         lease,
       );
       try {
@@ -6556,7 +6683,7 @@ async function runWeb2BackupRestore(
       RESTORE_PHASE_ORDER.swapping_database
   ) {
     const succController = await createLocalController(
-      successorPolicy.target,
+      withDockerBinary(successorPolicy.target, dockerSha256),
       lease,
     );
     let succStates: Array<{ spec: { key: string; name: string }; actual: any }>;
@@ -6695,7 +6822,7 @@ async function runWeb2BackupRestore(
     let observedSuccessors: ObservedRestoreSuccessor[] = [];
     if (successorPolicy) {
       const succController = await createLocalController(
-        successorPolicy.target,
+        withDockerBinary(successorPolicy.target, dockerSha256),
         lease,
       );
       try {
@@ -6908,7 +7035,7 @@ async function runWeb2BackupRestore(
     await assertRestoreWriters("before_remove", restoreJournal.observedSuccessors);
     if (successorPolicy) {
       const succController = await createLocalController(
-        successorPolicy.target,
+        withDockerBinary(successorPolicy.target, dockerSha256),
         lease,
       );
       try {
@@ -7236,6 +7363,14 @@ async function runPreSwapWeb2RestoreAbort(
     "web2_restore_successor_policy_mismatch",
     409,
   );
+  requireDockerBinaryContinuity(priorPolicy, successorPolicy);
+  // An abort ends at the successor, so it needs the successor's Docker client.
+  const dockerSha256 = successorPolicy.target.dockerSha256;
+  if (policyDockerBinary(successorPolicy)) {
+    await requireInstalledDockerBinary(
+      successorPolicy.target, dockerSha256, "web2_restore_abort_successor_docker_binary_required",
+    );
+  }
 
   const planDirectory = priorPolicy.bindingDirectory;
   const originalPath = join(planDirectory, "web2-original.json");
@@ -7377,7 +7512,7 @@ async function runPreSwapWeb2RestoreAbort(
       actual.State?.Paused !== true &&
       Number(actual.State?.Pid ?? 0) === 0);
   const priorController = await createLocalController(
-    priorPolicy.target,
+    withDockerBinary(priorPolicy.target, dockerSha256),
     lease,
   );
   try {
@@ -7502,7 +7637,11 @@ export function deriveWeb2SuccessorInputs(input: {
   privatePractice?: Web2PrivatePracticePolicySelection;
   extraStateRoots?: Record<string, string>;
   maintenanceIntervalSeconds?: 60;
+  /** Reviewed digest of the new Docker client. Omit it to keep the installed one. */
+  dockerSha256?: string;
   live?: Web2LiveOptIn;
+  /** Only for an installation without Telegram. Omit it to keep the policy. */
+  telegram?: Web2TelegramOptIn;
   issuedAt: number;
   expiresAt: number;
 }) {
@@ -7590,7 +7729,10 @@ export function deriveWeb2SuccessorInputs(input: {
 
   // Transition authority is for one pair of generations. Later upgrades
   // inherit the new clock but never reissue the prior authorization.
-  const { maintenanceTransition: _previous, ...target } = prior.target;
+  const { maintenanceTransition: _previous, dockerBinaryTransition: _rotated, ...target } = prior.target;
+  const dockerBinaryTransition = deriveDockerBinaryTransition(
+    prior, successorBootstrapBody.artifactDigest, input.dockerSha256,
+  );
   const maintenanceTransition = input.maintenanceIntervalSeconds === undefined
     ? undefined : deriveMaintenanceTransition(prior, input.maintenanceIntervalSeconds);
   const live = input.live === undefined ? undefined : structuredClone(input.live);
@@ -7627,12 +7769,23 @@ export function deriveWeb2SuccessorInputs(input: {
       ...target,
       ...(committedLive ? { livePolicyDigest: canonicalDigest(committedLive) } : {}),
       ...(maintenanceTransition ? { maintenanceTransition } : {}),
+      ...(dockerBinaryTransition
+        ? { dockerSha256: dockerBinaryTransition.successorSha256, dockerBinaryTransition }
+        : {}),
       containers,
     },
     graph: successorGraph,
   };
 
+  if (input.telegram !== undefined)
+    successorPolicyBody.telegram = telegramUpgradeSelection(
+      prior,
+      successorPolicyBody,
+      input.telegram,
+    );
+
   requireMaintenanceContinuity(prior, successorPolicyBody);
+  requireDockerBinaryContinuity(prior, successorPolicyBody);
   requireLiveContinuity(prior, successorPolicyBody);
   const ingress = publicIngressFrom(successorPolicyBody.ingress);
   const targetDigest = web2TargetDigest(

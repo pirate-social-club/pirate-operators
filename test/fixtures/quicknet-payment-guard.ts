@@ -1,27 +1,25 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { createPublicClient, custom, encodeAbiParameters, encodeEventTopics } from "viem";
+import { createPublicClient, custom, encodeAbiParameters, encodeEventTopics, type Hex } from "viem";
+import { compile } from "../../harness/compile.ts";
 import type { ConfirmedTransfer, RewardChain } from "../../packages/rewards/contracts.ts";
-import { readPaymentGuard } from "../../packages/rewards/guard-chain.ts";
-import {
-  mossGuardAbi, MOSS_GUARD_PROXY, MOSS_GUARD_IMPLEMENTATION, MOSS_GUARD_ORCHESTRATOR,
-} from "../../packages/rewards/moss-guard.ts";
+import { payOnceAbi, payOnceId, readPaymentGuard } from "../../packages/rewards/guard-chain.ts";
+import { PAY_ONCE } from "../../packages/rewards/pay-once.ts";
 import { rewardHash } from "../manual-rewards-fixture.ts";
 
-// Same captured code and simulated history as manual-rewards-guard-read.
-// The mined event is fixed independently of the reader's requested nonce.
+// The real reader over a simulated chain that holds this source's compiled PayOnce.
+// The mined event is fixed independently of the reader's requested ID.
 export async function minedPaymentGuard(
   transfer: ConfirmedTransfer, minedNonce: string,
 ): Promise<RewardChain["guard"]> {
-  const code = JSON.parse(await readFile(
-    new URL("./moss-6343-guard/runtime.json", import.meta.url), "utf8",
-  ));
+  const { runtime } = compile().PayOnce;
   const height = BigInt(transfer.blockNumber);
-  const nonce = BigInt(minedNonce);
+  const id = payOnceId(minedNonce);
   const event = {
-    address: transfer.sender,
-    topics: encodeEventTopics({ abi: mossGuardAbi, eventName: "NonceInvalidated" }),
-    data: encodeAbiParameters([{ type: "uint256" }], [nonce]),
+    address: PAY_ONCE.address,
+    topics: encodeEventTopics({ abi: payOnceAbi, eventName: "Paid",
+      args: { payer: transfer.sender as Hex, id, recipient: transfer.recipient as Hex } }),
+    data: encodeAbiParameters([{ type: "address" }, { type: "uint256" }],
+      [transfer.token as Hex, BigInt(transfer.amountAtomic)]),
     blockNumber: "0x" + height.toString(16), blockHash: transfer.blockHash,
     transactionHash: transfer.transactionHash, transactionIndex: "0x0", logIndex: "0x1", removed: false,
   };
@@ -37,20 +35,15 @@ export async function minedPaymentGuard(
               timestamp: "0x1", transactions: [], gasLimit: "0x1", gasUsed: "0x1", difficulty: "0x0", size: "0x1" };
           }
           case "eth_getCode": {
-            const address = String(args[0]).toLowerCase();
-            if (address === transfer.sender) return "0xef0100" + MOSS_GUARD_PROXY.slice(2);
-            if (address === MOSS_GUARD_PROXY) return code.proxyCode;
-            assert.equal(address, MOSS_GUARD_IMPLEMENTATION);
-            return code.implementationCode;
+            assert.equal(String(args[0]).toLowerCase(), PAY_ONCE.address);
+            return runtime;
           }
           case "eth_call": {
             const call = args[0] as { to: string; data: string };
-            if (call.to.toLowerCase() === MOSS_GUARD_ORCHESTRATOR)
-              return encodeAbiParameters([{ type: "address" }], [MOSS_GUARD_IMPLEMENTATION]);
-            assert.equal(call.to.toLowerCase(), transfer.sender);
-            assert.equal(BigInt("0x" + call.data.slice(-64)), nonce >> 64n);
-            const consumed = BigInt(args[1] as string) >= height;
-            return encodeAbiParameters([{ type: "uint256" }], [nonce + (consumed ? 1n : 0n)]);
+            assert.equal(call.to.toLowerCase(), PAY_ONCE.address);
+            assert.equal("0x" + call.data.slice(-64), id);
+            const mined = BigInt(args[1] as string) >= height;
+            return encodeAbiParameters([{ type: "uint256" }], [mined ? (height << 8n) | 1n : 0n]);
           }
           case "eth_getLogs": return [event];
           case "eth_getTransactionReceipt":

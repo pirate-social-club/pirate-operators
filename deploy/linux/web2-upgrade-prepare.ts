@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { requireLiveGraph, selectsPaidLive, type Web2LiveOptIn } from "./web2-live-release.ts";
 import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import { requireMaintenanceGraph, requireMaintenanceContinuity, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
+import { requireDockerBinaryContinuity, type Web2DockerBinaryTransition } from "./web2-docker-transition.ts";
 import { verifyBeeShipment, verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -83,7 +84,7 @@ import {
   type Web2ServiceSpeechKeyReference,
   type Web2UpgradeReadbackExpectation,
 } from "./web2-state-preserving-upgrade.ts";
-import { validateWeb2TelegramPolicy } from "./web2-telegram-release.ts";
+import { checkAddedTelegramStorage, validateWeb2TelegramPolicy, type Web2TelegramOptIn } from "./web2-telegram-release.ts";
 import { checkTelegramSelection, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
 import type { Web2UpgradeOperationConfiguration } from "./web2-upgrade-cli.ts";
 
@@ -177,7 +178,12 @@ export interface Web2UpgradePrepareConfiguration {
     privatePractice?: Web2PrivatePracticePolicySelection;
     extraStateRoots?: Record<string, string>;
     maintenanceIntervalSeconds?: 60;
+    /** Reviewed SHA-256 of the new Docker client. Omit it to keep the installed one. */
+    dockerSha256?: string;
     live?: Web2LiveOptIn;
+    /** Adds the Wizard's Telegram step to an installation without it. Its
+     * folder is always `<state>/data/telegram`. */
+    telegram?: Web2TelegramOptIn;
     issuedAt: number;
     expiresAt?: number;
     serviceSpeech?: Web2ServiceSpeechKeyReference;
@@ -201,7 +207,10 @@ export interface Web2UpgradePrepareConfiguration {
 
 export interface Web2UpgradeReviewDiff {
   maintenanceTransition?: Web2MaintenanceTransition;
+  dockerBinaryTransition?: Web2DockerBinaryTransition;
   livePolicyDigest?: string;
+  /** Present only when this upgrade adds Telegram. */
+  addedTelegram?: Web2RuntimeBindingPolicy["telegram"];
   schema: "pirate.linux-web2-upgrade-review-diff/1";
   planDigest: string;
   installationId: string;
@@ -2263,6 +2272,9 @@ export async function prepareWeb2UpgradeCandidate(
   );
 
   // 6. Derive successor inputs using deriveWeb2SuccessorInputs and verify continuity.
+  if (Object.hasOwn(cfg.candidate, "dockerSha256")) {
+    assertHex64(cfg.candidate.dockerSha256, "web2_prepare_docker_sha256_invalid");
+  }
   const derived = deriveWeb2SuccessorInputs({
     sourceHead: approval.sourceHead,
     sourceTree: approval.sourceTree,
@@ -2277,7 +2289,9 @@ export async function prepareWeb2UpgradeCandidate(
     originalPlan,
     successorContainers: cfg.candidate.successorContainers,
     maintenanceIntervalSeconds: cfg.candidate.maintenanceIntervalSeconds,
+    dockerSha256: cfg.candidate.dockerSha256,
     live: cfg.candidate.live,
+    telegram: cfg.candidate.telegram,
     ...(cfg.candidate.mirrors !== undefined
       ? { mirrors: cfg.candidate.mirrors }
       : {}),
@@ -2296,17 +2310,28 @@ export async function prepareWeb2UpgradeCandidate(
     "web2_prepare_approval_target_digest_mismatch",
     409,
   );
-  const { maintenanceTransition, livePolicyDigest } = derived.successorPolicyBody.target;
+  const { maintenanceTransition, livePolicyDigest, dockerBinaryTransition } = derived.successorPolicyBody.target;
   if (cfg.candidate.live !== undefined) {
     insist(!Object.hasOwn(cfg.candidate, "extraAllowedOrigins"), "web2_prepare_live_origins_derived", 409);
     insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
       "web2_prepare_live_approval_pin_required", 409);
   }
+  if (cfg.candidate.telegram !== undefined) {
+    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+      "web2_prepare_telegram_approval_pin_required", 409);
+    // Refuse here, before anyone signs. The runner checks again.
+    await checkAddedTelegramStorage(priorPolicy, derived.successorPolicyBody);
+  }
   if (maintenanceTransition) {
     insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
       "web2_prepare_maintenance_approval_pin_required", 409);
   }
+  if (dockerBinaryTransition) {
+    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+      "web2_prepare_docker_binary_approval_pin_required", 409);
+  }
   requireMaintenanceContinuity(priorPolicy, derived.successorPolicyBody);
+  requireDockerBinaryContinuity(priorPolicy, derived.successorPolicyBody);
   installedExecutionPaths(derived.successorBootstrapBody);
   for (const requiredNativeFile of [
     "application.mjs",
@@ -2447,7 +2472,9 @@ export async function prepareWeb2UpgradeCandidate(
   const candidateParametersDigest = canonicalDigest({
     ...telegramSelection,
     ...(cfg.candidate.live !== undefined ? { live: cfg.candidate.live } : {}),
+    ...(cfg.candidate.telegram !== undefined ? { telegram: cfg.candidate.telegram } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
+    ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
     restartDeadlineAt: approval.restartDeadlineAt,
@@ -2779,6 +2806,8 @@ export async function prepareWeb2UpgradeCandidate(
     releaseId: approval.releaseId,
     ...(cfg.candidate.live !== undefined || selectsPaidLive(priorPolicy.live) ? { livePolicyDigest } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
+    ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
+    ...(cfg.candidate.telegram !== undefined ? { addedTelegram: derived.successorPolicyBody.telegram } : {}),
     generation: {
       originalPlan: originalPlan.generation,
       prior: priorPolicy.generation,

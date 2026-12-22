@@ -71,7 +71,7 @@ Stop if any of the three digests differs.
 }
 ```
 
-`features` can contain `study`, `karaoke`, `dance`, `live` and `rewards`, or be empty. Rewards needs Karaoke. The release must have been built with the same features, and with a plan folder named `plans`, for example `/var/lib/pirate/community/plans`.
+`features` can contain `study`, `karaoke`, `dance`, `live`, `rewards` and `telegram`, or be empty. Rewards needs Karaoke. `telegram` offers the owner an optional Wizard step to connect a bot, and needs no build option and nothing in the services file. The release must have been built with the other chosen features, and with a plan folder named `plans`, for example `/var/lib/pirate/community/plans`.
 
 | Optional field | Meaning |
 | --- | --- |
@@ -85,6 +85,8 @@ Stop if any of the three digests differs.
 | `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. See below |
 
 `installDocker` installs the Ubuntu `docker.io` package if Docker is missing. The shipment does not contain Docker, Caddy, OpenSSL or Python.
+
+Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. Setup only reads and never holds a package itself. With `installDocker` this normally happens once, right after the installation: run the command, then setup again. Held packages get no security updates on their own, so plan them as [an approved Docker change](../../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
 
 With `hnsHostname`, setup creates a key and a self-signed certificate for that name alone, valid for 30 years, in the `redirect` folder beside the other server keys. It prints `hnsRecords` at `awaiting_services` and again in the review: one `A` record and one `TLSA 3 1 1` record. Publish both in the signed Handshake zone. Setup never contacts that zone. Back up the folder: a new key needs a new TLSA record and a new signed policy.
 
@@ -231,7 +233,7 @@ Do this once the Wizard has finished and the installation is active, before you 
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
 ```
 
-Setup sends one `SIGTERM` to the main process. The service then closes the site, its sockets and its lease in order. Setup waits, checks that the lock, the sockets and the ports are gone, removes the output file and prints `attended_released` with the name of the permanent unit. Only then start that unit:
+Setup sends one `SIGTERM` to the main process. The service then closes the site, its sockets and its lease in order. Setup waits, checks that the lock is gone, that no socket can still be in use and that the ports are free, removes the output file and prints `attended_released` with the name of the permanent unit. Only then start that unit:
 
 ```sh
 sudo systemctl start "$PERMANENT_UNIT"
@@ -296,5 +298,5 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `attended_output_missing` | The service runs, but its output file was removed. No new code can be written |
 | `attended_still_stopping` | The service has not finished closing. Run `--stop-attended` again |
 | `attended_stop_failed` | The service ended with an error. Treat it as an unclean exit and read its journal |
-| `attended_not_released` | The listed lock, socket or port is still there after an unclean exit. Setup removes none of them. Ask before you do |
+| `attended_not_released` | The listed lock, socket or port is still there after an unclean exit. A Dance or Telegram socket is listed only if it may still be in use. Setup removes none of them. Ask before you do |
 | `controller_already_running` | The permanent service is running |

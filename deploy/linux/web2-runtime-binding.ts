@@ -13,6 +13,7 @@ import type { ManagedOwnerGrantPort, PublisherProofSigner, Web2PublishingAttachm
  * Bootstrap bytes carry no community ID. No request chooses paths or issuers. */
 import assert from "node:assert/strict";
 import { requireFreshLivePaidLedger, requirePaidLivePlan } from "./web2-live-paid-ledger.ts";
+import { policyDockerBinary, type Web2DockerBinaryTransition } from "./web2-docker-transition.ts";
 import { policyMaintenance, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
 import { validateBeeSelection, type Web2BeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -124,6 +125,7 @@ export interface Web2RuntimeBindingPolicy {
   target: InstalledTarget & {
     maintenanceTransition?: Web2MaintenanceTransition;
     livePolicyDigest?: string;
+    dockerBinaryTransition?: Web2DockerBinaryTransition;
   };
   ingress: PublicIngress;
   /** Public, non-secret publisher custody selection fixed at signing time. The
@@ -522,6 +524,7 @@ export async function createWeb2RuntimeBinder(
   });
   const policy = verifyRecord(captured.policy, captured.trust);
   policyMaintenance(policy);
+  policyDockerBinary(policy);
   validateLiveTarget(policy);
   const chain = ownWeb2ChainAuthority({
     ...input.chain,

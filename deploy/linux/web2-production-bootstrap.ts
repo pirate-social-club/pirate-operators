@@ -1,6 +1,7 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import assert from "node:assert/strict";
+import { policyDockerBinary } from "./web2-docker-transition.ts";
 import { policyMaintenance } from "./web2-maintenance-transition.ts";
 import { verifyBeeShipment } from "./web2-bee-shipment.ts";
 import { validateBeeSelection } from "./web2-bee-pack.ts";
@@ -32,7 +33,7 @@ import { renewalCutoverPin } from "./web2-renewal-cutover.ts";
 import { resumePublishingBeforeBinding } from "./web2-renewal-boot.ts";
 import { acquireWeb2BootstrapControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
-import { acceptImport, firstImport } from "./web2-attended-import.ts";
+import { acceptImport, firstImport, publishingDelivery } from "./web2-attended-import.ts";
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
@@ -224,6 +225,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     if (reason) reportRedirectDisabled(ingress.hnsRedirect!.hnsHostname, reason);
   }
   policyMaintenance(bindingPolicy);
+  policyDockerBinary(bindingPolicy);
   validateLiveTarget(bindingPolicy);
   await verifyPaidLiveRelease(bindingPolicy, bootstrapBody);
   if (Object.hasOwn(bindingPolicy, "publisherCustody")) {
@@ -1031,6 +1033,14 @@ export async function createProductionWeb2BootstrapInputs(
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           ensMirror: ensMirror ?? undefined,
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
+          // Only a first-generation installation receives publishing in a later delivery.
+          ...(policyCustody && bindingPolicy.generation === 1
+            ? {
+                publishingDelivery: () => publishingDelivery({
+                  managedInputsFile: cfg.managedInputsFile, inputsTrust: cfg.managedInputsTrust,
+                }, cfg.installationId),
+              }
+            : {}),
           ...(bindingPolicy.preassignedCommunityKey
             ? { preassignedCommunityKey: bindingPolicy.preassignedCommunityKey }
             : {}),

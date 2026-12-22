@@ -117,6 +117,21 @@ export function WaitPage(props: WaitPageProps) {
   );
 }
 
+/** The owner's break before approval 3, while the operator delivers publishing. */
+export function PublishingGapPage(props: { reconnecting?: boolean }) {
+  return (
+    <SetupShell>
+      <section aria-live="polite" class="flex flex-col items-center gap-5">
+        <IconCheckCircle class="size-14 text-success" />
+        <StateText line="We’ll need you for approval 3. Come back in this browser." title="You can leave now" />
+        <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
+          {props.reconnecting ? "Reconnecting. Your setup is saved." : "Preparing publishing"}
+        </Type>
+      </section>
+    </SetupShell>
+  );
+}
+
 type StatusKind = "live" | "stopped" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
 
 const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: string; detail?: string; action?: string }> = {
@@ -132,7 +147,7 @@ const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: strin
   "session-ended": {
     title: "Setup session ended",
     line: "Your community keeps running.",
-    detail: "Type pair then Enter in the private foreground terminal, then reload this page and use the fresh code.",
+    detail: "You’re signed out of setup. Contact your operator to continue.",
     action: "Reload",
   },
 };

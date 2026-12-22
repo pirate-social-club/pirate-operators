@@ -22,10 +22,8 @@ import type {
   RewardGuardEvidence,
   RewardsProfile,
 } from "../packages/rewards/contracts.ts";
-import {
-  MOSS_GUARD_IMPLEMENTATION,
-  paymentGuardNonce,
-} from "../packages/rewards/moss-guard.ts";
+import { paymentGuardNonce } from "../packages/rewards/guard-chain.ts";
+import { PAY_ONCE } from "../packages/rewards/pay-once.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 import { installedAuthorityFixture } from "./quicknet-authority-fixture.ts";
 import { installedEvidence } from "./quicknet-installed-evidence.ts";
@@ -459,7 +457,8 @@ test("Web2 communityScheduled runs claim expiry, payment reconciliation, and tre
       blockHash,
       blockNumber: "105",
       logIndex: 0,
-      implementation: MOSS_GUARD_IMPLEMENTATION,
+      contract: PAY_ONCE.address,
+      paid: { token: f.rewardProfile.token, recipient: LEARNER_WALLET, amountAtomic: "25000" },
       transfers: [transfer],
     };
 
@@ -835,7 +834,8 @@ test("unavailable Quicknet selection cannot initialize or expire but still recov
         guards++;
         assert.equal(nonce, guardNonce);
         return {
-          chainId: 6343, account: profile.payoutWallet, nonce, implementation: MOSS_GUARD_IMPLEMENTATION,
+          chainId: 6343, account: profile.payoutWallet, nonce, contract: PAY_ONCE.address,
+          paid: { token: profile.token, recipient: LEARNER_WALLET, amountAtomic: "25000" },
           transactionHash, blockHash, blockNumber: "105", logIndex: 0,
           transfers: [{ chainId: 6343, transactionHash, blockHash, blockNumber: "105", logIndex: 1,
             sender: profile.payoutWallet, recipient: LEARNER_WALLET, token: profile.token, amountAtomic: "25000" }],

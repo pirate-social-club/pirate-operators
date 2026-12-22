@@ -9,7 +9,7 @@ import type {
 import { RewardStore, type PaymentRow } from "./store.ts";
 import { rewardAmount, rewardId } from "./validation.ts";
 import { verifyPaymentRewardClosures } from "./offers.ts";
-import { MOSS_GUARD_IMPLEMENTATION } from "./moss-guard.ts";
+import { isOldPaymentId, PAY_ONCE } from "./pay-once.ts";
 
 const terminal = (row: PaymentRow) =>
   row.state === "confirmed" || row.state === "cancelled";
@@ -167,6 +167,11 @@ export class RewardPaymentLifecycle {
       requireMatch(input.transaction_hash);
       return this.store.paymentView(input);
     }
+    insist(
+      !isOldPaymentId(input.guard_nonce),
+      "reward_payment_old_wallet_check",
+      409,
+    );
     const proof = await this.chain.guard(
       this.store.profile,
       input.guard_nonce,
@@ -178,7 +183,7 @@ export class RewardPaymentLifecycle {
       proof.chainId === 6343 &&
         proof.account === input.sender &&
         proof.nonce === input.guard_nonce &&
-        proof.implementation === MOSS_GUARD_IMPLEMENTATION &&
+        proof.contract === PAY_ONCE.address &&
         rewardAmount(proof.blockNumber) >= rewardAmount(input.minimum_block),
       "reward_guard_receipt_mismatch",
       409,
@@ -204,15 +209,20 @@ export class RewardPaymentLifecycle {
       (e) => e.sender === input.sender && e.recipient === input.recipient,
     );
     const transfer = recipientTransfers[0];
+    // The event says whether it paid. A missing transfer is never a cancellation.
     insist(
-      recipientTransfers.length === 0 ||
-        (recipientTransfers.length === 1 &&
-          transfer.amountAtomic === input.amount_atomic &&
-          transfer.logIndex > proof.logIndex),
+      proof.paid
+        ? proof.paid.token === this.store.profile.token &&
+            proof.paid.recipient === input.recipient &&
+            proof.paid.amountAtomic === input.amount_atomic &&
+            recipientTransfers.length === 1 &&
+            transfer.amountAtomic === input.amount_atomic &&
+            transfer.logIndex > proof.logIndex
+        : recipientTransfers.length === 0,
       "reward_payment_receipt_mismatch",
       409,
     );
-    const paid = recipientTransfers.length === 1;
+    const paid = proof.paid !== null;
     await this.store.atomic(async () => {
       const row = await this.store.payment(id);
       if (terminal(row)) {

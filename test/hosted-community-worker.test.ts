@@ -103,6 +103,35 @@ test("packaged registration and initial topup retain exact originals through key
   } finally { await f.close(); }
 });
 
+test("a packaged redeem without a usable registrar key plans and reserves nothing, then registers once armed", async () => {
+  const f = await hostedFixture({}, { packaged: true });
+  try {
+    assert(f.worker);
+    const p = await f.prepare(await f.invite());
+    const refusals = [
+      { registrar: null, error: "hosted_effect_key_unavailable" },
+      { registrar: `0x${"01".repeat(32)}`, error: "hosted_effect_key_mismatch" },
+    ] as const;
+    for (const { registrar, error } of refusals) {
+      await f.worker.restart({ registrar, funder: null });
+      const refused = await f.post("/redeem", p.registrationAuth);
+      assert.equal(refused.status, 503);
+      assert.equal(refused.body.error, error);
+      assert.deepEqual(await allOperations(f.db, p.e.id), []);
+      for (const table of ["spending_reservations", "spending_budgets"])
+        assert.deepEqual((await f.db.prepare(`SELECT * FROM ${table}`).all()).results, [], table);
+    }
+    assert.equal(f.state.sendCount, 0);
+    await f.worker.restart({ funder: null });
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 200);
+    const operations = await allOperations(f.db, p.e.id);
+    assert.equal(operations.length, 1);
+    assert(operations[0]!.raw);
+    assert.equal(f.state.sendCount, 1);
+    await f.worker.evidence("unarmed-redeem-leaves-nothing", { refusals: refusals.map(r => r.error), nonce: operations[0]!.nonce, sends: f.state.sendCount });
+  } finally { await f.close(); }
+});
+
 test("packaged effect keys are lazy and missing or wrong roles cannot replace reserved operations", async () => {
   const f = await hostedFixture({}, { packaged: true });
   try {
@@ -110,9 +139,11 @@ test("packaged effect keys are lazy and missing or wrong roles cannot replace re
     await f.worker.restart({ registrar: null, funder: null });
     const p = await f.prepare(await f.invite());
     assert.equal((await f.post("/status", p.auth)).status, 200);
-    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
+    await f.planWithoutSigning(p.registrationAuth);
     const before = await allOperations(f.db, p.e.id);
     assert.equal(before.length, 1); assert.equal(before[0]!.raw, null);
+    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
+    assert.deepEqual(await allOperations(f.db, p.e.id), before);
     assert.equal(f.state.sendCount, 0);
     await f.worker.restart({ registrar: `0x${"01".repeat(32)}`, funder: null });
     assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
@@ -229,7 +260,7 @@ test("D1 rejects protected metadata mutation while packaged originals and counte
   try {
     assert(f.worker); await f.worker.restart({ registrar: null, funder: null });
     const i = await f.invite(), p = await f.prepare(i);
-    assert.equal((await f.post("/redeem", p.registrationAuth)).status, 503);
+    await f.planWithoutSigning(p.registrationAuth);
     const original = await allOperations(f.db, p.e.id),
       schema = (await f.db.prepare("SELECT name,type,sql FROM sqlite_master ORDER BY name").all()).results,
       budgets = (await f.db.prepare("SELECT * FROM spending_budgets ORDER BY scope,period,asset").all()).results;

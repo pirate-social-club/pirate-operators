@@ -39,7 +39,8 @@ export function hostedCommunityConfiguration(input: unknown): Readonly<HostedCom
     schemaContext: ownHostedSchemaContext(value.schemaContext) });
 }
 /** Request-owned ports. Public role identity never requires a current effect key.
- * A role secret is read/decoded only inside signing, never returned or logged. */
+ * A role secret is read/decoded only to sign or to check that signing is
+ * possible, never returned or logged. */
 export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime {
   insist(env.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" && typeof env.HOSTED_COMMUNITY_CONFIGURATION_JSON === "string" &&
     env.HOSTED_COMMUNITY_CONFIGURATION_JSON.length <= 256 * 1024 &&
@@ -51,20 +52,28 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
   catch { insist(false, "hosted_configuration_unavailable", 503); }
   const policy = parsePolicyDocument(config.policy);
   insist(env.DB && typeof env.DB.prepare === "function", "hosted_database_unavailable", 503);
-  const signer = (role: "registrar" | "funder"): HostedSigner => Object.freeze<HostedSigner>({
-    address: policy[role],
-    async signTransaction(transaction) {
-      const frozen = Object.freeze({ ...transaction });
-      const secret = role === "registrar" ? env.HOSTED_REGISTRAR_PRIVATE_KEY : env.HOSTED_FUNDER_PRIVATE_KEY;
+  const signer = (role: "registrar" | "funder"): HostedSigner => {
+    const selected = () => role === "registrar" ? env.HOSTED_REGISTRAR_PRIVATE_KEY : env.HOSTED_FUNDER_PRIVATE_KEY;
+    const usable = () => {
+      const secret = selected();
       insist(typeof secret === "string" && /^0x[0-9a-fA-F]{64}(?![\s\S])/.test(secret), "hosted_effect_key_unavailable", 503);
       const account = requireDedicatedManagedSigner(secret.toLowerCase() as Hex, config.rpcUrl);
       insist(account.address.toLowerCase() === policy[role], "hosted_effect_key_mismatch", 503);
-      const raw = await account.signTransaction(frozen);
-      insist((role === "registrar" ? env.HOSTED_REGISTRAR_PRIVATE_KEY : env.HOSTED_FUNDER_PRIVATE_KEY) === secret &&
-        env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(canonical(config)), "hosted_effect_binding_changed", 503);
-      return raw;
-    },
-  });
+      return { account, assertUnchanged: () => insist(selected() === secret &&
+        env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(canonical(config)), "hosted_effect_binding_changed", 503) };
+    };
+    return Object.freeze<HostedSigner>({
+      address: policy[role],
+      async assertCanSign() { usable().assertUnchanged(); },
+      async signTransaction(transaction) {
+        const frozen = Object.freeze({ ...transaction });
+        const { account, assertUnchanged } = usable();
+        const raw = await account.signTransaction(frozen);
+        assertUnchanged();
+        return raw;
+      },
+    });
+  };
   return { db: env.DB, policy, schemaContext: config.schemaContext,
     client: createPublicClient({ transport: http(config.rpcUrl, { retryCount: 0, timeout: 10000, fetchOptions: { redirect: "manual" }, fetchFn: readRetryingFetch() }) }),
     now: () => Math.floor(Date.now() / 1000), registrar: signer("registrar"), funder: signer("funder"),

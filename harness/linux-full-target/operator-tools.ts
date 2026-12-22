@@ -32,7 +32,7 @@ export const workerEntries=["managed-publishing-worker","shared-recognition-work
 export const inlineModules=["packages/community/common.ts","packages/community/shared-identity.ts",
  "packages/community/owner-policy.ts","packages/community/web2-directory.ts","packages/dance/contracts.ts",
  "packages/recognition/provider-binding.ts","packages/rewards/quicknet-authority.ts","packages/rewards/validation.ts",
- "packages/rewards/chain.ts","packages/rewards/moss-guard.ts","deploy/linux/backend-state.ts","deploy/linux/installed-records.ts"];
+ "packages/rewards/chain.ts","packages/rewards/guard-chain.ts","deploy/linux/backend-state.ts","deploy/linux/installed-records.ts"];
 export const contractArtifacts=["LearningResultsV5","DanceVerdictsV2","DanceCapturePolicyV2"]
  .map(name=>`${name}.sol/${name}.json`);
 /** Files that commands read by path, so no import names them. */

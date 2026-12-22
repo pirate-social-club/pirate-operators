@@ -232,26 +232,26 @@ import { pathToFileURL } from "node:url"
 const load = (file) => import(pathToFileURL(file).href)
 const { web2RewardProfile } = await load("packages/rewards/validation.ts")
 const { rewardChain } = await load("packages/rewards/chain.ts")
-const { paymentGuardNonce } = await load("packages/rewards/moss-guard.ts")
-let result = { ready: false, reason: "profile_invalid" }
+const { paymentGuardNonce } = await load("packages/rewards/guard-chain.ts")
+let result = { contractVerified: false, reason: "profile_invalid" }
 try {
   const profile = web2RewardProfile(await readFile(process.argv[2], "utf8"))
-  result = { ready: false, payoutWallet: profile.payoutWallet, reason: "read_failed" }
+  result = { contractVerified: false, payoutWallet: profile.payoutWallet, reason: "read_failed" }
   const nonce = paymentGuardNonce(profile.programId, profile.payoutWallet, "readiness_probe")
   const used = await rewardChain().guard(profile, nonce, "1")
-  if (used === null) result = { ready: true, payoutWallet: profile.payoutWallet }
-  else result.reason = "probe_nonce_used"
+  if (used === null) result = { contractVerified: true, walletApproval: "not_checked", payoutWallet: profile.payoutWallet }
+  else result.reason = "probe_id_used"
 } catch (error) {
   if (/^[a-z0-9_]{3,80}$/.test(error?.code ?? "")) result.reason = error.code
 }
 console.log(JSON.stringify(result))
-if (!result.ready) process.exitCode = 1
+if (!result.contractVerified) process.exitCode = 1
 JS
 ```
 
-Continue only if it prints `"ready":true` with the address you expect. `reward_guard_account_changed_or_uninitialized` means the account is a plain key, has not been activated or uses a different wallet version. `reward_guard_implementation_changed` means the wallet provider has changed its code and this release needs a new review. `read_failed` means the chain could not be read, so try again later. Do not sign the policy until this passes.
+Do not sign the policy until this prints `"contractVerified":true` with the address you expect. It means that the chain can be read and that the payment contract is the one this release expects. `reward_pay_once_not_deployed` means this release has no payment contract. `reward_pay_once_code_changed` means the contract at that address is not the expected one. Stop in both cases. `read_failed` means the chain could not be read, so try again later.
 
-The check cannot show that the holder can open the account, or that it holds enough money.
+The check says nothing about the payout account itself, which is why it also prints `"walletApproval":"not_checked"`. It cannot show that the account is activated, that the holder can open it, that the wallet will approve a payment, or that the account holds enough money. Only a payment that reaches “confirmed” shows that payouts work. Make the first prize small, and confirm it before you open a larger drawing.
 
 ### Errors when a selected feature is missing
 
@@ -1475,15 +1475,30 @@ The administrator repeats this check until it prints `attended_released`. It say
 set -eu
 STATE_NOW=$(systemctl show pirate-web2-attended.service -p ActiveState --value)
 test "$STATE_NOW" = inactive || { test "$STATE_NOW" = failed && echo failed || echo waiting; exit 1; }
-for FILE in "$CONTROL_DIR/active-web2-service.json" "$INPUTS_DIR"/community-{pin,speech,dance-renderer}.sock
+for FILE in "$CONTROL_DIR/active-web2-service.json" "$INPUTS_DIR"/community-{pin,speech}.sock
 do sudo test ! -e "$FILE" && sudo test ! -L "$FILE" || { echo "still_present ${FILE##*/}"; exit 1; }; done
+for FILE in "$INPUTS_DIR"/community-{telegram,dance-renderer}.sock
+do sudo -u "$SERVICE_USER" /usr/bin/python3 -I -c '
+import os, socket, stat, sys
+folder, name = os.path.split(sys.argv[1])
+os.chdir(folder)
+try:
+    st = os.lstat(name)
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid(): sys.exit(1)
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(2)
+        s.connect(name)
+except (FileNotFoundError, ConnectionRefusedError):
+    sys.exit(0)
+sys.exit(1)
+' "$FILE" 2>/dev/null || { echo "still_in_use ${FILE##*/}"; exit 1; }; done
 LISTENERS=$(sudo ss -Hlnt '( sport = :80 or sport = :443 )')
 test -z "$LISTENERS" || { echo port_still_in_use; exit 1; }
 echo attended_released
 )
 ```
 
-If the unit is `failed`, or is inactive while a file is still present, treat it as [an unclean exit](#after-an-unclean-exit).
+A Dance or Telegram socket that refuses connections may stay after a clean stop, and the next start replaces it. If the unit is `failed`, or is inactive while the check prints `still_present` or `still_in_use`, treat it as [an unclean exit](#after-an-unclean-exit).
 
 ## File formats
 
@@ -1496,7 +1511,7 @@ The guide builds these files with commands. The tables say what each field means
 | `schema`, `hostname`, `serverIpv4` | `pirate.web2-host-setup/1`, the lowercase hostname and the public address |
 | `communityKey` | `0x` and 64 lowercase hex characters. Without it, setup makes one |
 | `shipment` | `sha256`, with `directory` or an HTTPS `url` |
-| `features` | Any of `study`, `karaoke`, `dance`, `live`, `rewards` |
+| `features` | Any of `study`, `karaoke`, `dance`, `live`, `rewards`, `telegram`. `telegram` adds the Wizard's optional step for a bot, and has no part in `services.json` |
 | `drawingSender`, `installDocker` | `true` or `false`, by default `false` |
 | `serviceUser` | The account with ID `1000`, by default `pirate` |
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |
@@ -1818,13 +1833,13 @@ Nobody needs to be present. Check the panel after the close and again after the 
 
 1. The operator finds the winner under “Ready claims” and chooses “Prepare payment” once.
 2. Compare the recipient, amount, token, chain and sender with the approved payment. The sender must be the payout account.
-3. The payout holder chooses “Approve in wallet”. The signing window is asked for the payout account by address. If the page says “Wrong wallet account. Open the From account <address> to continue.”, open that account. If it says “Wrong wallet network. This payment uses MegaETH testnet.”, switch networks. The payment stays open for review in both cases.
-4. If the window closes or gives no answer, choose “Check account proof” on the same payment. Do not prepare another payment and do not send the prize by hand. A manual transfer does not mark the prize as paid. If the check finds no payment and the reviewer agrees to try again, choose “Review guarded retry” on that same payment under “Recorded payments”, then “Approve in wallet”. The guard lets only one attempt take effect.
+3. The payout holder chooses “Approve in wallet”. The wallet asks to allow the exact amount and to pay it, in one approval. The signing window is asked for the payout account by address. If the page says “Wrong wallet account. Open the From account <address> to continue.”, open that account. If it says “Wrong wallet network. This payment uses MegaETH testnet.”, switch networks. The payment stays open for review in both cases.
+4. If the window closes or gives no answer, choose “Check account proof” on the same payment. Do not prepare another payment and do not send the prize by hand. A manual transfer does not mark the prize as paid. If the check finds no payment and the reviewer agrees to try again, choose “Review guarded retry” on that same payment under “Recorded payments”, then “Approve in wallet”. Only one attempt can take effect.
 5. Wait until the payment reads “confirmed”. “Submitted” is not proof.
 
 ### Verify and keep the record
 
-Look up the payment transaction. The payout account’s `NonceInvalidated` event must come before exactly one transfer of the prize to the winner. Check that the winner’s balance rose by the same amount. Run “Audit outgoing transfers” again and confirm that nothing is unmatched.
+Look up the payment transaction. It must hold one `Paid` event from the payment contract with the payout account, winner, token and amount, followed by exactly one transfer of the prize to the winner. Check that the winner’s balance rose by the same amount. Run “Audit outgoing transfers” again and confirm that nothing is unmatched.
 
 Save the drawing terms, the opening and seal transaction hashes from the drawing account, the round, the payment ID and transaction hash, the block number, sender, recipient, token, amount and confirmation time. The site keeps those two hashes in `reward_drawing_intents`. Copy the hashes, never the signed transaction bytes stored with them. Do not save session cookies, request headers, palm check links or codes, wallet recovery details or signed transaction bytes.
 
@@ -1929,12 +1944,12 @@ What happens next depends on which service ended.
 
 The permanent service and the key agent repair an ordinary crash by themselves. systemd starts the unit again after five seconds. The new process finds the old lease and takes it over, but only if the lease belongs to the same kind of service, installation, user and PID namespace, and only after it has proved that the old process is gone or that the server has rebooted since. It then removes an old socket only if that socket refuses a connection and no process has it open. A power loss is handled in the same way at the next boot. While a maintenance guard exists, the control service refuses. If the site is back, note the time and the journal. There is nothing else to do.
 
-The attended service is different. Setup never removes a lease or a socket, and it answers `attended_not_released` while one is there. What is left depends on the process that was lost.
+The attended service is different. Setup never removes a lease or a socket. It answers `attended_not_released` while a lease, a pin or speech socket, or a Dance or Telegram socket that may still be in use is there. A Dance or Telegram socket that refuses connections is accepted, because the next start replaces it. What is left depends on the process that was lost.
 
 | What ended | What is left | What setup says |
 | --- | --- | --- |
 | The launcher, which is the unit’s main process | Normally nothing. systemd sends `SIGTERM` to the rest of the group, and the controller treats that as a normal stop. The unit is still `failed` | `--stop-attended` answers `attended_stop_failed`. Setup without that flag clears the failed unit and starts a new session |
-| The controller, the launcher’s child | `<state>/control/active-web2-service.json` and the `community-*.sock` files in `<state>/inputs`. Caddy and the ports are closed with the group | `attended_not_released`, with the names of what is left |
+| The controller, the launcher’s child | `<state>/control/active-web2-service.json` and the `community-*.sock` files in `<state>/inputs`. Caddy and the ports are closed with the group | `attended_not_released`, with the names of what is left, except Dance and Telegram sockets that refuse connections |
 | The whole server | The same files. The permanent unit then starts at boot and takes them over | `controller_already_running` |
 
 The first two rows were seen in an isolated Ubuntu 24.04 virtual machine with the real setup program, systemd, Caddy and lease code, and a stand-in for the Wizard. After the controller was killed, starting the permanent unit took over the lease, and the page answered. For the third row, a clean reboot during the attended session gave `controller_already_running`. A power loss during the attended session was not tried. None of this has been seen on a real server.
@@ -1948,7 +1963,7 @@ systemctl show pirate-web2-attended.service "$WEB_UNIT" "$AGENT_UNIT" \
   -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus -p MainPID -p NRestarts
 sudo journalctl --no-pager -n 100 -u pirate-web2-attended.service -u "$WEB_UNIT"
 sudo stat -c '%n %F dev=%d ino=%i links=%h uid=%u mode=%a size=%s' \
-  "$CONTROL_DIR/active-web2-service.json" "$INPUTS_DIR"/community-{pin,speech,dance-renderer}.sock
+  "$CONTROL_DIR/active-web2-service.json" "$INPUTS_DIR"/community-{pin,speech,telegram,dance-renderer}.sock
 sudo jq '{operationId, installationId, holder}' "$CONTROL_DIR/active-web2-service.json"
 readlink /proc/self/ns/pid
 sudo ss -lntp '( sport = :80 or sport = :443 )'
@@ -1975,7 +1990,7 @@ jq '{leases, explanations}' "$OUT/inspect-incident.json"
 `stale_control_lock_holder_dead` in the inspection means that the recorded process has gone. Never delete the lease, a socket or any other state on your own. Give the facts to the reviewer, who decides the recovery. If only the attended service left files and the installation is complete, with `observe` at `closed`, one option is to start the permanent unit, which makes the takeover checks itself. In every other case the recovery has to show at least the following first.
 
 1. The recorded holder and its Caddy process are gone, judged by process ID and start ticks in the same PID namespace.
-2. No maintenance guard exists, and nothing listens on ports 80 and 443 or on the three sockets.
+2. No maintenance guard exists, and nothing listens on ports 80 and 443 or on the four sockets.
 3. Each file is still the one that was inspected, by device, inode and digest.
 
 Record what was changed and when. Count the outage separately from setup time.

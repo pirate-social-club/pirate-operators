@@ -69,9 +69,8 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await page.reload();
       await expect(heading("Setup session ended")).toBeVisible();
       await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
-      await expect(page.locator("main")).toContainText("pair");
-      await expect(page.locator("main")).toContainText("Enter");
-      await expect(page.locator("main")).toContainText("reload");
+      await expect(page.getByText("You’re signed out of setup. Contact your operator to continue.", { exact: true })).toBeVisible();
+      await expect(page.locator("body")).not.toContainText("private foreground terminal");
       await expect(reloadButton).toBeVisible();
       expect(await page.locator("body").innerText()).not.toContain("operator_authorization_required");
       expect(linuxStateGets).toBe(0);
@@ -129,9 +128,8 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await page.goto(f.origin + "/");
       await expect(heading("Setup session ended")).toBeVisible();
       await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
-      await expect(page.locator("main")).toContainText("pair");
-      await expect(page.locator("main")).toContainText("Enter");
-      await expect(page.locator("main")).toContainText("reload");
+      await expect(page.getByText("You’re signed out of setup. Contact your operator to continue.", { exact: true })).toBeVisible();
+      await expect(page.locator("body")).not.toContainText("private foreground terminal");
       await expect(reloadButton).toBeVisible();
       await expect(page.getByRole("navigation", { name: "Hosting setup" })).toHaveCount(0);
       expect(await page.locator("body").innerText()).not.toContain("operator_authorization_required");

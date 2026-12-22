@@ -106,6 +106,8 @@ class Machine(setup.Host):
             if status not in options.get("allow", (0,)):
                 raise setup.Stop("command_failed")
             return status, value if type(value) is str else json.dumps(value)
+        if argv[0] == "/usr/bin/dpkg-query":  # The stand-in has no automatic updates.
+            return 1, ""
         if argv[0] == "/usr/bin/systemctl":
             for unit in argv[2:] if argv[1] == "enable" and argv[2] != "--now" else ():
                 wants = self.system / "multi-user.target.wants"

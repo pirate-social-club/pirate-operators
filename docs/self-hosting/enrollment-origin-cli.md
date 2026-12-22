@@ -89,7 +89,8 @@ The CLI never calls prepare, redeem or a top-up endpoint.
 4. Run `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`
    as soon as the original registration is included or whenever containment is required.
    The Wizard shows inclusion by moving from “Registering your community”
-   to “Turn on publishing”. A funded installation shows “Waiting for the
+   to “You can leave now”, or to “Turn on publishing” when publishing is
+   already delivered. A funded installation shows “Waiting for the
    network before funding fees.” instead.
    This removes the registrar binding even if RPC or D1 reads are down.
    `closed` requires fresh safe evidence as well as verified removal.
@@ -147,8 +148,10 @@ journal, retain service supervision and reconcile the exact Alchemy update
 before any further change. Do not delete an intent or start a second arm.
 An error exits 2 and can follow a real provider effect.
 
-A disarmed redeem can reserve a nonce and budget before it fails. An exact
-`planned` row can be reviewed for activation with the original nonce. A
+A disarmed redeem fails before it reserves a nonce or budget, so it does not
+block arming. A registrar deployed before this check could leave a `planned`
+row, and so can a failure between reservation and signing. An exact `planned`
+row can be reviewed for activation with the original nonce. A
 different pending registrar operation blocks activation. A signed original
 can still be dispatched without the key. Removing the binding cannot cancel
 a signed or dispatched transaction. For a retained original, keep the same

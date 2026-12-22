@@ -9,7 +9,7 @@ import stat
 from web2_host_setup_base import Stop, require
 from web2_host_setup_download import https
 
-FEATURES = ("study", "karaoke", "dance", "live", "rewards")
+FEATURES = ("study", "karaoke", "dance", "live", "rewards", "telegram")
 KEY_FILE = "recognition-key.json"
 
 

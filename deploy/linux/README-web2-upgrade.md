@@ -66,6 +66,20 @@ payment can still be found by the successor.
 database archive would forget purchases that remain spent on chain. Once the
 successor has started, recovery is forward only.
 
+### Upgrading an installation with Rewards
+
+The upgrade reads the prize payments before it stops the writer and again after
+the stop, before the backup, from the same kind of private copy as above.
+
+| Refusal | What to do |
+| --- | --- |
+| `web2_upgrade_old_reward_payment_in_flight` | A payment for the earlier wallet call was opened in the wallet and is not settled. Settle it to “confirmed” or “cancelled” on the installed release first. If the wallet refuses that call, stop and call the reviewer. Do not edit rows or pay by hand. |
+| `web2_upgrade_reward_payment_state_unavailable` | The payments could not be read reliably. Retry, then investigate. |
+
+A prepared payment that was never opened does not block the upgrade. Cancel it
+afterwards with “Cancel prepared payment” and prepare it again. PayOnce payments
+never block. After a refusal that follows the stop, run `--action rollback`.
+
 ### Scheduler recovery
 
 An [approved change from 300 to 60 seconds](README-web2-upgrade-prepare.md#shortening-the-installed-scheduler-interval)
@@ -82,6 +96,45 @@ the normal stopped rollback rules still apply. From `starting` onward,
 resume the same signed upgrade with its original operation digest.
 After startup verify the recurring alarm and the next maintenance run.
 Later upgrades that keep the interval follow the ordinary restore rules.
+
+### Changing the Docker client
+
+Every Docker command first checks the client's SHA-256 against the signed
+policy. An upgrade [approved for a new client](README-web2-upgrade-prepare.md#changing-the-docker-client)
+runs all its commands, for both generations, under the new signed digest only.
+
+1. Save the exact old and new Docker packages as files, both on the server
+   and away from it, with the SHA-256 of each `/usr/bin/docker`. Store the
+   second copy with the keys backup. No backup contains these packages, and
+   the package archive may no longer offer them.
+2. Stop the control service. Install the reviewed packages at their exact
+   versions, hold them again with `apt-mark hold`, and compare the SHA-256 of
+   `/usr/bin/docker` with the approved one.
+3. Run `--action upgrade`. If the update restarted the Docker daemon, the
+   application is stopped. Do not start the control service, which still
+   expects the old client. The upgrade writes its journal at
+   `starting_predecessor`, starts the old generation itself to record its
+   baseline, then continues as usual. If it stops in that phase, repeat it, or
+   put the old packages back and run `--action rollback`.
+4. Update the client digest in the cold backup configuration, if you use one.
+
+| Refusal | What to do |
+| --- | --- |
+| `web2_upgrade_docker_binary_not_rotated` | The installed client is not the approved one. Install the reviewed package. Nothing was stopped. |
+| `web2_docker_binary_changed_without_transition` | The signed policy changes the client without an approved transition. Prepare it again. |
+| `web2_upgrade_rollback_prior_docker_binary_required`, `web2_restore_prior_docker_binary_required` | Put the old packages back, then repeat the command. Nothing was changed. |
+| `web2_restore_abort_successor_docker_binary_required` | An abort returns to the new generation. Install the new packages again. |
+
+Rollback and restore return to a policy that accepts only the old client.
+They therefore refuse until it is installed, which also undoes the security
+update.
+
+Do not begin a rollback unless you hold the old packages. Before it begins,
+losing them leaves one way: finish the upgrade with the new client. Once
+rollback has begun to apply its changes, the upgrade refuses to continue with
+`web2_upgrade_rollback_in_progress`, and only the old client can finish the
+rollback. Losing the old client at that point strands both directions, and
+the site stays down until the exact old packages are found.
 
 ## Operator Boot Selector and Phone Configuration
 
@@ -188,3 +241,24 @@ Nothing automatically prunes backup or preserved-successor archives. Every upgra
 4. One preserved successor snapshot under `<maintenance>/restore-preserved/<restoreId>/` if `--action restore-backup` is ever executed (roughly the size of post-upgrade `stateRoots.database`).
 
 After a completed upgrade has soaked and been verified, the operator may archive and prune superseded backup directories under `<maintenance>/backups/` and `<maintenance>/restore-preserved/` manually once no recovery record references them.
+
+## Owner approval page
+
+The owner approves an upgrade on a page of the same Wizard they used for setup. After the first preparation pass, the upgrade command runs the new release's own page as the service account:
+
+```sh
+<newRelease>/toolchain/node --import <newRelease>/toolchain/node_modules/tsx/dist/loader.mjs \
+  <newRelease>/source/deploy/linux/web2-upgrade-approval-cli.ts --action serve --config /abs/private/page.json
+```
+
+The configuration has mode `0600` and the schema `pirate.web2-upgrade-approval-page/1`. It names the first pass's configuration (`prepareFile`) and its SHA-256 (`prepareSha256`), the SHA-256 of the release approver's public key (`expectedTrustPublicKeySha256`, supplied by the operator), the `planDigest`, the SHA-256 of `signing-request.json` (`requestSha256`) and of `review-diff.json` (`reviewSha256`), a private `directory`, two free ports (`frontPort`, `innerPort`) and optionally how the server is reached (`ssh`). The Wizard's own ports are still in use by the live service.
+
+Both actions first prepare the upgrade again in a temporary folder inside `directory` and refuse if the plan, request or review differs. This reads both build archives in full, so keep them on the server until the upgrade has started. The temporary folder is removed afterwards, also after a refusal. Only a killed process can leave a `check-*` folder behind. It holds no secret and can be deleted. `directory` must be separate from every folder of the installation.
+
+The forwarding command, the address and the pairing code are in `owner-access.txt` in that directory, and never in the output. An unused code is replaced after 30 minutes.
+
+The command exits 0 when the approval is saved, 2 when it was closed first and 1 when it refused. Then `--action verify` with the same configuration checks the saved approval against the installed records, the release approver's signature and deadline, and the chain. Its output field `commitment` is the record for `controllerApprovalFile`.
+
+The page starts with the release note, `deploy/linux/RELEASE-NOTE.txt`. Write up to six short lines in plain language and commit the file before the release is built. The build ships it with the other sources, so the release digest covers it and it needs no signature. Rewrite it for each release: without the file, or with the installed release's note unchanged, the page says that no release note was included. A note that differs from the approved release, or is too long, is refused.
+
+A Docker client change is a separate maintenance step on the identical release: the same commit, tree, image and files. The page refuses one that arrives with any other change. It also refuses any change it has no words for, and names the setting in `change`.

@@ -891,6 +891,37 @@ export async function waitForCommunityIngress(
   }
 }
 
+/** Longest pause for a new public address to answer after its first start. */
+export const FIRST_PUBLIC_ADDRESS_WAIT_MS = 20_000;
+
+/** On a first start the certificate can arrive just after the listener. Repeat
+ * the same strict public probe until it passes or the budget ends. The result
+ * is only a hint: the caller's own observation still decides the state. An
+ * answer from the application itself is final and is not retried. */
+export async function waitForFirstPublicAddress(
+  ingress: PublicIngress,
+  expectedCommunityId: string,
+  installation?: CommunityIngressInstallationProbe,
+  budgetMs = FIRST_PUBLIC_ADDRESS_WAIT_MS,
+): Promise<boolean> {
+  const deadline = performance.now() + budgetMs,
+    signal = AbortSignal.timeout(budgetMs);
+  for (;;) {
+    const attempt: CommunityIngressAttemptObservation = {
+      tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false,
+    };
+    try {
+      await inspectCommunityIngress(ingress, expectedCommunityId, true, signal, installation, attempt);
+      return true;
+    } catch {
+      if (attempt.httpStatus !== null && attempt.httpStatus < 500) return false;
+    }
+    const remaining = deadline - performance.now();
+    if (signal.aborted || remaining <= 0) return false;
+    await delay(Math.min(250, remaining));
+  }
+}
+
 export async function inspectCommunityIngress(
   ingress: PublicIngress,
   expectedCommunityId: string,

@@ -82,6 +82,12 @@ async function pendingImport(gate: AttendedGate, installationId: string) {
 export async function firstImport(gate: AttendedGate, installationId: string) {
   if (!await exists(gate.managedInputsFile)) return pendingImport(gate, installationId);
 }
+/** What the paired page may show. It reads only. A packet that cannot be
+ * authenticated throws, and every check runs again when it is admitted. */
+export async function publishingDelivery(gate: AttendedGate, installationId: string): Promise<"waiting" | "ready"> {
+  if (await exists(gate.managedInputsFile)) return "ready";
+  return await pendingImport(gate, installationId) ? "ready" : "waiting";
+}
 type Import = NonNullable<Awaited<ReturnType<typeof pendingImport>>>;
 
 export async function attendedCommand(action: "stage-attended" | "read-attended", receiver: AttendedReceiver,

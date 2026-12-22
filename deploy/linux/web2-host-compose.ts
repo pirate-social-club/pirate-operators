@@ -24,8 +24,9 @@ import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { TEN_YEAR_OWNER_WINDOW_MS, type Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { wizardManagedTelegram } from "./web2-telegram-release.ts";
 
-export const HOST_FEATURES = ["study", "karaoke", "dance", "live", "rewards"] as const;
+export const HOST_FEATURES = ["study", "karaoke", "dance", "live", "rewards", "telegram"] as const;
 type Feature = (typeof HOST_FEATURES)[number];
 type Json = Record<string, unknown>;
 const ZERO = "0x" + "0".repeat(40);
@@ -384,6 +385,8 @@ export async function composeHost(input: {
     target: await hostTarget(facts, bootstrap),
     ...(practice.learning || practice.dance ? { privatePracticeTemplate: practice } : {}),
     ...(live ? { live } : {}),
+    // The owner connects the bot in the Wizard, so the services file has no part for it.
+    ...(has("telegram") ? { telegram: wizardManagedTelegram(at("data", "telegram")) } : {}),
     ...(ensMirror?.admissionSha256 ? { ensMirrorAdmissionSha256: ensMirror.admissionSha256 } : {}),
   } as unknown as Web2RuntimeBindingPolicy;
   // The same checks run again after signing. Failing here costs no signature.

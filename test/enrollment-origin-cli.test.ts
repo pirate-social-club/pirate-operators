@@ -186,10 +186,10 @@ test("service-wide activation reconciles a lost update, one original and removal
     assert.equal(JSON.parse(proof).transactionHash, original.tx_hash);
     await worker.evidence("enrollment-origin", { review: preview.review, receipt, proofSha256: hashText(proof) });
 
-    // A disarmed stock redeem may have reserved its original before refusal.
+    // An older registrar could reserve its original before an unarmed refusal.
     const second = await f.permissionless();
     const stranded = await f.prepare(second);
-    assert.equal((await f.post("/redeem", stranded.registrationAuth)).status, 503);
+    await f.planWithoutSigning(stranded.registrationAuth);
     const [held] = await allOperations(f.db, stranded.e.id);
     assert.equal(held?.state, "planned");
     const next = await mkdtemp(join(tmpdir(), "origin-"));
@@ -209,6 +209,39 @@ test("service-wide activation reconciles a lost update, one original and removal
     await assert.rejects(resume("arm-service", planned.review));
     assert.equal(local.updates, 4);
     assert.equal(f.state.sendCount, 1);
+  } finally { await f.close(); }
+});
+
+test("a redeem sent before arming does not block the reviewed arming or its one registration", async () => {
+  const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true });
+  try {
+    const worker = f.worker!;
+    await worker.restart({ registrar: null, funder: null });
+    const local = await registrationPorts(f);
+    const { directory, input, ports, selection } = local;
+    const prepared = await f.prepare(selection);
+    const preview = await runOrigin(directory, input, ports, "plan");
+    const execute = (action: string) => runOrigin(directory, input, ports, action, preview.review);
+    const early = await f.post("/redeem", prepared.registrationAuth);
+    assert.equal(early.status, 503);
+    assert.equal(early.body.error, "hosted_effect_key_unavailable");
+    assert.deepEqual(await allOperations(f.db, prepared.e.id), []);
+    assert.equal(await f.db.prepare("SELECT count(*) FROM spending_reservations").first("count(*)"), 0);
+    // The early request keeps its enrollment row. Arming accepts that row
+    // under the review taken before the request.
+    assert.equal(await f.db.prepare("SELECT count(*) FROM hosted_enrollments").first("count(*)"), 1);
+    assert.equal((await execute("arm-service")).phase, "armed");
+    assert.equal((await f.post("/redeem", prepared.registrationAuth)).status, 200);
+    await f.mine();
+    assert.equal((await f.post("/status", prepared.auth)).status, 200);
+    const operations = await allOperations(f.db, prepared.e.id);
+    assert.equal(operations.length, 1);
+    assert.equal(operations[0]!.state, "consumed");
+    assert.equal((await execute("observe")).registration?.transactionHash, operations[0]!.tx_hash);
+    assert.equal((await execute("disarm")).phase, "closed");
+    assert.equal(f.state.sendCount, 1);
+    assert.equal(local.updates, 2);
+    await worker.evidence("early-redeem-then-arm", { review: preview.review, transactionHash: operations[0]!.tx_hash });
   } finally { await f.close(); }
 });
 
