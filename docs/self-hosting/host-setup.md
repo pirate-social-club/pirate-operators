@@ -120,7 +120,7 @@ Everything in it is public. Setup refuses a field that the server decides, and a
 | `managedInputsTrust` | `keyId` and `spki` of the service issuer |
 | `enrollment` | `notice` and `policy` of the registration service |
 | `deployment` | `freshness`, `ipfsGateways`, `managedOrigin`, `postingPeriod` and `posts` |
-| `signingKeyId`, `moderationSigner`, `recognition`, `controller` | The feed signing name, two public signers and the owner's address |
+| `signingKeyId`, `moderationSigner`, `recognition`, `controller` | The feed signing name, two public signers and the owner's address. The Wizard accepts no other wallet |
 | `publishingWindow` | `validFrom` and `expiresAt` in seconds |
 | `funding` | `publisherMinimumWei`, and `drawingMinimumWei` with a drawing sender |
 | `learning` | `contract`, `paymentToken` and `speechAdmission`. For Study or Karaoke |

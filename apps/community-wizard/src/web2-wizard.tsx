@@ -50,6 +50,7 @@ import {
   StoragePage,
   type DnsRecordView,
 } from "./setup/setup-pages.tsx";
+import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.tsx";
 import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
@@ -105,6 +106,8 @@ import "./setup/setup.css";
 
 type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "storage" | "speech" | "wallet";
 type ApprovalError = "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
+/** A connected account that the services file does not name. */
+const DIFFERENT_WALLET = "web2_controller_not_selected";
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
 type Failure =
@@ -188,6 +191,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [leftTelegram, setLeftTelegram] = createSignal(leftTelegramRequest());
   const [telegramSkipped, setTelegramSkipped] = createSignal(skippedTelegramStep());
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked" | "signing-unavailable">();
+  /** The connected account, when this server is set up for another one. */
+  const [refusedWallet, setRefusedWallet] = createSignal<string>();
   const [signingPreflight, setSigningPreflight] = createSignal<"idle" | "checking" | "ready" | "unavailable" | "missing">("idle");
   const [signingPreflightOrigin, setSigningPreflightOrigin] = createSignal<string | null>(null);
   /** The preflight is repeating until the network has a recent block. */
@@ -576,6 +581,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setStorageError(undefined);
     speechKey.clear();
     setConnectError(undefined);
+    setRefusedWallet(undefined);
     if (next === "add-domain") setDomainDraft(hostname());
     setScreen(next);
     window.scrollTo(0, 0);
@@ -1076,7 +1082,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         : undefined);
 
   // Wallet and enrollment ------------------------------------------------
-  async function connectAndPrepare() {
+  /** `another` signs out of MOSS first, so that the owner can choose. */
+  async function connectAndPrepare(another = false) {
     const currentOrigin = view()?.signingOrigin ?? null;
     if (
       continuation() ||
@@ -1095,14 +1102,44 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (displacedByDomain) setAddressError(addressCorrection("web2_verified_domain_selected"));
       return;
     }
+    await chooseWallet({ another, draft });
+  }
+  /** Approval 1 shows the connected wallet. Until it is signed, the owner can
+   * drop that choice and connect another account in the same window. */
+  async function useAnotherWallet() {
+    if (busy() || view()?.busy || !view()?.walletChangeAvailable) return;
+    setScreen("wallet");
+    setFailure(null);
+    await chooseWallet({ another: true, clear: true });
+  }
+  async function chooseWallet(input: { another: boolean; clear?: boolean; draft?: CommunityAddress }) {
+    const { another, clear, draft } = input;
     setConnectError(undefined);
     setAddressError(undefined);
+    setRefusedWallet(undefined);
+    let connected: string | undefined;
     await perform(async () => {
-      const account = await wallet()
-        .connect()
-        .catch((e: unknown) => {
+      let refused: unknown;
+      let clearing: Promise<void> | undefined;
+      // The window is already open here. A refusal closes it before MOSS signs out.
+      const before = () =>
+        (clearing = send("selection-clear").then(setSnapshot).catch((e: unknown) => {
+          refused = e;
+          throw e;
+        }));
+      const signing = wallet();
+      const account = await (another ? signing.connectAnother!(clear ? before : undefined) : signing.connect()).catch(
+        async (e: unknown) => {
+          // A window closed early can leave the clear unfinished. Read state after it.
+          await clearing?.catch(() => {});
+          if (refused !== undefined) throw refused;
           throw walletError(e instanceof Error ? e.message : "web2_wallet_unavailable");
-        });
+        },
+      );
+      connected = account.address;
+      const required = view()!.requiredController;
+      if (required && account.address.toLowerCase() !== required)
+        throw Object.assign(new Error("This server is set up for a different wallet."), { status: 409, code: DIFFERENT_WALLET });
       return send("prepare", {
         controller: account.address,
         publisher: view()!.serverPublisher?.address ?? "",
@@ -1111,6 +1148,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       });
     });
     const f = failure();
+    if (f?.kind === "stopped" && f.code === DIFFERENT_WALLET && connected && !continuation()) {
+      setFailure(null);
+      setRefusedWallet(connected);
+      return;
+    }
     // perform has reread the host. A retained choice must resume in place.
     const correction = f?.kind === "stopped" && addressCorrection(f.code);
     if (draft && correction && !continuation()) {
@@ -1119,9 +1161,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setAddressError(correction);
       return;
     }
-    if (f?.kind === "approval" && f.error !== "wrong-wallet" && f.error !== "expired") {
+    // Approval 1 shows its own error when the earlier choice is still saved.
+    if (f?.kind === "approval" && f.error !== "expired" && !continuation()) {
       setFailure(null);
-      setConnectError(f.error);
+      setConnectError(f.error === "wrong-wallet" ? "not-finished" : f.error);
     }
   }
 
@@ -1737,7 +1780,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
     ];
     const f = failure();
-    if (f?.kind === "approval" && f.error === "wrong-wallet")
+    if (kind === "register") rows.push({ label: "Connected wallet", value: v.selection!.controller });
+    else if (f?.kind === "approval" && f.error === "wrong-wallet")
       rows.push({ label: "Wallet", value: v.selection!.controller.replace(/^(0x.{4}).*(.{4})$/, "$1…$2") });
     return kind === "install" ? [...rows, { label: "Server", value: "This server" }] : rows;
   };
@@ -1905,6 +1949,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       </p>
                     </SetupShell>
                   </Match>
+                  <Match when={refusedWallet()}>
+                    {(connected) => (
+                      <DifferentWalletPage
+                        busy={busy() || Boolean(view()?.busy)}
+                        connected={connected()}
+                        required={view()!.requiredController}
+                        onBack={() => go("speech")}
+                        onUseAnother={() => void connectAndPrepare(true)}
+                      />
+                    )}
+                  </Match>
                   <Match when={true}>
                     <ConnectWalletPage
                       connecting={busy() || Boolean(view()?.busy)}
@@ -1926,29 +1981,64 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             </Switch>
           </Match>
           <Match when={stage().page === "approve" && (stage() as Extract<Stage, { page: "approve" }>)}>
-            {(s) => (
-              <ApprovalPage
-                approving={busy()}
-                error={
-                  failure()?.kind === "approval"
-                    ? (failure() as { error: ApprovalError }).error
-                    : s().expired
-                      ? "expired"
-                      : undefined
-                }
-                kind={s().kind}
-                publishing={s().kind === "publish" ? review() : undefined}
-                onApprove={() => {
-                  setFailure(null);
-                  const approval = s();
-                  void perform(approval.approve, {
-                    recovery: approval.kind === "install" ? installRecovery : undefined,
-                  });
-                }}
-                rows={approvalRows(s().kind)}
-                total={view()?.activation ? 4 : 3}
-              />
-            )}
+            {(s) => {
+              const error = () =>
+                failure()?.kind === "approval"
+                  ? (failure() as { error: ApprovalError }).error
+                  : s().expired
+                    ? "expired"
+                    : undefined;
+              const approve = () => {
+                setFailure(null);
+                const approval = s();
+                void perform(approval.approve, {
+                  recovery: approval.kind === "install" ? installRecovery : undefined,
+                });
+              };
+              const total = () => (view()?.activation ? 4 : 3);
+              const useAnother = () => (view()?.walletChangeAvailable ? () => void useAnotherWallet() : undefined);
+              const differs = () => {
+                const required = view()?.requiredController;
+                return Boolean(required && view()?.selection && view()!.selection!.controller !== required);
+              };
+              return (
+                <Show
+                  when={s().kind === "register"}
+                  fallback={
+                    <ApprovalPage
+                      approving={busy()}
+                      error={error()}
+                      kind={s().kind}
+                      publishing={s().kind === "publish" ? review() : undefined}
+                      onApprove={approve}
+                      rows={approvalRows(s().kind)}
+                      total={total()}
+                    />
+                  }
+                >
+                  <Show
+                    when={!differs()}
+                    fallback={
+                      <DifferentWalletPage
+                        busy={busy()}
+                        connected={view()!.selection!.controller}
+                        required={view()!.requiredController}
+                        onUseAnother={useAnother()}
+                      />
+                    }
+                  >
+                    <RegisterApprovalPage
+                      busy={busy()}
+                      error={error()}
+                      onApprove={approve}
+                      onUseAnother={useAnother()}
+                      rows={approvalRows("register")}
+                      total={total()}
+                    />
+                  </Show>
+                </Show>
+              );
+            }}
           </Match>
           <Match when={stage().page === "publishing-gap"}>
             <PublishingGapPage reconnecting={reconnecting()} />

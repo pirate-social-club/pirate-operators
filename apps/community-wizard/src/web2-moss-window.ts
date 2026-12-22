@@ -182,7 +182,9 @@ export function checkedMossWindowRequest(value:unknown,openerOrigin:string,signi
   insist(r.protocol===MOSS_WINDOW_PROTOCOL&&r.kind==="request"&&hex32(r.channel)&&hex32(r.requestDigest)&&r.network==="testnet","web2_wallet_request_invalid");
   insist(JSON.stringify(signingWire(r)).length<=196608,"web2_wallet_request_invalid");
   if(r.purpose==="connect") {
-    insist(r.expectedController===null&&r.data===null&&r.requestDigest===hashJson({purpose:"connect",network:"testnet",channel:r.channel,openerOrigin,signingOrigin}),"web2_wallet_request_invalid");
+    // Data asks MOSS to sign out first. An older helper refuses it and still connects without it.
+    if(r.data!==null){const d=object(r.data);exact(d,["disconnect"]);insist(d.disconnect===true,"web2_wallet_request_invalid");}
+    insist(r.expectedController===null&&r.requestDigest===hashJson({purpose:"connect",network:"testnet",channel:r.channel,openerOrigin,signingOrigin,...(r.data===null?{}:{disconnect:true})}),"web2_wallet_request_invalid");
   } else if(r.purpose==="community-activation") {
     insist(
       account(r.expectedController)&&

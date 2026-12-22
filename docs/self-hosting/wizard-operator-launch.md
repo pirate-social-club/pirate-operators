@@ -141,7 +141,7 @@ All answers below are `true` unless another value is shown.
 | `after-drive` | `again`, as `true` or `false` | Only asked when Post was certainly never clicked |
 | `finish` | One of the endings below | The owner agrees that the sitting is over |
 
-At `prepared`, the answer tool prints the `controller` and `publisher` addresses. Compare both with the launch record. The page shows only the community name and address there.
+At `prepared`, the answer tool prints the `controller` and `publisher` addresses. Compare both with the launch record. The page shows the community name, its address and the connected wallet, which is the `controller`.
 
 `enrollmentId` and `gasBalanceWei` are strings. The enrollment ID is in the question's own file, `prepared-1.json`, in the handoff directory. Read the balance from the chain. Never ask the owner for it. `handle` is `names_not_configured` or `handle_already_settled`. To stop at `confirm-start`, answer `{"stop": true}`.
 
