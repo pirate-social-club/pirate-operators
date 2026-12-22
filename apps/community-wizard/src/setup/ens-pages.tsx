@@ -4,37 +4,10 @@
 import { Show } from "solid-js";
 import type { EnsCheckOutcome, EnsPublishOutageCode } from "../../server/web2-ens-mirror.ts";
 import { Button, IconGlobe } from "../design-system.ts";
+import { ENS_BLOCKED, ENS_FAILED, type EnsBlocked } from "./ens-mirror-model.ts";
 import { RecordRow } from "./setup-pages.tsx";
 import { SetupAction, SetupAlert, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
-/** Why the owner cannot publish now. */
-export type EnsBlocked =
-  | "not-set-up"
-  | "page-missing"
-  | "update-pending"
-  | "storage-missing"
-  | "storage-refused"
-  | "name-limit"
-  /** Filebase holds another key than the one recorded for this site. A Content
-   * record that points elsewhere is not this: that is only named. */
-  | "key-mismatch";
-
-const BLOCKED: Record<EnsBlocked, string> = {
-  "not-set-up": "This server isn’t set up for ENS.",
-  "page-missing": "The page to publish isn’t ready on this server.",
-  "update-pending": "Your community needs an update before you can publish.",
-  "storage-missing": "Storage isn’t connected. Connect it first.",
-  "storage-refused": "Filebase refused the key. Save a new one in Connect storage.",
-  "name-limit": "Filebase allows no further name on this plan.",
-  "key-mismatch": "Filebase holds a different key for this name. Don’t create a new one.",
-};
-const FAILED: Record<EnsPublishOutageCode, string> = {
-  ens_mirror_storage_auth_failed: BLOCKED["storage-refused"],
-  ens_mirror_ipns_quota_exceeded: BLOCKED["name-limit"],
-  ens_mirror_ipns_key_missing: "The key for this name is missing in Filebase. Don’t create a new one.",
-  ens_mirror_ipns_key_custody_conflict: BLOCKED["key-mismatch"],
-  ens_mirror_publish_unavailable: "Couldn’t publish right now. Try again.",
-};
 /** Trying again cannot fix a wrong key. */
 const FINAL: readonly EnsPublishOutageCode[] = ["ens_mirror_ipns_key_custody_conflict"];
 
@@ -94,9 +67,9 @@ export function EnsPage(
     props.onPublish && !props.blocked && !unconfirmed() && !(failure() && FINAL.includes(failure()!));
   const alert = () => {
     const code = failure();
-    if (code) return FAILED[code];
+    if (code) return ENS_FAILED[code];
     if (unconfirmed()) return "Couldn’t confirm that it was published.";
-    return props.blocked ? BLOCKED[props.blocked] : props.renewal;
+    return props.blocked ? ENS_BLOCKED[props.blocked] : props.renewal;
   };
   return (
     <SetupShell>

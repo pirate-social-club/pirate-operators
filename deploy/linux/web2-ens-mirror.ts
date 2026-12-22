@@ -363,7 +363,8 @@ export async function openProductionWeb2EnsMirror(input: {
           current.ensConfig.rpcUrl === admission.ensConfig.rpcUrl &&
           current.ensConfig.keyLabel === admission.ensConfig.keyLabel &&
           current.ensConfig.expectedIpns === admission.ensConfig.expectedIpns &&
-          current.ensConfig.allowCreate === admission.ensConfig.allowCreate,
+          current.ensConfig.allowCreate === admission.ensConfig.allowCreate &&
+          current.ensConfig.ens === admission.ensConfig.ens,
         "web2_ens_mirror_admission_pin_mismatch",
         409,
       );

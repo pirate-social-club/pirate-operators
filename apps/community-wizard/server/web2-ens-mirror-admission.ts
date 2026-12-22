@@ -61,6 +61,8 @@ export interface Web2EnsMirrorConfig {
   keyLabel: string;
   expectedIpns?: string;
   allowCreate: boolean;
+  /** The name that host setup fixed. Without it the owner enters one. */
+  ens?: string;
 }
 
 export type MirrorAdmissionState = "admitted" | "pending" | "unavailable";
@@ -206,6 +208,7 @@ export function validateEnsMirrorConfig(value: unknown): Web2EnsMirrorConfig {
       ? ["expectedIpns"]
       : []),
     "allowCreate",
+    ...(Object.hasOwn(row, "ens") && row.ens !== undefined ? ["ens"] : []),
   ]);
   let rpcUrl: string;
   try {
@@ -232,11 +235,15 @@ export function validateEnsMirrorConfig(value: unknown): Web2EnsMirrorConfig {
     "ens_mirror_config_invalid",
     400,
   );
+  const ens = row.ens === undefined ? undefined : canonicalEnsName(row.ens);
+  // The signed text is the name itself, never another spelling of it.
+  insist(ens === row.ens, "ens_mirror_config_invalid", 400);
   return {
     rpcUrl,
     keyLabel,
     ...(expectedIpns !== undefined ? { expectedIpns } : {}),
     allowCreate: row.allowCreate,
+    ...(ens !== undefined ? { ens } : {}),
   };
 }
 
