@@ -6,6 +6,7 @@ import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { YourSongsPage } from "../src/shell/reference/your-songs-page.tsx";
 import { SongDetailScreen } from "../src/shell/song-detail-screen.tsx";
+import { ErrorState } from "../src/ui/error-state.tsx";
 
 let dispose: (() => void) | undefined;
 afterEach(() => {
@@ -41,7 +42,8 @@ test("Your songs that cannot be read has a red cross and a Try again that retrie
   const host = await mount(() => (
     <YourSongsPage songs={[]} state="unavailable" navigate={() => {}} onRetry={onRetry} />
   ));
-  expect(host.querySelector('[role="alert"]')!.textContent).toBe("Couldn’t load your songsTry again");
+  // Only the words are announced; the button stays outside.
+  expect(host.querySelector('[role="alert"]')!.textContent).toBe("Couldn’t load your songs");
   expect(mark(host)).toBe("failed");
   button(host, "Try again")!.click();
   expect(onRetry).toHaveBeenCalledTimes(1);
@@ -89,4 +91,17 @@ test("a post that is not there is calm and offers no retry", async () => {
   expect(host.querySelector("h1")!.textContent).toBe("This post is gone");
   expect(mark(host)).toBe("calm");
   expect(button(host, "Try again")).toBeUndefined();
+});
+
+test.each([
+  ["a fault", { error: true }, "alert"],
+  ["a whole page", { page: true }, "status"],
+] as const)("%s announces its words once, with the button outside", async (_name, props, role) => {
+  const host = await mount(() => (
+    <ErrorState {...props} title="Heading" description="One line." primaryAction={{ label: "Try again" }} />
+  ));
+  const live = host.querySelectorAll('[role="alert"], [role="status"], [aria-live]');
+  expect(live).toHaveLength(1);
+  expect(live[0]!.getAttribute("role")).toBe(role);
+  expect(live[0]!.textContent).toBe("HeadingOne line.");
 });

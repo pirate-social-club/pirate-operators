@@ -105,7 +105,7 @@ test("loading and failure are announced, and Try again keeps the keyboard on the
   setView({ status: "failed", onRetry: retry });
   await settle();
   expect(host.querySelector("[data-list-skeleton]")).toBeNull();
-  expect(host.querySelector('[role="alert"]')!.textContent).toBe("Couldn’t load notificationsTry again");
+  expect(host.querySelector('[role="alert"]')!.textContent).toBe("Couldn’t load notifications");
   expect(host.querySelector('[data-status-glyph="failed"]')).not.toBeNull();
   expect(status.textContent).toBe("");
   const button = host.querySelector("button")!;

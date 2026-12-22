@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { Match, Show, Switch } from "solid-js";
+import { createUniqueId, Match, Show, Switch } from "solid-js";
 import {
   Button,
   buttonVariants,
@@ -269,6 +269,11 @@ export interface ErrorStateProps {
   icon?: JSX.Element;
   lang?: string;
   dir?: "ltr" | "rtl";
+  /**
+   * For a screen that moves focus here when it changes. The title can take
+   * focus and is described by the line under it, so nothing else announces.
+   */
+  titleRef?: (element: HTMLElement) => void;
 }
 
 /**
@@ -278,9 +283,12 @@ export interface ErrorStateProps {
 export function ErrorState(props: ErrorStateProps) {
   const failure = () => props.error === true;
   const glyphKind = () => resolveStatusGlyphKind(props.tone, props.error);
+  const descriptionId = createUniqueId();
+  const focused = () => props.titleRef !== undefined;
+  // Only the words are live. Buttons stay outside, or they would be read out.
+  const live = () => (focused() ? undefined : failure() ? "alert" : props.page ? "status" : undefined);
   return (
     <div
-      role={failure() ? "alert" : props.page ? "status" : undefined}
       lang={props.lang}
       dir={props.dir}
       class={cn(
@@ -304,10 +312,29 @@ export function ErrorState(props: ErrorStateProps) {
       >
         {(icon) => icon()}
       </Show>
-      <Type as={props.headingLevel ?? "h2"} variant="h3">{props.title}</Type>
-      <Show when={props.description}>
-        {(description) => <Type class="text-muted-foreground">{description()}</Type>}
-      </Show>
+      <div
+        role={live()}
+        lang={props.lang}
+        dir={props.dir}
+        class={cn("flex flex-col gap-4", props.page || props.centered ? "items-center" : "items-start")}
+      >
+        <Type as={props.headingLevel ?? "h2"} variant="h3">
+          <Show when={focused()} fallback={props.title}>
+            <span
+              ref={props.titleRef}
+              tabindex={-1}
+              aria-describedby={props.description ? descriptionId : undefined}
+            >
+              {props.title}
+            </span>
+          </Show>
+        </Type>
+        <Show when={props.description}>
+          {(description) => (
+            <Type id={descriptionId} class="text-muted-foreground">{description()}</Type>
+          )}
+        </Show>
+      </div>
       <Show when={props.footnote}>
         {(footnote) => <Type class="text-muted-foreground" variant="caption">{footnote()}</Type>}
       </Show>

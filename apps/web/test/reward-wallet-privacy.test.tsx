@@ -605,7 +605,9 @@ test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in
   expect(initialAlert.getAttribute("lang")).toBe("ar");
   expect(initialAlert.getAttribute("dir")).toBe("rtl");
   expect(initialAlert.textContent).toContain("تعذّر تحميل محافظك.");
-  expect(initialAlert.textContent).toContain("حاول مرة أخرى");
+  // The button is beside the announced words, not inside them.
+  expect(initialAlert.textContent).not.toContain("حاول مرة أخرى");
+  expect(x1.host.textContent).toContain("حاول مرة أخرى");
   expect(document.documentElement.dir).toBe("ltr");
   expect(setItem).not.toHaveBeenCalled();
   x1.dispose();
