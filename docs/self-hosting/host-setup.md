@@ -247,7 +247,7 @@ Do not use `systemctl stop` for the attended service. It signals every process a
 | --- | --- |
 | `/var/lib/pirate-web2-setup/SITE` | The record of finished steps, the shipment and the composed files. `attended` holds the output file of the attended service, and only root can open that folder |
 | `/var/lib/pirate-web2-keys/SITE` | Issuer, role keys, agent folders and the drawing key |
-| Parent of the release's plan folder | Service state and connection keys |
+| Parent of the release's plan folder | Service state and connection keys. `installation-owner.json` names the installation that owns the folder. Setup checks it on every run, so keep it in a backup |
 | `/usr/local/lib/pirate-web2/SITE` | Caddy |
 
 Back up the keys and the state together. Setup cannot create a lost key again.
@@ -262,6 +262,8 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `setup_program_not_from_this_release` | The program or one of its parts is not the one in this shipment. Extract it again |
 | `service_user_must_be_uid_1000` | Another account has ID 1000. Name it in `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Setup changes nothing there |
+| `state_owner_mismatch` | Another installation owns the state folder. Nothing in it was changed. Do not continue this setup |
+| `state_owner_missing`, `state_owner_invalid` | Setup cannot prove that the state folder belongs to this installation, because `installation-owner.json` is missing or damaged. Nothing in it was changed. Find out which installation made the folder before you do anything else |
 | `host_setup_placeholder_in_...` | The services file still has a template marker, such as `<REPLACE...>` or `<UPPER_CASE>`. The code ends with the field in lower case, for example `managed_inputs_trust_key_id`. Fill it in |
 | `host_setup_identities_incomplete` | Key creation was interrupted. Nothing has used these keys yet. Ask before removing them |
 | `host_setup_drawing_sender_unsupported_by_release` | The release was built without the drawing sender's migration. No key was made |

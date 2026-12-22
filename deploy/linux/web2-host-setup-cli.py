@@ -32,7 +32,7 @@ PARTS = {
     "choices": "7ca2e350d990635c045bcda931a6c42a1abc76efa9b69090497cba50fb721ee2",
     "host": "a04e69a976564d972156032e7c1672b6c5cfab929c2f1a1d50af9e5a38a0c432",
     "record": "c81d7b0aec533b9fd529aeb95c42ad045ea914e0c2e58fc7b6a5ad6e8ca1b201",
-    "release": "df9f8cb534dd630d9e0653230a21a66a406af8ff8af46b0aeef35f7d6b8f134b",
+    "release": "c6dab0214106ee46c0f31e389883bd6f02d5897d28f6ed4a796bf84394eede28",
     "compose": "9ee1b0455fe330596be9411a7b74d3ec1d989f38fcaf14b395a7d9b46948a3c3",
     "approval": "b9778c390b6b42af72dbb12e805f393c971d8d762dc7c4f1ba9fea619b32c275",
     "units": "ec965a0874dc8e43c92b762034712a58b37ea3470706dc46b3c805eca0750d2f",
@@ -85,12 +85,12 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
         except OSError:
             raise Stop("setup_already_running")
         try:
-            self.recorded()
+            self.recorded(adopt=not stop_attended)
             self.stop_attended() if stop_attended else self.steps()
         finally:
             os.close(lock)
 
-    def recorded(self):
+    def recorded(self, adopt=True):
         saved = self.root / "steps.json"
         if saved.exists():
             self.done = json.loads(saved.read_bytes())
@@ -102,11 +102,12 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
         self.fixed = fixed
         require(self.done.get("choices", fixed) == fixed, "choices_changed")
         if "verify" in self.done:
-            self.place(self.done["verify"])
+            self.place(self.done["verify"], adopt)
 
-    def place(self, verified):
+    def place(self, verified, adopt=True):
         self.release, self.state = Path(verified["release"]), Path(verified["plans"]).parent
         self.name = "pirate-" + self.id[:80]
+        self.owned(adopt)
 
     def steps(self):
         # A Unix socket path is limited to 107 bytes. Check before keys exist.

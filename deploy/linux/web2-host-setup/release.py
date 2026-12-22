@@ -1,4 +1,5 @@
 """Steps that need only the shipment: verify it, load the image, make folders."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,10 @@ DRAWING_SCHEMA = "sql/0032_drawing_sender.sql"  # Only in a release built for a 
 CADDY_URL = "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz"
 CADDY_TAR = "5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb"
 CADDY = "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf"
+# Every release of one community can name the same state folder, and so can two
+# communities. This file in it says which setup the folder belongs to.
+OWNER, OWNER_SCHEMA = "installation-owner.json", "pirate.web2-state-owner/1"
+OWNER_LIMIT = 512
 BASE_INSPECT = ("{" + ",".join('"%s":{{json .%s}}' % row for row in (
     ("Id", "Id"), ("Os", "Os"), ("Architecture", "Architecture"), ("User", "Config.User"),
     ("Entrypoint", "Config.Entrypoint"), ("Cmd", "Config.Cmd"))) + "}")
@@ -150,8 +155,99 @@ class ReleaseSteps(Record):
         require(Path(self.done["verify"]["plans"]) == self.state / "plans", "release_plan_directory_unsupported")
         return True
 
+    def state_owner(self):
+        """The installation that the state folder names, or None without a marker."""
+        try:
+            folder = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise Stop("state_owner_invalid", path=str(self.state))
+        try:
+            fd = os.open(OWNER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise Stop("state_owner_invalid", path=str(self.state))
+        finally:
+            os.close(folder)
+        try:
+            info = os.fstat(fd)
+            safe = (stat.S_ISREG(info.st_mode) and info.st_uid == self.h.identity().get("user", os.geteuid())
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and info.st_size <= OWNER_LIMIT)
+            row = json.loads(os.read(fd, OWNER_LIMIT)) if safe else None
+        except (OSError, ValueError):
+            row = None
+        finally:
+            os.close(fd)
+        require(type(row) is dict and set(row) == {"schema", "installationId"} and row["schema"] == OWNER_SCHEMA
+                and type(row["installationId"]) is str, "state_owner_invalid", path=str(self.state))
+        return row["installationId"]
+
+    def claim(self):
+        """Name this installation in the state folder, once. The file has no name
+        until it is complete, and the link fails if another setup was first."""
+        folder = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fd = os.open(".", os.O_TMPFILE | os.O_WRONLY | os.O_CLOEXEC, 0o600, dir_fd=folder)
+            with open(fd, "wb") as f:
+                f.write(json.dumps({"schema": OWNER_SCHEMA, "installationId": self.id}).encode() + b"\n")
+                f.flush()
+                os.fchmod(fd, 0o600)
+                who = self.h.identity()
+                if who:
+                    os.fchown(fd, who["user"], who["group"])
+                os.fsync(fd)
+                try:
+                    # The folder arguments make Python follow the /proc link.
+                    os.link(f"/proc/self/fd/{fd}", OWNER, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=True)
+                except FileExistsError:
+                    pass  # Read below. It can be this installation's own.
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+        require(self.state_owner() == self.id, "state_owner_mismatch", path=str(self.state))
+
+    def owned(self, adopt=True):
+        """On every run, before any step uses the state folder. A finished `clear`
+        is only a past fact: another setup can have taken the folder since.
+        Without `adopt` it only compares, so a stop never needs disk space."""
+        found = self.state_owner()
+        require(found in (None, self.id), "state_owner_mismatch", path=str(self.state))
+        if "clear" not in self.done:
+            return  # `clear` accepts only an empty folder.
+        folders = self.done.get("folders")
+        if found is None and folders is None:
+            require(self.vacant(), "state_owner_missing", path=str(self.state))
+            return  # `folders` claims it.
+        if found is None:
+            # Before the marker existed, this step recorded only `true`.
+            require(folders is True and self.made_here(), "state_owner_missing", path=str(self.state))
+            if adopt:
+                self.claim()
+        if adopt and folders is True:
+            self.save("folders", {"stateOwner": OWNER})  # From now on the marker is required.
+
+    def vacant(self):
+        return not os.path.lexists(self.state) or not any(self.state.iterdir())
+
+    def made_here(self):
+        """Setup makes one connection authority per installation and never replaces
+        it. Its digest is in this record, so the file proves whose folder this is."""
+        pin = self.done.get("identities", {}).get("identities", {}).get("upstreamCaSha256")
+        try:
+            fd = os.open(self.state / "inputs/upstream-ca.crt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with open(fd, "rb") as f:
+                return stat.S_ISREG(os.fstat(fd).st_mode) and hashlib.sha256(f.read(MIB)).hexdigest() == pin
+        except OSError:
+            return False
+
     def folders(self):
-        for name in ("", "plans", "inputs", "admission", "maintenance", "resources", "output", "docker-config", "native", "ingress-data",
+        self.directory(self.state)
+        # In this order, a setup that claims the folder in between is still seen.
+        require(self.vacant() or self.state_owner() is not None, "state_owner_missing", path=str(self.state))
+        self.claim()
+        for name in ("plans", "inputs", "admission", "maintenance", "resources", "output", "docker-config", "native", "ingress-data",
                      "control", "wizard", "pairing", "provision", "service", "service/service-secrets", "data", "data/db", "data/objects",
                      "data/jobs", "data/scheduler", "data/readiness", "data/operator", "data/dance-renderer"):
             self.directory(self.state / name)
@@ -163,4 +259,4 @@ class ReleaseSteps(Record):
         entry = self.h.tmpfiles / f"pirate-web2-{self.id}.conf"
         self.write(entry, f"d {self.run_dir} 0700 {self.c['serviceUser']} {ID} -\n", 0o644)
         self.h.root(["/usr/bin/systemd-tmpfiles", "--create", str(entry)])
-        return True
+        return {"stateOwner": OWNER}

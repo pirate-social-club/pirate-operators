@@ -40,6 +40,7 @@ found = {"secret": secret, "path": str(base)}
 values = {"verify": {"release": str(base / "release"), "plans": str(base / "state/plans")}, "identities": {"identities": {"communityId": "c"}}}
 class Invented(m.Setup):
     def compose(self): return found
+    def owned(self, adopt): pass  # The invented folder step makes no state folder.
     def recognition(self): pass
     def preflight(self): pass
     def attend(self): pass

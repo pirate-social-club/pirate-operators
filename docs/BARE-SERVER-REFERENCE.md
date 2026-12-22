@@ -1513,6 +1513,8 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | `setup_part_changed`, `setup_program_not_from_this_release` | Extract the program and its folder again from this shipment |
 | `service_user_must_be_uid_1000` | Another account has ID `1000`. Name it in `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Nothing was changed |
+| `state_owner_mismatch` | Another installation owns the state folder. Nothing in it was changed. Do not continue this setup |
+| `state_owner_missing`, `state_owner_invalid` | Setup cannot prove that the state folder belongs to this installation, because `installation-owner.json` is missing or damaged. Nothing in it was changed. Find out which installation made the folder before you do anything else |
 | `host_setup_identities_incomplete` | Key creation was interrupted. Ask before you remove anything |
 | `host_setup_drawing_sender_unsupported_by_release` | The release was built without `drawingSender`. No key was made |
 | `command_failed` | A release command refused. `command` names it and `reason` has its code |

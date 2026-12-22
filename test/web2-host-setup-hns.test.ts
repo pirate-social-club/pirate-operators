@@ -63,6 +63,7 @@ class Checked(m.Setup):
     def node(self, script, *args, **options): return json.loads(Path(args[3]).read_text())
     def write(self, path, data, *args, **options): path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data if type(data) is bytes else data.encode())
     def directory(self, path, *args, **options): made.append(Path(path).name); return Path(path)
+    def claim(self): pass  # No folder is made here.
 class Machine(m.Host):
     setup = keys = library = tmpfiles = Path(sys.argv[2]); roots = ()
     def root(self, *args): pass
