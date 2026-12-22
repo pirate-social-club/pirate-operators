@@ -98,7 +98,11 @@ export function VerifySheet(props: VerifySheetProps) {
               {t("title")}
             </ModalTitle>
             <ModalDescription class={cn("text-[15px] leading-[22px]", failed() && "text-destructive-text")}>
-              <span role="status">{line()}</span>
+              {/* A failure interrupts. The quieter region stays, so later lines are still announced. */}
+              <span role="status">{failed() ? "" : line()}</span>
+              <Show when={failed()}>
+                <span role="alert">{line()}</span>
+              </Show>
             </ModalDescription>
           </ModalHeader>
           <Show when={!phone() && props.state.step === "scan" && props.qrSrc}>
@@ -140,7 +144,8 @@ export function VerifySheet(props: VerifySheetProps) {
                 {t("cancel")}
               </Button>
             </Show>
-            <Show when={props.state.step === "linked"}>
+            {/* A computer closes with the X alone. */}
+            <Show when={props.state.step === "linked" && phone()}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onClose()}>
                 {t("close")}
               </Button>

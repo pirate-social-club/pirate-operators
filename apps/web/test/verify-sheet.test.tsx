@@ -28,7 +28,9 @@ async function settle() {
 
 const sheet = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
 const title = () => document.getElementById(sheet().getAttribute("aria-labelledby")!)!.textContent;
-const announced = () => sheet().querySelector<HTMLElement>('[role="status"]')!;
+const status = () => sheet().querySelector<HTMLElement>('[role="status"]')!;
+/** The line a person hears: an alert when the check failed. */
+const announced = () => sheet().querySelector<HTMLElement>('[role="alert"]') ?? status();
 const buttons = () => [...sheet().querySelectorAll<HTMLButtonElement>("button")];
 const names = () => buttons().map((button) => button.getAttribute("aria-label") ?? button.textContent!.trim());
 const button = (name: string) => buttons()[names().indexOf(name)]!;
@@ -77,6 +79,8 @@ test.each<[VerifyDevice, string, VerifyState, string, string[], string | null]>(
   ["iphone", "expired", { step: "expired" }, "That expired.", ["Try again", "Back"], null],
   ["iphone", "palm linked", { step: "linked", method: "palm" }, "This palm is already linked to another account.", ["Back", "Close"], null],
   ["iphone", "ID linked", { step: "linked", method: "id" }, "This ID is already linked to another account.", ["Back", "Close"], null],
+  // One Close on a computer: the X.
+  ["desktop", "palm linked", { step: "linked", method: "palm" }, "This palm is already linked to another account.", ["Back", "Close"], null],
 ])("%s %s names the dialog, announces its line and offers its actions", async (device, _label, state, line, actions, qr) => {
   await open(device, state);
   expect(title()).toBe("Prove you're human");
@@ -116,15 +120,22 @@ test.each<VerifyDevice>(["desktop", "iphone"])("Escape asks to close on %s", asy
 test.each<VerifyDevice>(["desktop", "iphone"])("focus stays in the sheet as steps change on %s", async (device) => {
   const ui = await open(device);
   expect(document.activeElement).toBe(button("Scan your palm"));
-  const line = announced();
+  const line = status();
   await ui.show({ step: "scan", method: "palm" });
   expect(document.activeElement).toBe(buttons()[0]);
   await ui.show({ step: "waiting", method: "palm" });
   expect(document.activeElement).toBe(button("Cancel"));
   await ui.show({ step: "unchecked" });
   expect(document.activeElement).toBe(button("Try again"));
-  // The same live region carries every line, so each change is announced.
+  // A failure is an alert, heard once: the status region goes quiet.
+  expect(announced().getAttribute("role")).toBe("alert");
+  expect(announced().textContent).toBe("Couldn't check.");
+  expect(status().textContent).toBe("");
+  // The same status region carries every other line, so each change is announced.
+  await ui.show({ step: "start" });
+  expect(status()).toBe(line);
   expect(announced()).toBe(line);
+  expect(line.textContent).toBe(startLine);
 });
 
 test("Arabic reads right to left in Arabic", async () => {
