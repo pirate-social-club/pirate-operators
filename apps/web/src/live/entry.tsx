@@ -987,8 +987,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     liveReadOpen = true;
     // A failed read waits as long as the songs do, which bring them as well.
     let wait = FEED_FRESH_MS;
-    // A server from before this read refuses it, but reads the chain first,
-    // and may take longer over that than this waits for an answer.
+    // A server from before this read refuses it, and reads the chain first.
     let missing = false;
     try {
       const response = await fetch("/api/live/posts", {
@@ -1012,9 +1011,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ) return;
       liveShown = read;
       setFeed(renewFeed(before, { ...before, livePosts: answer.livePosts }));
-    } catch (failure) {
+    } catch {
       // What is on show stays until the next read.
-      missing = failure instanceof DOMException && failure.name === "TimeoutError";
     } finally {
       // Counted from the end, so a slow answer is not followed at once.
       liveDueAt = performance.now() + (missing ? 60_000 : wait);

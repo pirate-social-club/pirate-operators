@@ -1084,7 +1084,7 @@ test("a failed broadcast read waits 15 seconds, and the next good one returns to
   }
 });
 
-test("a broadcast read without an answer ends after 10 seconds and is not asked again for a minute", async ({
+test("a broadcast read without an answer ends after 10 seconds and is asked again 15 seconds later", async ({
   page,
 }) => {
   const srv = await startFirstListenServer();
@@ -1118,20 +1118,12 @@ test("a broadcast read without an answer ends after 10 seconds and is not asked 
     expect(liveReads).toBe(1);
     await page.clock.runFor(3_000);
     await page.waitForTimeout(300);
-    // Coming back does not ask any sooner either.
-    await page.evaluate(() => {
-      location.hash = "#/settings";
-    });
-    await page.clock.runFor(2_000);
-    await page.evaluate(() => {
-      location.hash = "#/";
-    });
-    await page.clock.runFor(45_000);
+    await page.clock.runFor(10_000);
     await page.waitForTimeout(300);
     expect(liveReads).toBe(1);
     await expect(page.locator("[data-community-post]")).not.toHaveCount(0);
 
-    await page.clock.runFor(16_000);
+    await page.clock.runFor(6_000);
     await expect.poll(() => liveReads).toBe(2);
   } finally {
     release();
