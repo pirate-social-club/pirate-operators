@@ -938,6 +938,8 @@ test("automatic checks never disturb wallet use, cancel on wallet actions, and p
   releaseAuto();
   holdConfirm = undefined;
   await advance(0);
+  // The review reads the saved purchase first, which takes real time.
+  await appears(() => button("Connect wallet"), "review opened over the check in flight");
   expect(button("Open camera")).toBeUndefined();
   expect(button("Connect wallet")?.disabled).toBe(false);
 
