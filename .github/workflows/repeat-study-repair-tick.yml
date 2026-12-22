@@ -1,0 +1,102 @@
+# Temporary diagnostic, never merge. Delete this branch once the result is recorded.
+name: Repeat Study repair tick
+on:
+  push:
+    branches: [ci/study-repair-tick-20261223]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    name: repeat (${{ matrix.head }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - head: main
+            sha: 884ce9513e6aeee9feade7deb0fb9a570630e19d
+          - head: pr-381
+            sha: f930c740853b7fab466d3287c947ed5452e190c8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Confirm the exact pin
+        env:
+          EXPECTED: ${{ matrix.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - name: Bootstrap dependencies and Solidity compiler
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+      # The only source change. The data in this test is synthetic.
+      - name: Print the original error before it is replaced
+        run: |
+          python3 - <<'PY'
+          path = "services/dance-private-session.ts"
+          text = open(path).read()
+          line = '      throw new CommunityError("dance_private_session_uncertain", 503);\n'
+          assert text.count(line) == 1
+          probe = '''      for (let e: any = error, depth = 0; e && depth < 6; e = e.cause, depth++)
+                  console.error("STUDY_DIAG " + JSON.stringify({ depth, at: Date.now(),
+                    name: e?.name, message: e?.message, code: e?.code, stack: e?.stack, text: String(e) }));
+          '''
+          open(path, "w").write(text.replace(line, probe + line))
+          PY
+          git diff --stat
+          git diff
+      # Two lanes at once, because the shard also ran two test files at once.
+      # Each lane has its own network, so their ports cannot collide. No retries.
+      - name: Run the test 40 times without external networking
+        run: |
+          cat > "$RUNNER_TEMP/lane.sh" <<'SH'
+          set -uo pipefail
+          ip link set lo up
+          TMPDIR="$(mktemp -d)"
+          PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+          export TMPDIR PIRATE_TEST_RUN_PARENT
+          for i in $(seq 1 20); do
+            log="$OUT/lane-$1-run-$i.log"
+            started=$SECONDS
+            node --test --test-reporter=tap \
+              --test-name-pattern='scheduled maintenance tick repairs missing Study reward results' \
+              test/study-v5-reward-signing.test.ts > "$log" 2>&1
+            code=$?
+            result=FAIL
+            if [ "$code" = 0 ] && grep -qx '# pass 1' "$log" && grep -qx '# fail 0' "$log"; then result=PASS; fi
+            echo "$result lane=$1 run=$i exit=$code seconds=$((SECONDS - started))" | tee -a "$OUT/results-$1.txt"
+          done
+          SH
+          export OUT="$PWD/.local/repeat"
+          mkdir -p "$OUT"
+          for lane in 1 2; do
+            sudo --preserve-env=PATH,HOME,OUT unshare --net bash "$RUNNER_TEMP/lane.sh" "$lane" &
+          done
+          wait
+          sudo chmod -R a+rX "$OUT"
+          echo "== original errors"
+          grep -h STUDY_DIAG "$OUT"/*.log || echo none
+          echo "== failed runs"
+          for log in $(grep -L -x '# pass 1' "$OUT"/lane-*.log); do echo "--- $log"; tail -n 80 "$log"; done
+          total=$(cat "$OUT"/results-*.txt | wc -l)
+          passed=$(cat "$OUT"/results-*.txt | grep -c '^PASS' || true)
+          echo "TOTAL ${{ matrix.head }} $passed of $total passed"
+          test "$total" = 40 && test "$passed" = 40
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: study-repair-tick-${{ matrix.head }}
+          path: .local/repeat
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
