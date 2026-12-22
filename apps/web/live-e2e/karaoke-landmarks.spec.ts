@@ -444,7 +444,7 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
   }
 });
 
-test("an unanswered session read gives way to the plain links after 8 seconds, and a tap asks again", async ({ page }) => {
+test("an unanswered session read gives way to the plain links after 25 seconds, and a tap asks again", async ({ page }) => {
   const state = await serveAccounts(page);
   state.signedInAs("first");
   const { postId } = state.firstLesson.song;
@@ -472,7 +472,10 @@ test("an unanswered session read gives way to the plain links after 8 seconds, a
     .getByRole("link", { name: "Study", exact: true });
   await expect(pending).toBeVisible();
   await expect(study).toHaveCount(0);
-  await page.clock.fastForward(8000);
+  await page.clock.fastForward(20_000);
+  await expect(pending).toBeVisible();
+  await expect(study).toHaveCount(0);
+  await page.clock.fastForward(5_000);
   await expect(study).toBeVisible();
   await expect(pending).toHaveCount(0);
 

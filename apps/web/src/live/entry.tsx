@@ -47,7 +47,7 @@ import { DancePublicationAvailable } from "../dance/publication-context.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
-import { practiceReadSignal } from "./practice-read.ts";
+import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -827,10 +827,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     let next: CommunitySessionView | null = null;
     let confirmedAnonymous = false;
     // An unanswered first read must not leave the page waiting. A practice link
-    // keeps its own budget, and a known session is never dropped for being slow.
+    // brings its own signal, and a known session is never dropped for being slow.
     const limit = !opening() && !before && sessionStatus() !== "ready"
       ? new AbortController() : undefined;
-    const timer = limit && setTimeout(() => limit.abort(), 8_000);
+    const timer = limit && setTimeout(() => limit.abort(), readBudgetMs);
     try {
       const result = await get<CommunitySessionView>("/api/session",
         opening() ? firstRead : limit && { signal: limit.signal });

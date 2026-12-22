@@ -169,7 +169,7 @@ for (const name of ["Study", "Karaoke"] as const) {
   });
 }
 
-test("a direct Study link outlasts the song page's session limit", async ({ page }) => {
+test("a direct Study link waits for a slow session read and then opens", async ({ page }) => {
   const fixture = await serveLearningEntry(page, "web2-private");
   await page.clock.install();
   const release = await holdSession(page);
@@ -177,7 +177,7 @@ test("a direct Study link outlasts the song page's session limit", async ({ page
     await page.goto(`${origin}/?study=${fixture.postId}#/songs`);
     const loading = page.getByText("Loading Study", { exact: true }).filter({ visible: true }).last();
     await expect(loading).toBeVisible();
-    await page.clock.fastForward(10_000);
+    await page.clock.fastForward(20_000);
     await expect(loading).toBeVisible();
     await expect(page.getByRole("button", { name: /^try again$/i })).toHaveCount(0);
     release();
