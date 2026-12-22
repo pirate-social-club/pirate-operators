@@ -531,6 +531,7 @@ describe("an upload the community has since deleted", () => {
     await second.tap("Post");
     await until(() => second.posted(), "the posted song");
     expect(reserved(server)).toBe(2);
+    expect(new Set(server.keys).size).toBe(1);
     expect(server.publishes()).toBe(1);
     expect(server.requests).toContain("PUT /api/uploads/submission-2/artwork");
     expect(server.requests).toContain("PUT /api/uploads/submission-2/audio");
@@ -620,8 +621,23 @@ describe("an upload the community has since deleted", () => {
     second.press("Post");
     await until(() => first.posted() && second.posted(), "both tabs to show the job");
     expect(reserved(server)).toBe(2);
+    expect(new Set(server.keys).size).toBe(1);
     expect(server.publishes()).toBe(1);
     expect(server.jobs()).toBe(1);
+  });
+
+  test("sends the same key again when the new upload's reply is lost, and gets the same upload", async () => {
+    const { server, page } = await partWay("Lost reply after deletion");
+    server.cleanUp();
+    server.fail("reserve", "lose");
+    await page.tap("Try again");
+    await until(() => page.alert() && !page.button("Stop"), "the lost reply");
+    await page.tap("Try again");
+    await until(() => page.posted(), "the posted song");
+    expect(reserved(server)).toBe(3);
+    expect(new Set(server.keys).size).toBe(1);
+    expect(server.uploads).toHaveLength(2);
+    expect(server.publishes()).toBe(1);
   });
 
   test("never forgets a song that has a job", async () => {
@@ -638,4 +654,54 @@ describe("an upload the community has since deleted", () => {
     expect(reserved(server)).toBe(1);
     expect(server.publishes()).toBe(1);
   });
+
+  const BUSY = "Still finishing the last upload. Try again in a few minutes.";
+
+  test("waits out a sweep that has taken an uploaded song, then posts it once", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill("Swept away");
+    // Every file is in; the publish request made no job.
+    server.fail("seal", 503);
+    await page.tap("Post");
+    await until(() => page.button("Check again") && !page.button("Check again")!.disabled, "Check again");
+    server.sweep("submission-1");
+    await page.tap("Check again");
+    await until(() => page.alert() === BUSY, "the wait");
+    expect(page.button("Check again")).toBeUndefined();
+    expect(page.button("Start again")).toBeDefined();
+    expect(page.title()).toBe("Swept away");
+    expect(page.text()).toContain("master.mp3");
+    expect(page.text()).toContain("vocals.mp3");
+    expect(server.publishes()).toBe(1);
+    server.cleanUp();
+    await page.tap("Try again");
+    await until(() => page.posted(), "the posted song");
+    expect(reserved(server)).toBe(2);
+    expect(new Set(server.keys).size).toBe(1);
+    expect(server.jobs()).toBe(1);
+    expect(server.requests.filter((request) => request === "POST /api/uploads/submission-2/seal")).toHaveLength(1);
+  });
+
+  for (const [step, code] of [
+    ["audio", "upload_in_progress"],
+    ["stem", "master_upload_required"],
+    ["seal", "upload_not_complete"],
+  ] as const)
+    test(`says the last upload is still finishing, never ${code}`, async () => {
+      const { server, open } = setup();
+      const page = open();
+      await page.fill();
+      server.fail(step, { error: code });
+      await page.tap("Post");
+      await until(() => page.alert(), "the refusal");
+      expect(page.alert()).toBe(BUSY);
+      expect(page.text()).not.toContain(code);
+      await page.tap("Try again");
+      await until(() => page.posted(), "the posted song");
+      expect(server.publishes()).toBe(step === "seal" ? 2 : 1);
+      // A recording the server has is not sent again.
+      expect(server.sent("audio")).toBe(step === "audio" ? 2 : 1);
+      expect(server.jobs()).toBe(1);
+    });
 });

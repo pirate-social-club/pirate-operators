@@ -459,13 +459,14 @@ export class CommunitySongController {
     this.assertActive();
   }
   /** The server deletes old uploads that were never sent for publishing. The
-   * song stays here, ready to be uploaded again under a new request. */
+   * song stays here, ready to be uploaded again. It keeps its request key:
+   * repeated requests then make one upload, and an upload that does still
+   * exist is handed back instead of a second one being started. */
   private async forgetUpload() {
     this.assertActive();
     const { submissionId, postId, job, cover, ...kept } = this.require();
     await this.save({
       ...kept,
-      requestId: crypto.randomUUID(),
       master: false,
       stems: { instrumental: false, vocals: false },
       pending: null,
@@ -534,12 +535,18 @@ export class CommunitySongController {
           value.sha256 === draft.hashes[slot] &&
           value.byteLength === draft.files[slot].size,
       );
+    // The server's answer stands over what this browser saved. An upload with
+    // no job that reads as unfinished holds no recording (it is being cleared
+    // away), and no publish request can have taken it.
+    const unfinished =
+      !draft.jobId && !row.jobId && ["reserved", "uploading"].includes(row.state);
     const master =
-      this.require().master ||
-      ["uploaded", "sealed", ...phases].includes(row.state);
+      !unfinished &&
+      (this.require().master ||
+        ["uploaded", "sealed", ...phases].includes(row.state));
     const pending =
       (draft.pending === "audio" && master) ||
-      (draft.pending === "seal" && row.jobId) ||
+      (draft.pending === "seal" && (row.jobId || unfinished)) ||
       (draft.pending?.startsWith("instrumental-") && sealed("instrumental")) ||
       (draft.pending?.startsWith("vocals-") && sealed("vocals"))
         ? null

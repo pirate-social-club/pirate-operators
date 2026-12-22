@@ -66,7 +66,7 @@ export function browser() {
   };
 }
 
-export type Step = "reserve" | "audio" | "instrumental" | "vocals" | "seal" | "job" | "list" | "item" | "cover";
+export type Step = "reserve" | "audio" | "instrumental" | "vocals" | "seal" | "job" | "list" | "item" | "cover" | "stem";
 type Fault = "drop" | "lose" | number | { error: string };
 
 export function service() {
@@ -81,8 +81,9 @@ export function service() {
     leased: Set<string>;
   }
   const uploads: Upload[] = [];
-  // Uploads the community has deleted.
-  const removed = new Set<string>();
+  // Uploads the community has deleted, and ones it is part way through deleting.
+  const removed = new Set<string>(), sweeping = new Set<string>();
+  const keys: string[] = [];
   const requests: string[] = [];
   const faults = new Map<Step, Fault[]>();
   const holds = new Map<Step, Promise<void>>();
@@ -92,6 +93,7 @@ export function service() {
     if (path.endsWith("/audio")) return "audio";
     if (method === "PUT" && path.endsWith("/instrumental")) return "instrumental";
     if (method === "PUT" && path.endsWith("/vocals")) return "vocals";
+    if (method === "POST" && /\/stems\/(instrumental|vocals)$/.test(path)) return "stem";
     if (path.endsWith("/seal")) return "seal";
     if (path.startsWith("/api/jobs/")) return "job";
     if (path.endsWith("/artwork")) return "cover";
@@ -101,7 +103,8 @@ export function service() {
   const answer = (path: string, method: string, init?: RequestInit): Response => {
     if (path === "/api/uploads" && method === "POST") {
       const key = new Headers(init?.headers).get("idempotency-key")!;
-      let upload = uploads.find((row) => row.key === key);
+      keys.push(key);
+      let upload = uploads.find((row) => row.key === key && !removed.has(row.submissionId));
       if (!upload) {
         const n = uploads.length + 1;
         upload = {
@@ -125,7 +128,7 @@ export function service() {
           submissionId: row.submissionId,
           postId: row.postId,
           title: row.title,
-          state: row.audio ? "uploaded" : "reserved",
+          state: sweeping.has(row.submissionId) ? "uploading" : row.audio ? "uploaded" : "reserved",
           jobId: state.hideJob ? null : row.jobId,
         })),
       });
@@ -149,8 +152,17 @@ export function service() {
       return Response.json({
         submissionId: upload.submissionId,
         postId: upload.postId,
-        state: upload.jobId ? "sealed" : upload.audio ? "uploaded" : "reserved",
+        state: sweeping.has(upload.submissionId)
+          ? "uploading"
+          : upload.jobId ? "sealed" : upload.audio ? "uploaded" : "reserved",
       });
+    // The sweep holds the row: its stems are already gone.
+    if (sweeping.has(upload.submissionId)) {
+      const refused = (error: string) => Response.json({ error }, { status: 409 });
+      if (kind === "audio") return refused("upload_in_progress");
+      if (kind === "seal") return refused("upload_not_complete");
+      return slot ? refused("master_upload_required") : Response.json({ stems: [] });
+    }
     if (kind === "audio") {
       upload.audio = true;
       return Response.json({ uploaded: true });
@@ -214,6 +226,12 @@ export function service() {
     sent: (step: "audio" | "instrumental" | "vocals") => count(new RegExp(`^PUT .*/${step}$`)),
     fail(at: Step, ...next: Fault[]) {
       faults.set(at, [...(faults.get(at) ?? []), ...next]);
+    },
+    /** Idempotency keys of the reservations asked for. */
+    keys,
+    /** A cleanup that has started on an upload and not finished. */
+    sweep(submissionId: string) {
+      sweeping.add(submissionId);
     },
     /** The cleanup of old uploads: everything never sent for publishing. */
     cleanUp() {

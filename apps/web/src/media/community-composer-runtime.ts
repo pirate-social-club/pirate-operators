@@ -305,7 +305,15 @@ export function createCommunityComposerRuntime(
         return failure.message;
       if (fault()) return fault();
       const code = failure instanceof CommunityPortError ? failure.code : "";
-      if (code === "upload_in_progress" || code === "stem_upload_in_progress")
+      // The server is still working on an earlier attempt or clearing it away.
+      if (
+        [
+          "upload_in_progress",
+          "stem_upload_in_progress",
+          "upload_not_complete",
+          "master_upload_required",
+        ].includes(code)
+      )
         return "Still finishing the last upload. Try again in a few minutes.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
