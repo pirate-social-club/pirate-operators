@@ -261,7 +261,9 @@ export async function readCanonicalBytes(
     reader.releaseLock();
   }
 }
-export async function canonicalRequestBody(request: Request) {
+export async function canonicalRequestBody(
+  request: Pick<Request, "headers" | "body" | "signal">,
+) {
   insist(
     request.headers.get("content-type")?.split(";")[0] === "application/json",
     "json_required",
