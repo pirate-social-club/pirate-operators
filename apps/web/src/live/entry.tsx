@@ -57,6 +57,7 @@ import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
+import { createKeptFeed } from "../media/kept-feed.ts";
 import { OwnerVideos } from "../media/owner-videos.tsx";
 import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
@@ -1848,6 +1849,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     (videoHome() || homeWaiting());
   // Home opens on the video it was left on.
   let lastVideo: string | undefined;
+  // Nobody is named until the session has answered, nor while one is changing.
+  const keptVideos = createKeptFeed(() => {
+    const communityId = boot()?.communityId;
+    if (!communityId || settling() || sessionStatus() !== "ready")
+      return undefined;
+    const current = session();
+    return JSON.stringify([
+      communityId,
+      current && [current.authorId, current.mossAddress, current.csrf],
+    ]);
+  });
   const showOwnerVideos = createMemo(() => Boolean(
     (capabilities()?.publicVideo ?? boot()?.publicVideo) &&
     profileIntegration.ownerAccountId(),
@@ -1867,6 +1879,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   const onVideoRemoved = (id: string) => {
     if (lastVideo === id) lastVideo = undefined;
+    keptVideos.drop(id);
     setVideoFeedVersion((value) => value + 1);
   };
   const ownerVideos = () => (
@@ -1929,6 +1942,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             activities={feedActivities}
             navigate={navigateInApp}
             startAt={lastVideo}
+            kept={keptVideos}
             onVideo={(id) => { lastVideo = id; }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}

@@ -52,6 +52,8 @@ interface Home {
   hold?: { path: string; until: Promise<void> };
   /** Answer these paths with 503 while listed, with or without their query. */
   down?: Set<string>;
+  /** Answer these paths with 403 while listed. */
+  refused?: Set<string>;
   /** Never answer these paths. */
   silent?: Set<string>;
   /** Optional handler for POST /api/media/:id/revoke. */
@@ -88,6 +90,7 @@ async function home(options: Home = {}) {
     if (options.hold?.path === path + url.search) await options.hold.until;
     if (options.down?.has(path) || options.down?.has(path + url.search))
       return json(res, { error: "down" }, 503);
+    if (options.refused?.has(path)) return json(res, { error: "refused" }, 403);
     if (path === "/.well-known/pirate-client.json")
       return json(res, {
         schema: "pirate.community-client-config/1",
@@ -138,6 +141,11 @@ async function home(options: Home = {}) {
         policyVersion: "pirate.community/1",
         ...options.capabilities,
       });
+    if (path === "/api/logout") {
+      options.signedIn = false;
+      res.writeHead(204);
+      return res.end();
+    }
     if (path === "/api/session")
       return options.signedIn
         ? json(res, {
@@ -211,6 +219,8 @@ async function home(options: Home = {}) {
     origin,
     requests,
     revokes,
+    /** What the feed answers from now on. */
+    pages,
     async [Symbol.asyncDispose]() {
       server.closeAllConnections();
       await new Promise((closed) => server.close(closed));
@@ -227,6 +237,10 @@ const playing = (video: Locator) =>
 const plays = (page: Page, n: number) =>
   expect.poll(() => playing(post(page, n).locator("video")));
 const videos = (page: Page) => page.getByRole("region", { name: "Videos" });
+const go = (page: Page, hash: string) =>
+  page.evaluate((next) => {
+    location.hash = next;
+  }, hash);
 const songs = (page: Page) => page.locator("[data-community-post]");
 const swipe = async (page: Page, to: number, key = "ArrowDown") => {
   await expect(post(page, to)).toBeAttached();
@@ -637,6 +651,133 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(videos(page)).toHaveCount(0);
       await forYou(page).click();
       await plays(page, 1).toBe(true);
+    });
+
+    for (const who of ["a visitor", "a member"]) {
+      test(`${who} who comes back finds the videos there while they are read again`, async ({
+        page,
+      }) => {
+        const options: Home = { signedIn: who === "a member" };
+        await using site = await home(options);
+        await page.goto(site.origin);
+        await plays(page, 1).toBe(true);
+        await swipe(page, 2);
+        await go(page, "#/community");
+        await expect(videos(page)).toHaveCount(0);
+
+        let answer!: () => void;
+        options.hold = {
+          path: "/api/media/feed",
+          until: new Promise((done) => (answer = done)),
+        };
+        let play!: () => void;
+        const mayPlay = new Promise<void>((done) => (play = done));
+        await page.route(/\/playback$/, async (route) => {
+          await mayPlay;
+          await route.continue();
+        });
+        await go(page, "#/");
+        await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+        // A picture of it, and nothing that plays before the server agrees.
+        await expect(
+          post(page, 2).locator("[data-video-picture] canvas"),
+        ).toBeVisible();
+        expect(await playing(post(page, 2).locator("video"))).toBe(false);
+        play();
+        await plays(page, 2).toBe(true);
+
+        // One is new and one is gone. The one on screen stays and plays on.
+        const element = await post(page, 2).locator("video").elementHandle();
+        site.pages[0] = [VIDEOS[3]!, VIDEOS[0]!, VIDEOS[1]!];
+        answer();
+        await expect(post(page, 4)).toBeAttached();
+        await expect(post(page, 3)).toHaveCount(0);
+        await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+        expect(await element!.evaluate((video) => video.isConnected)).toBe(true);
+        await plays(page, 2).toBe(true);
+      });
+    }
+
+    test("a video gone since is taken away as soon as the feed says so", async ({
+      page,
+    }) => {
+      await using site = await home();
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      site.pages[0] = [VIDEOS[1]!, VIDEOS[2]!];
+      await go(page, "#/");
+      await expect(post(page, 1)).toHaveCount(0);
+      await expect(page.locator("[data-video-picture]")).toHaveCount(0);
+      await plays(page, 2).toBe(true);
+    });
+
+    test("kept videos outlast a feed that is down, and not one that refuses", async ({
+      page,
+    }) => {
+      const options: Home = { down: new Set(), refused: new Set() };
+      await using site = await home(options);
+      const feeds = () =>
+        site.requests.filter((path) => path === "/api/media/feed").length;
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      options.down!.add("/api/media/feed");
+      let before = feeds();
+      await go(page, "#/");
+      await expect.poll(feeds).toBeGreaterThan(before);
+      await plays(page, 1).toBe(true);
+
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      options.down!.clear();
+      options.refused!.add("/api/media/feed");
+      before = feeds();
+      await go(page, "#/");
+      await expect.poll(feeds).toBeGreaterThan(before);
+      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+      // Nor is there anything left of them the next time.
+      await go(page, "#/community");
+      options.silent = new Set(["/api/media/feed"]);
+      await go(page, "#/");
+      await expect(page.locator('[data-video-feed="loading"]')).toBeVisible();
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+    });
+
+    test("nothing kept for a member is left after signing out, or after ten minutes", async ({
+      page,
+    }) => {
+      const options: Home = { signedIn: true };
+      await using site = await home(options);
+      await page.clock.install();
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await go(page, "#/settings");
+      await page
+        .getByRole("button", { name: "Sign out", exact: true })
+        .filter({ visible: true })
+        .click();
+      await expect(page.getByText("Signed out.")).toBeVisible();
+      options.silent = new Set(["/api/media/feed"]);
+      await go(page, "#/");
+      await expect(page.locator('[data-video-feed="loading"]')).toBeVisible();
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+
+      // The visitor's own, once read, are kept for ten minutes and no longer.
+      options.silent.clear();
+      await page.reload();
+      await plays(page, 1).toBe(true);
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      await page.clock.fastForward(10 * 60_000 + 1_000);
+      options.silent.add("/api/media/feed");
+      await go(page, "#/");
+      await expect(page.locator('[data-video-feed="loading"]')).toBeVisible();
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
     });
 
     test("a community without videos keeps its own page as Home", async ({

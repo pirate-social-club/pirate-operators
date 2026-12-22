@@ -3,6 +3,7 @@ import { shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
 import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
+import type { KeptFeed } from "./kept-feed.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
 import {
   createVideoModeration,
@@ -19,6 +20,7 @@ export function HomeFeed(props: {
   activities: (postId: string) => readonly FeedActivity[];
   navigate: (href: string) => void;
   startAt?: string;
+  kept?: KeptFeed;
   onVideo?: (id: string) => void;
   moreBelowHeader?: boolean;
   moderation?: VideoModerationSession | null;
@@ -69,6 +71,7 @@ export function HomeFeed(props: {
         client={client}
         live={props.livePosts?.find((post) => post.state === "live")}
         startAt={props.startAt}
+        kept={props.kept}
         onVideo={props.onVideo}
         activities={(item) => {
           const postId = posts().get(item.songKey);

@@ -10,6 +10,8 @@ interface Props {
   readonly priorityLoad: boolean;
   readonly onTogglePlay: () => void;
   readonly onPlayFailed?: () => void;
+  /** Where the video was left, seen until its own first frame covers it. */
+  readonly picture?: HTMLCanvasElement;
 }
 
 const retryDelays = [100, 250];
@@ -75,6 +77,13 @@ export function FeedVideoPlayer(props: Props) {
 
   return (
     <div class="relative h-full w-full bg-black">
+      <Show when={failed() ? undefined : props.picture}>
+        {(picture) => (
+          <div class="absolute inset-0 z-10 [&>canvas]:h-full [&>canvas]:w-full [&>canvas]:object-cover" aria-hidden="true" data-video-picture>
+            {picture()}
+          </div>
+        )}
+      </Show>
       <video
         ref={el => { video = el; el.muted = untrack(() => props.isMuted); }}
         class="absolute inset-0 z-20 h-full w-full object-cover"
