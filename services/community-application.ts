@@ -385,7 +385,9 @@ export interface CommunityDependencies {
     quicknetFetch?: typeof fetch;
   };
   /** Admitted private Dance runtime. Absent until source, authority and renderer are selected. */
-  privateDance?(config: CommunityConfig): CommunityPrivateDance | Promise<CommunityPrivateDance>;
+  /** `opened` says the caller has just authenticated this configuration for the
+   * public feed or playback, so only the closing check reads it from the chain again. */
+  privateDance?(config: CommunityConfig, opened?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
 export function communityPrivateDanceDefaults(
   env: CommunityEnv,
@@ -781,7 +783,7 @@ function web2PrivateDanceV2Factory(
   freshConfig: () => Promise<CommunityConfig>,
   now?: () => number,
 ) {
-  return async (config: CommunityConfig) => {
+  return async (config: CommunityConfig, opened = false) => {
     const selectedInputs = resolveWeb2PrivateDanceV2Inputs(
       env,
       config,
@@ -799,6 +801,13 @@ function web2PrivateDanceV2Factory(
     );
     const originalConfig = canonical(config);
     const captured = structuredClone(config);
+    // One response is proved against one configuration. Each clip compares
+    // against the opening read, and the closing check refuses the response if
+    // the chain has moved to another configuration since then.
+    const checkedConfig = opened
+      ? async () => structuredClone(captured)
+      : freshConfig;
+    let opening = opened;
     const current = async () => {
       const liveProfile = communityPrivatePractice(env, deployment);
       insist(
@@ -807,8 +816,10 @@ function web2PrivateDanceV2Factory(
         "dance_private_v2_runtime_changed",
         409,
       );
+      const live = opening ? captured : await freshConfig();
+      opening = false;
       insist(
-        canonical(await freshConfig()) === originalConfig &&
+        canonical(live) === originalConfig &&
           canonical(config) === originalConfig,
         "dance_private_configuration_changed",
         409,
@@ -818,7 +829,7 @@ function web2PrivateDanceV2Factory(
       db: env.DB,
       config: captured,
       reads: publicReads,
-      currentConfiguration: freshConfig,
+      currentConfiguration: checkedConfig,
     });
     const songByPostId = createDancePublishedSongFactsByPostId({
       db: env.DB,
@@ -841,7 +852,7 @@ function web2PrivateDanceV2Factory(
       renderer: selectedInputs.renderer,
       video: {
         reads:publicReads,
-        currentConfiguration:freshConfig,
+        currentConfiguration:checkedConfig,
         posting:()=>firstSongRuntime(env,captured,freshConfig,deployment).posting,
         publishingAvailable() {
           if (!env.COMMUNITY_PIN_SERVICE || !env.OWNER_GRANT_JSON || !env.OWNER_AUTHORIZATION_JSON)
@@ -1331,7 +1342,14 @@ async function communityFetchBusiness(
         url.pathname.startsWith("/api/dance/") ||
         url.pathname === "/api/public/dance/verdicts")
     ) {
-      const currentConfig = await configuration(privateDanceV2Route);
+      // The history snapshot is this request's own authenticated read, so the
+      // public feed and playback open with it instead of reading the same facts twice.
+      const publicRead =
+        privateDanceV2Route &&
+        ((request.method === "GET" && url.pathname === "/api/media/feed") ||
+          ((request.method === "GET" || request.method === "HEAD") &&
+            /^\/api\/media\/[a-f0-9-]{36}\/playback$/.test(url.pathname)));
+      const currentConfig = await configuration(privateDanceV2Route && !publicRead);
       if (privateDanceV2Route) {
         insist(
           canonical(communityPrivatePractice(env, deployment)) ===
@@ -1340,7 +1358,7 @@ async function communityFetchBusiness(
           409,
         );
       }
-      const runtime = await ports.privateDance(currentConfig);
+      const runtime = await ports.privateDance(currentConfig, publicRead);
       if (privateDanceV2Route) {
         insist(
           runtime.privateV2 &&
@@ -1351,6 +1369,8 @@ async function communityFetchBusiness(
         );
       }
       const response = await runtime.fetch(request, context, security);
+      if (response && publicRead)
+        response.headers.set("server-timing", timing.header());
       if (response) return response;
     }
     // Owner-only publishing has no creator connection; its service is never

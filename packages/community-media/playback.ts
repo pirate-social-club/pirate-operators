@@ -14,7 +14,7 @@ export async function mediaPlayback(
     "method_not_allowed",
     405,
   );
-  const record = await service.playbackRecord(id, actor);
+  const { record, published } = await service.openPlayback(id, actor);
   requireMedia(record.renditionKey && record.rendition, "media_not_ready", 409);
   const size = record.rendition.bytes,
     range = request.headers.get("range");
@@ -71,8 +71,8 @@ export async function mediaPlayback(
       404,
     );
   };
-  if (record.publicationConsent) {
-    const bytes = await publicVideoBytes(service, record);
+  if (published) {
+    const bytes = await publicVideoBytes(service, record, published);
     await revalidate();
     return new Response(
       request.method === "HEAD" ? null : bytes.slice(start, end + 1),
