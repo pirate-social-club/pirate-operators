@@ -254,11 +254,14 @@ sudo -n systemd-run --service-type=exec \
   --property=StandardOutput=file:"$OUTPUT" \
   --property=StandardError=journal \
   --setenv=PATH=/usr/bin:/bin \
+  --setenv=PIRATE_WEB2_ATTENDED=1 \
   <release>/toolchain/node \
   --import <release>/toolchain/node_modules/tsx/dist/loader.mjs \
   <release>/source/deploy/linux/web2-service-boot.ts \
   <service>/web2-local-installation.json
 ```
+
+systemd does not restart this unit. `PIRATE_WEB2_ATTENDED=1` lets the service try a slow Dance renderer start up to five times instead of ending.
 
 Read the code with `sudo tail -n 1 "$OUTPUT"`. Remove the file after the service has stopped.
 
