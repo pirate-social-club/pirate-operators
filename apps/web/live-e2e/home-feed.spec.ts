@@ -370,6 +370,25 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.waitForTimeout(1_000);
       expect(asked()).toEqual([path(1), path(2), path(3)]);
     });
+    test("a first video that never shows or fails does not hold up the next one", async ({
+      page,
+    }) => {
+      const path = (n: number) => `/api/media/${VIDEOS[n - 1]!.id}/playback`;
+      await using site = await home({
+        pages: [VIDEOS],
+        silent: new Set([path(1)]),
+      });
+      const asked = () =>
+        [...new Set(site.requests.filter((to) => to.endsWith("/playback")))].sort();
+      await page.goto(site.origin);
+      await expect.poll(asked).toEqual([path(1)]);
+      await page.waitForTimeout(1_000);
+      expect(asked()).toEqual([path(1)]);
+      await swipe(page, 2);
+      await expect
+        .poll(asked)
+        .toEqual([path(1), path(2), path(3), path(4)]);
+    });
     test("a list of twenty never has more than four videos asked for or held", async ({
       page,
     }) => {
@@ -888,6 +907,48 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await go(page, "#/");
       await expect(page.locator('[data-video-feed="loading"]')).toBeVisible();
       await expect(page.locator("[data-media-post]")).toHaveCount(0);
+    });
+
+    test("no still picture of the last video is shown to whoever comes back after signing out", async ({
+      page,
+    }) => {
+      await using site = await home({ signedIn: true });
+      // Counted as they appear, so one that is there for a moment is not missed.
+      await page.addInitScript(() => {
+        const seen = window as unknown as { pictures: number };
+        seen.pictures = 0;
+        new MutationObserver((changes) => {
+          for (const { addedNodes } of changes)
+            for (const node of addedNodes)
+              if (
+                node instanceof Element &&
+                (node.matches("[data-video-picture]") ||
+                  node.querySelector("[data-video-picture]"))
+              )
+                seen.pictures++;
+        }).observe(document, { childList: true, subtree: true });
+      });
+      const pictures = () =>
+        page.evaluate(() => (window as unknown as { pictures: number }).pictures);
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      // The picture is there for the member while they are signed in.
+      await go(page, "#/settings");
+      await expect(videos(page)).toHaveCount(0);
+      await go(page, "#/");
+      await plays(page, 1).toBe(true);
+      const before = await pictures();
+      expect(before).toBeGreaterThan(0);
+
+      await go(page, "#/settings");
+      await page
+        .getByRole("button", { name: "Sign out", exact: true })
+        .filter({ visible: true })
+        .click();
+      await expect(page.getByText("Signed out.")).toBeVisible();
+      await go(page, "#/");
+      await plays(page, 1).toBe(true);
+      expect(await pictures()).toBe(before);
     });
 
     test("nothing kept for a member is left after signing out, or after ten minutes", async ({
