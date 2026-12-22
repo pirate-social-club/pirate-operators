@@ -366,6 +366,13 @@ export function createDanceSongResources(input: {
       "dance_publication_changed",
       409,
     );
+    // Every public read moves the shared index cursor, about once per block on
+    // the live chain, so a forward move must not refuse this publication. The
+    // indexer advances only from a checkpoint it has just found canonical, and
+    // it saves any newer or quarantined revision in the same transaction. A
+    // cursor at the same height with another checkpoint, behind this one,
+    // malformed, without a checkpoint or missing still refuses. next_block is
+    // TEXT, so the comparison casts it.
     return {
       title: post.title,
       fence: {
@@ -387,8 +394,11 @@ export function createDanceSongResources(input: {
         AND (revision>?)))))
         AND (EXISTS(SELECT 1 FROM chain_scan_state WHERE (((chain_id=6343)
         AND (contract_address=?))
-        AND ((next_block=?)
-        AND (checkpoint_hash=?))))))`,
+        AND (((next_block=?)
+        AND (checkpoint_hash=?))
+        OR ((next_block NOT GLOB '*[^0-9]*')
+        AND ((CAST(next_block AS INTEGER)>CAST(? AS INTEGER))
+        AND (checkpoint_hash<>''))))))))`,
         values: [
           community,
           s.postId,
@@ -408,6 +418,7 @@ export function createDanceSongResources(input: {
           config.postsContract,
           scan.next_block,
           scan.checkpoint_hash,
+          scan.next_block,
         ],
       } satisfies DanceFence,
     };

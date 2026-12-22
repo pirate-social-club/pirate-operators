@@ -96,6 +96,9 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   let disposed = false;
   let playRequest = 0;
   const [playbackIssue, setPlaybackIssue] = createSignal(false);
+  // The system can pause the element (a call, unplugged headphones) while the
+  // AudioContext keeps running, so no interruption is reported.
+  const [mediaPaused, setMediaPaused] = createSignal(false);
   // Access belongs to this mounted payload; renewal preserves its scored take.
   const initialPlaybackAccess = untrack(() => props.playbackAccess);
   const playbackRenewal = initialPlaybackAccess ? createKaraokePlaybackRenewal({
@@ -130,6 +133,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     if (!audio) return;
     const request = ++playRequest;
     setPlaybackIssue(false);
+    setMediaPaused(false);
     void audio.play().catch(() => {
       if (disposed || request !== playRequest || props.singingStatus !== "active") return;
       setIsPlaying(false);
@@ -139,6 +143,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   };
   const firstLineStartMs = () => props.lines[0]?.startMs ?? Number.POSITIVE_INFINITY;
   const ended = () => props.singingStatus === "ended";
+  const audioPaused = () => props.singingStatus === "active" && Boolean(props.playbackInterrupted || mediaPaused());
   const busy = () => props.singingStatus === "requesting-mic" || props.singingStatus === "connecting" || props.singingStatus === "reconnecting";
 
   const syncTime = () => {
@@ -190,7 +195,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   const centeredStatus = createMemo((): KaraokeCenteredStatus | undefined => {
     if (ended()) return undefined;
     if (props.centeredStatus) return props.centeredStatus;
-    if (props.playbackInterrupted && props.singingStatus === "active")
+    if (audioPaused())
       return {
         title: "Audio paused",
         tone: "resumable",
@@ -207,7 +212,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   });
   const footerKind = createMemo(() => props.centeredStatus
     ? props.centeredStatusAction ? "status" : undefined
-    : props.playbackInterrupted && props.singingStatus === "active"
+    : audioPaused()
       ? "interrupted"
       : playbackIssue() && !props.playbackInterrupted && props.singingStatus === "active"
         ? "issue"
@@ -234,7 +239,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
       if (action?.armsPlayback) return startAction();
       return action?.onClick?.();
     }
-    if (kind === "interrupted") return resumeInterruptedPlayback();
+    if (kind === "interrupted") return props.playbackInterrupted ? resumeInterruptedPlayback() : playBackingTrack();
     if (kind === "issue") return playBackingTrack();
     if (resultsFooter()) return props.onExit?.();
     startAction();
@@ -375,8 +380,13 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         }}
         onEnded={() => { setIsPlaying(false); props.onFinish?.(syncTime()); }}
         onError={() => { setIsLoading(false); playbackRenewal?.error(); }}
-        onPause={() => { setIsPlaying(false); props.onPause?.(syncTime()); }}
-        onPlay={() => setIsPlaying(true)}
+        onPause={(event) => {
+          setIsPlaying(false);
+          // The track's end also fires pause, and access renewal owns its pauses.
+          setMediaPaused(!playbackRenewal && !event.currentTarget.ended);
+          props.onPause?.(syncTime());
+        }}
+        onPlay={() => { setIsPlaying(true); setMediaPaused(false); }}
         onPlaying={() => {
           if (playbackRenewal && !playbackRenewal.playing()) return;
           setIsPlaying(true); props.onPlay?.(syncTime());

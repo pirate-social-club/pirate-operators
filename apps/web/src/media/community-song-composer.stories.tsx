@@ -237,7 +237,7 @@ export const UploadFailed: Story = {
     <ComposerPreview
       initialStep={1}
       prefilled
-      submitError="The release service is temporarily unavailable. Your recording is saved. Try this step again."
+      submitError="Posting is unavailable right now. Your song is saved. Try again."
     />
   ),
 };

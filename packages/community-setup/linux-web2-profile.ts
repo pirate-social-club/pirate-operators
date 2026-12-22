@@ -1,3 +1,4 @@
+import type { StateWriterConflict } from "./state-writer-conflicts.ts";
 import { communityImagesFrom, type CommunityImages } from "./community-images.ts";
 import type { Hex } from "viem";
 import { canonical, exact, insist, object, text } from "../community/common.ts";
@@ -109,6 +110,9 @@ export interface LinuxWeb2Installation {
     prior: LinuxWeb2PlanSummary,
     commitment: Web2InstallationPlanCommitment,
   ): Promise<LinuxWeb2Successor>;
+  /** Read-only: containers outside this installation that can write to its
+   * storage. Installation refuses them, so ask before the owner approves. */
+  stateWriterConflicts?(): Promise<StateWriterConflict[]>;
   /** Validate approval against the exact signed host plan before the Wizard retains it. */
   checkRegisteredApproval?(selection: LinuxWeb2PlanSelection, commitment: Web2InstallationPlanCommitment): Promise<void>;
   prepare(value: unknown, reselection?: LinuxWeb2Reselection): Promise<LinuxWeb2PlanSummary>;

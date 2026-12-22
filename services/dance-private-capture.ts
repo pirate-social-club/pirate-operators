@@ -32,6 +32,7 @@ export interface DancePrivateCaptureCatalogue {
   select(
     actor: DancePrivateActor,
     target: DanceProductionTarget,
+    options?: { newTake?: boolean },
   ): Promise<{
     capture: Omit<
       PrivateCaptureV2,
@@ -219,7 +220,7 @@ export class DancePrivateCaptureService {
         return await this.complete(prior, request);
       }
       const admitted = await this.observed(
-        this.catalogue.select(actor, request.target),
+        this.catalogue.select(actor, request.target, { newTake: true }),
       );
       const selected = structuredClone(admitted.capture),
         policy = structuredClone(admitted.consentPolicy);

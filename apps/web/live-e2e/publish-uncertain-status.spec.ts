@@ -53,6 +53,9 @@ async function startSongStatusFixture(state: {
   jobErrorCode: string | null;
   publishedInFeed: boolean;
   resumePosts: number;
+  completed?: number;
+  failReads?: boolean;
+  failedReads?: number;
 }) {
   let origin = "";
   let masterUploaded = false;
@@ -150,6 +153,8 @@ async function startSongStatusFixture(state: {
     if (p === "/api/uploads" && m === "POST") {
       return json(res, 200, { submissionId: SUBMISSION_ID, postId: POST_ID, state: "reserved" });
     }
+    if (state.failReads && m === "GET" && (p === "/api/uploads" || p.endsWith("/stems")))
+      return json(res, 503, { error: "community_service_unavailable" });
     if (p === "/api/uploads" && m === "GET") {
       return json(res, 200, {
         uploads: [
@@ -186,6 +191,10 @@ async function startSongStatusFixture(state: {
       return json(res, 200, { resuming: true });
     }
     if (p.startsWith("/api/jobs/") && m === "GET") {
+      if (state.failReads) {
+        state.failedReads = (state.failedReads ?? 0) + 1;
+        return json(res, 503, { error: "community_service_unavailable" });
+      }
       return json(res, 200, {
         schema: "pirate.publication-job-view/1",
         jobId: JOB_ID,
@@ -194,6 +203,9 @@ async function startSongStatusFixture(state: {
         phase: state.jobPhase,
         resumable: state.jobPhase === "uncertain",
         errorCode: state.jobErrorCode,
+        ...(state.completed === undefined
+          ? {}
+          : { progress: { completed: state.completed, total: 6 } }),
       });
     }
     if (p.endsWith("/proof")) {
@@ -248,54 +260,154 @@ async function submitSong(page: import("@playwright/test").Page, origin: string)
   await page.locator("[data-posted-song]").waitFor({ timeout: 10000 });
 }
 
-test("uncertain catalog_pending and external_result_uncertain use neutral waiting copy and transition to published with zero manual resume", async ({
+const JARGON = /catalog|confirm|resume|check/i;
+
+test("a song reads as publishing from Post to View song, through server pauses, with no button to press", async ({
   page,
 }) => {
   const state = {
-    jobPhase: "uncertain",
-    jobErrorCode: "catalog_pending" as string | null,
+    jobPhase: "pin_audio",
+    jobErrorCode: null as string | null,
     publishedInFeed: false,
     resumePosts: 0,
+    completed: 1,
   };
   const srv = await startSongStatusFixture(state);
   try {
     await submitSong(page, srv.origin);
+    const posted = page.locator("[data-posted-song]");
+    const heading = posted.getByRole("heading", { name: "Publishing your song", exact: true });
+    const bar = posted.getByRole("progressbar", { name: "Song publishing" });
+    await expect(heading).toBeVisible();
+    await expect(bar).toHaveAttribute("aria-valuenow", "1");
+    await expect(bar).toHaveAttribute("aria-valuemax", "6");
 
-    // 1. catalog_pending in PostedSong: neutral waiting copy, single optional Check and resume
-    await expect(page.getByRole("heading", { name: "Waiting for confirmation" })).toBeVisible();
-    await expect(page.getByText("Catalog confirmation is still pending.")).toBeVisible();
-    await expect(page.getByText("Processing paused")).toHaveCount(0);
-    await expect(page.getByText("Nothing was duplicated")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Check and resume" })).toHaveCount(1);
+    // The server pauses at an unconfirmed step, then at the last one.
+    for (const [code, completed] of [
+      ["external_result_uncertain", 4],
+      ["catalog_pending", 5],
+    ] as const) {
+      state.jobPhase = "uncertain";
+      state.jobErrorCode = code;
+      state.completed = completed;
+      await expect(bar).toHaveAttribute("aria-valuenow", String(completed), { timeout: 6000 });
+      await expect(posted).toHaveAttribute("data-posted-song-status", "reconciling");
+      await expect(heading).toBeVisible();
+      await expect(posted).not.toContainText(JARGON);
+      // Close is the only control.
+      await expect(posted.getByRole("button")).toHaveCount(1);
+    }
 
-    // Close to feed -> PendingSongs shows neutral status and protects unresolved job from Dismiss
+    // The feed card says the same and cannot be dismissed while unresolved.
     await page.locator("[data-posted-song-close]").click();
     const card = page.locator("[data-pending-song]");
-    await expect(card).toContainText("Catalog confirmation is still pending.");
-    await expect(card.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
-
-    // 2. external_result_uncertain on feed and PostedSong
-    state.jobErrorCode = "external_result_uncertain";
-    await expect(card).toContainText("Waiting for publishing confirmation.", { timeout: 6000 });
+    await expect(card).toContainText("Publishing your song.");
+    await expect(card).not.toContainText(JARGON);
+    await expect(card.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "5");
     await expect(card.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
     await page.locator("[data-pending-song-open-status]").click();
-    await expect(page.getByText("A publishing step has not confirmed yet.")).toBeVisible();
-    await expect(page.getByText("Processing paused")).toHaveCount(0);
 
-    // 3. Later catalog_confirm catalog_pending -> automatic transition to published with ZERO manual /resume POSTs
-    state.jobErrorCode = "catalog_pending";
-    await expect(page.getByText("Catalog confirmation is still pending.")).toBeVisible({ timeout: 6000 });
+    // Published, but not in the feed yet: there is no song to view.
     state.jobPhase = "published";
     state.jobErrorCode = null;
+    state.completed = 6;
+    await expect(bar).toHaveAttribute("aria-valuenow", "6", { timeout: 6000 });
+    await expect(heading).toBeVisible();
+    await expect(posted.getByRole("link", { name: "View song" })).toHaveCount(0);
+    const another = page.getByRole("button", { name: "Post another song", exact: true });
+    await expect(another).toHaveCount(0);
     state.publishedInFeed = true;
-    await expect(page.getByRole("heading", { name: "Published" })).toBeVisible({ timeout: 6000 });
+    await expect(posted.getByRole("link", { name: "View song", exact: true })).toHaveAttribute(
+      "href",
+      `/#song-${POST_ID}`,
+      { timeout: 6000 },
+    );
+    await expect(another).toBeVisible();
     expect(state.resumePosts).toBe(0);
   } finally {
     await srv.close();
   }
 });
 
-test("optional Check and resume button invokes POST /resume once and returns to processing", async ({
+test("a published song the feed never shows stops blocking another post after a minute", async ({
+  page,
+}) => {
+  const state = {
+    jobPhase: "published",
+    jobErrorCode: null as string | null,
+    publishedInFeed: false,
+    resumePosts: 0,
+    completed: 6,
+  };
+  const srv = await startSongStatusFixture(state);
+  try {
+    await page.clock.install();
+    await submitSong(page, srv.origin);
+    const heading = page.getByRole("heading", { name: "Publishing your song", exact: true });
+    const another = page.getByRole("button", { name: "Post another song", exact: true });
+    await expect(heading).toBeVisible();
+    // Later reads of the same state must not start the minute again.
+    await page.clock.runFor(45_000);
+    await expect(heading).toBeVisible();
+    await expect(another).toHaveCount(0);
+    await page.clock.runFor(16_000);
+    await expect(another).toBeVisible();
+    await another.click();
+    await expect(page.locator("#song-track-title")).toBeEditable();
+  } finally {
+    await srv.close();
+  }
+});
+
+test("unanswered status reads say so and recover by themselves when the connection returns", async ({
+  page,
+}) => {
+  const state = {
+    jobPhase: "publication",
+    jobErrorCode: null as string | null,
+    publishedInFeed: false,
+    resumePosts: 0,
+    completed: 4,
+    failReads: false,
+    failedReads: 0,
+  };
+  const srv = await startSongStatusFixture(state);
+  const online = () => page.evaluate(() => window.dispatchEvent(new Event("online")));
+  try {
+    await submitSong(page, srv.origin);
+    const posted = page.locator("[data-posted-song]");
+    const heading = posted.getByRole("heading", { name: "Publishing your song", exact: true });
+    await expect(heading).toBeVisible();
+    state.failReads = true;
+    // Each return to online reads at once instead of waiting out the slower timer.
+    for (let reads = 1; reads <= 3; reads++) {
+      await expect
+        .poll(async () => {
+          await online();
+          return state.failedReads;
+        })
+        .toBeGreaterThanOrEqual(reads);
+    }
+    await expect(posted).toContainText("Can't reach the server. Still trying.");
+    await expect(heading).toBeVisible();
+    await expect(posted.getByRole("button")).toHaveCount(1);
+
+    // After three failures the next timed read is over twenty seconds away.
+    state.failReads = false;
+    state.jobPhase = "published";
+    state.publishedInFeed = true;
+    await online();
+    await expect(posted.getByRole("link", { name: "View song", exact: true })).toBeVisible({
+      timeout: 5000,
+    });
+    await expect(posted).not.toContainText("Can't reach the server");
+    expect(state.resumePosts).toBe(0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("reopening the page while its first status read fails still ends at View song", async ({
   page,
 }) => {
   const state = {
@@ -303,15 +415,28 @@ test("optional Check and resume button invokes POST /resume once and returns to 
     jobErrorCode: "external_result_uncertain" as string | null,
     publishedInFeed: false,
     resumePosts: 0,
+    completed: 4,
+    failReads: false,
+    failedReads: 0,
   };
   const srv = await startSongStatusFixture(state);
   try {
     await submitSong(page, srv.origin);
-    const resumeBtn = page.locator('[data-posted-song] button:has-text("Check and resume")');
-    await expect(resumeBtn).toHaveCount(1);
-    await resumeBtn.click();
-    await expect(page.getByRole("heading", { name: "Processing your song" })).toBeVisible({ timeout: 5000 });
-    expect(state.resumePosts).toBe(1);
+    state.failReads = true;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    const posted = page.locator("[data-posted-song]");
+    await expect(
+      posted.getByRole("heading", { name: "Publishing your song", exact: true }),
+    ).toBeVisible({ timeout: 10000 });
+    expect(state.failedReads).toBeGreaterThan(0);
+    state.failReads = false;
+    state.jobPhase = "published";
+    state.jobErrorCode = null;
+    state.publishedInFeed = true;
+    await expect(posted.getByRole("link", { name: "View song", exact: true })).toBeVisible({
+      timeout: 10000,
+    });
+    expect(state.resumePosts).toBe(0);
   } finally {
     await srv.close();
   }
@@ -335,7 +460,7 @@ for (const [name, code, reason] of [
     state.jobErrorCode = code;
     state.jobPhase = "failed";
     await expect(posted).toContainText(reason, { timeout: 6000 });
-    await expect(posted).not.toContainText(/recognition_|waiting for confirmation/i);
+    await expect(posted).not.toContainText(/recognition_|confirm|catalog/i);
     await expect(posted.getByRole("button", { name: /resume|retry|view song/i })).toHaveCount(0);
     await page.locator("[data-posted-song-close]").click();
     const card = page.locator("[data-pending-song]");

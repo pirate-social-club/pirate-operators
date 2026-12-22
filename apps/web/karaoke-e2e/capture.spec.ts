@@ -137,3 +137,48 @@ test("a dropped connection reconnects and capture resumes on a fresh anchor with
   // the song by at least the reconnect backoff.
   expect(Math.min(...after) - Math.max(...before)).toBeGreaterThan(200);
 });
+
+// A phone call or unplugged headphones pause the media element itself while the
+// AudioContext keeps running, so no context interruption is reported.
+for (const order of ["before the drop", "while reconnecting"] as const)
+  test(`on a phone, audio paused by the system ${order} can be resumed after the reconnect`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const status = () =>
+      page.evaluate(() => (globalThis as any).karaokeAcceptance.status());
+    await page.goto("/");
+    await page.getByRole("button", { name: "Start", exact: true }).click();
+    await expect
+      .poll(() => songMs(page), { timeout: 15000 })
+      .toBeGreaterThan(1500);
+    // Reconnecting can last under 300 ms, so it is observed inside the page.
+    await page.evaluate(async (pauseFirst) => {
+      const audio = document.querySelector("audio")!;
+      const acceptance = (globalThis as any).karaokeAcceptance;
+      if (pauseFirst) audio.pause();
+      acceptance.dropSocket();
+      while (acceptance.status() !== "reconnecting")
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      if (!pauseFirst) audio.pause();
+    }, order === "before the drop");
+    await expect.poll(status).toBe("active");
+    expect(await playing(page)).toBe(false);
+    const pausedAt = await songMs(page);
+    const before = (await operator(page)).simulator.streams.at(-1)!.chunks;
+    await page
+      .getByRole("button", { name: "Resume", exact: true })
+      .click({ timeout: 5000 });
+    // Playback continues from the pause and the microphone reaches the operator.
+    await expect.poll(() => songMs(page)).toBeGreaterThan(pausedAt + 500);
+    await expect(
+      page.getByRole("button", { name: "Resume", exact: true }),
+    ).toHaveCount(0);
+    await expect
+      .poll(async () => (await operator(page)).simulator.streams.at(-1)!.chunks)
+      .toBeGreaterThan(before);
+    expect((await operator(page)).attempt?.generation).toBe(2);
+    await expect(page.getByRole("region", { name: "Results" })).toBeVisible({
+      timeout: 20000,
+    });
+  });

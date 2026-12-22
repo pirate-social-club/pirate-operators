@@ -205,7 +205,7 @@ test("the answer command finds and answers the exact question without the event 
   // Events are dropped here, as after a lost terminal.
   const { ask } = operatorQuestions({ directory, signal: asking.signal, pollIntervalMs: 1, emit() {} });
   const controller = "0x" + "4".repeat(40);
-  const answered = ask("before-install", { expiresAt: nowSeconds() + 600, controller }, (a) => a.enrollmentStillArmed === true);
+  const answered = ask("before-install", { expiresAt: nowSeconds() + 600, controller }, (a) => a.enrollmentArmed === true);
   const first = await waitingFor(directory, "before-install-1");
   const printed = (await runAnswer([directory])).output;
   const { secondsLeft, ...shown } = JSON.parse(printed).pending;
@@ -220,11 +220,11 @@ test("the answer command finds and answers the exact question without the event 
 
   const second = await waitingFor(directory, "before-install-2");
   assert.equal(second.refused, "answer_refused");
-  const good = JSON.stringify({ enrollmentStillArmed: true });
+  const good = JSON.stringify({ enrollmentArmed: true });
   assert.deepEqual(await runAnswer([directory, second.request, second.checkpoint], good), ANSWERED);
   assert.deepEqual(await runAnswer([directory, second.request, second.checkpoint], good),
     { code: 2, output: '{"error":"already_answered"}\n' });
-  assert.deepEqual(await answered, { enrollmentStillArmed: true });
+  assert.deepEqual(await answered, { enrollmentArmed: true });
   assert.equal(await pendingQuestion(directory), null);
 });
 

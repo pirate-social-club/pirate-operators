@@ -115,6 +115,7 @@ async function publicationWaitFixture() {
       phase: string;
       errorCode: string | null;
       catalog?: { state: string; stage: string };
+      progress?: { completed: number; total: number };
       resumable: boolean;
     };
   }
@@ -176,6 +177,7 @@ test("driver.prepare publication_fee_exceeds_cap surfaces truthful errorCode via
     assert.equal(beforeView.phase, "publication");
     assert.equal(beforeView.errorCode, "catalog_pending");
     assert.equal(beforeView.catalog?.state, "pending");
+    assert.deepEqual(beforeView.progress, { completed: 4, total: 6 });
 
     // Attempt 1 under high fee: rethrows exact CommunityError, records error_code without parking.
     await assert.rejects(
@@ -237,7 +239,52 @@ test("driver.prepare publication_fee_exceeds_cap surfaces truthful errorCode via
     const publishedView = await f.ownerGetJobView();
     assert.equal(publishedView.phase, "published");
     assert.equal(publishedView.errorCode, null);
+    assert.deepEqual(publishedView.progress, { completed: 6, total: 6 });
     assert.equal(executeCalls, 2);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a job paused at an unconfirmed step keeps its progress, and a stopped job reports none", async () => {
+  const f = await publicationWaitFixture();
+  try {
+    const driver: PublicationDriver = {
+      async request(job, step) {
+        return { input: job.input_hash, step };
+      },
+      async prepare(op) {
+        return {
+          replay: {
+            kind: "provider_idempotency",
+            provider: "simulated-ledger/1",
+            key: op.operation_id,
+          },
+          payload: { signedBytes: `signed-${op.operation_id}` },
+        };
+      },
+      async execute() {
+        throw new Error("reply lost");
+      },
+      async reconcile() {
+        return { kind: "unknown" };
+      },
+      async validate() {},
+    };
+    assert.equal(
+      await Effect.runPromise(
+        publicationStep(f.db, "job", driver, { now: () => 10_000 }),
+      ),
+      "uncertain",
+    );
+    const paused = await f.ownerGetJobView();
+    assert.equal(paused.phase, "uncertain");
+    assert.deepEqual(paused.progress, { completed: 4, total: 6 });
+
+    await f.db
+      .prepare("UPDATE publication_jobs SET phase='failed' WHERE job_id='job'")
+      .run();
+    assert.equal((await f.ownerGetJobView()).progress, undefined);
   } finally {
     await f.dispose();
   }

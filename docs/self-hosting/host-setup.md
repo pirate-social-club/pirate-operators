@@ -120,7 +120,7 @@ Everything in it is public. Setup refuses a field that the server decides, and a
 | `managedInputsTrust` | `keyId` and `spki` of the service issuer |
 | `enrollment` | `notice` and `policy` of the registration service |
 | `deployment` | `freshness`, `ipfsGateways`, `managedOrigin`, `postingPeriod` and `posts` |
-| `signingKeyId`, `moderationSigner`, `recognition`, `controller` | The feed signing name, two public signers and the owner's address |
+| `signingKeyId`, `moderationSigner`, `recognition`, `controller` | The feed signing name, two public signers and the owner's address. The Wizard accepts no other wallet |
 | `publishingWindow` | `validFrom` and `expiresAt` in seconds |
 | `funding` | `publisherMinimumWei`, and `drawingMinimumWei` with a drawing sender |
 | `learning` | `contract`, `paymentToken` and `speechAdmission`. For Study or Karaoke |
@@ -219,7 +219,7 @@ Setup waits until the service has written its pairing code. It then prints `atte
 sudo cat "$OUTPUT"
 ```
 
-The file has the forwarding command, the address and the code. A code lasts 30 minutes. If nobody has used it by then, a service that renews codes adds a new one, so use the last line. A release without that feature leaves the old code there. In that case, stop the session as in step 9 and run setup again. After a first pairing, no new code is written.
+The file has the forwarding command, the address and the code. A code lasts 24 hours. If nobody has used it by then, a service that renews codes adds a new one, so use the last line. A release without that feature leaves the old code there. In that case, stop the session as in step 9 and run setup again. After a first pairing, no new code is written.
 
 If setup stops at `attended_wizard_starting`, or your connection closes, run the same command again. It finds the running service and does not start a second one. Errors of the service are in `journalctl -u pirate-web2-attended.service`. Continue with [the operator launch](wizard-operator-launch.md).
 
@@ -262,8 +262,10 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | --- | --- |
 | `setup_part_changed` | A file in `web2-host-setup` is missing or changed. Nothing ran. Extract the program and the folder again |
 | `setup_program_not_from_this_release` | The program or one of its parts is not the one in this shipment. Extract it again |
+| `disk_space_insufficient` | A filesystem is too small. `filesystems` gives the folders on it, the free and required space, and what is missing. The check runs before Docker, the account or any folder is made, and again when setup continues. Free or add space and run again |
 | `service_user_must_be_uid_1000` | Another account has ID 1000. Name it in `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Setup changes nothing there |
+| `unregistered_state_writer` | A running or stopped container, often from an earlier installation, can write to this community's storage. `containers` gives each name, ID and path. Find out what it belongs to. If it is no longer needed, stop and remove it, then run setup again. Setup removes none. The Wizard makes the same check before each approval |
 | `state_owner_mismatch` | Another installation owns the state folder. Nothing in it was changed. Do not continue this setup |
 | `state_owner_missing`, `state_owner_invalid` | Setup cannot prove that the state folder belongs to this installation, because `installation-owner.json` is missing or damaged. Nothing in it was changed. Find out which installation made the folder before you do anything else |
 | `host_setup_placeholder_in_...` | The services file still has a template marker, such as `<REPLACE...>` or `<UPPER_CASE>`. The code ends with the field in lower case, for example `managed_inputs_trust_key_id`. Fill it in |

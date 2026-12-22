@@ -633,7 +633,7 @@ if (args[0] === "container" && args[1] === "create") {
   let i = 2;
   for (; i < args.length; i++) {
     const a = args[i];
-    if (a === "--pull=never" || a === "--read-only" || a === "--cap-drop=ALL" || a === "--security-opt=no-new-privileges" || a === "--restart=no") continue;
+    if (a === "--pull=never" || a === "--read-only" || a === "--cap-drop=ALL" || a === "--security-opt=no-new-privileges" || a === "--restart=no" || a.startsWith("--log-driver=") || a.startsWith("--log-opt=")) continue;
     if (a === "--name") { name = args[++i]; continue; }
     if (a === "--hostname") { hostname = args[++i]; continue; }
     if (a === "--user") { user = args[++i]; continue; }

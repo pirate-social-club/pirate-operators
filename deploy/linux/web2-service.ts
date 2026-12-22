@@ -78,6 +78,7 @@ import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./c
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
 import {
+  ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS,
   openInstalledCommunityDanceRenderer,
   type CommunityPackageDanceRenderer,
 } from "./community-dance-renderer-bootstrap.ts";
@@ -293,6 +294,7 @@ export async function createWeb2BootstrapInstallation(
     }
   }
   const port: LinuxWeb2Installation = {
+    stateWriterConflicts: () => exclusive(() => binder.stateWriterConflicts()),
     checkRegisteredApproval: (selection, commitment) =>
       exclusive(async () => {
         insist(
@@ -777,6 +779,10 @@ export async function launchWeb2LocalInstallation(
         runtime.wizardDirectory,
         inputs.binding,
         inputs.communityDanceRenderer,
+        // systemd restarts the permanent unit, but not the attended one.
+        process.env.PIRATE_WEB2_ATTENDED === "1"
+          ? { attempts: ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS, signal }
+          : {},
       );
     }
     if (inputs.communityEnsMirror) {

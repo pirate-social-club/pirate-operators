@@ -6154,6 +6154,7 @@ test("append-only b427d02b->privateDance (0022+0023) upgrade via installed CLI, 
       },
       Mounts: [
         {
+          Type: "bind",
           Source: f.dirs.database,
           Destination: "/var/lib/pirate/database",
           RW: true,

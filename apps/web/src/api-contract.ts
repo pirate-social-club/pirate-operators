@@ -39,7 +39,7 @@ export interface CommunitySessionView {
   /** Only the designated host needs the paid setup controls. */
   livePaid?: true;
   /** Whether this account is the community controller on a community with
-   * private-v2 Dance configured. Display only: POST /api/dance/songs/:postId
+   * private-v2 Dance configured. Display only: POST /api/dance/songs/:postId/switch
    * enforces controller authority and runtime policy on every write. */
   danceBootstrap?: boolean;
 }
@@ -74,6 +74,13 @@ export interface CommunityCapabilities {
   publicVideoPublishing?: boolean;
   /** Present only when an admitted Dance runtime and its host context verify. */
   dance?: CommunityDanceCapability;
+  /** Songs that do not offer Dance. Every other published song does. */
+  danceSongs?: {
+    /** Switched off by the community controller. */
+    off: string[];
+    /** The song's audio cannot be used for Dance. */
+    unsupported: string[];
+  };
   rewards?: boolean;
   study?: boolean;
   /** Explicit private practice; login supplies no public publication grant. */
@@ -149,6 +156,8 @@ export interface CommunityJobView {
   postId: string;
   phase: string;
   catalog?: {state:"pending"|"complete";stage:string};
+  /** Finished steps of this job. Absent once it has stopped. */
+  progress?: { completed: number; total: number };
   errorCode: string | null;
   resumable: boolean;
 }

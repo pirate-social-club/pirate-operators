@@ -54,6 +54,7 @@ export type BlockedReason =
   | "transaction_reverted"
   | "funding_required"
   | "cant_continue"
+  | "registration_service_outdated"
   | "mode_mismatch"
   | "handoff_unverified"
   | "identity_mismatch"
@@ -317,6 +318,7 @@ export function checkHazardState(
   if (heading === "Setup session ended") return "session_ended";
   if (heading === "Lost connection to your server") return "connection_lost";
   if (heading === "Setup can’t continue") return "cant_continue";
+  if (heading === "The registration service needs an update") return "registration_service_outdated";
   if (stoppedAlert || heading === "Setup stopped") return "setup_stopped";
   if (view.phase === "unknown" || view.approvalExpired) return "cant_continue";
   if (view.installationReselectionAvailable === true) return "offline_upgrade_or_recovery";

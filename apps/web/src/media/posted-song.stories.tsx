@@ -11,7 +11,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "After-Post song status screens matching Paper Flows/Posts/Song launch (102F-0, 101Y-0, 101H-0) plus uncertain reconciliation, review, and post-reload recovery states.",
+          "After-Post song status screens matching Paper Flows/Posts/Song launch (102F-0, 101Y-0, 101H-0) plus paused, unreachable, review and post-reload states, which all read as publishing until the server says otherwise.",
       },
     },
   },
@@ -34,11 +34,7 @@ const baseItem = {
   originalError: null,
 } as const;
 
-function PostedSongScreen(props: {
-  item: SongSubmissionItem;
-  resuming?: boolean;
-  resumeError?: string | null;
-}) {
+function PostedSongScreen(props: { item: SongSubmissionItem }) {
   return (
     <main class="min-h-screen bg-background px-4 text-foreground md:py-8">
       <h1 class="sr-only">Song publication status</h1>
@@ -48,9 +44,6 @@ function PostedSongScreen(props: {
           onClose={fn()}
           onCheck={fn()}
           onRetry={fn()}
-          onResume={fn()}
-          resuming={props.resuming}
-          resumeError={props.resumeError}
           onDismiss={fn()}
         />
       </div>
@@ -67,6 +60,7 @@ export const Processing: Story = {
           status: "processing",
           submissionId: baseItem.submissionId,
           phase: "analysis",
+          progress: { completed: 1, total: 6 },
         },
       }}
     />
@@ -83,13 +77,14 @@ export const ProcessingSlow: Story = {
           status: "processing",
           submissionId: baseItem.submissionId,
           phase: "publish",
+          progress: { completed: 4, total: 6 },
         },
       }}
     />
   ),
 };
 
-export const UncertainResumable: Story = {
+export const PausedOnServer: Story = {
   render: () => (
     <PostedSongScreen
       item={{
@@ -99,13 +94,14 @@ export const UncertainResumable: Story = {
           submissionId: baseItem.submissionId,
           resumable: true,
           reasonCode: "catalog_pending",
+          progress: { completed: 5, total: 6 },
         },
       }}
     />
   ),
 };
 
-export const AfterReloadConfirming: Story = {
+export const PublishedNotInFeedYet: Story = {
   render: () => (
     <PostedSongScreen
       item={{
@@ -115,6 +111,7 @@ export const AfterReloadConfirming: Story = {
           submissionId: baseItem.submissionId,
           resumable: false,
           reasonCode: null,
+          progress: { completed: 6, total: 6 },
         },
       }}
     />

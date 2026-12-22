@@ -1,4 +1,10 @@
-import { createSignal, onCleanup, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  Show,
+} from "solid-js";
 import {
   CommunityPostComposer,
   type SongComposerPort,
@@ -132,7 +138,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                   error
                   headingLevel="h1"
                   tone="blocked"
-                  title="Can’t continue this release"
+                  title="Can’t continue posting"
                   description={runtime.fault()!}
                 />
               </div>
@@ -330,11 +336,6 @@ function CommunityHostView(
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: r.publish,
-    resume: (id) => {
-      void r.resume(id).catch(() => {});
-    },
-    resuming: () => r.busy(),
-    resumeError: () => r.error(),
     render: (events) => (
       <CommunitySongComposer
         {...composer}
@@ -378,19 +379,31 @@ function CommunityHostView(
     }
     if (current) props.onOpenChange(open);
   };
-  const showingPostedSong = () => {
-    const id = r.selectedId();
-    return Boolean(
-      id && r.items().some((item) => item.submissionId === id),
-    );
-  };
-  const showFallbackResume = () =>
-    !showingPostedSong() &&
-    r.record()?.job?.phase === "uncertain" &&
-    r.record()?.job?.resumable === true;
+  // The job can be published before the feed shows the song. The page still says
+  // it is publishing then, so another song is not offered for the first minute.
+  // The feed can also have dropped the song for good; that must not block posting.
+  const reconciling = () =>
+    r.items().find((item) => item.submissionId === r.selectedId())?.view
+      .status === "reconciling";
+  const [reconcileTimedOut, setReconcileTimedOut] = createSignal(false, {
+    ownedWrite: true,
+  });
+  const waitingForFeed = createMemo(
+    () => reconciling() && r.record()?.job?.phase === "published",
+  );
+  createEffect(
+    () => waitingForFeed(),
+    (waiting) => {
+      setReconcileTimedOut(false);
+      if (!waiting) return;
+      const timer = setTimeout(() => setReconcileTimedOut(true), 60_000);
+      return () => clearTimeout(timer);
+    },
+  );
   const showStartAnother = () =>
     Boolean(
-      r.record()?.job &&
+      (!reconciling() || reconcileTimedOut()) &&
+        r.record()?.job &&
         ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
         !r.record()?.pending &&
         capability().allowed,
@@ -464,31 +477,17 @@ function CommunityHostView(
           csrf={liveCsrf}
         />
       </Show>
-      <Show when={!liveOpen() && (showFallbackResume() || showStartAnother())}>
+      <Show when={!liveOpen() && showStartAnother()}>
         <div class="flex flex-wrap items-center justify-center gap-3 px-4 pb-6 pt-4">
-          <Show when={showFallbackResume()}>
-            <Button
-              disabled={r.busy()}
-              variant="outline"
-              onClick={() => {
-                const id = r.record()?.submissionId;
-                if (id) void r.resume(id).catch(() => {});
-              }}
-            >
-              Check and resume
-            </Button>
-          </Show>
-          <Show when={showStartAnother()}>
-            <Button
-              disabled={r.busy()}
-              variant="outline"
-              onClick={() => {
-                void r.closeSaved().catch(() => {});
-              }}
-            >
-              Start another release
-            </Button>
-          </Show>
+          <Button
+            disabled={r.busy()}
+            variant="outline"
+            onClick={() => {
+              void r.closeSaved().catch(() => {});
+            }}
+          >
+            Post another song
+          </Button>
         </div>
       </Show>
     </>

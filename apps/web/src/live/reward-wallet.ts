@@ -64,7 +64,7 @@ export async function connectRewardWallet(
     ? moss.connect({ address: hint })
     : moss.connect());
   if (account.network !== "testnet")
-    throw Error("Wrong wallet network. This payment uses MegaETH testnet.");
+    throw Error("Wrong wallet network. This payment uses the MegaETH test network.");
   if (account.address?.toLowerCase() !== expected.toLowerCase())
     throw new RewardWalletAccountError(expected);
   return moss;
@@ -75,7 +75,7 @@ export async function openRewardWallet(
   load: () => Promise<RewardMoss> = wallet,
 ) {
   if (view.chainId !== 6343)
-    throw Error("This wallet is available on testnet only.");
+    throw Error("This wallet is available on the test network only.");
   const moss = await connectRewardWallet(view.address, load);
   await moss.open();
 }

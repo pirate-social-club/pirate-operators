@@ -252,26 +252,34 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
         )!
         .click();
       await settle();
-      const resume = () =>
-        Array.from(root.querySelectorAll("button")).find(
-          (button) => button.textContent?.trim() === "Check and resume",
+      const manual = () =>
+        Array.from(root.querySelectorAll("button")).find((button) =>
+          /check|resume/i.test(button.textContent ?? ""),
         );
-      check(resume(), "existing native recovery action missing");
-      // Opening the status checks the job first, and holds the button meanwhile.
-      await until(() => resume()?.disabled === false);
-      resume()!.click();
-      await until(() => f.calls.some((call) => call.path.endsWith("/resume")));
+      check(
+        root.querySelector('[data-posted-song-status="reconciling"]') &&
+          root.textContent?.includes("Publishing your song"),
+        "paused job is not shown as publishing",
+      );
+      check(!manual(), "paused job asks the author to check it");
       f.failReads(true);
       app.route("home");
       await until(() => app.scope().items()[0]?.slow === true);
       await settle();
-      const checks = f.calls.length,
-        checkNow = Array.from(root.querySelectorAll("button")).find(
-          (button) => button.textContent?.trim() === "Check now",
-        );
-      check(checkNow, "source Check now missing");
-      checkNow.click();
-      await until(() => f.calls.length > checks);
+      check(!manual(), "unanswered reads ask the author to check");
+      f.failReads(false);
+      f.phase("admission");
+      await until(() => {
+        const item = app.scope().items()[0];
+        return item?.slow === false && item.view.status === "processing";
+      });
+      check(
+        f.calls.filter((call) => call.method !== "GET").length === writes,
+        "automatic recovery sent a command",
+      );
+      f.failReads(true);
+      await until(() => app.scope().items()[0]?.slow === true);
+      await settle();
       const stop = Array.from(root.querySelectorAll("button")).find(
         (button) => button.textContent?.trim() === "Stop watching here",
       );
@@ -286,7 +294,7 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
       app.route("publish");
       await until(() => app.scope().count() === 1);
       results.push(
-        "source check/retry guard/status/stop-watching; native uncertain resume keeps same job; unknown dismissal retains draft",
+        "source retry guard/status/stop-watching; paused job and unanswered reads recover by reads alone; unknown dismissal retains draft",
       );
     } finally {
       app.dispose();

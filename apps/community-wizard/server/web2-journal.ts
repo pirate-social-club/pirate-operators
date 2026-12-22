@@ -96,6 +96,32 @@ export interface Journal {
   observation: LinuxWeb2Observation | null;
   installationReselection: LinuxWeb2Reselection | null;
 }
+/** What choosing a wallet saves before its owner signs anything. */
+const UNSIGNED_SELECTION: ReadonlySet<string> = new Set([
+  "schema",
+  "revision",
+  "policyHash",
+  "phase",
+  "rejectedAuthorizations",
+  "identity",
+  "request",
+  "plan",
+  "deployment",
+  "prepared",
+] satisfies Array<keyof Journal>);
+/** The owner can choose another wallet only while nothing else is saved. A
+ * field that is not listed above refuses, including one added later. A reserved
+ * name refuses too: the reservation outside this server names the wallet. */
+export function selectionClearable(journal: Journal): boolean {
+  return (
+    journal.request !== null &&
+    journal.phase === "prepared" &&
+    journal.rejectedAuthorizations.length === 0 &&
+    Object.entries(journal).every(
+      ([field, value]) => UNSIGNED_SELECTION.has(field) || value === null,
+    )
+  );
+}
 const MAX = 1_048_576;
 export const web2Wire = <T>(v: T): T =>
   JSON.parse(

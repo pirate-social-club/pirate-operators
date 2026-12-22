@@ -178,6 +178,9 @@ async function registeredFixture(t: TestContext) {
   let view: View = await f.send("dns-select", { name: f.communityName, hostname: f.communityHostname });
   let heading = "Connect your domain";
   let armed = false;
+  // As in a real run, the service has no registrar key until the hold is answered.
+  f.closeRegistrar();
+  const waits = () => heading === "Install on this server" && view.registrationService === "closed";
   const options = { origin, sound: false, promptTimeoutMs: 10_000, stepTimeoutMs: 10_000, pollIntervalMs: 2,
     notify: async () => true, emit(event: DriverEvent) {
       events.push(event);
@@ -196,6 +199,8 @@ async function registeredFixture(t: TestContext) {
       if (step === "enrollment") {
         assert.equal(f.redeemDeliveries(), 0);
         assert.equal(f.applies(), 0);
+        assert(waits(), "the page waits for arming");
+        f.openRegistrar();
         write(dir, step, { checkpoint, report: report(view, "armed") });
         armed = true;
       }
@@ -206,8 +211,11 @@ async function registeredFixture(t: TestContext) {
       }
     } };
   const browser: DriverBrowserSession = {
-    ...base, currentHeading: async () => heading,
-    readState: async () => ({ ok: true, snapshot: { csrf: "private-csrf", view } }),
+    ...base, currentHeading: async () => waits() ? "Waiting for registration to open" : heading,
+    readState: async () => {
+      if (view.registrationService) view = await f.state();
+      return { ok: true, snapshot: { csrf: "private-csrf", view } };
+    },
     async clickButtonAndWaitAction(label, action) {
       assert.equal(label, "Check");
       assert.equal(action, "dns-check");
@@ -232,7 +240,7 @@ async function registeredFixture(t: TestContext) {
         heading = "Install on this server";
       } else {
         assert.equal(heading, "Install on this server");
-        assert(armed);
+        assert(armed && !waits());
         const { planId, planDigest } = view.installPlan;
         await f.send("install", { planId, planDigest, approved: true,
           installationSignature: await f.sign(view.installationChallenge) });

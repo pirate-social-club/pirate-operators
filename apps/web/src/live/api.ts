@@ -198,9 +198,9 @@ const messages: Record<string, string> = {
     "The operator configuration changed. Your saved release needs operator review.",
 };
 
-const danceBootstrapMessages: Record<string, string> = {
+const danceSwitchMessages: Record<string, string> = {
   dance_song_selection_forbidden:
-    "Only the community controller can enable Dance for this song.",
+    "Only the community controller can change Dance for this song.",
   dance_selection_binding_changed:
     "Dance selection changed for this song. Reload and try again.",
   dance_private_session_changed:
@@ -208,7 +208,7 @@ const danceBootstrapMessages: Record<string, string> = {
   dance_private_configuration_changed:
     "The community configuration changed. Reload and try again.",
   dance_song_not_found:
-    "This published song could not be found for Dance setup.",
+    "This published song could not be found.",
   dance_song_audio_changed:
     "This song's audio changed. Reload and try again.",
   dance_song_audio_unsupported:
@@ -220,33 +220,32 @@ const danceBootstrapMessages: Record<string, string> = {
   session_required: "Sign in to continue.",
 };
 
-export interface DanceSongSelectionView {
-  version: "pirate.dance-song-selection/1";
+export interface DanceSongSwitchView {
+  version: "pirate.dance-song-switch/1";
   communityId: string;
   postId: string;
-  songKey: string;
-  contextRevision: number;
-  selectionRevision: number;
+  enabled: boolean;
 }
 
-export async function enableDanceForSong(
+export async function switchDanceForSong(
   postId: string,
+  enabled: boolean,
   csrf: string,
-): Promise<DanceSongSelectionView> {
+): Promise<DanceSongSwitchView> {
   if (!/^0x[0-9a-f]{64}$/.test(postId))
     throw new CommunityRequestError(
       "Invalid song identifier.",
       400,
       "invalid_post_id",
     );
-  const response = await fetch(`/api/dance/songs/${postId}`, {
+  const response = await fetch(`/api/dance/songs/${postId}/switch`, {
     method: "POST",
     credentials: "same-origin",
     headers: {
       "content-type": "application/json",
       "x-csrf-token": csrf,
     },
-    body: "{}",
+    body: JSON.stringify({ enabled }),
   });
   if (response.status === 401)
     throw new CommunityRequestError(
@@ -256,30 +255,29 @@ export async function enableDanceForSong(
     );
   const value = (await response
     .json()
-    .catch(() => ({}))) as Partial<DanceSongSelectionView> & {
-    error?: string;
-  };
+    .catch(() => ({}))) as Partial<DanceSongSwitchView> & { error?: string };
   if (!response.ok) {
     const code = typeof value.error === "string" ? value.error : undefined;
     throw new CommunityRequestError(
-      (code ? danceBootstrapMessages[code] : undefined) ??
+      (code ? danceSwitchMessages[code] : undefined) ??
         (response.status === 403
-          ? "Only the community controller can enable Dance for this song."
-          : "Could not enable Dance for this song. Please try again."),
+          ? "Only the community controller can change Dance for this song."
+          : "Could not change Dance for this song. Please try again."),
       response.status,
       code,
     );
   }
   if (
-    value.version !== "pirate.dance-song-selection/1" ||
-    value.postId !== postId
+    value.version !== "pirate.dance-song-switch/1" ||
+    value.postId !== postId ||
+    value.enabled !== enabled
   )
     throw new CommunityRequestError(
-      "Could not confirm Dance setup for this song. Please try again.",
+      "Could not confirm the change. Please try again.",
       502,
       "invalid_response",
     );
-  return value as DanceSongSelectionView;
+  return value as DanceSongSwitchView;
 }
 
 /** Required same-origin server projection. Absence is unavailable, never ready.

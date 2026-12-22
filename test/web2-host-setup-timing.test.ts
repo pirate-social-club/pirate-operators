@@ -39,6 +39,7 @@ def work(name, value):
 found = {"secret": secret, "path": str(base)}
 values = {"verify": {"release": str(base / "release"), "plans": str(base / "state/plans")}, "identities": {"identities": {"communityId": "c"}}}
 class Invented(m.Setup):
+    def space(self): pass  # The invented shipment has no sizes.
     def compose(self): return found
     def owned(self, adopt): pass  # The invented folder step makes no state folder.
     def recognition(self): pass

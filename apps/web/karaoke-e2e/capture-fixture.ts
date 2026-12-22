@@ -22,5 +22,5 @@ const take: SimulatedStream = {
   ],
 };
 /** One provider stream per take; a learner reconnect keeps its take's stream. */
-export const captureStreams: SimulatedStream[] = [take, take, take];
+export const captureStreams: SimulatedStream[] = [take, take, take, take];
 export const capturedWords = take.words;

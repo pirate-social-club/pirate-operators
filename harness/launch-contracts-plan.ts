@@ -182,7 +182,9 @@ export const readTerms = (path: string, sha256: string, step: LaunchStep) => rev
     "launch_contract_rpc_refused",
   );
   integer(value.maxSafeAgeSeconds, 1, 900);
-  integer(value.approvalWindowSeconds, 60, 900);
+  // How long the review of these terms holds. The nonce, balances and safe
+  // block are still read again before the step is sent.
+  integer(value.approvalWindowSeconds, 60, 2_592_000);
   insist(
     amount(value.gas) > 0n && amount(value.maxFeePerGasWei) > 0n && amount(value.dataFeeReserveWei) > 0n &&
       amount(value.maxPriorityFeePerGasWei) <= amount(value.maxFeePerGasWei),

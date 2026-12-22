@@ -3,7 +3,7 @@
 export type DriverScope = false | "setup" | "dns" | "install" | "publish" | "activate";
 
 const effects = {
-  setup: ["identity-save", "dns-select", "storage-save", "speech-save", "prepare", "authorize", "installation-prepare"],
+  setup: ["identity-save", "dns-select", "storage-save", "speech-save", "prepare", "authorize", "approval-renew", "installation-prepare"],
   dns: [],
   install: ["install"],
   publish: ["publishing-authorize", "publishing-attach"],

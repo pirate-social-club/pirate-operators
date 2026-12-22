@@ -80,6 +80,19 @@ A prepared payment that was never opened does not block the upgrade. Cancel it
 afterwards with “Cancel prepared payment” and prepare it again. PayOnce payments
 never block. After a refusal that follows the stop, run `--action rollback`.
 
+### Upgrading the Wizard and the enrollment service
+
+Upgrade the enrollment Worker first, then the Wizard. The Wizard asks the Worker's
+`/readiness` before it offers approval 2. On a Worker without it, the page shows
+“The registration service needs an update”, the Wizard logs
+`hosted_readiness_unsupported`, and nothing is sent. Setup goes on by itself once
+the Worker is upgraded.
+
+The Worker's other replies are unchanged, so a Wizard without this check keeps
+working on the new Worker, also with a registration in progress. It offers
+approval 2 without checking that registration is open. For a Wizard from before
+`a2307612`, see [the exception](../../docs/self-hosting/enrollment-origin-cli.md).
+
 ### Scheduler recovery
 
 An [approved change from 300 to 60 seconds](README-web2-upgrade-prepare.md#shortening-the-installed-scheduler-interval)
@@ -162,7 +175,7 @@ When `available` is false, the counts are unknown. The reasons `service_configur
 
 This covers a successor installed through the Wizard's reselection, with private practice in its signed policy, and upgraded to the next generation in place.
 
-The control service owns `community-dance-renderer.sock` and must be stopped first, but the launcher will not start a Dance generation without a healthy renderer. So the upgrade, rollback and restore commands open the same renderer themselves, from the runtime profile that `serviceConfigurationFile` names, before they stop anything, and close it when they return. They refuse with `web2_upgrade_dance_renderer_required` if they cannot. A command that was killed leaves its renderer behind. Run `upgrade`, `rollback`, `restore-backup` or `abort-restore-pre-swap` again with the same configuration file, and once it holds the control lease it ends every renderer started for this installation's socket before going further, even when the upgrade had already completed. It ends none if a policy names a different socket from the one the installed control service uses. `status` only reads, and leaves renderers running. The control service also ends them, just before it opens its own. Start the control service as soon as the command returns: until then the application serves everything except Dance scoring.
+The control service owns `community-dance-renderer.sock` and must be stopped first, but the launcher will not start a Dance generation without a healthy renderer. So the upgrade, rollback and restore commands open the same renderer themselves, from the runtime profile that `serviceConfigurationFile` names, before they stop anything, and close it when they return. They try a slow renderer start up to five times, then refuse with `community_dance_renderer_start_attempts_exhausted` and the last limit it missed. If a renderer opens but is not healthy, they refuse with `web2_upgrade_dance_renderer_required`. A command that was killed leaves its renderer behind. Run `upgrade`, `rollback`, `restore-backup` or `abort-restore-pre-swap` again with the same configuration file, and once it holds the control lease it ends every renderer started for this installation's socket before going further, even when the upgrade had already completed. It ends none if a policy names a different socket from the one the installed control service uses. `status` only reads, and leaves renderers running. The control service also ends them, just before it opens its own. Start the control service as soon as the command returns: until then the application serves everything except Dance scoring.
 
 A renderer is recognised by the configuration file it was started with. If a running renderer's file is missing, unreadable or malformed, and that renderer may be this installation's, the command and the control service both refuse with `community_dance_renderer_ownership_uncertain` and end nothing. Find it with `pgrep -af community-dance-renderer-main.ts`, stop it by hand once you know whose it is, and retry.
 
@@ -240,6 +253,10 @@ Nothing automatically prunes backup or preserved-successor archives. Every upgra
 3. One temporary `.trial-restore-*` copy during `backing_up` verification (removed immediately upon completion; stale `.staging-*` and `.trial-restore-*` directories from an interrupted `backing_up` run are automatically cleaned on retry or rollback).
 4. One preserved successor snapshot under `<maintenance>/restore-preserved/<restoreId>/` if `--action restore-backup` is ever executed (roughly the size of post-upgrade `stateRoots.database`).
 
+Before an upgrade writes its journal or stops anything, it prints the free and required space of each filesystem on standard error: the state, database, maintenance, plan, release and Docker folders. Folders on one filesystem are counted together. It asks for twice the size of `stateRoots.database` for the backup and its trial restore, the same size once more for the migration, and 2 GiB to spare on every filesystem. If one is short, it refuses with `web2_upgrade_disk_space_insufficient` and the running generation is not touched. A retry after the stop is never refused for space. The successor's release and image are installed before this command, so leave room for them separately.
+
+Each container that the controller creates keeps at most three log files of 50 MB. A container from an earlier release keeps its old setting until an upgrade replaces it.
+
 After a completed upgrade has soaked and been verified, the operator may archive and prune superseded backup directories under `<maintenance>/backups/` and `<maintenance>/restore-preserved/` manually once no recovery record references them.
 
 ## Owner approval page
@@ -255,7 +272,7 @@ The configuration has mode `0600` and the schema `pirate.web2-upgrade-approval-p
 
 Both actions first prepare the upgrade again in a temporary folder inside `directory` and refuse if the plan, request or review differs. This reads both build archives in full, so keep them on the server until the upgrade has started. The temporary folder is removed afterwards, also after a refusal. Only a killed process can leave a `check-*` folder behind. It holds no secret and can be deleted. `directory` must be separate from every folder of the installation.
 
-The forwarding command, the address and the pairing code are in `owner-access.txt` in that directory, and never in the output. An unused code is replaced after 30 minutes.
+The forwarding command, the address and the pairing code are in `owner-access.txt` in that directory, and never in the output. An unused code is replaced after 24 hours, or 30 minutes after ten wrong tries.
 
 The command exits 0 when the approval is saved, 2 when it was closed first and 1 when it refused. Then `--action verify` with the same configuration checks the saved approval against the installed records, the release approver's signature and deadline, and the chain. Its output field `commitment` is the record for `controllerApprovalFile`.
 
