@@ -29,7 +29,6 @@ import {
 } from "./telegram-speech.ts";
 import { TelegramSqlJournal } from "./telegram-store.ts";
 import { TelegramStudyService } from "./telegram-study.ts";
-import { keepTelegramChats, laterToken } from "./telegram-token-change.ts";
 import { TelegramTrialLessons } from "./telegram-trial.ts";
 
 function unavailable<T>(name: string): T {
@@ -86,13 +85,7 @@ export function telegramSignupFreeCommunity(options: {
     },
   };
   const grants = new TelegramGrants(journal, accounts, now);
-  const registration = journal.transaction(() => {
-    const configured = grants.configure(options.registration);
-    const previous = existingCommunities[0]?.value;
-    if (previous && laterToken(configured, previous))
-      keepTelegramChats(journal, configured, now());
-    return configured;
-  });
+  const registration = grants.configure(options.registration);
   const linking = new TelegramLinking(
     grants,
     unavailable<TelegramBrokerPort>("telegram_account_linking_unavailable"),

@@ -4,7 +4,6 @@ import { operatorEnvironment } from "../apps/community-wizard/server/operator.ts
 import { bytes32, canonical, exact, hashText, insist, object, text } from "../packages/community/common.ts";
 import { parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
 import { infisicalTarget, type InfisicalTarget } from "../packages/community/infisical-target.ts";
-import { alchemyRuntimeBindings } from "./alchemy-runtime-bindings.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
 import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
 import { changeRegistrar, checkStoredService, EMPTIED, managedCustody, registrarBinding, untilBinding } from "./enrollment-origin-alchemy.ts";
@@ -52,7 +51,13 @@ export function enrollmentBindingState(value: unknown, scope: {
     (db.id ?? db.database_id) === databaseId && (!("database_id" in db) || db.database_id === databaseId) &&
     (!armed || map.get(registrarBinding)?.type === "secret_text") && (!until || armed && map.get(untilBinding)?.type === "plain_text" &&
       /^[1-9][0-9]{9}(?![\s\S])/.test(String(map.get(untilBinding)!.text))), "worker_authority_changed");
-  for (const [name, expected] of Object.entries(alchemyRuntimeBindings(accountId, prefix))) {
+  for (const [name, expected] of Object.entries({
+    ALCHEMY_CLOUDFLARE_ACCOUNT_ID: accountId,
+    ALCHEMY_PHASE: "runtime",
+    ALCHEMY_STACK_NAME: prefix,
+    ALCHEMY_STAGE: "managed",
+    ALCHEMY_WORKER_NAME: prefix,
+  })) {
     const row = map.get(name);
     insist(row?.type === "plain_text" && row.text === expected, "worker_authority_changed");
   }

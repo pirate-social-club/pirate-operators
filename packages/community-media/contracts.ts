@@ -159,8 +159,6 @@ export interface MediaRecord extends MediaBinding {
   uploadExpiresAt: number;
   expiresAt: number;
   attempts: number;
-  /** Tries given back because the host stopped in the middle of them. */
-  interruptions?: number;
   claim?: string;
   leaseUntil?: number;
   sourceKey?: string;
@@ -223,11 +221,8 @@ export const PUBLIC_POSTING_UNDECIDED: MediaCapability = Object.freeze({
   reason: "owner_decision_pending",
 });
 export interface MediaQuota {
-  /** Unfinished videos, of one member and of the community. */
   perAccount: number;
   perCommunity: number;
-  /** Videos one member may post in 24 hours. */
-  perAccountDaily?: number;
   bytesPerCommunity: number;
 }
 export interface MediaStatus {

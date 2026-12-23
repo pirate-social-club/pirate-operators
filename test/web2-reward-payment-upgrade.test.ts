@@ -39,7 +39,7 @@ async function application(t: TestContext, rewardsTable = true) {
   assert(table);
   if (rewardsTable) db.exec(table[0]);
   const policy = (change: object = { privatePractice: { rewards: {} } }, database: string | undefined = root) =>
-    ({ target: { maintenanceDirectory: dir }, graph: { stateRoots: { database } }, ...change }) as unknown as Policy;
+    ({ graph: { stateRoots: { database } }, ...change }) as unknown as Policy;
   return {
     db, root, file, policy,
     check: (selected = policy()) => requireNoOldRewardPayment(selected),
@@ -114,7 +114,7 @@ test("community-upgrade asks the same question of the installed site", async t =
   await mkdir(join(folder, "service-secrets"), { recursive: true, mode: 0o700 });
   await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/release" }) }), { mode: 0o600 });
   await writeFile(join(folder, "service-secrets/backend.json"), JSON.stringify({ bindingPolicy: signed({
-    target: { maintenanceDirectory: folder }, graph: { releaseRoot: "/srv/release", stateRoots: { database: f.root } }, privatePractice: { rewards: {} },
+    graph: { releaseRoot: "/srv/release", stateRoots: { database: f.root } }, privatePractice: { rewards: {} },
   }) }), { mode: 0o600 });
   const ask = async () => {
     const going = promisify(execFile)(process.execPath, ["deploy/linux/web2-upgrade-host-facts.ts", "reward-payments"]);

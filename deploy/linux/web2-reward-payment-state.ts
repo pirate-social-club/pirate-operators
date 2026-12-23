@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { isPayOnceId } from "../../packages/rewards/pay-once.ts";
 import { listSqliteFiles } from "./web2-host-inspect.ts";
-import { paidLiveSnapshot, unreadableReason } from "./web2-live-paid-release.ts";
+import { paidLiveSnapshot } from "./web2-live-paid-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const UNAVAILABLE = "web2_upgrade_reward_payment_state_unavailable";
@@ -26,7 +26,7 @@ function oldPaymentInFlight(db: DatabaseSync): boolean | undefined {
 }
 
 export async function requireNoOldRewardPayment(
-  policy: Pick<Web2RuntimeBindingPolicy, "graph" | "target" | "privatePractice" | "privatePracticeTemplate">,
+  policy: Pick<Web2RuntimeBindingPolicy, "graph" | "privatePractice" | "privatePracticeTemplate">,
 ): Promise<void> {
   if (!policy.privatePractice?.rewards && !policy.privatePracticeTemplate?.rewards) return;
   const { database } = policy.graph.stateRoots;
@@ -34,14 +34,14 @@ export async function requireNoOldRewardPayment(
   try {
     assert(database, UNAVAILABLE);
     for (const path of await listSqliteFiles(database, "reward_payments", "database")) {
-      const open = await paidLiveSnapshot(path, "database", policy.target.maintenanceDirectory, oldPaymentInFlight);
+      const open = await paidLiveSnapshot(path, "database", oldPaymentInFlight);
       if (open !== undefined) found.push(open);
     }
     // The backup needs exactly one application database too.
     assert(found.length === 1, UNAVAILABLE);
-  } catch (error) {
+  } catch {
     // Database errors can quote stored values. Never repeat them.
-    throw new Error(UNAVAILABLE, { cause: unreadableReason(error) });
+    throw new Error(UNAVAILABLE);
   }
   if (found[0]) throw new Error(IN_FLIGHT);
 }

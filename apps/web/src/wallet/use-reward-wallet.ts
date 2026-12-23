@@ -158,7 +158,6 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     busySerial = 0,
     reloadingAccount = false,
     stopped = false,
-    readAgain = false,
     readRequest: AbortController | undefined,
     codeRequest: AbortController | undefined,
     pendingPopup: Window | null = null,
@@ -269,7 +268,11 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setVerifyingCreditId(null);
     setVerifierOpened(false);
     setQr("");
-    // Stay on the sheet. Only its button asks the server for another code.
+    if (deviceRunsVerifierApp()) {
+      setLocalizedNotice("verificationExpired");
+      return;
+    }
+    // Stay on the sheet. Only its New code button asks the server for another.
     setLocalizedNotice("codeExpired");
     setPromptCreditId(creditId);
   }
@@ -278,7 +281,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     clearClaimVerificationUi();
     setLocalizedNotice("openingRecovery");
   }
-  async function refreshWallet(current = active, keepNotice = false) {
+  async function refreshWallet(current = active) {
     if (!current()) return;
     const serial = ++refreshSerial;
     const belongs = () => active() && current() && serial === refreshSerial;
@@ -350,17 +353,12 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setView(wallet);
     setCredits(rows);
     setLoadState("ready");
-    // A read that nobody asked for leaves the words of a claim alone.
-    if (!keepNotice || refreshFailed()) clearNotice();
     setRefreshFailed(false);
+    clearNotice();
   }
   async function refresh() {
     const serial = verificationSerial;
     await refreshWallet(() => currentVerification(serial));
-  }
-  async function readBalance() {
-    const serial = verificationSerial;
-    await refreshWallet(() => currentVerification(serial), true);
   }
   async function perform(action: () => Promise<void>, current = active) {
     if (!current()) return;
@@ -376,29 +374,18 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         const next = walletActionNotice(
           error,
           // Only balances still on screen can be out of date.
-          (action === refresh || action === readBalance) && view() !== null,
+          action === refresh && view() !== null,
           locale,
         );
         setNotice(next.text, next.localized);
       }
     } finally {
-      if (ownsBusy()) {
-        setBusy(false);
-        if (readAgain) {
-          readAgain = false;
-          void Promise.resolve().then(() => run(readBalance));
-        }
-      }
+      if (ownsBusy()) setBusy(false);
     }
   }
   async function run(action: () => Promise<void>) {
     if (busy() || !active()) return;
     await perform(action);
-  }
-  /** A read that is under way may have begun before what this one is for. */
-  function refreshAfterSend() {
-    if (busy()) readAgain = true;
-    else void run(readBalance);
   }
   function creditFromUrl() {
     if (!active()) return null;
@@ -427,6 +414,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       }
       if (
         currentVerification(serial) &&
+        !deviceRunsVerifierApp() &&
         isExpiredCodeError(error)
       ) {
         handleExpiredCode(creditId);
@@ -586,6 +574,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
           } catch (error) {
             if (
               currentVerification(serial) &&
+              !deviceRunsVerifierApp() &&
               isExpiredCodeError(error)
             ) {
               handleExpiredCode(creditId);
@@ -613,7 +602,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
             handleOpeningIntentRecovery(serial);
             return;
           }
-          if (next.state === "expired") {
+          if (next.state === "expired" && !deviceRunsVerifierApp()) {
             handleExpiredCode(creditId);
             return;
           }
@@ -801,7 +790,6 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     refreshFailed: () => active() && refreshFailed(),
     summary: () => (active() ? summary() : null),
     refresh,
-    refreshAfterSend,
     run,
     claim,
     verify,

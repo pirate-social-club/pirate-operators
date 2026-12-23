@@ -102,7 +102,7 @@ export interface LiveBroadcastPorts {
   readonly resume?: (active: ActiveLiveHost) => Promise<LiveBroadcastView>;
   readonly goLive: (id: string) => Promise<LiveGoLiveResponse>;
   readonly readBroadcast: (id: string) => Promise<LiveBroadcastView>;
-  readonly heartbeat?: (id: string, failed: boolean, micOff?: boolean) => Promise<void>;
+  readonly heartbeat?: (id: string, failed: boolean) => Promise<void>;
   readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
   readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   /** No camera access for an invitation check. Use the actual tracks at start. */
@@ -280,7 +280,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (stopped || pending || !heartbeat) return;
       pending = true;
       try {
-        await heartbeat(id, false, !micOn());
+        await heartbeat(id, false);
         if (!stopped) setReconnecting(false);
       } catch (error) {
         // A heartbeat can see our committed End before its HTTP reply arrives.

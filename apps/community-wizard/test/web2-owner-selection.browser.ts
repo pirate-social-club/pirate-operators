@@ -516,6 +516,43 @@ for (const outcome of ["preparation fails", "preparation is saved", "reply is lo
   });
 }
 
+test("a publishing step that never gets further is asked for six times, then stops with Try again", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ publishing: true, signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+  try {
+    const { heading, initiateWindow } = await driveToPublishApproval(page, context, f);
+    // The server answers with its state, without having done anything.
+    let asked = 0, stuck = true;
+    await page.route(/\/api\/web2\/publishing-(attach|reconcile)$/, async (route) => {
+      asked++;
+      if (!stuck) return route.continue();
+      await route.fulfill({ response: await context.request.get(f.origin + "/api/web2/state") });
+    });
+    await initiateWindow("Approve");
+    await expect.poll(() => asked, { timeout: 15_000 }).toBeGreaterThan(1);
+    await expect(heading("Setup stopped")).toHaveCount(0);
+    await expect(heading("Setup stopped")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("This step didn’t finish.").first()).toBeVisible();
+    expect(asked).toBe(6);
+    // It stays stopped until the owner asks.
+    await page.waitForTimeout(4_000);
+    expect(asked).toBe(6);
+    expect((await f.state()).publishing?.attached).toBe(false);
+
+    stuck = false;
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect.poll(async () => (await f.state()).publishing?.live, { timeout: 20_000 }).toBe(true);
+    await expect(heading("Setup stopped")).toHaveCount(0);
+    expect(asked).toBeGreaterThan(6);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
 test("Approval 4 says under Details who decides dance results, and until when", async ({ page, context }) => {
   test.setTimeout(180_000);
   const previous = process.cwd();
@@ -665,6 +702,14 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
     await page.clock.runFor(63_000);
     await expect(row).toContainText("Add funds. 3 songs are waiting.");
+    // Fees above the site's limit: songs are named only when one waits.
+    wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 1 } };
+    await page.clock.runFor(63_000);
+    await expect(row).toContainText("Network fees are too high. Songs are waiting.");
+    wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 0 } };
+    await page.clock.runFor(63_000);
+    await expect(row).toContainText("Network fees are too high.");
+    await expect(row).not.toContainText("waiting");
     wallet = { ...postingWallet, balance: { posts: 25_252, low: false } };
     await page.clock.runFor(63_000);
     await expect(row).toContainText("Enough for about 25,000 posts");

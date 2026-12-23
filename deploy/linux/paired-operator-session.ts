@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createInterface } from "node:readline";
+import { hash } from "./backend-state.ts";
 
 export const PAIRING_CODE_TTL_MS = 24 * 60 * 60_000;
 export const OPERATOR_SESSION_TTL_MS = 30 * 86_400_000;
@@ -30,22 +31,17 @@ export interface ReissuedPairingCode {
 /** "finished" is permanent: setup closed, or a browser has paired once. */
 export type PairingRenewalState = "waiting" | "due" | "finished";
 
-const sha256 = (data: Uint8Array) => createHash("sha256").update(data).digest();
-
 export function createPairedOperatorSession(
   initialSecret: Uint8Array,
   clock: PairedOperatorClock = defaultPairedOperatorClock,
 ) {
-  assert(initialSecret.length === 32, "pairing_secret_length_invalid");
-  // SHA-256 of the code. The code itself is never kept here.
-  let pairing: Buffer | null = sha256(initialSecret);
+  const initial = Buffer.from(initialSecret);
+  assert(initial.length === 32, "pairing_secret_length_invalid");
+  let pairing: Buffer | null = initial;
   let pairingActivated = false;
   let pairingExpiresAt: number | null = null;
   let pairingGeneration = 1;
   let pairingAttempts = 0;
-  // The limit would let any account on this server end root's link, and against
-  // 256 random bits it protects nothing.
-  let attemptsLimited = true;
   let pairingTimer: ReturnType<typeof setTimeout> | undefined;
   // When a new code is due. Unlike pairingExpiresAt, it survives
   // clearPairing, so renewal still works after a request cleared the code.
@@ -53,8 +49,6 @@ export function createPairedOperatorSession(
   // Never reset. sessionState cannot serve here: it becomes "expired" when the
   // 30-day session ends, and renewal must not start again then.
   let everPaired = false;
-  // A second look at the same request must not bring a used code back.
-  let ownerLink: { codeSha256: string; expiresAt: number } | null = null;
 
   let sessionHash: Buffer | null = null;
   let sessionGeneration = 0;
@@ -129,23 +123,15 @@ export function createPairedOperatorSession(
     }, Math.min(LONGEST_TIMER_MS, Math.max(1, sessionExpiresAt - clock.now())));
   }
 
-  /** The code with this SHA-256 replaces any earlier one. */
-  function acceptPairing(digest: Buffer, limited = true): number {
+  function issuePairing(): ReissuedPairingCode {
     clearPairing();
-    attemptsLimited = limited;
-    pairing = digest;
+    const fresh = randomBytes(32);
+    const pairingCode = fresh.toString("base64url");
+    pairing = fresh;
     pairingAttempts = 0;
     pairingExpiresAt = pairingWindowEndsAt = clock.now() + PAIRING_CODE_TTL_MS;
     schedulePairingExpiry(pairingGeneration);
-    return pairingExpiresAt;
-  }
-
-  function issuePairing(): ReissuedPairingCode {
-    const fresh = randomBytes(32);
-    const pairingCode = fresh.toString("base64url");
-    const expiresAt = acceptPairing(sha256(fresh));
-    fresh.fill(0);
-    return { pairingCode, expiresAt };
+    return { pairingCode, expiresAt: pairingExpiresAt };
   }
 
   function pairingRenewal(): PairingRenewalState {
@@ -165,17 +151,16 @@ export function createPairedOperatorSession(
       schedulePairingExpiry(pairingGeneration);
     },
 
-    /** Also while a browser is paired, but then only after acceptOwnerLink:
-     * pairing uses its code up, and every other new code ends the session. */
     canServePairingForm(): boolean {
       syncClock();
       return (
         !closed &&
         pairingActivated &&
+        sessionState !== "paired" &&
         pairing !== null &&
         pairingExpiresAt !== null &&
         clock.now() < pairingExpiresAt &&
-        (!attemptsLimited || pairingAttempts < MAX_PAIRING_ATTEMPTS)
+        pairingAttempts < MAX_PAIRING_ATTEMPTS
       );
     },
 
@@ -184,7 +169,7 @@ export function createPairedOperatorSession(
       syncClock();
       if (closed || !pairingActivated || sessionState !== "unpaired") return null;
       if (pairing === null) return "expired";
-      return attemptsLimited && pairingAttempts >= MAX_PAIRING_ATTEMPTS ? "locked" : null;
+      return pairingAttempts >= MAX_PAIRING_ATTEMPTS ? "locked" : null;
     },
 
     beginPairingAttempt(): { generation: number } {
@@ -192,13 +177,14 @@ export function createPairedOperatorSession(
       assert(
         !closed &&
           pairingActivated &&
+          sessionState !== "paired" &&
           pairing !== null &&
           pairingExpiresAt !== null &&
-          (!attemptsLimited || ++pairingAttempts <= MAX_PAIRING_ATTEMPTS) &&
+          ++pairingAttempts <= MAX_PAIRING_ATTEMPTS &&
           clock.now() < pairingExpiresAt,
         "pairing_denied",
       );
-      if (attemptsLimited && pairingAttempts === MAX_PAIRING_ATTEMPTS)
+      if (pairingAttempts === MAX_PAIRING_ATTEMPTS)
         pairingWindowEndsAt = Math.min(pairingWindowEndsAt!, clock.now() + PAIRING_LOCKOUT_MS);
       return { generation: pairingGeneration };
     },
@@ -208,6 +194,7 @@ export function createPairedOperatorSession(
       assert(
         !closed &&
           pairingActivated &&
+          sessionState !== "paired" &&
           pairing !== null &&
           pairingGeneration === generation &&
           pairingExpiresAt !== null &&
@@ -215,15 +202,14 @@ export function createPairedOperatorSession(
         "pairing_denied",
       );
       const candidate = Buffer.from(encoded, "base64url");
-      const digest = sha256(candidate);
       try {
         assert(
           candidate.length === 32 &&
             candidate.toString("base64url") === encoded &&
-            timingSafeEqual(digest, pairing),
+            timingSafeEqual(candidate, pairing),
           "pairing_denied",
         );
-        return { nonceKey: "paired-" + digest.toString("hex") };
+        return { nonceKey: "paired-" + hash(pairing) };
       } finally {
         candidate.fill(0);
       }
@@ -234,6 +220,7 @@ export function createPairedOperatorSession(
       assert(
         !closed &&
           pairingActivated &&
+          sessionState !== "paired" &&
           pairing !== null &&
           pairingGeneration === generation &&
           pairingExpiresAt !== null &&
@@ -325,20 +312,6 @@ export function createPairedOperatorSession(
       assert(!closed && pairingActivated, "operator_proxy_closed");
       clearSession("unpaired");
       return issuePairing();
-    },
-
-    /** Root asks for a link with this code. The paired browser stays connected
-     * until the link is used. */
-    acceptOwnerLink(codeSha256: string): { expiresAt: number } {
-      assert(!closed && pairingActivated, "operator_proxy_closed");
-      if (ownerLink?.codeSha256 !== codeSha256)
-        ownerLink = { codeSha256, expiresAt: acceptPairing(Buffer.from(codeSha256, "hex"), false) };
-      return { expiresAt: ownerLink.expiresAt };
-    },
-
-    isPaired(): boolean {
-      syncClock();
-      return !closed && sessionState === "paired";
     },
 
     pairingRenewal,

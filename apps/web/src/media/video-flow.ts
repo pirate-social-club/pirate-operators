@@ -1,7 +1,7 @@
 import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import { isServer } from "@solidjs/web";
 import { createActor } from "xstate";
-import { mediaErrorText, type MediaClient } from "./client.ts";
+import type { MediaClient } from "./client.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import {
   MEDIA_VERSION,
@@ -11,7 +11,6 @@ import {
 } from "../../../../packages/community-media/contracts.ts";
 import {
   MediaAttemptController,
-  mediaHasNoRoom,
   mediaNeedsStartOver,
   type MediaAttemptStorage,
 } from "./media-attempt.ts";
@@ -457,7 +456,6 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       !record()?.stopped &&
       (record()?.pending === "upload" || record()?.status?.state === "uploading"));
   const stopped = () => Boolean(record()?.stopped) && !busy();
-  const noRoom = () => mediaHasNoRoom(record()) && !busy();
   const completedUpload = () =>
     ["queued", "processing", "ready"].includes(record()?.status?.state ?? "") &&
     !record()?.pending;
@@ -583,7 +581,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     reviewVisible: () => file() !== null && !record(),
     uploadUnconfirmed: () => Boolean(record()?.pending),
     uploading,
-    canStartOver: () => stopped() || noRoom(),
+    stopped,
     // The stop is saved before the status read, so a failed read changes nothing.
     stopUpload: () => void controller.stop().catch(() => {}),
     completedUpload,
@@ -594,8 +592,6 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
           ? "This video is being withdrawn. Playback is unavailable."
           : stopped()
             ? "Stopped. Your video is saved here."
-          : noRoom()
-            ? mediaErrorText(record()!.rejection!)
           : record()?.pending
             ? snapshot().matches("submitting")
               ? "Uploading video…"

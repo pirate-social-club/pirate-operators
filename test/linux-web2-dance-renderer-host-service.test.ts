@@ -2214,20 +2214,4 @@ const config :Workerd.Config = (
   assert.equal(recoveredBytes.byteLength, recoveredRec.rendition.bytes);
   assert.equal(await mediaSha256(recoveredBytes), recoveredRec.rendition.sha256);
   assert.deepEqual(await readdir(supervised.tempRoot), []);
-
-  // --- Proof F: an upgrade stops the renderer and leaves the community running. ---
-  // A waiting video keeps all its tries for as long as that lasts.
-  const takeHeldId = await reserveAndUpload(
-    "member-held",
-    "req-renderer-stopped",
-    song1Key,
-    fixtures.videoBytes,
-    fixtures.videoSha,
-  );
-  await supervised.close();
-  for (let delivery = 0; delivery < 5; delivery++)
-    await assert.rejects(mediaService.process(takeHeldId), /media_renderer_unreachable/);
-  const heldRec = await repo.get(takeHeldId);
-  assert.equal(heldRec.state, "queued");
-  assert.equal(heldRec.attempts, 0);
 });

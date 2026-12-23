@@ -91,7 +91,7 @@ test("live publication requires the designated host wallet and the post URL read
         origin: context.origin,
       };
     };
-    const ownerHeaders = { ...await signIn(publisher), "x-live-capture": crypto.randomUUID() },
+    const ownerHeaders = await signIn(publisher),
       learnerHeaders = await signIn(learner);
     const authority = async () => ({
       config: configuration,
@@ -362,7 +362,6 @@ test("Swarm transport publishes ordered immutable media and serves the feed play
       cookie: login.cookie.split(";")[0]!,
       "x-csrf-token": login.csrf,
       origin: context.origin,
-      "x-live-capture": crypto.randomUUID(),
     };
     const swarmEnv = {
       LIVE_HOST_WALLET: publisher.address,
@@ -715,13 +714,11 @@ async function swarmServiceHarness(
     community.db, context, challenge.id,
     await publisher.signMessage({ message: challenge.message }), verifyLoginOffline,
   );
-  const accountHeaders = {
+  const ownerHeaders = {
     cookie: login.cookie.split(";")[0]!,
     "x-csrf-token": login.csrf,
     origin: context.origin,
   };
-  /** As the host's page sends them. */
-  const ownerHeaders = { ...accountHeaders, "x-live-capture": crypto.randomUUID() };
   const swarmEnv = {
     LIVE_HOST_WALLET: publisher.address,
     LIVE_SWARM_NODE_URL: `http://127.0.0.1:${fixture.port}`,
@@ -793,7 +790,7 @@ async function swarmServiceHarness(
     { ...ownerHeaders, "content-type": "application/json" },
   );
   return {
-    community, configuration, swarm, swarmEnv, authority, call, createSetup, startBroadcast, upload, end, ownerHeaders, accountHeaders,
+    community, configuration, swarm, swarmEnv, authority, call, createSetup, startBroadcast, upload, end, ownerHeaders,
     replaceTransport() {
       liveTransport.close();
       liveTransport = createSwarmLiveTransport(community.db, community.media, swarm);
@@ -912,7 +909,7 @@ test("paid host start requires fresh matching authority even after a lost reply"
       evidence = async () => { throw new Error("unavailable observer"); };
       assert.deepEqual(await (await call(path)).json(), { error: "live_purchase_required" });
       evidence = async () => purchase();
-      assert.equal((await call(path, { headers: h.accountHeaders })).status, 409);
+      assert.equal((await call(path, { headers: h.ownerHeaders })).status, 409);
       assert.deepEqual(await rows(), []);
     });
     await t.test("unfinalized, stale, expired and conflicting reads cannot consume a setup", async () => {
@@ -1202,26 +1199,6 @@ test("one active broadcast is enforced and an empty unpublished start releases t
       ".local/live-broadcast-product-20261128/live-one-active-release.json",
       JSON.stringify({ schema: "pirate.live-one-active-release/1", secondStartStatus: secondStart!.status, emptyEndStatus: emptyEnd!.status, concurrentStatuses: concurrent.map((response) => response!.status).sort(), activeCount: Number(activeRows?.count) }, null, 2),
     );
-  } finally {
-    harness.closeTransport();
-    await harness.community.dispose();
-    await fixture.close();
-  }
-});
-
-test("a start without a capture is refused and leaves the community free", async () => {
-  const fixture = await startSwarmFixture();
-  const harness = await swarmServiceHarness(fixture);
-  try {
-    const setup = await harness.createSetup("fixture-live-no-capture");
-    const start = (headers: Record<string, string>) =>
-      harness.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
-    const refused = await start(harness.accountHeaders);
-    assert.equal(refused!.status, 409);
-    assert.deepEqual(await refused!.json(), { error: "live_capture_changed" });
-    assert.equal(await harness.community.db.prepare("SELECT 1 FROM live_broadcasts").first(), null);
-    // The reloaded page starts the same setup.
-    assert.equal((await start(harness.ownerHeaders))!.status, 201);
   } finally {
     harness.closeTransport();
     await harness.community.dispose();
@@ -3632,7 +3609,6 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
         assert.equal(denied.status, 403);
         assert.deepEqual(await denied.json(), { error: "live_host_only" });
       }
-      const capture = crypto.randomUUID();
       const created = await callApp(completeEnv, "/api/live/setup", {
         method: "POST",
         headers: {
@@ -3651,7 +3627,6 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
           cookie: hostAuth.cookie,
           "x-csrf-token": hostAuth["x-csrf-token"],
           origin: hostAuth.origin,
-          "x-live-capture": capture,
         },
       });
       assert.equal(started.status, 201);
@@ -3663,7 +3638,6 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
           cookie: hostAuth.cookie,
           "x-csrf-token": hostAuth["x-csrf-token"],
           origin: hostAuth.origin,
-          "x-live-capture": capture,
           "content-type": "application/json",
         },
         body: "{}",
@@ -4259,56 +4233,6 @@ test("Live host interruption survives transport replacement and only its capture
     assert.equal((await pulse())!.status, 409);
     assert.equal((await send("segment-2.m4s", "late"))!.status, 409);
     assert.equal(await view(), true);
-  } finally {
-    harness.closeTransport();
-    await harness.community.dispose();
-    await fixture.close();
-  }
-});
-
-// The host's microphone, as viewers are told. Ways to fail, before the code:
-// 1. Off is not shown, or stays after the host turned it on again.
-// 2. A page from before this field is refused, and its live ends.
-// 3. An interrupted live says the microphone is off, as if that were the cause.
-// 4. The private capture leaks with it.
-// 5. A value that is not true or false is stored.
-test("viewers read that the host's microphone is off, until it is on again", async () => {
-  const fixture = await startSwarmFixture();
-  const harness = await swarmServiceHarness(fixture);
-  try {
-    const setup = await harness.createSetup("fixture-live-mic-off");
-    const capture = crypto.randomUUID();
-    const headers = { ...harness.ownerHeaders, "x-live-capture": capture };
-    const started = await harness.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
-    assert.equal(started!.status, 201);
-    const { broadcast: b } = await started!.json() as { broadcast: { id: string; postId: string } };
-    const beat = async (body: object) => (await harness.call(`/api/live/broadcast/${b.id}/heartbeat`, "POST",
-      JSON.stringify(body), { ...headers, "content-type": "application/json" }))!.status;
-    for (const [name, value] of [["init.m4s", "fixture-init"], ["segment-1.m4s", "fixture-first"],
-      ["live.m3u8", '#EXTM3U\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2.0,\nsegment-1.m4s\n']] as const) {
-      const bytes = new TextEncoder().encode(value);
-      assert.equal((await harness.call(`/api/live/broadcast/${b.id}/file/${name}`, "PUT", bytes, {
-        ...headers, "content-type": "application/octet-stream", "content-length": String(bytes.length) }))!.status, 201);
-    }
-    const path = "/api/public/live/" + b.postId;
-    await waitFor(async () => (await harness.call(path))?.status === 200, "never admitted");
-    const micOff = async () => {
-      const { broadcast } = await (await harness.call(path))!.json() as { broadcast: Record<string, unknown> };
-      assert.equal(JSON.stringify(broadcast).includes(capture), false);
-      assert.equal("hostCapture" in broadcast, false);
-      return broadcast.micOff;
-    };
-    assert.equal(await beat({ failed: false }), 200);
-    assert.equal(await micOff(), undefined);
-    assert.equal(await beat({ failed: false, micOff: true }), 200);
-    assert.equal(await micOff(), true);
-    assert.equal(await beat({ failed: false, micOff: "yes" }), 400);
-    assert.equal(await micOff(), true);
-    assert.equal(await beat({ failed: false }), 200);
-    assert.equal(await micOff(), undefined);
-    assert.equal(await beat({ failed: false, micOff: true }), 200);
-    assert.equal(await beat({ failed: true }), 200);
-    assert.equal(await micOff(), undefined);
   } finally {
     harness.closeTransport();
     await harness.community.dispose();

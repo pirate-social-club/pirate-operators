@@ -724,8 +724,6 @@ test("issuer signs a shipped release only under the digest that the operator gav
   assert.deepEqual([facts.names, facts.serverIpv4], [{ hns: false, ens: false }, "1.1.1.1"]);
   assert.match(facts.communityId, /^0x[0-9a-f]{64}$/i);
   assert(facts.containers.length > 0 && facts.databaseDirectory && facts.maintenanceDirectory);
-  // The room that the command asks for, so that the way back has it too.
-  assert.deepEqual(facts.databaseCopies, { maintenance: 3, database: 2 });
   const { root: installedRoot } = JSON.parse(await readFile(join(shipped.directory, "bootstrap-body.json"), "utf8"));
   const unit = { installationId: facts.installationId, unitName: "site.service", serviceUser: userInfo().username, keyAgentUnit: "agent.service" };
   const units = await ask("web-unit", { service, bootstrap: f.paths.bootstrapFile, unit });

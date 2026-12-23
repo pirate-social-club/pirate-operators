@@ -4,7 +4,6 @@ import {
   isRetryableMediaRenderError,
   MAX_ATTEMPTS,
   requireMedia,
-  returnedTry,
   terminal,
 } from "../packages/community-media/validation.ts";
 
@@ -31,11 +30,10 @@ export async function reconcileMediaArtifact(
       error instanceof Error && /^media_[a-z_]+$/.test(error.message)
         ? error.message
         : "media_processing_failed";
-    const returned = kind === "rendition" ? returnedTry(current, code) : {};
     const retryable =
       kind === "rendition" &&
       isRetryableMediaRenderError(code) &&
-      (returned.attempts ?? current.attempts) < MAX_ATTEMPTS;
+      (code === "media_processor_busy" || current.attempts < MAX_ATTEMPTS);
     const nextState =
       kind === "source" ? "uploading" : retryable ? "queued" : "failed";
     try {
@@ -43,7 +41,9 @@ export async function reconcileMediaArtifact(
         state: nextState,
         claim: undefined,
         leaseUntil: undefined,
-        ...returned,
+        ...(retryable && code === "media_processor_busy"
+          ? { attempts: Math.max(0, current.attempts - 1) }
+          : {}),
         ...(kind === "rendition"
           ? { error: retryable ? undefined : code }
           : {}),

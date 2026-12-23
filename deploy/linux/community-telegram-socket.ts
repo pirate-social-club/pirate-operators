@@ -4,12 +4,10 @@ import { chmod, lstat, rename } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { MAX_AUDIO_BYTES } from "../../packages/community/common.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { communityTelegramSocket } from "./community-release-path.ts";
 
-/** A song of the largest size the site takes, with room for the form around it. */
-const MAX_TELEGRAM_BODY_BYTES = MAX_AUDIO_BYTES + 1024 * 1024;
+const MAX_TELEGRAM_BODY_BYTES = 16 * 1024 * 1024;
 
 /** Verifies that the private community-telegram.sock exists as a mode-0600
  * Unix socket owned by the current service user inside a mode-0700 directory. */

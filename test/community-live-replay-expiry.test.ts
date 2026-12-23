@@ -83,7 +83,6 @@ async function setupCommunityFixture() {
       cookie,
       "x-csrf-token": login.csrf,
       origin: context.origin,
-      "x-live-capture": crypto.randomUUID(),
     };
     const postsFixture = releasePostsFixture(publisher, configuration);
     const deployment = {
@@ -309,10 +308,6 @@ test("feed and scheduled cleanup honor the 72-hour cutoff for owned replay media
       broadcast: { id: string; postId: string; slug: string; replayUntilMs: number };
     };
     assert.equal(expired.replayUntilMs, t0 + REPLAY_WINDOW_MS);
-    // Heartbeats follow the real clock, not the one of this test.
-    await f.community.db.prepare(
-      "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
-    ).bind(Date.now(), expired.id).run();
 
     const upload = async (broadcastId: string, name: string, content: string) => {
       const bytes = new TextEncoder().encode(content);

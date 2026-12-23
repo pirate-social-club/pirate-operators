@@ -69,14 +69,13 @@ def note(phase, event, **more):
 
 class Machine(setup.Host):
     system = root / "staged/etc/systemd/system"
-    commands = root / "staged/usr/local/sbin"
     tmpfiles = root / "tmpfiles.d"
     runtime = Path(settings["runtime"])
     setup, keys, library = root / "s", root / "k", root / "lib"
     docker, socket = str(root / "bin/docker"), str(root / "docker.sock")
 
     def check(self):
-        for path in (self.system, self.commands, self.tmpfiles):
+        for path in (self.system, self.tmpfiles):
             path.mkdir(parents=True, exist_ok=True)
 
     def account(self, name, home):

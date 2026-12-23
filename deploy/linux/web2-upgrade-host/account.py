@@ -1,17 +1,16 @@
 """The only code that touches files where the service account can write. It runs
 as that account, so a planted link leads to nothing the account could not reach
 by itself. Root checks every answer."""
+import ctypes
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
-import re
-import shutil
 import socket
 import stat
 import sys
-import time
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # Isolated Python leaves it out.
 from base import UID, Stop, require, sha256, sync_dir, write  # noqa: E402
@@ -66,32 +65,6 @@ def in_use(path):
     return True
 
 
-def running(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except (OSError, OverflowError):
-        pass  # Of another account, or any doubt.
-    return True
-
-
-def clear_copies(folder):
-    """Private copies of the database whose process was killed, web2-host-inspect.ts.
-    A copy without a process in its name is from an earlier release. After a restart
-    of the server another process can have the number."""
-    booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
-    for path in folder.glob("pirate-web2-inspect-*"):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        named = re.fullmatch(r"pirate-web2-inspect-([1-9][0-9]*)-\w+", path.name)
-        used = info.st_mtime >= booted and running(int(named[1])) if named else time.time() - info.st_mtime < 3600
-        if stat.S_ISDIR(info.st_mode) and info.st_uid == UID and not used:
-            shutil.rmtree(path, ignore_errors=True)
-
-
 def pinned_chunks(source, pin):
     h = hashlib.sha256()
     while chunk := source.read(1024 * 1024):
@@ -112,9 +85,6 @@ def files(args):
         return json.dumps([p for p in args if os.path.lexists(p)]).encode()
     elif action == "in_use":
         return json.dumps([p for p in args if in_use(p)]).encode()
-    elif action == "clear_copies":
-        for folder in map(Path, args):
-            clear_copies(folder)
     elif action == "size":
         return str(folder_bytes(path)).encode()
     elif action == "get":
@@ -171,14 +141,19 @@ def child(action, inbox, pin, receiver_pin):
     r.private_dir(root.parent)
     layout = r.release_tar(*inputs)
     if not os.path.lexists(root):
-        # The receiver's own import. It removes what a full disk or a kill left
-        # of an earlier copy, and its own copy if it fails.
-        lock = r.lock_imports(root.parent)
+        # The same sequence as the receiver's own import.
+        stage = Path(tempfile.mkdtemp(prefix=".shipment-", dir=root.parent))
+        r.private_dir(stage)
+        fd = r.open_sync_target(stage)
         try:
-            r.clear_stages(root.parent)
-            r.publish(root, inputs, layout)
+            require(r.release_tar(*inputs, stage) == layout, "release_changed_during_copy")
+            r.walk(stage, body["files"], layout)
+            r.sync_filesystem(fd, stage)
         finally:
-            os.close(lock)
+            os.close(fd)
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+        require(rename(-100, os.fsencode(stage), -100, os.fsencode(root), 1) == 0, "release_promotion_refused")
+        r.sync_dir(root.parent)
     r.walk(root, body["files"], layout)
     return result
 

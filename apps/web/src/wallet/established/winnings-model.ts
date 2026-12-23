@@ -16,12 +16,6 @@ export type WinningView = Readonly<{
   sendActionLabel: string;
 }>;
 
-/** With the hour, because a prize lapses in the middle of its last day. */
-const until = (at: number | null | undefined, word: string) =>
-  typeof at === "number"
-    ? word + new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
-    : "";
-
 /**
  * Spec 015 §5.2a. Only participant pool winnings carry a claim; other credits
  * are paid without one and are not listed here. The amount shown is the
@@ -45,7 +39,7 @@ export function winningViews(
         {
           ...base,
           status: "Held for you",
-          detail: `Claim within 30 days${until(claim.claim_by, ", by ")}.`,
+          detail: "Verify with a palm scan to claim it.",
           canClaim: BigInt(credit.amount_atomic) > BigInt(credit.paid_atomic),
         },
       ];
@@ -56,7 +50,7 @@ export function winningViews(
           ...base,
           status: "Held",
           detail:
-            `This palm is linked to another account. Your winnings are held${until(claim.claim_by, " until ")}.`,
+            "This palm is linked to another account. Your winnings are held.",
           canClaim: false,
         },
       ];
@@ -81,15 +75,6 @@ export function winningViews(
             ...base,
             status: "Claimed",
             detail: "Waiting to be paid. Payments go out daily.",
-            canClaim: false,
-          },
-        ];
-      case "unconfirmed":
-        return [
-          {
-            ...base,
-            status: "Claimed",
-            detail: "The payment isn’t confirmed yet.",
             canClaim: false,
           },
         ];

@@ -962,22 +962,12 @@ export async function readQueueStateSummary(
 /** Inspect stateRoots.jobs BEFORE restore mutates DB or control files and
  * BEFORE starting the predecessor. Preserves inert dead letters (`d:*`), while
  * refusing fail-closed when pending messages, pending alarms, integrity errors,
- * or unrecognized non-empty queue state exist. `acceptPending` leaves pending
- * messages and alarms to the predecessor: each only wakes work whose state is
- * in the database, and one that the database does not know becomes a dead letter.
- * State that nobody recognizes refuses beside them too. */
+ * or unrecognized non-empty queue state exist. */
 export async function inspectQueueStateForRestore(
   jobsRoot: string,
-  acceptPending = false,
 ): Promise<QueueRestoreCompatibilityReport> {
   const report = await readQueueStateSummary(jobsRoot);
-  insist(
-    report.compatible ||
-      (acceptPending && report.unknownEntries === 0 &&
-        (report.reason === "pending_queue_messages" || report.reason === "pending_queue_alarms")),
-    "web2_restore_queue_state_incompatible",
-    409,
-  );
+  insist(report.compatible, "web2_restore_queue_state_incompatible", 409);
   return report;
 }
 
@@ -1226,9 +1216,6 @@ export async function verifyPreMigrationBackupArchive(options: {
   priorPolicyDigest: string;
   objectsRoot: string;
   trialVerifyRoot: string;
-  /** This restore compared the objects before it replaced the database, and has
-   * since started the predecessor, which works with them again. */
-  predecessorOwnsObjects?: boolean;
 }): Promise<{
   backupDir: string;
   manifest: Web2PreMigrationBackupManifest;
@@ -1364,10 +1351,9 @@ export async function verifyPreMigrationBackupArchive(options: {
     priorPaths.add(requiredObj.relativePath);
     const liveObj = currentByPath.get(requiredObj.relativePath);
     insist(
-      options.predecessorOwnsObjects === true ||
-        (liveObj !== undefined &&
-          liveObj.size === requiredObj.size &&
-          liveObj.sha256 === requiredObj.sha256),
+      liveObj !== undefined &&
+        liveObj.size === requiredObj.size &&
+        liveObj.sha256 === requiredObj.sha256,
       "web2_restore_pre_upgrade_object_missing_or_changed",
       409,
     );

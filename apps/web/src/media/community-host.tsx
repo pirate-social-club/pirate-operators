@@ -24,7 +24,6 @@ import {
 import { readSongFile } from "./community-song-cover.ts";
 import {
   songFailureSentence,
-  songHoldText,
   songSavedOnServer,
 } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { mediaClient } from "./client.ts";
@@ -352,7 +351,7 @@ function CommunityHostView(
       return {
         kind: "finished",
         published: draft.job!.phase === "published",
-        held: draft.job!.phase === "held" ? songHoldText(draft.job!.errorCode) : null,
+        held: draft.job!.phase === "held",
         reason: songFailureSentence(draft.job!.errorCode),
         startAgain,
       };

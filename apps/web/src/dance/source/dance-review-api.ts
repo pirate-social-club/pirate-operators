@@ -174,8 +174,8 @@ export function assertDanceReview(
     throw Error("dance_result_projection_invalid");
 }
 /** A settled take that did not pass. A verdict that can still change offers no
- * new attempt, and neither does a take nobody checked: the song's own page
- * offers the next one. */
+ * new attempt, and neither does a take nobody checked: the phone that recorded
+ * it still holds it as sent, so a new take could not start there. */
 export function danceCanTryAgain(result: DanceResult): boolean {
   if (result.kind !== "review") return false;
   const { canonical } = result.review;

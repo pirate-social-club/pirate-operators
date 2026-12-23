@@ -3,9 +3,8 @@ import { DurableQueueStore, QueueFailure, queueConfiguration, requireQueue } fro
 import type { QueueSettlement } from "./durable-queue-store.ts";
 import { incomingQueueMessages, nativeQueueMessages, queueSettlements } from "./durable-queue-protocol.ts";
 import type { NativeQueueConsumer } from "./durable-queue-protocol.ts";
-import { heldForUpgrade, type UpgradeHold } from "../../services/upgrade-hold.ts";
 
-interface QueueEnvironment extends UpgradeHold {
+interface QueueEnvironment {
   QUEUE_CONFIGURATION: string;
   QUEUE_STATE: DurableObjectNamespace;
   CONSUMER: NativeQueueConsumer;
@@ -41,7 +40,6 @@ export class PersistentQueue extends DurableObject<QueueEnvironment> {
   }
   async alarm(): Promise<void> {
     await this.#ready;
-    if (await heldForUpgrade(this.env, this.ctx.storage)) return;
     // Persist the lease AND its next alarm before any real handler side effect.
     const rows = await this.#store.claim(); if (rows.length === 0) return;
     let decisions: QueueSettlement[];

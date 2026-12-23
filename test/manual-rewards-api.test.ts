@@ -222,11 +222,6 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
       })
     ).json()) as RewardPayment;
     const base = `/api/operator/rewards/payments/${prepared.paymentId}`;
-    const payout = async () =>
-      ((await (await call(0, "/api/rewards/credits")).json()) as {
-        items: { claim: { payout_status: string } }[];
-      }).items[0].claim.payout_status;
-    assert.equal(await payout(), "awaiting_payment");
     const attempt = { action: "pay", attemptId: "attempt_001" };
     assert.equal(
       (await call(0, base + "/dispatch", "POST", attempt)).status,
@@ -241,8 +236,14 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
       await call(2, base + "/dispatch", "POST", attempt)
     ).json()) as RewardPayment;
     assert.equal(dispatched.attempts[0].action, "pay");
-    // The operator's page can be gone before it saves what the wallet answered.
-    assert.equal(await payout(), "unconfirmed");
+    const waiting = (await (
+      await call(0, "/api/rewards/credits")
+    ).json()) as typeof page;
+    assert.equal(
+      (waiting.items[0] as unknown as { claim: { payout_status: string } })
+        .claim.payout_status,
+      "awaiting_payment",
+    );
     const declined = (await (
       await call(2, base + "/outcome", "POST", {
         attemptId: attempt.attemptId,
@@ -250,20 +251,6 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
       })
     ).json()) as RewardPayment;
     assert.equal(declined.state, "review_required");
-    assert.equal(await payout(), "unconfirmed");
-    // A retry opens the wallet again while the first attempt is still open.
-    const again = { action: "pay", attemptId: "attempt_002" };
-    assert.equal((await call(2, base + "/dispatch", "POST", again)).status, 200);
-    assert.equal(await payout(), "unconfirmed");
-    // The payout account cancels it. That moves no money to the member.
-    const cancel = { action: "cancel", attemptId: "attempt_003" };
-    assert.equal((await call(2, base + "/outcome", "POST", { attemptId: "attempt_002", outcome: "unknown" })).status, 200);
-    assert.equal((await call(2, base + "/dispatch", "POST", cancel)).status, 200);
-    const cancelling = (await (
-      await call(2, base + "/outcome", "POST", { attemptId: "attempt_003", outcome: "approved", hash: rewardHash(251) })
-    ).json()) as RewardPayment;
-    assert.equal(cancelling.state, "submitted");
-    assert.equal(await payout(), "unconfirmed");
     assert.equal((await call(2, base + "/cancel", "POST")).status, 409);
     f.guard(prepared, rewardHash(251));
     assert.equal(

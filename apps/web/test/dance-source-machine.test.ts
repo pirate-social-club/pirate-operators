@@ -56,10 +56,6 @@ function harness() {
       calls.push("newAttempt");
       return camera;
     },
-    discard: async () => {
-      calls.push("discard");
-      return "discarded";
-    },
     localPreview: async () => null,
     pause: () => {
       calls.push("pause");

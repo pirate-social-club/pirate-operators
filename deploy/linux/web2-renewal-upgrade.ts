@@ -486,12 +486,6 @@ export async function pinInterruptedActivation(input: ActivationTransition & {
       insist(false, unsettled, 409);
     }
   }
-  return pinAppliedReceipts(input);
-}
-
-/** Pin what both applied receipts say now, each on either side of its write. */
-export async function pinAppliedReceipts(input: ActivationTransition): Promise<Web2UpgradeActivationPin> {
-  const { successorContainers: _, ...prior } = input.pin;
   const { currentPubText, currentPracticeText } = await inspectActivationTransition(input);
   return {
     ...prior,

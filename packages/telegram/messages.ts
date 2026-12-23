@@ -85,7 +85,6 @@ export interface TelegramDeliveryPort {
     effectId?: string,
   ): Promise<TelegramDelivery>;
   /** A status lookup or retained response only; Telegram sendMessage has no
-   * general idempotency key. Without this port, the outbox repeats an unknown send a
-   * few times, so a reply can arrive twice but is not silently lost. */
+   * general idempotency key. Unknown sends must not be blindly repeated. */
   recover?(effectId: string): Promise<TelegramDelivery | null>;
 }

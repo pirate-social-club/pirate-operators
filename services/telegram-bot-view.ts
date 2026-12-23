@@ -205,14 +205,10 @@ export class TelegramBotViews {
   }
   settings(actor: ChatActor): TelegramNativeMessage {
     const prefs = this.linking.grants.preferences(actor);
-    // Rewards and Dance belong to an account, so they need one connected.
-    const keys = (Object.keys(prefs) as (keyof typeof prefs)[]).filter(
-      (key) => this.linkingAvailable || key === "reminders",
-    );
     return {
       kind: "text",
       text: "Notifications",
-      buttons: keys.map((key) => [
+      buttons: (Object.keys(prefs) as (keyof typeof prefs)[]).map((key) => [
         this.button(
           actor,
           `${key[0].toUpperCase() + key.slice(1)}: ${prefs[key] ? "on" : "off"}`,
@@ -244,10 +240,6 @@ export class TelegramBotViews {
           text:
             job.failure === "telegram_grade_unconfirmed"
               ? "I couldn’t confirm that grade. Please record the line again."
-              : job.failure === "telegram_recording_unreadable"
-                ? "I couldn’t open that recording. It didn’t count. Please record the line again."
-              : job.failure === "telegram_recording_unavailable"
-                ? "I couldn’t get your recording from Telegram. It didn’t count. Please record the line again."
               : this.linkingAvailable
                 ? "Speech is unavailable. Your progress is saved. Try this line again."
                 : "The grading service is unavailable. Try again.",

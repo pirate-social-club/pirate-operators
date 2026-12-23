@@ -7,15 +7,12 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { listSqliteFiles } from "./web2-host-inspect.ts";
-import { allPaidOrdersReleased, paidLiveSnapshot, unreadableReason, type PaidOrder } from "./web2-live-paid-release.ts";
+import { allPaidOrdersReleased, paidLiveSnapshot, type PaidOrder } from "./web2-live-paid-release.ts";
 import { readPrivateSecretText, selectsPaidLive, type Web2PaidLive } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const UNAVAILABLE = "web2_live_paid_state_unavailable";
 const UNSETTLED = "web2_live_paid_replay_unsettled";
-const FREE_UNAVAILABLE = "web2_live_state_unavailable";
-/** A broadcast sends media every few seconds. */
-const SILENT_MS = 600_000;
 const APPLICATION_TABLES = ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"];
 
 function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: number) {
@@ -63,7 +60,7 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
 }
 
 export async function requireSettledPaidLive(
-  policy: Pick<Web2RuntimeBindingPolicy, "live" | "graph" | "target">, now: number,
+  policy: Pick<Web2RuntimeBindingPolicy, "live" | "graph">, now: number,
 ): Promise<void> {
   const { live } = policy;
   if (!selectsPaidLive(live)) return;
@@ -80,53 +77,18 @@ export async function requireSettledPaidLive(
     assert(Number.isSafeInteger(now) && now > 0 && database, UNAVAILABLE);
     const found = [];
     for (const path of await listSqliteFiles(database, "paid_live", "database")) {
-      const result = await paidLiveSnapshot(path, "database", policy.target.maintenanceDirectory, db => inspect(db, live, feedOwner, now));
+      const result = await paidLiveSnapshot(path, "database", db => inspect(db, live, feedOwner, now));
       if (result) found.push(result);
     }
     assert(found.length === 1, UNAVAILABLE);
     state = found[0]!;
-  } catch (error) {
+  } catch {
     // Database errors can quote stored values. Never repeat them.
-    throw new Error(UNAVAILABLE, { cause: unreadableReason(error) });
+    throw new Error(UNAVAILABLE);
   }
   if (state.refusal) throw new Error(state.refusal);
   if (state.purchases.length &&
-      !(objects && await allPaidOrdersReleased(objects, policy.graph.durableScope, state.purchases, now, policy.target.maintenanceDirectory)))
+      !(objects && await allPaidOrdersReleased(objects, policy.graph.durableScope, state.purchases, now)))
     throw new Error("web2_live_paid_purchase_outstanding");
   if (state.quoteOpen) throw new Error("web2_live_paid_quote_open");
-}
-
-/** Refuse to stop a site while a free live is prepared or on air. Its broadcast
- * ends for good after 40 seconds without the site, and an upgrade takes longer.
- * Asked last before the stop and at once after it, while going back still saves
- * the live. The running site ends an abandoned live by itself, but only if its
- * page sent heartbeats. Without them it counts while its media still arrives. */
-export async function requireNoFreeLive(
-  policy: Pick<Web2RuntimeBindingPolicy, "live" | "graph" | "target">, now: number,
-): Promise<void> {
-  const { live } = policy;
-  if (!live?.enabled || selectsPaidLive(live)) return;
-  const { database } = policy.graph.stateRoots;
-  const found: boolean[] = [];
-  try {
-    assert(database, FREE_UNAVAILABLE);
-    for (const path of await listSqliteFiles(database, "live", "database")) {
-      const active = await paidLiveSnapshot(path, "database", policy.target.maintenanceDirectory, db => {
-        const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
-        if (!APPLICATION_TABLES.every(name => tables.has(name))) return undefined;
-        return db.prepare(`SELECT EXISTS (SELECT 1 FROM live_broadcasts b
-          WHERE admission_state IN ('preparing','live')
-            AND (CASE WHEN json_valid(broadcast_json) THEN json_type(broadcast_json,'$.hostCapture') END IS NOT NULL
-              OR MAX(created_at_ms, COALESCE((SELECT MAX(received_at_ms) FROM live_swarm_publication_events e
-                WHERE e.community_id=b.community_id AND e.broadcast_id=b.broadcast_id),0)) > ?)) AS found`)
-          .get(now - SILENT_MS)!.found === 1;
-      });
-      if (active !== undefined) found.push(active);
-    }
-    assert(found.length === 1, FREE_UNAVAILABLE);
-  } catch (error) {
-    // Database errors can quote stored values. Never repeat them.
-    throw new Error(FREE_UNAVAILABLE, { cause: unreadableReason(error) });
-  }
-  if (found[0]) throw new Error("web2_live_capture_active");
 }

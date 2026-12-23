@@ -24,7 +24,7 @@ import {
 import {
   SONG_FAILED_HEADING,
   SONG_ON_HOLD_HEADING,
-  songViewHoldText,
+  SONG_ON_HOLD_TEXT,
   SONG_PAUSED_HEADING,
   SONG_PAUSED_TEXT,
   SONG_POSTED_HEADING,
@@ -139,7 +139,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           <SongState mark="paused" title={SONG_PAUSED_HEADING} detail={SONG_PAUSED_TEXT} />
         </Match>
         <Match when={songOnHold(view()) || view().status === "manual_review"}>
-          <SongState mark="held" title={SONG_ON_HOLD_HEADING} detail={songViewHoldText(view())} />
+          <SongState mark="held" title={SONG_ON_HOLD_HEADING} detail={SONG_ON_HOLD_TEXT} />
         </Match>
         <Match when={view().status === "processing_failed"}>
           <Show

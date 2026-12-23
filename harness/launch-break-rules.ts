@@ -1,9 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { exact, hashJson, insist, object, bytes32 } from "../packages/community/common.ts";
+import { exact, hashJson, object, bytes32 } from "../packages/community/common.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
-import { alchemyRuntimeBindings } from "./alchemy-runtime-bindings.ts";
-import { check, fresh, type BreakPlan, type Context } from "./launch-break-inputs.ts";
+import { check, fresh, type Context } from "./launch-break-inputs.ts";
 
 type Row = Record<string, unknown>;
 export function comparisons(dir?: string) {
@@ -26,8 +25,7 @@ export function comparisons(dir?: string) {
     const matched = expected !== undefined && found !== undefined && hashJson(expected) === hashJson(found);
     if (!matched && dir) writeFileSync(join(dir, "refusal-" + fresh() + ".json"),
       JSON.stringify({ rows }) + "\n", { mode: 0o600, flag: "wx", flush: true });
-    // The field is a name of ours. The file above holds the digests of every part.
-    insist(matched, "break_" + field.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase()) + "_differs", 409);
+    check(matched);
   }
   return { rows, compare };
 }
@@ -59,15 +57,13 @@ export const migrations = {
   admissionWindowRotationMigrationName: "0006_managed_publishing_admission_window_rotation.sql",
   recognitionMigrationName: "0001_shared_recognition.sql", recognitionOperationsMigrationName: "0002_recognition_operations.sql",
 };
-const runtime = Object.keys(alchemyRuntimeBindings("", ""));
-/** Every binding of the two deployed Workers, as the readback lists them. */
 export const bindings = {
   publishing: ["DB", "MEDIA", "JOBS", "SERVICE_ORIGIN", "SERVICE_PROFILE_HASH", "PAIRINGS_JSON", "DIRECTORY_PROFILES_JSON",
     "SERVICE_BUDGET_PERIOD", "SERVICE_REQUEST_CAP", "ACRCLOUD_HOST", "MANAGED_PUBLISHING_PROFILE",
     "MANAGED_CONFIGURATION_DIGEST", "SERVICE_CONFIGURATION_TRUST_JSON", "ACRCLOUD_ACCESS_KEY",
-    "ACRCLOUD_ACCESS_SECRET", "MODERATION_SIGNER_PRIVATE_KEY", ...runtime].sort(),
+    "ACRCLOUD_ACCESS_SECRET", "MODERATION_SIGNER_PRIVATE_KEY"].sort(),
   recognition: ["DB", "ADMISSION_DB", "JOBS", "MANAGED_CONFIGURATION_DIGEST", "SERVICE_CONFIGURATION_TRUST_JSON",
-    "RECOGNITION_SIGNER_PRIVATE_KEY", "ACRCLOUD_HOST", "ACRCLOUD_ACCESS_KEY", "ACRCLOUD_ACCESS_SECRET", "ACRCLOUD_CATALOG_TOKEN", ...runtime].sort(),
+    "RECOGNITION_SIGNER_PRIVATE_KEY", "ACRCLOUD_HOST", "ACRCLOUD_ACCESS_KEY", "ACRCLOUD_ACCESS_SECRET", "ACRCLOUD_CATALOG_TOKEN"].sort(),
 };
 export function windowOpen(terms: Row) {
   const now = Date.now();
@@ -109,11 +105,6 @@ export async function verifySelection(ctx: Pinned, binding: Row, selection: Row,
   const credential = await ctx.source("credential");
   check(credential.ref === "service-auth" && credential.generation === 1);
 }
-
-/** The role plan is for this prefix, these projects and the default Infisical. */
-export const rolesOf = (plan: BreakPlan, roles: Row) => roles.prefix === plan.prefix && roles.projectId === plan.projectId &&
-  roles.automationProjectId === plan.automationProject && (roles.siteUrl ?? "https://app.infisical.com") === "https://app.infisical.com" &&
-  (roles.environment ?? "staging") === "staging";
 
 /** A site with songs only has no learning section, and then no contract to pin. */
 export function learningContract(services: Row): string | undefined {

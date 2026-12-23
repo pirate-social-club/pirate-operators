@@ -47,17 +47,13 @@ export async function destination(path: string) {
   };
 }
 
-/** A code of ours: words of at most 16 letters, each with at most three digits at
- * its end. No key, token, address or ID has this form. */
-export const isCode = (value: unknown): value is string => typeof value === "string" && value.length <= 96 &&
-  /^[a-z]{1,16}[0-9]{0,3}(?:_[a-z]{1,16}[0-9]{0,3})+$/.test(value);
 /** Only a fixed code may leave the process. Paths, file text and provider replies do not. */
-export function fixedCode(error: unknown, otherwise = "launch_command_unconfirmed") {
+function fixedCode(error: unknown) {
   const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
   if (code === "ENOENT") return "launch_file_missing";
   if (code === "EEXIST") return "launch_output_exists";
   const first = typeof message === "string" ? message.split("\n", 1)[0]! : "";
-  return isCode(first) ? first : otherwise;
+  return first.length <= 96 && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(first) ? first : "launch_command_unconfirmed";
 }
 
 export async function report(action: () => Promise<object | void>) {

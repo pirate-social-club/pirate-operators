@@ -352,12 +352,10 @@ describe("Journey 2 defects (failing-first regressions)", () => {
   });
 
   test("the sign-in sheet is one message with at most one button, and only an error can be closed", () => {
-    for (const [state, text, buttons] of [
+    for (const [state, heading, buttons] of [
       ["working", "Signing in…", []],
       ["failed", "Couldn’t sign in", ["Try again"]],
       ["unavailable", "Can’t sign in right now", ["Reload"]],
-      ["busy", "Couldn’t sign inYour wallet is busy in another tab.", ["Try again"]],
-      ["held", "Couldn’t sign inReload this page to use your wallet again.", ["Reload"]],
     ] as const) {
       const onRetry = vi.fn(), onReload = vi.fn(), onClose = vi.fn();
       const host = document.createElement("div");
@@ -366,12 +364,12 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         onRetry={onRetry} onReload={onReload} onClose={onClose} />, host));
       const dialog = document.body.querySelector('[role="dialog"]')!;
       const shown = [...dialog.querySelectorAll("button")];
-      expect(dialog.textContent, state).toBe(text + buttons.join(""));
+      expect(dialog.textContent, state).toBe(heading + buttons.join(""));
       expect(shown.map((button) => button.textContent?.trim()), state).toEqual(buttons);
       expect(dialog.querySelector("a"), state).toBeNull();
       shown[0]?.click();
-      expect(onRetry, state).toHaveBeenCalledTimes((buttons as readonly string[]).includes("Try again") ? 1 : 0);
-      expect(onReload, state).toHaveBeenCalledTimes((buttons as readonly string[]).includes("Reload") ? 1 : 0);
+      expect(onRetry, state).toHaveBeenCalledTimes(state === "failed" ? 1 : 0);
+      expect(onReload, state).toHaveBeenCalledTimes(state === "unavailable" ? 1 : 0);
       dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       expect(onClose, state).toHaveBeenCalledTimes(state === "working" ? 0 : 1);
       disposers.splice(0).forEach((dispose) => dispose());

@@ -49,9 +49,3 @@ live Send opens MOSS itself. Both points need a fix before that changes.
   The same holds for one that ended with `error` before the wallet opened.
   Without a receipt from the contract `reconcile` leaves it open, and the sheet
   offers only Check again. It needs a way out that cannot pay twice.
-- An expired quote is still signed after a reload or a lost answer: nothing
-  between `reserve` and the wallet looks at `expiresAt` again.
-- `PayOnce.pay` takes the money from whichever account approves, not from the
-  account shown under From. See "Another account inside MOSS".
-- A slow answer from before the wallet was asked can arrive after a lost
-  `submit`, and turns "Checking this send" into "Not sent" for good.

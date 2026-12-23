@@ -5,8 +5,7 @@ import type {
 
 import { guardedRewardCall } from "../../../../packages/rewards/guard-call.ts";
 import { parseRewardTransactionResult } from "../../../../packages/rewards/transaction-result.ts";
-import { holdWallet, RewardWalletNotReadyError } from "../wallet/wallet-lock.ts";
-export { RewardWalletNotReadyError };
+import { holdWallet } from "../wallet/wallet-lock.ts";
 export interface RewardWalletOutcome {
   outcome: "approved" | "cancelled" | "error" | "unknown";
   hash?: string;
@@ -43,7 +42,7 @@ async function wallet() {
   return (await import("@megaeth-labs/wallet-sdk")).mega;
 }
 /** Raised only while connecting, before any payment attempt is dispatched. */
-export class RewardWalletAccountError extends RewardWalletNotReadyError {
+export class RewardWalletAccountError extends Error {
   constructor(expected: string) {
     super(
       `Open account ${expected} in your wallet.`,
@@ -66,7 +65,7 @@ export async function connectRewardWallet(
     ? moss.connect({ address: hint })
     : moss.connect());
   if (account.network !== "testnet")
-    throw new RewardWalletNotReadyError("Switch your wallet to the MegaETH test network.");
+    throw Error("Switch your wallet to the MegaETH test network.");
   if (account.address?.toLowerCase() !== expected.toLowerCase())
     throw new RewardWalletAccountError(expected);
   return moss;

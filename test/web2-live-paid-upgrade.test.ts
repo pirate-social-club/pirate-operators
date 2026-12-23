@@ -10,17 +10,11 @@
  * - a damaged, foreign or inconclusive release record frees a paid order;
  * - a record sets its own, easier, storage minimum;
  * - one unrelated media write during the check hides a valid release;
- * - checking the state opens or changes the running writer's own database;
- * - a free live is cut off because only paid ones are looked at, or a site
- *   whose free live has ended can never be upgraded, or one whose live never
- *   sent a heartbeat and was left;
- * - the copy of the database fills /tmp, which can be memory;
- * - a large database can never be read, or the operator is told a wrong reason;
- * - Ctrl-C leaves a copy of the database in the temporary folder. */
+ * - checking the state opens or changes the running writer's own database. */
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -34,7 +28,6 @@ import { hashJson } from "../packages/community/common.ts";
 import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { privateDirectories } from "./fixtures/private-directories.ts";
-import { makeUpMigration } from "./fixtures/web2-next-migration.ts";
 
 const feedKey = "33".repeat(32);
 const feedOwner = privateKeyToAccount(`0x${feedKey}`).address.slice(2).toLowerCase();
@@ -112,7 +105,7 @@ type Row = { name: string; sql: string; sha256: string; statements: string[] };
 const migrations = "apps/community-wizard/infra/migrations";
 const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
-test("a committed paid successor still needs the exact executable paid ledger", async t => {
+test("a committed paid successor still needs the exact executable paid ledger", async () => {
   const rows: Row[] = JSON.parse(execFileSync("python3", [
     "-IB", "deploy/linux/split-migrations.py", migrations,
     JSON.stringify(["0028_study_grader_v5.sql", "0029_live.sql", "0031_live_paid_orders.sql"]),
@@ -128,14 +121,6 @@ test("a committed paid successor still needs the exact executable paid ledger", 
   await assert.rejects(check(rows, rows.slice(0, -1)), /web2_live_paid_ledger_required/);
   await assert.rejects(check([...rows.slice(0, -1), { ...rows[2]!, statements: ["SELECT 1;"] }]),
     /web2_live_paid_ledger_required/);
-  // A migration of a later release passes once it is reviewed, and not before.
-  const { migration, review } = makeUpMigration("live_paid_orders");
-  const later = [...rows, migration];
-  await assert.rejects(check(later), /web2_live_paid_ledger_required/);
-  t.after(review());
-  await check(later);
-  await check(rows);
-  await assert.rejects(check(rows, later), /web2_live_paid_ledger_required/);
 });
 
 async function scratch(t: TestContext) {
@@ -206,13 +191,10 @@ async function database(t: TestContext) {
     db.exec(await readFile(join(migrations, name), "utf8"));
   const objects = join(dir, "objects");
   await mkdir(objects, { mode: 0o700 });
-  const maintenance = join(dir, "maintenance");
-  await mkdir(maintenance, { mode: 0o700 });
-  const target = { maintenanceDirectory: maintenance };
-  const p = policy({ live: { ...paid, feedKeyFile }, target, graph: { stateRoots: { database: root, objects } } });
+  const p = policy({ live: { ...paid, feedKeyFile }, graph: { stateRoots: { database: root, objects } } });
   const { requireSettledPaidLive } = await import("../deploy/linux/web2-live-paid-state.ts");
   return {
-    db, root, objects, target, policy: p, feedKeyFile,
+    db, root, objects, policy: p, feedKeyFile,
     check: (at = now, selected = p) => requireSettledPaidLive(selected, at),
     order(setup: string, change: { expires?: number; tx?: string; owner?: string; host?: string } = {}) {
       const { expires = now - 1, tx, owner = paid.paidOwner, host = paid.hostWallet } = change;
@@ -277,106 +259,6 @@ test("an upgrade refuses a capture, upload, open quote or unconsumed purchase", 
     arrange(f);
     await assert.rejects(f.check(), expected, label);
   }
-});
-
-test("community-upgrade does not stop a site while a free live is prepared or on air", async t => {
-  const f = await database(t);
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const trust = { keyId: "site", spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
-  const signed = (body: object) => signRecord(body, trust, privateKey.export({ format: "der", type: "pkcs8" }));
-  const site = join(f.root, "../site"), service = join(site, "service.json");
-  await mkdir(join(site, "service-secrets"), { recursive: true, mode: 0o700 });
-  await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/release" }) }), { mode: 0o600 });
-  const ask = async (live: object | undefined) => {
-    await writeFile(join(site, "service-secrets/backend.json"), JSON.stringify({ bindingPolicy: signed({
-      target: f.target, graph: { releaseRoot: "/srv/release", stateRoots: { database: f.root } }, ...(live ? { live } : {}),
-    }) }), { mode: 0o600 });
-    // The copy never goes to the temporary folder, which is not even there.
-    return JSON.parse(execFileSync(process.execPath, ["deploy/linux/web2-upgrade-host-facts.ts", "live-work"],
-      { input: JSON.stringify({ service }), encoding: "utf8", env: { ...process.env, TMPDIR: join(site, "absent") } }));
-  };
-  assert.deepEqual(await ask(fixed), { code: null });
-  for (const state of ["preparing", "live"]) {
-    f.broadcast(state, state, { hostCapture: { id: "capture", lastAtMs: 1 } }, null);
-    assert.deepEqual(await ask(fixed), { code: "web2_live_capture_active" });
-    assert.deepEqual(await ask(undefined), { code: null });
-    f.db.prepare("UPDATE live_broadcasts SET admission_state='ended'").run();
-    // Its replay is finished by the new version.
-    f.event(state, "pending");
-    assert.deepEqual(await ask(fixed), { code: null });
-  }
-  // A page without heartbeats: nobody ends its live. It runs while media arrives.
-  const minutes = (ago: number) => Date.now() - ago * 60_000;
-  const started = f.db.prepare("UPDATE live_broadcasts SET created_at_ms=? WHERE setup_id='old'");
-  const received = f.db.prepare("UPDATE live_swarm_publication_events SET received_at_ms=? WHERE broadcast_id='b-old'");
-  f.broadcast("old", "live", {}, null);
-  assert.deepEqual(await ask(fixed), { code: null });
-  started.run(minutes(5));
-  assert.deepEqual(await ask(fixed), { code: "web2_live_capture_active" });
-  started.run(minutes(300));
-  f.event("old", "confirmed");
-  received.run(minutes(5));
-  assert.deepEqual(await ask(fixed), { code: "web2_live_capture_active" });
-  received.run(minutes(15));
-  assert.deepEqual(await ask(fixed), { code: null });
-
-  const file = join(f.root, "d1/application.sqlite");
-  // A writer that never stops, then a database for which no disk has room. The
-  // file is sparse, so it takes no space here.
-  const { size } = await stat(file);
-  let writing = true;
-  const writes = (async () => { for (let tick = 1; writing; tick++) await utimes(file, tick, tick); })();
-  const live = async () => (await import("../deploy/linux/web2-live-paid-state.ts"))
-    .requireNoFreeLive(policy({ live: fixed, target: f.target, graph: { stateRoots: { database: f.root } } }), Date.now());
-  try {
-    await assert.rejects(live(), { message: "web2_live_state_unavailable", cause: "busy" });
-  } finally { writing = false; await writes; }
-  await truncate(file, 4 * 1024 ** 4);
-  assert.deepEqual(await ask(fixed), { code: "web2_live_state_unavailable", why: "full" });
-  await truncate(file, size);
-  assert.deepEqual(await ask(fixed), { code: null });
-
-  assert.deepEqual(await readdir(f.target.maintenanceDirectory), []);
-
-  f.db.exec("DROP TABLE _pirate_web2_schema");
-  assert.deepEqual(await ask(fixed), { code: "web2_live_state_unavailable" });
-});
-
-test("an interrupted look leaves no copy of the database", async t => {
-  const f = await database(t);
-  const temporary = join(f.root, "../temporary"), file = join(f.root, "d1/application.sqlite");
-  await mkdir(temporary, { mode: 0o700 });
-  await truncate(file, 1024 ** 3);  // Sparse here. Its copy lasts long enough to interrupt it.
-  const module = JSON.stringify(join(import.meta.dirname, "../deploy/linux/web2-host-inspect.ts"));
-  const look = (own = "") => `${own} import(${module}).then(m => m.withPrivateSqliteSnapshot(${JSON.stringify(file)}, "a", "b", () => 0))
-    .catch(() => process.exit(7));`;
-  const copies = async () => (await readdir(temporary, { recursive: true })).filter(name => name.endsWith("snapshot.sqlite"));
-  const interrupt = async (signal: NodeJS.Signals, script: string) => {
-    const child = spawn(process.execPath, ["-e", script], { env: { ...process.env, TMPDIR: temporary }, stdio: "ignore" });
-    const ended = new Promise<unknown[]>(resolve => child.once("exit", (...how) => resolve(how)));
-    while (!(await copies()).length && child.exitCode === null) await delay(5);
-    // A program that handles the signal goes on, so let its copy fail at once.
-    if (script.startsWith("process")) await utimes(file, 1, 1);
-    child.kill(signal);
-    return ended;
-  };
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    assert.deepEqual(await interrupt(signal, look()), [null, signal]);
-    assert.deepEqual(await readdir(temporary), []);
-  }
-  // As web2-upgrade-cli.ts, which must finish its own way.
-  assert.deepEqual(await interrupt("SIGINT", look(`process.once("SIGINT", () => {});`)), [7, null]);
-  assert.deepEqual(await readdir(temporary), []);
-});
-
-test("a database of more than 512 MiB is read like any other", async t => {
-  const f = await database(t);
-  f.db.exec("CREATE TABLE padding (bytes BLOB); PRAGMA wal_autocheckpoint=1000");
-  for (let part = 0; part < 6; part++) f.db.exec("INSERT INTO padding VALUES (zeroblob(100 * 1024 * 1024)); PRAGMA wal_checkpoint(TRUNCATE)");
-  assert((await stat(join(f.root, "d1/application.sqlite"))).size > 512 * 1024 ** 2);
-  await f.check();
-  f.broadcast("x", "live", {}, null);
-  await assert.rejects(f.check(), /web2_live_paid_capture_active/);
 });
 
 test("an upgrade accepts expired pending rows from older releases without changing them", async t => {

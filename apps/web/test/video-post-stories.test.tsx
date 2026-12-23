@@ -19,8 +19,6 @@ const HEADINGS: Record<string, string> = {
   ChooseFileComputer: "Video",
   Uploading: "Video",
   UploadStopped: "Video",
-  NoRoom: "Video",
-  NoRoomTriedAgain: "Video",
   UploadedPostingPaused: "Video",
 };
 

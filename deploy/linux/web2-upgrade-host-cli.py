@@ -18,7 +18,6 @@ Any copy of this file may start. It checks the release against the digest, takes
 the upgrade program from that release into a folder of root, and starts it. So
 the program always belongs to the release that it installs.
 """
-import errno
 import hashlib
 import json
 import os
@@ -32,7 +31,6 @@ import sys
 import tarfile
 
 LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sbin/community-upgrade")
-OPEN = COMMAND.with_name("community-open")  # web2-upgrade-host/open.py
 SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
 ROUNDS = 6  # What the boot unit tries after one start of the server.
@@ -161,17 +159,13 @@ def install(folder, digest):
     # The next upgrade starts with this copy. The command comes last, but a repeat
     # through the old one works too.
     os.rename(stage, target)
-    point(COMMAND, target / NAME)
+    link = COMMAND.with_name("." + COMMAND.name)
+    link.unlink(missing_ok=True)
+    link.symlink_to(target / NAME)
+    os.replace(link, COMMAND)
     for path in (LIBRARY, LIBRARY.parent, COMMAND.parent):
         sync(path)
     return target / NAME
-
-
-def point(command, program):
-    link = command.with_name("." + command.name)
-    link.unlink(missing_ok=True)
-    link.symlink_to(program)
-    os.replace(link, command)
 
 
 def only_site(system):
@@ -214,7 +208,6 @@ def upgrade(folder, digest, flags, site):
         stage, h.facts = h.stage(), h.done.get("facts")
         if h.facts:
             h.home = h.facts["stateRoot"]
-        h.clear_copies()
         if stage == "done" or (stage == "rolled_back" and "--continue" in flags):
             h.disarm()
             return finish(stage)
@@ -267,15 +260,8 @@ def main(argv):
         # Everything after this knows only the folder, also after a restart.
         argv = [str(folder), digest, *sorted(flags), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:
-        try:
-            program = install(folder, digest)
-        except OSError as error:
-            shutil.rmtree(LIBRARY / ("." + digest), ignore_errors=True)
-            refuse("upgrade_program_not_installed", folder=str(LIBRARY), cause=errno.errorcode.get(error.errno, type(error).__name__),
-                   next="The site keeps running. Look at the free space of that disk, then repeat the command.")
+        program = install(folder, digest)
         os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])
-    # Here and not in `install`, which can be the one of an older release.
-    point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")
     try:
         return upgrade(folder, digest, flags, site)
     except Exception as error:

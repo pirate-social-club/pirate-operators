@@ -8,8 +8,6 @@
  *   settings while it is prepared, switched to, or taken back;
  * - `community-upgrade` learns only after the stop that a live is not finished,
  *   or cannot name the reason for the refusal;
- * - an upgrade cut after its receipt, whose container is then lost, can neither
- *   finish nor go back, although the service never opened over its journal;
  * - a backup from before the upgrade rewinds purchases already spent on chain. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -146,35 +144,6 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     }
     assert.equal(await journal(), null);
   });
-
-  for (const phase of ["starting", "completed"] as const)
-    it(`goes back with every purchase when the new container is lost after the receipt, with the journal at ${phase}`, async t => {
-      const { f, state, history, journal } = await installation(t);
-      state("ended");
-      const before = history();
-      await f.docker.writeState({ ...await f.docker.readState(), injectLostReply: "start" });
-      assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
-      const cut = await journal();
-      assert.equal(cut?.phase, "starting");
-      const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
-      assert.equal(upgraded.exitCode, 0, upgraded.stderr);
-
-      await writeFile(join(f.dirs.plan, "web2-upgrade-journal.json"), JSON.stringify({ ...cut, phase }), { mode: 0o600 });
-      const docker = await f.docker.readState();
-      for (const { State } of docker.containers) if (State.Running && State.Pid > 0) process.kill(State.Pid, "SIGKILL");
-      await f.docker.writeState({ ...docker, containers: [] });
-      assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
-
-      const begun = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened"]);
-      assert.doesNotMatch(begun.stderr, /web2_restore_(successor_was_opened|paid_live_forward_only)/);
-      const back = await runOperatorCli(f.cliConfigPath, "restore-backup",
-        begun.exitCode === 0 ? [] : ["--successor-never-opened", "--allow-absent-pre-swap-successor"]);
-      assert.equal(back.exitCode, 0, back.stderr);
-      assert.equal(await journal(), null);
-      assert.deepEqual(history(), before);
-      assert.deepEqual((await f.docker.readState()).containers.map(c => [c.Name, c.State.Running]),
-        [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
-    });
 
   it("keeps the Live settings through preparation, the way back and the switch with a release known only by its digest", async t => {
     const extra: Record<string, string> = { "source/package-lock.json": "{}\n" };

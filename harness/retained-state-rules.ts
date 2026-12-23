@@ -8,7 +8,6 @@
 import { canonical, hashJson, insist, object } from "../packages/community/common.ts";
 import {
   ownerBudgetCeiling,
-  OWNER_GRANT_MAXIMA,
   ownerBudgetKey,
   validateOwnerGrant,
   type OwnerBudgetAsset,
@@ -707,11 +706,11 @@ const ownerAsset = (grant: OwnerBudgetGrant, row: Row) =>
     : undefined;
 /** validateOwnerGrant's bounds, for windows of earlier grants. */
 const OWNER_MAXIMA: Record<OwnerBudgetAsset, bigint> = {
-  songs: BigInt(OWNER_GRANT_MAXIMA.songs),
-  pin_adds: BigInt(OWNER_GRANT_MAXIMA.pinAdds),
-  pin_bytes: OWNER_GRANT_MAXIMA.pinBytes,
-  recognition_requests: BigInt(OWNER_GRANT_MAXIMA.recognitionRequests),
-  post_fee_wei: OWNER_GRANT_MAXIMA.postFeeWei,
+  songs: 100n,
+  pin_adds: 1000n,
+  pin_bytes: 10n * 1024n ** 3n,
+  recognition_requests: 1000n,
+  post_fee_wei: 100000000000000000n,
 };
 /**
  * A new owner budget row. In the active window its ceiling is the grant's;

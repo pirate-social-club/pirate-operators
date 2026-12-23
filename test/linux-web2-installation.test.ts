@@ -18,7 +18,7 @@ import { authenticateWeb2Enrollment, pendingWeb2Activation, pendingWeb2Setup, re
   type Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import {
   installationAuthorityFixture,
-  availablePorts,
+  availablePort,
 } from "./fixtures/linux-web2-installation.ts";
 
 // Observable process lifetime, rather than a mocked lock: two clean foreground
@@ -376,7 +376,8 @@ test("paired Web2 setup keeps its destination, captured secret and actual privat
   );
   const secret = randomBytes(32),
     code = secret.toString("base64url"),
-    [frontPort, innerPort] = await availablePorts(2) as [number, number];
+    frontPort = await availablePort(),
+    innerPort = await availablePort();
   let resume!: () => void,
     entered!: () => void,
     first = true;
@@ -564,7 +565,7 @@ test("paired native installation replies can exceed thirty seconds without exten
   assert(process.env.TMPDIR);
   const root = await mkdtemp(join(process.env.TMPDIR, "web2-long-pair-"));
   await mkdir(join(root, "nonces"), { mode: 0o700 });
-  const [frontPort, innerPort] = await availablePorts(2) as [number, number];
+  const frontPort = await availablePort(), innerPort = await availablePort();
   const secret = randomBytes(32), code = secret.toString("base64url");
   const identity = await fixture.state(), originalBroadcasts = fixture.broadcasts();
   const replies: Array<{ method: string; path: string; status: number }> = [];

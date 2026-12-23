@@ -76,9 +76,6 @@ test("the setup program pins each of its parts and runs none of them when one ch
     actual[name.slice(0, -3)] = hash(await readFile(join(linux, "web2-host-setup", name)));
   }
   assert.deepEqual(pins, actual, "copy the actual digests into PARTS in web2-host-setup-cli.py");
-  const units = await readFile(join(linux, "web2-host-setup/units.py"), "utf8");
-  assert.equal(/^OPEN_SHA256 = "([0-9a-f]{64})"$/m.exec(units)?.[1], hash(await readFile(join(linux, "web2-upgrade-host/open.py"))),
-    "copy the actual digest of web2-upgrade-host/open.py into units.py, and then that of units.py into PARTS");
 
   const base = await mkdtemp(join(tmpdir(), "parts-"));
   t.after(() => rm(base, { recursive: true, force: true }));

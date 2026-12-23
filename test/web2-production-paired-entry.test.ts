@@ -2402,32 +2402,6 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
   const armedThrow = await storageThrow.getAlarm();
   assert(typeof armedThrow === "number" && armedThrow > 0, "lookup throw must re-arm durable alarm");
 
-  // A cold start needs the community's chain records. While they cannot be
-  // read, every failed alarm leaves a later one, at most a minute away.
-  const storageChain = makeAlarmStorage();
-  const chainDownDo = new TelegramSignupFreeStateImplementation(
-    { storage: storageChain } as unknown as DurableObjectState,
-    {
-      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify({
-        ...services.registration.deployment,
-        rpcUrl: "https://127.0.0.1:9",
-      }),
-      COMMUNITY_TELEGRAM_SERVICE: {
-        async fetch() {
-          return Response.json({ botId: "9511969501", generation: 1 });
-        },
-      },
-    } as never,
-  );
-  const pauses: number[] = [];
-  for (let i = 0; i < 8; i++) {
-    await storageChain.setAlarm(Number.MAX_SAFE_INTEGER);
-    const from = Date.now();
-    await assert.rejects(chainDownDo.alarm());
-    pauses.push(((await storageChain.getAlarm()) as number) - from);
-  }
-  assert.ok(pauses[0]! >= 1000 && pauses[7]! >= 60_000 && pauses[7]! < 120_000, pauses.join());
-
   // 2. End-to-end Miniflare DO recovery: guest /start is acknowledged (200),
   //    /v1/active returns 503 on the first two alarm ticks, then recovers to 200
   //    and drains the acknowledged update without a second webhook.

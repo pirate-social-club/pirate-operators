@@ -85,7 +85,7 @@ function makeRecordingTransport() {
     if (parsed.pathname.endsWith("/setWebhook")) {
       return Response.json({ ok: true, result: true });
     }
-    if (/\/send(Message|Audio)$/.test(parsed.pathname)) {
+    if (parsed.pathname.endsWith("/sendMessage")) {
       return Response.json({ ok: true, result: { message_id: 1 } });
     }
     return Response.json({ ok: false }, { status: 404 });
@@ -456,20 +456,6 @@ test("installed upgrade owns the connected Telegram socket only under the same W
   const initial = await openInstalledCommunityTelegram(f.stateRoot, f.binding, { transport });
   try {
     await exerciseBootstrapRoundtrip(initial);
-    // The largest song the site takes, and the form around it, pass.
-    const song = await fetchCommunityTelegramSocket(
-      initial.socketPath,
-      new Request("https://telegram.internal/v1/bot/sendAudio", {
-        method: "POST",
-        headers: {
-          "content-type": "multipart/form-data; boundary=song",
-          "x-pirate-telegram-bot-id": TEST_BOT_ID,
-          "x-pirate-telegram-generation": "1",
-        },
-        body: new Uint8Array(25 * 1024 * 1024 + 64 * 1024),
-      }),
-    );
-    assert.equal(song.status, 200);
   } finally {
     await initial.close();
   }
@@ -570,78 +556,4 @@ test("installed upgrade owns the connected Telegram socket only under the same W
     await enabled.close();
   }
   await assert.rejects(openUpgradeTelegram({ ...changing, policies: [successor, disabled] }), /web2_upgrade_telegram_binding_changed/);
-});
-
-test("an upgrade passes over a bot connection Telegram has not confirmed, and keeps it", async (t) => {
-  const { readFile, rename, writeFile } = await import("node:fs/promises");
-  const { installedTelegram, openUpgradeTelegram } = await import("../deploy/linux/web2-upgrade-telegram.ts");
-  const f = await createSignedFixture({
-    schema: "pirate.web2-telegram-policy/1", enabled: true, mode: "wizard-managed",
-    stateRoot: "/var/lib/pirate/telegram", apiOrigin: "https://policy-api.example",
-  });
-  t.after(() => f.cleanup());
-  const { trust, lease, policy } = f.binding;
-  const { installationId, graph } = policy.body;
-  const telegram = makeRecordingTransport();
-  let down = true;
-  const transport: typeof fetch = async (input, init) =>
-    down && /\/(set|delete)Webhook$/.test(new URL(input instanceof Request ? input.url : String(input)).pathname)
-      ? Response.json({ ok: false }, { status: 502 })
-      : telegram.transport(input, init);
-  const serviceConfigurationFile = join(f.root, "web2-local-installation.json");
-  const runtimeProfileFile = join(f.root, "runtime.json");
-  const controlDirectory = join(f.root, "lease");
-  const save = (path: string, data: unknown) => writeFile(path, JSON.stringify(data), { mode: 0o600 });
-  await mkdir(join(f.root, "service-secrets"), { mode: 0o700 });
-  await save(serviceConfigurationFile, { schema: "pirate.web2-local-installation/1", trust, runtimeProfileFile });
-  await save(runtimeProfileFile, {
-    installationId, wizardDirectory: f.stateRoot, pairingNonceDirectory: join(f.root, "nonce"),
-    frontPort: 17631, innerPort: 17632, backendConfigurationFile: join(graph.releaseRoot, "source/backend.ts"),
-  });
-  await save(join(f.root, "service-secrets/backend.json"), {
-    schema: "pirate.production-web2-bootstrap/1", trust, installationId, controlDirectory,
-    wizardDirectory: f.stateRoot, bindingPolicy: policy,
-  });
-
-  /** What the owner approves before the stop must hold after it. */
-  async function upgrade(state: string) {
-    const site = await openInstalledCommunityTelegram(f.stateRoot, f.binding, { transport });
-    const before = await site.setup.read();
-    const bytes = await readFile(site.setup.statePath, "utf8");
-    await site.close();
-    assert.equal(before.state, state);
-    const expected = await installedTelegram(f.stateRoot);
-    const opened = await openUpgradeTelegram(
-      { serviceConfigurationFile, controlDirectory, lease, trust, policies: [policy], expected }, { transport });
-    assert(opened);
-    await opened.close();
-    assert.equal(await readFile(site.setup.statePath, "utf8"), bytes);
-    return expected;
-  }
-  const act = async (action: "telegram-connect" | "telegram-disconnect", body: Record<string, unknown>) => {
-    const site = await openInstalledCommunityTelegram(f.stateRoot, f.binding, { transport });
-    try {
-      await site.setup.act(action, body, { origin: "https://community.example" });
-    } finally {
-      await site.close();
-    }
-  };
-  const connection = { botToken: TEST_BOT_CREDENTIAL, requestId: TEST_REQUEST_ID, baseGeneration: 0 };
-  await act("telegram-connect", connection);
-  assert.deepEqual(await upgrade("pending"), { disconnected: true, generation: 0 });
-  // The same connection is finished afterwards.
-  down = false;
-  await act("telegram-connect", connection);
-  const connected = await upgrade("connected");
-  assert("botId" in connected && connected.botId === TEST_BOT_ID);
-  // Missing bot files stop the upgrade before the owner is asked.
-  const site = await openInstalledCommunityTelegram(f.stateRoot, f.binding, { transport });
-  const file = site.setup.generationTokenPath(connected.generation);
-  await site.close();
-  await rename(file, file + ".aside");
-  await assert.rejects(installedTelegram(f.stateRoot), /web2_upgrade_telegram_custody/);
-  await rename(file + ".aside", file);
-  down = true;
-  await act("telegram-disconnect", { baseGeneration: connected.generation });
-  assert.deepEqual(await upgrade("disconnecting"), { disconnected: true, generation: connected.generation });
 });

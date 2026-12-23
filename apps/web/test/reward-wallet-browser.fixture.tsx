@@ -64,10 +64,7 @@ const credit = (): RewardCredit => ({
     status: localStorage.getItem("fixture_claimed") ? "accepted" : "unclaimed",
     payout_status: localStorage.getItem("fixture_paid")
       ? "confirmed"
-      : localStorage.getItem("fixture_unconfirmed")
-        ? "unconfirmed"
-        : "awaiting_payment",
-    claim_by: Number(localStorage.getItem("fixture_claim_by")) || null,
+      : "awaiting_payment",
   },
 });
 const verification = (): VerificationIntent => ({
@@ -89,7 +86,7 @@ const data: RewardsData = {
       ...view,
       balanceAtomic: localStorage.getItem("fixture_paid")
         ? "23204550198600016"
-        : (localStorage.getItem("fixture_balance") ?? view.balanceAtomic),
+        : view.balanceAtomic,
       address: localStorage.getItem("fixture_account") ?? view.address,
     };
   },

@@ -6,11 +6,6 @@ from pathlib import Path
 from web2_host_setup_base import Stop, require
 from web2_host_setup_record import Record
 
-# `community-open`, which root runs. The service account can change the installed
-# release, so root takes the file only with these bytes.
-OPEN = "source/deploy/linux/web2-upgrade-host/open.py"
-OPEN_SHA256 = "056e0f188a4814c5c493791dcedb6e5297500898fcb2f547b156541d9cf6bf17"
-
 
 class UnitSteps(Record):
     def credential(self):
@@ -21,14 +16,7 @@ class UnitSteps(Record):
         row = self.node("web2-host-agent-cli.ts", "--action", action, "--config", self.host / "agent.json", installed=True)
         return {k: row[k] for k in ("unitName", "emittedUnitPath", "unitSha256")}
 
-    def install_command(self):
-        """The way back to the setup page once the permanent unit runs."""
-        data = (self.release / OPEN).read_bytes()
-        require(hashlib.sha256(data).hexdigest() == OPEN_SHA256, "installed_command_changed", file=OPEN)
-        self.write(self.h.commands / "community-open", data, 0o755)
-
     def install_units(self):
-        self.install_command()
         for unit, name in ((self.done["agent_unit"], self.units["agent"]), (self.done["provisioned"], self.units["web"])):
             data = Path(unit["emittedUnitPath"]).read_bytes()
             require(unit["unitName"] == name and hashlib.sha256(data).hexdigest() == unit["unitSha256"], "emitted_unit_changed")

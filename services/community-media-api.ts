@@ -164,7 +164,7 @@ export async function communityMediaApi(
     if (!action && request.method === "GET")
       return Response.json(await service.status(id!, actor), { headers });
     if (!action && request.method === "DELETE")
-      return Response.json(await service.withdraw(id!, actor, "unsent"), { headers });
+      return Response.json(await service.withdraw(id!, actor), { headers });
     if (action === "upload" && request.method === "PUT") {
       // Authorize ownership before reading the bounded request body.
       const record = await service.owned(id!, actor);

@@ -19,13 +19,10 @@ const INSTALLATION = "pairing-renewal";
 const realNow = Date.now;
 let offset = 0;
 Date.now = () => realNow() + offset;
-let holdLease = false, letThrough = 0;
-let release = () => {};
-process.on("message", (message: { advance?: number; holdLease?: boolean; letThrough?: number; release?: boolean }) => {
+let holdLease = false;
+process.on("message", (message: { advance?: number; holdLease?: boolean }) => {
   offset += message.advance ?? 0;
   holdLease = message.holdLease ?? holdLease;
-  letThrough = message.letThrough ?? letThrough;
-  if (message.release) release();
   process.send!({ applied: true });
 });
 // Only the service itself may keep this process alive.
@@ -34,7 +31,7 @@ process.channel?.unref();
 const keys = generateKeyPairSync("ed25519");
 const trust = { keyId: INSTALLATION, spki: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64") };
 const privateKey = new Uint8Array(keys.privateKey.export({ format: "der", type: "pkcs8" }));
-const signedRelease = signRecord({}, trust, privateKey);
+const release = signRecord({}, trust, privateKey);
 const bindingPolicy = signRecord({ target: { environment: { HOME } } }, trust, privateKey);
 const wizardDirectory = join(root, "wizard");
 const pairingNonceDirectory = join(root, "pairing");
@@ -45,13 +42,13 @@ await writeFile(join(root, "service-secrets", "backend.json"), JSON.stringify({ 
 Object.assign(globalThis, {
   __piratePairingRenewal: {
     binding: {
-      bootstrap: signedRelease, trust, policy: bindingPolicy,
+      bootstrap: release, trust, policy: bindingPolicy,
       lease: {
         installationId: INSTALLATION,
         assertHeld: async () => {
-          if (!holdLease || letThrough-- > 0) return;
+          if (!holdLease) return;
           process.send!({ leaseWaiting: true });
-          await new Promise<void>((resolve) => { release = resolve; });
+          await new Promise(() => {});
         },
       },
     },
@@ -81,7 +78,7 @@ await writeFile(runtimeProfileFile, JSON.stringify({
 }), { mode: 0o600 });
 const configurationFile = join(root, "web2-local-installation.json");
 await writeFile(configurationFile, JSON.stringify({
-  schema: "pirate.web2-local-installation/1", release: signedRelease, trust, runtimeProfileFile,
+  schema: "pirate.web2-local-installation/1", release, trust, runtimeProfileFile,
 }), { mode: 0o600 });
 
 const serviceUrl = new URL("../../deploy/linux/web2-service.ts", import.meta.url).href;

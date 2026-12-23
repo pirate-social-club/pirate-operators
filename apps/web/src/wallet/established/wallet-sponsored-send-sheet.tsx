@@ -36,7 +36,7 @@ import {
 import { checkRecipient } from "./winnings-send-model.ts";
 import { sameSendQuote, sendUnsettled } from "../quoted-send.ts";
 import type { WalletSendQuoteV1 } from "../contracts.ts";
-import type { HostedSendOutcome } from "../hosted-send.ts";
+import type { RewardWalletOutcome } from "../../live/reward-wallet.ts";
 import { checkUntilAnswered, type Checking } from "../../../../../packages/page/check-until-answered.ts";
 export type { WalletSponsoredSendDependencies } from "../sponsored-send-ports.ts";
 type Sender = Readonly<{ address: string }>;
@@ -62,15 +62,6 @@ const FINAL = ["confirmed", "cancelled", "reverted", "abandoned"];
 
 const short = (address: string) =>
   `${address.slice(0, 6)}…${address.slice(-4)}`;
-
-/** The day only when it was not today. */
-const askedAt = (value: number) => {
-  const at = new Date(value);
-  const time = at.toLocaleTimeString(undefined, { timeStyle: "short" });
-  return at.toDateString() === new Date().toDateString()
-    ? `at ${time}`
-    : `on ${at.toLocaleDateString(undefined, { dateStyle: "medium" })} at ${time}`;
-};
 
 /** Paper Flows/Wallet/Send: what one recorded send looks like now. */
 function sendResult(
@@ -162,10 +153,7 @@ function SponsoredSendSheet(
   const USDC = network.token;
   const DECIMALS = network.decimals;
   const [quote, setQuote] = createSignal<WalletSendQuoteV1>();
-  const [hostedOutcome, setHostedOutcome] = createSignal<HostedSendOutcome>();
-  /** The wallet has been asked in this sheet, and may send from then on. */
-  const [hostedAsked, setHostedAsked] = createSignal(false);
-  const [earlierSend, setEarlierSend] = createSignal(dependencies.hosted?.asked() ?? null);
+  const [hostedOutcome, setHostedOutcome] = createSignal<RewardWalletOutcome>();
   const [step, setStep] = createSignal<Step>("loading");
   const [sender, setSender] = createSignal<Sender>();
   const [balance, setBalance] = createSignal<bigint>();
@@ -192,10 +180,6 @@ function SponsoredSendSheet(
   const [submitting, setSubmitting] = createSignal(false);
   const [error, setError] = createSignal("");
   const [reloadRequired, setReloadRequired] = createSignal(false);
-  /** An earlier send left in this tab still has the wallet. */
-  const [heldHere, setHeldHere] = createSignal(false);
-  const reload = () =>
-    dependencies.reload ? dependencies.reload() : window.location.reload();
   const [returnConflict, setReturnConflict] = createSignal(false);
   let returnChecked = false;
   const [idempotencyKey, setIdempotencyKey] = createSignal(
@@ -259,9 +243,6 @@ function SponsoredSendSheet(
     } catch {
       /* A form hint grants no authority. */
     }
-    // The first read may have been too early to see the send, and a wallet that
-    // never answered may have sent.
-    if (hostedOutcome() !== undefined || hostedAsked()) notification.confirmed?.();
     shutdown();
     props.onClose();
   };
@@ -272,7 +253,6 @@ function SponsoredSendSheet(
     if (busy() || !alive) return;
     setBusy(true);
     setError("");
-    setHeldHere(false);
     try {
       await operation();
     } catch (cause) {
@@ -281,9 +261,7 @@ function SponsoredSendSheet(
           versionMismatch();
         else if (cause instanceof WalletPortInputError) {
           setError(cause.message);
-          setHeldHere(cause.reload);
-          // After a visit to the wallet the form would offer a second send.
-          if (hostedOutcome() === undefined) setStep("details");
+          setStep("details");
         } else {
           setError(
             "The send could not be completed. Check its recorded status before trying again.",
@@ -583,14 +561,8 @@ function SponsoredSendSheet(
         setSubmitting(true);
         setStep("status");
         try {
-          const result = await dependencies.hosted.open(
-            signInAbort.signal,
-            () => setHostedAsked(true),
-          );
+          const result = await dependencies.hosted.open(signInAbort.signal);
           if (alive) setHostedOutcome(result);
-          // Whatever the wallet answered, money may have moved there, also when
-          // the member closed this sheet before the answer.
-          notification.confirmed?.();
         } finally {
           if (alive) setSubmitting(false);
         }
@@ -765,9 +737,6 @@ function SponsoredSendSheet(
       <ModalContent
         class="flex max-h-[88dvh] min-h-[360px] w-full flex-col gap-4 overflow-y-auto px-5 pb-6 pt-4 md:max-w-[480px] md:px-7 md:pb-7 md:pt-7"
         mobileSide="bottom"
-        // A press in the wallet's own window asks to close as this button does,
-        // so meanwhile only the button below closes.
-        hideCloseButton={!!dependencies.hosted && busy()}
       >
         <ModalHeader class="text-start">
           <ModalTitle class={ownHeading() ? "sr-only" : undefined}>
@@ -779,28 +748,7 @@ function SponsoredSendSheet(
             </Type>
           </Show>
           <Show when={dependencies.hosted && step() !== "status" && !error()}>
-            <Show
-              when={earlierSend()}
-              fallback={<ModalDescription>{network.feeDescription}</ModalDescription>}
-            >
-              {(at) => (
-                <div class="flex flex-col items-start gap-2">
-                  <ModalDescription>
-                    You asked your wallet to send {askedAt(at())}. Check there first.
-                  </ModalDescription>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      dependencies.hosted!.putAway();
-                      setEarlierSend(null);
-                    }}
-                  >
-                    Dismiss
-                  </Button>
-                </div>
-              )}
-            </Show>
+            <ModalDescription>{network.feeDescription}</ModalDescription>
           </Show>
         </ModalHeader>
         {/* A recorded send shows it in place of its own line. */}
@@ -824,7 +772,13 @@ function SponsoredSendSheet(
               </Type>
             </Show>
             <Show when={reloadRequired()}>
-              <Button onClick={reload}>
+              <Button
+                onClick={() =>
+                  dependencies.reload
+                    ? dependencies.reload()
+                    : window.location.reload()
+                }
+              >
                 Reload wallet
               </Button>
             </Show>
@@ -916,29 +870,17 @@ function SponsoredSendSheet(
                   </Type>
                 </Show>
               </Show>
-              <Show
-                when={heldHere()}
-                fallback={
-                  <Button disabled={busy()} onClick={() => void begin()}>
-                    Next
-                  </Button>
-                }
-              >
-                <Button onClick={reload}>Reload</Button>
-              </Show>
+              <Button disabled={busy()} onClick={() => void begin()}>
+                Next
+              </Button>
               <Show when={dependencies.hosted}>
-                {/* The wallet may never answer. Nothing was asked of it yet. */}
-                <Show
-                  when={!busy()}
-                  fallback={<Button variant="outline" onClick={close}>Cancel</Button>}
+                <Button
+                  variant="outline"
+                  disabled={busy()}
+                  onClick={() => void run(() => dependencies.hosted!.history())}
                 >
-                  <Button
-                    variant="outline"
-                    onClick={() => void run(() => dependencies.hosted!.history())}
-                  >
-                    Open wallet history
-                  </Button>
-                </Show>
+                  Open wallet history
+                </Button>
               </Show>
             </div>
           </Match>
@@ -1122,13 +1064,7 @@ function SponsoredSendSheet(
               </Show>
               <Show when={dependencies.hosted}>
                 <Type role="status">
-                  {!submitting()
-                    ? hostedOutcome()?.accountChanged
-                      ? "The account in your wallet changed. Check both accounts for this send."
-                      : "Check your wallet for sends you approved."
-                    : hostedAsked()
-                      ? "Your wallet may still send after you close this."
-                      : "Opening your wallet."}
+                  Check your wallet for sends you approved.
                 </Type>
                 <Show when={hostedOutcome()?.hash}>
                   <Type class="break-all text-sm">
@@ -1155,8 +1091,8 @@ function SponsoredSendSheet(
               <Show when={record() === null}>
                 <Button
                   variant="ghost"
-                  disabled={!dependencies.hosted && (busy() || submitting())}
-                  onClick={dependencies.hosted ? close : requestClose}
+                  disabled={busy() || submitting()}
+                  onClick={requestClose}
                 >
                   Close
                 </Button>

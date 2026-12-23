@@ -215,7 +215,7 @@ test("owner budget grants bind the unregistered policy and cap every paid resour
     () =>
       validateOwnerGrant(
         grant({
-          limits: { ...grant().limits, postFeeWei: "10000000000000000001" },
+          limits: { ...grant().limits, postFeeWei: "1000000000000000000" },
         }),
       ),
     /owner_grant_exceeds_test_bounds/,

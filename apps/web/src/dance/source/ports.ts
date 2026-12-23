@@ -59,24 +59,6 @@ export const danceTargetKey = (s: DanceTarget & { accountId: string }) =>
     s.reference?.revision ?? null,
     s.offerId,
   ]);
-/** The dance that a prepared command is for. */
-export function commandTarget(command: {
-  readonly targetKey?: string;
-}): DanceCaptureTarget {
-  const [accountId, communityId, songKey, songRevision, audioSha256, id, revision, offerId] =
-    JSON.parse(command.targetKey!) as [
-      string, string, string, number, string, string | null, number | null, string | null,
-    ];
-  return {
-    accountId,
-    communityId,
-    songKey,
-    songRevision,
-    audioSha256,
-    reference: id === null ? null : { id, revision: revision! },
-    offerId,
-  };
-}
 export const danceScopeKey = (s: DanceScope) =>
   JSON.stringify([danceTargetKey(s), s.sessionKey]);
 export function assertCapture(c: DanceCapture, s: DanceCaptureTarget) {
@@ -161,12 +143,6 @@ export interface DancePrivateMediaPort {
     signal: AbortSignal,
   ): Promise<MediaStatus>;
   retry(
-    capture: DanceCapture,
-    mediaId: string,
-    signal: AbortSignal,
-  ): Promise<MediaStatus>;
-  /** Safe to repeat. The dance may be of another song of the same account. */
-  withdraw(
     capture: DanceCapture,
     mediaId: string,
     signal: AbortSignal,

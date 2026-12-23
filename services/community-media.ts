@@ -420,17 +420,8 @@ export class CommunityMedia {
     await this.ports.enqueue(id).catch(() => {});
     return this.statusOf(queued);
   }
-  /** With `unsent`, a private recording that a review already has is refused.
-   * The save below fails if a submission arrives after this read. */
-  async withdraw(id: string, actor: MediaActor, only?: "unsent") {
+  async withdraw(id: string, actor: MediaActor) {
     const record = await this.owned(id, actor);
-    requireMedia(
-      only !== "unsent" ||
-        record.purpose !== "private-review" ||
-        !record.submissionId,
-      "media_submitted",
-      409,
-    );
     const removed = terminal(record)
       ? record
       : await this.ports.repository.save(record, {

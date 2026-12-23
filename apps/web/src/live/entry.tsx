@@ -58,7 +58,7 @@ import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
-import { holdWallet, WalletBusyError } from "../wallet/wallet-lock.ts";
+import { holdWallet } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -425,10 +425,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   // Until /api/session answers, the visitor may already be signed in, and
   // starting sign-in would discard that answer. Capabilities may still load.
-  // Only the community's own no takes the button away: a failed read of what it
-  // offers is no answer, and without a button there is no way on.
-  const signInPossible = () => sessionReady() && capabilities()?.signIn !== false;
-  const signInAvailable = () => Boolean(boot()) && signInPossible();
+  const signInAvailable = () =>
+    Boolean(
+      boot() &&
+        sessionReady() &&
+        (!capabilitiesReady() || capabilities()?.signIn === true),
+    );
   const [danceSwitchPending, setDanceSwitchPending] = createSignal<
     string | null
   >(null);
@@ -913,15 +915,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     navigateInApp("/#/");
   }
-  let newestRead: Promise<void> | undefined;
-  /** A later read takes the place of this one, so whoever waits, waits for it.
-   * `keep: false` is for a sign-in that has just replaced the old session. */
-  async function refreshSession(options?: { keep?: boolean }) {
-    let read = (newestRead = readSession(options));
-    await read;
-    while (read !== newestRead) await (read = newestRead);
-  }
-  async function readSession({ keep = true } = {}) {
+  /** `keep: false` is for a sign-in that has just replaced the old session. */
+  async function refreshSession({ keep = true } = {}) {
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
@@ -1455,9 +1450,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pendingSignInLearning = undefined;
         return;
       }
-      setSignInSheet(
-        !(failure instanceof WalletBusyError) ? "failed" : failure.here ? "held" : "busy",
-      );
+      setSignInSheet("failed");
       return;
     } finally {
       if (signInGuard.isActive(attempt)) {
@@ -1982,9 +1975,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
-  // As with Sign in, only the community's own no takes Join away.
   const membershipSupported = () =>
-    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
+    Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -2015,7 +2007,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!membershipSupported() || walletPage || busy() || settling() || practiceOpen() || !boot()) return;
     const community = boot()!.communityId, intent = ++joinIntent;
     if (!session()) {
-      if (!signInPossible()) return;
+      if (capabilities()?.signIn !== true) return;
       await startFreshSignIn();
     }
     if (intent !== joinIntent || boot()?.communityId !== community || !session()) return;
@@ -2024,7 +2016,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const shellMembership = () => {
     // Without a way to sign in there is no Join to press.
-    if (!membershipSupported() || (!session() && !signInPossible())) return undefined;
+    if (!membershipSupported() || (!session() && capabilities()?.signIn !== true)) return undefined;
     const current = memberView(), joined = acceptedJoin(current);
     const blocked = current.join?.state === "blocked" ? current.join : undefined;
     return {
@@ -2153,10 +2145,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
-  const recheckWalletSession = async () => {
-    if (walletPage && session() && !busy() && !settling() &&
-      document.visibilityState !== "hidden") await refreshSession();
-  };
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
@@ -2164,17 +2152,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   window.addEventListener("focus", recheckDanceSession);
   window.addEventListener("pageshow", recheckDanceSession);
   document.addEventListener("visibilitychange", recheckDanceSession);
-  window.addEventListener("focus", recheckWalletSession);
-  window.addEventListener("pageshow", recheckWalletSession);
-  document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
     window.removeEventListener("pageshow", recheckDanceSession);
     document.removeEventListener("visibilitychange", recheckDanceSession);
-    window.removeEventListener("focus", recheckWalletSession);
-    window.removeEventListener("pageshow", recheckWalletSession);
-    document.removeEventListener("visibilitychange", recheckWalletSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
   let handleReturnFocus: HTMLElement | undefined;
@@ -2420,8 +2402,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           ended={sessionEnded()}
           titleInHeader={!walletPage || location.pathname === "/wallet"}
           onRetry={() => void refresh()}
-          // Also while the community could not load: the sheet then says so.
-          onSignIn={signInPossible() ? () => void startFreshSignIn() : undefined}
+          onSignIn={signInAvailable() ? () => void startFreshSignIn() : undefined}
           onSignOut={(gateRoute() === "settings" || gateRoute() === "profile") && viewer()
             ? () => void profileLogout().catch(() => toast.error("That didn’t work. Try again."))
             : undefined}
@@ -2439,7 +2420,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           canSignIn={signInAvailable()}
           busy={busy() || settling()}
           onSignIn={() => void startFreshSignIn()}
-          checkSession={recheckWalletSession}
         />
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>

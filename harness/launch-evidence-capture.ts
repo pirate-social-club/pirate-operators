@@ -57,21 +57,23 @@ function catalogReply(url: string, reply: Row, catalog: Row) {
 function cloudflareReply(url: string, reply: Row, sql?: string): Row {
   insist(reply.success === true && (reply.errors === null || Array.isArray(reply.errors) && !reply.errors.length),
     "journal_values_readback_unconfirmed");
-  const page = reply.result_info, path = new URL(url).pathname, result = reply.result;
-  // R2 alone pages by a cursor. everyBucket follows it.
-  const byCursor = path.endsWith("/r2/buckets");
+  const page = reply.result_info;
   const out: Row = { success: true, errors: [] };
   if (page != null) {
     const info = object(page);
-    insist((byCursor || !info.cursor) && !info.cursors, "journal_values_readback_incomplete");
-    out.result_info = fields(info, ["total_count", "total_pages", "count", "page", "per_page", ...(byCursor ? ["cursor"] : [])]);
+    insist(!info.cursor && !info.cursors, "journal_values_readback_incomplete");
+    out.result_info = fields(info, ["total_count", "total_pages", "count", "page", "per_page"]);
   }
+  const path = new URL(url).pathname, result = reply.result;
   if (path.endsWith("/d1/database")) {
     out.result = list(result, row => fields(row, ["name"]));
-  } else if (byCursor) {
-    const { buckets, cursor, truncated } = object(result), info = object(page ?? {});
-    insist(!cursor && (info.cursor || !truncated && !info.is_truncated && !info.truncated), "journal_values_readback_incomplete");
-    out.result = list(buckets, row => fields(row, ["name"]));
+  } else if (path.endsWith("/r2/buckets")) {
+    const page = object(result);
+    insist(!page.cursor && !page.truncated && !object(reply.result_info ?? {}).is_truncated &&
+      !object(reply.result_info ?? {}).truncated, "journal_values_readback_incomplete");
+    out.result = list(page.buckets, row => fields(row, ["name"]));
+    const total = object(reply.result_info ?? {}).total_count;
+    insist(total === undefined || total === (out.result as unknown[]).length, "journal_values_readback_incomplete");
   } else if (path.endsWith("/workers/workers")) {
     out.result = list(result, (row) => fields(row, ["name", "deployed_on"]));
   } else if (path.endsWith("/settings")) {
@@ -100,9 +102,7 @@ function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0
   const source: Replies = {
     async take(url, sql) {
       // The time before the request, so a slow reply never looks newer than it is.
-      // The entry takes its place now, so reads that run together stay in this order.
-      const read = { url, ...(sql === undefined ? {} : { sql }), capturedAtMs: ports.now() } as Read;
-      reads.push(read);
+      const capturedAtMs = ports.now();
       let reply: Row;
       try {
         const response = await ports.fetch(url, { headers: { authorization: "Bearer " + token, "content-type": "application/json" },
@@ -115,7 +115,8 @@ function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0
       } catch { throw new CommunityError("evidence_capture_provider_refused", 503); }
       const response = catalog ? catalogReply(url, reply, catalog) : cloudflareReply(url, reply, sql);
       insist(!JSON.stringify(response).includes(token), "evidence_capture_has_secret");
-      return read.response = response;
+      reads.push({ url, ...(sql === undefined ? {} : { sql }), capturedAtMs, response });
+      return response;
     },
     finish() {},
   };
@@ -162,23 +163,6 @@ export async function captureInventory(files: { config: string; custody: string;
   return { phase, undeployedWorkers, sha256 };
 }
 
-/** Every bucket of the account. Cloudflare may give fewer than `per_page`, and
- * only a reply without a cursor is the last one. */
-async function everyBucket(source: Replies, url: string) {
-  const all: Row[] = [], followed = new Set<unknown>();
-  for (let cursor: unknown; ;) {
-    const body = await source.take(url + "?per_page=1000" + (cursor ? "&cursor=" + encodeURIComponent(String(cursor)) : ""));
-    const info = (body.result_info ?? {}) as Row;
-    all.push(...body.result as Row[]);
-    if (!info.cursor) {
-      insist(info.total_count === undefined || Number(info.total_count) <= all.length, "journal_values_readback_incomplete");
-      return all;
-    }
-    insist(!followed.has(info.cursor), "journal_values_readback_incomplete");
-    followed.add(cursor = info.cursor);
-  }
-}
-
 /** A queue consumer cannot exist without its queue. Return names only,
  * to the caller's private pipe. Never infer absence from a refused read. */
 export async function captureNames(account: string, ports = live) {
@@ -192,9 +176,11 @@ export async function captureNames(account: string, ports = live) {
       "journal_values_readback_incomplete");
     return result;
   };
-  const [workers, queues, databases, buckets] = await Promise.all([everyPage(source, base + "/workers/workers"),
-    everyPage(source, base + "/queues"), everyPage(source, base + "/d1/database"), everyBucket(source, base + "/r2/buckets")]);
-  return { workers: names(workers), queues: names(queues, "queue_name"), databases: names(databases), buckets: names(buckets) };
+  const workers = names(await everyPage(source, base + "/workers/workers"));
+  const queues = names(await everyPage(source, base + "/queues"), "queue_name");
+  const databases = names(await everyPage(source, base + "/d1/database"));
+  const buckets = names((await source.take(base + "/r2/buckets")).result);
+  return { workers, queues, databases, buckets };
 }
 
 if (import.meta.main) await report(async () => {

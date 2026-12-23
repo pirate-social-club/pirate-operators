@@ -4,18 +4,42 @@
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import { mkdir, open, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { bytes32, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { closeRegistration, runBreak } from "./launch-break.ts";
-import { check, read, remember, sha, timed, type Ports } from "./launch-break-inputs.ts";
+import { check, parsePlan, read, remember, sha, sources, timed, type BreakPlan, type Ports } from "./launch-break-inputs.ts";
 import { terminal } from "./launch-break-terminal.ts";
 import { CLOSE_AFTER_MS, GUARD_AFTER_MS, originCommands, registrationWindow } from "./launch-registration-window.ts";
-import { comparisons, verifySelection } from "./launch-break-rules.ts";
-import { fixedCode, pinnedJSON } from "./launch-cli.ts";
-import { checkInputs, parseSettings } from "./launch-setup-check.ts";
+import { comparisons, verifyInputs, verifySelection, windowOpen } from "./launch-break-rules.ts";
+import { freshLook, validateLook } from "./launch-break-approvals.ts";
+import { pinnedJSON } from "./launch-cli.ts";
 
 type Row = Record<string, unknown>;
+/** The first two exist only after approval 1. The program writes them. */
+const later = ["request", "credential"] as const;
+const approvedKeys = ["origin", "controller", "publisher", "communityKey"] as const;
+
+export function parseSettings(value: Row) {
+  const { schema, directory, approved, pins, ...common } = value;
+  insist(schema === "pirate.launch-setup/1" && typeof directory === "string" && isAbsolute(directory), "setup_settings_invalid");
+  exact(object(approved), [...approvedKeys]);
+  const { complete, ...known } = object(pins), given = object(approved);
+  insist(approvedKeys.every(key => typeof given[key] === "string" && given[key]), "setup_settings_invalid");
+  // A wallet may show an address in mixed case. The Wizard keeps it in lower case.
+  const values: Row = Object.fromEntries(approvedKeys.map(key =>
+    [key, String(given[key]).replace(/^0x[0-9a-fA-F]{40}$/, address => address.toLowerCase())]));
+  const empty = { path: "/later", sha256: "0".repeat(64) };
+  /** The plan of the handoff, with the values that only the owner's approval supplies. */
+  const plan = (own: { name: string; review: string; request: unknown; credential: unknown }): BreakPlan =>
+    parsePlan({ ...common, schema: "pirate.launch-break/1", name: own.name, review: own.review,
+      pins: { ...known, request: own.request, credential: own.credential } });
+  insist(later.every(key => !Object.hasOwn(known, key)), "setup_settings_invalid");
+  // Refuse a wrong setting now and not after approval 1.
+  const early = plan({ name: "-", review: "0x" + "1".repeat(64), request: empty, credential: empty });
+  exact(object(complete), ["path", "sha256"]);
+  return { directory, approved: values, complete: complete as { path: string; sha256: string }, plan, early };
+}
 
 async function locked<T>(directory: string, run: () => Promise<T>) {
   const lock = await open(directory, constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -27,22 +51,12 @@ async function locked<T>(directory: string, run: () => Promise<T>) {
 }
 
 export async function runSetup(file: string, lookFile: string, given: Ports) {
+  const pin = await sha(file), settings = parseSettings(await pinnedJSON(file, pin));
+  const { directory, early, approved } = settings;
+  await privateDirectory(directory);
   let tools: Promise<string> | undefined;
   // The tools folder is large. One start of this program reads it once.
   const ports: Ports = { ...given, release: plan => tools ??= given.release(plan) };
-  /** Names every setting and file that is wrong, and goes no further. */
-  const inspect = async () => {
-    const problems = await checkInputs(file, lookFile, ports);
-    for (const { what, reason } of problems) given.notice(what + " " + reason + ".");
-    insist(!problems.length, "setup_inputs_refused");
-  };
-  let settings: ReturnType<typeof parseSettings>;
-  const pin = await sha(file).catch(async error => { await inspect(); throw error; });
-  try {
-    settings = parseSettings(await pinnedJSON(file, pin));
-    await privateDirectory(settings.directory);
-  } catch (error) { await inspect(); throw error; }
-  const { directory, early, approved } = settings;
   const say = (line: string) => ports.notice(line), origin = originCommands(ports);
   const part = <T>(name: string, run: () => Promise<T>) => timed(directory, name, run);
 
@@ -59,7 +73,10 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
 
     if (!await has("opened")) {
       say("Preparing while the owner enters the name, the keys and the DNS record.");
-      await part("inputs", inspect);
+      freshLook(validateLook(await read(lookFile), pin, 1, null, 0), true);
+      for (const key of sources) if (!later.some(name => name === key) && key !== "workers") await source(key);
+      windowOpen(await source("terms"));
+      await part("tools", () => verifyInputs({ plan: early, io: ports, source }, comparisons(attempt)));
       if (!await has("review")) {
         if (!await has("service")) await createJSON(attempt, "service", service);
         const state = await part("service", () => origin("ready", at("service")));
@@ -141,11 +158,6 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
   }
 
   return locked(directory, async () => {
-    // Before the settings are kept, so that a wrong one can still be corrected.
-    if (!(await readdir(directory)).includes("settings.json")) {
-      say("Checking the settings, the files and the operator tools.");
-      await part("inputs", inspect);
-    }
     // The same settings on every start. This replaces a digest sent by a second person.
     await remember(directory, "settings", { sha256: pin }).catch(() => { throw new CommunityError("setup_settings_changed"); });
     const attempts = (await readdir(directory)).filter(name => /^attempt-[0-9]+$/.test(name)).length;
@@ -155,28 +167,19 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
   });
 }
 
-const endings: Record<string, string> = {
-  setup_window_elapsed: "Nothing was registered and registration is closed. Start the same command again when the owner is ready for approval 2.",
-  setup_inputs_refused: "Registration was not opened. Correct what is named above, then start the same command again.",
-};
 if (import.meta.main) {
   process.umask(0o077);
-  const args = process.argv.slice(2), checkOnly = args[0] === "--check";
-  const [file, look, ...rest] = checkOnly ? args.slice(1) : args;
+  const [file, look, ...rest] = process.argv.slice(2);
   if (!file || !look || rest.length) {
     process.stderr.write('{"error":"setup_arguments_required"}\n');
     process.exitCode = 1;
   } else try {
-    if (checkOnly) {
-      const problems = await checkInputs(file, look, terminal);
-      for (const { what, reason } of problems) terminal.notice(what + " " + reason + ".");
-      insist(!problems.length, "setup_inputs_refused");
-      process.stdout.write('{"ok":true,"checked":"settings and files"}\n');
-    } else await runSetup(file, look, terminal);
+    await runSetup(file, look, terminal);
   } catch (error) {
-    const code = fixedCode(error, "setup_stopped");
-    process.stderr.write(JSON.stringify({ error: code }) + "\n" + (endings[code] ??
-      "Stopped. Keep all records. Registration is closed, unless a line above says that it could not be closed. Start the same command again to continue. It never repeats a registration, a signature or a deployment.") + "\n");
+    const code = error instanceof CommunityError && /^[a-z0-9_]{1,96}$/.test(error.code) ? error.code : "setup_stopped";
+    process.stderr.write(JSON.stringify({ error: code }) + "\n" + (code === "setup_window_elapsed"
+      ? "Nothing was registered and registration is closed. Start the same command again when the owner is ready for approval 2.\n"
+      : "Stopped. Keep all records. Registration is closed, unless a line above says that it could not be closed. Start the same command again to continue. It never repeats a registration, a signature or a deployment.\n"));
     process.exitCode = 1;
   }
 }

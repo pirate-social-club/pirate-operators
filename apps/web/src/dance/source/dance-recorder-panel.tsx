@@ -10,20 +10,18 @@ import {
   untrack,
 } from "solid-js";
 import type { SnapshotFrom } from "xstate";
-import { Button, MobilePageHeader, Modal, ModalContent, ModalTitle, Spinner } from "../../design-system.ts";
+import { Button, MobilePageHeader, Spinner } from "../../design-system.ts";
 import {
   assertCurrent,
   danceScopeKey,
   type DanceSourcePorts,
 } from "./ports.ts";
-import { DanceClientError, isDefiniteCaptureRefusal, privateAccessLost } from "../client.ts";
-import { mediaErrorText, MediaHttpError } from "../../media/client.ts";
-import { DanceOriginalHeldError, originalHoldCopy } from "./command-ordering.ts";
+import { isDefiniteCaptureRefusal, privateAccessLost } from "../client.ts";
+import { originalHoldCopy } from "./command-ordering.ts";
 import { createDanceRecorder } from "./dance-recorder.ts";
 import {
   createDanceJourneyActor,
   type DanceJourneyActor,
-  DanceDiscardError,
   type createDanceRecorderMachine,
 } from "./dance-recorder-machine.ts";
 import { OriginalVideoCaptureSurface } from "./video-original-audio-surface.tsx";
@@ -45,23 +43,6 @@ const CONNECTION_LOST: DanceFailure = {
   line: "Reconnect, then try again.",
   action: "Try again",
 };
-
-/** One of the few things that still hold a dance: a camera or a recording of
- * another song that was not sent. */
-const OTHER_DANCE: DanceFailure = {
-  tone: "recoverable",
-  title: "Another dance isn’t finished",
-  line: "Open that song and finish it first.",
-  action: "Back to dance",
-  leaves: true,
-};
-
-/** No answer came at all. Reads and uploads fail with the browser's own
- * TypeError, whose words differ per browser; the Dance client names its own. */
-const offline = (error: unknown): boolean =>
-  (error instanceof DanceOriginalHeldError && offline(error.cause)) ||
-  (error instanceof DanceClientError && error.unknown && error.status === undefined) ||
-  (error instanceof TypeError && /fetch|network|load failed|connection/i.test(error.message));
 
 /** The browser ran out of space while saving the original. Reads the name off
  * any object: a DOMException from another realm is not always an instance of
@@ -253,7 +234,6 @@ export function DanceRecorderPanel(props: {
     const error = state()?.context.error;
     const held = originalHoldCopy(error);
     if (held) return "This recording needs confirmation. Resume to continue.";
-    if (finished() && !error) return "This take expired.";
     if (isDefiniteCaptureRefusal(error) && error.code === "dance_offer_closed")
       return "Offer closed.";
     if (
@@ -294,49 +274,13 @@ export function DanceRecorderPanel(props: {
     }
   };
   /** The failure on screen: only where the one button answers it. */
-  const failure = (): DanceFailure | undefined => {
-    if (postingAllowed() && matches("alreadySent"))
-      return { tone: "calm", title: "That dance was already sent", line: "", action: "Continue" };
-    if (!postingAllowed() || !matches("recovery")) return;
-    const error = state()?.context.error;
-    if (error instanceof DanceDiscardError)
-      return {
-        tone: "recoverable",
-        title: "Couldn’t discard this dance",
-        line:
-          error.cause instanceof Error && error.cause.message === "dance_open_elsewhere"
-            ? "It’s open in another tab."
-            : offline(error.cause)
-              ? CONNECTION_LOST.line
-              : "It’s still here. Try again.",
-        action: "Try again",
-      };
-    if (missingOriginal()) return;
-    if (offline(error)) return CONNECTION_LOST;
-    if (error instanceof MediaHttpError && error.code.startsWith("media_capacity_full"))
-      return { tone: "recoverable", title: "Couldn’t save your dance", line: mediaErrorText(error.code), action: "Try again" };
-    if (finished()) return;
+  const failure = () => {
+    if (!postingAllowed() || !matches("recovery") || finished() || missingOriginal()) return;
     const kind = view()?.kind;
     if (kind === "recovery" || kind === "upload_recovery") return;
-    if (error instanceof DanceOriginalHeldError) return OTHER_DANCE;
+    const error = state()?.context.error;
     return originalHoldCopy(error) ? undefined : captureFailure(error);
   };
-  const discardFailed = () =>
-    matches("recovery") && state()?.context.error instanceof DanceDiscardError;
-  /** A dance is in the way: one of another song, or this song's own that
-   * cannot simply go on. */
-  const canDiscard = () => {
-    if (!postingAllowed() || !matches("recovery") || discardFailed()) return false;
-    const error = state()?.context.error, kind = view()?.kind;
-    return (
-      error instanceof DanceOriginalHeldError ||
-      kind === "recovery" ||
-      kind === "upload_recovery" ||
-      (kind === "upload" && !finished()) ||
-      (finished() && !!error)
-    );
-  };
-  const [asking, setAsking] = createSignal(false, { ownedWrite: true });
   const connectionLost = () => !!state()?.matches({ processing: "interrupted" });
   const status = () => {
     if (state()?.matches({ processing: "resting" }))
@@ -349,7 +293,6 @@ export function DanceRecorderPanel(props: {
         saving: "Saving your recording…",
         uploading: "Uploading your recording…",
       }[state()!.context.stage];
-    if (matches("discarding")) return "Discarding…";
     if (matches("resuming")) return "Resuming your upload…";
     if (matches("recovery")) return errorMessage();
     if (matches("paused"))
@@ -445,7 +388,7 @@ export function DanceRecorderPanel(props: {
                             error
                             tone={shown.tone}
                             title={shown.title}
-                            description={shown.line || undefined}
+                            description={shown.line}
                           />
                         </div>
                       )}
@@ -461,19 +404,7 @@ export function DanceRecorderPanel(props: {
                     >
                       <Spinner label="Preparing recording" />
                     </Show>
-                    <Show when={matches("discarding")}>
-                      <Spinner label="Discarding" />
-                    </Show>
-                    <Show when={failure() && (discardFailed() || matches("alreadySent"))}>
-                      <Button
-                        onClick={() =>
-                          journey?.send({ type: discardFailed() ? "DISCARD" : "RETRY" })
-                        }
-                      >
-                        {failure()!.action}
-                      </Button>
-                    </Show>
-                    <Show when={matches("recovery") && !discardFailed()}>
+                    <Show when={matches("recovery")}>
                       <Show
                         when={
                           view()?.kind === "recovery" ||
@@ -496,6 +427,7 @@ export function DanceRecorderPanel(props: {
                               </Show>
                             }
                           >
+                            <p>This recording session has finished.</p>
                             <Button
                               disabled={!postingAllowed()}
                               onClick={() =>
@@ -507,9 +439,7 @@ export function DanceRecorderPanel(props: {
                           </Show>
                         }
                       >
-                        <Show when={!failure()}>
-                          <p>Your saved recording is ready to upload.</p>
-                        </Show>
+                        <p>Your saved recording is ready to upload.</p>
                         <Button
                           onClick={() =>
                             journey?.send({ type: "RESUME" })
@@ -519,27 +449,6 @@ export function DanceRecorderPanel(props: {
                         </Button>
                       </Show>
                     </Show>
-                    <Show when={canDiscard()}>
-                      <Button variant="outline" onClick={() => setAsking(true)}>
-                        Discard this dance
-                      </Button>
-                    </Show>
-                    <Modal open={asking() && canDiscard()} onOpenChange={setAsking}>
-                      <ModalContent class="flex max-w-[440px] flex-col gap-3" hideCloseButton>
-                        <ModalTitle>Discard this dance?</ModalTitle>
-                        <Button
-                          onClick={() => {
-                            setAsking(false);
-                            journey?.send({ type: "DISCARD" });
-                          }}
-                        >
-                          Discard
-                        </Button>
-                        <Button variant="outline" onClick={() => setAsking(false)}>
-                          Cancel
-                        </Button>
-                      </ModalContent>
-                    </Modal>
                     <Show
                       when={state()?.matches({
                         processing: "interrupted",

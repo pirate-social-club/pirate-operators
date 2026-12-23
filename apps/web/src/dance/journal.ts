@@ -43,20 +43,12 @@ export function hasDanceExpiredOutcome(
 }
 export type DanceCaptureReset =
   | { commandId: string; captureId: string }
-  | {
-      captureId: string;
-      keepUnrelated: true;
-      /** The server was asked about this dance, so a request for it that was
-       * never answered need not be sent again. */
-      settled?: true;
-    };
+  | { captureId: string; keepUnrelated: true };
 export interface DanceJournal {
   reserve(entry: DanceJournalEntry): Promise<DanceJournalEntry>;
   active(scope: DanceJournalScope): Promise<DanceJournalEntry | null>;
   latest(scope: DanceJournalScope): Promise<DanceJournalEntry | null>;
   acknowledge(scope: DanceJournalScope, commandId?: string): Promise<void>;
-  /** This command holds nothing any more. It stays in the history. */
-  putAside?(scope: DanceJournalScope, commandId: string): Promise<void>;
   accept(entry: DanceJournalEntry, receiptJson: string): Promise<void>;
   definiteCaptureReset(
     scope: DanceJournalScope,
@@ -231,12 +223,6 @@ export function danceJournalOperations(
         if (commandId === undefined || v.latest?.commandId === commandId)
           v.latest = undefined;
       }),
-    putAside: (s, commandId) =>
-      transact(s, true, (v) => {
-        if (v.active?.commandId !== commandId) return;
-        (v.history ??= {})[commandId] = v.active;
-        v.active = null;
-      }),
     accept: (e, receiptJson) =>
       transact(e.scope, true, (s) => {
         if (
@@ -251,12 +237,6 @@ export function danceJournalOperations(
             old.receiptJson === receiptJson
           )
             return;
-          // Put aside while its answer was still on the way.
-          const aside = s.history?.[e.commandId];
-          if (aside && !aside.outcome && sameOriginalCommand(aside, e)) {
-            s.history![e.commandId] = { ...e, receiptJson };
-            return;
-          }
           throw Error("dance_journal_conflict");
         }
         s.accepted[e.subject] = { ...e, receiptJson };
@@ -265,19 +245,6 @@ export function danceJournalOperations(
       }),
     definiteCaptureReset: (s, expected) =>
       transact(s, true, (v) => {
-        if (
-          v.active &&
-          expected &&
-          "settled" in expected &&
-          expected.settled === true &&
-          [
-            "submission:" + expected.captureId,
-            "withdraw:" + expected.captureId,
-          ].includes(v.active.subject)
-        ) {
-          (v.history ??= {})[v.active.commandId] = v.active;
-          v.active = null;
-        }
         if (v.active) throw Error("dance_response_unknown");
         const old = v.accepted.capture;
         const oldId = old ? captureId(old, s) : undefined;

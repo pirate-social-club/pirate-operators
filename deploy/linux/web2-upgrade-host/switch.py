@@ -69,10 +69,9 @@ class Switch:
             require(self.h.owner_approved(), "owner_approval_needed_again")
             require(not self.h.approval_expired(), "last_moment_to_begin_passed")
             self.h.verify_owner()
-            self.h.check_space()  # First, because the next ones copy the database.
+            self.h.check_live()
             self.h.check_rewards()
-            self.h.check_space()
-            self.h.check_live()  # Last, because a live can begin at any moment.
+            self.h.check_space()  # Last, right before the stop, and never after it.
         except Stop:
             if not self.h.active(self.web):
                 self.settle("old")  # An earlier run was cut while it stopped the site.
@@ -91,21 +90,12 @@ class Switch:
         left = self.h.leftovers()
         if left:
             # The old service reclaims its own stale lock. The upgrade does not.
-            self.reopen(found=left)
+            self.h.systemctl("reset-failed", self.web)
+            self.h.systemctl("start", self.web)
+            require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, found=left)
+            self.down = False
             raise Stop("old_service_did_not_release", found=left)
-        try:
-            self.h.check_live()  # Nobody can begin one any more. One that just did can still go on.
-        except (Stop, OSError, ValueError, KeyError):  # No answer is a refusal too.
-            self.reopen()
-            raise
         self.disable()
-
-    def reopen(self, **facts):
-        """The old site again. Nothing of it has changed."""
-        self.h.systemctl("reset-failed", self.web)
-        self.h.systemctl("start", self.web)
-        require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, **facts)
-        self.down = False
 
     def disable(self):
         # The web unit wants the agent, so it goes first and returns last.
@@ -165,41 +155,26 @@ class Switch:
             if state["state"] != "completed" and state["journalPhase"] != "starting":
                 return "undo"
             # The reply was lost, or the new version did not answer yet.
-        if state["state"] == "completed":
-            self.require_cleaned(state)
-            return "forward"
-        return "undo"
-
-    def require_cleaned(self, state):
-        """The journal goes last. While it is there the service refuses to start and
-        the new version holds its work, so only `upgrade` again can end this. The
-        saved stage stays one that a repeat and the boot unit continue."""
-        require(state.get("journalPhase") is None, "upgrade_cleanup_unfinished", 5,
-                next="The upgrade is complete, but its journal is still there. Repeat the command. Both services stay stopped until then.")
+        return "forward" if state["state"] == "completed" else "undo"
 
     def go_back(self):
         """The tool decides whether it can still go back. Never force it. Before the
         new version was started that is a rollback, and after it the backup of this
-        upgrade is restored. `undo` is saved first, so a repeat goes on with it.
-        The site was closed all the time, so jobs in the queue are the old version's
-        own and no reason to stay down."""
+        upgrade is restored. `undo` is saved first, so a repeat goes on with it."""
         for _attempt in (1, 2):
             found = self.h.status()
             state, phase = found["state"], found.get("journalPhase")
             if state == "completed":
                 require(found.get("activeGeneration") == self.h.facts["nextGeneration"] and found.get("forwardOnlyBoundaryCrossed") is True,
                         "completed_state_unclear", 5)
-                if phase is not None:
-                    self.mark("held")
-                self.require_cleaned(found)
                 return "forward"  # A person has finished the upgrade with the tool itself.
             if state == "idle":
                 return "back"
             if state == "restoring":
                 # Only a restore that already began may miss the unused new container.
-                self.h.tool("restore-backup", "--successor-never-opened", "--allow-absent-pre-swap-successor")
+                self.h.tool("restore-backup", "--allow-absent-pre-swap-successor")
             else:
-                self.h.tool(*(("restore-backup", "--successor-never-opened") if phase == "starting" else ("rollback",)))
+                self.h.tool("restore-backup" if phase == "starting" else "rollback")
         found = self.h.status()
         if found["state"] == "idle":
             return "back"

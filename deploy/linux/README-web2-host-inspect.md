@@ -87,5 +87,5 @@ Guest, expired, or missing runtime sessions record `authenticated.status: "sign_
 
 - Never mutates state, reclaims locks, resumes jobs, resubmits transactions, or contacts storage/moderation/key-agent providers.
 - Does not invoke Docker or inspect container runtimes; process lifetime checks cover host `/proc` identities recorded in host lease and writer files only.
-- Under active SQLite writes or a hot rollback `-journal`, snapshot copy fails closed with `unstable_sqlite_snapshot`; retry once the write settles. A database that does not fit into the temporary directory with its `-wal` and 16 MiB to spare is refused before the copy (`sqlite_snapshot_too_large`).
+- Under active SQLite writes or a hot rollback `-journal`, snapshot copy fails closed with `unstable_sqlite_snapshot`; retry once the write settles. Each copied SQLite file or `-wal` is capped at 512 MiB (`sqlite_snapshot_too_large`).
 - Does not hash every file in the immutable signed release tree during inspection; it verifies the Ed25519 signatures and execution path bindings on the signed records.

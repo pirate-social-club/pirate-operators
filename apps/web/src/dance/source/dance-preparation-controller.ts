@@ -1,21 +1,16 @@
-import type { DanceJourneyEntry } from "./journey-store.ts";
 import { validateDanceMedia } from "./dance-upload-controller.ts";
-import type { AnyDanceReview, DanceCapture } from "../capture.ts";
+import type { DanceCapture } from "../capture.ts";
 // Adapted from c7 dance-preparation-controller: original prepare/start/reconcile
 // and closeTerminal ownership, with V5's combined reservation/consent boundary.
 
 import {
   DanceClientError,
   isDefiniteCaptureRefusal,
-  isDefiniteRefusal,
   privateAccessLost,
 } from "../client.ts";
 import {
   assertCapture,
   assertCurrent,
-  captureTarget,
-  commandTarget,
-  type DanceScope,
   type DanceSourcePorts,
   danceTargetKey,
 } from "./ports.ts";
@@ -25,13 +20,10 @@ import {
   type DanceCaptureContext,
   type DanceObjectivesContext,
 } from "./dance-preparation-api.ts";
-import { MediaHttpError } from "../../media/client.ts";
 import { assertDanceReview } from "./dance-review-api.ts";
 import {
   acceptedCaptureMatches,
   assertCaptureCommand,
-  commandReviewId,
-  isVisibilityCommand,
   requireCommandPorts,
   DanceOriginalHeldError,
   reconcileCaptureExpiry,
@@ -67,33 +59,12 @@ export type DancePreparationView =
       readonly kind: "upload_recovery" | "terminal" | "expired";
       readonly session: DanceSession;
       readonly context: null;
-      /** There was a recording and nobody will review it. */
-      readonly unsent?: true;
     };
-
-/** No verdict can come any more: it is final, or the time for one is past, and
- * then the server refuses it. */
-const reviewOver = (review: AnyDanceReview) =>
-  review.state === "expired" ||
-  (review.canonical?.canonical === true && review.canonical.finality === "safe");
 
 export function createDancePreparationController(
   options: DanceSourcePorts & {
     /** Presentation eligibility; existing original recovery never depends on it. */
     readonly assertFreshPosting?: () => void;
-    /** Takes hold of the camera of a dance, here or on another song. Null
-     * while it is open somewhere. */
-    readonly claimLeft?: (
-      scope: DanceScope,
-      captureId: string,
-      signal: AbortSignal,
-    ) => Promise<{
-      /** A recording was saved there. */
-      readonly saved: boolean;
-      /** Removes that recording. */
-      forget(): Promise<void>;
-      release(): Promise<void>;
-    } | null>;
   },
 ) {
   let generation = 0;
@@ -135,14 +106,8 @@ export function createDancePreparationController(
   async function retained(guard: () => void) {
     if (!options.client.retained || !options.client.observe)
       throw Error("dance_source_client_port_unavailable");
-    let value = await options.client.retained();
+    const value = await options.client.retained();
     guard();
-    if (value && isVisibilityCommand(value) && options.client.putAside) {
-      await options.client.putAside(value.commandId);
-      guard();
-      value = await options.client.retained();
-      guard();
-    }
     if (
       value &&
       (value.scope.accountId !== options.scope.accountId ||
@@ -150,54 +115,6 @@ export function createDancePreparationController(
     )
       throw Error("dance_account_changed");
     return value;
-  }
-  /** The server refused this upload, or never answered, before any of it was
-   * sent, and the take's time is over. It cannot be sent any more. */
-  const neverSent = (entry: DanceJourneyEntry) =>
-    entry.upload?.mediaId === null &&
-    entry.upload.put === "not_started" &&
-    entry.submission === "none" &&
-    !!entry.capture &&
-    now() >= entry.capture.expiresAtMs;
-  /** A camera on another song that nobody holds any more, because its page was
-   * left or its time is over, and that recorded nothing. Put it away so it does
-   * not hold this song. */
-  async function putAwayUnused(guard: () => void, signal: AbortSignal) {
-    const left = await requireCommandPorts(options).acceptedCapture();
-    guard();
-    if (!left?.receiptJson || acceptedCaptureMatches(left, options)) return;
-    const old = JSON.parse(left.receiptJson) as DanceCapture;
-    const scope = { ...options.scope, ...captureTarget(old) };
-    const over = now() >= old.expiresAtMs;
-    const claim = over ? null : await options.claimLeft?.(scope, old.captureId, signal);
-    guard();
-    if (!over && !claim) return;
-    try {
-      if (claim?.saved) return;
-      const entry = await options.journal.read(scope, guard);
-      guard();
-      if (
-        entry.capture?.captureId !== old.captureId ||
-        entry.captureUnknown ||
-        (entry.upload && !neverSent(entry)) ||
-        entry.submission !== "none"
-      )
-        return;
-      // Both steps check all of this again under that song's own lock.
-      const left = createDancePreparationController({
-        ...options,
-        scope,
-        currentScope: () => {
-          guard();
-          return scope;
-        },
-      });
-      if (!over) await left.cancelBeforeTake(signal);
-      await left.closeTerminal(signal);
-      guard();
-    } finally {
-      await claim?.release();
-    }
   }
   return {
     async prepare(
@@ -221,18 +138,10 @@ export function createDancePreparationController(
             kind: entry.terminal === "expired" ? "expired" : "terminal",
             session: danceSession(entry.capture, options.media.maximumBytes),
             context: null,
-            ...(entry.upload ? { unsent: true as const } : {}),
           };
         }
         if (entry.submission !== "none" || entry.upload) {
           if (!entry.capture) throw Error("dance_original_command_missing");
-          if (neverSent(entry))
-            return {
-              kind: "expired",
-              session: danceSession(entry.capture, options.media.maximumBytes),
-              context: null,
-              unsent: true,
-            };
           if (entry.submission === "accepted" && options.client.observe) {
             const review = await options.client.observe(
               entry.capture.captureId,
@@ -240,7 +149,10 @@ export function createDancePreparationController(
             );
             guard();
             assertDanceReview(review, options.scope, entry.capture);
-            if (reviewOver(review))
+            if (
+              review.canonical?.canonical &&
+              review.canonical.finality === "safe"
+            )
               return {
                 kind: "terminal",
                 session: danceSession(
@@ -302,8 +214,6 @@ export function createDancePreparationController(
         p = options.consent;
       if (p.admission !== "admitted" || acceptedTermsHash !== p.termsHash)
         throw Error("dance_terms_admission_held");
-      // Before this song's lock, so that two songs never wait for each other.
-      await putAwayUnused(guard, signal);
       return options.journal.exclusive(options.scope, guard, async (handle) => {
         let entry = handle.read();
         const original = await retained(guard);
@@ -577,13 +487,12 @@ export function createDancePreparationController(
           );
           guard();
           assertDanceReview(review, options.scope, entry.capture);
-          if (!reviewOver(review))
+          if (
+            !review.canonical?.canonical ||
+            review.canonical.finality !== "safe"
+          )
             throw Error("dance_preparation_resolution_unproven");
-        } else if (
-          entry.upload &&
-          entry.terminal !== "expired" &&
-          !neverSent(entry)
-        ) {
+        } else if (entry.upload && entry.terminal !== "expired") {
           if (!entry.capture || !entry.upload.mediaId)
             throw Error("dance_preparation_resolution_unproven");
           const status = await options.media.status(
@@ -636,177 +545,9 @@ export function createDancePreparationController(
         guard();
       });
     },
-    /**
-     * Puts away the dance that is in the way: this song's own, or the one of
-     * another song. The server is asked first. A dance that it has is freed
-     * here and reported as sent; without an answer everything stays.
-     */
-    async discard(signal: AbortSignal): Promise<"discarded" | "sent"> {
-      const guard = begin(signal),
-        client = requireCommandPorts(options);
-      const held = await retained(guard);
-      const open = !!held && !held.receiptJson && !hasDanceExpiredOutcome(held);
-      let refused: DanceJournalEntry | null = null;
-      if (open && held.path === "captures") {
-        // Whether the server has this reservation is not known. The same
-        // request again says so, and never makes a second one.
-        try {
-          await client.dispatchPrepared(held, signal);
-        } catch (error) {
-          guard();
-          // Nothing was recorded for it yet, so any clear no closes it.
-          if (!isDefiniteRefusal(error)) throw error;
-          refused = held;
-        }
-        guard();
-      }
-      if (refused) {
-        if (refused.targetKey) {
-          const command = refused;
-          await options.journal.exclusive(
-            { ...options.scope, ...commandTarget(command) },
-            guard,
-            async (handle) => {
-              const entry = handle.read();
-              if (
-                entry.captureUnknown &&
-                entry.commands?.capture?.commandId === command.commandId
-              )
-                await handle.save({ captureUnknown: false, commands: undefined });
-              guard();
-            },
-          );
-        }
-        await options.client.putAside?.(refused.commandId);
-        await options.client.acknowledgeRecovery(refused.commandId);
-        guard();
-        return "discarded";
-      }
-      if (open && held.subject.startsWith("withdraw:")) {
-        // Asked for already and not answered: the same request again says how
-        // it ended. A clear no lets go of it, and the dance stays sent.
-        let ended: "discarded" | "sent" = "discarded";
-        try {
-          await options.client.recover(signal);
-        } catch (error) {
-          guard();
-          if (!isDefiniteRefusal(error)) throw error;
-          ended = "sent";
-        }
-        guard();
-        await options.client.resetDefiniteCapture(commandReviewId(held)!, true);
-        guard();
-        return ended;
-      }
-      const wanted = open && held.path !== "captures" ? commandReviewId(held) : null;
-      const accepted = await client.acceptedCapture();
-      guard();
-      const own = (await options.journal.read(options.scope, guard)).capture;
-      guard();
-      const old = [
-        ...(open && held.path === "captures" ? [] : [own]),
-        accepted?.receiptJson
-          ? (JSON.parse(accepted.receiptJson) as DanceCapture)
-          : null,
-      ].find((capture) => capture && (!wanted || capture.captureId === wanted));
-      if (!old) {
-        if (open) throw Error("dance_response_unknown");
-        return "discarded";
-      }
-      const scope = { ...options.scope, ...captureTarget(old) };
-      assertCapture(old, scope);
-      const claim = await options.claimLeft?.(scope, old.captureId, signal);
-      guard();
-      if (options.claimLeft && !claim) throw Error("dance_open_elsewhere");
-      try {
-        return await options.journal.exclusive(scope, guard, async (handle) => {
-          const entry = handle.read();
-          const here = entry.capture
-            ? entry.capture.captureId === old.captureId
-            : entry.captureUnknown;
-          const submitted = async () => {
-            if (!options.client.observe)
-              throw Error("dance_source_client_port_unavailable");
-            try {
-              const review = await options.client.observe(old.captureId, signal);
-              guard();
-              assertDanceReview(review, scope, old);
-              return true;
-            } catch (error) {
-              guard();
-              if (error instanceof DanceClientError && error.code === "dance_not_found")
-                return false;
-              throw error;
-            }
-          };
-          let sent = await submitted();
-          const mediaId = here ? entry.upload?.mediaId : null;
-          if (!sent && mediaId) {
-            try {
-              const status = await options.media.withdraw(old, mediaId, signal);
-              guard();
-              if (
-                status.id !== mediaId ||
-                !["expired", "withdrawn", "revoked"].includes(status.state)
-              )
-                throw Error("dance_preparation_resolution_unproven");
-            } catch (error) {
-              guard();
-              const code = error instanceof MediaHttpError ? error.code : null;
-              // A submission arrived in the meantime, so the server keeps it.
-              if (code === "media_submitted") {
-                sent = await submitted();
-                if (!sent) throw error;
-              }
-              // The server no longer keeps it.
-              else if (code !== "media_not_found") throw error;
-            }
-          }
-          if (!sent) sent = await submitted();
-          if (!sent) await claim?.forget();
-          guard();
-          if (here && !sent) {
-            // Nothing to save when an earlier try came as far as the archive.
-            if (
-              !entry.capture ||
-              entry.captureUnknown ||
-              entry.submission !== "none"
-            ) {
-              await handle.save({
-                capture: old,
-                captureUnknown: false,
-                submission: "none",
-              });
-              guard();
-            }
-            await handle.archive();
-            guard();
-          } else if (here && entry.submission === "unknown") {
-            await handle.save({ submission: "accepted" });
-            guard();
-          }
-          await options.client.resetDefiniteCapture(old.captureId, true);
-          guard();
-          if (here && !sent) {
-            await handle.save({
-              capture: null,
-              upload: null,
-              terminal: null,
-              submission: "none",
-              commands: undefined,
-            });
-            guard();
-          }
-          return sent ? "sent" : "discarded";
-        });
-      } finally {
-        await claim?.release();
-      }
-    },
-    /** Whether there was a reservation to cancel. */
-    async cancelBeforeTake(signal: AbortSignal): Promise<boolean> {
+    async cancelBeforeTake(signal: AbortSignal) {
       const guard = begin(signal);
-      return options.journal.exclusive(options.scope, guard, async (handle) => {
+      await options.journal.exclusive(options.scope, guard, async (handle) => {
         const entry = handle.read(),
           original = await retained(guard);
         if (
@@ -816,10 +557,8 @@ export function createDancePreparationController(
           (original && !original.receiptJson)
         )
           throw Error("dance_response_unknown");
-        if (!entry.capture) return false;
-        await handle.save({ terminal: "canceled" });
+        if (entry.capture) await handle.save({ terminal: "canceled" });
         guard();
-        return true;
       });
     },
   };

@@ -175,12 +175,6 @@ jq -n --arg pin "$(sha256sum "$SETTINGS" | cut -d' ' -f1)" --argjson at "$(date 
     canCreate: $can}' > "$LOOK"
 ```
 
-Check all of it before the page is opened. The check needs no server and changes nothing. It names every setting and file that is wrong, with the reason. After a correction, write `SETTINGS` and `LOOK` again and repeat it, until it answers `"ok":true`.
-
-```sh
-clean_env node harness/launch-setup.ts --check "$SETTINGS" "$LOOK"
-```
-
 ## With the owner
 
 The time that the owner sees starts here. The administrator opens the page. `COMMITMENT` was printed at `awaiting_review`.

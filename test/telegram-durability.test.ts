@@ -44,12 +44,13 @@ function chatActor(id: number): ChatActor {
   };
 }
 
-test("defect 1A: a delivery that stays unknown is repeated a few times, then ends without wedging the chat", async (t) => {
+test("defect 1A: unrecoverable unknown delivery without delivery.recover escalates to terminal unconfirmed without wedging chat or duplicating sends", async (t) => {
   const f = await botFixture();
   t.after(f.dispose);
   f.grants.start(actor);
 
   const calls: Array<{ method: string; text?: string }> = [];
+  let firstCall = true;
   const api = telegramApi(apiConfig, (async (url, init) => {
     const method = String(url).split("/").at(-1)!;
     const body =
@@ -57,7 +58,8 @@ test("defect 1A: a delivery that stays unknown is repeated a few times, then end
         ? (JSON.parse(init.body) as { text?: string })
         : {};
     calls.push({ method, text: body.text });
-    if (body.text === "Home") {
+    if (firstCall) {
+      firstCall = false;
       return new Response("upstream bad gateway", { status: 502 });
     }
     return Response.json({
@@ -72,21 +74,13 @@ test("defect 1A: a delivery that stays unknown is repeated a few times, then end
   outbox.enqueue(actor, "home-1:pin", { kind: "pin", targetEffect: "home-1" });
   outbox.enqueue(actor, "msg-2", { kind: "text", text: "Follow-up prompt" });
 
-  for (const pause of [5_000, 30_000, 120_000]) {
-    await outbox.drain(actor);
-    const { nextAt } = f.store.get<TelegramOutbound>(
-      `outbox:${actorKey(actor)}:0000000000000001`,
-    )!;
-    assert.equal(nextAt - f.now(), pause);
-    f.advance(pause);
-  }
   await outbox.drain(actor);
   await outbox.drain(actor);
 
-  // Four tries, pin cancelled without hitting API, follow-up message
-  // delivered cleanly, and outbox-ready cleared.
+  // First message attempted exactly once (zero duplicate send), pin cancelled without hitting API,
+  // follow-up message delivered cleanly, and outbox-ready cleared.
   assert.deepEqual(calls, [
-    ...Array.from({ length: 4 }, () => ({ method: "sendMessage", text: "Home" })),
+    { method: "sendMessage", text: "Home" },
     { method: "sendMessage", text: "Follow-up prompt" },
   ]);
   assert.equal(f.store.entries("outbox-ready:").length, 0);
@@ -98,7 +92,7 @@ test("defect 1A: a delivery that stays unknown is repeated a few times, then end
   assert.equal(rows[0]!.state, "unknown");
   assert.equal(rows[0]!.unrecoverable, true);
   assert.equal(typeof rows[0]!.escalatedAt, "number");
-  assert.equal(rows[0]!.tries, 4);
+  assert.equal(rows[0]!.tries, 1);
   assert.equal(rows[1]!.state, "cancelled");
   assert.equal(rows[2]!.state, "sent");
 
@@ -106,7 +100,7 @@ test("defect 1A: a delivery that stays unknown is repeated a few times, then end
   assert.equal(escalated.length, 1);
 });
 
-test("defect 1A (crash recovery): a reply cut off by a restart is sent again before the messages after it", async (t) => {
+test("defect 1A (crash recovery): pre-existing sending/unknown row without delivery.recover escalates and unblocks subsequent messages", async (t) => {
   const f = await botFixture();
   t.after(f.dispose);
   f.grants.start(actor);
@@ -126,8 +120,9 @@ test("defect 1A (crash recovery): a reply cut off by a restart is sent again bef
   f.store.set(firstKey, { ...row1, state: "sending", tries: 1 });
 
   await outbox.drain(actor);
-  assert.deepEqual(sentTexts, ["Lost reply", "Delivered after restart"]);
-  assert.equal(f.store.get<TelegramOutbound>(firstKey)?.state, "sent");
+  assert.deepEqual(sentTexts, ["Delivered after restart"]);
+  assert.equal(f.store.get<TelegramOutbound>(firstKey)?.state, "unknown");
+  assert.equal(f.store.get<TelegramOutbound>(firstKey)?.unrecoverable, true);
   assert.equal(f.store.entries("outbox-ready:").length, 0);
 });
 
@@ -197,7 +192,7 @@ test("defect 1B: telegramRuntime schedules earliest due nextAt/retryAt instead o
   await runtime.tick();
   assert.equal(alarms.at(-1), f.now() + 3600_000);
 
-  // A 502 is tried again later, and the last one clears outbox-ready and schedules no follow-up alarm in finally.
+  // Unrecoverable 502 on a single queued message clears outbox-ready and schedules no follow-up alarm in finally.
   f.store.delete(`outbox-ready:${actorKey(chat2)}`);
   const api502 = telegramApi(apiConfig, (async () =>
     new Response("bad gateway", { status: 502 })) as typeof fetch);
@@ -215,12 +210,6 @@ test("defect 1B: telegramRuntime schedules earliest due nextAt/retryAt instead o
     f.now,
   );
   await runtime502.tick();
-  assert.deepEqual(alarms, [f.now() + 15_000, f.now() + 5_000]);
-  for (const pause of [5_000, 30_000, 120_000]) {
-    alarms.length = 0;
-    f.advance(pause);
-    await runtime502.tick();
-  }
   // Only the pre-tick recovery arm (+15_000) fired; finally saw zero pending work and scheduled nothing.
   assert.deepEqual(alarms, [f.now() + 15_000]);
   assert.equal(f.store.entries("outbox-ready:").length, 0);
@@ -777,7 +766,7 @@ test("r2 finding 1 (P1): concurrent drain respects active send lease without fal
   assert.equal(f.store.entries(`outbox-escalated:${actorKey(actor)}:`).length, 0);
   assert.equal(f.store.entries("outbox-ready:").length, 0);
 
-  // Genuinely abandoned/crashed sending row is sent again once the lease expires.
+  // Genuinely abandoned/crashed sending row still escalates once the lease expires.
   const chat2 = chatActor(91002);
   f.grants.start(chat2);
   const chat2Calls: Array<{ method: string; text?: string }> = [];
@@ -818,22 +807,21 @@ test("r2 finding 1 (P1): concurrent drain respects active send lease without fal
   assert.equal(beforeExpiry[1]!.state, "pending");
   assert.equal(chat2Calls.length, 1);
 
-  // At lease expiry: repeats the abandoned row, then its pin and the follow-up.
+  // At lease expiry: escalates abandoned row, cancels dependent pin, delivers follow-up.
   f.advance(1_000);
   await outbox2.drain(chat2);
   const afterExpiry = f.store
     .entries<TelegramOutbound>(`outbox:${actorKey(chat2)}:`)
     .map((entry) => entry.value);
-  assert.equal(afterExpiry[0]!.state, "sent");
-  assert.equal(afterExpiry[1]!.state, "sent");
+  assert.equal(afterExpiry[0]!.state, "unknown");
+  assert.equal(afterExpiry[0]!.unrecoverable, true);
+  assert.equal(afterExpiry[1]!.state, "cancelled");
   assert.equal(afterExpiry[2]!.state, "sent");
   assert.deepEqual(chat2Calls, [
     { method: "text", text: "Crashed Home" },
-    { method: "text", text: "Crashed Home" },
-    { method: "pin", text: undefined },
     { method: "text", text: "After Lease" },
   ]);
-  assert.equal(f.store.entries(`outbox-escalated:${actorKey(chat2)}:`).length, 0);
+  assert.equal(f.store.entries(`outbox-escalated:${actorKey(chat2)}:`).length, 1);
   assert.equal(f.store.get(`outbox-ready:${actorKey(chat2)}`), undefined);
 });
 

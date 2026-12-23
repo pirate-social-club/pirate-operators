@@ -60,21 +60,6 @@ export interface OwnerBudgetGrant {
   };
   earlySupersession?: OwnerEarlySupersessionPermit;
 }
-/**
- * The most a signed grant may allow for its whole period. A number cannot be
- * raised once it is signed, so these are far above what a community uses. The
- * small balance of the publisher wallet protects network fees only. Storage is
- * billed by the pinning provider, and pinAdds and pinBytes are its only total.
- */
-export const OWNER_GRANT_MAXIMA = {
-  songs: 100_000,
-  pinAdds: 1_000_000,
-  pinBytes: 100n * 1024n ** 4n,
-  recognitionRequests: 1_000_000,
-  postFeeWei: 10n * 10n ** 18n,
-} as const;
-/** The most one post may reserve. What it did not cost is given back. */
-export const OWNER_POST_FEE_WEI = 30_000_000_000_000n;
 export type OwnerBudgetAsset =
   | "songs"
   | "pin_adds"
@@ -181,14 +166,10 @@ export function validateOwnerGrant(input: unknown): OwnerBudgetGrant {
     validFrom: integer(g.validFrom, 1, Number.MAX_SAFE_INTEGER),
     expiresAt: integer(g.expiresAt, 1, Number.MAX_SAFE_INTEGER),
     limits: {
-      songs: integer(limits.songs, 1, OWNER_GRANT_MAXIMA.songs),
-      pinAdds: integer(limits.pinAdds, 1, OWNER_GRANT_MAXIMA.pinAdds),
+      songs: integer(limits.songs, 1, 100),
+      pinAdds: integer(limits.pinAdds, 1, 1000),
       pinBytes: amount(limits.pinBytes).toString(),
-      recognitionRequests: integer(
-        limits.recognitionRequests,
-        1,
-        OWNER_GRANT_MAXIMA.recognitionRequests,
-      ),
+      recognitionRequests: integer(limits.recognitionRequests, 1, 1000),
       postFeeWei: amount(limits.postFeeWei).toString(),
     },
   };
@@ -261,11 +242,12 @@ export function validateOwnerGrant(input: unknown): OwnerBudgetGrant {
     "owner_grant_binding_invalid",
     503,
   );
+  // Test-network ceilings. Live values belong in the reviewed execution profile.
   insist(
     amount(grant.limits.pinBytes) > 0n &&
-      amount(grant.limits.pinBytes) <= OWNER_GRANT_MAXIMA.pinBytes &&
+      amount(grant.limits.pinBytes) <= 10n * 1024n ** 3n &&
       amount(grant.limits.postFeeWei) > 0n &&
-      amount(grant.limits.postFeeWei) <= OWNER_GRANT_MAXIMA.postFeeWei,
+      amount(grant.limits.postFeeWei) <= 100000000000000000n,
     "owner_grant_exceeds_test_bounds",
     503,
   );

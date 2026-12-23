@@ -572,7 +572,7 @@ test("the operator's regular tick settles withheld result transactions", async (
   const compact = runtime.replace(/\s+/g, "");
   assert.match(
     compact,
-    /asyncalarm\(\)\{if\(awaitheldForUpgrade\(this\.env,this\.ctx\.storage\)\)return;try\{awaittick\(this\.env,this\.store\);\}/,
+    /asyncalarm\(\)\{try\{awaittick\(this\.env,this\.store\);\}/,
   );
   assert.match(
     compact,

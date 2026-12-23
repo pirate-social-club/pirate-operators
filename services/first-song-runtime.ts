@@ -20,7 +20,6 @@ import {
   reserveOwnerBudget,
   validateOwnerGrant,
   type OwnerBudgetGrant,
-  OWNER_POST_FEE_WEI,
 } from "../packages/release/owner-grant.ts";
 import { requireOwnerGrantScope } from "../packages/release/owner-release.ts";
 import { firstSong } from "./first-song-profile.ts";
@@ -126,7 +125,7 @@ export function publicPostsProfile(deployment: CommunityDeploymentProfile = firs
 const postingLimits = {
   maximumGas: "1000000",
   maximumGasPrice: MAXIMUM_POST_GAS_PRICE.toString(),
-  maximumTotalFee: String(OWNER_POST_FEE_WEI),
+  maximumTotalFee: "30000000000000",
 };
 /**
  * Owner-only unregistered publication. Selected by the configuration's

@@ -102,6 +102,7 @@ test("paired Web2 Wizard retains one original across lost redeem reply and resta
     });
     assert.equal(bad.status, 400);
     assert.equal(bad.body.code, "web2_controller_address_invalid");
+    assert.match(String(bad.body.error), /controller address/);
     assert.equal((await f.state()).selection, null);
     assert.equal(await f.preparationCount(), 0);
     assert.equal(f.broadcasts(), 0);

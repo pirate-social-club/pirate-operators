@@ -17,14 +17,13 @@ import { body, signatureChainId } from "./service-call.ts";
 // Pure helpers live apart so Node-run modules can use them without Workers imports.
 export { body, call, signatureChainId } from "./service-call.ts";
 import { attest } from "./very.ts";
-import { heldForUpgrade, type UpgradeHold } from "./upgrade-hold.ts";
 import type { SpeechBudget } from "./speech-budget.ts";
 import {
   isLearningProfile,
   admittedLearningProfile,
 } from "./learning-profile.ts";
 
-export interface Env extends UpgradeHold {
+export interface Env {
   STATE: DurableObjectNamespace<ServiceState>;
   ROLE: string;
   /** Explicit testnet v2 profile; legacy skeleton fixtures remain local only. */
@@ -183,7 +182,6 @@ export class ServiceState extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(due);
   }
   async alarm() {
-    if (await heldForUpgrade(this.env, this.ctx.storage)) return;
     try {
       await tick(this.env, this.store);
     } finally {

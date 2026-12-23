@@ -214,7 +214,7 @@ export function VeryClaimPresentation(props: {
                 class="self-start text-foreground"
               >
                 {scanWithPhone()
-                  ? "Scan with the Very app on your phone"
+                  ? "Scan with your phone"
                   : "Scan with the Very app"}
               </Type>
               <Show when={props.qr}>

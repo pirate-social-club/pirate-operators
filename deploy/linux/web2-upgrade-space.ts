@@ -10,14 +10,6 @@ const GIB = 1024 ** 3;
 /** Left free on each filesystem after the upgrade, as in host setup. */
 export const UPGRADE_SPACE_RESERVE = 2 * GIB;
 
-/** Free room for whole copies of the database, also for the way back. The command
- * `community-upgrade` asks for the same numbers through web2-upgrade-host-facts.ts.
- * - maintenance: the backup, what the new version wrote (kept by a restore), and
- *   a trial copy, which a repeated restore makes while both are there.
- * - database: what the migration adds, because it can rewrite the largest table,
- *   and the old database, which a restore lays beside the new one. */
-export const UPGRADE_DATABASE_COPIES = { maintenance: 3, database: 2 } as const;
-
 export interface FilesystemSpace {
   device: number;
   free: number;
@@ -80,10 +72,11 @@ export async function requireUpgradeSpace(input: {
   const database = prior.graph.stateRoots.database!;
   const databaseBytes = await folderBytes(database);
   // The successor's release and image are already installed and verified here.
-  // What is left are the copies of the database.
+  // What is left is the backup, its trial restore, and the migration, which can
+  // rewrite the largest table.
   const needs: Array<[folder: string, bytes: number]> = [
-    [prior.target.maintenanceDirectory, UPGRADE_DATABASE_COPIES.maintenance * databaseBytes],
-    [database, UPGRADE_DATABASE_COPIES.database * databaseBytes],
+    [prior.target.maintenanceDirectory, 2 * databaseBytes],
+    [database, databaseBytes],
     [prior.target.stateRoot, 0],
     [successor.bindingDirectory, 0],
     [successor.graph.releaseRoot, 0],

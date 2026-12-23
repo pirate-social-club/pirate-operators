@@ -74,7 +74,6 @@ import { preparePin } from "../../packages/community/ipfs.ts";
 import {
   ownerGrantDigest,
   validateOwnerGrant,
-  type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
 import { CATALOG_OWNER_POLICY_VERSION } from "../../packages/community/owner-policy.ts";
 import { catalogPhaseTransitionStatements } from "../../packages/community/catalog-phase-transition.ts";
@@ -97,7 +96,7 @@ import {
   type SignedServiceRequest,
 } from "../../packages/moderation/pairing.ts";
 
-export async function web2FirstSongFixture(options: { localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
+export async function web2FirstSongFixture(options: { localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
   const community = await communityRuntime(),
     mf = new Miniflare({
@@ -229,7 +228,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         },
         validFrom: now - 60,
         expiresAt: now + (options.ownerWindowSeconds ?? 3600),
-        limits: options.limits ?? {
+        limits: {
           songs: 3,
           pinAdds: 15,
           pinBytes: String(64 * 1024 * 1024),
@@ -1020,7 +1019,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     return {
       // Actual selected application fixture; callers may join further runtimes
       // without a second server, authority mock or publishing attachment.
-      application: { env, deployment, grant, fetch: call, configuration: c.current, db: community.db,
+      application: { env, deployment, fetch: call, configuration: c.current, db: community.db,
         /** One complete Directory read through the counted gateway. */
         liveConfiguration: current },
       /** Hooks for what the installed community pinner is told. */

@@ -22,7 +22,6 @@ const MIB = 1024 ** 2, GIB = 1024 ** 3;
 // 1. A filesystem is missed, or folders that share one are each compared alone.
 // 2. The operator cannot see how much is free, needed or missing.
 // 3. A folder that does not exist yet stops the check.
-// 4. There is room to go forward, but not to go back.
 test("an upgrade adds up what each filesystem needs and names every short one", async t => {
   const base = await mkdtemp(join(await realpath(tmpdir()), "upgrade-space-"));
   t.after(() => rm(base, { recursive: true, force: true }));
@@ -42,18 +41,11 @@ test("an upgrade adds up what each filesystem needs and names every short one", 
     return { lines, error };
   };
   const everything = [at("maintenance"), database, at("state"), at("plans"), at("release"), ...docker].join(", ");
-  // Of 4 MiB: the backup, the state that a restore keeps and its trial copy, then
-  // the growth of the migration and the old database beside it. And 2 GiB to spare.
-  assert.deepEqual(await check(() => [1, 2 * GIB + 20 * MIB]),
+  // Two copies for the backup and one for the migration, 12 MiB, and 2 GiB to spare.
+  assert.deepEqual(await check(() => [1, 2 * GIB + 12 * MIB]),
     { lines: [`Disk space on ${everything}: 2.0 GiB free, 2.0 GiB required.`], error: undefined });
-  assert.deepEqual(await check(() => [1, 2 * GIB + 19 * MIB]), { error: "web2_upgrade_disk_space_insufficient",
+  assert.deepEqual(await check(() => [1, 2 * GIB + 11 * MIB]), { error: "web2_upgrade_disk_space_insufficient",
     lines: [`Disk space on ${everything}: 2.0 GiB free, 2.0 GiB required, 1 MiB short. Free or add space, then run the upgrade again.`] });
-
-  for (const [folder, copies] of [[at("maintenance"), 3], [database, 2]] as const) {
-    const alone = (free: number) => check(path => path === folder ? [2, free] : [1, 50 * GIB]);
-    assert.equal((await alone(2 * GIB + copies * 4 * MIB)).error, undefined, folder);
-    assert.equal((await alone(2 * GIB + copies * 4 * MIB - 1)).error, "web2_upgrade_disk_space_insufficient", folder);
-  }
 
   // Every folder on a filesystem of its own, and each of them short in turn.
   const folders = everything.split(", ");

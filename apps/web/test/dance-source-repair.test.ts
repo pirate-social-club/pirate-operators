@@ -244,8 +244,13 @@ for (const revisionOnly of [false, true])
       original.receiptJson,
     );
   });
-test("B cannot clear an active, uncertain or unsent A to free the constant capture subject", async () => {
-  for (const phase of ["prepared", "unsent", "removed"] as const) {
+test("B cannot clear active, uncertain or non-safe A to free the constant capture subject", async () => {
+  for (const phase of [
+    "prepared",
+    "accepted_pending",
+    "reorg",
+    "removed",
+  ] as const) {
     const x = actualClientSimulation(),
       a = await x.client.prepareCapture!(
         danceTargetKey(scope),
@@ -255,15 +260,10 @@ test("B cannot clear an active, uncertain or unsent A to free the constant captu
         acceptedConsent,
       );
     if (phase !== "prepared") await x.client.dispatchPrepared!(a);
-    if (phase === "unsent") {
-      const { reply } = x.transport;
-      x.transport.reply = async (path, init) =>
-        init?.method ? reply(path, init) : Response.json({ error: "not_found" }, { status: 404 });
-    }
-    if (phase === "removed") {
+    if (phase === "reorg" || phase === "removed") {
       const r = simulatedCanonicalReview(x.f.c, "pass");
       r.canonical!.canonical = false;
-      Object.assign(r.canonical!, { removed: true });
+      if (phase === "removed") Object.assign(r.canonical!, { removed: true });
       x.reviews.set(x.f.c.captureId, r);
     }
     const target = { ...scope, songKey: hash(90) },
@@ -285,28 +285,6 @@ test("B cannot clear an active, uncertain or unsent A to free the constant captu
       x.requests.filter((r) => r.path.endsWith("captures") && r.body).length,
       phase === "prepared" ? 0 : 1,
     );
-  }
-});
-test("A on the server makes room for B whatever its verdict, and its record stays", async () => {
-  for (const phase of ["in_review", "reorg"] as const) {
-    const x = actualClientSimulation(),
-      a = await x.client.prepareCapture!(
-        danceTargetKey(scope),
-        scope.songKey,
-        scope.offerId,
-        scope.reference!.id,
-        acceptedConsent,
-      );
-    await x.client.dispatchPrepared!(a);
-    const receipt = (await x.client.command!(a.commandId))!.receiptJson;
-    if (phase === "reorg") {
-      const r = simulatedCanonicalReview(x.f.c, "pass");
-      r.canonical!.canonical = false;
-      x.reviews.set(x.f.c.captureId, r);
-    }
-    await x.client.releaseCompletedCapture!(a.commandId, x.f.c.captureId, signal());
-    assert.equal(await x.client.acceptedCapture!(), null);
-    assert.equal((await x.client.command!(a.commandId))?.receiptJson, receipt);
   }
 });
 

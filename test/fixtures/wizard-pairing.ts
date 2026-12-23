@@ -25,7 +25,7 @@ import type {
   LinuxWeb2Installation,
   LinuxWeb2PlanSummary,
 } from "../../packages/community-setup/linux-web2-profile.ts";
-import { availablePorts } from "./linux-web2-installation.ts";
+import { availablePort } from "./linux-web2-installation.ts";
 import { h } from "./web2-directory.ts";
 import { wizardInputs } from "./web2-wizard-inputs.ts";
 
@@ -421,7 +421,8 @@ export async function createPairedWizardHarness(
     assert.fail(`unexpected hosted path: ${pathname}`);
   };
 
-  const [frontPort, innerPort] = await availablePorts(2) as [number, number];
+  const frontPort = await availablePort();
+  const innerPort = await availablePort();
   const initialSecret = randomBytes(32);
   const initialCode = initialSecret.toString("base64url");
 

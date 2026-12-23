@@ -68,27 +68,20 @@ const record = (value: unknown): value is Record<string, unknown> =>
 export async function inventory(io: BootstrapTransport, scope: Scope, policy: HostedPolicy,
   expected?: { workerId: string; databaseId: string }) {
   const { prefix } = scope;
-  async function pages(path: string, messages: null | [], id: string, valid: (row: Record<string, unknown>) => boolean) {
-    const all: Record<string, unknown>[] = [];
-    for (let page = 1; ; page++) {
-      const response = await io.get(path + page);
-      const rows = response.result, info = response.result_info;
-      insist(Array.isArray(rows) && rows.length <= 100 && same(response.messages, messages) && record(info) &&
-        info.page === page && info.per_page === 100 && info.count === rows.length &&
-        !Object.hasOwn(info, "cursor") && !Object.hasOwn(info, "cursors") &&
-        rows.every(row => record(row) && valid(row)), "bootstrap_inventory_incomplete");
-      all.push(...rows);
-      const last = info.total_count === all.length, count = info.total_pages;
-      // A list that changes between two pages no longer adds up, and is refused.
-      insist((last || rows.length > 0 && Number(info.total_count) > all.length) && (!Object.hasOwn(info, "total_pages") ||
-        (last ? count === page || !all.length && count === 0 : Number(count) > page)) &&
-        new Set(all.map(row => row[id])).size === all.length, "bootstrap_inventory_incomplete");
-      if (last) return all;
-    }
+  async function page(path: string, messages: null | [], id: string, valid: (row: Record<string, unknown>) => boolean) {
+    const response = await io.get(path);
+    const rows = response.result, info = response.result_info;
+    insist(Array.isArray(rows) && rows.length < 100 && same(response.messages, messages) && record(info) &&
+      info.page === 1 && info.per_page === 100 && info.count === rows.length && info.total_count === rows.length &&
+      (!Object.hasOwn(info, "total_pages") || info.total_pages === 1 || !rows.length && info.total_pages === 0) &&
+      !Object.hasOwn(info, "cursor") && !Object.hasOwn(info, "cursors") &&
+      rows.every(row => record(row) && valid(row)) && new Set(rows.map(row => row[id])).size === rows.length,
+      "bootstrap_inventory_incomplete");
+    return rows as Record<string, unknown>[];
   }
   const [domain, services, databases] = await Promise.all([
-    io.get("/workers/subdomain"), pages(workersList, null, "id", workerRow),
-    pages("/d1/database?name=" + prefix + "-hosted-db&per_page=100&page=", [], "uuid", databaseRow),
+    io.get("/workers/subdomain"), page(workersList, null, "id", workerRow),
+    page("/d1/database?name=" + prefix + "-hosted-db&per_page=100&page=1", [], "uuid", databaseRow),
   ]);
   insist(new Set(services.map(row => row.name)).size === services.length, "bootstrap_inventory_incomplete");
   const subdomain = text(object(domain.result).subdomain);
@@ -98,6 +91,8 @@ export async function inventory(io: BootstrapTransport, scope: Scope, policy: Ho
   const workers = services.filter(row => text(row.name).toLowerCase() === prefix);
   insist(databases.every(row => row.name === prefix + "-hosted-db"), "bootstrap_inventory_ambiguous");
   if (!expected) {
+    // A verifiable page has at most 99 rows. Leave one for the new Worker.
+    insist(services.length < 99, "bootstrap_inventory_full");
     insist(!workers.length && !databases.length, "bootstrap_resource_collision");
     // Two separate reads, one after the other, then the validated origin.
     await io.scriptAbsent(prefix);

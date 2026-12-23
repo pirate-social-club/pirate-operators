@@ -24,7 +24,6 @@ PYTHON = "/usr/bin/python3"
 MAX = 16 * 1024 ** 2  # The release's own limit for a private record.
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # web2-host-provision.ts
 SPACE_LEFT = 2 * 1024 ** 3  # For the running site on every disk, as in web2-upgrade-space.ts.
-TEMPORARY_LEFT = 32 * 1024 ** 2  # The same for a disk that holds only temporary files, often a part of the memory.
 SPACE_MARGIN = 512 * 1024 ** 2  # The release checks again after the stop. It must not refuse what was accepted here.
 HEX, IMAGE = re.compile("[0-9a-f]{64}"), re.compile("sha256:[0-9a-f]{64}")
 
@@ -83,17 +82,16 @@ def disk(path):
         path = path.parent
 
 
-def require_space(needs, margin=0, temporary=()):
-    """`needs` and `temporary` give (folder, bytes) pairs. Folders on one disk
-    share its space."""
+def require_space(needs, margin=0):
+    """`needs` gives (folder, bytes) pairs. Folders on one disk share its space."""
     disks = {}
-    for folder, size, left in (*((*row, SPACE_LEFT + margin) for row in needs), *((*row, TEMPORARY_LEFT) for row in temporary)):
+    for folder, size in needs:
         try:
             device, free = disk(folder)
         except OSError:
             raise Stop("disk_space_unknown", folder=str(folder),
                        next="The free space there cannot be read. The site keeps running on the old version.") from None
-        row = disks.setdefault(device, {"folders": [], "freeBytes": free, "requiredBytes": left})
+        row = disks.setdefault(device, {"folders": [], "freeBytes": free, "requiredBytes": SPACE_LEFT + margin})
         if str(folder) not in row["folders"]:
             row["folders"].append(str(folder))
         row["requiredBytes"] += size
@@ -147,10 +145,10 @@ def write(path, data, mode=0o600):
         raise
 
 
-def bounded(argv, limit, input=None, timeout=None, **options):
+def bounded(argv, limit, **options):
     """`subprocess.run` that keeps at most `limit` + 1 bytes of each stream. It
     reads on and drops the rest, so much output neither fills the memory nor
-    stops a program halfway. After Ctrl-C the program is gone, not only killed."""
+    stops a program halfway."""
     kept, pipes, readers = (bytearray(), bytearray()), [os.pipe(), os.pipe()], []
     def drain(fd, data):
         with os.fdopen(fd, "rb", buffering=0) as f:
@@ -160,15 +158,7 @@ def bounded(argv, limit, input=None, timeout=None, **options):
         readers.append(threading.Thread(target=drain, args=(reading, data), daemon=True))
         readers[-1].start()
     try:
-        with subprocess.Popen(argv, stdout=pipes[0][1], stderr=pipes[1][1],
-                              **({} if input is None else {"stdin": subprocess.PIPE}), **options) as program:
-            try:
-                program.communicate(input, timeout)
-            except BaseException:
-                program.kill()
-                program.wait()
-                raise
-            code = program.returncode
+        code = subprocess.run(argv, stdout=pipes[0][1], stderr=pipes[1][1], **options).returncode
     finally:
         for _, writing in pipes:
             os.close(writing)

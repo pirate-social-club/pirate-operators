@@ -41,63 +41,31 @@ export interface Ports {
   guard(request: string, review: string, closeAtMs: number, log: string): void;
 }
 
-/** A setting or a file that is not as it must be. Never the value itself. */
-export interface Problem { what: string; reason: string }
-const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/, identifier = /^[a-f0-9]{32}$/;
-const bareOrigin = (value: string) => value.startsWith("https://") && URL.parse(value)?.origin === value;
-const originReason = "must be an https address without a path or a slash at the end";
-type Rule = [(value: string, all: Row) => boolean, string];
-const rules: Record<string, Rule> = {
-  site: [v => /^[a-z0-9][a-z0-9-]{0,46}$/.test(v) && !v.endsWith("-") && !v.endsWith("-publish"),
-    "must be the installation ID: at most 47 small letters, digits and hyphens, not ending in a hyphen or -publish"],
-  name: [() => true, ""],
-  prefix: [v => /^pirate-[a-z0-9-]{1,48}$/.test(v) && !v.endsWith("-"),
-    "must start with pirate- and go on with at most 48 small letters, digits and hyphens"],
-  review: [v => /^0x[0-9a-f]{64}$/.test(v), "must be 0x and 64 hex digits"],
-  admin: [v => /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(v), "must be an SSH alias of letters, digits, dots, hyphens and underscores"],
-  state: [v => /^(?:\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$/.test(v), "must be an absolute path without .. or a slash at the end"],
-  admission: [v => v.length <= 200, "must have at most 200 characters"],
-  period: [v => v.length <= 64, "must have at most 64 characters"],
-  publishingOrigin: [(v, all) => bareOrigin(v) && new URL(v).hostname.startsWith(all.prefix + "."), originReason + ", and its host must start with the prefix"],
-  rpcOrigin: [bareOrigin, originReason],
-  projectId: [v => uuid.test(v), "must be the ID of an Infisical project"],
-  automationProject: [(v, all) => uuid.test(v) && v !== all.projectId, "must be the ID of an Infisical project other than projectId"],
-  accountId: [v => identifier.test(v), "must be the 32 hex digits of the Cloudflare account ID"],
-  cloudTokenId: [v => identifier.test(v), "must be the 32 hex digits of the token's ID, not the token"],
-  bootstrapTokenId: [(v, all) => identifier.test(v) && v !== all.cloudTokenId,
-    "must be the 32 hex digits of the token's ID, not the token, and differ from cloudTokenId"],
-  clientId: [v => /^[a-zA-Z0-9_-]{1,128}$/.test(v), "must be the client ID of the machine identity"],
-  // Infisical names a profile after the account's address, so any text will do.
-  // The commands that get it in their environment have the same limits.
-  operatorProfile: [v => v.trim() === v && v.length <= 512, "must not start or end with a space, and has at most 512 characters"],
-};
-export const planFields = Object.keys(rules);
-export function planProblems(v: Row, fields = planFields): Problem[] {
-  return fields.flatMap(what => {
-    const value = v[what], [valid, reason] = rules[what]!;
-    if (value === undefined) return [{ what, reason: "is missing" }];
-    if (typeof value !== "string" || !value || /[\x00-\x1f]/.test(value)) return [{ what, reason: "must be text on one line, and not empty" }];
-    return valid(value, v) ? [] : [{ what, reason }];
-  });
-}
-export function pinProblems(pins: Row, keys: readonly string[]): Problem[] {
-  return keys.flatMap(key => {
-    const what = "pins." + key, pin = pins[key] as Row | undefined;
-    if (pin === undefined) return [{ what, reason: "is missing" }];
-    if (!pin || typeof pin !== "object" || Object.keys(pin).sort().join() !== "path,sha256") return [{ what, reason: "must have path and sha256, and nothing else" }];
-    if (typeof pin.path !== "string" || !pin.path.startsWith("/")) return [{ what, reason: "path must be absolute" }];
-    return typeof pin.sha256 === "string" && rawDigest(pin.sha256) ? [] : [{ what, reason: "sha256 must be 64 hex digits without 0x" }];
-  });
-}
-
 export function parsePlan(v: Row) {
-  exact(v, ["schema", "pins", ...planFields]);
-  insist(v.schema === "pirate.launch-break/1", "break_invalid");
-  exact(object(v.pins), [...sources]);
-  insist(!pinProblems(object(v.pins), sources).length, "break_pin_required");
-  insist(!planProblems(v).length, "break_target_invalid");
-  bytes32(v.review);
-  return v as unknown as BreakPlan;
+  exact(v, ["schema", "pins", "site", "name", "prefix", "review", "admin", "state", "admission", "period",
+    "publishingOrigin", "rpcOrigin", "projectId", "automationProject", "accountId", "cloudTokenId", "bootstrapTokenId",
+    "clientId", "operatorProfile"]);
+  const p = v as unknown as BreakPlan;
+  insist(p.schema === "pirate.launch-break/1" && Object.entries(v).every(([k, x]) =>
+    k === "pins" || typeof x === "string" && x.length && !/[\x00-\x1f]/.test(x)), "break_invalid");
+  exact(object(p.pins), [...sources]);
+  for (const key of sources) {
+    const pin = p.pins[key];
+    exact(object(pin), ["path", "sha256"]);
+    insist(pin.path.startsWith("/") && rawDigest(pin.sha256), "break_pin_required");
+  }
+  const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+  insist(/^[a-z0-9][a-z0-9-]{0,46}$/.test(p.site) && !p.site.endsWith("-") && !p.site.endsWith("-publish") &&
+    /^pirate-[a-z0-9-]{1,48}$/.test(p.prefix) && !p.prefix.endsWith("-") &&
+    /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(p.admin) && /^(?:\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$/.test(p.state) &&
+    uuid.test(p.projectId) && uuid.test(p.automationProject) && p.projectId !== p.automationProject &&
+    [p.accountId, p.cloudTokenId, p.bootstrapTokenId].every(id => /^[a-f0-9]{32}$/.test(id)) &&
+    p.cloudTokenId !== p.bootstrapTokenId && [p.clientId, p.operatorProfile].every(id => /^[a-zA-Z0-9_-]{1,128}$/.test(id)) &&
+    p.period.length <= 64 && p.admission.length <= 200 &&
+    [p.rpcOrigin, p.publishingOrigin].every(url => url.startsWith("https://") && new URL(url).origin === url) &&
+    new URL(p.publishingOrigin).hostname.startsWith(p.prefix + "."), "break_target_invalid");
+  bytes32(p.review);
+  return p;
 }
 
 export const read = async (path: string) => object(await readPrivateJSON(path, 16 * 1024 ** 2));

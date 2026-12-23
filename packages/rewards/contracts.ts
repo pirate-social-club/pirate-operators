@@ -62,10 +62,7 @@ export interface RewardCredit {
   paid_atomic: string;
   claim: {
     status: "unclaimed" | "accepted" | "subject_conflict" | "expired";
-    /** `unconfirmed`: opened in a wallet, and nobody can say yet how it ended. */
-    payout_status: "awaiting_payment" | "sending" | "unconfirmed" | "confirmed";
-    /** When a prize that is not claimed, or is on hold, lapses. */
-    claim_by?: number | null;
+    payout_status: "awaiting_payment" | "sending" | "confirmed";
   };
   payment_id: string | null;
 }

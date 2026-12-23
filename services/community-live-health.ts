@@ -8,8 +8,6 @@ export interface HostCapture {
   readonly lastAtMs: number;
   readonly failedAtMs?: number;
   readonly continuation?: LiveContinuation;
-  /** What the host page said last. A new capture starts with the sound on. */
-  readonly micOff?: boolean;
 }
 
 export interface LiveContinuation {

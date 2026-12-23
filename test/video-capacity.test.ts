@@ -88,17 +88,11 @@ async function videos(t: TestContext) {
   return { ...f, publish, play, cache, objects, posts };
 }
 
-// Ways the limits can wrong a member or an owner:
-// 1. A posted video counts for ever, so a member's sixth is never accepted.
-// 2. The bytes counted are not the bytes on the disk: the disk fills up, or
-//    videos that are long gone keep new ones out.
-// 3. A community that is over a limit loses something, or stays shut after its
-//    old copies are gone.
-// 4. Removing each video gets round the day's limit, or a failed one uses it up.
-// 5. The refusal names a limit that was not met.
-test("posted videos do not count; five unfinished ones do", async (t) => {
+test("five confirmed posts leave room for private submission and review but no sixth publication", async (t) => {
   const f = await videos(t);
-  for (let i = 0; i < 6; i++) await f.publish("published_" + i);
+  for (let i = 0; i < 5; i++) await f.publish("published_" + i);
+  const next = { ...upload, requestId: "another_post" };
+  await assert.rejects(f.reserve(next), /media_capacity_full/);
   assert.equal(
     (await f.reserve({ ...upload, requestId: "published_0" })).state,
     "ready",
@@ -109,71 +103,10 @@ test("posted videos do not count; five unfinished ones do", async (t) => {
   assert.deepEqual(review.witness, submission.witness);
   assert.equal((await f.play(take.id))?.status, 401);
   for (let i = 1; i < 5; i++) await f.reserve({ requestId: "practice_" + i });
-  for (const next of [{}, upload])
-    await assert.rejects(
-      f.reserve({ ...next, requestId: "extra_take" }),
-      /^Error: media_capacity_full_unfinished$/,
-    );
-});
-
-test("the disk limit counts what is on the disk at every stage, also in a community that is over it", async (t) => {
-  const f = await videos(t);
-  let probes = 0;
-  // Exactly enough room is accepted and one byte less is refused.
-  const onDisk = async (when: string) => {
-    let bytes = 0;
-    for (const { key, size } of (await f.media.list()).objects)
-      if (/\/(source|rendition)\//.test(key)) bytes += size;
-    const next = () => ({ ...upload, requestId: `disk_probe_${++probes}` });
-    f.ports.quota.bytesPerCommunity = bytes + f.source.length - 1;
-    await assert.rejects(f.reserve(next()), /^Error: media_capacity_full$/, when);
-    f.ports.quota.bytesPerCommunity++;
-    const probe = await f.reserve(next());
-    await f.service.withdraw(probe.id, actor);
-    f.ports.quota.bytesPerCommunity = 1024 ** 3;
-    return bytes / f.source.length;
-  };
-  assert.equal(await onDisk("empty"), 0);
-  const post = await f.publish("ordinary_video");
-  assert.equal(await onDisk("posted"), 1);
-  await f.publish("routine_video", true);
-  const take = await f.ready({ requestId: "private_take" });
-  assert.equal(await onDisk("routine and private take"), 4);
-
-  // Far over the limit: what is there still plays, and nothing is deleted.
-  f.ports.quota.bytesPerCommunity = 1;
-  await f.service.recover();
-  assert.equal((await f.play(post.id))?.status, 206);
   await assert.rejects(
-    f.reserve({ ...upload, requestId: "over_the_limit" }),
-    /^Error: media_capacity_full$/,
+    f.reserve({ requestId: "extra_take" }),
+    /media_capacity_full/,
   );
-
-  f.setNow(f.now() + PUBLIC_RETENTION_MS - 1);
-  await f.service.recover();
-  assert.equal((await f.repository.get(take.id)).state, "expired");
-  assert.equal(await onDisk("the day before the copy goes"), 2);
-  f.setNow(f.now() + 1);
-  await f.service.recover();
-  assert.equal(await onDisk("only the routine is left"), 1);
-  assert.equal((await f.play(post.id))?.status, 206);
-});
-
-test("twenty videos a day for one member, removed ones included and failed ones not", async (t) => {
-  const f = await videos(t);
-  Object.assign(f.ports.quota, { perAccountDaily: 2 });
-  const failed = await f.reserve({ ...upload, requestId: "failed_video" });
-  await f.repository.save(await f.repository.get(failed.id), { state: "failed" });
-  const first = await f.publish("first_video");
-  await f.publish("second_video");
-  await f.service.withdraw(first.id, actor);
-  const next = { ...upload, requestId: "third_video" };
-  await assert.rejects(f.reserve(next), /^Error: media_capacity_full_today$/);
-  // A dance for review is not a posted video, and another member has their own.
-  await f.reserve({ requestId: "private_take" });
-  await f.service.reserve({ accountId: "another-learner" }, { ...f.intent, ...next });
-  f.setNow(f.now() + 86_400_000);
-  assert.equal((await f.reserve(next)).state, "uploading");
 });
 
 test("community and byte ceilings apply independently, including competing intents and released copies", async (t) => {
@@ -184,8 +117,8 @@ test("community and byte ceilings apply independently, including competing inten
     f.service.reserve(other, { ...f.intent, ...upload, requestId });
   f.ports.quota.bytesPerCommunity = f.source.length;
   await assert.rejects(reserve("too_many_bytes"), /media_capacity_full/);
-  f.ports.quota.bytesPerCommunity *= 4;
   const take = await f.ready({ requestId: "private_take" });
+  f.ports.quota.bytesPerCommunity *= 4;
   f.ports.quota.perCommunity = 2;
   const results = await Promise.allSettled([
     reserve("compete_1"),
@@ -197,7 +130,6 @@ test("community and byte ceilings apply independently, including competing inten
     /media_capacity_full/,
   );
   await f.service.withdraw(take.id, actor);
-  f.ports.quota.perCommunity = 1;
   await assert.rejects(
     f.repository.reserve(
       {
@@ -210,9 +142,8 @@ test("community and byte ceilings apply independently, including competing inten
       },
       f.ports.quota,
     ),
-    /^Error: media_capacity_full_community$/,
+    /media_capacity_full/,
   );
-  f.ports.quota.perCommunity = 2;
   assert.equal(
     (await f.reserve({ requestId: "practice_again" })).state,
     "uploading",

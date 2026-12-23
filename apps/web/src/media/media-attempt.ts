@@ -55,10 +55,6 @@ const definitive = (error: unknown) =>
   error.status >= 400 &&
   error.status < 500 &&
   ![401, 403, 408, 409, 429].includes(error.status);
-/** The host answers this only after finding nothing kept for the request, so it
- * settles the reservation, also one whose earlier answer was lost. */
-const noRoom = (error: unknown) =>
-  error instanceof MediaHttpError && error.code.startsWith("media_capacity_full");
 const terminal = (status: MediaStatus | null) =>
   status && ["withdrawn", "revoked", "expired"].includes(status.state);
 
@@ -85,12 +81,6 @@ interface OperationFence {
   assert(): void;
 }
 
-/** Refused for want of room. The video is kept and can be sent again. */
-export function mediaHasNoRoom(record: MediaAttempt | null): boolean {
-  return Boolean(
-    record?.rejection?.startsWith("media_capacity_full") && !record.pending && !record.status,
-  );
-}
 /** Presentation projection only; the copied XState chart still owns flow. */
 export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
   return Boolean(
@@ -98,7 +88,7 @@ export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
       (record.pending === "withdraw" ||
         terminal(record.status) ||
         (record.status?.state === "failed" && !record.status.canRetry) ||
-        (record.rejection && !record.pending && !record.authenticationHold && !mediaHasNoRoom(record))),
+        (record.rejection && !record.pending && !record.authenticationHold)),
   );
 }
 
@@ -331,21 +321,19 @@ export class MediaAttemptController {
   ) {
     if (!(error instanceof MediaHttpError)) return;
     const hold = error.status === 401 || error.status === 403;
-    const settled = command === "reserve" && noRoom(error);
-    const uncertain = priorUnknown && !settled;
-    if (hold || settled || definitive(error))
+    if (hold || definitive(error))
       await this.update(
         (current) => ({
           ...current!,
           pending:
             command === "withdraw" || this.withdrawalRequested
               ? "withdraw"
-              : hold || uncertain
+              : hold || priorUnknown
                 ? command
                 : null,
           commandDispatched:
             hold ||
-            uncertain ||
+            priorUnknown ||
             command === "withdraw" ||
             this.withdrawalRequested,
           authenticationHold: hold,
@@ -581,11 +569,6 @@ export class MediaAttemptController {
         await this.update((current) => {
           const { stopped: _stopped, ...resumed } = current!;
           return resumed;
-        }, active);
-      if (mediaHasNoRoom(this.record))
-        await this.update((current) => {
-          const { rejection: _rejection, ...again } = current!;
-          return { ...again, pending: "reserve", commandDispatched: false };
         }, active);
       if (!known) await this.reconcile(active);
       const record = this.require();

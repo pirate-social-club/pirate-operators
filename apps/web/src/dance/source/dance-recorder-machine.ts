@@ -35,7 +35,6 @@ type JourneyEvent =
         | "RESUME"
         | "RETRY"
         | "NEW_ATTEMPT"
-        | "DISCARD"
         | "BACKGROUND"
         | "FOREGROUND"
         | "REVIEW_WRITE"
@@ -61,14 +60,6 @@ const session = (view: DanceRecorderView | null) =>
 const processing = (view: DanceRecorderView | null) =>
   view?.kind === "upload" &&
   (view.upload.kind === "processing" || view.upload.kind === "reconciling");
-const overAndSent = (view: DanceRecorderView) =>
-  (view.kind === "terminal" || view.kind === "expired") && !view.unsent;
-/** The dance in the way could not be put away, so it is still there. */
-export class DanceDiscardError extends Error {
-  constructor(cause: unknown) {
-    super("dance_discard_failed", { cause });
-  }
-}
 /** Recovery found no reservation, recording or request to recover. */
 const nothingToRecover = (error: unknown) =>
   error instanceof Error && error.message === "dance_legacy_original_missing";
@@ -142,13 +133,6 @@ export function createDanceRecorderMachine(operations: Operations) {
       newAttempt: fromPromise<DanceRecorderView>(({ signal }) =>
         recorder().newAttempt(operations.termsHash!, signal),
       ),
-      discard: fromPromise<"discarded" | "sent">(({ signal }) =>
-        recorder()
-          .discard(signal)
-          .catch((error: unknown) => {
-            throw authorityChanged(error) ? error : new DanceDiscardError(error);
-          }),
-      ),
     },
     actions: {
       // SAFETY: Only the typed promise actors below dispatch done events to this action; every actor returns DanceRecorderView.
@@ -205,12 +189,7 @@ export function createDanceRecorderMachine(operations: Operations) {
       preparing: {
         invoke: {
           src: "prepare",
-          onDone: [
-            // The last dance of this song is over and the person asked for the
-            // next one. Only a recording that was never sent is worth a word.
-            { guard: ({ event }) => overAndSent(event.output), actions: "saveView", target: "newAttempt" },
-            { actions: "saveView", target: "route" },
-          ],
+          onDone: { actions: "saveView", target: "route" },
           onError: { actions: "failure", target: "recovery" },
         },
       },
@@ -325,24 +304,8 @@ export function createDanceRecorderMachine(operations: Operations) {
           RETRY: "recovering",
           RESUME: "resuming",
           NEW_ATTEMPT: "newAttempt",
-          DISCARD: "discarding",
         },
       },
-      discarding: {
-        invoke: {
-          src: "discard",
-          onDone: [
-            {
-              guard: ({ event }) => event.output === "sent",
-              actions: ["pause", "clearPrivate"],
-              target: "alreadySent",
-            },
-            { actions: ["pause", "clearPrivate"], target: "preparing" },
-          ],
-          onError: { actions: "failure", target: "recovery" },
-        },
-      },
-      alreadySent: { on: { RETRY: "preparing", BACKGROUND: {} } },
       recovering: {
         invoke: {
           src: "recover",

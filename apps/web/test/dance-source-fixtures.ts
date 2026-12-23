@@ -16,7 +16,6 @@ import { DanceClientError, type DanceClient } from "../src/dance/client.ts";
 import type { DanceJournalEntry } from "../src/dance/journal.ts";
 import { simulatedCommandStorage } from "./dance-command-storage.ts";
 import {
-  assertSameArchive,
   decodeJourney,
   emptyJourney,
   type DanceJourneyEntry,
@@ -167,9 +166,7 @@ export function simulatedJourneyStore() {
             },
             archive: async () => {
               guard();
-              const id = value.capture!.captureId;
-              assertSameArchive(archives.get(id), value);
-              if (!archives.has(id)) archives.set(id, structuredClone(value));
+              archives.set(value.capture!.captureId, structuredClone(value));
             },
           });
         } finally {
@@ -531,16 +528,6 @@ export function simulatedSource() {
       retry: async () => {
         calls.push("retry");
         return status;
-      },
-      withdraw: async (_capture: DanceCapture, id: string) => {
-        calls.push("withdraw");
-        return {
-          id,
-          purpose: "private-review" as const,
-          state: "withdrawn" as const,
-          canRetry: false,
-          expiresAt: c.expiresAtMs,
-        };
       },
       playback: async () => ({
         url: "/api/media/media/playback",

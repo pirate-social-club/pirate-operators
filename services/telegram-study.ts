@@ -3,6 +3,7 @@ import {
   TELEGRAM_OPEN_MS,
   accountMatches,
   actorKey,
+  sameActor,
   telegramCheck,
   type ChatActor,
   type TelegramGrant,
@@ -26,7 +27,6 @@ import type {
 import { linkedLessonView } from "./telegram-linked-study.ts";
 import { workTelegramLinked } from "./telegram-linked-jobs.ts";
 import { STUDY_POLICY } from "../packages/study/contracts.ts";
-import { laterToken } from "./telegram-token-change.ts";
 import { telegramWorkAuthorityLost } from "./telegram-work-claim.ts";
 import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
 
@@ -314,15 +314,7 @@ export class TelegramStudyService {
       403,
     );
   }
-  /** Work under way when the bot gets a new token goes on under that token. */
-  private underCurrentToken(job: TelegramStudyWork): TelegramStudyWork {
-    const actor = this.options.grants.store.get<TelegramStudyWork>(
-      `speech-job:${job.id}`,
-    )?.actor;
-    return actor && laterToken(actor, job.actor) ? { ...job, actor } : job;
-  }
   async permit(job: TelegramStudyWork) {
-    job = this.underCurrentToken(job);
     const grants = this.options.grants;
     grants.binding(job.actor);
     if (job.grant) await this.assertCurrentAuthority(job.actor, job.grant);
@@ -335,7 +327,6 @@ export class TelegramStudyService {
   }
   /** After permit checks the live version, fence local identity at commit. */
   private currentWorkSession(job: TelegramStudyWork) {
-    job = this.underCurrentToken(job);
     const grants = this.options.grants;
     grants.binding(job.actor);
     const active = grants.store.get<string>(
@@ -347,8 +338,7 @@ export class TelegramStudyService {
     telegramCheck(
       active === job.lessonId &&
         session?.mode === job.mode &&
-        // The binding above checks the bot and its token.
-        session.actor.chatId === job.actor.chatId,
+        sameActor(session.actor, job.actor),
       "telegram_lesson_changed",
       409,
     );

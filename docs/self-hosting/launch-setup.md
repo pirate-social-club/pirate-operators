@@ -9,16 +9,6 @@ The operator starts one program when the setup page is open. It does the operato
 | gives approval 2 | closes the service, reads the registration, signs, packages, deploys, prepares and seals the databases, and hands the result to the server |
 | reviews the limits and gives approval 3 | attaches publishing and checks its health |
 
-## Check first
-
-Before the setup page is opened, run the same command with `--check`. It reads the settings, every file that they name, the administrator statement, the environment and the operator tools. It asks no server and writes nothing. It names all that is wrong at once, such as `pins.terms has another SHA-256 than the settings say`, and never shows a value.
-
-```sh
-clean_env node harness/launch-setup.ts --check "$SETTINGS" "$LOOK"
-```
-
-The setup makes the same check itself, before it opens registration, and stops with `setup_inputs_refused`. A wrong setting can then still be corrected.
-
 ## Start
 
 Use the operator tools, the signed-in profile, the SSH alias and the environment described in [the publishing handoff](launch-break.md#before-you-start). Make `directory` first, as a new private folder with mode 0700.
@@ -42,8 +32,6 @@ clean_env node harness/launch-setup.ts "$SETTINGS" "$LOOK"
 One thing no program can check: whether the song catalog belongs to this site alone, and who else has access to it. The owner confirms that when the catalog account is made.
 
 ## If it stops
-
-The last line but one holds the reason as a code. When a command that the program started refused, a line above it names that command and its own code, such as `launch-deploy refused: bootstrap_readback_unconfirmed`. `break_child_refused` means that the command gave no reason that is safe to show. A code that ends in `_differs` names the part of a comparison that did not match, and the newest `refusal-….json` in the journal has the digests.
 
 Start the same command again with the same files. It continues where it stopped, and never repeats a registration, a signature or a deployment. Changed settings are refused.
 

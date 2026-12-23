@@ -2,7 +2,6 @@ import type { RewardWalletView } from "../../../../packages/rewards/contracts.ts
 import {
   connectRewardWallet,
   openRewardWallet,
-  RewardWalletNotReadyError,
   signRewardPayment,
   type RewardMoss,
 } from "../live/reward-wallet.ts";
@@ -11,8 +10,7 @@ import {
   rewardWalletIdentity,
   sendHostedReward,
 } from "./hosted-send.ts";
-import { askedSend, rememberAskedSend } from "./asked-send.ts";
-import { holdWallet, WalletBusyError } from "./wallet-lock.ts";
+import { holdWallet } from "./wallet-lock.ts";
 import {
   sameSendIntent,
   sameSendQuote,
@@ -80,21 +78,6 @@ export function mossSponsoredSendDependencies(options: {
         "Guarded Send is unavailable here.",
       );
     return adapter;
-  };
-  /** For hosted Send only: whatever fails here failed before the wallet was
-   * asked to send. */
-  const beforeSending = async <T>(work: () => Promise<T>): Promise<T> => {
-    try {
-      return await work();
-    } catch (error) {
-      if (adapter || error instanceof WalletPortResponseValidationError) throw error;
-      throw new WalletPortInputError(
-        error instanceof RewardWalletNotReadyError
-          ? error.message
-          : "Couldn’t open your wallet. Try again.",
-        error instanceof WalletBusyError && error.here,
-      );
-    }
   };
   const load =
     options.loadMoss ??
@@ -250,8 +233,8 @@ export function mossSponsoredSendDependencies(options: {
       return {
         async restoreAuthorization() {
           const view = check();
-          await beforeSending(() =>
-            holdWallet("shared", () => connectRewardWallet(view.address, load)),
+          await holdWallet("shared", () =>
+            connectRewardWallet(view.address, load),
           );
           return !disposed && rewardWalletIdentity(check()) === identity;
         },
@@ -302,32 +285,17 @@ export function mossSponsoredSendDependencies(options: {
     ...(!adapter
       ? {
           hosted: {
-            async open(signal: AbortSignal, asking?: () => void) {
+            async open(signal: AbortSignal) {
               const view = check();
               if (signal.aborted) throw new Error("wallet_session_closed");
-              const earlier = askedSend(identity);
-              const ask = () => {
-                rememberAskedSend(identity, Date.now());
-                asking?.();
-              };
               if (options.send) {
-                ask();
                 await options.send(view);
                 return { outcome: "unknown" as const };
               }
-              const result = await beforeSending(() =>
-                sendHostedReward(view, browserSendLock(), load, signal, ask),
-              );
-              // Only the wallet's yes is a result. An earlier send stays open.
-              if (result.outcome === "approved")
-                rememberAskedSend(identity, earlier);
-              return result;
+              return sendHostedReward(view, browserSendLock(), load, signal);
             },
-            asked: () => askedSend(identity),
-            putAway: () => rememberAskedSend(identity, null),
             async history() {
-              const view = check();
-              await beforeSending(() => openRewardWallet(view, load));
+              await openRewardWallet(check(), load);
             },
           },
         }

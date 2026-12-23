@@ -7,7 +7,7 @@ import { pinnedJSON } from "./launch-cli.ts";
 import { check, evidence, fresh, parsePlan, read, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
 import { withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { terminal } from "./launch-break-terminal.ts";
-import { comparisons, learningContract, migrations, rolesOf, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
+import { comparisons, learningContract, migrations, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { registrationWindow, type RegistrationWindow } from "./launch-registration-window.ts";
 import { deliver } from "./launch-break-delivery.ts";
@@ -207,7 +207,10 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const grant = { limits: terms.limits, validFrom: terms.validFrom, expiresAt: terms.expiresAt };
     const reference = { keyReference: credential.ref, generation: credential.generation, sha256: credential.sha256 };
     const roles = await source("rolePlan");
-    check(rolesOf(plan, roles));
+    check(roles.prefix === plan.prefix && roles.projectId === plan.projectId &&
+      roles.automationProjectId === plan.automationProject &&
+      (roles.siteUrl ?? "https://app.infisical.com") === "https://app.infisical.com" &&
+      (roles.environment ?? "staging") === "staging");
     const custody = ["--role-plan", pins.rolePlan.path, "--role-plan-digest", hashJson(roles),
       "--identities", pins.identities.path, "--identities-sha256", pins.identities.sha256];
     const termsArgs = ["--terms", pins.terms.path, "--terms-sha256", pins.terms.sha256, "--terms-digest", hashJson(terms)];

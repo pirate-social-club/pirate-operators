@@ -11,7 +11,6 @@ import {
   MAX_ATTEMPTS,
   MediaError,
   PUBLIC_RETENTION_MS,
-  returnedTry,
   terminal,
 } from "../packages/community-media/validation.ts";
 
@@ -196,16 +195,11 @@ export async function recoverCommunityMedia(
       ["receiving", "processing"].includes(record.state) &&
       (record.leaseUntil ?? 0) <= service.ports.now()
     ) {
-      const returned =
-        record.state === "processing"
-          ? returnedTry(record, "media_worker_interrupted")
-          : {};
       const saved = await saveRecovery(service, record, {
-        ...returned,
         state:
           record.state === "receiving"
             ? "uploading"
-            : (returned.attempts ?? record.attempts) < MAX_ATTEMPTS
+            : record.attempts < MAX_ATTEMPTS
               ? "queued"
               : "failed",
         claim: undefined,

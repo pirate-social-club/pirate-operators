@@ -20,28 +20,17 @@ const MAX_RECORD_BYTES = 4096;
 const MINIMUM_SECONDS = 345_600;
 const SNAPSHOT_ATTEMPTS = 5;
 
-/** A busy writer can change the source during a copy. Try again briefly. The copy
- * goes to `folder`, the maintenance folder, because /tmp is often in memory. */
-export async function paidLiveSnapshot<T>(
-  path: string, field: string, folder: string, read: (db: DatabaseSync) => T,
-): Promise<T> {
+/** A busy writer can change the source during a copy. Try again briefly. */
+export async function paidLiveSnapshot<T>(path: string, field: string, read: (db: DatabaseSync) => T): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await withPrivateSqliteSnapshot(path, "paid_live", field, read, undefined, folder);
+      return await withPrivateSqliteSnapshot(path, "paid_live", field, read);
     } catch (error) {
       if (attempt === SNAPSHOT_ATTEMPTS || !(error instanceof Web2HostInspectError) ||
           error.code !== "unstable_sqlite_snapshot") throw error;
       await delay(200);
     }
   }
-}
-
-/** Why a state could not be read, if that is known. The database error itself can
- * quote stored values, so it is never repeated. */
-export function unreadableReason(error: unknown): "full" | "busy" | undefined {
-  const { code } = (error ?? {}) as { code?: unknown };
-  if (code === "sqlite_snapshot_too_large" || code === "ENOSPC" || code === "EDQUOT") return "full";
-  return code === "unstable_sqlite_snapshot" ? "busy" : undefined;
 }
 
 function conclusive(value: unknown, paid: PaidOrder, now: number) {
@@ -56,10 +45,10 @@ function conclusive(value: unknown, paid: PaidOrder, now: number) {
     typeof observed === "number" && Number.isSafeInteger(observed) && observed > 0 && observed <= now;
 }
 
-async function released(objectsRoot: string, scope: string, files: string[], paid: PaidOrder, now: number, folder: string) {
+async function released(objectsRoot: string, scope: string, files: string[], paid: PaidOrder, now: number) {
   const key = `live/${paid.communityId}/paid-release/${hashJson(paid.order).slice(2)}.json`;
   const rows: Record<string, unknown>[] = [];
-  for (const file of files) rows.push(...await paidLiveSnapshot(file, "objects", folder, db =>
+  for (const file of files) rows.push(...await paidLiveSnapshot(file, "objects", db =>
     db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_mf_objects'").get()
       ? db.prepare("SELECT blob_id, size, etag FROM _mf_objects WHERE key=?").all(key).map(row => ({ ...row })) : []));
   const [row] = rows;
@@ -76,12 +65,12 @@ async function released(objectsRoot: string, scope: string, files: string[], pai
 
 /** True only when every paid order has its own intact, conclusive record. */
 export async function allPaidOrdersReleased(
-  objectsRoot: string, scope: string, orders: readonly PaidOrder[], now: number, folder: string,
+  objectsRoot: string, scope: string, orders: readonly PaidOrder[], now: number,
 ): Promise<boolean> {
   if (!orders.length) return true;
   try {
     const files = await listSqliteFiles(objectsRoot, "paid_live", "objects");
-    for (const paid of orders) if (!await released(objectsRoot, scope, files, paid, now, folder)) return false;
+    for (const paid of orders) if (!await released(objectsRoot, scope, files, paid, now)) return false;
     return true;
   } catch {
     return false;

@@ -15,7 +15,6 @@ import {
   readWeb2InstallationDirectory,
   type Web2InstallPlan,
 } from "./web2-profile-authority.ts";
-import type { InstalledArtifactVerificationScope } from "./installed-release.ts";
 import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
 import { readVerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 import type { Web2PublishingAttachment } from "./web2-operator-inputs.ts";
@@ -39,9 +38,6 @@ export async function openInstalledCommunityStorage(
   stateRoot: string,
   binding: Web2RuntimeBindingInputs,
   storage: CommunityPackageStorage,
-  /** The release files the service start has read. Without it, every request
-   * on an upgraded site reads all of them, several times. */
-  verificationScope?: InstalledArtifactVerificationScope,
 ) {
   const policy = verifyRecord(binding.policy, binding.trust),
     { installationId } = policy;
@@ -89,7 +85,6 @@ export async function openInstalledCommunityStorage(
             policy: binding.policy,
             bootstrap: binding.bootstrap,
             trust: binding.trust,
-            verificationScope,
           });
           const activePlan = upgraded ? upgraded.upgradePlan : plan;
           await readWeb2HostAdmission({

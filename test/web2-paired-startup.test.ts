@@ -9,7 +9,7 @@ import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-ru
 import { wizardInputs } from "./fixtures/web2-wizard-inputs.ts";
 import { startPairedOperator, PairedOperatorStartupFailure } from "../deploy/linux/bootstrap-local-target.ts";
 import { resumeWithWeb2Journal } from "../deploy/linux/web2-service.ts";
-import { availablePorts } from "./fixtures/linux-web2-installation.ts";
+import { availablePort } from "./fixtures/linux-web2-installation.ts";
 import { h } from "./fixtures/web2-directory.ts";
 
 test("Web2 validates the retained Wizard, resumes under lease, then starts the pairing window", async (t) => {
@@ -25,7 +25,7 @@ test("Web2 validates the retained Wizard, resumes under lease, then starts the p
   const marker = join(directory, "web2-wizard-initialized.json");
   const journal = join(directory, "web2-wizard-original.json");
   const markerBytes = await readFile(marker), journalBytes = await readFile(journal);
-  const [frontPort, innerPort] = await availablePorts(2) as [number, number];
+  const frontPort = await availablePort(), innerPort = await availablePort();
   const secret = randomBytes(32);
   let events: string[] = [];
   let failResume = false, failClose = false, loseLease = false, held = true;

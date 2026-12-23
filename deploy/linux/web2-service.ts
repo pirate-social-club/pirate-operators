@@ -27,7 +27,6 @@ import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { acceptStartHandover } from "./web2-start-handover.ts";
-import { readOwnerLinkRequest } from "./web2-owner-link.ts";
 import { assertSharedDirectories } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
@@ -110,9 +109,6 @@ export interface Web2LocalInstallationConfiguration {
  * offline tool that opens the same inputs refuses any existing lock. */
 export interface Web2BootstrapStart {
   serviceStart: boolean;
-  /** The release files this start has read. The backend's later reads of an
-   * upgrade's records rest on it, and do not read those files again. */
-  verificationScope?: InstalledArtifactVerificationScope;
 }
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
@@ -602,10 +598,7 @@ export async function openWeb2ServiceInputs(
     typeof loaded.createWeb2BootstrapInputs === "function",
     "genuine_web2_installed_backend_required",
   );
-  const start: Web2BootstrapStart = {
-    serviceStart: guardedPolicyDigest !== undefined,
-    verificationScope: scope,
-  };
+  const start = { serviceStart: guardedPolicyDigest !== undefined };
   let inputs: Web2BootstrapInputs;
   if (selectHostedOrigin === undefined) {
     inputs = await loaded.createWeb2BootstrapInputs(backendFile, start);
@@ -795,7 +788,7 @@ export async function launchWeb2LocalInstallation(
     | Awaited<ReturnType<typeof openInstalledCommunityEnsMirror>>
     | undefined;
   try {
-    if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage, startupScope);
+    if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage);
     if (inputs.communitySpeech) {
       speech = await openInstalledCommunitySpeech(
         runtime.wizardDirectory,
@@ -829,9 +822,6 @@ export async function launchWeb2LocalInstallation(
       serviceHomeMatched: guarded.homeMatched,
       pairingSecret: secret,
       pairingNonceDirectory: runtime.pairingNonceDirectory,
-      ownerLink: () => readOwnerLinkRequest(runtime.installationId),
-      // The attended setup shows its code in a terminal or in its private file.
-      siteRuns: !(process.stdin.isTTY === true && process.stdout.isTTY === true) && !isPrivateOutputFile(1),
       assertHeld: () => inputs.binding.lease.assertHeld(),
       beforeListen: () =>
         installation.resumeOriginal(hadRenewalCutover ? undefined : startupScope),
