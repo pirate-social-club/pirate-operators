@@ -9,7 +9,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import {
   buildWeb2PrivatePracticeFromPolicy,
   type Web2PrivatePracticePolicySelection,

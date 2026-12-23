@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { AUTHORITATIVE_ANSWER, decode, encode, type Answer } from "@dnsquery/dns-packet";
 import { build } from "esbuild";
-import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
+import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "../harness/local-miniflare.ts";
 import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";

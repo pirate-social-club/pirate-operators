@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { profileDigest } from "../deploy/linux/profile-canonical.ts";

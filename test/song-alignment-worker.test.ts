@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 
 test("the bundled alignment adapter in workerd retains redirects without forwarding its key", async () => {
   const output = await build({

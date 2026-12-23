@@ -20,7 +20,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { build as esbuild } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import {
   createWalletClient,
   encodeFunctionData,

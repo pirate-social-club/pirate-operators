@@ -64,7 +64,7 @@ const { WebSocket: WsClient, WebSocketServer } = createRequire(
   ) => WsSocketLike;
   WebSocketServer: new (options: { noServer: boolean }) => WsServerLike;
 };
-import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
+import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "../harness/local-miniflare.ts";
 import {
   createPublicClient,
   createWalletClient,
@@ -1851,8 +1851,8 @@ test(
       const baseMf = new Miniflare({
         host: "127.0.0.1",
         port: 0,
-        httpsKeyPath: tls.keyPath,
-        httpsCertPath: tls.certPath,
+        httpsKey: await readFile(tls.keyPath, "utf8"),
+        httpsCert: await readFile(tls.certPath, "utf8"),
         d1Persist: join(baselineDir, "d1"),
         r2Persist: join(baselineDir, "r2"),
         workers: [

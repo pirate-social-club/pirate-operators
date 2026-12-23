@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import {
   bindActiveCredential,
   recordSignatureSubmission,
@@ -17,12 +17,12 @@ import {
 } from "../src/server/operator-lock.ts";
 
 async function fixture() {
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script: "export default { fetch(){return new Response('fixture')} }",
     compatibilityDate: "2026-07-30",
     d1Databases: ["DB"],
-  });
+  }));
   try {
     const db = await mf.getD1Database("DB");
     await db.exec((await readFile("schema.sql", "utf8")).replaceAll("\n", " "));

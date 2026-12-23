@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import {
   creatorPublisherFixture as publisher,
   otherCreatorPublisherFixture as other,
@@ -30,7 +30,7 @@ const original = JSON.parse(
   });
 
 test("scoped native connections preserve one launch and refuse changed identity, nonce, origin and PKCE before activation", async () => {
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script:
       "export default {fetch(){return new Response('explicit native fixture')}}",
@@ -40,7 +40,7 @@ test("scoped native connections preserve one launch and refuse changed identity,
     serviceBindings: {
       ASSETS: async () => new Response("explicit asset fixture"),
     },
-  });
+  }));
   try {
     const env = await mf.getBindings<Env>();
     await env.DB.exec(
@@ -191,12 +191,12 @@ test("scoped native connections preserve one launch and refuse changed identity,
 });
 
 test("a same-community credential claim cannot pin a rejected account; another credential and other communities remain independent", async () => {
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script: "export default {fetch(){return new Response('claim fixture')}}",
     compatibilityDate: "2026-07-30",
     d1Databases: ["DB"],
-  });
+  }));
   try {
     const db = await mf.getD1Database("DB");
     await db.exec((await readFile("schema.sql", "utf8")).replaceAll("\n", " "));

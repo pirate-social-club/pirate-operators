@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { danceCaptureV2Fixture, word } from "./fixtures/dance-capture-v2.ts";
 import {

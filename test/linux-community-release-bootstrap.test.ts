@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { sha256, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { acquireOperation, processIdentity } from "../deploy/linux/backend-state.ts";

@@ -13,7 +13,7 @@ import { open, readFile, realpath, rename } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { dirname, join } from "node:path";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../../harness/local-miniflare.ts";
 import {
   nativeCanonical,
   nativeDigest,

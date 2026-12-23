@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { signCreatorRequest } from "../../../packages/community/creator-service.ts";
 import { creatorPublisherFixture } from "../../../test/creator-connection-keys.ts";
 import { walletOrigin } from "../src/shared.ts";
@@ -10,7 +10,7 @@ import { walletOrigin } from "../src/shared.ts";
 test("actual native Worker reaches its curated RPC in workerd and never follows a redirect", async () => {
   let redirected = false,
     calls = 0;
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: [
       {
         type: "ESModule",
@@ -40,7 +40,7 @@ test("actual native Worker reaches its curated RPC in workerd and never follows 
       assert.equal(body.method, "eth_chainId");
       return Response.json({ jsonrpc: "2.0", id: body.id, result: "0x7a69" });
     },
-  });
+  }));
   try {
     const now = Math.floor(Date.now() / 1000),
       body = {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test, { before, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { canonicalProfile } from "../deploy/linux/profile-canonical.ts";
 

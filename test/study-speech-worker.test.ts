@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { STUDY_SPEECH_ENDPOINT } from "../packages/study/speech-transcriber.ts";
 
 test("Study uses actual Worker fetch and refuses redirects without forwarding its credential", async () => {

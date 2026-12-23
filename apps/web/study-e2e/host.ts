@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { readFile } from "node:fs/promises";
 import { resolve, extname } from "node:path";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../../../harness/local-miniflare.ts";
 import { Effect } from "effect";
 import { makeStudyService } from "../../../services/study-spoken.ts";
 import { makeStudyLessonService } from "../../../services/study-lessons.ts";

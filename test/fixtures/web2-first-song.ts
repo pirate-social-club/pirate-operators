@@ -16,7 +16,7 @@ import { execFileSync } from "node:child_process";
 // External ACRCloud and IPFS/Filebase are explicit transport simulations.
 import assert from "node:assert/strict";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../../harness/local-miniflare.ts";
 import { sha256, hashTypedData, parseTransaction, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { communityRuntime } from "../community-runtime.ts";

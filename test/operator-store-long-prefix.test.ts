@@ -1,7 +1,7 @@
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 
 // A Durable Object's SQLite refuses a LIKE pattern over 50 bytes. Node's own
 // SQLite does not, so this runs the real store on the real storage.

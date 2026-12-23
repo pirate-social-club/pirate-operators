@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { build } from "esbuild";
-import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
+import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "../harness/local-miniflare.ts";
 import { createWalletClient, defineChain, encodeFunctionData, http, sha256, type Address, type Hex } from "viem";
 import { digest } from "../packages/protocol/index.ts";
 import { createLyrics } from "../packages/community/lyric-manifest.ts";

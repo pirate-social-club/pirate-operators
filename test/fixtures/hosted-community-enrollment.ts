@@ -16,7 +16,7 @@ import { ownedManagedPackageDependencies } from "./managed-package-dependencies.
 import { hostedCommunityPackage, writeHostedCommunityPackage } from "../../harness/managed-package.ts";
 import assert from "node:assert/strict";
 import solc from "solc";
-import { CoreHeaders, Miniflare, Response as MiniflareResponse } from "miniflare";
+import { CoreHeaders, Miniflare, Response as MiniflareResponse } from "../../harness/local-miniflare.ts";
 import {
   createPublicClient,
   createWalletClient,
@@ -478,7 +478,7 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       else if (keys?.funder) bindings.HOSTED_FUNDER_PRIVATE_KEY = keys.funder;
       await mf.setOptions({ modules: true, script: await readFile(join(cwd, "worker/worker.mjs"), "utf8"),
         compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"], d1Databases: { DB: "hosted-fixture" }, d1Persist: journal,
-        bindings, outboundService: async (request: import("miniflare").Request) => {
+        bindings, outboundService: async (request: import("../../harness/local-miniflare.ts").Request) => {
           const url = new URL(request.url), relay = async (response: Response) =>
             new MiniflareResponse(new Uint8Array(await response.arrayBuffer()), { status: response.status, headers: Object.fromEntries(response.headers) });
           if (url.origin === "https://community.example" && url.pathname === "/.well-known/pirate-community.json" && request.method === "GET")

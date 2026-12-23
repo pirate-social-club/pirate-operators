@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { firstSong } from "../services/first-song-profile.ts";
 
 test("compiled community Worker reaches its native health adapter in workerd and refuses a redirect", async () => {

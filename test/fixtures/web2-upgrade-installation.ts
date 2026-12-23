@@ -118,7 +118,7 @@ import {
 } from "../../packages/release/owner-grant.ts";
 import type { RecognitionProfile } from "../../packages/recognition/intent.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../../harness/local-miniflare.ts";
 import { communityMigrations } from "../../harness/package-migrations.ts";
 import {
   allocateDistinctLoopbackPorts,

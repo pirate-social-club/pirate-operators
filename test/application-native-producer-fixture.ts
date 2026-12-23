@@ -1,6 +1,6 @@
 // Real local D1/R2 and owning application/account handlers. Public local test
 // signing keys only; no provider/native acceptance, fake DB or seeded completion.
-import {Miniflare} from "miniflare";
+import {Miniflare} from "../harness/local-miniflare.ts";
 import {generateKeyPairSync} from "node:crypto";
 import {readFile} from "node:fs/promises";
 import {privateKeyToAccount} from "viem/accounts";

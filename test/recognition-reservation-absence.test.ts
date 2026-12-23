@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { canonical, hashJson, publicId } from "../packages/community/common.ts";
 import { signRecognitionRequest } from "../packages/recognition/authorization.ts";
 import { verifyReservation } from "../packages/recognition/reservation-receipt.ts";

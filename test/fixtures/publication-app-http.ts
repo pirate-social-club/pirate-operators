@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { readdir } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../../harness/local-miniflare.ts";
 import { Store } from "../../services/operator-store.ts";
 import { migrateOwnerDatabase } from "../owner-publishing-migration-fixture.ts";
 

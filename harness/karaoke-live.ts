@@ -8,7 +8,7 @@
 import { build } from "esbuild";
 import { digest } from "../packages/protocol/index.ts";
 import { ensureCommunityIdentity } from "../packages/community/accounts.ts";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./local-miniflare.ts";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

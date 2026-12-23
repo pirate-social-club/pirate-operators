@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { CoreHeaders, Miniflare, Response as MiniflareResponse } from "miniflare";
+import { CoreHeaders, Miniflare, Response as MiniflareResponse } from "../../harness/local-miniflare.ts";
 import { sha256, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { CommunityError, canonical, hashJson, hashText } from "../../packages/community/common.ts";

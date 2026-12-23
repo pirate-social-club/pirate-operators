@@ -4,9 +4,9 @@ This increment is a qualification candidate for Linux amd64, not a supported
 community deployment. It separates a genuine source artifact producer from
 image assembly and runs the actual application entrypoint with native workerd,
 local D1-compatible SQL and R2-compatible objects. The backend modules are
-unchanged Miniflare 4.20260730.0 source, used directly by workerd 1.20261110.1.
-The Miniflare supervisor is not started. Native localDisk is experimental and
-the package declares an older workerd dependency. Container compatibility,
+unchanged Miniflare 5.20261217.1 source, used directly by workerd 1.20261217.1.
+The Miniflare supervisor is not started. Native localDisk is experimental.
+Container compatibility,
 storage lifecycle and upgrades require actual qualification.
 
 ## Explicit community composition

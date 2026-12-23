@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { signServiceRequest } from "../packages/moderation/pairing.ts";
 import { creatorPublisherFixture } from "./creator-connection-keys.ts";
 import { firstSong } from "../services/first-song-profile.ts";

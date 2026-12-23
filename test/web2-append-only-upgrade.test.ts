@@ -29,7 +29,7 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import type { Address, Hex } from "viem";
 import { scanSessionDescendants } from "../deploy/linux/backend-command.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";

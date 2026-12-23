@@ -2,38 +2,38 @@
   "schema": "pirate.linux-foundation-backend/1",
   "qualificationOnly": true,
   "nativeWorkerd": {
-    "version": "1.20261110.1",
-    "sha256": "620d9f7e5eb461067e08af17316aaa087445b4232e0e98e3dd146763bd9ab394",
-    "bytes": 159033728,
+    "version": "1.20261217.1",
+    "sha256": "2fd184b4c58d85c1379668be2e3bd8531ef4ea37a455cc1c56e293974618169e",
+    "bytes": 154687936,
     "localDiskExperimental": true
   },
-  "miniflareVersion": "4.20260730.0",
-  "miniflareDeclaredWorkerd": "1.20260730.1",
+  "miniflareVersion": "5.20261217.1",
+  "miniflareDeclaredWorkerd": "1.20261217.1",
   "modules": {
     "database.worker.js": {
       "path": "d1/database.worker.js",
-      "sha256": "09057e4126d263c38bfcde59dfaeccafdf29176a1ff4d77fb1bc762c7354a4e4",
-      "bytes": 9780
+      "sha256": "cf0717d36e4be9ebf44ddd1c09c78f6f95f03c185df2f798b268c31249db5cff",
+      "bytes": 12305
     },
     "bucket.worker.js": {
       "path": "r2/bucket.worker.js",
-      "sha256": "f5caff60cc61e542254d502ea05b275b552eaf6ae897547e04dd2776db690432",
-      "bytes": 43956
+      "sha256": "c9592e13c9117d133d2eb625bb93d905dad26cc3a14e5ced5c80d4a208b35195",
+      "bytes": 45242
     },
     "object-entry.worker.js": {
       "path": "shared/object-entry.worker.js",
-      "sha256": "f31c83a9585113462fd902929c235342674cf4009b68886d3f7151055c1cf3ec",
-      "bytes": 1060
+      "sha256": "8fc7e36deaabf999958f1ed97d950f26082c819b76151059ef353213af388ade",
+      "bytes": 1364
     },
     "shared.worker.js": {
       "path": "shared/index.worker.js",
-      "sha256": "ee1bca410a2ae149c8fda8941fdf239c7f5563087151935c1c47275ba0cbc859",
-      "bytes": 26487
+      "sha256": "5c19a7920a882b9417debae1ad82141cc7cdf68abd1642384bb18a1a442153fe",
+      "bytes": 26709
     },
     "zod.worker.js": {
       "path": "shared/zod.worker.js",
-      "sha256": "6807178a44f8be563d6b60019779e377763e1a9185dfa1250ac063eeefa8b58f",
-      "bytes": 109025
+      "sha256": "5a9d4cf976995e6d128213b12d7ed7fa41d2df5e9af442afba479df45196af17",
+      "bytes": 716151
     }
   },
   "backendLicenseSha256": "9bb3b077cc8628334bab25961223dd8207252c8a56aa054195be38f1c042aaf4",
@@ -41,7 +41,7 @@
   "imageBase": "docker.io/library/node:24.18.1-bookworm-slim@sha256:a09aabc645e86e81e23dab78e0c0f2eaa233cab4277c7188232181a1a8bd5d39",
   "productionSelected": false,
   "limits": [
-    "Development-derived D1/R2 modules with newer native workerd; previous native component results do not qualify this container or storage upgrades.",
+    "Development-derived D1/R2 modules with native workerd; previous native component results do not qualify this container or storage upgrades.",
     "No Miniflare supervisor, in-memory queue, fake verifier, HTTP invocation envelope or fixed-response peer is used.",
     "Queues, scheduling, operator and managed services are not delivered by this foundation."
   ]

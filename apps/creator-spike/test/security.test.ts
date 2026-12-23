@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { isoCBOR } from "@simplewebauthn/server/helpers";
 import {
   b64,
@@ -19,7 +19,7 @@ import { sealSeed, openSeed } from "../src/vault.ts";
 
 let mf: Miniflare, db: Awaited<ReturnType<Miniflare["getD1Database"]>>;
 before(async () => {
-  mf = new Miniflare({
+  mf = new Miniflare(convertV4MiniflareOptions({
     modules: [
       { type: "ESModule", path: resolve("dist/worker/index.js") },
       { type: "CompiledWasm", path: resolve("dist/worker/ika.wasm") },
@@ -34,7 +34,7 @@ before(async () => {
           headers: { "Content-Type": "text/html" },
         }),
     },
-  });
+  }));
   db = await mf.getD1Database("DB");
   await db.exec((await readFile("schema.sql", "utf8")).replaceAll("\n", " "));
 });

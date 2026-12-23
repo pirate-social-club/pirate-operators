@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { promisify } from "node:util";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { canonicalDigest, readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { createWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
 import { hashJson, hashText } from "../packages/community/common.ts";

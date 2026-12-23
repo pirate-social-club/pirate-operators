@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 
 const bytes = Uint8Array.from({ length: 262145 }, (_, i) => i % 251);

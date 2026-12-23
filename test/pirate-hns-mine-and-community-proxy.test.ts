@@ -12,7 +12,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { getAddress, keccak256, stringToHex, type Address, type Hex, type TransactionSerializedEIP1559 } from "viem";
 import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";

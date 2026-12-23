@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as Effect from "effect/Effect";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 
 const wizard = createRequire(
   new URL("../apps/community-wizard/package.json", import.meta.url),

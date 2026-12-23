@@ -5,7 +5,7 @@ import {
   Miniflare,
   Response as LocalResponse,
   type Request as LocalRequest,
-} from "miniflare";
+} from "../../harness/local-miniflare.ts";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";

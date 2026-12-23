@@ -27,7 +27,7 @@ const selectors = { rewards: false, ownerPublishing: false, v4: false, rewardClo
 const artifact = await buildCommunityArtifacts({ sourceRoot: root, assetDirectory: 'apps/web/dist/live', target: 'linux', migrations: selectors });
 assert.equal(artifact.entrypoint, 'services/linux-community.ts');
 const native = await regular(nativeBinary);
-assert.equal(sha(native), '620d9f7e5eb461067e08af17316aaa087445b4232e0e98e3dd146763bd9ab394');
+assert.equal(sha(native), '2fd184b4c58d85c1379668be2e3bd8531ef4ea37a455cc1c56e293974618169e');
 const pins = JSON.parse(await readFile(join(own, 'backend-pins.json'), 'utf8'));
 const producerSources = {};
 for (const file of ['prepare-release.mjs', 'release-inputs.ts', 'split-migrations.py', 'backend-pins.json', 'Dockerfile',

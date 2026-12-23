@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { Effect } from "effect";
 import { makeStudyService, readStudyAudio } from "../services/study-spoken.ts";
 import { selectionOf, type StudyLine } from "../packages/study/contracts.ts";

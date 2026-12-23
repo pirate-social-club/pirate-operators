@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./local-miniflare.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

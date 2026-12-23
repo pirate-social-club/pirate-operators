@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 
 const migrationCache = new Map<string, Promise<string[]>>();
 const inFlightBatches = new Set<readonly D1PreparedStatement[]>();

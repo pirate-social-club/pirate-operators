@@ -339,7 +339,6 @@
     "test/media-feed-read-budget.test.ts": 20.701,
     "test/media-playback-refusals.test.ts": 15.539,
     "test/member-name-original-custody.test.ts": 15.672,
-    "test/miniflare-sync-wait.test.ts": 0.502,
     "test/moderation-journal.test.ts": 2.254,
     "test/moderation-pairing.test.ts": 1.065,
     "test/moderation-providers.test.ts": 0.051,

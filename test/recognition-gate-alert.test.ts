@@ -12,7 +12,7 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { recognitionMigrations } from "../harness/managed-web2-operations.ts";
 import { runAlchemyD1Migrations } from "./fixtures/alchemy-d1-migrations.ts";
 import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";

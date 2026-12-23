@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { sha256 } from "viem";
 import { bytes32, hashText, publicId } from "../packages/community/common.ts";

@@ -13,7 +13,7 @@ import {
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
 import { reviewedPredecessor } from "../harness/reviewed-update.ts";
 import { durableJson, digest } from "../harness/private-json.ts";

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 const quote = JSON.stringify;
-/** Native capnp fields are bound to workerd v1.20261110.1, not inferred from Wrangler. */
+/** Native capnp fields are bound to workerd v1.20261217.1, not inferred from Wrangler. */
 export function renderConfig(manifest, mode, migrationPlan, assetIndex) {
   if (!['initialize', 'serve'].includes(mode) || !manifest.identity.qualificationOnly)
     throw new Error('Only the reviewed foundation modes are admitted');

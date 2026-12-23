@@ -41,7 +41,7 @@ import { chmod, cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/pr
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Effect } from "effect";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import {
   createPublicClient,
   http,

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { build } from "esbuild";
-import { Miniflare, type Request as MiniflareRequest } from "miniflare";
+import { Miniflare, type Request as MiniflareRequest } from "../harness/local-miniflare.ts";
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { NativeGraph } from "../deploy/linux/full-native-config.ts";

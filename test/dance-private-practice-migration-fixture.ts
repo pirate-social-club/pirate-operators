@@ -3,7 +3,7 @@
  * a verified Directory read, account permission, selected source or live media. */
 import { readFile, readdir } from "node:fs/promises";
 import assert from "node:assert/strict";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import {
   ownerMigrationRecords,
   applyOwnerMigrationRecords,

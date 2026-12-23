@@ -38,7 +38,7 @@ test("fresh managed health is scoped to the exact community and grant and is not
 });
 
 test("lazy admission condition commits with the original owner window and replay bypasses neither identity nor receipts",async(t)=>{
-  const {Miniflare}=await import("miniflare");const {migrateOwnerDatabase}=await import("./owner-publishing-migration-fixture.ts");
+  const {Miniflare}=await import("../harness/local-miniflare.ts");const {migrateOwnerDatabase}=await import("./owner-publishing-migration-fixture.ts");
   const {managedMigrations}=await import("../harness/package-migrations.ts");
   const {ownerGrantDigest,validateOwnerGrant,reserveOwnerBudget,settleOwnerBudget}=await import("../packages/release/owner-grant.ts");
   const {UNREGISTERED_OWNER_POLICY_VERSION,UNREGISTERED_OWNER_POLICY_HASH}=await import("../packages/community/owner-policy.ts");

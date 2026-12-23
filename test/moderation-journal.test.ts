@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { readFile } from "node:fs/promises";
 import { configureBudget } from "../packages/community/budgets.ts";
 import { hashText } from "../packages/community/common.ts";

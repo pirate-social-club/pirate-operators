@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { build } from "esbuild";
-import { Miniflare, type Request as MiniflareRequest } from "miniflare";
+import { Miniflare, type Request as MiniflareRequest } from "../harness/local-miniflare.ts";
 import { toFunctionSelector } from "viem";
 import { batchCreatedTopic, request, validate, type Order } from "../services/community-live-receipt.ts";
 import { livePaidReaders, type LiveIssuer, type LivePaidReaderOptions } from "../services/live-paid-readers.ts";

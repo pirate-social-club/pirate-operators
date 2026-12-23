@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { build } from "esbuild";
-import { Miniflare, Response as WorkerResponse, type Request as WorkerRequest } from "miniflare";
+import { Miniflare, Response as WorkerResponse, type Request as WorkerRequest } from "../harness/local-miniflare.ts";
 import { keccak256 } from "viem";
 import { communityRuntime } from "./community-runtime.ts";
 

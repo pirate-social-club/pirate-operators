@@ -1,6 +1,6 @@
 // Explicit local provider simulation from the owned managed-service tests.
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../../harness/local-miniflare.ts";
 import { runRetainedBatch } from "../community-runtime.ts";
 import { sha256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";

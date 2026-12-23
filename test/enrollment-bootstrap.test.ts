@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { createPublicClient, http } from "viem";
 import { seal, unseal } from "../apps/managed-moderation/protected-data.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";

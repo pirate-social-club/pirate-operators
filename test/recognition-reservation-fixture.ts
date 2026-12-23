@@ -2,7 +2,7 @@
 // only ACRCloud, IPFS and public-chain transports are explicit simulations.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { hashJson, hashText } from "../packages/community/common.ts";
 import { communityId, address } from "../packages/community/manifest-core.ts";

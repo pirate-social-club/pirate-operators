@@ -104,7 +104,7 @@ import {
   createDancePublishedSongFactsByPostId,
   createDancePublishedSongProjection,
 } from "../services/dance-song-projection.ts";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "./local-miniflare.ts";
 import { fileURLToPath } from "node:url";
 import { communityMigrations } from "./package-migrations.ts";
 import {

@@ -13,7 +13,7 @@ import { hashPrivateDanceCaptureV2 } from "../packages/dance/capture-v2.ts";
  * recorded-signature admission and RPC are named fixture inputs, not provider proof. */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { readFileSync } from "node:fs";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { getAddress, hashMessage, keccak256, type Hex, type Address } from "viem";

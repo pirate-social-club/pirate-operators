@@ -2,7 +2,7 @@
 // and pinned documents as the Wizard. The test process holds the Anvil key.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../../harness/local-miniflare.ts";
 import { createPublicClient, http, type Hex, type LocalAccount } from "viem";
 import type { HostedPolicy } from "../../packages/community/hosted-enrollment.ts";
 import { createHostedEnrollmentService } from "../../services/hosted-community-enrollment.ts";

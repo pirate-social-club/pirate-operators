@@ -1,5 +1,5 @@
 import type { PrivateKeyAccount } from "viem/accounts";
-import type { Miniflare } from "miniflare";
+import type { Miniflare } from "./local-miniflare.ts";
 import type { Signed } from "../packages/protocol/index.ts";
 import type {
   AttemptStart,

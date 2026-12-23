@@ -14,7 +14,7 @@ import { readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { build as esbuild } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import {
   communityMigrations,

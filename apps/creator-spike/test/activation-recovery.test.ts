@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import {
   activationWrappingKey,
   sealActivation,
@@ -63,12 +63,12 @@ test("activation proof reopens from only the passkey-protected seed and rejects 
   originalSeed.fill(0);
 });
 test("D1 retains one immutable encrypted proof before DKG and binds the funded payload to that exact attempt", async () => {
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script: "export default {fetch(){return new Response('fixture')}}",
     compatibilityDate: "2026-07-30",
     d1Databases: ["DB"],
-  });
+  }));
   try {
     const DB = await mf.getD1Database("DB"),
       env = { DB };

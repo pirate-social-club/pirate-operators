@@ -9,7 +9,7 @@ import { OWNER_POLICY_VERSION,OWNER_POLICY_HASH,UNREGISTERED_OWNER_POLICY_VERSIO
 import { jobSteps,leaseJob } from "../packages/community/publication-store.ts";
 import { rows } from "./recognition-reservation-helpers.ts";
 import { catalogPhaseTransitionSql, catalogPhaseTransitionStatements } from "../packages/community/catalog-phase-transition.ts";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { migrateOwnerDatabase } from "./owner-publishing-migration-fixture.ts";
 
 type RuntimeSchemaRow={type:string;name:string;tbl_name:string;sql:string|null};

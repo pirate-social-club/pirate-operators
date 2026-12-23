@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { readdir } from "node:fs/promises";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { promisify } from "node:util";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {

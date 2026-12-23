@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { homedir } from "node:os";
 import { createPrivateKey, sign } from "node:crypto";
 import { p256 } from "@noble/curves/nist.js";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { isoCBOR } from "@simplewebauthn/server/helpers";
 import { PasskeyKeypair } from "@mysten/sui/keypairs/passkey";
 import { SuiGrpcClient } from "@mysten/sui/grpc";
@@ -70,7 +70,7 @@ const sui = new SuiGrpcClient({
     baseUrl: "https://fullnode.testnet.sui.io:443",
   }),
   ika = new IkaClient({ suiClient: sui, config: getNetworkConfig("testnet") });
-const mf = new Miniflare({
+const mf = new Miniflare(convertV4MiniflareOptions({
   modules: [
     { type: "ESModule", path: resolve("dist/worker/index.js") },
     { type: "CompiledWasm", path: resolve("dist/worker/ika.wasm") },
@@ -78,13 +78,13 @@ const mf = new Miniflare({
   compatibilityDate: "2026-07-30",
   compatibilityFlags: ["nodejs_compat"],
   d1Databases: { DB: "live-smoke" },
-  d1Persist: `${dir}/d1`,
+  resourcePersistencePath: dir,
   bindings: {
     SUI_OPERATOR_SECRET_KEY: process.env.SUI_OPERATOR_SECRET_KEY!,
     LOCAL_TEST_DIAGNOSTICS: "true",
   },
   serviceBindings: { ASSETS: async () => new Response("smoke") },
-});
+}));
 const db = await mf.getD1Database("DB");
 let cookie = "";
 async function api<T = any>(

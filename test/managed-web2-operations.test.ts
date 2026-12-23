@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { Miniflare, Response as MiniflareResponse } from "miniflare";
+import { Miniflare, Response as MiniflareResponse } from "../harness/local-miniflare.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   canonical,

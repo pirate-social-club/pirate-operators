@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import type { Address, Hex } from "viem";
 import { encodeAbiParameters, encodeEventTopics, keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";

@@ -154,7 +154,7 @@ import {
 } from "../packages/community-setup/linux-web2-profile.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
 import linuxApplication from "../services/linux-community.ts";
-import { Miniflare } from "miniflare";
+import { Miniflare } from "../harness/local-miniflare.ts";
 import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import { sharedLeaf } from "./fixtures/shared-ingress.ts";
