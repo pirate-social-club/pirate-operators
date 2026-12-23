@@ -152,3 +152,26 @@ test("a song the recognition service gives up ends on the site and takes its ear
   assert.equal(f.effects.broadcasts, 0);
   assert.equal(await shown(f), 0);
 });
+
+test("a song the site ends while its recording is still being entered is cancelled, and can be posted again", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), seconds = Math.floor(Date.now() / 1000), end = seconds + 60;
+  await f.installOwnerWindow({ validFrom: seconds - 900, expiresAt: end });
+  const { jobId } = await identifiedSong(f, owner);
+  await deliver(f, jobId);
+  assert.ok(Date.now() < end * 1000, "SETUP TOO SLOW: the files were stored only after the end. Nothing was tested.");
+  await new Promise((done) => setTimeout(done, Math.max(0, end * 1000 + 1000 - Date.now())));
+  await deliver(f, jobId);
+  await f.installOwnerWindow({ validFrom: end, expiresAt: end + 3600 });
+  await deliver(f, jobId);
+  assert.equal((await loadJob(f.application.db, jobId)).phase, "failed");
+  assert.equal((await f.recognitionSnapshot(jobId)).reservation.state, "enrollment_pending");
+  // The site's own minute look tells the service, which cannot ask it any more.
+  await communityScheduled(f.application.env).catch(() => {});
+  assert.equal((await f.recognitionSnapshot(jobId)).reservation.state, "cancelled");
+  const again = await f.publish(owner);
+  assert.equal(again.job.phase, "published");
+  await f.assertPublicSong(again);
+});

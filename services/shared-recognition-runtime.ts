@@ -38,7 +38,6 @@ export interface SharedRecognitionRuntimeInputs {
   grants:ReadonlyMap<string,ActiveGrantWindow>;
   quotas:{service:number;community:number};
   queue:{send(message:RecognitionWake,options?:QueueSendOptions):Promise<unknown>};
-  cancellation(ports:CanonicalIntentPorts,intent:AcceptedIntent):Promise<string>;
   withdrawal(ports:CanonicalIntentPorts,publication:VerifiedPublication):Promise<string>;
   providerTransport?:ProviderTransport;
   /** Identification deadline clock; tests substitute a fake one. */
@@ -68,7 +67,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     community=(id:string)=>{const ports=inputs.communities.get(id);insist(ports,'recognition_community_unconfigured',503);return canonicalCommunity(ports);};
   const ownerWindows=new Map<string,RecognitionWindow>();
   const localCommunity=(id:string)=>{const ports=inputs.communities.get(id);
-    insist(ports && "db" in ports,'recognition_remote_withdrawal_or_cancellation_unconfigured',503);return ports;};
+    insist(ports && "db" in ports,'recognition_remote_withdrawal_unconfigured',503);return ports;};
   const installation=async()=>{
     const row=await inputs.db.withSession('first-primary').prepare('SELECT * FROM shared_recognition_installation WHERE namespace=?').bind(profile.namespace)
       .first<{profile_sha256:string;journal_epoch:string;restore_anchor_sha256:string}>();
@@ -251,7 +250,6 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
         ownerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);return s.intent;},
       verifyPosting:(a,p,posting)=>community(a.communityId).posting(p,posting),
       verifyPublication:(a,p,posting)=>community(a.communityId).publication(p,posting),
-      verifyCancellation:(a,p)=>inputs.cancellation(localCommunity(a.communityId),p),
       original:originalIdentification({credentials,transport:inputs.providerTransport,timer:inputs.providerTimer,now,sample,
         // The send window is the community's reply narrowed by the service's own
         // grant and the verified owner record of this intent, read at freshness.

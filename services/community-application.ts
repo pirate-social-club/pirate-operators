@@ -53,6 +53,7 @@ import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
+import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
@@ -3644,10 +3645,12 @@ async function maintainWeb2Community(
       ...(await Promise.all([
         run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now)),
         run("upload_cleanup", async () => {
-          const [files, uploads] = await Promise.allSettled([
+          const [files, uploads, cancels] = await Promise.allSettled([
             removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
             cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now),
+            cancelEndedSongs(env.DB, () => ports.releaseRuntime?.(config) ?? firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment), config, ports.now?.()),
           ]);
+          if (cancels.status === "rejected") throw cancels.reason;
           if (uploads.status === "rejected") throw uploads.reason;
           if (files.status === "rejected") throw files.reason;
         }),

@@ -242,7 +242,6 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
   }
   return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
     catalogToken, communities, grants, quotas: c.quotas, journal: c.journal,
-    async cancellation() { throw new Error("recognition_cancellation_not_supported"); },
     async withdrawal() { throw new Error("recognition_withdrawal_not_supported"); },
   });
 }

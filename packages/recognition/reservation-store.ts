@@ -56,6 +56,12 @@ export class ReservationStore {
       WHERE namespace=? AND community_id=? AND job_id=? AND state IN ('ready','committing','committed')`)
       .bind(this.namespace,community,jobId).first<Pick<Reservation,"reservation_id"|"intent_json"|"state">>();
   }
+  /** The intent this service accepted for one job, whatever became of it. */
+  async acceptedJob(community: string, jobId: string) {
+    const row=await this.database.withSession("first-primary").prepare("SELECT intent_json FROM shared_recognition_reservations WHERE namespace=? AND community_id=? AND job_id=?")
+      .bind(this.namespace,community,jobId).first<{intent_json:string}>();
+    return row?acceptedIntent(JSON.parse(row.intent_json)):null;
+  }
   async accept(input: AcceptedIntent) {
     const p=acceptedIntent(input), id=reservationId(p);
     insist(p.namespace===this.namespace,"recognition_namespace_mismatch",403);
@@ -374,15 +380,18 @@ export class ReservationStore {
     insist(row?.state==='committed' && row.publication_json===json,"recognition_promotion_pending",409);
     return row;
   }
+  /** Its community has ended this song. Binding a post and cancelling exclude
+   * each other in this row, so a cancelled song can never be posted. A request
+   * whose outcome is unknown is settled first, and a failed recording ends its
+   * song here by itself. A song that has ended already stays as it is. */
   async cancel(p: AcceptedIntent, evidence: string) {
-    // No expiry path. Canonical verifier must prove no signed/public posting can have effect.
     const id=reservationId(p);
     await this.database.prepare(`UPDATE shared_recognition_reservations SET state='cancelled',disposition_sha256=?
-      WHERE reservation_id=? AND posting_json IS NULL AND state IN ('queued','ready','enrollment_pending')
+      WHERE reservation_id=? AND posting_json IS NULL AND state IN ('queued','identification_unknown','ready','enrollment_pending')
       AND (recording_id IS NULL OR EXISTS(SELECT 1 FROM shared_recognition_recordings r WHERE r.recording_id=shared_recognition_reservations.recording_id
-        AND r.state NOT IN ('upload_unknown','verification_unknown')))
+        AND r.state NOT IN ('upload_unknown','verification_unknown','failed')))
       AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND state='unknown')`)
       .bind(evidence,id,id).run();
-    insist((await this.snapshot(id,p.communityId))?.state==='cancelled',"recognition_effect_unresolved",409);
+    insist(["cancelled","held"].includes((await this.snapshot(id,p.communityId))?.state??""),"recognition_effect_unresolved",409);
   }
 }

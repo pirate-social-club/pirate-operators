@@ -854,9 +854,6 @@ async function createParkedFirstSongHarness(
       },
     },
     providerTransport: acrProvider,
-    cancellation: async () => {
-      throw new Error("unexpected_cancellation");
-    },
     withdrawal: async () => {
       throw new Error("unexpected_withdrawal");
     },

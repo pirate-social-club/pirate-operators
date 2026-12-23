@@ -609,9 +609,6 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           },
         },
         providerTransport: provider,
-        cancellation: async () => {
-          throw Error("cancellation not admitted in first-song proof");
-        },
         withdrawal: async () => {
           throw Error("withdrawal not admitted in first-song proof");
         },

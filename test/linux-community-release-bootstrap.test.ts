@@ -641,9 +641,6 @@ test(
           });
         },
       },
-      cancellation: async () => {
-        throw new Error("unused");
-      },
       withdrawal: async () => {
         throw new Error("unused");
       },

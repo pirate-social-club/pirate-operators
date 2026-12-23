@@ -47,7 +47,6 @@ export interface SharedReservationPorts {
   verifyIntent(authority:RecognitionAuthority,jobId:string):Promise<AcceptedIntent>;
   verifyPosting(authority:RecognitionAuthority,intent:AcceptedIntent,posting:unknown):Promise<PostingBinding>;
   verifyPublication(authority:RecognitionAuthority,intent:AcceptedIntent,posting:PostingBinding):Promise<VerifiedPublication>;
-  verifyCancellation(authority:RecognitionAuthority,intent:AcceptedIntent):Promise<string>;
   original:OriginalIdentification;
   quotas:{service:number;community:number};
   wake(reservationId:string):Promise<void>;
@@ -298,7 +297,8 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             await fresh(a,p);
           }
         };
-        exact(body,["jobId",...(action==='intent_bind'||action==='intent_commit'?["posting"]:[])]);
+        const cancelling=action==='intent_cancel';
+        exact(body,["jobId",...(action==='intent_bind'||action==='intent_commit'?["posting"]:[]),...(cancelling&&"intent" in body?["intent"]:[])]);
         stage='intent_read';
         // Once a song is ready, its stored intent stands in for the first of two
         // equal questions to the community. The receipt fence still asks the last
@@ -306,8 +306,14 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // compares it with the live one in the posting and again before its write.
         const jobId=text(body.jobId,128),stored=action==='intent_status'||action==='intent_bind'?await s.pastRecognition(a.communityId,jobId):null,
           past=action==='intent_bind'&&stored?.state==='committed'?null:stored;
-        const p=acceptedIntent(past?JSON.parse(past.intent_json):await measure('intentMs',()=>readIntent(jobId)));
-        insist(p.communityId===a.communityId&&p.communityOrigin===a.communityOrigin&&p.configurationRevision===a.configurationRevision&&
+        // A site no longer answers for a song it has ended. Its publisher signed
+        // this request, and the intent is the one that was accepted here.
+        const ended=cancelling?await s.acceptedJob(a.communityId,jobId)??("intent" in body?acceptedIntent(body.intent):null):null;
+        insist(!cancelling||ended,"recognition_reservation_not_found",404);
+        const p=ended??acceptedIntent(past?JSON.parse(past.intent_json):await measure('intentMs',()=>readIntent(jobId)));
+        insist(!cancelling||p.jobId===jobId,"recognition_reservation_conflict",409);
+        insist(p.communityId===a.communityId&&p.communityOrigin===a.communityOrigin&&
+          (cancelling?p.configurationRevision<=a.configurationRevision:p.configurationRevision===a.configurationRevision)&&
           p.namespace===profile.namespace&&p.profileSha256===profile.sha256,"recognition_intent_scope_mismatch",403);
         const id=reservationId(p);reservation=id;
         insist(!past||(past.reservation_id===id&&p.jobId===jobId),"recognition_reservation_conflict",409);
@@ -319,7 +325,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           writeStarted=true;
           r=await measure('writeMs',async()=>{const accepted=await s.accept(p);await ports.wake(id);return accepted;});
         } else {stage='reservation_read';r=await s.snapshot(id,a.communityId);}
-        if(action==='intent_status'&&!r) {
+        if((action==='intent_status'||cancelling)&&!r) {
           // A joined snapshot can disappear while a reservation still exists.
           // Check both original unique identities directly on a fresh primary.
           const absent=async()=>await ports.db.withSession('first-primary').prepare(`SELECT reservation_id FROM shared_recognition_reservations
@@ -337,7 +343,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           const receipt=await measure('signMs',()=>signReservation(ports.signer,payload));
           stage='receipt_fence';
           await measure('fenceMs',async()=>{
-            await verifyFreshIntentAndAuthority(p);
+            await (cancelling?verifyFreshAuthority():verifyFreshIntentAndAuthority(p));
             insist(await absent()&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
           });
           emitTiming('ok',200);
@@ -369,14 +375,12 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             r=await measure('writeMs',()=>s.promote(p,posting,publication));
           }
         } else if(action==='intent_cancel') {
-          stage='cancellation_verify';
-          const evidence=await measure('verifyMs',()=>ports.verifyCancellation(a,p));
           stage='freshness';
-          await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));
+          await measure('preWriteMs',verifyFreshAuthority);
           stage='reservation_write';
           writeStarted=true;
           r=await measure('writeMs',async()=>{
-            await s.cancel(p,evidence);
+            await s.cancel(p,hashJson({cancelled:id,requestSha256:wireHash}));
             const next=await s.snapshot(id,a.communityId);
             if(next?.recording_id) await ports.wakeRecording(next.recording_id);
             return next;
@@ -416,7 +420,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // and a song that has moved on meanwhile does not make it an error. An
         // identified song's files are stored on the pinner's own proof.
         if(!((action==='intent_status'||action==='intent_reserve')&&underWay(r))) await measure('fenceMs',async()=>{
-          await verifyFreshIntentAndAuthority(p);
+          await (cancelling?verifyFreshAuthority():verifyFreshIntentAndAuthority(p));
           insist(canonical(await s.snapshot(id,a.communityId))===before&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
         });
         const status=r.state==='committed'||r.state==='ready'||r.state==='committing'?200:202;

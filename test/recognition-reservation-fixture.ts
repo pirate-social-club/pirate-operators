@@ -167,10 +167,6 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
     quotas:{service:100,community:60},journal,queue:{send:async(message,options)=>{if(flags.queueOutage)throw Error('simulated queue outage');wakes.push(message);sends.push({wake:message,delaySeconds:options?.delaySeconds??0});}},providerTransport:options.wrapProvider?.(provider)??provider,
     providerTimer:options.providerTimer,diagnostics:options.diagnostics,gateAlerts:options.gateAlerts,timingDiagnostics:options.timingDiagnostics,
     reservationTimingDiagnostics:options.reservationTimingDiagnostics,reservationRequestBudgetMs:options.reservationRequestBudgetMs,statusHoldMs:options.statusHoldMs??0,enrollmentLeaseMs:options.enrollmentLeaseMs,
-    cancellation:async(ports,p)=>{
-      const operation=await ports.db.withSession('first-primary').prepare("SELECT operation_id FROM external_operations WHERE job_id=? AND step='publication' AND prepared_json IS NOT NULL").bind(p.jobId).first();
-      assert.equal(operation,null,'no signed posting may remain cancellable');return hashJson({cancelled:p.jobId,input:p.inputHash});
-    },
     withdrawal:async(_ports,p)=>{
       assert.ok(withdrawn.has(p.communityId+":"+p.postId),"explicit simulated canonical chain withdrawal required");
       return hashJson({withdrawn:p.postId,revision:p.publicationRevision});
