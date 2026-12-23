@@ -20,6 +20,7 @@ const liveWatchEn = {
   postLoadFailed: "This post could not be loaded here.",
   preparingVideo: "Preparing live video",
   preparingRecording: "Preparing recording",
+  micOff: "Mic off",
   replay: "Replay",
   availableUntil: "Available until {time}",
 } as const;
@@ -40,6 +41,7 @@ const liveWatchAr: MessageCatalog<LiveWatchStatusKey> = {
   postLoadFailed: "تعذّر تحميل هذا المنشور هنا.",
   preparingVideo: "جارٍ تجهيز البث المباشر",
   preparingRecording: "جارٍ تجهيز التسجيل",
+  micOff: "الميكروفون مغلق",
   replay: "إعادة البث",
   availableUntil: "متاحة حتى {time}",
 };
