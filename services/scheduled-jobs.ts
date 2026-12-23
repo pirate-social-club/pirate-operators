@@ -1,0 +1,108 @@
+import { CommunityError } from "../packages/community/common.ts";
+import type { MaintenanceJob } from "../apps/web/src/api-contract.ts";
+
+/** Work that succeeded is not due again before this. The scheduler repeats a
+ * failed tick after a few seconds, for the job that failed and not for the rest. */
+const DUE_AGAIN_MS = 45_000;
+/** Less than the scheduler's shortest retry, so that retry finds the job due. */
+const QUICK_MS = 3_000;
+const MINUTE_MS = 60_000;
+/** A pause ends a little before the tick on the one-minute grid it waits for. */
+const EARLY_MS = 5_000;
+/** Shorter trouble ends by itself and is only in the log. */
+const NOTICE_MS = MINUTE_MS;
+
+export interface JobPause {
+  /** So many failures in a row are tried again at once, by failing the tick. */
+  readonly quick: number;
+  /** After those the pause doubles from one minute up to this. It never ends. */
+  readonly longestMs: number;
+}
+export const usual: JobPause = { quick: 2, longestMs: 5 * MINUTE_MS };
+/** For work with a deadline of minutes, such as sealing a drawing. */
+export const urgent: JobPause = { quick: 60, longestMs: MINUTE_MS };
+
+interface JobState {
+  startedAt: number;
+  dueAt: number;
+  failures: number;
+  /** When the failures in a row began. */
+  since: number;
+  readonly codes: Set<string>;
+}
+
+/** Codes only: a provider's own words can quote a request or signed bytes. */
+function failureCode(error: unknown): string {
+  if (error instanceof AggregateError) {
+    const causes = [...new Set(error.errors.map(failureCode))].sort().join(",");
+    return `${failureCode({ message: error.message })}:${causes}`.slice(0, 300);
+  }
+  if (error instanceof CommunityError) return error.code;
+  const { code, message, name } = Object(error) as Record<string, unknown>;
+  for (const text of [code, message])
+    if (typeof text === "string" && /^[a-z][a-z0-9_]{2,79}$/.test(text)) return text;
+  const database = typeof message === "string" && /\bSQLITE_[A-Z_]{2,40}\b/.exec(message);
+  if (database) return database[0];
+  return typeof name === "string" && /^[A-Za-z]{1,40}$/.test(name) ? name : "unknown";
+}
+
+/** Runs each part of the scheduler's work on its own clock. A failure pauses
+ * that part alone, is logged once with its cause, and is logged again only for
+ * another cause and when it has ended. Kept in this process: after a restart
+ * everything is due at once. */
+export class ScheduledJobs {
+  private readonly states = new Map<MaintenanceJob, JobState>();
+  private readonly now: () => number;
+  private readonly log: (line: string) => void;
+  constructor(now: () => number = Date.now, log: (line: string) => void = (line) => console.error(line)) {
+    this.now = now;
+    this.log = log;
+  }
+
+  /** The errors for which the tick must be repeated at once. Never rejects. */
+  async run(
+    job: MaintenanceJob,
+    work: () => Promise<unknown>,
+    pause: (code: string) => JobPause = () => usual,
+    /** What every tick needs first is due again at once after a success. */
+    dueAgainMs = DUE_AGAIN_MS,
+  ): Promise<unknown[]> {
+    const startedAt = this.now(),
+      before = this.states.get(job);
+    // A clock that went back must not hold anything up.
+    if (before && startedAt >= before.startedAt && startedAt < before.dueAt) return [];
+    const state = before ?? { startedAt, dueAt: 0, failures: 0, since: startedAt, codes: new Set() };
+    this.states.set(job, state);
+    state.startedAt = startedAt;
+    try {
+      await work();
+    } catch (error) {
+      const code = failureCode(error),
+        { quick, longestMs } = pause(code),
+        now = this.now();
+      if (!state.failures++) state.since = startedAt;
+      const repeat = state.failures <= quick,
+        slow = Math.min(longestMs, MINUTE_MS * 2 ** Math.min(20, state.failures - quick - 1));
+      state.dueAt = now + (repeat ? QUICK_MS : slow - EARLY_MS);
+      if (!state.codes.has(code)) {
+        state.codes.add(code);
+        this.log(JSON.stringify({ level: "error", event: "scheduled_job_failed", job, code }));
+      }
+      return repeat ? [error] : [];
+    }
+    if (state.failures)
+      this.log(JSON.stringify({ level: "info", event: "scheduled_job_recovered", job,
+        failures: state.failures, seconds: Math.round((this.now() - state.since) / 1000) }));
+    state.failures = 0;
+    state.codes.clear();
+    state.dueAt = startedAt + dueAgainMs;
+    return [];
+  }
+
+  /** What has been failing for longer than a moment, for the operator. */
+  failing(): { job: MaintenanceJob; since: number }[] {
+    const now = this.now();
+    return [...this.states].flatMap(([job, { failures, since }]) =>
+      failures && now - since >= NOTICE_MS ? [{ job, since }] : []);
+  }
+}

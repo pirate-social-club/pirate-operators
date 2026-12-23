@@ -18,6 +18,7 @@ import {
 import {
   communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv,
 } from "../services/community-application.ts";
+import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
 import { publicPostsProfile } from "../services/first-song-runtime.ts";
 import { quicknetOperatorAuthority } from "../services/quicknet-offchain-authority.ts";
@@ -193,7 +194,8 @@ async function installation(managed = true) {
     return {
       env, ports, anchors, media, payments, one, post, deposit,
       beforeMs: cutoffAt + 9 * MINUTE, cutoffAt, opensAt,
-      schedule: (change: Partial<CommunityEnv> = {}) => communityScheduled({ ...env, ...change }, ports),
+      schedule: (change: Partial<CommunityEnv> = {}, jobs?: ScheduledJobs) =>
+        communityScheduled({ ...env, ...change }, ports, jobs),
       at(ms: number) { time = ms; anchors.mine(); },
       counts: () => ({ probes, audits, rpc: anchors.state.calls }),
       kinds: async () => (await db.prepare("SELECT kind FROM reward_drawing_intents ORDER BY CAST(nonce AS INTEGER)")
@@ -315,6 +317,55 @@ test("a drawing that cannot progress is reported by code and holds nothing else"
   f.anchors.state.down = false;
   await f.schedule();
   assert.deepEqual(await f.kinds(), ["open", "seal"]);
+});
+
+// Guarded here: a failing job that repeats or stops the others, one that is given
+// up, a deadline job that is slowed down at once, a line in the log for every
+// attempt, and a cause that nobody can see.
+test("a job that keeps failing pauses alone, never gives up and is reported once",
+  { timeout: 120000 }, async (t) => {
+  const f = await installation();
+  t.after(f.dispose);
+  await f.fund();
+  await f.open();
+  f.at(f.opensAt - 30 * MINUTE);
+  await f.schedule();
+  f.at(f.cutoffAt);
+  let clock = 0, media = 0;
+  f.media.tick = async () => { media++; };
+  const log: { event: string; job: string; code?: string }[] = [],
+    jobs = new ScheduledJobs(() => clock, (line) => log.push(JSON.parse(line))),
+    noKey = { DRAWING_SIGNER_PRIVATE_KEY: undefined },
+    lines = (job: string) => log.filter((line) => line.job === job).map(({ event, code }) => [event, code]);
+
+  // The drawing has a deadline: the scheduler hears of it and comes back at once.
+  await assert.rejects(f.schedule(noKey, jobs), { message: "drawing_key_unavailable" });
+  assert.equal(media, 1);
+  for (clock = 5_000; clock <= 40_000; clock += 5_000)
+    await assert.rejects(f.schedule(noKey, jobs), { message: "drawing_key_unavailable" });
+  assert.equal(media, 1, "the others are not repeated for it");
+  assert.deepEqual(jobs.failing(), []);
+  for (; clock <= 10 * MINUTE; clock += 5_000) await f.schedule(noKey, jobs).catch(() => {});
+  assert.ok(media >= 10, `the others keep their minute: ${media}`);
+  await f.schedule(noKey, jobs); // Now the tick itself ends well.
+  assert.deepEqual(lines("drawing"), [["scheduled_job_failed", "drawing_key_unavailable"]]);
+  assert.deepEqual(jobs.failing(), [{ job: "drawing", since: 0 }]);
+
+  // A day later it is still tried, and takes the step as soon as it can.
+  clock += 24 * 60 * MINUTE;
+  await f.schedule({}, jobs);
+  assert.deepEqual(await f.kinds(), ["open", "seal"]);
+  assert.deepEqual(jobs.failing(), []);
+  assert.deepEqual(lines("drawing").at(-1), ["scheduled_job_recovered", undefined]);
+  assert.equal(lines("drawing").length, 2);
+
+  // Without a deadline the pause grows, up to five minutes.
+  f.payments.fail = true;
+  const before = f.counts().audits, start = clock + MINUTE;
+  for (clock = start; clock < start + 30 * MINUTE; clock += MINUTE) await f.schedule({}, jobs).catch(() => {});
+  const tries = f.counts().audits - before;
+  assert.ok(tries >= 7 && tries <= 10, `payments asked ${tries} times in half an hour`);
+  assert.equal(lines("rewards").length, 1);
 });
 
 test("a Quicknet profile without a drawing wallet gains no scheduled drawing work",

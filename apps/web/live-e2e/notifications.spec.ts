@@ -14,6 +14,7 @@ const items = () => [
   { kind: "claim_ready", id: "credit_fixture_01", at: Date.now() - hour, amountAtomic: "12500000", tokenDecimals: 6 },
   { kind: "dance_reviewed", id: passed, at: Date.now() - 2 * hour, verdict: "pass" },
   { kind: "dance_reviewed", id: "0x" + "b".repeat(64), at: Date.now() - 26 * hour, verdict: "not_passed" },
+  { kind: "site_job_failing", id: "drawing:1", at: Date.now() - 50 * hour, job: "drawing" },
 ] as const;
 const danceCapability = {
   version: "pirate.dance-capability/2",
@@ -43,11 +44,12 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       await page.route(`${origin}/api/${pages}/**`, (route) =>
         route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"fixture_outage"}' }));
     await page.goto(origin + "/#/notifications");
-    const rows = page.getByRole("list", { name: "Activity" }).getByRole("link");
+    const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
     await expect(rows).toHaveText([
       "You won 12.5 test USDm1hNew",
       "Your dance passed2hNew",
       "Your dance didn't pass1dNew",
+      "The prize drawing isn’t working. The site keeps trying.2dNew",
     ]);
     await page.screenshot({ path: test.info().outputPath(`notifications-${name}.png`) });
 
@@ -64,6 +66,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "You won 12.5 test USDm1h",
       "Your dance passed2h",
       "Your dance didn't pass1d",
+      "The prize drawing isn’t working. The site keeps trying.2d",
     ]);
     await rows.first().click();
     await expect(page).toHaveURL(`${origin}/wallet`);
