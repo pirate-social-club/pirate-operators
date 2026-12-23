@@ -108,6 +108,7 @@ class Server:
     def check_docker(self): pass
     def check_space(self): pass
     real_check_space = host.Host.check_space
+    warned = host.Host.warned
     def reachable(self): return False  # As behind some routers.
     def site_answers(self): return WEB in self.running and self.lock == "service"
     def sync_enablement(self): self.effect("sync", lambda: None)
@@ -416,6 +417,29 @@ class Upgrade(unittest.TestCase):
             left += 1
             self.assertEqual(command(s), 0)
         self.ends(s, 2)
+
+    def test_a_disk_with_discard_is_named_once_and_refuses_nothing(self):
+        gib, devices = 1024 ** 3, {"/state/maintenance": 7, "/docker": 8, "/binding": 10}
+        row = "3{0} 1 0:{0} / {1} {2} shared:1 - ext4 /dev/vd{0} {3}"
+        used, twice = row.format(7, "/state/maintenance", "rw", "rw,discard"), row.format(7, "/again", "rw", "rw,discard")
+        others = [row.format(9, "/elsewhere", "rw", "rw,discard"), row.format(10, "/binding", "rw", "rw,nodiscard"), "a broken line"]
+        for text, mounts in (("\n".join([used, twice, *others, row.format(8, "/docker", "rw,discard", "rw")]), ["/state/maintenance", "/docker"]),
+                             ("\n".join(others), None), (None, None)):
+            with self.subTest(mounts=mounts, text=text), tempfile.TemporaryDirectory() as folder:
+                if text:
+                    Path(folder, "mountinfo").write_text(text)
+                s = Server()
+                s.facts.update(stateRoot="/state", databaseDirectory="/state", maintenanceDirectory="/state/maintenance", bindingDirectory="/binding",
+                               databaseCopies={"maintenance": 3, "database": 2})
+                s.done["place"] = {"root": "/srv/release"}
+                s.as_service, s.docker_folders = lambda args: str(gib).encode(), lambda: ["/docker"]
+                s.check_space = s.real_check_space
+                with (mock.patch.object(base, "disk", lambda path: (devices.get(str(path), 1), 100 * gib)),
+                      mock.patch.object(base, "MOUNTS", Path(folder, "mountinfo"))):
+                    self.assertEqual(command(s), 0)
+                said = [json.loads(line) for line in s.said.splitlines()]
+                self.assertEqual([line["mounts"] for line in said if line.get("warning") == "disk_mounted_with_discard"], [mounts] if mounts else [])
+                self.ends(s, 2)
 
     def test_the_old_version_returns_with_the_reason(self):
         s = Server()

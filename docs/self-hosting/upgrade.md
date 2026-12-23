@@ -83,6 +83,8 @@ The command checks the release, the site and the free space, copies the release 
 
 Every disk that the upgrade writes to must have room. If one is too full, the command ends with 1 and `disk_space_insufficient`, names the folder and stops nothing.
 
+The warning `disk_mounted_with_discard` names disks that are mounted with `discard`. The upgrade deletes large files, and on a slow virtual disk that can stall the site or the server. The upgrade is not refused. `--check` shows the warning too, so you can [remove `discard`](../BARE-SERVER-GUIDE.md#check-for-discard-before-setup) before you upgrade.
+
 You need not install every release in turn. The command goes from an older version to the newest in one step. If it ends with 1 and the `code` is `web2_upgrade_unreviewed_migration_append_profile`, the release was built without a feature that the site could then never get. The site keeps running. Ask for a release that has every feature.
 
 The page shows the version and the release digest. Compare both with what you were given before you approve with the owner's wallet.

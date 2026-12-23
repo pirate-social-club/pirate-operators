@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 from base import (
-    DOCKER, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, plain_path, require,
+    DOCKER, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
     require_space, same, say, sha256, sync_dir, write,
 )
 from machine import Machine
@@ -102,6 +102,7 @@ def healthy(origin, address=None):
 
 class Host(Machine):
     low_ports_restricted = staticmethod(low_ports_restricted)
+    warned = False
 
     def check_space(self):
         """What the release's own check wants, and a little more. That check comes
@@ -120,6 +121,11 @@ class Host(Machine):
             raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
                        next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
         require_space(needs, SPACE_MARGIN, [(RUNTIME, 0)])
+        mounts = [] if self.warned else discard_mounts(folder for folder, _ in needs)
+        if mounts:
+            self.warned = True  # This runs up to three times in one command.
+            say(warning="disk_mounted_with_discard", mounts=mounts, next="The upgrade deletes large files. On a slow disk with discard that can stall "
+                "the site or the server. The upgrade goes on. The upgrade guide says how to remove discard, best before the upgrade.")
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to
