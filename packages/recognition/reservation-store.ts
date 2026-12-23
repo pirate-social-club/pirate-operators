@@ -49,6 +49,13 @@ export class ReservationStore {
       JOIN shared_recognition_catalog_revision c ON c.namespace=p.namespace WHERE p.reservation_id=? AND p.namespace=? AND p.community_id=?`)
       .bind(id,this.namespace,community).first<ReservationSnapshot>();
   }
+  /** The stored reservation of one job once recognition is behind it. From then
+   * on a status question changes nothing here. */
+  async pastRecognition(community: string, jobId: string) {
+    return this.database.withSession("first-primary").prepare(`SELECT reservation_id,intent_json FROM shared_recognition_reservations
+      WHERE namespace=? AND community_id=? AND job_id=? AND state IN ('ready','committing','committed')`)
+      .bind(this.namespace,community,jobId).first<Pick<Reservation,"reservation_id"|"intent_json">>();
+  }
   async accept(input: AcceptedIntent) {
     const p=acceptedIntent(input), id=reservationId(p);
     insist(p.namespace===this.namespace,"recognition_namespace_mismatch",403);

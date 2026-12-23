@@ -20,10 +20,10 @@ import { validateProviderBinding, type ManagedCatalogBinding } from "../packages
 import type { Recording, VerifiedPublication } from "../packages/recognition/model.ts";
 import type { EnrollmentResult } from "../packages/recognition/worker.ts";
 import { sharedRecognitionService } from "./shared-recognition.ts";
-import { recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink, type RecognitionReservationTimingSink, type RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
+import { isHostTimeout, recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink, type RecognitionReservationTimingSink, type RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
 import { watchGate, watchWaiting, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
 import { atStage } from "../packages/moderation/failure-stage.ts";
-import { quickCheckDelay, type RecognitionWake } from "../packages/recognition/wake.ts";
+import { hostTimeoutRetryDelay, quickCheckDelay, type RecognitionWake } from "../packages/recognition/wake.ts";
 
 export type { RecognitionWake } from "../packages/recognition/wake.ts";
 /** Managed composition. A private canonical registry and credentials are required;
@@ -299,7 +299,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
           reportRecognitionFailure(inputs.diagnostics,()=>recognitionFailureEvent(body.kind==='reservation'
             ?{event:'recognition_queue_failure',kind:'reservation',reservationId:body.reservationId}
             :{event:'recognition_queue_failure',kind:'recording',recordingId:body.recordingId,stage:'recording_run'},error,now()-started));
-          message.retry({delaySeconds:60});
+          message.retry({delaySeconds:isHostTimeout(error)?hostTimeoutRetryDelay(message.attempts):60});
         }
       }
     },
