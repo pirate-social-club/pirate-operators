@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { communityStorageHost } from "./community-storage-host.ts";
 import { socketFetch } from "./community-pin-socket.ts";
 import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
@@ -378,7 +379,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     // What the community pinner sees. The grant check is its last step before
     // the proof that an add rests on.
     const pinner: {
-      grantCheck?: () => void;
+      grantCheck?: () => void | Promise<void>;
       view?: (live: Awaited<ReturnType<typeof current>>) => Awaited<ReturnType<typeof current>>;
     } = {};
     const pinnerConfiguration = async () => {
@@ -393,6 +394,11 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       selection={...selected,selectionDigest:hashJson(selected)},
       attachmentBody={schema:"pirate.web2-publishing-attachment/1" as const,selection,authorization:ownerAuthorization,custodyBindingDigest:hashText("explicit-public-test-publisher-binding")},
       attachment={...attachmentBody,digest:hashJson(attachmentBody)};
+    // What the host has installed now. Only installOwnerWindow() replaces it.
+    let installed = { grant, attachment };
+    const recognitionGrants = new Map([
+      [c.profile.communityId as string, { validFrom: grant.validFrom, expiresAt: grant.expiresAt }],
+    ]);
     let nativeOriginalJson: string | undefined;
     const installationEnrollmentId = scope.enrollmentId;
     if (options.nativeOriginal) {
@@ -583,12 +589,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         catalogToken: "explicit-fixture-token",
         signer,
         communities,
-        grants: new Map([
-          [
-            c.profile.communityId,
-            { validFrom: grant.validFrom, expiresAt: grant.expiresAt },
-          ],
-        ]),
+        grants: recognitionGrants,
         now: clockNow,
         quotas: { service: 100, community: 60 },
         journal,
@@ -704,10 +705,10 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         local = await openCommunityPinExecutor({...host, stateRoot:host.root, installationId:scope.hostInstallationId,vault,send});
         listener = await listenCommunityRelease(readbackKeyFile, deployment.origin, communityReleaseService({
           installationId:scope.hostInstallationId, deployment, currentConfiguration:pinnerConfiguration,
-          currentAttachment:async () => attachment, pins:local,
+          currentAttachment:async () => installed.attachment, pins:local,
           managedGrant:{reconcile:async digest => {
-            pinner.grantCheck?.();
-            return {selectionDigest:digest, grantDigest:grant.sha256,
+            await pinner.grantCheck?.();
+            return {selectionDigest:digest, grantDigest:installed.grant.sha256,
               admissionReference:selection.admissionReference, state:managedAdmission.revoked ? "absent" : "attached"};
           }},
           source:{signer:web2Publisher,chain:canonicalChain,transport:request=>http!.transport(request)},
@@ -1027,6 +1028,48 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       publish,
       reserve,
       restartLocalPinner: startLocal,
+      /** Installs a permission for another window everywhere the first one was,
+       * as a renewal does. The owner signs it for the present configuration. */
+      async installOwnerWindow(window: { validFrom: number; expiresAt: number }) {
+        const changed = { ...grant, ...window },
+          next = validateOwnerGrant({ ...changed, sha256: ownerGrantDigest(changed) }),
+          terms = { ...authorization, ...window },
+          signed = { authorization: terms, signature: await web2Controller.signTypedData(web2OwnerAuthorizationData(terms, c.current())) },
+          chosen = { ...selected, grant: next },
+          body = { ...attachmentBody, selection: { ...chosen, selectionDigest: hashJson(chosen) }, authorization: signed };
+        installed = { grant: next, attachment: { ...body, digest: hashJson(body) } };
+        recognitionGrants.set(c.profile.communityId, window);
+        await managedAdmission.renew(next);
+        Object.assign(env, {
+          OWNER_GRANT_JSON: JSON.stringify(next),
+          OWNER_AUTHORIZATION_JSON: JSON.stringify(signed),
+          WEB2_PUBLISHING_ATTACHMENT_JSON: JSON.stringify(installed.attachment),
+          WEB2_PUBLISHING_ATTACHMENT_SHA256: installed.attachment.digest,
+          WEB2_PUBLISHING_SELECTION_SHA256: body.selection.selectionDigest,
+        });
+        Object.assign(managedEnv, {
+          OWNER_GRANT_JSON: JSON.stringify(next),
+          WEB2_PUBLISHING_SELECTION_SHA256: body.selection.selectionDigest,
+        });
+        return next;
+      },
+      /** The installed pin service's own record of one file of a song. */
+      async localPin(jobId: string, role: "audio" | "lyrics" | "post_manifest") {
+        assert(local);
+        return local.journal(pinOperationId(ownerReleaseKey(installed.grant, jobId), role));
+      },
+      /** The budget that service holds for one file of a song, read only. */
+      async localPinHolds(jobId: string, role: "audio" | "lyrics" | "post_manifest") {
+        assert(storage);
+        const id = pinOperationId(ownerReleaseKey(installed.grant, jobId), role);
+        const journal = new DatabaseSync(storage.root + "/community-pin-journal/pin-journal.sqlite", { readOnly: true });
+        try {
+          return journal.prepare("SELECT reservation_id,scope,period,asset,status FROM spending_reservations WHERE reservation_id IN (?,?) ORDER BY asset")
+            .all(id + ":adds", id + ":bytes").map((row) => ({ ...row, reservation_id: String(row.reservation_id).slice(id.length) }));
+        } finally {
+          journal.close();
+        }
+      },
       async assertLocalPinReceipts(jobId:string) {
         assert(local);
         const key = ownerReleaseKey(grant, jobId), receipts = [];
