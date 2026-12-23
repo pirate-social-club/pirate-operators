@@ -509,7 +509,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   );
   const stopped1 = stoppedFailureFromError(err1);
   assert.equal(stopped1.code, "web2_private_practice_activation_plan_missing");
-  assert.match(stopped1.detail ?? "", /retained original installation plan is missing/);
+  assert.match(stopped1.detail ?? "", /saved installation plan is missing/);
 
   // 2. Unknown snake-case AssertionError -> coded 409 with safe fallback message.
   mode = "unknown-assertion";
@@ -519,7 +519,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   assert.ok(err2 instanceof Error);
   assert.equal((err2 as { status?: number }).status, 409);
   assert.equal((err2 as { code?: string }).code, "web2_custom_invariant_failed");
-  assert.match(err2.message, /This Web2 step did not complete/);
+  assert.equal(err2.message, "This step didn’t finish. Try again.");
 
   // 3. Snake-case *_unavailable AssertionError -> coded 503.
   mode = "unavailable-assertion";
@@ -563,7 +563,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   assert.equal(res5.status, 502);
   const body5 = (await res5.json()) as { code?: string; error: string };
   assert.equal(body5.code, undefined);
-  assert.match(body5.error, /Provider errors are withheld/);
+  assert.equal(body5.error, "This step didn’t finish. Try again. If this message returns, ask the administrator.");
 
   // 6. Coded CommunityError 409 behaves identically.
   mode = "community-409";
@@ -926,7 +926,7 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
     getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       const all = [
         makeConfigLog(1n, zeroAddress, rev1Sha, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
-        ...(latestHead >= 25n && rev2Uri
+        ...(latestHead >= 25n && rev2Uri && actReceiptState !== "reverted"
           ? [
               makeConfigLog(
                 2n,
@@ -944,7 +944,7 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
       return all.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock);
     },
     readContract: async (args: { address: Address; functionName: string; blockNumber?: bigint }) => {
-      const rev = (args.blockNumber ?? latestHead) >= 25n && rev2Uri ? 2n : 1n;
+      const rev = (args.blockNumber ?? latestHead) >= 25n && rev2Uri && actReceiptState !== "reverted" ? 2n : 1n;
       if (args.address.toLowerCase() === directory) {
         switch (args.functionName) {
           case "getCommunity":
@@ -1016,9 +1016,10 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
   const { communityId: _c, communityKey: _k, installationId: _i, ...dirDeployment } =
     directoryProfile;
 
-  const openSetup = () =>
+  const openSetup = (activationRecorded?: () => Promise<boolean>) =>
     createWeb2ActivationSetup(dir, {
       activation: {
+        ...(activationRecorded && { activationRecorded }),
         template,
         chain: {
           client: mockClient,
@@ -1125,6 +1126,32 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
       err.code === "web2_activation_transaction_reverted",
   );
   assert.equal(hostActivateCalls, 0);
+
+  // A failed approval can be given again, but only once the chain is sure of
+  // the failure and the host keeps no record that names this transaction.
+  const beforeRepeat = await readFile(join(dir, "web2-activation-sidecar.json"), "utf8");
+  const repeatable = await openSetup(async () => false);
+  await repeatable.act("activation-reconcile", {}, draft);
+  assert.equal(repeatable.snapshot()?.transactionHash, actTxHash);
+  latestHead = safeHead = 25n;
+  const recorded = await openSetup(async () => true);
+  await assert.rejects(
+    () => recorded.act("activation-reconcile", {}, draft),
+    (err: unknown) => err instanceof CommunityError && err.code === "web2_activation_transaction_reverted",
+  );
+  assert.equal(recorded.snapshot()?.transactionHash, actTxHash);
+  await assert.rejects(
+    () => repeatable.act("activation-reconcile", {}, draft),
+    (err: unknown) => err instanceof CommunityError && err.status === 409 &&
+      err.code === "web2_activation_approval_failed",
+  );
+  const again = (await openSetup(async () => false)).snapshot()!;
+  assert.equal(again.transactionHash, null);
+  assert.equal(again.waitingForSafeBlock, false);
+  assert.equal(again.requestDigest, prepared.requestDigest);
+  assert.equal(hostActivateCalls, 0);
+  await writeFile(join(dir, "web2-activation-sidecar.json"), beforeRepeat, { mode: 0o600 });
+  latestHead = safeHead = 12n;
 
   // 5. Fail-closed check: latest catches up, but dance contract is not admitted -> rejects 409!
   actReceiptState = "success";

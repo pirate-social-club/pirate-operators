@@ -54,7 +54,7 @@ export const ConnectDomainValueChanged: Story = {
 export const ConnectDomainPointsElsewhere: Story = {
   name: "connect-domain-points-elsewhere",
   render: () => (
-    <ConnectDomainPage domain={domain} onBack={back} records={answered("found", "points-elsewhere")} />
+    <ConnectDomainPage domain={domain} onBack={back} onContinue={() => {}} records={answered("found", "points-elsewhere")} />
   ),
 };
 export const KeyRejected: Story = {
@@ -108,6 +108,10 @@ export const SpeechSavedNotChecked: Story = {
 export const ApprovalNotFinished: Story = {
   name: "approval-not-finished",
   render: () => <ApprovalPage error="not-finished" kind="register" rows={registerRows} />,
+};
+export const ApprovalFailedOnChain: Story = {
+  name: "approval-failed",
+  render: () => <ApprovalPage error="failed" kind="activate" rows={registerRows} total={4} />,
 };
 export const PopupBlocked: Story = {
   name: "popup-blocked",

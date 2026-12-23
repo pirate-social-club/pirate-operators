@@ -100,6 +100,9 @@ export interface Web2ActivationHostPort {
   chain: Web2ChainAuthority;
   /** Only the original setup or the same still-confirming transaction. */
   firstActivation?(transactionHash?: Hex): Promise<boolean>;
+  /** Whether the host already keeps a signed activation record. It names one
+   * transaction for good, so only without one can a failed approval be repeated. */
+  activationRecorded?(): Promise<boolean>;
   /** Whether setup recorded the registration before its block was safe. */
   registrationMayMove?(): Promise<boolean>;
   /** Signs and atomically persists web2-private-practice-activation.json and
@@ -1221,7 +1224,49 @@ export async function createWeb2ActivationSetup(
       ) {
         return false;
       }
+      if (
+        error instanceof CommunityError &&
+        error.code === "web2_activation_transaction_reverted" &&
+        (await host?.activationRecorded?.()) === false
+      ) {
+        if (!(await failedForGood(draft, targets, txHash))) return false;
+        // The same prepared approval, free for a new transaction.
+        await journal.save({
+          ...saved,
+          transactionHash: null,
+          confirmedOnChain: false,
+          activationPending: false,
+        });
+        throw new CommunityError("web2_activation_approval_failed", 409);
+      }
       throw error;
+    }
+  }
+
+  /** The chain says that this transaction failed and that nothing changed: its
+   * block is safe and still there, and the community has its first settings. A
+   * block that is not safe can be replaced, and the transaction then succeed. */
+  async function failedForGood(
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+    txHash: Hex,
+  ): Promise<boolean> {
+    insist(chain, "web2_activation_unavailable", 503);
+    try {
+      const safe = await chain.client.getBlock({ blockTag: "safe" });
+      const receipt = await chain.client.getTransactionReceipt({ hash: txHash });
+      if (receipt.status !== "reverted" || receipt.transactionHash.toLowerCase() !== txHash ||
+          typeof safe.number !== "bigint" || receipt.blockNumber > safe.number) return false;
+      const block = await chain.client.getBlock({ blockNumber: receipt.blockNumber });
+      if (block.hash?.toLowerCase() !== receipt.blockHash.toLowerCase()) return false;
+      const read = await activationDirectory(draft, targets);
+      return read.eligibility.status === "available" &&
+        read.blockNumber >= receipt.blockNumber &&
+        read.config.configurationRevision === 1 &&
+        canonical(read.config) === canonical(draft.configuration);
+    } catch {
+      // Not an answer. The page keeps waiting and asks again.
+      return false;
     }
   }
 
