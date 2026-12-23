@@ -82,7 +82,7 @@ jobs:
         if: ${{ !cancelled() && inputs.browser != '' }}
         run: |
           forge build > /dev/null
-          (cd apps/community-wizard && npm run build > /dev/null && npm run test:browser -- $BROWSER)
+          (cd apps/community-wizard && npm run build > /dev/null && npm run test:browser -- $BROWSER) || { find apps/community-wizard -name error-context.md -not -path "*/node_modules/*" -exec cat {} +; exit 1; }
       - name: Pictures
         if: ${{ !cancelled() }}
         run: node harness/ci/probe-pictures.mjs "$RUNNER_TEMP/storybook" "$RUNNER_TEMP/pictures" "$STORIES" || [ "$STORIES" = none ]
