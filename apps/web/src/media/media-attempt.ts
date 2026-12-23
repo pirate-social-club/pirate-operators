@@ -99,6 +99,7 @@ export class MediaAttemptController {
   private abort: AbortController | undefined;
   private disposed = false;
   private withdrawalRequested = false;
+  private justReserved = false;
   private ownsStorage = false;
   private loaded = false;
   private busyDone: Promise<void> | undefined;
@@ -550,18 +551,26 @@ export class MediaAttemptController {
         active,
       );
       await this.execute("reserve", active);
+      this.justReserved = true;
     });
   }
   submit() {
     return this.exclusive(async (active) => {
       if (mediaNeedsStartOver(this.record))
         throw new Error("Start over after closing the retained video");
+      // The reservation just answered with this very state.
+      const known =
+        this.justReserved &&
+        !this.record?.stopped &&
+        this.record?.pending === null &&
+        this.record.status?.state === "uploading";
+      this.justReserved = false;
       if (this.record?.stopped)
         await this.update((current) => {
           const { stopped: _stopped, ...resumed } = current!;
           return resumed;
         }, active);
-      await this.reconcile(active);
+      if (!known) await this.reconcile(active);
       const record = this.require();
       if (record.rejection)
         throw new ShownError("That video didn’t work. Choose another.");

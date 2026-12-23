@@ -8,7 +8,7 @@ import {
   onSettled,
   Show,
 } from "solid-js";
-import { Button, IconArrowLeft, IconButton, Type } from "../../design-system.ts";
+import { Button, Type } from "../../design-system.ts";
 import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
 import { privateAccessLost } from "../client.ts";
 import {
@@ -16,8 +16,12 @@ import {
   danceScopeKey,
   type DanceSourcePorts,
 } from "./ports.ts";
+import { DanceStatusHeader } from "./dance-media-header.tsx";
+import { formatSubmittedDay } from "./dance-review-page.tsx";
+import type { AnyDanceReview } from "../capture.ts";
 import { createDanceReviewController } from "./dance-review-controller.ts";
 import {
+  danceCanTryAgain,
   danceResultPresentation,
   danceReviewEditable,
   danceReviewPending,
@@ -46,6 +50,7 @@ export function DanceResultPage(props: {
   readonly reviewId: string;
   readonly onBack: () => void;
   readonly onManage: () => void;
+  readonly onTryAgain?: (review: AnyDanceReview) => void;
   readonly onSignIn: () => void;
   readonly onAccessLost: () => void;
   readonly participation?: JSX.Element;
@@ -138,20 +143,8 @@ export function DanceResultPage(props: {
       data-dance-result={phase()}
     >
       <div class="mx-auto flex w-full max-w-[544px] flex-1 flex-col gap-5 md:flex-none md:rounded-3xl md:border md:border-border-soft md:bg-card md:p-8">
-        <header class="flex h-14 items-center gap-2">
-          <IconButton
-            variant="ghost"
-            class="size-11 shrink-0"
-            aria-label="Back to dance"
-            onClick={props.onBack}
-          >
-            <IconArrowLeft class="size-5" />
-          </IconButton>
-          <Type as="h1" variant="h2" class="flex-1 text-center md:text-start">
-            Your dance result
-          </Type>
-          <span aria-hidden="true" class="size-11 shrink-0 md:hidden" />
-        </header>
+        <h1 class="sr-only">Your dance result</h1>
+        <DanceStatusHeader onBack={props.onBack} />
         <Show when={phase() === "loading"}>
           <div class="flex flex-1 flex-col items-center justify-center gap-4 py-12 text-center">
             <StatusGlyph kind="waiting" />
@@ -223,26 +216,20 @@ export function DanceResultPage(props: {
                   <Type as="h2" variant="h3">
                     {danceResultPresentation(value).title}
                   </Type>
-                  <p class="max-w-md text-muted-foreground">
-                    {danceResultPresentation(value).detail}
-                  </p>
-                </div>
                 <Show when={review()} keyed>
                   {(r) => (
-                    <div class="flex flex-col items-center gap-1">
-                      <p class="text-sm text-muted-foreground">
+                    <>
+                      <p class="text-muted-foreground">
                         <Show when={props.songLabel?.trim()}>
                           {(label) => <>{label()} · </>}
                         </Show>
-                        Submitted{" "}
+                        {props.songLabel?.trim() ? "sent" : "Sent"}{" "}
                         <time
                           datetime={new Date(
                             r.receipt.trustedSubmittedAtMs,
                           ).toISOString()}
                         >
-                          {new Date(
-                            r.receipt.trustedSubmittedAtMs,
-                          ).toLocaleString()}
+                          {formatSubmittedDay(r.receipt.trustedSubmittedAtMs)}
                         </time>
                       </p>
                       <Show when={danceReviewPending(value)}>
@@ -259,9 +246,15 @@ export function DanceResultPage(props: {
                           </time>
                         </p>
                       </Show>
-                    </div>
+                    </>
                   )}
                 </Show>
+                <Show when={danceResultPresentation(value).detail}>
+                  {(detail) => (
+                    <p class="max-w-md text-muted-foreground">{detail()}</p>
+                  )}
+                </Show>
+                </div>
               </section>
               {props.participation}
               <footer class="mt-auto flex flex-col gap-3 border-t border-border-soft pt-4 md:flex-row md:justify-end">
@@ -274,12 +267,26 @@ export function DanceResultPage(props: {
                     Manage recording
                   </Button>
                 </Show>
-                <Button
-                  class="h-12 w-full rounded-xl md:w-auto md:px-6"
-                  onClick={props.onBack}
+                <Show
+                  when={props.onTryAgain && danceCanTryAgain(value) && review()}
+                  fallback={
+                    <Button
+                      class="h-12 w-full rounded-xl md:w-auto md:px-6"
+                      onClick={props.onBack}
+                    >
+                      Done
+                    </Button>
+                  }
                 >
-                  Back to song
-                </Button>
+                  {(settled) => (
+                    <Button
+                      class="h-12 w-full rounded-xl md:w-auto md:px-6"
+                      onClick={() => props.onTryAgain?.(settled())}
+                    >
+                      Try again
+                    </Button>
+                  )}
+                </Show>
               </footer>
             </>
           )}

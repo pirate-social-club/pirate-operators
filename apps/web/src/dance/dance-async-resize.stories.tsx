@@ -57,7 +57,7 @@ async function submitPlay(root: HTMLElement) {
   await until(root, () => root.querySelector("[data-async-held]")?.textContent === "true");
   port(root, "deny"); port(root, "release");
   await until(root, () => root.querySelector("[data-async-rejected]")?.textContent === "true");
-  await until(root, () => root.textContent?.includes("Your submission needs confirmation. Resume to continue.") === true);
+  await until(root, () => root.textContent?.includes("Couldn’t confirm it was sent") === true);
   await verify(root, true);
 }
 async function activationPlay(root: HTMLElement) {

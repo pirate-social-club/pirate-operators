@@ -45,6 +45,7 @@ function ports(): VideoComposerPorts {
         postId,
         title: SONGS.find((song) => song.postId === postId)?.title ?? SONGS[0]!.title,
         audioUrl: toneWavUrl(SONG_MS),
+        readBytes: async () => songFile(),
       };
     },
     songPreflight: async (request) => ({
@@ -76,6 +77,36 @@ function ports(): VideoComposerPorts {
       measureDuration: async () => 12_000,
     },
   };
+}
+
+/** A song that swells and falls, so its shape can be seen. */
+let swellingSong: Blob | undefined;
+function songFile(): Blob {
+  if (swellingSong) return swellingSong;
+  const rate = 8_000;
+  const samples = new Int16Array((SONG_MS / 1_000) * rate);
+  for (let at = 0; at < samples.length; at += 1) {
+    const seconds = at / rate;
+    const beat = 0.35 + 0.65 * Math.abs(Math.sin(seconds * 1.9) * Math.sin(seconds * 0.53 + 1));
+    samples[at] = Math.sin(seconds * 2 * Math.PI * 220) * beat * 24_000;
+  }
+  const head = new DataView(new ArrayBuffer(44));
+  const text = (at: number, value: string) =>
+    [...value].forEach((letter, index) => head.setUint8(at + index, letter.charCodeAt(0)));
+  text(0, "RIFF");
+  head.setUint32(4, 36 + samples.byteLength, true);
+  text(8, "WAVEfmt ");
+  head.setUint32(16, 16, true);
+  head.setUint16(20, 1, true);
+  head.setUint16(22, 1, true);
+  head.setUint32(24, rate, true);
+  head.setUint32(28, rate * 2, true);
+  head.setUint16(32, 2, true);
+  head.setUint16(34, 16, true);
+  text(36, "data");
+  head.setUint32(40, samples.byteLength, true);
+  swellingSong = new Blob([head, samples], { type: "audio/wav" });
+  return swellingSong;
 }
 
 /** The composer asks the browser once whether this is a phone. */
@@ -213,6 +244,16 @@ export const ChooseStart: Story = {
   play: async ({ canvasElement }) => {
     await button(canvasElement, "Next");
     await expect(title(canvasElement)).toBe("Start");
+    const track = within(canvasElement).getByRole("slider", { name: "Where the song starts" });
+    // The browser's own decoder draws the song; without one the track is flat.
+    await waitFor(
+      () => expect(track.dataset.songTrack).toBe(typeof OfflineAudioContext === "undefined" ? "flat" : "drawn"),
+      { timeout: 10_000 },
+    );
+    track.focus();
+    await userEvent.keyboard("{PageUp}{PageUp}{ArrowRight}");
+    await waitFor(() => expect(within(canvasElement).getByText("0:31 – 0:46")).toBeInTheDocument());
+    track.blur();
   },
 };
 
@@ -222,6 +263,8 @@ export const Camera: Story = {
   play: async ({ canvasElement }) => {
     await userEvent.click(await button(canvasElement, "Next"));
     await button(canvasElement, "Start recording");
+    await expect(within(canvasElement).getByRole("timer")).toHaveTextContent("0:15");
+    await button(canvasElement, "Flip");
   },
 };
 
@@ -232,6 +275,11 @@ export const Recording: Story = {
     await userEvent.click(await button(canvasElement, "Next"));
     await userEvent.click(await button(canvasElement, "Start recording"));
     await button(canvasElement, "Stop recording");
+    await waitFor(() => expect(within(canvasElement).getByRole("timer")).toHaveTextContent("0:13"), {
+      timeout: 5_000,
+    });
+    for (const name of ["Upload", "Flip", "Close video capture"])
+      await expect(within(canvasElement).queryByRole("button", { name })).toBeNull();
   },
 };
 
@@ -246,7 +294,7 @@ export const Review: Story = {
       new File([new Uint8Array(8)], "take.mp4", { type: "video/mp4" }),
     );
     await button(canvasElement, "Post");
-    await expect(within(canvasElement).getByText("Review", { selector: "h1, h2, div, span, p" })).toBeInTheDocument();
+    await expect(within(canvasElement).getByRole("heading", { name: "Review" })).toBeInTheDocument();
   },
 };
 

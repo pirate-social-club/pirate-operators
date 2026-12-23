@@ -24,6 +24,7 @@ import {
   IconPlay,
 } from "../../design-system.ts";
 import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
+import type { AnyDanceReview } from "../capture.ts";
 import { DanceMediaHeader, DanceStatusHeader } from "./dance-media-header.tsx";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
 import { isDefiniteCaptureRefusal, privateAccessLost } from "../client.ts";
@@ -38,6 +39,7 @@ import {
 } from "./dance-review-controller.ts";
 import {
   dancePublicationPending,
+  danceCanTryAgain,
   danceResultPresentation,
   danceReviewEditable,
   danceReviewPending,
@@ -73,7 +75,7 @@ function danceReviewStatusIcon(result: DanceResult): StatusGlyphKind | "clock" {
   return "clock";
 }
 
-function formatSubmittedDay(timestampMs: number): string {
+export function formatSubmittedDay(timestampMs: number): string {
   try {
     return new Intl.DateTimeFormat(undefined, {
       day: "numeric",
@@ -92,6 +94,8 @@ export function DanceReviewPage(props: {
   readonly rewards?: readonly DanceSubmittedReward[];
   readonly journey?: DanceJourneyActor;
   readonly onBack: () => void;
+  /** Opens the same dance for a new take; a settled take without a pass offers it. */
+  readonly onTryAgain?: (review: AnyDanceReview) => void;
   readonly onAccessLost: () => void;
   readonly onSignIn?: () => void;
   readonly assertFreshPosting?: () => void;
@@ -241,8 +245,16 @@ export function DanceReviewPage(props: {
       void load(false);
     }, 2000);
   }
-  /** This recording's own submission may have gone out. */
-  const sendUnknown = () => resumable() && notice() === SEND_UNKNOWN;
+  /** This recording's own submission may have gone out. A cancel or sharing
+   * change without an answer belongs to a video that was already sent. */
+  const sendUnknown = () =>
+    notice() === SEND_UNKNOWN &&
+    !expired() &&
+    (phase() === "ready"
+      ? ready()?.result.kind === "local_recording"
+      : resumable());
+  /** What the page shows, unless the question of the send comes first. */
+  const shown = () => (sendUnknown() ? undefined : ready());
 
   async function load(recover = false) {
     // A write in flight applies its own result; a read must not replace it.
@@ -557,7 +569,7 @@ export function DanceReviewPage(props: {
     return result?.kind === "local_recording" && result.capture.version === "pirate.dance/2" && result.capture.publication.kind === "private";
   };
   const editable = () => !!ready() && !expired() && danceReviewEditable(ready()!.result);
-  const fullMedia = () => editable() && (ready()!.result.kind === "local_recording" || !!preview());
+  const fullMedia = () => editable() && !sendUnknown() && (ready()!.result.kind === "local_recording" || !!preview());
   async function togglePlayback() {
     if (!video || !editable()) return;
     if (!video.paused) { video.pause(); return; }
@@ -611,7 +623,7 @@ export function DanceReviewPage(props: {
         }
       >
         <Show when={!fullMedia()}>
-          <DanceStatusHeader title={phase() === "error" ? props.songLabel : undefined} onBack={provided.onBack} />
+          <DanceStatusHeader title={phase() === "error" || sendUnknown() ? props.songLabel : undefined} onBack={provided.onBack} />
         </Show>
         <div class={fullMedia() ? "contents" : "relative flex min-h-0 flex-1 flex-col"}>
           <Show when={phase() === "loading"}>
@@ -632,7 +644,7 @@ export function DanceReviewPage(props: {
               />
             </div>
           </Show>
-          <Show when={phase() === "error"}>
+          <Show when={phase() === "error" || sendUnknown()}>
             <div class="flex flex-1 flex-col items-center justify-center gap-4 px-4 py-12 text-center">
               <Show
                 when={!expired()}
@@ -669,14 +681,19 @@ export function DanceReviewPage(props: {
                   centered
                 />
                 <div class="flex w-full max-w-xs flex-col gap-2">
-                  <Button variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
-                  <Show when={resumable()}><Button onClick={() => void load(true)}>{sendUnknown() ? "Continue" : "Resume submission"}</Button></Show>
-                  <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
+                  <Show
+                    when={!sendUnknown()}
+                    fallback={<Button onClick={() => void load(true)}>Continue</Button>}
+                  >
+                    <Button variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
+                    <Show when={resumable()}><Button onClick={() => void load(true)}>Resume submission</Button></Show>
+                    <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
+                  </Show>
                 </div>
               </Show>
             </div>
           </Show>
-          <Show when={ready()}>{(view) => <>
+          <Show when={shown()}>{(view) => <>
             <Show when={!fullMedia()}>
               <section class="flex flex-col items-center gap-4 px-4 pb-10 pt-12 text-center md:px-0" aria-live="polite">
                 {(() => {
@@ -809,8 +826,8 @@ export function DanceReviewPage(props: {
               : "relative z-20 mt-auto flex flex-col gap-3 border-t border-border-soft px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-0 md:pb-0 md:pt-5"
           }
         >
-          <Show when={notice() && phase() !== "error"}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
-          <Show when={ready()}>{(view) => <>
+          <Show when={notice() && phase() !== "error" && !sendUnknown()}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
+          <Show when={shown()}>{(view) => <>
             <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice() && publicationAvailable()}>
               <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
                 <span>Post if it passes</span>
@@ -887,7 +904,13 @@ export function DanceReviewPage(props: {
               <Show when={view().result.kind === "review" && danceReviewEditable(view().result)}>
                 <Button variant="secondary" class="h-12 w-full rounded-xl md:w-auto md:px-5" disabled={writeBlocked()} onClick={() => setConfirmCancel(true)}>Cancel review</Button>
               </Show>
-              <Show when={expired() || view().result.state !== "uploaded" || privatePractice()}>
+              <Show when={provided.onTryAgain && danceCanTryAgain(view().result)}>
+                <Button class="h-12 w-full rounded-xl md:w-auto md:px-6" onClick={() => {
+                  const settled = view().result;
+                  if (settled.kind === "review") provided.onTryAgain?.(settled.review);
+                }}>Try again</Button>
+              </Show>
+              <Show when={(expired() || view().result.state !== "uploaded" || privatePractice()) && !(provided.onTryAgain && danceCanTryAgain(view().result))}>
                 <Button
                   data-dance-submitted-done={privatePractice() ? undefined : ""}
                   class={

@@ -335,8 +335,17 @@ function CommunityVideoSession(
   const ports = props.video;
   const readSong: VideoComposerPorts["songReader"] = async (request, signal) => {
     const song = await ports.songReader(request, signal);
-    if (!flow.mobile || !signal || !song.audioUrl.startsWith("https:"))
-      return song;
+    if (!song.audioUrl.startsWith("https:")) return song;
+    if (!flow.mobile || !signal)
+      return {
+        ...song,
+        // Only the drawing needs the whole file; playback streams without it.
+        readBytes: async (reading) => {
+          const source = await ports.prepareGuideSource(song.postId, reading);
+          source.release();
+          return source.blob;
+        },
+      };
     signal.throwIfAborted();
     const source = await ports.prepareGuideSource(song.postId, signal);
     if (signal.aborted) {
@@ -344,7 +353,7 @@ function CommunityVideoSession(
       signal.throwIfAborted();
     }
     signal.addEventListener("abort", source.release, { once: true });
-    return { ...song, audioUrl: source.url };
+    return { ...song, audioUrl: source.url, readBytes: async () => source.blob };
   };
   return (
     <VideoComposerSurface

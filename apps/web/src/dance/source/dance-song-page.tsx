@@ -6,6 +6,7 @@ import { isServer } from "@solidjs/web";
 import {
   createEffect,
   createSignal,
+  flush,
   For,
   onCleanup,
   onSettled,
@@ -79,6 +80,8 @@ export interface DanceSongPageProps {
   ) => Promise<boolean>;
   readonly onCreateDance?: () => void;
   readonly onOpenQueue?: () => void;
+  /** Opens this dance once the list is read; null is the song's own dance. */
+  readonly openDanceId?: string | null;
   readonly onBack: () => void;
   readonly onSignIn: () => void;
   readonly onReview?: (review: AnyDanceReview) => void;
@@ -207,6 +210,15 @@ export function DanceSongPage(props: DanceSongPageProps) {
         cursor: options.cursor,
       });
       setPhase("ready");
+      const wanted = untrack(() => props.openDanceId);
+      const target =
+        wanted === undefined
+          ? undefined
+          : options.choices.find((c) => (c.reference?.id ?? null) === wanted);
+      if (target) {
+        flush();
+        void choose(target);
+      }
     } catch (error) {
       if (owns()) {
         setValue(null);

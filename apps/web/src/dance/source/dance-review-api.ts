@@ -173,6 +173,18 @@ export function assertDanceReview(
   )
     throw Error("dance_result_projection_invalid");
 }
+/** A settled take that did not pass. A verdict that can still change offers no
+ * new attempt, and neither does a take nobody checked: the phone that recorded
+ * it still holds it as sent, so a new take could not start there. */
+export function danceCanTryAgain(result: DanceResult): boolean {
+  if (result.kind !== "review") return false;
+  const { canonical } = result.review;
+  return (
+    canonical?.canonical === true &&
+    canonical.verdict === "not_passed" &&
+    canonical.finality === "safe"
+  );
+}
 export function danceResultPresentation(result: DanceResult): {
   title: string;
   detail: string;
@@ -195,21 +207,21 @@ export function danceResultPresentation(result: DanceResult): {
               e.finality !== "safe"
                 ? "Still working. You can leave and come back."
                 : r.publicationChoice?.releaseState === "released"
-                  ? "Your dance passed review. Your video was posted to the community feed."
+                  ? "Your video is posted."
                   : r.publicationChoice?.releaseState === "private_kept"
-                    ? "Your dance passed review. Your video stays private."
+                    ? "Your video stays private."
                     : r.publicationChoice?.releaseState === "not_permitted"
-                      ? "Your dance passed review. Your video stays private because public video posting is not currently permitted."
+                      ? "Your video stays private. Public posting isn’t allowed here."
                       : dancePublicationPending(result)
-                        ? "Your dance passed review. Your video is being posted to the community feed."
-                        : "Your dance passed review.",
+                        ? "Your video is being posted."
+                        : "",
           }
         : {
             title: "Not passed",
             detail:
               e.finality !== "safe"
                 ? "Still working. You can leave and come back."
-                : "Your dance didn’t pass. The result is public, your video isn’t.",
+                : "No reward this time.",
           };
     if (r.localDenied || r.state === "withdrawal_pending")
       return {
@@ -232,7 +244,7 @@ export function danceResultPresentation(result: DanceResult): {
     if (r.state === "expired")
       return {
         title: "Not reviewed",
-        detail: "This attempt did not receive a review before its deadline.",
+        detail: "Nobody checked it in 7 days. This isn’t a fail.",
       };
     return {
       title: "Waiting for a reviewer",
