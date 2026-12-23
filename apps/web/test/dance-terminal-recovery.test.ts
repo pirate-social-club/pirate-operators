@@ -393,6 +393,56 @@ for (const [name, mediaId, over, frees] of [
       assert.equal(kept?.captureId ?? null, frees ? null : a.c.captureId);
     });
 
+// The same as it happens on a phone: nobody refuses anything.
+for (const next of ["same", "other"] as const)
+  test(`a connection lost while the upload is reserved does not block the ${next} song after the take expired`, async () => {
+    const x = simulatedTerminalJourney(), saved = simulatedRecordingStorage();
+    x.cB.expiresAtMs = x.cA.expiresAtMs + 60_000;
+    const recorder = (at: typeof scope) => {
+      const ports = x.select(at);
+      return createDanceRecorder({
+        ...ports,
+        media: { ...ports.media, reserve: async () => { throw new TypeError("Failed to fetch"); } },
+        storage: saved.storage,
+        claimCapture: async () => ({ assertCurrent: () => {}, release: async () => {} }),
+        // SAFETY: a trackless stand-in; nothing reads frames here.
+        openCamera: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+        prepareGuide: async ({ context }) => ({
+          sessionId: context.session.session_id,
+          termsHash: context.session.terms_hash,
+          activate: async () => {},
+          start: () => {},
+          dispose: () => {},
+        }),
+        capture: ({ ready }) => ({
+          result: Promise.resolve({
+            sessionId: ready.session.session_id,
+            termsHash: ready.session.terms_hash,
+            durationMs: ready.session.capture.durationSamples / 48,
+            file: new File(["take"], "take.mp4", { type: "video/mp4" }),
+          }),
+          cancel: () => {},
+        }),
+      });
+    };
+    const left = recorder(scope);
+    await left.enter(consent.termsHash, signal());
+    await assert.rejects(left.record(signal(), () => {}, () => {}), /Failed to fetch/);
+    const entry = (await x.f.journey.store.read(scope, () => {})).upload;
+    assert.deepEqual([entry?.mediaId, entry?.put], [null, "not_started"]);
+    left.dispose();
+    x.clock(x.cA.expiresAtMs + 1);
+    const back = recorder(next === "same" ? scope : x.scopeB);
+    if (next === "same") {
+      assert.equal((await back.prepare(consent.termsHash, signal())).kind, "expired");
+      assert.equal((await back.newAttempt(consent.termsHash, signal())).kind, "objectives");
+      // The server answers the next reservation with a new time.
+      x.cA.expiresAtMs += 600_000;
+    }
+    assert.equal((await back.enter(consent.termsHash, signal())).kind, "camera");
+    back.dispose();
+  });
+
 test("a camera left without a take holds another song only while it can still be used", async () => {
   const x = simulatedTerminalJourney();
   await createDancePreparationController(x.select(scope)).start(consent.termsHash, signal());

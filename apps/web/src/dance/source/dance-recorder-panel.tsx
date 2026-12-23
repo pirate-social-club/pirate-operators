@@ -252,7 +252,7 @@ export function DanceRecorderPanel(props: {
     const error = state()?.context.error;
     const held = originalHoldCopy(error);
     if (held) return "This recording needs confirmation. Resume to continue.";
-    if (finished() && !error) return "This recording wasn’t sent in time.";
+    if (finished() && !error) return "This take expired.";
     if (isDefiniteCaptureRefusal(error) && error.code === "dance_offer_closed")
       return "Offer closed.";
     if (
