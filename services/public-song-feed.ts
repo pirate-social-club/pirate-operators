@@ -41,7 +41,8 @@ export async function publicSongFeed(input: {
   const { store, db, communityId, reads } = input,
     key = `songs:${communityId}`;
   const held = store.peek<SongFeed>(key);
-  if (held && held.songs !== (await localSongs(db, communityId))) store.drop(key);
+  const current = held !== undefined && held.songs === (await localSongs(db, communityId));
+  if (held && !current) store.drop(key);
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
     const config = await input.configuration();
     retireOtherConfigurations(store, config, check.startedAt);
@@ -52,12 +53,19 @@ export async function publicSongFeed(input: {
     if (!settled) check.incomplete();
     return { config, posts, songs };
   };
-  const feed = await (input.renew
-    ? store.renew(key, prove)
-    : store.read(key, prove, input.background)
-  ).catch((error: unknown) => {
-    throw reported(error);
-  });
+  const ask = () =>
+    (input.renew ? store.renew(key, prove) : store.read(key, prove, input.background)).catch(
+      (error: unknown) => {
+        throw reported(error);
+      },
+    );
+  let feed = await ask();
+  // Without a kept answer this may be the one of a check that another request
+  // began before a song was published. Then it is proved once more.
+  if (!current && !input.renew && feed.songs !== (await localSongs(db, communityId))) {
+    store.drop(key);
+    feed = await ask();
+  }
   // A feed without pictures is still a feed.
   const covers = feed.posts.length
     ? await reads.artwork?.posts().catch(() => undefined)
