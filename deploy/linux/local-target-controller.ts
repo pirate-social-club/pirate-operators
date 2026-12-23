@@ -623,6 +623,11 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           if(existing) {
             assert(existing.id===row.Id && existing.key===spec.key,"original_resource_binding_changed");
           } else {
+            // Its configuration digest covers neither. Another binding could open the internal port to everyone.
+            const ports:Record<string,{HostIp:string;HostPort:string}[]>={};
+            for(const p of spec.ports)(ports[p.container+"/tcp"]??=[]).push({HostIp:p.ip,HostPort:String(p.host)});
+            assert(row.HostConfig.NetworkMode===spec.network && canonicalDigest(row.HostConfig.PortBindings ?? {})===canonicalDigest(ports),
+              "container_network_or_ports_changed");
             await createJSON(config.resourceDirectory,evidenceId(spec.key),{id:row.Id,key:spec.key,name:spec.name,
               installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
           }

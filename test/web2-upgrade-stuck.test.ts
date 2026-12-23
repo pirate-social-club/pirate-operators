@@ -31,7 +31,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { assertNoInProgressRenewalOrActivationRestart } from "../deploy/linux/web2-renewal-upgrade.ts";
 import { createJSON, hash } from "../deploy/linux/backend-state.ts";
-import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
+import { evidenceId, readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import { remember } from "../deploy/linux/web2-managed-record.ts";
 import { retainPublicIngress, type PublicIngress } from "../deploy/linux/public-ingress.ts";
@@ -147,6 +147,17 @@ test("a restore cut before the swap can be given up when the new version never c
   await serves(f);
 });
 
+test("giving up a restore can be repeated after a cut between Docker and the record of the new container", async (t) => {
+  const { f, paths } = await restoreCutBeforeSwap(t);
+  await inject(f, { containers: [], injectLostReply: "create" });
+  await rm(join(f.dirs.resources, evidenceId(f.successorPolicy.body.target.containers[0]!.key) + ".json"));
+  assert.notEqual((await runOperatorCli(f.cliConfigPath, "abort-restore-pre-swap")).exitCode, 0);
+  assert.equal((await f.docker.readState()).injectLostReply, null, "the new container was never created");
+  const aborted = await runOperatorCli(f.cliConfigPath, "abort-restore-pre-swap");
+  assert.equal(aborted.exitCode, 0, aborted.stderr);
+  await assert.rejects(lstat(paths.restoring), { code: "ENOENT" });
+});
+
 test("a restore cut before the swap finishes when the unused new container is gone", async (t) => {
   const { f, paths } = await restoreCutBeforeSwap(t);
   await inject(f, { containers: [] });
@@ -187,13 +198,13 @@ test("a restore cut by a power loss after every step ends with the old version a
 });
 
 /** A job that a running version left in its queue. */
-async function queueJob(f: Fixture, name: string) {
+async function queueJob(f: Fixture, name: string, key = "m:" + name) {
   const queue = join(f.dirs.jobs, "queue");
   await mkdir(queue, { recursive: true, mode: 0o700 });
   const jobs = new DatabaseSync(join(queue, "a.sqlite"), { timeout: 5_000 });
   try {
     jobs.exec("CREATE TABLE IF NOT EXISTS _cf_KV(key TEXT PRIMARY KEY, value BLOB); CREATE TABLE IF NOT EXISTS _cf_ALARM(id INTEGER PRIMARY KEY, time INTEGER)");
-    jobs.prepare("INSERT INTO _cf_KV VALUES(?,?)").run("m:" + name, Buffer.from("job"));
+    jobs.prepare("INSERT OR REPLACE INTO _cf_KV VALUES(?,?)").run(key, Buffer.from("job"));
     jobs.prepare("INSERT OR REPLACE INTO _cf_ALARM VALUES(1,1796600000000)").run();
   } finally { jobs.close(); }
 }
@@ -240,6 +251,12 @@ test("a job that waited at the stop goes back to the old version, and a damaged 
   // By hand it still refuses. Only the caller knows that it kept the site closed.
   const careful = await runOperatorCli(f.cliConfigPath, "restore-backup");
   assert.match(careful.stderr, /web2_restore_queue_state_incompatible/);
+  // A job beside it does not hide what nobody recognizes.
+  await queueJob(f, "", "unknown");
+  const unknown = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened"]);
+  assert.match(unknown.stderr, /web2_restore_queue_state_incompatible/);
+  const queue = new DatabaseSync(join(f.dirs.jobs, "queue/a.sqlite"));
+  try { queue.exec("DELETE FROM _cf_KV WHERE key='unknown'"); } finally { queue.close(); }
   const repair = await rewriteObject(f);
   const damaged = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened"]);
   assert.match(damaged.stderr, /web2_restore_pre_upgrade_object_missing_or_changed/);
@@ -262,9 +279,8 @@ test("a finished upgrade never counts as unopened, also when a restore by hand w
   const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
   assert.equal(upgraded.exitCode, 0, upgraded.stderr);
   await cutRestore(f, "stopping_successor", false);
-  await queueJob(f, "of-a-member");
   const claimed = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened", "--allow-absent-pre-swap-successor"]);
-  assert.match(claimed.stderr, /web2_restore_queue_state_incompatible/);
+  assert.match(claimed.stderr, /web2_restore_successor_was_opened/);
 });
 
 test("a cut between Docker and the record of the old container can be repeated", async (t) => {
@@ -279,6 +295,17 @@ test("a cut between Docker and the record of the old container can be repeated",
     const state = await f.docker.readState(), name = "/" + f.priorPolicy.body.target.containers[0]!.name;
     assert.equal(state.injectLostReply, null, "the old container was never created");
     assert.deepEqual(state.containers.map((row) => [row.Name, row.State.Status]), [[name, "created"]]);
+    // Its name and image alone do not make a container the lost one.
+    const { NetworkMode, PortBindings } = state.containers[0]!.HostConfig;
+    for (const other of [{ NetworkMode: "f".repeat(64) }, { PortBindings: JSON.parse(JSON.stringify(PortBindings).replaceAll("127.0.0.1", "0.0.0.0")) }]) {
+      const changed = await f.docker.readState();
+      Object.assign(changed.containers[0]!.HostConfig, { NetworkMode, PortBindings }, other);
+      assert.notDeepEqual(changed.containers[0]!.HostConfig, state.containers[0]!.HostConfig);
+      await f.docker.writeState(changed);
+      const refused = await runOperatorCli(f.cliConfigPath, back);
+      assert.match(refused.stderr, /container_network_or_ports_changed/);
+    }
+    await inject(f, { containers: state.containers });
     const again = await runOperatorCli(f.cliConfigPath, back);
     assert.equal(again.exitCode, 0, again.stderr);
     await assert.rejects(lstat(paths.journal), { code: "ENOENT" });

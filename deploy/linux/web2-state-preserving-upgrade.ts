@@ -6296,7 +6296,8 @@ async function runWeb2BackupRestore(
   // The service refuses to open the site while the journal exists. A person who
   // finished the upgrade and opened it has removed that journal. It is also gone
   // when only the cleanup of a finished restore is left.
-  const neverOpened = () => inputs.successorNeverOpened === true && !upgradeCompleted &&
+  insist(!inputs.successorNeverOpened || !upgradeCompleted, "web2_restore_successor_was_opened", 409);
+  const neverOpened = () => inputs.successorNeverOpened === true &&
     (upgradeJournal ? upgradeJournal.phase === "starting" : restoreJournal?.phase === "completed");
   // An archive would rewind order pins and consumed batches that remain spent on
   // chain. Decide from the installed policy, even without a successor's. Only an
@@ -7773,16 +7774,13 @@ async function runPreSwapWeb2RestoreAbort(
     lease,
   );
   try {
-    const before = await succController.inspect(
-      signal ?? AbortSignal.timeout(45_000),
+    // Also saves the record of a container that an earlier run created just
+    // before it was cut.
+    await succController.reconcileCreatedForUpgrade(
+      signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+      checkLive,
+      { allowStopped: true },
     );
-    if (before.resources.some((r) => r.actual === null)) {
-      await succController.reconcileCreatedForUpgrade(
-        signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
-        checkLive,
-        { allowStopped: true },
-      );
-    }
     await succController.start(
       signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
       checkLive,

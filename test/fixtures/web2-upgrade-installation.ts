@@ -485,6 +485,8 @@ export interface StubContainerRecord {
     PidMode: string;
     RestartPolicy: { Name: string };
     CapDrop: string[];
+    NetworkMode?: string;
+    PortBindings?: Record<string, Array<{ HostIp: string; HostPort: string }>>;
   };
   Mounts: Array<{ Source: string; Destination: string; RW: boolean }>;
   State: {
@@ -634,6 +636,11 @@ if (args[0] === "inspect") {
 if (args[0] === "container" && args[1] === "create") {
   let name = "", hostname = "", user = "", entrypoint = "";
   const labels = {}, mounts = [];
+  const ports = {};
+  for (const [i, a] of args.entries()) if (a === "--publish") {
+    const [ip, host, inside] = args[i + 1].split(":");
+    (ports[inside + "/tcp"] ??= []).push({ HostIp: ip, HostPort: host });
+  }
   let i = 2;
   for (; i < args.length; i++) {
     const a = args[i];
@@ -685,7 +692,7 @@ if (args[0] === "container" && args[1] === "create") {
     Name: "/" + name,
     Image: image,
     Config: cfgObj,
-    HostConfig: { Privileged: false, ReadonlyRootfs: true, PidMode: "", RestartPolicy: { Name: "no" }, CapDrop: ["ALL"] },
+    HostConfig: { Privileged: false, ReadonlyRootfs: true, PidMode: "", RestartPolicy: { Name: "no" }, CapDrop: ["ALL"], NetworkMode: args[args.indexOf("--network") + 1], PortBindings: ports },
     Mounts: mounts,
     State: { Status: "created", Running: false, Paused: false, Restarting: false, Dead: false, Pid: 0, ExitCode: 0, StartedAt: "" },
   });

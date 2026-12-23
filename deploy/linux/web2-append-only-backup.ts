@@ -964,7 +964,8 @@ export async function readQueueStateSummary(
  * refusing fail-closed when pending messages, pending alarms, integrity errors,
  * or unrecognized non-empty queue state exist. `acceptPending` leaves pending
  * messages and alarms to the predecessor: each only wakes work whose state is
- * in the database, and one that the database does not know becomes a dead letter. */
+ * in the database, and one that the database does not know becomes a dead letter.
+ * State that nobody recognizes refuses beside them too. */
 export async function inspectQueueStateForRestore(
   jobsRoot: string,
   acceptPending = false,
@@ -972,7 +973,7 @@ export async function inspectQueueStateForRestore(
   const report = await readQueueStateSummary(jobsRoot);
   insist(
     report.compatible ||
-      (acceptPending &&
+      (acceptPending && report.unknownEntries === 0 &&
         (report.reason === "pending_queue_messages" || report.reason === "pending_queue_alarms")),
     "web2_restore_queue_state_incompatible",
     409,
