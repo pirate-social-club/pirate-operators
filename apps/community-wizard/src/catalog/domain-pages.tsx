@@ -138,7 +138,7 @@ export function ConnectRecords(props: {
             aria-label={`${record.type} record`}
           >
             <RecordRow label="Type" value={record.type} status={record.status} />
-            <RecordRow label="Name" value={record.name} copy={!!props.zone} />
+            <RecordRow label="Name" value={record.name} copy={!!props.zone} wrap />
             <RecordRow label="Value" value={record.value} copy last />
           </section>
         )}

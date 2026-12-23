@@ -169,7 +169,7 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
             )}
           >
             <RecordRow label="Type" value={record.type} />
-            <RecordRow copy label="Name" value={record.name} />
+            <RecordRow copy label="Name" value={record.name} wrap />
             <RecordRow copy label="Value" last value={record.value} />
             <Show when={recordError(record)}>
               {(message) => (
@@ -186,7 +186,7 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
   );
 }
 
-type RecordRowProps = { label: string; value: string; last?: boolean } & (
+type RecordRowProps = { label: string; value: string; last?: boolean; wrap?: boolean } & (
   | { copy?: boolean; status?: never }
   | { copy?: never; status?: string }
 );
@@ -200,7 +200,10 @@ export function RecordRow(props: RecordRowProps) {
       )}
     >
       <span class="text-sm leading-5 text-muted-foreground">{props.label}</span>
-      <span class="select-all truncate font-mono text-[15px] leading-[22px]" title={props.value}>
+      <span
+        class={cn("select-all font-mono text-[15px] leading-[22px]", props.wrap ? "wrap-anywhere" : "truncate")}
+        title={props.value}
+      >
         {props.value}
       </span>
       <Show when={props.status}>
