@@ -326,7 +326,9 @@ export async function createWeb2BootstrapInstallation(
         const draft = linuxWeb2DraftFrom(value);
         const host = await binder.bind(draft, reselection, scope);
         installation ??= await createWeb2Installation(host, signal, scope);
-        return installation.prepare(draft, undefined, scope);
+        const plan = await installation.prepare(draft, undefined, scope);
+        await installation.openPublicAddress({ planId: plan.planId, planDigest: plan.planDigest }, scope);
+        return plan;
       }),
     apply: (selection) =>
       exclusive(async () => {

@@ -1177,7 +1177,7 @@ If the page says “This server is set up for a different wallet.”, nothing wa
 
 ### Approval 1, “Register your community”
 
-The operator runs `setup`. Then the owner reviews and approves. Until then “Use another wallet” on this page changes the wallet. The recorded approval took 4 seconds. Registration stays closed until this is done.
+The operator runs `setup`. Then the owner reviews and approves. Until then “Use another wallet” on this page changes the wallet. Once the plan is ready, the server requests the certificate for the public address, so that it can arrive before approval 2. Until the installation the address answers with an error. The recorded approval took 4 seconds. Registration stays closed until this is done.
 
 ### Approval 2, “Install on this server”
 

@@ -264,6 +264,13 @@ export interface Web2InstalledService extends LinuxWeb2Installation {
     reselection?: Parameters<LinuxWeb2Installation["prepare"]>[1],
     verificationScope?: InstalledArtifactVerificationScope,
   ): Promise<LinuxWeb2PlanSummary>;
+  /** Start only the public ingress of a prepared first installation, so that its
+   * certificate is requested while the owner reads the approval. Containers and
+   * the start intent stay untouched. False means that `apply` starts it as before. */
+  openPublicAddress(
+    selection: LinuxWeb2PlanSelection,
+    verificationScope?: InstalledArtifactVerificationScope,
+  ): Promise<boolean>;
   apply(
     selection: LinuxWeb2PlanSelection,
     verificationScope?: InstalledArtifactVerificationScope,
@@ -1270,6 +1277,25 @@ export async function createWeb2Installation(
         await retain(selected.planDirectory, "web2-original", signed);
         await lease.record("web2-original-profile-retained", summary(plan));
         return summary(plan);
+      }),
+    openPublicAddress: (selection, verificationScope) =>
+      exclusive(async () => {
+        const scope =
+          verificationScope ?? createInstalledArtifactVerificationScope();
+        const { body } = await load(structuredClone(selection));
+        if (selected.activeUpgrade || checkVacancy || ingressFailure ||
+            (await readdir(selected.planDirectory)).includes("web2-start-intent.json")) return false;
+        try {
+          await ensurePublicIngress(async () =>
+            (await authorize(body.draft, body.planId, body.generation, false, scope)).host);
+          return true;
+        } catch (error) {
+          // The approval does not depend on this. An ingress that may still run
+          // is kept in ingressFailure, and apply refuses it.
+          process.stderr.write(JSON.stringify({ event: "early-public-ingress-unavailable",
+            reason: error instanceof Error ? error.message.slice(0, 200) : "unknown" }) + "\n");
+          return false;
+        }
       }),
     apply: (selection, verificationScope) =>
       exclusive(async () => {

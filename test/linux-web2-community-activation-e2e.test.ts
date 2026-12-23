@@ -2980,6 +2980,9 @@ test(
         }, controllerOwner).install(),
         /staging_wizard_plan_mismatch/,
       );
+      // The address has its certificate before the approval, and nothing behind it yet.
+      assert.equal((await callIngress("/health")).status, 502);
+      await assert.rejects(readFile(join(planDir, "web2-start-intent.json")), { code: "ENOENT" });
       const installedRev1View = ui ? await ui.click("install", "Approve") : await approvals.install();
       assert.equal(installedRev1View.observation?.state, "running");
       registeredEnrollment = installedRev1View.enrollment ?? null;

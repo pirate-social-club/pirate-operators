@@ -30,7 +30,7 @@ import {
 import { existsSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { createServer as createNetServer } from "node:net";
+import { connect, createServer as createNetServer } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -86,6 +86,7 @@ import {
 import {
   createWeb2Installation,
   type Web2InstallationHostInputs,
+  type Web2InstalledService,
   publishingActivationAdmissionBufferMs,
   publishingActivationStartAdmissionBufferMs,
 } from "../deploy/linux/web2-local-installation.ts";
@@ -3013,6 +3014,50 @@ test(
     assert.equal(resumed.startCount, stopped.startCount + 1);
     await verifyInstalledPair(b);
     assert.equal(offline.providerCalls, 0);
+  },
+);
+
+// Ways an address that opens before approval 2 can do harm:
+// 1. A port in use stops the preparation, or the later installation.
+// 2. It starts a container or records a start that nobody approved.
+// 3. The installation starts a second ingress beside it.
+// 4. It outlives a setup that ends without the approval.
+// 5. It opens again for an installation that was already started.
+test(
+  "a prepared installation opens its address early, and installation goes on with the same ingress",
+  { timeout: 120_000 },
+  async (t) => {
+    const h = await createInstallationHarness(t);
+    let service = h.firstService as Web2InstalledService;
+    t.after(() => service.shutdownService().catch(() => {}));
+    const intent = join(h.planDir, "web2-start-intent.json"), saved = await readFile(intent);
+    const before = await h.docker.readState();
+    const { httpsPort } = h.ingress;
+    const reachable = () => new Promise<boolean>((resolve) => {
+      const socket = connect(httpsPort, "127.0.0.1", () => { socket.destroy(); resolve(true); });
+      socket.once("error", () => resolve(false));
+    });
+    assert.equal(await service.openPublicAddress(h.selection), false);
+    await rm(intent);
+
+    const other = createNetServer();
+    await new Promise<void>((resolve) => other.listen(httpsPort, "127.0.0.1", resolve));
+    assert.equal(await service.openPublicAddress(h.selection), false);
+    await new Promise((resolve) => other.close(resolve));
+
+    assert.equal(await service.openPublicAddress(h.selection), true);
+    assert.equal(await reachable(), true);
+    assert.deepEqual(await h.docker.readState(), before);
+    await assert.rejects(lstat(intent), { code: "ENOENT" });
+    await service.shutdownService();
+    assert.equal(await reachable(), false);
+
+    service = (await h.openService()).service as Web2InstalledService;
+    assert.equal(await service.openPublicAddress(h.selection), true);
+    await writeFile(intent, saved, { mode: 0o600 });
+    // A second ingress could not listen on this port.
+    assert.equal((await service.apply(h.selection)).state, "running");
+    assert.equal(await service.openPublicAddress(h.selection), false);
   },
 );
 
