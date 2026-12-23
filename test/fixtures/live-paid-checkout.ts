@@ -9,7 +9,7 @@ import {
   type CommunityEnv,
 } from "../../services/community-application.ts";
 import { liveOrders, type LiveOrderQuote } from "../../services/community-live-evidence.ts";
-import { batchCreatedTopic, request, type Order } from "../../services/community-live-receipt.ts";
+import { batchCall, batchCreatedTopic, request, type Order } from "../../services/community-live-receipt.ts";
 import { publicationConfiguration, createSwarmLiveTransport } from "../../services/community-live-swarm.ts";
 
 type Login = { cookie: string; origin: string; "x-csrf-token": string; accountId: string };
@@ -120,11 +120,12 @@ function remoteCheckout(
       case "eth_chainId": return "0x64";
       case "eth_call": {
         const data = (params[0] as { data: `0x${string}` }).data;
+        if (data === batchCall(order).data) return "0x" + (mined ? [BigInt(owner), 21n, 16n, 1n, BigInt(perChunk) + 1n, 20n]
+          : Array<bigint>(6).fill(0n)).map(n => n.toString(16).padStart(64, "0")).join("");
         const quote = priceMoved && data === toFunctionSelector("lastPrice()") ? "999"
           : (!only || only === origin) && terms.has(data) ? terms.get(data) : inputs.get(data);
         return "0x" + BigInt(quote!).toString(16).padStart(64, "0");
       }
-      case "eth_blockNumber": return "0x1e";
       case "eth_getLogs": return mined ? [event] : [];
       case "eth_getTransactionByHash": return { ...where, ...v.tx, chainId: "0x64", value: "0x0" };
       case "eth_getTransactionReceipt":
@@ -384,6 +385,10 @@ export async function checkPaidOrders(
     ttl = minimum,
     issuer: "up" | "missing" | "unhealthy" | "down" = "up",
     quotes = 0;
+  // Order e is reserved and never paid.
+  const unmined = new Set<string>([hash("e")]);
+  const paidBy = new Map<string, `0x${string}`>([[hash("d"), hash("a")], [hash("f"), hash("b")],
+    [hash("c"), hash("e")], [hash("b"), hash("9")]]);
   const mount = () =>
     liveOrders(
       db,
@@ -391,9 +396,9 @@ export async function checkPaidOrders(
       {
         async observe(q, pinned) {
           observed.push(pinned);
-          const paidTx = q.order === hash("d") ? hash("a") : q.order === hash("f") ? hash("b") : tx;
+          const paidTx = paidBy.get(q.order) ?? tx;
           if (issuer === "down") throw new Error("live_order_unavailable");
-          if (finalized === 0) return null;
+          if (finalized === 0 || unmined.has(q.order)) return null;
           const { bee, ...chain } = snapshot(q, now, finalized, syncedBlock, paidTx, ttl);
           if (issuer === "missing") return { ...chain, observedAt: 0 };
           return { ...chain, bee: { ...bee, healthy: issuer === "up" } };
@@ -620,6 +625,17 @@ export async function checkPaidOrders(
       (await db.prepare("SELECT COUNT(*) AS n FROM live_broadcasts WHERE setup_id=?").bind(id).first())?.n;
     assert.equal(await count(), 0);
     finalized = 20;
+    // A start that fails before viewers see it does not use up the storage.
+    const failed = await post(go, host);
+    assert.equal(failed.status, 201);
+    const failedId = ((await failed.json()) as { broadcast: { id: string } }).broadcast.id;
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    const beside = await post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
+      ...(await quote(scope)), order: hash("d"), expiresAtMs: now + 300_000,
+    }));
+    assert.equal(beside.status, 409);
+    assert.equal((await post("/api/live/broadcast/" + failedId + "/end", host, "{}")).status, 200);
+    await checkExclusive();
     const previous = observed.length;
     assert.equal((await post(go, sponsor)).status, 404);
     assert.equal(observed.length, previous);
@@ -630,6 +646,7 @@ export async function checkPaidOrders(
     const result = (await started.json()) as { broadcast: { id: string; postId: string } };
     assert.deepEqual(observed.slice(previous), [tx, tx]);
     assert.ok(result.broadcast.id);
+    assert.notEqual(result.broadcast.id, failedId);
     for (const value of [tx, hash("5"), payer, owner, "paidAdmission"]) {
       assert.ok(!JSON.stringify(result).includes(value));
     }
@@ -693,6 +710,8 @@ export async function checkPaidOrders(
       async (scope) => ({
         ...(await quote(scope)),
         order: hash(digit),
+        // Block 20 is past the last quoted block of order d. It counts all the same.
+        ...(digit === "d" ? { last: 15 } : {}),
         expiresAtMs: now + 30_000,
       });
     assert.equal((await post(late.reservationPath, sponsor, undefined, quoteFor("d"))).status, 200);
@@ -700,6 +719,22 @@ export async function checkPaidOrders(
     const lateUrl = ((await (await post(lateLink, host)).json()) as { sponsorUrl: string }).sponsorUrl;
     const confirmLate = "/api/live/payment-confirmation/" + lateUrl.split("/").at(-1);
     now += 30_001;
+    // Mined after its last quoted block, and nobody has pressed Verify. The host
+    // still finds this order, and nobody can reserve and pay for another.
+    finalized = 19;
+    const second = await post(fresh.reservationPath, host, undefined, quoteFor("e"));
+    assert.equal(second.status, 409);
+    assert.deepEqual(await second.json(), { error: "live_reservation_unavailable" });
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: late.setup.id });
+    assert.deepEqual(await privateReply(await call(lateLink, host)), { sponsorUrl: lateUrl });
+    assert.equal((await rows()).length, 2);
+    // An outage never looks like an empty account.
+    issuer = "down";
+    assert.equal((await call(reservedPath, host)).status, 503);
+    assert.equal((await post(fresh.reservationPath, host, undefined, quoteFor("e"))).status, 503);
+    issuer = "up";
+    // Before it is mined there is nothing to find, and the next order may proceed.
+    finalized = 0;
     assert.equal((await post(fresh.reservationPath, host, undefined, quoteFor("e"))).status, 200);
     assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: fresh.setup.id });
     const freshLink = setup + "/" + fresh.setup.id + "/payment-link";
@@ -710,6 +745,10 @@ export async function checkPaidOrders(
     const closed = await call(freshReview, host);
     writer = createSwarmLiveTransport(db, env.MEDIA, config, { recoverOnStart: false });
     assert.equal((await call(freshReview, host)).status, 200);
+    // The older payment is mined while the newer one is still unpaid.
+    finalized = 19;
+    assert.equal((await call(freshReview, host)).status, 404);
+    finalized = 20;
     assert.equal((await post(confirmLate, sponsor)).status, 200);
     await installed.superseded(freshReview, host);
     const superseded = await call(freshReview, host);
@@ -839,6 +878,42 @@ export async function checkPaidOrders(
     assert.deepEqual(await privateReply(await reserveExtra()), { reserved: true });
     await keptLedger();
     assert.equal((await rows()).length, 5);
+
+    // The sponsor of the extra order has signed, but its payment is not mined
+    // before the price expires. The host pays for another order meanwhile.
+    ttl = minimum;
+    unmined.add(hash("c"));
+    now += 30_001;
+    const other = (await privateReply(
+      await post(setup, host, JSON.stringify({ requestId: "order-retry-setup-06", title: "Other broadcast" })),
+      201,
+    )) as typeof created;
+    assert.equal((await post(other.reservationPath, sponsor, undefined, quoteFor("b"))).status, 200);
+    const otherUrl = ((await (await post(setup + "/" + other.setup.id + "/payment-link", host)).json()) as
+      { sponsorUrl: string }).sponsorUrl;
+    const paidOther = (await privateReply(
+      await post("/api/live/payment-confirmation/" + otherUrl.split("/").at(-1), sponsor),
+    )) as { phase: string };
+    assert.equal(paidOther.phase, "ready");
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: other.setup.id });
+    // Then the first payment is mined. Both are recorded, and the older leads.
+    unmined.delete(hash("c"));
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: extra.setup.id });
+    const paid = async () => (await rows()).filter(row => row.nonce === hash("c") || row.nonce === hash("b"))
+      .map(row => [row.nonce, row.tx]).sort();
+    const both = [[hash("b"), hash("9")], [hash("c"), hash("e")]];
+    assert.deepEqual(await paid(), both);
+    for (const { setup: turn } of [extra, other]) {
+      assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: turn.id });
+      const response = await post(setup + "/" + turn.id + "/go-live", host);
+      assert.equal(response.status, 201);
+      const { broadcast: { id } } = (await response.json()) as { broadcast: { id: string } };
+      // Stands in for a finished broadcast. The full journey is covered above.
+      await db.prepare("UPDATE live_broadcasts SET admission_state='ended',"+
+        "broadcast_json=json_set(broadcast_json,'$.state','ended') WHERE broadcast_id=?").bind(id).run();
+    }
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.deepEqual(await paid(), both);
   } finally {
     writer.close();
   }
