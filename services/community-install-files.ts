@@ -1,8 +1,8 @@
 // What a phone reads to put this community on its home screen: a web app
 // manifest and PNG icons drawn from the community's own signed picture.
 import { Buffer } from "node:buffer";
+import jpeg from "jpeg-js";
 import { encodeProfilePng } from "../packages/community-profile/png.ts";
-import { communityPicturePixels } from "../packages/community-setup/community-picture.ts";
 
 type Color = readonly [red: number, green: number, blue: number];
 /** The colour at a point of the square icon, both coordinates from 0 to 1. */
@@ -44,7 +44,11 @@ const neutral: Picture = {
 };
 
 function communityPicture(encoded: string): Picture {
-  const { width, height, data } = communityPicturePixels(encoded);
+  const { width, height, data } = jpeg.decode(Buffer.from(encoded, "base64"), {
+    useTArray: true,
+    maxResolutionInMP: 1,
+    maxMemoryUsageInMB: 32,
+  });
   // The middle square, as the page itself crops the picture.
   const side = Math.min(width, height);
   const left = (width - side) / 2;
