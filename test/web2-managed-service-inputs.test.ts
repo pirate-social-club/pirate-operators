@@ -1,4 +1,6 @@
 // Server-only Linux custody + actual managed HTTP/D1. All cases UNRUN.
+import { alchemyRuntimeBindings } from "../harness/alchemy-runtime-bindings.ts";
+import { deployedBindings } from "./fixtures/deployed-worker-bindings.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
@@ -189,6 +191,9 @@ test("selected Alchemy profiles keep community Filebase custody outside the mana
     assert.deepEqual(communityPins.resources.map(r => r.id), fresh.resources.map(r => r.id));
     assert.deepEqual(communityPins.resources.find(r => r.id === "App")!.secrets,
       app.secrets.filter(name => name !== "FILEBASE_IPFS_TOKEN"));
+    // The setup tests answer with this record of a deployment, so it has to stay what this program deploys.
+    for (const [id, names] of [["App", deployedBindings.publishing], ["RecognitionApp", deployedBindings.recognition]] as const)
+      assert.deepEqual([...communityPins.resources.find(r => r.id === id)!.env, ...Object.keys(alchemyRuntimeBindings("", ""))].sort(), names);
     const noSigner = await f.collectSelectedProfile("managed-web2", ["OPENAI_API_KEY", "MODERATION_SIGNER_PRIVATE_KEY"]);
     assert.equal(noSigner.config.ok, false); assert.match(noSigner.config.error!, /MODERATION_SIGNER_PRIVATE_KEY/);
     for (const profile of ["historical-owner", "historical-registered"] as const) {

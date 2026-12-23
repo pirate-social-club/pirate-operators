@@ -28,7 +28,7 @@ export const PAIRING_UNCONFIRMED = "pairing_unconfirmed";
 // The reloaded page checks the signing origin by itself, also at this stage.
 const SIGNING_CHECK = "/api/web2/signing-preflight";
 /** The service's own reply to a code it did not accept. */
-const REFUSED = "Pairing code required";
+const REFUSED = ["Pairing code required", "That code didn’t work", "Too many tries", "Code expired"];
 const PAIRED = "Turn on publishing";
 /** The reasons a state check gives when it could not read the setup state. */
 const UNREAD = ["connection_lost", "session_ended", "unexpected_window"];
@@ -120,7 +120,7 @@ export function secondPairing(options: {
           session.check();
           // A document can be replaced between two reads.
           const heading = await session.heading().catch(() => null);
-          if (heading === REFUSED) return "pairing_refused";
+          if (heading !== null && REFUSED.includes(heading)) return "pairing_refused";
           if (heading === PAIRED) break;
           if (Date.now() < deadline) continue;
           // The form has no heading, and the browser's own error page can have one. So only
@@ -140,7 +140,7 @@ export function secondPairing(options: {
         if (refusal === null) return unconfirmed();
         // A recorded refusal keeps its own reason only if the page shows what became of the code.
         const heading = await submitted.heading().catch(() => null);
-        return heading === REFUSED || heading === PAIRED ? refusal : unconfirmed();
+        return heading !== null && (REFUSED.includes(heading) || heading === PAIRED) ? refusal : unconfirmed();
       }
     },
   };

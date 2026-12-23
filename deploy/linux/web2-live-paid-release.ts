@@ -33,6 +33,14 @@ export async function paidLiveSnapshot<T>(path: string, field: string, read: (db
   }
 }
 
+/** Why a state could not be read, if that is known. The database error itself can
+ * quote stored values, so it is never repeated. */
+export function unreadableReason(error: unknown): "full" | "busy" | undefined {
+  const { code } = (error ?? {}) as { code?: unknown };
+  if (code === "sqlite_snapshot_too_large" || code === "ENOSPC" || code === "EDQUOT") return "full";
+  return code === "unstable_sqlite_snapshot" ? "busy" : undefined;
+}
+
 function conclusive(value: unknown, paid: PaidOrder, now: number) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;

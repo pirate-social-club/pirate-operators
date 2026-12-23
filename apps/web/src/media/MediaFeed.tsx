@@ -26,7 +26,7 @@ import {
 } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLivePostView } from "../api-contract.ts";
-import { livePostCard } from "../shell/live-post-card.tsx";
+import { FeedLive } from "./feed-live.tsx";
 import {
   MediaHttpError,
   type MediaClient,
@@ -241,19 +241,6 @@ function FeedVideo(props: {
   );
 }
 
-/** The broadcast that is on, in a video's place, with the Community card. */
-function FeedLive(props: { live: PublicLivePostView }) {
-  return (
-    <article
-      class="relative flex h-full w-full items-center justify-center bg-background"
-      aria-label={props.live.title}
-      data-live-post={props.live.postId}
-    >
-      <div class={frameClass}>{livePostCard(props.live)}</div>
-    </article>
-  );
-}
-
 /** The server said no, which is not the same as not being reached. */
 const refused = (error: unknown) =>
   error instanceof MediaHttpError &&
@@ -265,6 +252,9 @@ export function MediaFeed(props: {
   kept?: KeptFeed;
   /** The broadcast that is on now, if there is one. */
   live?: PublicLivePostView;
+  /** Who broadcasts it, and where. */
+  liveHost?: string;
+  community?: string;
   /** The video to open on, when it is still among the first ones. */
   startAt?: string;
   onVideo?: (id: string) => void;
@@ -559,7 +549,7 @@ export function MediaFeed(props: {
       when={items().find((item) => item.id === id)}
       fallback={
         <Show when={props.live?.postId === id ? props.live : undefined}>
-          {(live) => <FeedLive live={live()} />}
+          {(live) => <FeedLive live={live()} host={props.liveHost} community={props.community} />}
         </Show>
       }
     >
@@ -589,7 +579,7 @@ export function MediaFeed(props: {
         for (const kind of ["loadeddata", "error"])
           element.addEventListener(kind, onFirstFrame, true);
       }}
-      class="relative h-[100dvh] bg-background text-foreground md:h-screen"
+      class="relative h-[100dvh] bg-background text-foreground md:h-[var(--feed-height,100vh)]"
       data-video-feed={state()}
     >
       <h1 class="sr-only">For You</h1>
@@ -635,6 +625,7 @@ export function MediaFeed(props: {
             if (index(id) >= 0) props.onVideo?.(id);
           }}
           feedLabel="Videos"
+          class="md:h-full md:[&>div]:h-full"
           hasMobileFooter
           renderPlaceholder={row}
         />

@@ -1,3 +1,4 @@
+import { askBeforeLeaving } from "./live-hold.ts";
 import { Show, createEffect, createSignal } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
@@ -58,8 +59,10 @@ export function CommunityAppShell(props: {
   const [menuOpen, setMenuOpen] = createSignal(false, { ownedWrite: true });
   let menuTrigger: HTMLButtonElement | undefined;
   let pendingNavigation: string | undefined;
-  const navigate = (href: string) =>
+  const navigate = (href: string) => {
+    if (askBeforeLeaving()) return;
     location.assign(fragmentNavigationHref(href, new URL(location.href)));
+  };
   const go = (href: string) => {
     if (menuOpen()) {
       pendingNavigation = href;

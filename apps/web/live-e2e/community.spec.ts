@@ -1514,11 +1514,36 @@ for (const width of [390, 1280]) {
     }
     const broadcasting = page.locator("[data-live-broadcasting]");
     await expect(broadcasting).toBeVisible({ timeout: 15_000 });
+    if (width === 1280) {
+      // The card is gone and the whole picture has the page to itself.
+      const box = (await preview.boundingBox())!;
+      expect(box.width).toBeGreaterThan(720);
+      expect(Math.abs(box.width / box.height - 16 / 9)).toBeLessThan(0.02);
+      await expect(page.getByRole("complementary", { name: "Community information" })).toBeHidden();
+      const path = test.info().outputPath("live-on-a-computer.png");
+      await page.screenshot({ path });
+      await test.info().attach("live-on-a-computer", { path, contentType: "image/png" });
+    }
     const broadcast = [...liveStore.broadcasts.values()][0]!;
-    await close.click();
     const dialog = page.getByRole("dialog", { name: "End live?" });
-    await expect(dialog).toBeVisible();
     const keep = dialog.getByRole("button", { name: "Keep going" });
+    // Back and the sidebar ask as the close mark does, and the live goes on.
+    const leave = [() => page.evaluate(() => history.back()),
+      ...(width === 1280 ? [
+        () => page.getByRole("link", { name: "Your Songs", exact: true }).click(),
+        () => page.getByRole("link", { name: "Wallet", exact: true }).click(),
+      ] : [])];
+    for (const out of [...leave, leave[0]!]) {
+      await out();
+      await expect(dialog).toBeVisible();
+      await expect.poll(() => new URL(page.url()).hash).toBe("#/publish");
+      await keep.click();
+      await expect(dialog).toHaveCount(0);
+      await expect(broadcasting).toBeVisible();
+    }
+    expect(broadcast.state).toBe("live");
+    await close.click();
+    await expect(dialog).toBeVisible();
     await expect(keep).toBeInViewport();
     if (width === 390) await keep.click();
     else await page.keyboard.press("Escape");
@@ -1545,24 +1570,26 @@ for (const width of [390, 1280]) {
 
 test("a returning Live host waits for interruption and explicitly resumes the original post", async ({ page }) => {
   await serve(page, true, false, false, "strict-origin", { membership: false, liveHost: true });
-  let reads = 0;
+  let interrupted = false;
   const writes: string[] = [];
   await page.route("**/api/live/**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (request.method() === "GET" && path === "/api/live/active") {
-      reads++;
-      return route.fulfill({ json: { active: { id: "returning", title: "Same live", revision: 17, interrupted: reads > 1 } } });
+      return route.fulfill({ json: { active: { id: "returning", title: "Same live", revision: 17, interrupted } } });
     }
     writes.push(path);
     expect(request.postDataJSON()).toEqual({ revision: 17 });
     return route.fulfill({ status: 409, json: { error: "live_capture_changed" } });
   });
-  await page.goto(origin + "/#/");
-  await page.getByRole("button", { name: "Post", exact: true }).click();
+  await page.goto(origin + "/#/community");
+  // Only the way back to the controls: the bar neither ends nor resumes.
+  const bar = page.getByRole("region", { name: "Your livestream" });
+  await bar.getByRole("button", { name: "Resume", exact: true }).click();
   const panel = page.locator("[data-live-broadcast]");
   await expect(panel.getByText("Same live", { exact: true })).toBeVisible();
-  await expect(panel.getByText("Broadcasting on another page.")).toBeVisible();
+  await expect(panel.getByText("Checking your live.")).toBeVisible();
+  interrupted = true;
   await expect(panel.getByRole("button", { name: "Go live", exact: true })).toHaveCount(0);
   const action = panel.getByRole("button", { name: "Resume live", exact: true });
   await expect(action).toBeEnabled({ timeout: 8000 });

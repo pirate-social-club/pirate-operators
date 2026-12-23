@@ -40,7 +40,7 @@ Use a mode 0600 JSON object with these fields. The table names values from the g
 | `publishingOrigin`, `rpcOrigin` | HTTPS origins without a trailing slash, path or credentials |
 | `projectId`, `automationProject` | Distinct staging Infisical project IDs from the approved role plan |
 | `accountId`, `cloudTokenId`, `bootstrapTokenId` | Cloudflare account and token identifiers only |
-| `clientId`, `operatorProfile` | Client ID of the machine identity, and the `INFISICAL_PROFILE` of the operator |
+| `clientId`, `operatorProfile` | Client ID of the machine identity, and the `INFISICAL_PROFILE` of the operator. The default name, which is the address of the account, works |
 | `pins` | Exact file map below |
 
 Every entry of `pins` contains exactly `path` and `sha256`. Use absolute paths and independently reviewed plain file hashes. For example, an entry for the release Worker file has the form `{"path":"/private/workers.json","sha256":"<reviewed hash>"}`. Never put a credential in this map.

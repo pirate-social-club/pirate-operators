@@ -60,9 +60,13 @@ export function assertRequestedReview(result: DanceResult, reviewId?: string) {
 export function commandReviewId(e: DanceJournalEntry): string | null {
   if (e.path === "reviews")
     return (JSON.parse(e.bodyJson) as { captureId?: string }).captureId ?? null;
-  const match = /^reviews\/([^/]+)\/(withdraw|verdict)$/.exec(e.path);
+  const match = /^reviews\/([^/]+)\/(withdraw|verdict|visibility)$/.exec(e.path);
   return match ? decodeURIComponent(match[1]!) : null;
 }
+/** Only says who may see the video if it passes. Its own page asks for it again;
+ * no other dance waits for the answer. */
+export const isVisibilityCommand = (e: DanceJournalEntry) =>
+  !e.receiptJson && e.subject.startsWith("visibility:");
 export function assertCommandTarget(
   e: DanceJournalEntry,
   options: DanceSourcePorts,

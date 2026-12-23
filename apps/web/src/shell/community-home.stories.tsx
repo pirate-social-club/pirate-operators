@@ -60,3 +60,7 @@ export const TelegramConnected: Story = {
     );
   },
 };
+/** The host's broadcast is still on: one way back to its controls. */
+export const YourLivestream: Story = {
+  args: { scenario: "community-live" },
+};
