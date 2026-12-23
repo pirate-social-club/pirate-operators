@@ -16,8 +16,8 @@
  *    its container again, and every repeat waits for it in vain.
  * 7. The tool was killed after its last journal was gone. Its lock stays, and
  *    the old service does not take over a lock of the upgrade tool.
- * 8. The minute job of the new version rewrites or cleans up an object, or a
- *    job is queued, before or during the restore. Every restore then refuses.
+ * 8. A job waited in the queue at the stop, or the old version works again when
+ *    the restore is cut once more. Every restore then refuses.
  * 9. A cut comes between Docker and the record of the old container: it is
  *    removed or created, and its record still says otherwise.
  * 10. A cut comes inside Docker's own removal. Docker then lists the container
@@ -186,9 +186,8 @@ test("a restore cut by a power loss after every step ends with the old version a
   await serves(f);
 });
 
-/** What the minute job of a running version leaves: a queued job, a rewritten
- * object and one that is cleaned up. */
-async function minuteJob(f: Fixture, name: string) {
+/** A job that a running version left in its queue. */
+async function queueJob(f: Fixture, name: string) {
   const queue = join(f.dirs.jobs, "queue");
   await mkdir(queue, { recursive: true, mode: 0o700 });
   const jobs = new DatabaseSync(join(queue, "a.sqlite"), { timeout: 5_000 });
@@ -197,62 +196,75 @@ async function minuteJob(f: Fixture, name: string) {
     jobs.prepare("INSERT INTO _cf_KV VALUES(?,?)").run("m:" + name, Buffer.from("job"));
     jobs.prepare("INSERT OR REPLACE INTO _cf_ALARM VALUES(1,1796600000000)").run();
   } finally { jobs.close(); }
-  return async () => {
-    for (const file of (await readdir(f.dirs.objects, { recursive: true })).filter((file) => file.endsWith(".sqlite"))) {
-      const db = new DatabaseSync(join(f.dirs.objects, file), { timeout: 5_000 });
-      try {
-        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='_mf_objects'").get()) continue;
-        const row = db.prepare("SELECT blob_id FROM _mf_objects WHERE key='public-checked-state/v1/site.json'").get();
-        if (!row) continue;
-        const blob = (await readdir(f.dirs.objects, { recursive: true })).find((path) => path.endsWith("/" + row.blob_id));
-        assert(blob);
-        await writeFile(join(f.dirs.objects, blob), name);
-        db.prepare("DELETE FROM _mf_objects WHERE key='upload/unfinished'").run();
-        return;
-      } finally { db.close(); }
-    }
-    assert.fail("no stored objects");
-  };
 }
 
-test("what the minute job of an unused new version left does not keep the old one down", async (t) => {
+/** Rewrite one stored object. Returns what puts the old bytes back. */
+async function rewriteObject(f: Fixture) {
+  const files = await readdir(f.dirs.objects, { recursive: true });
+  for (const file of files.filter((file) => file.endsWith(".sqlite"))) {
+    const db = new DatabaseSync(join(f.dirs.objects, file), { timeout: 5_000 });
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='_mf_objects'").get()) continue;
+      const row = db.prepare("SELECT blob_id FROM _mf_objects WHERE key='public-checked-state/v1/site.json'").get();
+      const blob = row && files.find((path) => path.endsWith("/" + row.blob_id));
+      if (!blob) continue;
+      const path = join(f.dirs.objects, blob), before = await readFile(path);
+      await writeFile(path, "changed");
+      return () => writeFile(path, before);
+    } finally { db.close(); }
+  }
+  return assert.fail("no stored objects");
+}
+
+/** This process stands in for a restore that is cut after `at` was saved. */
+async function cutRestore(f: Fixture, at: string, successorNeverOpened: boolean) {
+  const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+  try {
+    await assert.rejects(restoreWeb2PreMigrationBackup({
+      lease: control.lease, trust: f.trust, priorPolicy: f.priorPolicy, successorPolicy: f.successorPolicy, now: Date.now, successorNeverOpened,
+      onRestorePhasePersisted: (phase) => { if (phase === at) throw new Error("restore_cut"); },
+    }), /restore_cut/);
+  } finally { await control.closeControl(); }
+  const guard = join(f.dirs.maintenance, "maintenance-guard.json");
+  const held = await readPrivateJSON<{ holder: { hostPid: number } }>(guard).catch(() => null);
+  if (held) await writeFile(guard, JSON.stringify({ ...held, holder: { ...held.holder, hostPid: 1 } }));
+}
+
+test("a job that waited at the stop goes back to the old version, and a damaged object still refuses", async (t) => {
   const f = await createDisposableInstallationFixture(t, {
-    seedObjects: { "public-checked-state/v1/site.json": "before the upgrade", "upload/unfinished": "due" } }), paths = at(f);
+    seedObjects: { "public-checked-state/v1/site.json": "before the upgrade" } }), paths = at(f);
   await inject(f, { injectLostReply: "start" });
   await assertInjectedDockerFailureReached({ label: "cut start", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
     docker: f.docker, injectedField: "injectLostReply", journalPath: paths.journal, expectedJournalPhase: "starting" });
-  const cut = async (at: string, reason: RegExp, then: () => Promise<unknown>, successorNeverOpened: boolean) => {
-    const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
-    try {
-      await assert.rejects(restoreWeb2PreMigrationBackup({
-        lease: control.lease, trust: f.trust, priorPolicy: f.priorPolicy, successorPolicy: f.successorPolicy, now: Date.now, successorNeverOpened,
-        onRestorePhasePersisted: async (phase) => { if (phase === at) await then(); },
-      }), reason);
-    } finally { await control.closeControl(); }
-    const guard = await readPrivateJSON<{ holder: { hostPid: number } }>(paths.guard).catch(() => null);
-    if (guard) await writeFile(paths.guard, JSON.stringify({ ...guard, holder: { ...guard.holder, hostPid: 1 } }));
-  };
-  // The job arrives after the restore has begun. Its journal stays.
-  let clean!: () => Promise<void>;
-  await cut("stopping_successor", /web2_restore_queue_state_incompatible/, async () => { clean = await minuteJob(f, "of-the-new"); }, false);
-  await lstat(paths.restoring);
-  await clean();
-  // By hand it still refuses. Only the caller knows that nobody used the new version.
+  await queueJob(f, "of-the-old");
+  // By hand it still refuses. Only the caller knows that it kept the site closed.
   const careful = await runOperatorCli(f.cliConfigPath, "restore-backup");
-  assert.match(careful.stderr, /web2_restore_pre_upgrade_object_missing_or_changed/);
+  assert.match(careful.stderr, /web2_restore_queue_state_incompatible/);
+  const repair = await rewriteObject(f);
+  const damaged = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened"]);
+  assert.match(damaged.stderr, /web2_restore_pre_upgrade_object_missing_or_changed/);
+  await repair();
 
   // The old version already runs again when the next cut comes, and works too.
-  await cut("verifying_predecessor", /restore_cut/, async () => { throw new Error("restore_cut"); }, true);
-  await (await minuteJob(f, "of-the-old"))();
+  await cutRestore(f, "verifying_predecessor", true);
+  await queueJob(f, "of-the-old-again");
+  await rewriteObject(f);
   const restored = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened", "--allow-absent-pre-swap-successor"]);
   assert.equal(restored.exitCode, 0, restored.stderr);
   for (const path of [paths.restoring, paths.journal, paths.guard]) await assert.rejects(lstat(path), { code: "ENOENT" });
   await serves(f);
-  const { preservedSuccessorDir } = JSON.parse(restored.stdout) as { preservedSuccessorDir: string };
-  const kept = JSON.parse(await readFile(join(preservedSuccessorDir, "web2-preserved-successor.json"), "utf8"));
-  assert.deepEqual(kept.objectStorageAccounting.preUpgradeObjectsChanged, ["r2:public-checked-state/v1/site.json", "r2:upload/unfinished"]);
   const jobs = new DatabaseSync(join(f.dirs.jobs, "queue/a.sqlite"), { readOnly: true });
   try { assert.equal(jobs.prepare("SELECT count(*) AS n FROM _cf_KV").get()!.n, 2); } finally { jobs.close(); }
+});
+
+test("a finished upgrade never counts as unopened, also when a restore by hand was cut", async (t) => {
+  const f = await createDisposableInstallationFixture(t);
+  const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
+  assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+  await cutRestore(f, "stopping_successor", false);
+  await queueJob(f, "of-a-member");
+  const claimed = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened", "--allow-absent-pre-swap-successor"]);
+  assert.match(claimed.stderr, /web2_restore_queue_state_incompatible/);
 });
 
 test("a cut between Docker and the record of the old container can be repeated", async (t) => {

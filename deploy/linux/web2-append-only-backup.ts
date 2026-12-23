@@ -115,7 +115,6 @@ export interface PreservedSuccessorManifest {
   }>;
   objectStorageAccounting: {
     preUpgradeObjectsVerified: number;
-    preUpgradeObjectsChanged?: string[];
     postUpgradeAddedObjects: ObjectInventoryRecord[];
     postUpgradeObjectsRetainedOnDisk: true;
     rewoundDatabaseNote: string;
@@ -1226,15 +1225,15 @@ export async function verifyPreMigrationBackupArchive(options: {
   priorPolicyDigest: string;
   objectsRoot: string;
   trialVerifyRoot: string;
-  /** Report objects that changed or are gone instead of refusing. */
-  acceptObjectChanges?: boolean;
+  /** This restore compared the objects before it replaced the database, and has
+   * since started the predecessor, which works with them again. */
+  predecessorOwnsObjects?: boolean;
 }): Promise<{
   backupDir: string;
   manifest: Web2PreMigrationBackupManifest;
   manifestSha256: string;
   objectDiff: {
     preUpgradeObjectsVerified: number;
-    preUpgradeObjectsChanged?: string[];
     postUpgradeAddedObjects: ObjectInventoryRecord[];
   };
 }> {
@@ -1360,20 +1359,17 @@ export async function verifyPreMigrationBackupArchive(options: {
   const currentObjects = await collectObjectStorageInventory(options.objectsRoot);
   const currentByPath = new Map(currentObjects.map((o) => [o.relativePath, o]));
   const priorPaths = new Set<string>();
-  const changed: string[] = [];
   for (const requiredObj of manifest.objectInventory) {
     priorPaths.add(requiredObj.relativePath);
     const liveObj = currentByPath.get(requiredObj.relativePath);
-    const intact =
-      liveObj !== undefined &&
-      liveObj.size === requiredObj.size &&
-      liveObj.sha256 === requiredObj.sha256;
     insist(
-      intact || options.acceptObjectChanges === true,
+      options.predecessorOwnsObjects === true ||
+        (liveObj !== undefined &&
+          liveObj.size === requiredObj.size &&
+          liveObj.sha256 === requiredObj.sha256),
       "web2_restore_pre_upgrade_object_missing_or_changed",
       409,
     );
-    if (!intact) changed.push(requiredObj.relativePath);
   }
   const postUpgradeAddedObjects = currentObjects.filter(
     (o) => !priorPaths.has(o.relativePath),
@@ -1384,8 +1380,7 @@ export async function verifyPreMigrationBackupArchive(options: {
     manifest,
     manifestSha256: actualManifestSha256,
     objectDiff: {
-      preUpgradeObjectsVerified: manifest.objectInventory.length - changed.length,
-      ...(changed.length ? { preUpgradeObjectsChanged: changed } : {}),
+      preUpgradeObjectsVerified: manifest.objectInventory.length,
       postUpgradeAddedObjects,
     },
   };
@@ -1403,7 +1398,6 @@ export async function preserveSuccessorStateForRestore(options: {
   controlFilesToSnapshot: Array<{ label: string; path: string }>;
   objectDiff: {
     preUpgradeObjectsVerified: number;
-    preUpgradeObjectsChanged?: string[];
     postUpgradeAddedObjects: ObjectInventoryRecord[];
   };
 }): Promise<{
@@ -1517,9 +1511,6 @@ export async function preserveSuccessorStateForRestore(options: {
       controlFiles,
       objectStorageAccounting: {
         preUpgradeObjectsVerified: options.objectDiff.preUpgradeObjectsVerified,
-        ...(options.objectDiff.preUpgradeObjectsChanged
-          ? { preUpgradeObjectsChanged: options.objectDiff.preUpgradeObjectsChanged }
-          : {}),
         postUpgradeAddedObjects: options.objectDiff.postUpgradeAddedObjects,
         postUpgradeObjectsRetainedOnDisk: true,
         rewoundDatabaseNote:

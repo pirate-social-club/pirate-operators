@@ -103,7 +103,7 @@ Before the site stops, repeat the same command. It goes on where it was. After t
 | 4 | The old version is back. A repeat asks the owner again |
 | 5 | The site may be down. Read the message and repeat the command |
 
-The way back does not wait for jobs in the queue. The old version takes them over, because the restored database holds the work itself.
+The new version starts no work of its own before the upgrade is finished: it posts nothing, pays nothing and deletes nothing. Jobs that waited when the site stopped are done by the new version afterwards, or by the old version if the upgrade goes back.
 
 The warning `public_address_not_reached` means that the site answers on the server, but the server cannot reach it at its public address. That is normal behind some routers. Open the site from another network to be sure.
 

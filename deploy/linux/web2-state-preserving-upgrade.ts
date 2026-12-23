@@ -6113,8 +6113,9 @@ export interface Web2RestoreInputs {
    * every successor container is absent (never for foreign/changed IDs),
    * maintenance guard is held, and queue state is compatible. */
   allowAbsentPreSwapSuccessor?: boolean;
-  /** Nobody but its own scheduler has used the successor. What that scheduler
-   * queued, rewrote or cleaned up is then no reason to keep the site down. */
+  /** The caller kept the site closed since the predecessor stopped. Jobs in the
+   * queue are then the predecessor's own, and it takes them over. Accepted only
+   * for an upgrade that never passed its check. */
   successorNeverOpened?: boolean;
   /** Optional programmatic test hooks for interruption testing (never exposed in CLI config). */
   onRestorePhasePersisted?: (
@@ -6182,7 +6183,7 @@ async function runWeb2BackupRestore(
   const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
   const planDirectory = priorPolicy.bindingDirectory;
   const inspectQueue = () =>
-    inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!, inputs.successorNeverOpened);
+    inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!, neverOpened());
   const originalPath = join(planDirectory, "web2-original.json");
   const originalNativePath = join(planDirectory, "web2-original-native.json");
   const launchPath = join(planDirectory, "web2-launch.json");
@@ -6233,6 +6234,11 @@ async function runWeb2BackupRestore(
     await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
   const existingRestoreCompleted =
     await optionalWeb2Record<Web2RestoreCompletedReceipt>(restoreCompletedPath);
+  // The service refuses to open the site while the journal exists. A person who
+  // finished the upgrade and opened it has removed that journal. It is also gone
+  // when only the cleanup of a finished restore is left.
+  const neverOpened = () => inputs.successorNeverOpened === true && !upgradeCompleted &&
+    (upgradeJournal ? upgradeJournal.phase === "starting" : restoreJournal?.phase === "completed");
   // An archive would rewind order pins and consumed batches that remain spent on
   // chain. Decide from the installed policy, even without a successor's. Only an
   // upgrade that never passed its check may go back, to the backup it made after
@@ -6356,7 +6362,6 @@ async function runWeb2BackupRestore(
       priorPolicyDigest,
       objectsRoot: priorPolicy.graph.stateRoots.objects!,
       trialVerifyRoot: join(priorPolicy.target.maintenanceDirectory, "backups"),
-      acceptObjectChanges: inputs.successorNeverOpened,
     });
     await verifyArchiveLineage(verifiedArchive);
     const baseline = validatePredecessorBaseline(
@@ -6446,7 +6451,8 @@ async function runWeb2BackupRestore(
     priorPolicyDigest,
     objectsRoot: priorPolicy.graph.stateRoots.objects!,
     trialVerifyRoot: join(priorPolicy.target.maintenanceDirectory, "backups"),
-    acceptObjectChanges: inputs.successorNeverOpened,
+    predecessorOwnsObjects: restoreJournal !== null &&
+      RESTORE_PHASE_ORDER[restoreJournal.phase] >= RESTORE_PHASE_ORDER.starting_predecessor,
   });
   const baseline = validatePredecessorBaseline(
     verifiedBackup.manifest.predecessorBaseline,
@@ -7103,7 +7109,6 @@ async function runWeb2BackupRestore(
                 priorPolicy.target.maintenanceDirectory,
                 "backups",
               ),
-              acceptObjectChanges: inputs.successorNeverOpened,
             })
           ).objectDiff
         : verifiedBackup.objectDiff;
