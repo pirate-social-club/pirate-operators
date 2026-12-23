@@ -39,7 +39,12 @@ import {
 } from "../packages/community/lyric-manifest.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { validatePost } from "../packages/community/post-manifest.ts";
-import { communityScheduled } from "../services/community-application.ts";
+import {
+  communityQueue,
+  communityScheduled,
+  type CommunityDependencies,
+} from "../services/community-application.ts";
+import { publicPostsProfile } from "../services/first-song-runtime.ts";
 import {
   alignmentRequestTypedData,
   verifyAlignmentSignature,
@@ -299,6 +304,66 @@ test(
     await Promise.all([f.tick(), f.tick()]);
     assert.equal(f.host.sent.length, 1);
     assert.deepEqual(await f.alignments(), timed);
+  },
+);
+
+test(
+  "a configuration that changes once the song is out stops its timing, and the minute tick makes up for it",
+  { timeout: 300_000 },
+  async (t) => {
+    const f = await karaokeCommunity();
+    t.after(f.close);
+    f.host.key = "fixture-elevenlabs-key";
+    const { env, deployment, db } = f.application;
+    let moved = 0;
+    const published = async () =>
+      (await db
+        .prepare("SELECT 1 AS n FROM publication_jobs WHERE phase='published'")
+        .first()) !== null;
+    // What the delivery planned on stays as it was; only the live answer moves.
+    const live = async () => {
+      const config = await f.application.liveConfiguration();
+      if (!(await published())) return config;
+      moved++;
+      return {
+        ...config,
+        app: { ...config.app, origin: "https://moved.example" },
+      };
+    };
+    const dependencies = {
+      deployment,
+      configuration: live,
+      freshConfiguration: live,
+      planningConfiguration: f.application.liveConfiguration,
+      publicReads: {
+        client: f.chain.client,
+        profile: publicPostsProfile(deployment),
+      },
+    } as unknown as CommunityDependencies;
+    await f.publish(await f.login(), {
+      deliver: (jobId) =>
+        communityQueue(
+          {
+            messages: [
+              { body: { jobId }, attempts: 1, ack() {}, retry() {} } as unknown as Message<{ jobId: string }>,
+            ],
+          },
+          env,
+          dependencies,
+        ),
+    });
+    assert(await published());
+    assert(moved > 0, "the live configuration was asked after the publication");
+    assert.deepEqual(f.host.sent, []);
+    assert.deepEqual(f.budget.resolutions, []);
+    assert.deepEqual(await f.alignments(), []);
+
+    await f.tick();
+    assert.equal(f.host.sent.length, 1);
+    assert.deepEqual(
+      (await f.alignments()).map((row) => row.state),
+      ["complete"],
+    );
   },
 );
 
