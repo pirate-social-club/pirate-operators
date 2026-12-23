@@ -262,3 +262,17 @@ test("a failed early read gives the usual page, and Try again reads anew", async
   expect(times("/api/public/community")).toBe(2);
   expect(times(CONFIG)).toBe(2);
 });
+
+test("a community that could not be read puts no host into a broadcast", async () => {
+  // The community fails first, and the capabilities are answered after it.
+  let say!: () => void;
+  await open({ communityFailures: 1, capabilities: new Promise<void>((resolve) => { say = resolve; }) });
+  const again = await until(() => button("Try again"));
+  say();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  again.click();
+  await until(() => button("Live"));
+  expect(text()).toContain("New post");
+  expect(broadcast()).toBeNull();
+  expect(cameraAsks).toBe(0);
+});

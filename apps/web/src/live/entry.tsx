@@ -1603,8 +1603,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const next: HostSession | null = session(),
       chosen = liveChosen();
     if (!next?.liveHost || settling() || view() !== "publish" || (prior?.chosen && !chosen)) return null;
-    // Whether this host can post is not known until the community has said.
-    if (!prior && !chosen && (!capabilitiesReady() || canOpenComposer())) return null;
+    // Only the community and what it lets members post, both read, can say that
+    // this host cannot post. A read that failed says nothing about that.
+    if (!prior && !chosen && (!boot() || !capabilities() || canOpenComposer())) return null;
     // An unchanged read must not interrupt the camera. Changed authority must
     // dispose the old checkout, including its wallet listeners and pending reads.
     const host = prior?.host;
