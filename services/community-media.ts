@@ -88,6 +88,9 @@ export class CommunityMedia {
     );
     return song;
   }
+  async quota() {
+    return { ...this.ports.quota, room: await this.ports.room?.() };
+  }
   publishingAvailable() {
     return this.ports.video?.publishingAvailable?.() ?? true;
   }
@@ -283,7 +286,7 @@ export class CommunityMedia {
             : PUBLIC_RETENTION_MS),
         attempts: 0,
       },
-      this.ports.quota,
+      await this.quota(),
       fence,
     );
     requireMedia(

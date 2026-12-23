@@ -266,6 +266,7 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
+import { mediaRoom } from "../packages/community-media/room.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -917,6 +918,7 @@ function web2PrivateDanceV2Factory(
       }),
       renderer: selectedInputs.renderer,
       video,
+      room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, captured.app.origin),
       song,
       songByPostId,
       currentConfiguration: freshConfig,

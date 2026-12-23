@@ -45,7 +45,7 @@ const stored = `CASE WHEN json_extract(body,'$.sourceKey') IS NOT NULL
 /** Every upload and Dance release meets these limits in the statement that
  * records it. Each names its own refusal. None looks at a member's posted
  * videos beyond today's, and a community that is over a limit keeps all it has. */
-export function mediaCapacity(record: MediaRecord, quota?: MediaQuota) {
+export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) {
   const { perAccount, perCommunity, perAccountDaily, bytesPerCommunity } = {
     ...defaultQuota,
     ...quota,
@@ -57,6 +57,7 @@ export function mediaCapacity(record: MediaRecord, quota?: MediaQuota) {
       503,
     );
   const { communityId, accountId, createdAt } = record;
+  const room = quota?.room;
   const count = (where: string) =>
     `(SELECT count(*) FROM community_media WHERE community_id=? AND ${where}) < ?`;
   const limits = [
@@ -70,7 +71,14 @@ export function mediaCapacity(record: MediaRecord, quota?: MediaQuota) {
       sql: count(unfinished),
       values: [communityId, perCommunity],
     },
-    {
+    // The free space already misses what is stored, but not what was promised to
+    // uploads that have not arrived.
+    room !== undefined ? {
+      code: "media_capacity_full",
+      sql: `(SELECT coalesce(sum(json_extract(body,'$.sourceBytes')),0) FROM community_media
+        WHERE community_id=? AND state IN ('uploading','receiving')) + ? <= ?`,
+      values: [communityId, record.sourceBytes, room],
+    } : {
       code: "media_capacity_full",
       sql: `(SELECT coalesce(sum(${stored}),0) FROM community_media
         WHERE community_id=? AND ${active}) + ? <= ?`,
@@ -131,7 +139,7 @@ export class MediaRepository {
   }
   async reserve(
     record: MediaRecord,
-    quota?: MediaQuota,
+    quota?: Partial<MediaQuota>,
     fence?: MediaReservationFence,
   ): Promise<MediaRecord> {
     const capacity = mediaCapacity(record, quota);

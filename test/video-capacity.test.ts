@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
+import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
+import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
+import { DISK_RESERVE, mediaRoom } from "../packages/community-media/room.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
+import { socketFetch } from "./fixtures/community-pin-socket.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 
 const upload = {
@@ -157,6 +165,49 @@ test("the disk limit counts what is on the disk at every stage, also in a commun
   await f.service.recover();
   assert.equal(await onDisk("only the routine is left"), 1);
   assert.equal((await f.play(post.id))?.status, 206);
+});
+
+// Ways following the disk can go wrong:
+// 1. Added dances still fill a fixed number, though the disk has room.
+// 2. Uploads accepted together promise the same free bytes twice.
+// 3. The disk fills up to the last byte and the site itself stops.
+// 4. A host that does not answer stops every upload, or lifts every limit.
+test("where the host knows its disk, dances fill the disk and not a fixed number", async (t) => {
+  const f = await videos(t);
+  f.ports.quota.bytesPerCommunity = 1;
+  let free: number | undefined = 2 * f.source.length;
+  f.service.ports.room = async () => free;
+  await f.publish("dance_1", true);
+  await f.publish("dance_2", true);
+  await f.publish("dance_3", true);
+  await f.reserve({ ...upload, requestId: "arriving_1" });
+  await f.reserve({ ...upload, requestId: "arriving_2" });
+  const next = { ...upload, requestId: "arriving_3" };
+  await assert.rejects(f.reserve(next), /^Error: media_capacity_full$/);
+  free = 0;
+  await assert.rejects(f.reserve(next), /^Error: media_capacity_full$/);
+  free = undefined;
+  await assert.rejects(f.reserve(next), /^Error: media_capacity_full$/);
+  f.ports.quota.bytesPerCommunity = 1024 ** 3;
+  assert.equal((await f.reserve(next)).state, "uploading");
+});
+
+test("the host answers with the free disk less a reserve for the site", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "room-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const key = join(folder, "readback"), origin = "https://fixture.test";
+  const refuse = async () => new Response(null, { status: 503 });
+  const host = { fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher;
+  assert.equal(await mediaRoom(undefined, origin), undefined);
+  assert.equal(await mediaRoom(host, origin), undefined);
+  const listener = await listenCommunityRelease(key, origin, refuse, undefined, folder);
+  t.after(() => listener.close());
+  const room = await mediaRoom(host, origin);
+  const { free } = await readFilesystemSpace(folder);
+  assert.ok(room !== undefined);
+  // Other programs write to this disk at the same time.
+  assert.ok(Math.abs(room - Math.max(0, free - DISK_RESERVE)) < 1024 ** 3);
+  assert.equal(await mediaRoom(host, "https://other.test"), undefined);
 });
 
 test("twenty videos a day for one member, removed ones included and failed ones not", async (t) => {

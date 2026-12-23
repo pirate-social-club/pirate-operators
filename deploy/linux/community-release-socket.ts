@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
+import { DISK_RESERVE, MEDIA_ROOM_PATH } from "../../packages/community-media/room.ts";
+import { readFilesystemSpace } from "./web2-upgrade-space.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { reclaimDeadSocket } from "./community-dead-socket.ts";
 import { communityPinSocket } from "./community-release-path.ts";
@@ -15,6 +17,8 @@ export async function listenCommunityRelease(
   serviceOrigin: string,
   dispatch: (request: Request) => Promise<Response>,
   assertHeld?: () => Promise<void>,
+  /** Folder on the disk that holds the community's media. */
+  mediaFolder?: string,
 ) {
   const file = communityPinSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
@@ -29,6 +33,18 @@ export async function listenCommunityRelease(
     { requestTimeout: 30_000, headersTimeout: 10_000 },
     async (req, res) => {
       try {
+        if (
+          mediaFolder &&
+          req.method === "GET" &&
+          req.headers.host === origin.host &&
+          req.url === MEDIA_ROOM_PATH
+        ) {
+          const { free } = await readFilesystemSpace(mediaFolder);
+          res
+            .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
+            .end(JSON.stringify({ bytes: Math.max(0, free - DISK_RESERVE) }));
+          return;
+        }
         if (
           req.method !== "POST" ||
           req.headers.host !== origin.host ||

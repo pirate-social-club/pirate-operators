@@ -229,6 +229,8 @@ export interface MediaQuota {
   /** Videos one member may post in 24 hours. */
   perAccountDaily?: number;
   bytesPerCommunity: number;
+  /** What the disk can still take. Known, it replaces bytesPerCommunity. */
+  room?: number;
 }
 export interface MediaStatus {
   id: string;
