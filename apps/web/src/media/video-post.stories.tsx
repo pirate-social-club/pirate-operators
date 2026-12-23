@@ -568,6 +568,7 @@ export const LastVideoUnreadable: Story = {
     const page = within(canvasElement.ownerDocument.body);
     await userEvent.click(await button(canvasElement, "Start over"));
     await expect(page.getByText("Your last video can’t be opened here.")).toBeInTheDocument();
+    await expect(title(canvasElement)).toBeUndefined();
     await userEvent.click(await page.findByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(page.queryByRole("dialog")).toBeNull());
     await expect(removed).not.toHaveBeenCalled();

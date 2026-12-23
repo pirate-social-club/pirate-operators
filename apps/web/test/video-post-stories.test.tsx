@@ -193,7 +193,7 @@ function twoTabs() {
     const path = String(input);
     if (path.includes("/capability"))
       return Response.json({ version: "pirate.community-media/1", publicPosting: { allowed: true, reason: "fixture" }, privateReview: { allowed: false, reason: "fixture" } });
-    let id = path.split("/")[3]!;
+    let id = path.split(/[/?]/)[3]!;
     if (path.endsWith("/retry")) states.set(id, "queued");
     else if (init?.method === "POST") {
       const { requestId } = JSON.parse(String(init.body)) as { requestId: string };
@@ -202,6 +202,9 @@ function twoTabs() {
       states.set(id, states.get(id) ?? "uploading");
     } else if (!host.online) throw new TypeError("offline");
     else if (init?.method === "DELETE") {
+      // It keeps a video that it has whole (test/community-media-owned.test.ts).
+      if (path.endsWith("?unless=held") && states.get(id) === "queued")
+        return Response.json({ error: "media_already_held" }, { status: 409 });
       host.withdrawn.push(id);
       states.set(id, "withdrawn");
     } else if (init?.method === "PUT") {
