@@ -16,6 +16,7 @@ import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
   advancePublishingClockAnchor,
   createPublishingClockAnchor,
+  activationTerms,
   publishingClockNow,
   publishingOffer,
   publishingReview,
@@ -2275,7 +2276,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       approving={busy()}
                       error={error()}
                       kind={s().kind}
-                      terms={s().kind === "publish" ? shownTerms() : undefined}
+                      terms={s().kind === "publish" ? shownTerms() : s().kind === "activate" ? activationTerms(view()!) : undefined}
                       onApprove={approve}
                       rows={approvalRows(s().kind)}
                       total={total()}

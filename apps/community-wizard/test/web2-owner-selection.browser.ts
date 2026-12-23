@@ -9,6 +9,7 @@ import { bindWizardBrowser } from "../../../harness/wizard-driver-browser.ts";
 import { runWizardDriverFlow } from "../../../harness/wizard-driver-flow.ts";
 import type { DriverEvent } from "../../../harness/wizard-driver-protocol.ts";
 import { publishingHandoff } from "./publishing-handoff.ts";
+import { batchFor } from "../../../test/fixtures/launch-approval4.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { skipTelegramStep } from "./telegram-step.ts";
@@ -514,6 +515,47 @@ for (const outcome of ["preparation fails", "preparation is saved", "reply is lo
     }
   });
 }
+
+test("Approval 4 says under Details who decides dance results, and until when", async ({ page, context }) => {
+  test.setTimeout(180_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ publishing: true, signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+  try {
+    const { heading, initiateWindow } = await driveToPublishApproval(page, context, f);
+    await initiateWindow("Approve");
+    await expect.poll(async () => (await f.state()).publishing?.live && (await f.state()).publishing?.attached, { timeout: 20_000 }).toBe(true);
+
+    // This fixture has no Dance contract. The state carries a really encoded batch instead.
+    const { selection } = await f.state();
+    const controller = selection!.controller.toLowerCase() as `0x${string}`;
+    const batch = batchFor({ controller, from: 1_800_000_000n });
+    await page.route("**/api/web2/state", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.view.activation = { required: true, prepared: true, requestDigest: hashJson(batch), batch, transactionHash: null,
+        confirmedOnChain: false, pending: false, waitingForSafeBlock: false, live: false, expiresAtSeconds: null, restartElapsedMs: null };
+      await route.fulfill({ response, json: body });
+    });
+    await page.reload();
+    await expect(heading("Turn on Study, Karaoke, and Dance")).toBeVisible({ timeout: 15_000 });
+    const details = page.locator("main details");
+    await expect(details).not.toHaveAttribute("open", "");
+    await expect(page.getByText("Dance results decided by")).toBeHidden();
+    await details.locator("summary").click();
+    await expect(details.locator("dt")).toHaveText(["Dance results decided by", "Starts", "Ends"]);
+    await expect(details.locator("dd")).toHaveText(["Your wallet", "2027-01-15 08:00:00 UTC", "2027-01-15 09:00:00 UTC"]);
+    await expect(details.locator("dd").first()).toHaveAttribute("title", controller);
+    for (const [width, height, rail] of [[1440, 900, true], [390, 844, false]] as const) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(setupLayoutProblems, { rail }), `activate-details at ${width}`).toEqual([]);
+    }
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await f.close();
+    process.chdir(previous);
+  }
+});
 
 function barrier() {
   let resolve!: () => void;

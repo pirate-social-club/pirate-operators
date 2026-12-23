@@ -138,5 +138,5 @@ export async function deliver(ctx: Context, records: Records) {
   await step("attach", "repeat", async () => machine("attach"), evidence(path("attach-1")), () => finish("attach"));
   await step("health", "repeat", async () => machine("health"), evidence(path("health-1")), () => finish("health"));
   io.notice("Publishing health confirmed. Revoke the creation token. Continue at " +
-    (Object.hasOwn(await source("services"), "learning") ? "Approval 4, Turn on Study, Karaoke, and Dance." : "Wait for the network to settle."));
+    (Object.hasOwn(await source("services"), "learning") ? "Approval 4, Turn on Study, Karaoke, and Dance." : "Hand over to the permanent service."));
 }

@@ -2,7 +2,7 @@ import { createSignal, Show } from "solid-js";
 import { ApprovalPage, CodePage, ConnectWalletPage, NamePage } from "../setup/setup-pages.tsx";
 import { SetupNav, type RailStep } from "../setup/setup-shell.tsx";
 import { StatusPage, WaitPage } from "../setup/setup-states.tsx";
-import { publishTerms } from "../setup/setup-story-fixtures.ts";
+import { activateTerms, publishTerms } from "../setup/setup-story-fixtures.ts";
 import { TelegramRow } from "../setup/telegram-pages.tsx";
 import { DomainPreview, domainDraft } from "./domains.tsx";
 import { LaunchTelegram, WindowPreview } from "./launch.tsx";
@@ -310,7 +310,7 @@ export function CommunityPreview(props: { start: Screen }) {
         );
       // A separate installation with optional activities enabled has four approvals.
       case "activate-approve":
-        return <ApprovalPage kind="activate" total={4} rows={community()} onApprove={() => go("live")} />;
+        return <ApprovalPage kind="activate" total={4} rows={community()} terms={activateTerms} onApprove={() => go("live")} />;
       case "activating":
         return (
           <WaitPage
