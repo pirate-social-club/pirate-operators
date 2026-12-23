@@ -13,6 +13,9 @@
 // 8. It reports success when the command's result was not clear.
 // 9. The test place reaches the real command, or is used with the real store or
 //    with a folder that others can write to.
+// 10. The key of a killed run stays, is removed while its command still needs
+//    it, or is removed together with something that the run did not make.
+// 11. A crash writes the key into a memory dump.
 import assert from "node:assert/strict";
 import { chmod, mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -77,6 +80,7 @@ test("seal uses the site and environment of the approved plan and refuses a logi
   const target = { siteUrl: "https://eu.infisical.com", environment: "production" }, s = await custodyLab(t, "private", target);
   const stated = (site: string, environment: string) => ["--infisical-url", site, "--infisical-environment", environment];
   await s.sealSucceeds();
+  await s.sealSucceeds([], "init-seal");
   await s.sealSucceeds(stated(target.siteUrl, target.environment));
   const { args, log } = await s.sealArgs("success");
   for (const [extra, code] of [
@@ -100,6 +104,10 @@ test("a signal stops every process of the run and then removes the key", async (
 
 test("a folder left by an earlier run blocks both roles and is not touched", async (t) => {
   await (await custodyLab(t, "private")).leftoverBlocks();
+});
+
+test("the key of a killed run is removed once its command has ended", async (t) => {
+  await (await custodyLab(t, "private")).killed();
 });
 
 test("a test place must be a private folder outside /dev/shm, and never comes with the real store", async (t) => {

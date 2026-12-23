@@ -66,10 +66,11 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    host, HTTPS origin, community, Directory deployment and installation,
    controller, publisher, configuration CID, notice, policy and revision.
    This checks the stock bundle, primary ledger, original nonce, gas budget,
-   registrar permission and exact simulation at safe and latest heads.
-   Both `plan` and a new `arm-service` need a fresh safe block, including
-   for a first installation. Run
-   [`launch-safe-block.ts prompt`](launch-commands.md#safe-block-age) first.
+   registrar permission and exact simulation at the newest block.
+   Both `plan` and a new `arm-service` need a fresh newest block. Run
+   [`launch-safe-block.ts setup`](launch-commands.md#safe-block-age) first.
+   `enrollment_change_interrupted` means that an earlier `arm-service` or
+   `disarm` was cut off. Run `disarm` with that request and review first.
    An existing signed transaction instead yields `observe-only`. Skip
    activation and proceed directly to observation.
 2. Set `REVIEW` to the reviewed `review` digest from the command output.
@@ -77,7 +78,9 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    Arm only after Approval 1, right before Approval 2, and never leave the
    service armed over a pause. The Wizard offers Approval 2 by itself once
    the service answers that registration is open. Wait for `armed` before letting the Wizard redeem. Alchemy must plan
-   only the registrar binding change and leave D1 unchanged. The Wizard
+   only the registrar key and its end time, and leave D1 unchanged. The
+   service refuses to use the key 15 minutes after arming. To go on later,
+   disarm and make a new plan in a new journal. The Wizard
    and Worker verify the controller authorization and publisher's live
    HTTPS installation proof. They own signing and transaction submission.
 3. Run `node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"`.
@@ -94,13 +97,20 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    to “You can leave now”, or to “Turn on publishing” when publishing is
    already delivered. A funded installation shows “Waiting for the
    network before funding fees.” instead.
-   This removes the registrar binding even if RPC or D1 reads are down.
+   This removes the registrar key and its end time even if RPC or D1 reads are down.
    `closed` requires fresh safe evidence as well as verified removal.
    `contained` confirms removal only. It is the normal result while the
    safe block catches up. Repeat observation later or when reads recover.
+   `disarm_outcome_unknown` means that the reply was lost and the service may
+   still be open. Repeat the same command. It removes the key again only while
+   the version that you armed still serves. It also goes on after a change
+   that was cut off inside Alchemy. It then uploads a worthless value in place
+   of the key first, because Alchemy deletes only a secret that it recorded.
 
-For a first installation, after verified removal you can continue while the
-safe block catches up. If the Wizard has authenticated the original transaction,
+For a first installation you can continue while the safe block catches up.
+This read also works while the service is still open, so that closing can run
+beside the next steps. Close it at once in any case. If a removal has started,
+it must be verified before this read. If the Wizard has authenticated the original transaction,
 run the following read against the same journal.
 
 ```sh
@@ -108,7 +118,7 @@ node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"
 ```
 
 Only `included` permits the [early registration export](launch-commands.md#original-registration). Use the file named in `inclusionFile`. It is `inclusion.json` unless the network moved the registration to another block.
-The command checks the live disarmed version, the sole reviewed nonce,
+The command checks the live version, open or closed, the sole reviewed nonce,
 the primary ledger receipt and the canonical transaction and events.
 It cannot arm, sign or send. A failed read leaves setup pending. Reconcile
 the original registration through the authenticated Wizard status path.
@@ -119,9 +129,11 @@ After the block becomes safe, use authenticated status again, then repeat
 `dispatched`. The Wizard does this read. The page of a funded installation
 repeats it while it waits. For an installation without funding, the Wizard
 server repeats it every 30 seconds, also after the page has moved to “Turn on
-publishing” and after a restart. If the service does not answer, the server
+publishing”, after a restart and in the permanent service. If the service does not answer, the server
 waits longer between reads, up to 10 minutes. The read cannot redeem, fund or
-send. Keep the Wizard running until `observe` reports `closed`. Upgrade the
+send. The permanent site can start before that: it runs the same server and
+finishes the read. Keep one of the two running until `observe` reports
+`closed`. A funded installation still needs its open page. Upgrade the
 enrollment service [before the Wizard](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service).
 The exception is a Wizard from before `a2307612`, such as `586a9e81`: finish or
 upgrade it first, because it saves the pending flag in its journal and does not

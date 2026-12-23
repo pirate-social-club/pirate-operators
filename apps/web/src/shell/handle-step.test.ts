@@ -144,7 +144,7 @@ test("required: no close until it fails, then the action continues without a han
   assert.equal(h.state().mode, null);
   assert.equal(h.state().fallback, true);
   assert.equal(needsHandle(h.state()), false);
-  assert.equal(canGetHandle(h.state()), true); // Profile still offers Get handle.
+  assert.equal(canGetHandle(h.state()), true); // Profile still offers Claim handle.
 });
 
 test("required closes itself when the handle settles; leaving the flow releases it", async () => {

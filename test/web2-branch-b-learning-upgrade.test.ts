@@ -12,6 +12,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { Miniflare } from "miniflare";
 import type { Address, Hex } from "viem";
 import { communitySpeechService } from "../deploy/linux/community-speech-service.ts";
@@ -160,6 +161,13 @@ async function resume(f: BranchBInstallation) {
   await service.close();
 }
 
+/** The application does a job once a minute, however often a tick comes. A
+ * restarted one does every job on its first tick. */
+async function restart(f: BranchBInstallation) {
+  await f.stopContainer(await successorId(f));
+  await resume(f);
+}
+
 test(
   "a Branch B upgrade keeps v4 Study history, grades and rewards new Study under v5, and times Song 1 for Karaoke exactly once",
   { timeout: 900_000 },
@@ -205,21 +213,26 @@ test(
 
         // Then the host is up, but nobody has saved a key.
         const host = await speechHost(t, f);
+        await restart(f);
         await tick(f);
         assert.equal(host.alignments, 0);
         assert.deepEqual(await alignments(f), []);
         assert.equal((await karaoke()).status, 404);
 
-        // ElevenLabs does not accept the first key that is saved.
+        // ElevenLabs does not accept the first key that is saved. Nothing was
+        // restarted for that key: the application asks within the minute.
         host.key = "fixture-elevenlabs-key-mistyped";
         host.align = async () => new Response(null, { status: 401 });
+        await delay(46_000);
+        await f.freshSafeBlock();
         await tick(f);
         assert.equal(host.alignments, 1);
         assert.deepEqual(
           (await alignments(f)).map((row) => row.state),
           ["planned"],
         );
-        // It is not asked again straight away.
+        // It is not asked again straight away, not even after a restart.
+        await restart(f);
         await tick(f);
         assert.equal(host.alignments, 1);
 
@@ -257,8 +270,7 @@ test(
 
         // Nothing sends it again: not more ticks, a restart, or the operator.
         await tick(f);
-        await f.stopContainer(await successorId(f));
-        await resume(f);
+        await restart(f);
         await Promise.all([tick(f), tick(f)]);
         await f.freshSafeBlock();
         const vocal = (

@@ -33,15 +33,15 @@ export async function web2ApplicationOriginal(env: ApplicationNativeEnv) {
   insist(env.NATIVE_APPLICATION_ORIGINAL_JSON,"web2_native_original_required",503);
   const original=await web2NativeOriginal(env.NATIVE_APPLICATION_ORIGINAL_JSON);
   const session=env.DB.withSession("first-primary");
-  const row=await session.prepare(
-    "SELECT original_digest,original_json FROM native_application_original WHERE singleton=1",
-  ).first<{original_digest:string;original_json:string}>();
+  // One request for both: every request here costs a synced disk write.
+  const [originals,upgradeTables]=await session.batch([
+    session.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1"),
+    session.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='_pirate_web2_active_release'"),
+  ]);
+  const row=originals?.results[0] as {original_digest:string;original_json:string}|undefined;
   insist(row?.original_digest===nativeDigest(original) && row.original_json===nativeCanonical(original),
     "web2_native_original_changed",503);
-  const hasUpgradeTable=await session.prepare(
-    "SELECT name FROM sqlite_schema WHERE type='table' AND name='_pirate_web2_active_release'",
-  ).first<{name:string}>();
-  if (hasUpgradeTable) {
+  if (upgradeTables?.results.length) {
     const active=await session.prepare(
       "SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1",
     ).first<{

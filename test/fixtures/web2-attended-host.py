@@ -75,7 +75,11 @@ class Machine(setup.Host):
         pid = self.pid()
         if pid is None:
             return "inactive"
-        if not Path(f"/proc/{pid}").exists() or Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z":
+        try:
+            ended = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
+        except (FileNotFoundError, ProcessLookupError):  # It can end before the open or before the read.
+            ended = True
+        if ended:
             return "failed" if behaviour in ("fails", "dies") else "inactive"
         return "active"
 

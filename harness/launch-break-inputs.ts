@@ -1,9 +1,10 @@
+import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { bytes32, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { createJSON, hash, rawDigest } from "../deploy/linux/backend-state.ts";
 import { readPrivateBytes, readPrivateJSON } from "../deploy/linux/installed-records.ts";
-import type { RoleStore } from "./create-install-roles.ts";
+import type { RoleLocation, RoleStore } from "./create-install-roles.ts";
 import type { Look } from "./launch-break-approvals.ts";
 import type { Step } from "./launch-break-journal.ts";
 
@@ -21,7 +22,7 @@ export interface BreakPlan {
 }
 export interface Ports {
   command(name: string, args: string[], capture?: BreakPlan): Promise<Row>;
-  host(plan: BreakPlan, action: "registration" | "records" | "stage" | "receipt" | "before-approval" | "activation",
+  host(plan: BreakPlan, action: "approved" | "registration" | "records" | "stage" | "receipt" | "before-approval" | "activation",
     data?: { receiver: Row; packet: Row }): Promise<Row>;
   wait(ms: number): Promise<void>;
   notice(message: string): void;
@@ -32,7 +33,12 @@ export interface Ports {
   hostPlan(signed: Row, trust: Row): Row;
   packet(record: Row, trust: Row, site: string): Row;
   package(plan: BreakPlan, directory: string, expected: Row, profileHash: string): Promise<Row>;
-  approvals(plan: BreakPlan): Promise<RoleStore>;
+  /** With `replace`, for the operator's own login only. */
+  approvals(plan: BreakPlan): Promise<RoleStore & { replace(at: RoleLocation, value: string): Promise<void> }>;
+  /** Looks for a signing key that a killed run left in memory, and removes it. */
+  leftKey(): Promise<"none" | "removed" | "in-use" | "unknown">;
+  /** Starts the process that closes registration if this program ends. */
+  guard(request: string, review: string, closeAtMs: number, log: string): void;
 }
 
 export function parsePlan(v: Row) {
@@ -72,6 +78,19 @@ export async function remember(dir: string, name: string, data: unknown) {
     check(hashJson(await read(join(dir, name + ".json"))) === hashJson(data));
   }
 }
+/** One line for each finished part, so that a later run can be compared. */
+export async function timed<T>(dir: string, name: string, run: () => Promise<T>): Promise<T> {
+  const startedAtMs = Date.now(), start = performance.now();
+  let ok = false;
+  try {
+    const result = await run();
+    ok = true;
+    return result;
+  } finally {
+    await appendFile(join(dir, "timing.jsonl"),
+      JSON.stringify({ name, startedAtMs, ms: Math.round(performance.now() - start), ok }) + "\n", { mode: 0o600 });
+  }
+}
 export const fresh = () => randomBytes(16).toString("hex");
 export function check(value: unknown): asserts value {
   insist(Boolean(value), "break_unconfirmed");
@@ -81,4 +100,6 @@ export interface Context {
   look: Look;
   plan: BreakPlan; io: Ports; step: Step; dir: string; path(name: string): string;
   source(key: Source): Promise<Row>; community: string;
+  /** Settles when the registration service is closed. Starts the closing once. */
+  close(): Promise<void>;
 }

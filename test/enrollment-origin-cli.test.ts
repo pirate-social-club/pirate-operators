@@ -30,10 +30,11 @@ test("enrollment readback pins all five runtime fields before and after arming",
   const fixed = [db, text("HOSTED_COMMUNITY_CONFIGURATION_JSON", raw),
     text("HOSTED_COMMUNITY_CONFIGURATION_SHA256", hashText(raw)), text("HOSTED_COMMUNITY_PROFILE", "hosted-enrollment")];
   const signer = { name: "HOSTED_REGISTRAR_PRIVATE_KEY", type: "secret_text" };
+  const until = text("HOSTED_REGISTRAR_UNTIL", "1800000000");
   const read = (rows: unknown[]) => enrollmentBindingState(rows, { accountId, databaseId, prefix, configuration });
   const refuse = (rows: unknown[]) => assert.throws(() => read(rows), { message: "worker_authority_changed" });
   for (const armed of [false, true]) {
-    const app = armed ? [...fixed, signer] : fixed;
+    const app = armed ? [...fixed, signer, until] : fixed;
     const bindings = [...metadata, ...app];
     assert.equal(read(bindings), armed);
     assert.equal(read([...bindings].reverse()), armed);
@@ -50,7 +51,11 @@ test("enrollment readback pins all five runtime fields before and after arming",
     assert.throws(() => read(bindings.map(item => item.name === "HOSTED_COMMUNITY_PROFILE"
       ? text(item.name, "other") : item)), { message: "worker_configuration_changed" });
   }
-  refuse([...metadata, ...fixed, text(signer.name, "unexpected")]);
+  refuse([...metadata, ...fixed, text(signer.name, "unexpected"), until]);
+  // A key without an end time, or an end time that is none, is not a known state.
+  refuse([...metadata, ...fixed, signer]);
+  refuse([...metadata, ...fixed, until]);
+  for (const value of ["", "never", "1800000000\n"]) refuse([...metadata, ...fixed, signer, { ...until, text: value }]);
 });
 
 async function registrationPorts(f: Awaited<ReturnType<typeof hostedFixture>>, lostUpdate = false) {
@@ -276,6 +281,34 @@ test("after a pause disarmed with nothing sent, only a new journal arms again an
   } finally { await f.close(); }
 });
 
+// The connection can fail after the intent to close is saved and before the
+// provider has it, or after the provider has it. Neither may leave the key.
+test("closing is repeated when the first removal never reached the service", async () => {
+  const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true });
+  try {
+    await f.worker!.restart({ registrar: null, funder: null });
+    for (const reached of [false, true]) {
+      const local = await registrationPorts(f);
+      const { directory, input, ports, selection } = local;
+      const prepared = await f.prepare(selection);
+      const { review } = await runOrigin(directory, input, ports, "plan");
+      await runOrigin(directory, input, ports, "arm-service", review);
+      await assert.rejects(runOrigin(directory, input, { ...ports, async change(armed, before, authorize) {
+        if (reached) await ports.change(armed, before, authorize);
+        else await authorize();
+        throw Error("connection lost");
+      } }, "disarm", review), { code: "disarm_outcome_unknown" });
+      assert.equal(local.current.armed, !reached);
+      assert.equal((await runOrigin(directory, input, ports, "disarm", review)).phase, "contained");
+      assert.equal(local.current.armed, false);
+      assert.equal(local.updates, 2);
+      assert.equal((await f.post("/redeem", prepared.registrationAuth)).status, 503);
+      assert.equal((await runOrigin(directory, input, ports, "disarm", review)).phase, "contained");
+      assert.equal(local.updates, 2, "a confirmed removal is not repeated");
+    }
+  } finally { await f.close(); }
+});
+
 test("a disarmed registrar can witness inclusion while settlement remains pending", async () => {
   const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true });
   try {
@@ -294,15 +327,24 @@ test("a disarmed registrar can witness inclusion while settlement remains pendin
     assert.equal((await f.post("/status", prepared.auth)).status, 200);
     const [before] = await allOperations(f.db, prepared.e.id);
     assert(before?.state === "dispatched" && before.receipt && before.raw);
-    await assert.rejects(execute("observe-inclusion"), /verified_disarm_required/);
+    // Setup reads the registration while the service is still open, then closes.
+    const open = await execute("observe-inclusion");
+    assert.equal(open.phase, "included");
+    const armedVersion = local.current.versionId;
     assert.equal((await execute("disarm")).phase, "contained");
+    assert.notEqual(local.current.versionId, armedVersion);
     const result = await execute("observe-inclusion");
     assert.equal(result.phase, "included");
     const proof = JSON.parse(await readFile(join(directory, "inclusion.json"), "utf8"));
     assert.equal(proof.transactionHash, before.tx_hash);
     assert.equal(proof.blockHash, JSON.parse(before.receipt).blockHash);
-    assert.equal(proof.disarmedVersionId, local.current.versionId);
+    assert.equal(proof.armedVersionId, armedVersion);
+    assert.equal(result.inclusionFile, open.inclusionFile, "the closed service confirms the same witness");
     assert.equal(proof.safeBlockHash, undefined);
+    // The network makes no new safe block for a day. The registration was sent,
+    // and asking about it answers so.
+    assert.equal((await runOrigin(directory, input, { ...ports, now: () => ports.now() + 86_400 },
+      "observe", preview.review)).phase, "dispatched");
     assert(!JSON.stringify(proof).includes(before.raw));
     assert(!JSON.stringify(result).includes(before.raw));
     await assert.rejects(readFile(join(directory, "registration.json")), { code: "ENOENT" });
@@ -321,7 +363,9 @@ test("a disarmed registrar can witness inclusion while settlement remains pendin
     assert.equal((await execute("observe-inclusion")).inclusionFile, "inclusion-2.json");
     const successor = JSON.parse(await readFile(join(directory, "inclusion-2.json"), "utf8"));
     assert.notEqual(successor.blockHash, proof.blockHash);
-    assert.deepEqual({ ...successor, blockHash: proof.blockHash, blockNumber: proof.blockNumber }, proof);
+    assert.equal(successor.disarmedVersionId, local.current.versionId);
+    const { disarmedVersionId: _closed, ...moved_ } = successor, { armedVersionId: _open, ...first_ } = proof;
+    assert.deepEqual({ ...moved_, blockHash: proof.blockHash, blockNumber: proof.blockNumber }, first_);
     assert.equal(await readFile(join(directory, "inclusion.json"), "utf8"), first);
     await f.rpc("anvil_mine", ["0x4"]);
     f.state.heldSafe = undefined;

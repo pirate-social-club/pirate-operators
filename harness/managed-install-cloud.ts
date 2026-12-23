@@ -250,7 +250,7 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
   }
   async function check(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation) {
     await checkCommunity(loaded, confirmation);
-    await catalog(loaded, ["deploy", "init", "seal"].includes(action));
+    await catalog(loaded, ["deploy", "init", "seal", "init-seal"].includes(action));
   }
   let bootstrap: string | undefined;
   return {

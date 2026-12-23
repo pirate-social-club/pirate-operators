@@ -330,7 +330,7 @@ function withoutRedirect({ hnsRedirect: _, ...web }: PublicIngress): PublicIngre
 export async function startPublicIngress(
   value: unknown,
   lease: OperationLease,
-  assertCurrent: () => Promise<void>,
+  assertCurrent: () => Promise<unknown>,
 ) {
   const p = publicIngressFrom(value);
   try {
@@ -358,7 +358,7 @@ export async function startPublicIngress(
 async function launchPublicIngress(
   value: unknown,
   lease: OperationLease,
-  assertCurrent: () => Promise<void>,
+  assertCurrent: () => Promise<unknown>,
 ) {
   const p = publicIngressFrom(value);
   if (p.hnsRedirect && p.tls.kind === "public-acme") await requireSharedPortAccess();
@@ -372,7 +372,6 @@ async function launchPublicIngress(
       "ingress_binary_changed",
     );
   }
-  await assertCurrent();
   await lease.assertHeld();
   await lease.record("public-ingress-start-intent", {
     executableSha256: p.executableSha256,
@@ -656,7 +655,7 @@ export const PUBLISHING_CAPABILITY_PROBE_BUDGET_MS = 60_000;
 export async function waitForCommunityIngress(
   ingress: PublicIngress,
   expectedCommunityId: string,
-  assertCurrent: () => Promise<void>,
+  assertCurrent: () => Promise<unknown>,
   installation?: CommunityIngressInstallationProbe,
   diagnostic: CommunityIngressWaitDiagnostic = {},
 ) {
@@ -1319,7 +1318,7 @@ export async function inspectCommunityHealth(
 
 /** The time a capability wait has left. As in waitForCommunityIngress, the slow
  * part of a host check does not count, up to the same maximum. */
-function capabilityWait(budgetMs: number, assertCurrent: () => Promise<void>, slowCheckMs: number) {
+function capabilityWait(budgetMs: number, assertCurrent: () => Promise<unknown>, slowCheckMs: number) {
   const started = Date.now();
   let slowChecksMs = 0;
   return {
@@ -1335,7 +1334,7 @@ function capabilityWait(budgetMs: number, assertCurrent: () => Promise<void>, sl
 /** Verify /api/capabilities and /health after a private-practice rev-2 restart. */
 export async function waitForPrivatePracticeCapabilities(
   ingress: PublicIngress,
-  assertCurrent: () => Promise<void>,
+  assertCurrent: () => Promise<unknown>,
   expected: {
     study: boolean;
     karaoke: boolean;
@@ -1430,7 +1429,7 @@ export async function waitForPrivatePracticeCapabilities(
  * immediately on TLS errors or invalid capability schemas. */
 export async function waitForPublishingCapabilities(
   ingress: PublicIngress,
-  assertCurrent: () => Promise<void>,
+  assertCurrent: () => Promise<unknown>,
   budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
   activation?: ActivationReadback,

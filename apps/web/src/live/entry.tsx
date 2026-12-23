@@ -19,6 +19,7 @@ import { toast } from "../design-system.ts";
 import { pauseMedia } from "../shell/player/media-state.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { CouldNotLoad, CouldNotRefresh, NotOpenYet } from "../ui/page-states.tsx";
+import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
@@ -192,6 +193,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [capabilities, setCapabilities] =
       createSignal<CommunityCapabilities | null>(null),
     [capabilitiesReady, setCapabilitiesReady] = createSignal(false),
+    [openingCapabilities, setOpeningCapabilities] =
+      createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
@@ -224,6 +227,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [opening, setOpening] = createSignal(
     !walletPage && initialPractice.kind !== "none" && initialDance.kind === "none",
   );
+  /** For what a page shows and opens. The first full answer waits for the chain,
+   * and until then a quick one stands in for it. Posting and rewards never use
+   * this: the quick answer leaves them out. */
+  const shownCapabilities = () =>
+    capabilities() ?? (capabilitiesReady() ? null : openingCapabilities());
+  const canShow = () => capabilitiesReady() || shownCapabilities() !== null;
   let firstRead = opening() ? { signal: practiceReadSignal() } : undefined;
   const openingFailed = () => error() || sessionStatus() === "unavailable" ||
     (capabilitiesReady() && !capabilities());
@@ -236,14 +245,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [signInSheet, setSignInSheet] = createSignal<SignInSheetState | null>(
     null,
   );
-  const [signInError, setSignInError] = createSignal<string | null>(null);
   const signInGuard = createSignInAttemptGuard();
   function cancelSignIn() {
     if (signInSheet() === "working") return;
     pendingSignInLearning = undefined;
     signInGuard.cancel();
     setSignInSheet(null);
-    setSignInError(null);
     if (settling()) {
       setSettling(false);
       membership.sync();
@@ -380,6 +387,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   );
   const practiceOpen = () =>
     singing() !== null || studying() !== null || opening() || dancing().kind !== "none";
+  /** What an open Study, Karaoke or Dance runs with. A full answer that fails
+   * says nothing about it, so a take in progress keeps what it opened with. The
+   * server still decides about every step. */
+  const activity = createMemo<{ community: string | undefined; caps: CommunityCapabilities } | null>(
+    (held) => {
+      const community = boot()?.communityId, caps = shownCapabilities();
+      if (caps) return { community, caps };
+      return held && held.community === community && practiceOpen() ? held : null;
+    },
+    { equals: (before, after) => sameValues(before, after) },
+  );
+  const activityCapabilities = () => activity()?.caps ?? null;
   let lastLocation = location.href;
   let pendingLearning: { href: string; from: string } | undefined;
   let pendingSignInLearning: { href: string; from: string } | undefined;
@@ -431,9 +450,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setDanceSwitchStatus(null);
     },
   );
-  const danceAvailable = () => Boolean(boot() && capabilities()?.dance);
+  const danceAvailable = () => Boolean(boot() && shownCapabilities()?.dance);
   const danceSongState = (postId: string) => {
-    const songs = capabilities()?.danceSongs;
+    const songs = shownCapabilities()?.danceSongs;
     return songs?.off.includes(postId)
       ? ("off" as const)
       : songs?.unsupported.includes(postId)
@@ -702,7 +721,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       document.getElementById("app-content")?.focus(),
     );
   }
-  function syncActivity(posts = feed(), caps = capabilities()) {
+  function syncActivity(posts = feed(), caps = shownCapabilities()) {
     const requestedDance = danceRoute(new URL(location.href));
     const requested = activityRoute(new URL(location.href));
     setDancing(requestedDance);
@@ -793,7 +812,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const song = feed()?.posts.find(
       (item) => item.manifest.postId === requested.postId,
     );
-    const caps = capabilities();
+    const caps = shownCapabilities();
     if (
       !song ||
       !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps)) ||
@@ -823,7 +842,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     void run(signIn);
   }
   createEffect(
-    () => !walletPage && Boolean(boot() && feed() && capabilitiesReady() && sessionReady()),
+    () => !walletPage && Boolean(boot() && feed() && canShow() && sessionReady()),
     (ready) => {
       if (!ready) return;
       // Resolve the initial URL once, after all parallel reads have committed.
@@ -993,6 +1012,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setRewardOffers(null);
     setHistoryGeneration((value) => value + 1);
     if (options.clearCapabilities) {
+      setOpeningCapabilities(null);
       setCapabilities(null);
       setCapabilitiesReady(false);
     }
@@ -1139,6 +1159,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setRewardOffers(null);
     }
   }
+  /** Asked for only until the first full answer. A failure changes nothing. */
+  async function readOpeningCapabilities(gen: number) {
+    const caps = await get<CommunityCapabilities>(
+      "/api/capabilities/opening", opening() ? firstRead : undefined,
+    ).catch(() => null);
+    if (gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
+      setOpeningCapabilities(caps);
+  }
   /** The two reads every load of the public community starts with. */
   function readPublic() {
     const options = opening() ? firstRead : undefined;
@@ -1234,8 +1262,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (!walletPage && !opening()) {
       const requested = activityRoute(new URL(location.href));
-      const capsNow = stagedReady ? stagedCapabilities!.caps : capabilities();
-      const capsReadyNow = stagedReady || capabilitiesReady();
+      const capsNow = stagedReady ? stagedCapabilities!.caps : shownCapabilities();
+      const capsReadyNow = stagedReady || canShow();
       if (requested.kind === "none" || (capsReadyNow && sessionReady())) {
         syncActivity(shown, capsNow);
       }
@@ -1251,6 +1279,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!capabilities()) setCapabilitiesReady(false);
     const sessionTask = refreshSession();
     void refreshCapabilities(gen);
+    if (!walletPage && !capabilities()) void readOpeningCapabilities(gen);
     try {
       await loadPublicCommunity(gen);
       if (gen === bootGeneration) {
@@ -1370,7 +1399,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       // A session still loading is not a sign-in failure.
       if (boot() && !sessionReady()) return;
       pendingSignInLearning = undefined;
-      setSignInError(null);
       setSignInSheet("unavailable");
       return;
     }
@@ -1385,7 +1413,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
       if (session()) {
         setSignInSheet(null);
-        setSignInError(null);
         openPendingSignInLearning();
         return;
       }
@@ -1394,7 +1421,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
-    setSignInError(null);
     setSignInSheet(null);
     setSettling(true);
     membership.sync();
@@ -1405,7 +1431,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pendingSignInLearning = undefined;
         return;
       }
-      setSignInError("Couldn’t sign in. Try again.");
       setSignInSheet("failed");
       return;
     } finally {
@@ -1460,7 +1485,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       throw new Error("Couldn’t sign in. Try again.");
     }
     setSignInSheet(null);
-    setSignInError(null);
     toast.success("Signed in. Choose a song to study or sing.");
   }
   // Owner-only publishing has no creator connection step. Preserved creator
@@ -2132,7 +2156,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ]);
   });
   const showOwnerVideos = createMemo(() => Boolean(
-    (capabilities()?.publicVideo ?? boot()?.publicVideo) &&
+    (shownCapabilities()?.publicVideo ?? boot()?.publicVideo) &&
     profileIntegration.ownerAccountId(),
   ));
   const videoModeration = createMemo(() => {
@@ -2181,10 +2205,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const feedActivities = (postId: string): readonly FeedActivity[] => {
     const dance = danceNavigation();
     return [
-      ...(capabilities()?.study === true
+      ...(shownCapabilities()?.study === true
         ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
         : []),
-      ...(karaokeAvailable(capabilities())
+      ...(karaokeAvailable(shownCapabilities())
         ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`) }]
         : []),
       ...(dance && dance.available(postId)
@@ -2228,7 +2252,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   );
   /** Study, Karaoke or Dance opened signed out: the song and one button. */
   const practiceSignIn = createMemo(() => {
-    if (!boot() || !capabilitiesReady() || sessionStatus() !== "ready" || viewer() || sessionEnded()) return null;
+    if (!boot() || !canShow() || sessionStatus() !== "ready" || viewer() || sessionEnded()) return null;
     const art = (postId: string) => {
       const song = feed()?.posts.find((post) => post.manifest.postId === postId);
       return song ? { title: song.manifest.title, src: songArtworkSrc(song) } : undefined;
@@ -2239,7 +2263,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         ? { heading: "Karaoke", exitLabel: "Exit karaoke", exit: closeStudy, title: learning.title, button: "Sign in to sing", art: art(learning.postId) ?? { title: learning.title, src: undefined } }
         : { heading: "Study", exitLabel: "Exit study", exit: closeStudy, title: learning.title, button: "Sign in to study", art: art(learning.postId) ?? { title: learning.title, src: undefined } };
     const dance = dancing();
-    if (dance.kind !== "dance" || !selectedDanceCapability(capabilities(), boot()!.communityId) ||
+    if (dance.kind !== "dance" || !selectedDanceCapability(shownCapabilities(), boot()!.communityId) ||
       (dance.communityId !== undefined && dance.communityId !== boot()!.communityId)) return null;
     const screen = { heading: "Dance", exitLabel: "Back to song", exit: closeDance };
     if (dance.route.kind === "post" || dance.route.kind === "song") {
@@ -2315,7 +2339,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             ? () => void profileLogout().catch(() => toast.error("That didn’t work. Try again."))
             : undefined}
           onClose={() => navigateInApp("/#/community")}
-          learningPolicy={capabilities()?.learningPolicy}
+          learningPolicy={shownCapabilities()?.learningPolicy}
         />
       </Show>
       <Show when={walletPage && showsPage()}>
@@ -2356,10 +2380,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               route={dancing()}
               session={danceSession}
               capability={selectedDanceCapability(
-                capabilities(),
+                activityCapabilities(),
                 boot()?.communityId ?? "",
               )}
-              loading={!boot() || !capabilitiesReady() || sessionStatus() === "pending"}
+              loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
               onCreateDance={
                 videoPublishing() ? openNewDanceComposer : undefined
               }
@@ -2432,12 +2456,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             account={learningAccount()}
             csrf={session()?.csrf ?? ""}
             wallet={mossWallet}
-            serviceMode={capabilities()?.learningServiceMode}
+            serviceMode={activityCapabilities()?.learningServiceMode}
             privateKaraoke={
-              capabilities()?.membership === false &&
-              capabilities()?.learningServiceMode === "internal"
+              activityCapabilities()?.membership === false &&
+              activityCapabilities()?.learningServiceMode === "internal"
             }
-            studyRuntime={capabilities()?.studyRuntime}
+            studyRuntime={activityCapabilities()?.studyRuntime}
             signInPermission={learningPermission()}
             actions={actionOwner}
             historyGeneration={historyGeneration()}
@@ -2531,7 +2555,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           canSignOut={!!session() && !settling()}
           canGetHandle={canGetHandle(handleState())}
           getHandle={() => void handleStep.open("profile")}
-          learningPolicy={capabilities()?.learningPolicy}
+          learningPolicy={shownCapabilities()?.learningPolicy}
           onProfileSaved={() => setAuthorProfileRefresh((value) => value + 1)}
           services={settingsServices}
           privateDance={() =>
@@ -2560,8 +2584,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               busy={busy()}
               error={error()}
               feedErrorMessage={loadError()}
-              study={Boolean(boot() && capabilities()?.study === true)}
-              karaoke={Boolean(boot() && karaokeAvailable(capabilities()))}
+              study={Boolean(boot() && shownCapabilities()?.study === true)}
+              karaoke={Boolean(boot() && karaokeAvailable(shownCapabilities()))}
               publisher={canPublishSong()}
               liveHost={Boolean(boot() && !settling() && session()?.liveHost === true)}
               canSignIn={signInAvailable()}
@@ -2767,14 +2791,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         )}
       </Show>
       <SignInSheet
-        open={signInSheet() !== null}
-        state={signInSheet() ?? "choose"}
-        errorMessage={signInError()}
-        onContinue={() => void run(signIn)}
-        onCancel={cancelSignIn}
-        onOpenChange={(open) => {
-          if (!open) cancelSignIn();
-        }}
+        state={signInSheet()}
+        onRetry={() => void run(signIn)}
+        onClose={cancelSignIn}
       />
     </CommunityAppShell>
   );

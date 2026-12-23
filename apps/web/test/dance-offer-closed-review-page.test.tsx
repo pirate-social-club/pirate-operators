@@ -542,18 +542,18 @@ test("withdraw error on an existing private V2 submission never shows Not submit
     const { ports, reviewId, getWithdrawCalls } =
       setupAwaitingPrivateV2Review(code);
     const { host, button, unmount } = mountPage(ports, { reviewId });
-    await waitFor(() => Boolean(button("Cancel review")), "Cancel review");
-    const cancelBtn = button("Cancel review")!;
+    await waitFor(() => Boolean(button("Cancel")), "Cancel");
+    const cancelBtn = button("Cancel")!;
     cancelBtn.click();
     await waitFor(
       () =>
         [...document.body.querySelectorAll("button")].some(
-          (c) => c.textContent?.trim() === "Cancel review" && c !== cancelBtn,
+          (c) => c.textContent?.trim() === "Cancel" && c !== cancelBtn,
         ),
       "confirm cancel modal button",
     );
     const confirmBtn = [...document.body.querySelectorAll("button")].find(
-      (c) => c.textContent?.trim() === "Cancel review" && c !== cancelBtn,
+      (c) => c.textContent?.trim() === "Cancel" && c !== cancelBtn,
     )!;
     confirmBtn.click();
     await waitFor(() => getWithdrawCalls() === 1, "withdraw invoked");
@@ -598,7 +598,7 @@ test("passive load of an existing submitted take when observe returns 409 dance_
     "non-fatal read refresh notice",
   );
   expect(host.textContent).toContain("Submitted");
-  expect(button("Cancel review")).toBeTruthy();
+  expect(button("Cancel")).toBeTruthy();
   expect(host.textContent).not.toContain("Not submitted");
   expect(host.textContent).not.toContain("was not submitted");
     expect(host.textContent).not.toContain("wasn’t submitted");

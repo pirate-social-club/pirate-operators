@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { comparisons, resourcesFor, assertVacant } from "../harness/launch-break-rules.ts";
@@ -35,4 +37,20 @@ test("a read timeout, SSH disconnect or empty reply is retryable, a refusal is n
   assert(lostRead({ ...base, status: 255 }));
   assert(lostRead({ ...base, status: 0, signal: null }));
   assert(!lostRead({ ...base, status: 1, signal: null }));
+});
+
+test("a refusal that the guide explains keeps its name, any other one does not", () => {
+  // The real terminal starts a real command, with the clean environment it asks for.
+  const terminal = new URL("../harness/launch-break-terminal.ts", import.meta.url).href;
+  const stop = (error: string) => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      const { terminal } = await import(${JSON.stringify(terminal)});
+      await terminal.command("../test/fixtures/refusing-command", [${JSON.stringify(error)}])
+        .then(row => console.log("answer " + row.error), error => console.log("stop " + error.code));`],
+      { encoding: "utf8", env: { PATH: process.env.PATH, HOME: tmpdir(), TMPDIR: tmpdir(), INFISICAL_PROFILE: "synthetic" } });
+    return result.stdout.trim() || result.stderr;
+  };
+  assert.equal(stop("enrollment_change_interrupted"), "stop enrollment_change_interrupted");
+  assert.equal(stop("enrollment_readback_failed"), "answer enrollment_readback_failed");
+  assert.equal(stop("a_code_nobody_explains"), "stop break_child_refused");
 });

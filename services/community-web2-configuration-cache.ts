@@ -54,6 +54,26 @@ export async function readAndCacheWeb2Configuration(input: {
     block_hash: log.blockHash,
     transaction_hash: log.transactionHash,
   };
+  const readStored = () => input.db
+    .prepare(
+      `SELECT community_id,revision,publisher,manifest_uri,manifest_sha256,manifest_json,
+    block_number,block_hash,transaction_hash FROM public_configurations WHERE community_id=? AND revision=?
+    AND EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?)
+    AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)`,
+    )
+    .bind(
+      row.community_id,
+      row.revision,
+      row.community_id,
+      origin,
+      row.community_id,
+      row.revision,
+    )
+    .first();
+  // Every database request costs a synced disk write here, a read as well. The
+  // usual answer is the row that is already there, for this same community.
+  const known = await readStored();
+  if (known && canonical(known) === canonical(row)) return read;
   await ensureCommunityIdentity(input.db, {
     communityId: read.config.communityId,
     origin,
@@ -84,22 +104,7 @@ export async function readAndCacheWeb2Configuration(input: {
         row.revision,
       ),
   ]);
-  const stored = await input.db
-    .prepare(
-      `SELECT community_id,revision,publisher,manifest_uri,manifest_sha256,manifest_json,
-    block_number,block_hash,transaction_hash FROM public_configurations WHERE community_id=? AND revision=?
-    AND EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?)
-    AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)`,
-    )
-    .bind(
-      row.community_id,
-      row.revision,
-      row.community_id,
-      origin,
-      row.community_id,
-      row.revision,
-    )
-    .first();
+  const stored = await readStored();
   insist(
     stored && canonical(stored) === canonical(row),
     "web2_configuration_cache_changed",

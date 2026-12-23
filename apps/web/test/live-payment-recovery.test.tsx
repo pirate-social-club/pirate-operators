@@ -707,7 +707,8 @@ test("a released order on the paid host preserves the browser streaming warning 
       ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
       ["GET /api/public/live-payment/" + handle]: [[200, { funding: publicFunding }]],
       [confirmPath]: [[200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]],
-      "POST /api/live/setup": [[200, { setup: nextSetup, reservationPath: "/api/live/setup/reserve/" + "5".repeat(64) }]],
+      // The first read of the new setup fails, so the notice must stay beside it.
+      "POST /api/live/setup": [[503, {}], [200, { setup: nextSetup, reservationPath: "/api/live/setup/reserve/" + "5".repeat(64) }]],
     },
   );
 
@@ -720,9 +721,34 @@ test("a released order on the paid host preserves the browser streaming warning 
   input.dispatchEvent(new InputEvent("input", { bubbles: true }));
   flush();
   await ui.click("Create invitation");
+  await appears(() => ui.root.querySelector('[role="alert"]'), "the invitation failed");
+  expect(ui.text()).toContain(releaseCopy);
+  expect(ui.text()).toContain(captureWarning);
+  await ui.click("Create invitation");
   await appears(() => ui.button("Reserve for myself"), "new invitation created");
   expect(ui.text()).not.toContain(releaseCopy);
   expect(ui.text()).toContain(captureWarning);
+});
+
+test("a failed read after a release still says the payment is recorded", async () => {
+  const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
+  const funding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "preparing",
+    transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchaseHash }],
+  };
+  const ui = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    {
+      "GET /api/live/reserved-setup": [[200, { setupId }], [503, {}]],
+      ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
+      ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+      ["GET /api/public/live-payment/" + handle]: [[200, { funding }]],
+      [confirmPath]: [[200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]],
+    },
+  );
+  await appears(() => ui.text().includes("Couldn’t check live storage."), "the read failed");
+  expect(ui.text()).toContain("Your payment is still recorded.");
 });
 
 test("setup check probes bitrateMode constant and latencyMode realtime, and unpaid hosts show the setup warning too", async () => {
@@ -1200,4 +1226,49 @@ test("spend buttons never return after a purchase is submitted, seen, or recorde
   );
   expect(recordedUi.button("Review wallet order")).toBeUndefined();
   expectNoSpendButtons(recordedUi.button);
+});
+
+// The server refuses every payment route by this name until a new community's
+// registration is final. Each page names the wait and offers no way to pay.
+test("a new community's payment pages say what they wait for and open afterwards", async () => {
+  const wait = "Waiting for the network to confirm this new community.";
+  const refused: Reply = [503, { error: "community_registration_confirming" }];
+  const funding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "review", transactions: [],
+  };
+  const page = (route: string) => {
+    location.hash = route;
+    return <LivePaymentPage route={route} community={community} session={session} signIn={() => {}} leave={() => {}} />;
+  };
+  const spend = ["Review wallet order", "Verify purchase", "Sign in to pay", "Open camera"];
+
+  const payment = mountView(() => page(paymentRoute), {
+    ["GET /api/public/live-payment/" + handle]: [refused, [200, { funding }]],
+  });
+  await appears(() => payment.text().includes(wait), "the payment link names the wait");
+  for (const label of spend) expect(payment.button(label), label).toBeUndefined();
+  expect(payment.text()).not.toContain("Check the link");
+  await payment.click("Try again");
+  await appears(() => payment.button("Review wallet order"), "the order opens afterwards");
+  expect(payment.text()).not.toContain(wait);
+  unmount();
+
+  const invite = mountView(() => page("#/live-invite/" + handle), {
+    ["POST /api/live/setup/reserve/" + handle]: [refused],
+  });
+  await invite.click("Reserve storage");
+  await appears(() => invite.text().includes(wait), "the invitation names the wait");
+  expect(invite.text()).not.toContain("Storage reserved");
+  unmount();
+
+  const host = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    { "GET /api/live/reserved-setup": [refused, [200, { setupId: null }]] },
+  );
+  await appears(() => host.text().includes(wait), "the host's page names the wait");
+  expect(host.button("Create invitation")).toBeUndefined();
+  await host.click("Try again");
+  await appears(() => host.button("Create invitation"), "the host can start afterwards");
+  expect(host.text()).not.toContain(wait);
 });

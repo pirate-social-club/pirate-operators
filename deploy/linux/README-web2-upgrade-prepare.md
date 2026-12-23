@@ -19,7 +19,7 @@ An upgrade that changes only the version needs no approval for this server and n
 ```json
 "release": {
   "directory": "/private/folder/with/the/shipped/files",
-  "shipmentSha256": "<the release digest from the release page>",
+  "shipmentSha256": "<the release digest that you were given>",
   "restartDeadlineAt": 1767225600000
 }
 ```

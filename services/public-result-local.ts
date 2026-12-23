@@ -6,10 +6,10 @@ import { songChangeKey } from "./song-changes.ts";
 /** Everything the community's own database says about which songs are public.
  * A first publication writes no song row: a proof adds it later. So the songs
  * whose posting has ended as published are named too, from the same write that
- * tells their author. Two reads at once, neither of them a scan of all posts. */
+ * tells their author. Two reads in one request, neither of them a scan of all posts. */
 export async function localSongs(db: D1Database, communityId: string) {
   const session = db.withSession("first-primary"),
-    [{ results: rows }, { results: published }] = await Promise.all([
+    [{ results: rows }, { results: published }] = await session.batch([
       session
         .prepare(
           `SELECT p.post_id,p.revision,p.quarantined,p.manifest_sha256,p.transaction_hash,p.block_hash,
@@ -17,8 +17,7 @@ export async function localSongs(db: D1Database, communityId: string) {
        FROM public_post_revisions p LEFT JOIN karaoke_state k ON k.key=${songChangeKey("p.community_id", "p.post_id")}
        WHERE p.community_id=? ORDER BY p.post_id,p.revision`,
         )
-        .bind(communityId)
-        .all(),
+        .bind(communityId),
       // Some posts also wait for the catalogue's acknowledgement.
       session
         .prepare(
@@ -28,8 +27,7 @@ export async function localSongs(db: D1Database, communityId: string) {
              AND o.promotion_receipt_json IS NOT NULL AND json_extract(o.intent_json,'$.communityId')=?
            WHERE j.phase='published' ORDER BY s.post_id,o.reservation_id`,
         )
-        .bind(communityId)
-        .all(),
+        .bind(communityId),
     ]);
   return JSON.stringify([rows, published]);
 }

@@ -337,6 +337,14 @@ test("a lease failure is reported once without a code, and renewal continues whe
   assert(!s.errors.join("").includes(renewed!.code));
 });
 
+/** A clean stop reports the time of each step in one line, and nothing else. */
+function onlyStopLine(stderr: string) {
+  assert.match(
+    stderr,
+    /^\{"event":"web2-service-stop","ms":\{"renewal":\d+,"ingress":\d+,"setup":\d+,"renderer":\d+,"telegram":\d+,"speech":\d+,"storage":\d+,"control":\d+\}\}\n$/,
+  );
+}
+
 /** Runs the real service entry with the given stdout. */
 async function service(t: TestContext, stdout: (root: string) => number) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "wizard-pairing-service-")));
@@ -400,7 +408,7 @@ test("the detached service renews into its private stdout until pairing, then st
   assert.equal(written(), settled, "no code after pairing");
   // Exit by itself, and not by the signal, shows that no interval remains.
   assert.deepEqual(await s.stop(), [0, null]);
-  assert.equal(s.stderr(), "");
+  onlyStopLine(s.stderr());
 });
 
 test("the service stops cleanly while renewal waits for the lease", { timeout: 60_000 }, async (t) => {
@@ -412,7 +420,7 @@ test("the service stops cleanly while renewal waits for the lease", { timeout: 6
   await until(s.leaseWaiting, "renewal lease check");
   assert.deepEqual(await s.stop(), [0, null]);
   assert.equal(readFileSync(output, "utf8"), initial);
-  assert.equal(s.stderr(), "");
+  onlyStopLine(s.stderr());
 });
 
 test("a permanent service with stdout on /dev/null never issues a replacement", { timeout: 60_000 }, async (t) => {
@@ -421,5 +429,5 @@ test("a permanent service with stdout on /dev/null never issues a replacement", 
   await new Promise((resolve) => setTimeout(resolve, CHECK_MS * 20));
   assert.equal(await s.form(), 403);
   assert.deepEqual(await s.stop(), [0, null]);
-  assert.equal(s.stderr(), "");
+  onlyStopLine(s.stderr());
 });

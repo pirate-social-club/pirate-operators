@@ -1037,7 +1037,10 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
   assert.equal(ensMirrorIsConnected(stalePublish), false);
   assert.equal(ensPageState(stalePublish)?.check, undefined);
   assert.equal(ensPageState(stalePublish)?.publishInput?.expectedRootCid, fx.rootCid);
-  assert.equal(ensRenewalAlert(stalePublish), "This name may no longer open your page.");
+  assert.equal(
+    ensRenewalAlert(stalePublish),
+    "This name may no longer open your page. Choose Publish update. If that fails, ask the administrator of this server.",
+  );
 
   // A record that points elsewhere is named and never blocks a publication.
   const elsewhere = ensPageState({ ...outdatedPublish, check: { outcome: "elsewhere", checkedAt: 1 } });
@@ -1067,6 +1070,23 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
   };
   assert.equal(ensMirrorIsConnected(retryingPublish), true);
   assert.equal(ensRenewalAlert(retryingPublish), ENS_FAILED.ens_mirror_storage_auth_failed);
+  assert.equal(ensPageState(retryingPublish)?.attention, undefined);
+
+  // Once it keeps failing, the owner is told what to do and can publish the same page again.
+  const failing = (consecutiveFailures: number) => ({
+    ...retryingPublish,
+    renewal: { ...retryingPublish.renewal, lastErrorCode: "ens_mirror_publish_unavailable" as const, consecutiveFailures },
+  });
+  assert.equal(ensPageState(failing(2))?.renewal, "The last renewal failed. The server tries again.");
+  assert.equal(ensPageState(failing(2))?.publishInput, undefined);
+  const repeated = ensPageState(failing(3));
+  assert.equal(repeated?.attention, true);
+  assert.match(repeated?.renewal ?? "", /sign in to Filebase, then choose Publish update/);
+  assert.equal(repeated?.publishInput?.expectedRootCid, fx.rootCid);
+  // It never says to publish while something blocks that.
+  const blockedToo = ensPageState({ ...failing(3), storageReady: false });
+  assert.equal(blockedToo?.attention, true);
+  assert.doesNotMatch(blockedToo?.renewal ?? "", /Publish update/);
 });
 
 test("unattended renewal requires prior explicit publish, refreshes at 24h under live admission, backs off on failure without hot loop, and catches up on restart", async (t) => {
@@ -1603,6 +1623,7 @@ test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal 
   let nowSec = legacyPublishedAt + 48 * 60 * 60;
   let observedValidity: string | null = null;
   let publishedPath = `/ipfs/${fx.rootCid}`;
+  let siteAnswers = true;
 
   // Seed a pre-upgrade journal without ttlSeconds (published under legacy 48h TTL).
   await writeFile(
@@ -1632,13 +1653,15 @@ test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal 
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
     ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", expectedIpns: fx.ipnsKey, allowCreate: false },
     mirrorAdmission: createOriginMirrorAdmissionVerifier({
-      transport: async () =>
-        Response.json({
+      transport: async () => {
+        if (!siteAnswers) throw new Error("fixture outage");
+        return Response.json({
           schema: "pirate.community-client-config/1",
           canonicalOrigin: CANONICAL_ORIGIN,
           communityId: COMMUNITY_ID,
           mirrors: [fx.rootCid],
-        }),
+        });
+      },
     }),
     fetcher: async (input) => {
       const req = input instanceof Request ? input : new Request(input);
@@ -1675,13 +1698,31 @@ test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal 
   assert.equal(observedValidity, "168h");
   const renewedAt = nowSec;
 
-  // At 48h + 1s after the 168h renewal, it is still fresh (not stale).
+  // A renewal that is skipped records no failure. The owner still sees it after
+  // two days, five days before the name stops opening.
+  siteAnswers = false;
+  nowSec = renewedAt + 48 * 60 * 60 - 1;
+  assert.deepEqual(await setup.renewIfDue(), { outcome: "skipped", reason: "origin_unavailable" });
+  assert.equal(ensPageState(await setup.read(fx.selection))?.renewal, undefined);
   nowSec = renewedAt + 48 * 60 * 60 + 1;
   const at48h = await setup.read(fx.selection);
   assert.equal(at48h.publishedStale, false);
+  assert.equal(at48h.renewal?.consecutiveFailures, 0);
+  const overdue = ensPageState(at48h);
+  assert.equal(overdue?.attention, true);
+  assert.match(overdue?.renewal ?? "", /wasn’t renewed for two days.*Choose Publish update/);
+  assert(overdue?.publishInput);
+
+  // The site answers again: the next check renews by itself and the warning ends.
+  siteAnswers = true;
+  assert.equal((await setup.renewIfDue()).outcome, "renewed");
+  const recovered = ensPageState(await setup.read(fx.selection));
+  assert.equal(recovered?.attention, undefined);
+  assert.equal(recovered?.renewal, undefined);
+  const renewedAgainAt = nowSec;
 
   // At 168h after the 168h renewal, it becomes stale.
-  nowSec = renewedAt + 168 * 60 * 60;
+  nowSec = renewedAgainAt + 168 * 60 * 60;
   const at168h = await setup.read(fx.selection);
   assert.equal(at168h.publishedStale, true);
 });
@@ -2225,7 +2266,7 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
   };
   assert.equal(
     ensRenewalAlert({ ...baseView, publishedStale: true }),
-    "This name may no longer open your page. Filebase allows no further name on this plan.",
+    "This name may no longer open your page. Filebase allows no further name on this plan. Change your Filebase plan or remove a name there.",
   );
   assert.equal(
     ensRenewalAlert({ ...baseView, publishedStale: false }),

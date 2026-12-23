@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { keccak256, type Hex } from "viem";
 import { canonical, CommunityError, hashJson, insist, object } from "./common.ts";
 import {

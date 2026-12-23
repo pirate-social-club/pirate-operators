@@ -174,7 +174,7 @@ test(
     setVisibility("visible");
 
     await vi.waitFor(() =>
-      expect(button("Cancel review")?.disabled).toBe(false),
+      expect(button("Cancel")?.disabled).toBe(false),
     );
     expect(host.textContent).toContain("Submitted");
     expect(host.textContent).not.toMatch(UNANSWERED);

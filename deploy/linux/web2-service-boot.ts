@@ -17,6 +17,7 @@ import {
   verifyWeb2BootstrapRelease,
   type InstalledArtifactVerificationScope,
 } from "./installed-release.ts";
+import { createStartHandover } from "./web2-start-handover.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
 
 export interface ResolvedWeb2ServiceBootCommand {
@@ -46,7 +47,7 @@ function sanitizedBootEnvironment(
 
 /** Verify the persisted private operator boot entry and resolve the exact
  * packaged node binary, tsx loader, and web2-service.ts entrypoint to run.
- * Only provisioning passes a scope. The launcher below always checks for itself. */
+ * Provisioning passes the scope of its session. The launcher below passes a new one. */
 export async function resolveWeb2ServiceBootCommand(
   configurationFile: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -120,11 +121,13 @@ export async function resolveWeb2ServiceBootCommand(
 export async function runInstalledWeb2Service(
   configurationFile: string,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  const cmd = await resolveWeb2ServiceBootCommand(configurationFile);
+  const handover = createStartHandover();
+  const cmd = await resolveWeb2ServiceBootCommand(configurationFile, process.env, handover.scope);
   const child = spawn(cmd.node, cmd.argv, {
-    env: cmd.env,
-    stdio: "inherit",
+    env: { ...cmd.env, ...handover.env },
+    stdio: handover.stdio,
   });
+  handover.send(child);
   const forward = (sig: NodeJS.Signals) => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill(sig);

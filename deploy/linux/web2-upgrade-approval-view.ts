@@ -28,7 +28,7 @@ export interface Web2UpgradeApprovalView {
   unchanged: string[];
   during: string[];
   /** Who approved the release for this server, or the shipped release whose digest
-   * the owner compares with the release page. Exactly one of the two. */
+   * the owner compares with the one they were given. Exactly one of the two. */
   reviewer?: { releaseId: string; keySha256: string };
   release?: { version: string; digest: string };
   /** The last moment to begin. A release approver's deadline is as signed. */

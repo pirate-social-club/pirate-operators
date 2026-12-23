@@ -52,7 +52,7 @@ export interface CommunityAccountProps {
   canSignIn: boolean;
   /** Existing authenticated session can log out while profile/config reads fail. */
   canSignOut?: boolean;
-  /** Get handle: shown on your own profile until a .pirate handle settles. */
+  /** Claim handle: shown on your own profile until a .pirate handle settles. */
   canGetHandle?: boolean;
   getHandle?: () => void;
   /** The community's learning policy documents for the settings page. */
@@ -393,7 +393,7 @@ export function CommunityProfilePage(
                       class="w-full rounded-lg"
                       onClick={() => props.getHandle?.()}
                     >
-                      Get handle
+                      Claim handle
                     </Button>
                   </Show>
                   <a

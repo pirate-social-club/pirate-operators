@@ -2,9 +2,8 @@ import {web2RequestTimeoutMs} from "../../packages/community-setup/web2-request-
 import assert from "node:assert/strict";
 import {createServer,request as httpRequest,type IncomingMessage,type Server,type ServerResponse} from "node:http";
 import {randomBytes,timingSafeEqual} from "node:crypto";
-import {createLinuxWizardRuntime} from "../../apps/community-wizard/server/linux-runtime.ts";
-import {createLocalTargetImplementation,type LocalTargetInputs,type LocalTargetCreateInputs,type LocalTargetFullInputs} from "./local-target-services.ts";
-import {startManagedKeyAgent} from "./managed-key-channel.ts";
+import type {createLocalTargetImplementation,LocalTargetInputs,LocalTargetCreateInputs,LocalTargetFullInputs} from "./local-target-services.ts";
+import type {startManagedKeyAgent} from "./managed-key-channel.ts";
 import {releaseClearedOperation,type readWholeClearance} from "./independent-clearance.ts";
 import {createJSON} from "./backend-state.ts";
 import {
@@ -246,6 +245,10 @@ export async function startPairedOperator(value:PairedOperatorInputs){
 
 export async function bootstrapLocalTarget(input:LocalTargetBootstrapInputs) {
   assert(input.frontPort!==input.innerPort && input.pairingSecret.length===32);
+  // The installed Web2 service uses only startPairedOperator from this file. It
+  // must not load this other profile, some hundred files, at every start.
+  const [{createLinuxWizardRuntime},{createLocalTargetImplementation},{startManagedKeyAgent}]=await Promise.all([
+    import("../../apps/community-wizard/server/linux-runtime.ts"),import("./local-target-services.ts"),import("./managed-key-channel.ts")]);
   const agent=await startManagedKeyAgent({...input.keyAgent,installationId:input.backend.installationId,
     authenticationKey:input.backend.keyChannel.authenticationKey,lease:input.backend.bootstrapLease,capturedRoots:[...Object.values(input.backend.snapshotRoots),input.backend.operationsDirectory,input.backend.resultsDirectory,
       input.backend.observationDirectory,input.backend.plansDirectory,input.backend.profileRecordsDirectory,

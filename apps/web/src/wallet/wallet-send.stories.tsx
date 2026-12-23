@@ -114,7 +114,7 @@ export const PrepareFailureRecovery: Story = {
       "Nothing new was signed. Check your last send.",
     );
     await userEvent.click(
-      sheet.getByRole("button", { name: "Cancel send" }),
+      sheet.getByRole("button", { name: "Cancel" }),
     );
     await expect(
       await sheet.findByRole("heading", { name: "Send cancelled" }),
@@ -174,13 +174,13 @@ const recorded = (
     await expect(sheet.getByText(line)).toBeVisible();
     for (const name of buttons)
       await expect(await sheet.findByRole("button", { name })).toBeEnabled();
-    for (const name of ["Check again", "Retry this send", "Try again", "Cancel send"])
+    for (const name of ["Check again", "Retry this send", "Try again", "Cancel"])
       if (!buttons.includes(name)) await expect(sheet.queryByRole("button", { name })).toBeNull();
   },
 });
 
 export const Sending = recorded("sending", "Sending", "5 test USDm to 0x9f2c…3a1c", []);
-export const Declined = recorded("declined", "Not sent", "You declined. Nothing was sent.", ["Try again", "Cancel send"]);
+export const Declined = recorded("declined", "Not sent", "You declined. Nothing was sent.", ["Try again", "Cancel"]);
 export const Failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Start again"]);
 export const Unconfirmed = recorded("unconfirmed", "Checking this send", "5 test USDm to 0x9f2c…3a1c", []);
 export const CheckStopped = recorded(

@@ -50,6 +50,9 @@ export const selectedManagedResources = Effect.gen(function* () {
       const db = yield* Cloudflare.D1.Database("HostedDatabase", { name: `${prefix}-hosted-db`, migrations: "./migrations" });
       const registrar = yield* Config.option(Config.Redacted("HOSTED_REGISTRAR_PRIVATE_KEY"));
       const funder = yield* Config.option(Config.Redacted("HOSTED_FUNDER_PRIVATE_KEY"));
+      // The Worker refuses the registrar key without an end time, and after it.
+      const until = process.env.HOSTED_REGISTRAR_UNTIL;
+      if (Option.isSome(registrar) !== (until !== undefined)) throw new Error("registrar_end_time_required");
       const app = yield* Cloudflare.Worker("HostedService", {
         name: prefix, main: "./worker/worker.mjs", bundle: false,
         compatibility: { date: "2026-08-06", flags: ["nodejs_compat", "global_fetch_strictly_public"] },
@@ -58,7 +61,7 @@ export const selectedManagedResources = Effect.gen(function* () {
         env: { DB: db, HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
           HOSTED_COMMUNITY_CONFIGURATION_JSON: JSON.stringify(selectedPackage.configuration),
           HOSTED_COMMUNITY_CONFIGURATION_SHA256: "0x" + createHash("sha256").update(JSON.stringify(selectedPackage.configuration)).digest("hex"),
-          ...(Option.isSome(registrar) ? { HOSTED_REGISTRAR_PRIVATE_KEY: registrar.value } : {}),
+          ...(Option.isSome(registrar) ? { HOSTED_REGISTRAR_PRIVATE_KEY: registrar.value, HOSTED_REGISTRAR_UNTIL: until! } : {}),
           ...(Option.isSome(funder) ? { HOSTED_FUNDER_PRIVATE_KEY: funder.value } : {}),
         },
       });

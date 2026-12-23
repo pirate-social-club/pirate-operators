@@ -4,7 +4,7 @@ import { Button, Input } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
 import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
-import { CheckoutUnavailable, liveCheckout, reserveWaitEnded, stillSettling, whileSettling } from "./live-checkout.ts";
+import { CheckoutUnavailable, liveCheckout, networkUnconfirmed, networkWait, reserveWaitEnded, stillSettling, whileSettling } from "./live-checkout.ts";
 import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
 
 interface HostProps {
@@ -100,7 +100,7 @@ function PaidLiveHost(props: HostProps) {
   async function run(action: () => Promise<void>) {
     try { await action(); }
     catch (error) {
-      if (!lifetime.signal.aborted) setProblem(stillSettling(error) ? reserveWaitEnded
+      if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait : stillSettling(error) ? reserveWaitEnded
         : "Couldn’t check live storage. Try again before starting.");
     } finally {
       if (!lifetime.signal.aborted) setBusy(false);
@@ -164,6 +164,9 @@ function PaidLiveHost(props: HostProps) {
     currentToken();
     setReservation({setup, handle});
   }
+  /** What is happening. The warning about this browser and the recorded payment
+   * are not part of it: both are about money and stay beside a problem. */
+  const line = () => problem() || (waiting() && `${waiting()} Nothing is reserved yet.`);
   function camera(allowed: Capture) {
     // A resume never reserves a new order. A new capture rechecks readiness
     // for this setup even if the preview has been open for several minutes.
@@ -208,7 +211,7 @@ function PaidLiveHost(props: HostProps) {
         <Show when={reservation()} keyed fallback={
           <Show when={invitation()} keyed fallback={
             <>
-              <p>Pay for storage or invite a sponsor.</p>
+              <Show when={!line() && !captureNotice() && !releaseNotice()}><p>Pay for storage or invite a sponsor.</p></Show>
               <label class="grid gap-2">Live title
                 <Input maxlength={300} value={title()} disabled={busy()}
                   placeholder="Give your live a title" onInput={e => setTitle(e.currentTarget.value)} />
@@ -219,7 +222,7 @@ function PaidLiveHost(props: HostProps) {
             {invite => <>
               <h2 class="break-words font-semibold">{title()}</h2>
               <ShareLink label="Invitation link" route="live-invite" handle={invite} />
-              <p>Share with one sponsor. Once they reserve, send the payment link.</p>
+              <Show when={!line() && !captureNotice()}><p>Share with one sponsor. Once they reserve, send the payment link.</p></Show>
               <Button disabled={busy()} onClick={() => void perform(() => recover())}>Check reservation</Button>
               <Button disabled={busy()} variant="outline" onClick={() => void perform(async () => {
                 await whileSettling(() => client.reserve(invite), lifetime.signal, setWaiting);
@@ -244,8 +247,8 @@ function PaidLiveHost(props: HostProps) {
           </>}
         </Show>
       </Show>
-      <Show when={waiting()}><p role="status">{waiting()} Nothing is reserved yet.</p></Show>
       <Show when={releaseNotice()}><p role="status">{releaseNotice()}</p></Show>
+      <Show when={!problem() && line()}><p role="status">{line()}</p></Show>
       <Show when={problem()}><p role="alert">{problem()}</p></Show>
     </section>
   }>{camera}</Show>;

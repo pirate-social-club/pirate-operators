@@ -33,6 +33,7 @@ import { firstSong } from "../../../services/first-song-profile.ts";
 import { verifyLoginOffline } from "../../../harness/login-verifier.ts";
 import { communityRuntime } from "../../../test/community-runtime.ts";
 import { publisher } from "../../../test/fixtures/release-admission.ts";
+import { jpeg } from "../../../test/fixtures/community-image.ts";
 import { releasePostsFixture } from "../../../test/fixtures/release-posts.ts";
 import { buildListenerRelease } from "../scripts/build-listener.ts";
 
@@ -256,8 +257,11 @@ export async function startListenerQualificationHarness() {
 
     let feedOutage = false;
     let songPublished = false;
+    let pictures = false;
+    const pictureBytes = Uint8Array.from(Buffer.from(jpeg, "base64"));
     let mirrorCid = "";
     const ipfsByCid = new Map<string, Uint8Array>();
+    const postId = ("0x" + "7".repeat(64)) as Hex;
 
     const authorWallet = privateKeyToAccount(`0x${"32".repeat(32)}`);
 
@@ -297,6 +301,23 @@ export async function startListenerQualificationHarness() {
       });
     };
 
+    // Stand-in: the community's own pictures come only from a signed installed
+    // record, which this harness lacks. web2-community-images.test.ts checks the
+    // real routes. Song artwork below runs through the real handler.
+    const withPictures = async (url: URL, response: Response) => {
+      if (!pictures) return response;
+      const paths = ["/api/public/community/avatar.jpg", "/api/public/community/cover.jpg"];
+      if (paths.includes(url.pathname) && !url.search)
+        return new Response(pictureBytes, {
+          headers: { "content-type": "image/jpeg", "access-control-allow-origin": "*" },
+        });
+      if (url.pathname !== "/api/public/community" || !response.ok) return response;
+      return Response.json(
+        { ...((await response.json()) as object), avatarUrl: paths[0], coverUrl: paths[1] },
+        { headers: { "access-control-allow-origin": "*" } },
+      );
+    };
+
     server = https.createServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
       void (async () => {
         const chunks: Buffer[] = [];
@@ -315,7 +336,7 @@ export async function startListenerQualificationHarness() {
           body:
             req.method === "GET" || req.method === "HEAD" ? undefined : body,
         });
-        const response = await communityFetch(fetchReq, envRef, portsRef);
+        const response = await withPictures(fullUrl, await communityFetch(fetchReq, envRef, portsRef));
         requests.push({
           method: req.method ?? "GET",
           pathname: fullUrl.pathname,
@@ -434,6 +455,13 @@ export async function startListenerQualificationHarness() {
         client: outageAwareClient,
         profile: postsFixture.profile,
         transport: ipfsTransport,
+        artwork: {
+          posts: async () => new Set(pictures ? [postId] : []),
+          read: async () =>
+            pictures
+              ? { bytes: pictureBytes, contentType: "image/jpeg" as const, digest: sha256Hex(pictureBytes) }
+              : undefined,
+        },
       },
       verifyLogin: verifyLoginOffline,
       creatorHealth: async () => false,
@@ -519,7 +547,6 @@ export async function startListenerQualificationHarness() {
     );
     const mirrorOrigin = `http://${mirrorCid}.ipfs.localhost:${gatewayPort}`;
 
-    const postId = ("0x" + "7".repeat(64)) as Hex;
     const songTitle = "Midnight Brass Rehearsal";
 
     let publishedResult:
@@ -651,6 +678,9 @@ export async function startListenerQualificationHarness() {
       requests,
       setFeedOutage(down: boolean) {
         feedOutage = down;
+      },
+      setPictures(shown: boolean) {
+        pictures = shown;
       },
       publishFixtureSong,
       clearRequests() {

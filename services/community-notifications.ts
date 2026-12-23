@@ -1,5 +1,5 @@
 import { accountSession, type AuthContext } from "../packages/community/accounts.ts";
-import type { CommunityNotification, CommunityNotifications } from "../apps/web/src/api-contract.ts";
+import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { insist } from "../packages/community/common.ts";
 import { reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
@@ -17,6 +17,9 @@ export async function communityNotificationsApi(
     context: AuthContext;
     rewards: RewardsProfile | null;
     dance: boolean;
+    /** Work in the background that keeps failing. Only the controller sees it. */
+    failing?: () => { job: MaintenanceJob; since: number }[];
+    controller?: () => Promise<string>;
     now?: () => number;
   },
 ): Promise<Response> {
@@ -34,7 +37,10 @@ export async function communityNotificationsApi(
       ? reviewedDances(db, context.communityId, session.account_id, wallet, LIMIT)
       : [],
   ]);
-  // The kinds are the ones Telegram notices already use.
+  const failing = ports.failing?.() ?? [],
+    operator = failing.length > 0 &&
+      (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
+  // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
     ...prizes.map((prize) => ({
       kind: "claim_ready" as const,
@@ -48,6 +54,12 @@ export async function communityNotificationsApi(
       id: dance.review_id,
       at: dance.reviewed_at,
       verdict: dance.verdict,
+    })),
+    ...(operator ? failing : []).map(({ job, since }) => ({
+      kind: "site_job_failing" as const,
+      id: `${job}:${since}`,
+      at: since,
+      job,
     })),
   ].sort((a, b) => b.at - a.at);
   const value: CommunityNotifications = {
