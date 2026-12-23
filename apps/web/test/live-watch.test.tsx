@@ -378,6 +378,30 @@ test("unavailable announces an alert and Try again recovers even across an in-fl
   expect(host.querySelector('[role="status"]')?.textContent).toContain("The replay is not ready yet.");
 });
 
+// "Gone" is final to a reader, so only the host's own answer may say it, and a
+// live that is still being set up answers the same until it starts.
+test("a post the host does not have is gone, and one that starts later opens by itself", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
+  let answer = () => Response.json({ error: "live_broadcast_not_found" }, { status: 404 });
+  vi.stubGlobal("fetch", vi.fn(async () => answer()));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveWatchPage postId={firstPost} />, host);
+  await advance();
+  expect(host.querySelector("h1")?.textContent).toBe("This post is gone");
+  expect(host.textContent).not.toContain("Live");
+  expect(host.textContent).not.toContain("Try again");
+  answer = () => Response.json({ error: "live_service_unavailable" }, { status: 503 });
+  await advance(2_000);
+  expect(host.querySelector("h1")?.textContent).toBe("This post is gone");
+  answer = () => Response.json({
+    broadcast: { title: "Watch", state: "live", playlistPath: "live.m3u8", postId: firstPost, replayUntilMs: Number.MAX_SAFE_INTEGER },
+  });
+  await advance(2_000);
+  expect(host.querySelector("h1")?.textContent).toBe("Watch");
+  expect(players).toHaveLength(1);
+});
+
 test("repeated player failures back off automatic reattach while metadata succeeds, and Try again resets backoff", async () => {
   const ui = await watch();
   const retryButton = () =>

@@ -1309,6 +1309,12 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
   await expect(
     page.getByRole("heading", { name: "This post is gone" }),
   ).toBeVisible();
+  // A deleted song keeps a well-formed link, which no longer names its kind.
+  await page.goto(new URL(state.url).origin + "/#song-0x" + "de".repeat(32));
+  await expect(
+    page.locator("[data-live-watch]").getByRole("heading", { name: "This post is gone" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
 });
 
 test("intentional owner-profile refusal remains unavailable rather than an invented empty profile", async ({

@@ -9,7 +9,7 @@ const slug = "saturday-studio-session-abababab";
 // The viewer polls the same metadata endpoint until unmount. Intercept only
 // this fixture's request and restore fetch on story teardown.
 function replay(
-  state: "preparing" | "expired" | "unavailable" | "recover-preparing" | "interrupted",
+  state: "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted",
 ) {
   return () => {
     const pending = state === "preparing" || state === "recover-preparing";
@@ -76,7 +76,8 @@ function replay(
     window.fetch = async (input, init) => {
       if (input !== "/api/public/live/" + postId) return original(input, init);
       attempts += 1;
-      if (state === "unavailable") return Response.json({ error: "not_found" }, { status: 404 });
+      if (state === "unavailable") return Response.json({ error: "service_unavailable" }, { status: 503 });
+      if (state === "gone") return Response.json({ error: "live_broadcast_not_found" }, { status: 404 });
       if (state === "recover-preparing" && attempts === 1) {
         return Response.json({ error: "service_unavailable" }, { status: 503 });
       }
@@ -134,6 +135,19 @@ export const Unavailable: Story = {
     await userEvent.click(retry);
     const restored = await canvas.findByRole("button", { name: "Try again" });
     await expect(restored).toHaveFocus();
+  },
+};
+
+/** A deleted song's link opens here too: only the server knows what it was. */
+export const Gone: Story = {
+  beforeEach: replay("gone"),
+  play: async ({ args, canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "This post is gone" })).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Try again" })).toBeNull();
+    await expect(canvas.queryByText("Live")).toBeNull();
+    await userEvent.click(canvas.getByRole("button", { name: "Back" }));
+    await expect(args.onBack).toHaveBeenCalledOnce();
   },
 };
 

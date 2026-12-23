@@ -11,6 +11,7 @@ import {
   type LiveWatchStatusKey,
 } from "./live-watch-locale.ts";
 import type { LocaleCode } from "../locale.ts";
+import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
 
@@ -33,7 +34,7 @@ export function LiveWatchPage(props: {
   const t = (key: LiveWatchStatusKey) => liveWatchStatusMessage(locale, key);
   const openedAtMs = Date.now();
   const [broadcast, setBroadcast] = createSignal<PublicLiveBroadcastView | null>(null);
-  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired" | "preparing">("loading");
+  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "gone" | "expired" | "preparing">("loading");
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
   let video: HTMLVideoElement | undefined;
@@ -103,8 +104,11 @@ export function LiveWatchPage(props: {
         focusRetryOnUnavailable = false;
       }
       setState(nextState);
-    } catch {
-      if (explicit && !disposed) setState("unavailable");
+    } catch (error) {
+      if (disposed) return;
+      // Reads go on: a live that is still being set up answers this as well.
+      if (error instanceof Error && error.message === "live_broadcast_not_found") setState("gone");
+      else if (explicit) setState("unavailable");
     } finally {
       reading = false;
       if (retryRequested && !disposed) {
@@ -438,11 +442,13 @@ export function LiveWatchPage(props: {
           <IconArrowLeft class="size-5" />
         </Button>
         <div class="min-w-0 flex-1">
-          <Type as="h1" class="truncate text-white" variant="body-strong">
-            {broadcast()?.title ?? "Live"}
-          </Type>
+          <Show when={state() !== "gone"}>
+            <Type as="h1" class="truncate text-white" variant="body-strong">
+              {broadcast()?.title ?? "Live"}
+            </Type>
+          </Show>
         </div>
-        <Show when={broadcast()?.state === "live"}>
+        <Show when={state() !== "gone" && broadcast()?.state === "live"}>
           <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
             <Show
               when={!broadcast()?.interrupted}
@@ -500,6 +506,16 @@ export function LiveWatchPage(props: {
                   <Type as="h2" class="text-white" variant="h2">{t("replayUnavailable")}</Type>
                   <Type as="p" class="text-white/80" variant="caption">{t("replayEnded")}</Type>
                 </div>
+              </Show>
+              <Show when={state() === "gone"}>
+                <ErrorState
+                  page
+                  headingLevel="h1"
+                  tone="calm"
+                  title={t("postGone")}
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                />
               </Show>
               <Show when={state() === "unavailable"}>
                 <div
