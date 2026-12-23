@@ -223,7 +223,7 @@ test("a payment is followed although the reply to the wallet step was lost", asy
   await page.press("Review payment");
   await page.press("Approve in wallet");
   expect(page.calls.at(-1)).toMatch(/\/outcome$/);
-  await pass(20_000);
+  await pass(6_000);
   expect(page.checking()).toBe(false);
 
   page.connection(true);
