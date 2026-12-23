@@ -1,4 +1,5 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
+import { createUnreadNotifications } from "./notifications-seen.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
@@ -2381,6 +2382,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       view={!videoHome() && view() === "community" ? "home" : view()}
       fullScreen={fullScreenHome()}
       walletPage={walletPage}
+  const notificationsUnread = createUnreadNotifications({
+    communityId: () => boot()?.communityId ?? "",
+    authorId: () => session()?.authorId,
+    open: () => !walletPage && view() === "notifications",
+  });
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
       // A failed load is a finished page: its own button must work.
@@ -2394,6 +2400,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     >
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
         <DeferredFeatureBoundary
+      notificationsUnread={notificationsUnread()}
           feature="Handle picker"
           loadingFallback={null}
           exitLabel="Close"

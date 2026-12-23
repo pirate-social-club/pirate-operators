@@ -314,6 +314,7 @@ export async function serveAccounts(page: Page) {
       }
       return json(entry.lesson);
     }
+    if (path === "/api/notifications") return json({ items: [] });
     // The .pirate handle route is not mounted yet; the worker's plain 404
     // keeps the handle step off (apps/web/src/shell/pirate-names.ts).
     if (path === "/api/pirate-names/mine")

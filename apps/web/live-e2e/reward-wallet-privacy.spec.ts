@@ -164,6 +164,7 @@ async function fixture(page: Page) {
       return json(original);
     if (path === "/api/rewards/verification-intents/intent_0001/complete")
       return json(original);
+    if (path === "/api/notifications") return json({ items: [] });
     throw Error("Unexpected wallet request: " + path);
   });
   await page.goto(origin + "/wallet");
