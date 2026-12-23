@@ -11,7 +11,8 @@ const ANSWERS = 512;
  * shares anything with it. */
 export interface SafeViewScope {
   communityId: string;
-  /** Digest of the configuration or Directory profile the caller checks against. */
+  /** Digest of what the caller checks against, such as its Directory profile.
+   * Callers compare the configuration they find by themselves, at every use. */
   configuration: string;
   endpoint: string;
 }
@@ -199,7 +200,8 @@ export function safeViews(now: () => number = Date.now) {
   return {
     /** Runs one check on the remembered view. A refusal is never owed to what
      * was remembered: the view ends and the check runs once more, live. So
-     * `check` may run twice and must have NO effect of its own. An endpoint
+     * `check` may run twice. It must not send, spend or decide anything; a
+     * cache row it writes again is harmless. An endpoint
      * that does not answer is reported at once, not asked everything again. If
      * a check tolerates that silence and then refuses, its refusal may rest on
      * the view: for seconds at most, and only ever towards no. */
@@ -243,5 +245,5 @@ export type SafeViews = ReturnType<typeof safeViews>;
 /** What a caller that plans or reports hands to its reader. */
 export interface SharedSafeView {
   views: SafeViews;
-  endpoint: string;
+  scope: SafeViewScope;
 }

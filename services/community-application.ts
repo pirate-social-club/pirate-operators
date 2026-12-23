@@ -536,6 +536,12 @@ const setupConfigurationBytes = memoryIpfsCache({ entries: 4, bytes: 256 * 1024 
 const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
 /** One safe block for a few seconds, only for readers that ask for it. */
 const sharedViews = safeViews();
+/** The delivery's Directory read and its owner check share one view. */
+const sharedScope = (deployment: CommunityDeploymentProfile) => ({
+  communityId: deployment.directoryProfile.communityId,
+  configuration: hashJson(deployment.directoryProfile),
+  endpoint: deployment.rpcUrl,
+});
 
 const FIRST_SONG_READY_TTL_MS = 60_000;
 const FIRST_SONG_REFRESH_INTERVAL_MS = 30_000;
@@ -1038,8 +1044,7 @@ function dependencies(
     },
     ...(isWeb2Deployment(deployment) ? {
       planningConfiguration:async()=> {
-        const config=(await sharedViews.read(client,{communityId:deployment.directoryProfile.communityId,
-          configuration:hashJson(deployment.directoryProfile),endpoint:deployment.rpcUrl},readHistorySnapshot)).history.at(-1)!;
+        const config=(await sharedViews.read(client,sharedScope(deployment),readHistorySnapshot)).history.at(-1)!;
         sharedViews.planned(config.communityId,hashJson(config));
         return config;
       },
@@ -3847,7 +3852,7 @@ export async function communityQueue(
         publication ??=
           ports.releaseRuntime?.(activeConfig) ??
           firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment,
-            ports.planningConfiguration && { views: sharedViews, currentConfiguration: ports.planningConfiguration });
+            ports.planningConfiguration && { views: sharedViews, scope: sharedScope(deployment), currentConfiguration: ports.planningConfiguration });
         const phase = await runCommunityJob(publication, env.JOBS, job.jobId, job.revision,
           web2 ? { configuration: activeConfig } : undefined);
         if (phase === "published") invalidateFirstSongReadiness(env.DB);
@@ -3863,11 +3868,25 @@ export async function communityQueue(
       message.retry({ delaySeconds });
     }
   }
-  if (publishedJobs.length && config)
-    await Promise.all([
-      enableWeb2Dance(env, deployment, ports, config, provided, publishedJobs),
-      alignWeb2Karaoke(env, deployment, ports, config),
-    ]);
+  if (publishedJobs.length) {
+    // Both reserve budget and send, so they start from a live read of their own.
+    // The song is finished by now. If this fails, the minute tick does both.
+    let live: CommunityConfig | undefined;
+    try {
+      live = await freshAuthority(ports, deployment)();
+      insist(live.communityId === deployment.directoryProfile.communityId && live.app.origin === deployment.origin,
+        "community_configuration_changed", 503);
+    } catch (error) {
+      live = undefined;
+      console.warn(JSON.stringify({ event: "after_publication_postponed",
+        code: error instanceof CommunityError ? error.code : "unavailable" }));
+    }
+    if (live)
+      await Promise.all([
+        enableWeb2Dance(env, deployment, ports, live, provided, publishedJobs),
+        alignWeb2Karaoke(env, deployment, ports, live),
+      ]);
+  }
 }
 
 /** The public answers this process has verified. Both entry points pass it to

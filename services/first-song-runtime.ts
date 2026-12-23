@@ -25,7 +25,7 @@ import { firstSong } from "./first-song-profile.ts";
 import { isWeb2Deployment, communityIpfsTransport, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { configuredSwarmLiveTransport } from "./community-live-swarm.ts";
 
-import type { SafeViews } from "../packages/community/safe-view.ts";
+import type { SafeViews, SafeViewScope } from "../packages/community/safe-view.ts";
 export interface FirstSongRuntimeEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -131,6 +131,7 @@ const postingLimits = {
  * seconds. Without it every proof of the runtime is live. */
 export interface PlanningReads {
   views: SafeViews;
+  scope: SafeViewScope;
   currentConfiguration(): Promise<CommunityConfig>;
 }
 /**
@@ -228,7 +229,7 @@ export function ownerSongRuntime(
     ownerAuthorization,
     ownerVerification: live && planning ? { ...live, planning: { ...live,
       currentConfiguration: () => planning.currentConfiguration(),
-      view: { views: planning.views, endpoint: deployment.rpcUrl } } } : live,
+      view: { views: planning.views, scope: planning.scope } } } : live,
     ...(planning ? { sharedViewEnds: () => planning.views.forget(configuration.communityId) } : {}),
     liveTransport: configuredSwarmLiveTransport(env) ?? undefined,
     async checkServices() {
