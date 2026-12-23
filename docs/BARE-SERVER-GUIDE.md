@@ -1779,7 +1779,7 @@ An order buys eight days of storage, and the site needs at least 96 hours left a
 5. The payer chooses “Check wallet”, then “Approve xBZZ”. The page waits for the approval by itself and then offers “Buy storage”. Never send tokens to the contract by hand.
 6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Storage is ready.” If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
 7. If a sponsor paid, the host chooses “Verify purchase” on their own page once, and the page then follows the purchase by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
-8. The host chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
+8. The host presses the close mark, chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
 If the camera page closes, open Live again at once and choose “Resume live”. The site ends the broadcast about 40 seconds after it last heard from the camera. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
 

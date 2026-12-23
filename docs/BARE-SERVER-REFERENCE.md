@@ -1788,7 +1788,7 @@ The page prices the order again before each payment. If the Swarm price has rise
 
 If storage no longer covers a full replay, the page sets that order aside and asks for a new one. The earlier payment is not returned.
 
-During the broadcast, the camera page sends a file again when the connection fails or the server gives a temporary error. It keeps trying for up to 20 seconds for each file, with waits that grow from a quarter of a second to 2 seconds. If a file is still not confirmed, or the server refuses it outright, the page stops recording and says “The live upload stopped. End the live and try again.” Keep the page open, restore the connection and choose “End live” at once, because the site ends the broadcast about 40 seconds after it last heard from the camera. After a lost connection, “End live” sends the remaining files again. If it says “The live could not be ended safely.”, choose it once more.
+During the broadcast, the camera page sends a file again when the connection fails or the server gives a temporary error. It keeps trying for up to 20 seconds for each file, with waits that grow from a quarter of a second to 2 seconds. If a file is still not confirmed, or the server refuses it outright, the page stops recording and says “Live stopped” Keep the page open, restore the connection and choose “End live” at once, because the site ends the broadcast about 40 seconds after it last heard from the camera. After a lost connection, “End live” sends the remaining files again. If it says “Couldn’t end live” or “Couldn’t confirm the end”, choose it once more.
 
 An active broadcast is shown on the home page as well as at its post address. Viewers of the same broadcast share the public playlist reads.
 
