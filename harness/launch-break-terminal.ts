@@ -38,6 +38,12 @@ export function sshOptions(action: string, runtime: string | undefined) {
     ...(shared ? ["-oControlMaster=auto", "-oControlPersist=60", "-oControlPath=" + join(runtime, "pirate-%C")] : ["-oControlMaster=no", "-oControlPath=none"])];
 }
 
+/** Ends the shared connection to one server. Without one, nothing happens. */
+export function endShared(destination: string[], runtime: string | undefined) {
+  spawnSync("/usr/bin/ssh", [...sshOptions("records", runtime), "-O", "exit", ...destination],
+    { env: { PATH: "/usr/bin:/bin", ...(process.env.HOME ? { HOME: process.env.HOME } : {}) }, timeout: 5000, stdio: "ignore" });
+}
+
 const folder = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
 const login = ["PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "INFISICAL_PROFILE"];
@@ -110,8 +116,20 @@ export function conversation(args: string[], env: NodeJS.ProcessEnv): ReturnType
 
 const site = infisicalTarget("https://app.infisical.com", "staging");
 const logins = keptLogins<Awaited<ReturnType<typeof preflightManagedInfisicalGate>>>();
-/** At the end of the program. */
-export const endLogins = () => logins.end();
+const asked = new Set<string>();
+/** At every end of the program: drops the logins and ends the shared connection. */
+export function endTerminal() {
+  logins.end();
+  for (const admin of asked) endShared(["--", admin], process.env.XDG_RUNTIME_DIR);
+  asked.clear();
+}
+/** The same after Ctrl-C, a closed terminal or a request to stop. The signal then ends the program as before. */
+export function endOnSignals() {
+  for (const signal of ["SIGINT", "SIGHUP", "SIGTERM"] as const) process.once(signal, () => {
+    endTerminal();
+    process.kill(process.pid, signal);
+  });
+}
 const asOperator = () => preflightManagedInfisicalGate({ env: { ...environment(), INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: site.siteUrl } });
 const operatorRead = (at: Parameters<typeof readSecret>[1]) => logins.use("operator", asOperator, sdk => readSecret(sdk, at));
 
@@ -213,6 +231,7 @@ export const terminal: Ports = {
   async host(plan, action, data) {
     const env = environment();
     const script = serverScript(plan, action, data);
+    asked.add(plan.admin);
     const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", [...sshOptions(action, env.XDG_RUNTIME_DIR), "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data
         ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "", action !== "stage");

@@ -1,18 +1,19 @@
 // The connection to the server, with a real SSH server. How it could fail:
 // 1. A question waits until the shared connection ends, not until its answer.
 // 2. The connection dies between two questions, and the next one hangs or fails.
-// 3. The step that changes the server uses a connection that may be dead.
+// 3. The shared connection stays open after the program has ended.
+// 4. The step that changes the server uses a connection that may be dead.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { sshOptions } from "../harness/launch-break-terminal.ts";
+import { endShared, sshOptions } from "../harness/launch-break-terminal.ts";
 
 const sshd = "/usr/sbin/sshd", missing = await readdir("/usr/sbin").then(names => names.includes("sshd") ? false : "needs " + sshd);
 
-test("questions share one connection, survive its loss, and the change of the server has its own", { skip: missing, timeout: 60_000 }, async t => {
+test("questions share one connection, survive its loss, and the change of the server has its own", { skip: process.env.CI ? false : missing, timeout: 60_000 }, async t => {
   // A socket path may have about 100 letters.
   const dir = await mkdtemp("/tmp/ssh-"), at = (name: string) => join(dir, name);
   const port = await new Promise<number>(done => { const probe = createServer().listen(0, "127.0.0.1", () => {
@@ -32,7 +33,7 @@ test("questions share one connection, survive its loss, and the change of the se
     execFile("/usr/bin/ssh", [...own, ...sshOptions(action, dir), "--", "127.0.0.1", "echo $PPID"], { timeout: 20_000 },
       (error, out) => done({ code: error?.code ?? 0, out: out.trim() }));
   });
-  const end = () => { try { execFileSync("/usr/bin/ssh", [...own, ...sshOptions("records", dir), "-O", "exit", "127.0.0.1"], { stdio: "ignore" }); } catch {} };
+  const end = () => endShared([...own, "--", "127.0.0.1"], dir);
   t.after(async () => { end(); server.kill(); await rm(dir, { recursive: true, force: true }); });
   for (let i = 0; !log.includes("Server listening"); i++) { assert(i < 50, log); await new Promise(done => setTimeout(done, 100)); }
 
@@ -51,4 +52,11 @@ test("questions share one connection, survive its loss, and the change of the se
   assert.equal(later.code, 0);
   assert.notEqual(later.out, first.out);
   assert.equal(connections(), 3);
+
+  const sockets = async () => (await readdir(dir)).filter(name => name.startsWith("pirate-"));
+  assert.equal((await sockets()).length, 1);
+  endShared([...own, "--", "127.0.0.1"], dir);
+  for (let i = 0; (await sockets()).length; i++) { assert(i < 50, "still open"); await new Promise(done => setTimeout(done, 20)); }
+  assert.equal((await ask("records")).code, 0);
+  assert.equal(connections(), 4);
 });
