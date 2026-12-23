@@ -67,7 +67,7 @@ test("a shared view that still says yes lets no effect through once the live ans
         if (pathname !== "/v1/reservations/status") mutations.push(pathname);
         return transport(request);
       };
-      runtime.posting.ownerReservationCondition = async () => { strike("fee"); return reserve(); };
+      runtime.posting.ownerReservationCondition = async (...input) => { strike("fee"); return reserve(...input); };
       runtime.posting.beforeBroadcast = async (operation) => { strike("broadcast"); return prove(operation); };
       return runtime;
     },
