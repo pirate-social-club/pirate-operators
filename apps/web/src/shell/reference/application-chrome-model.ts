@@ -151,13 +151,10 @@ export function resolveApplicationChrome(
   }
   if (first === "communities") {
     return {
-      activeItemId:
-        segments[1] === "new" ? "create-community" : "your-communities",
+      activeItemId: "your-communities",
       mobileActiveItem: "none",
-      mobileTitle:
-        segments[1] === "new" ? "Create community" : "Your communities",
-      // Creation owns its header, scrolling body and action footer, like an activity session.
-      mode: segments[1] === "new" ? "bare" : "standard",
+      mobileTitle: "Your communities",
+      mode: "standard",
     };
   }
 

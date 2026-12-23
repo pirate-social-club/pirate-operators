@@ -33,7 +33,9 @@ export type SongSubmissionView =
         | "publish";
       readonly reasonCode?:
         | "publication_fee_exceeds_cap"
-        | "publication_publisher_balance_low";
+        | "publication_publisher_balance_low"
+        | "publication_permission_ended"
+        | "publication_outdated_posted";
       readonly progress?: SongPublishProgress;
     }
   | {
@@ -64,6 +66,8 @@ export type SongSubmissionView =
       readonly submissionId: string;
       readonly reasonCode: string;
       readonly retryable: boolean;
+      /** The server holds the song. It does not go on by itself. */
+      readonly held?: true;
     }
   | {
       readonly status: "abandoned";

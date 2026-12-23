@@ -57,7 +57,7 @@ export async function shareCommunityLink(
     toast.success("Link copied");
     return "copied";
   } catch {
-    toast.error("The link could not be copied.");
+    toast.error("Couldn’t copy the link.");
     return "failed";
   }
 }

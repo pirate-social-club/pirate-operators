@@ -283,7 +283,7 @@ test("submit 409 dance_offer_closed durably settles, and Keep private proves fai
     () =>
       Boolean(
         host.textContent?.includes(
-          "Offer closed. Your dance was not submitted and stays private.",
+          "Offer closed. Your dance wasn’t submitted.",
         ),
       ),
     "offer closed notice",
@@ -310,7 +310,7 @@ test("submit 409 dance_offer_closed durably settles, and Keep private proves fai
   window.dispatchEvent(new Event("online"));
   await new Promise((resolve) => setTimeout(resolve, 30));
   expect(host.textContent).toContain(
-    "Offer closed. Your dance was not submitted and stays private.",
+    "Offer closed. Your dance wasn’t submitted.",
   );
   expect(getCaptureAccessCalls()).toBe(accessBeforeEvents);
   expect(getReviewPostCount()).toBe(postsBeforeEvents);
@@ -321,7 +321,7 @@ test("submit 409 dance_offer_closed durably settles, and Keep private proves fai
     () =>
       Boolean(
         host.textContent?.includes(
-          "Your private recording is saved. It couldn’t be closed. Try Keep private again.",
+          "Still private. Try Keep private again.",
         ),
       ),
     "Keep private retry notice",
@@ -373,7 +373,7 @@ test("mounted Resume settles 409 dance_offer_closed, passive remount shows closu
     () =>
       Boolean(
         first.host.textContent?.includes(
-          "Offer closed. Your dance was not submitted and stays private.",
+          "Offer closed. Your dance wasn’t submitted.",
         ),
       ),
     "Resume offer closed notice",
@@ -389,7 +389,7 @@ test("mounted Resume settles 409 dance_offer_closed, passive remount shows closu
   let backCalls = 0;
   const remounted = mountPage(ports, { onBack: () => backCalls++ });
   await waitFor(
-    () => Boolean(remounted.host.textContent?.includes("Offer closed. Not submitted.")),
+    () => Boolean(remounted.host.textContent?.includes("Offer closed. Your dance wasn’t submitted.")),
     "remount neutral closure notice",
   );
   expect(remounted.host.textContent).not.toContain("stays private");
@@ -418,7 +418,7 @@ test("remount control for keptPrivately=false uses neutral closure copy and stil
   await waitFor(() => Boolean(first.button("Submit for review")), "Submit button");
   first.button("Submit for review")!.click();
   await waitFor(
-    () => Boolean(first.host.textContent?.includes("Offer closed. Not submitted.")),
+    () => Boolean(first.host.textContent?.includes("Offer closed. Your dance wasn’t submitted.")),
     "neutral offer closed notice on keptPrivately=false",
   );
   expect(first.host.textContent).not.toContain("stays private");
@@ -442,7 +442,7 @@ test("remount control for keptPrivately=false uses neutral closure copy and stil
   let backCalls = 0;
   const remounted = mountPage(ports, { onBack: () => backCalls++ });
   await waitFor(
-    () => Boolean(remounted.host.textContent?.includes("Offer closed. Not submitted.")),
+    () => Boolean(remounted.host.textContent?.includes("Offer closed. Your dance wasn’t submitted.")),
     "remount neutral notice for keptPrivately=false",
   );
   expect(remounted.host.textContent).not.toContain("stays private");
@@ -457,7 +457,7 @@ test("remount control for keptPrivately=false uses neutral closure copy and stil
     () =>
       Boolean(
         remounted.host.textContent?.includes(
-          "Couldn’t close this recording. Try Keep private again.",
+          "That didn’t work. Try again.",
         ),
       ),
     "neutral Keep private retry notice",
@@ -493,6 +493,7 @@ test("500 with code dance_offer_closed and 409 dance_fence_changed stay ambiguou
 
     expect(host.textContent).not.toContain("Not submitted");
     expect(host.textContent).not.toContain("was not submitted");
+    expect(host.textContent).not.toContain("wasn’t submitted");
     expect(host.textContent).toContain(
       "Your submission needs confirmation. Resume to continue.",
     );
@@ -531,6 +532,7 @@ test("visibility error on an existing private V2 submission never shows Not subm
     );
     expect(host.textContent).not.toContain("Not submitted");
     expect(host.textContent).not.toContain("was not submitted");
+    expect(host.textContent).not.toContain("wasn’t submitted");
     unmount();
   }
 });
@@ -566,6 +568,7 @@ test("withdraw error on an existing private V2 submission never shows Not submit
     );
     expect(host.textContent).not.toContain("Not submitted");
     expect(host.textContent).not.toContain("was not submitted");
+    expect(host.textContent).not.toContain("wasn’t submitted");
     unmount();
   }
 });
@@ -591,13 +594,14 @@ test("passive load of an existing submitted take when observe returns 409 dance_
   window.dispatchEvent(new Event("online"));
   await waitFor(() => observeCalls >= 2, "second observe on passive refresh");
   await waitFor(
-    () => Boolean(host.textContent?.includes("Couldn’t check your recording")),
+    () => Boolean(host.textContent?.includes("Couldn’t check your dance")),
     "non-fatal read refresh notice",
   );
   expect(host.textContent).toContain("Submitted");
   expect(button("Cancel review")).toBeTruthy();
   expect(host.textContent).not.toContain("Not submitted");
   expect(host.textContent).not.toContain("was not submitted");
+    expect(host.textContent).not.toContain("wasn’t submitted");
   expect(host.textContent).not.toContain("Offer closed");
   unmount();
 });
@@ -637,16 +641,17 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     const accessBefore = getCaptureAccessCalls();
     let backCalls = 0;
     const remounted = mountPage(ports, { onBack: () => backCalls++ });
+    // The first read is refused here, so the button reads Continue.
     await waitFor(
-      () => Boolean(remounted.button("Resume submission")),
+      () => Boolean(remounted.button("Continue")),
       "Resume offered on remount without reviewId",
     );
-    remounted.button("Resume submission")!.click();
+    remounted.button("Continue")!.click();
     await waitFor(
       () =>
         Boolean(
           remounted.host.textContent?.includes(
-            "Offer closed. Your dance was not submitted and stays private.",
+            "Offer closed. Your dance wasn’t submitted.",
           ),
         ),
       "immediate fresh 409 notice after remounted Resume",
@@ -688,7 +693,7 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
       () =>
         Boolean(
           first.host.textContent?.includes(
-            "Offer closed. Your dance was not submitted and stays private.",
+            "Offer closed. Your dance wasn’t submitted.",
           ),
         ),
       "initial 409 settlement",
@@ -712,14 +717,14 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     let backCalls = 0;
     const remounted = mountPage(ports, { onBack: () => backCalls++ });
     await waitFor(
-      () => Boolean(remounted.button("Resume submission")),
+      () => Boolean(remounted.button("Continue")),
       "Resume offered for stored durable 409",
     );
-    remounted.button("Resume submission")!.click();
+    remounted.button("Continue")!.click();
     await waitFor(
       () =>
         Boolean(
-          remounted.host.textContent?.includes("Offer closed. Not submitted."),
+          remounted.host.textContent?.includes("Offer closed. Your dance wasn’t submitted."),
         ),
       "immediate neutral notice from stored durable 409",
     );

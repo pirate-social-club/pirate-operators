@@ -101,7 +101,7 @@ export function storyCorrectAttempt(input: StudyingAttemptInput) {
   if (input.type !== "say_it_back")
     throw Object.assign(
       new Error(
-        "This community provides spoken Study cards. Translation cards are unavailable.",
+        "Not available here.",
       ),
       { code: "study_translation_unavailable" },
     );

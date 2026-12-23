@@ -11,7 +11,7 @@ export async function assertEmptyProfile(page: Page) {
     "private-fixture-account",
   );
   await expect(
-    page.getByText("No posts to show.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   const current = new URL(page.url());
   expect(current.search).toBe("?fixture=profile&case=empty");
@@ -31,7 +31,7 @@ export async function assertEmptyProfile(page: Page) {
 }
 export async function assertProfileReadRetry(page: Page) {
   await expect(page.getByRole("alert")).toContainText(
-    "The profile could not be loaded.",
+    "Couldn’t load this profile",
   );
   await page.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(page.locator("[data-profile-layout]")).toBeVisible();
@@ -39,7 +39,7 @@ export async function assertProfileReadRetry(page: Page) {
 export async function assertSourceLogoutRecovery(page: Page) {
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page.getByRole("alert")).toHaveText(
-    "Sign out failed. Please try again.",
+    "That didn’t work. Try again.",
   );
   await expect(
     page.getByRole("button", { name: "Sign out", exact: true }),
@@ -53,11 +53,11 @@ export async function assertSourceLogoutRecovery(page: Page) {
 
 export async function assertActivityRetryAndSupportedSettingsOnly(page: Page) {
   await expect(
-    page.locator("[data-profile-activity]").getByRole("alert"),
-  ).toHaveText("Posts could not be loaded.");
+    page.locator("[data-profile-activity]").getByRole("alert").getByRole("heading"),
+  ).toHaveText("Couldn’t load posts");
   await page.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(
-    page.getByText("No posts to show.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: /delete.*recordings/i }),
@@ -69,7 +69,7 @@ export async function assertActivityRetryAndSupportedSettingsOnly(page: Page) {
 
 export async function assertLogoutSurvivesProfileReadFailure(page: Page) {
   await expect(
-    page.getByText("Your account could not be checked.", { exact: true }),
+    page.getByText("Couldn’t load your account.", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Check again", exact: true }),

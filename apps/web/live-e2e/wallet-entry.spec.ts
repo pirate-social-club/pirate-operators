@@ -50,7 +50,7 @@ test("a visitor can sign in from the wallet, and a member is never asked to", as
   await page.setViewportSize({ width: 390, height: 844 });
   await serveCommunity(page, false, false, false, "strict-origin", { songs: true });
   await page.goto(origin + "/wallet");
-  await expect(page.getByText("Sign in to view your wallet.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Sign in to see your wallet", { exact: true })).toBeVisible();
   const signIn = page.getByRole("main").getByRole("button", { name: "Sign in", exact: true });
   await expect(signIn).toBeEnabled();
   await expect(page.getByRole("button", { name: "Receive" })).toHaveCount(0);
@@ -68,8 +68,8 @@ test("a visitor can sign in from the wallet, and a member is never asked to", as
     await route.fallback();
   });
   await member.goto(origin + "/wallet");
-  await expect(member.getByRole("status").filter({ hasText: "Loading wallet…" })).toBeVisible();
-  await expect(member.getByText("Sign in to view your wallet.")).toHaveCount(0);
+  await expect(member.getByRole("status").filter({ hasText: "Loading" })).toBeVisible();
+  await expect(member.getByText("Sign in to see your wallet")).toHaveCount(0);
   answer();
   await expect(member.locator("[data-member-wallet]")).toBeVisible();
 });

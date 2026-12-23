@@ -158,12 +158,12 @@ export function createVideoModeration(options: {
         if (cause.status === 401) {
           setAllowed(false);
           setTarget(null);
-          toast.error("Your session expired. Sign in again to remove videos.");
+          toast.error("You were signed out. Sign in again to remove videos.");
           return;
         }
         if (cause.status === 403) {
           if (cause.code === "csrf_required") {
-            setError("Your session changed. Refresh the page and try again.");
+            setError("This changed. Reload to continue.");
             return;
           }
           const stillController = await isCommunityController(
@@ -176,7 +176,7 @@ export function createVideoModeration(options: {
           if (!stillController) {
             setAllowed(false);
             setTarget(null);
-            toast.error("You no longer have access to remove videos.");
+            toast.error("You can’t do this.");
             return;
           }
           if (cause.code === "media_review_forbidden") {
@@ -185,17 +185,17 @@ export function createVideoModeration(options: {
             );
             return;
           }
-          setError("Couldn’t remove this video. Refresh the page and try again.");
+          setError("That didn’t work. Refresh the page and try again.");
           return;
         }
         if (cause.status === 404) {
           setTarget(null);
-          toast.info("This video is no longer available.");
+          toast.info("This isn’t here.");
           options.onRefresh();
           return;
         }
       }
-      setError("Couldn’t confirm video removal. Try again or refresh the feed.");
+      setError("Couldn’t confirm it. Try again or refresh the feed.");
     } finally {
       if (scopeGen === generation) {
         busy = false;

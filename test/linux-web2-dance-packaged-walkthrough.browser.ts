@@ -834,7 +834,7 @@ test(
           .textContent()
       )?.trim();
       assert.ok(
-        alertText?.includes("Waiting for chain confirmation"),
+        alertText?.includes("Still working. Try again in a moment."),
         `unexpected operator verdict UI error on attempt ${attempt}: ${alertText}`,
       );
       await community.syncAnvilClockAheadOf(Date.now(), 5);
@@ -1182,7 +1182,7 @@ test(
       (cutoffMs: number) => new Date(cutoffMs).toLocaleDateString(),
       expectedDrawing.cutoffAt,
     );
-    const expectedWinningsLine = `${expectedDrawingDate}: Eligibility is still being checked.`;
+    const expectedWinningsLine = `${expectedDrawingDate}: Still checking if you qualify.`;
     const walletSummaryText = (await walletHub.textContent())?.replace(/\s+/g, " ").trim() ?? "";
     const winningsText = (await winningsGroup.textContent())?.replace(/\s+/g, " ").trim() ?? "";
     assert.ok(walletSummaryText.includes("Balance"), walletSummaryText);

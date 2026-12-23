@@ -464,7 +464,7 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
   expect(f.intents()).toBe(1);
   f.verify();
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -545,7 +545,7 @@ test("an uncertain wallet result keeps explicit guarded retry and on-chain cance
     page.getByRole("button", { name: "Cancel prepared payment", exact: true }),
   ).toHaveCount(0);
   await page
-    .getByRole("button", { name: "Review guarded retry", exact: true })
+    .getByRole("button", { name: "Review retry", exact: true })
     .click();
   await expect(
     page.getByRole("heading", { name: "Review payment", exact: true }),
@@ -653,7 +653,7 @@ iphoneTest("phone Scan palm hands off to the verifier on the first click and nev
     page.locator('[data-claim-sheet-state="waiting"]'),
   ).toBeVisible();
   await expect(
-    page.getByText("Waiting for Very. Come back here when you're done."),
+    page.getByText("Waiting for Very. Come back here when you’re done."),
   ).toBeVisible();
   await expect(
     page.getByAltText("Scan with Very to verify this claim"),
@@ -683,7 +683,7 @@ iphoneTest("phone Scan palm hands off to the verifier on the first click and nev
 
   f.verify();
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -773,7 +773,7 @@ for (const [label, width, qrWidth] of [
     const renew = sheet.getByRole("button", { name: "New code", exact: true });
     await expect(renew).toBeEnabled();
     await expect(
-      sheet.getByText("This code expired. Your winnings stay held.", {
+      sheet.getByText("Code expired. Your winnings are held.", {
         exact: true,
       }),
     ).toBeVisible();
@@ -786,7 +786,7 @@ for (const [label, width, qrWidth] of [
 
     f.verify();
     await expect(
-      page.getByText("Awaiting payment. Payments are processed daily.", {
+      page.getByText("Waiting to be paid. Payments go out daily.", {
         exact: true,
       }),
     ).toBeVisible();
@@ -861,7 +861,7 @@ for (const [label, deviceTest, loading] of [
     expect(f.intents()).toBe(2);
     await page.clock.runFor(20_000);
     await expect(
-      sheet.getByText("The code took too long to load.", { exact: true }),
+      sheet.getByText("Couldn’t load the code. Try again.", { exact: true }),
     ).toBeVisible();
     answerLate();
     const renew = sheet.getByRole("button", { name: "New code", exact: true });
@@ -940,7 +940,7 @@ iphoneTest("ordinary browser without a veros:// handler leaves no about:blank ta
 
   f.verify();
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -969,7 +969,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   f.verify();
 
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -978,7 +978,7 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",
   );
-  await expect(page.getByText(/Verification is still pending/)).toHaveCount(0);
+  await expect(page.getByText(/Still checking\. Your winnings are held/)).toHaveCount(0);
 
   // Wait past the 3s verification poll interval; no extra poll or restored ?claim= URL may occur.
   await page.waitForTimeout(4200);
@@ -987,12 +987,12 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   expect(new URL(page.url()).pathname + new URL(page.url()).search).toBe(
     "/wallet",
   );
-  await expect(page.getByText(/Verification is still pending/)).toHaveCount(0);
+  await expect(page.getByText(/Still checking\. Your winnings are held/)).toHaveCount(0);
 
   // Full reload must keep claim count at 2 (initial + 1 accepted, zero extra claim POST).
   await page.reload();
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -1023,7 +1023,7 @@ iphoneTest("410 reward_credit_expired during verification stops polling, drops e
 
   f.expire();
   await expect(
-    page.getByText("This reward is no longer available to claim.", {
+    page.getByText("This reward can no longer be claimed.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -1053,7 +1053,7 @@ iphoneTest("opening intent with null launch_url stops polling, clears modal, and
   await page.getByRole("button", { name: "Scan palm", exact: true }).click();
   await expect(
     page.getByText(
-      "That did not open. Press Claim again in a moment.",
+      "Didn’t open. Press Claim again.",
       { exact: true },
     ),
   ).toBeVisible();

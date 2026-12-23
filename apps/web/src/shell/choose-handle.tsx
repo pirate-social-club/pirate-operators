@@ -32,7 +32,7 @@ export function ChooseHandle(props: ChooseHandleProps) {
   const confirming = () => phase() === "getting" && props.state.confirming;
   const hint = () => {
     switch (phase()) {
-      case "quote-retry": return "Couldn't check availability. Try again or edit the handle.";
+      case "quote-retry": return "Couldn’t check availability. Try again.";
       case "checking": return "Checking…";
       case "getting": return confirming()
         ? "Still confirming your handle…" : "Available.";
@@ -41,7 +41,7 @@ export function ChooseHandle(props: ChooseHandleProps) {
       case "invalid": return props.state.invalid === "hyphens"
         ? "No hyphen first, last, or third and fourth."
         : "Use lowercase letters, numbers and hyphens.";
-      case "failed": return "Couldn't get it right now. Try later from your profile.";
+      case "failed": return "Couldn’t get it. Try later from your profile.";
       default: return "8–63 characters.";
     }
   };

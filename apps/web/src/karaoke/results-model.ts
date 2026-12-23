@@ -58,7 +58,7 @@ function lines(count: number): string {
  */
 export function karaokeResultsView(summary: KaraokeResultsSummary | null, bestCombo: number): KaraokeResultsView {
   if (summary === null) {
-    return { heading: "Take ended", scorePercent: null, stats: [], note: "Your score for this take wasn't received." };
+    return { heading: "Take ended", scorePercent: null, stats: [], note: "Your score didn’t arrive." };
   }
   const coverage = summary.totalLineCount === undefined ? {} : {
     scoreDetail: `${summary.scoredLineCount} of ${lines(summary.totalLineCount)} assessed`,
@@ -70,8 +70,8 @@ export function karaokeResultsView(summary: KaraokeResultsSummary | null, bestCo
       ...coverage,
       stats: [],
       note: summary.uncertainLineCount > 0
-        ? "This take couldn't be measured. Sing again when you're ready."
-        : "No lyrics were detected this time. Check your microphone and try again.",
+        ? "This take couldn’t be measured. Sing again."
+        : "No lyrics heard. Check your microphone.",
     };
   }
   const score = clampResultPercent(summary.finalScore * 100);

@@ -1,3 +1,4 @@
+import { ShownError } from "../../../../../../ui/readable-error.ts";
 export type VideoCaptureFailure =
   | "capability_unavailable"
   | "camera_denied"
@@ -8,7 +9,7 @@ export type VideoCaptureFailure =
   | "startup_timeout"
   /** The page was hidden while a take depended on page-driven frames. */
   | "interrupted";
-export class VideoCaptureError extends Error {
+export class VideoCaptureError extends ShownError {
   readonly reason: VideoCaptureFailure;
   constructor(reason: VideoCaptureFailure, message: string) {
     super(message);
@@ -31,9 +32,13 @@ export function videoAdmissionProblem(facts: {
   readonly averageFrameRate: number;
   readonly durationSeconds: number;
   readonly maxDurationSeconds: number;
+  /** False on a screen that only takes a file. */
+  readonly canRecord?: boolean;
 }): string | null {
   const unsupported =
-    "That video’s format isn’t supported. Choose an MP4 or MOV recorded on a phone.";
+    facts.canRecord === false
+      ? "This video’s format isn’t supported. Choose another."
+      : "This video’s format isn’t supported. Record it here or choose another.";
   if (
     !facts.hasVideo ||
     (facts.container !== "video/mp4" &&
@@ -54,7 +59,7 @@ export function videoAdmissionProblem(facts: {
   }
   // Match api-next's video-ingest-policy-v1; the server still verifies the file.
   if (Math.max(facts.width, facts.height) > 1_920) {
-    return "Choose a video no wider or taller than 1920 pixels.";
+    return "Choose a 1080p video or smaller.";
   }
   // The sealed probe uses avg_frame_rate rounded to whole millihertz, not a
   // peak instantaneous rate or the camera's advertised capture rate.
@@ -94,7 +99,7 @@ export function createCaptureFailureBoundary(input: {
     sourceError = new VideoCaptureError(
       changed ? "orientation_lost" : "encoder_failed",
       changed
-        ? "Capture dimensions changed. Retake in one orientation."
+        ? "Don’t turn your phone while recording. Record again."
         : "Recording failed. Try again or upload a video.",
     );
     fail(sourceError.reason, sourceError.message);

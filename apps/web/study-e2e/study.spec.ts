@@ -222,7 +222,7 @@ test("a miss has one Continue, returns after unseen lines and keeps its first-pa
   await expect(
     page
       .locator('[data-study-result="incorrect"]')
-      .getByText("Incorrect", { exact: true }),
+      .getByText("Incorrect.", { exact: true }),
   ).toBeVisible();
   await expect(studyPrompt(page, lineTexts[0])).toBeVisible();
   await expect(page.locator("[data-heard-transcript]")).toBeVisible();
@@ -309,7 +309,7 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   expect(empty.nativeBytes).toBeGreaterThan(0);
   expect(empty.deliveredBytes).toBe(0);
   await expect(page.getByRole("alert")).toHaveText(
-    "The Study recording is empty or too large. Record a shorter answer.",
+    "Record a shorter answer.",
   );
   let state = await (await request.get("/__fixture")).json();
   expect(state.calls).toBe(0);
@@ -325,7 +325,7 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   expect(short.elapsedMs).toBeGreaterThan(0);
   expect(short.elapsedMs).toBeLessThan(1000);
   await expect(page.getByRole("alert")).toHaveText(
-    "Record for at least one second, then try again.",
+    "Record at least one second.",
   );
   state = await (await request.get("/__fixture")).json();
   expect(state.calls).toBe(0);
@@ -355,11 +355,11 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   await request.patch("/__fixture", { data: { failure: "unknown" } });
   await record(page);
   await expect(
-    page.getByText("This lesson can't continue. Start a new one."),
+    page.getByText("This lesson ended. Start a new one."),
   ).toBeVisible();
   await page.reload();
   await expect(
-    page.getByText("This lesson can't continue. Start a new one."),
+    page.getByText("This lesson ended. Start a new one."),
   ).toBeVisible();
   state = await (await request.get("/__fixture")).json();
   expect(state.lesson.progress.presentations).toBe(0);
@@ -383,7 +383,7 @@ test("short capture and provider failures do not grade or advance; mobile and mi
   // The card names the failure in the app's words; the browser's own
   // exception text, which the stub above stands in for, is never shown.
   await expect(denied.getByRole("alert")).toContainText(
-    "Microphone access is blocked",
+    "Microphone is off. Allow it, then try again.",
   );
   await expect(denied.getByRole("alert")).not.toContainText("refused");
   await expect(
@@ -425,7 +425,7 @@ for (const width of [390, 1440]) {
     await request.patch("/__fixture", { data: { failure: "unknown" } });
     await record(page);
     await expect(
-      page.getByText("This lesson can't continue. Start a new one."),
+      page.getByText("This lesson ended. Start a new one."),
     ).toBeVisible();
     await expectLearningActivityFrame(frame);
     await page.getByRole("button", { name: "New lesson" }).click();
@@ -556,7 +556,7 @@ test("a page left open when the session changes account clears its lesson instea
   await record(page);
   await expect(
     page.getByText(
-      "You are signed in with a different account. Reload to continue.",
+      "This changed. Reload to continue.",
     ),
   ).toBeVisible();
   for (const text of lineTexts)
@@ -593,7 +593,7 @@ test("a start refused while sign-in is being recorded retries the same request i
     page.getByRole("button", { name: "Record", exact: true }),
   ).toBeEnabled({ timeout: 15000 });
   await expect(
-    page.getByRole("heading", { name: "Study unavailable", exact: true }),
+    page.getByRole("heading", { name: "Couldn’t load this lesson", exact: true }),
   ).toHaveCount(0);
   const state = await (await request.get("/__fixture")).json();
   expect(state.starts).toBe(3);
@@ -621,12 +621,12 @@ test("the pending-sign-in retry is bounded and then shows the existing failure",
   await page.clock.install();
   await page.goto("/");
   await expect(
-    page.getByRole("heading", { name: "Study unavailable", exact: true }),
+    page.getByRole("heading", { name: "Couldn’t load this lesson", exact: true }),
   ).toBeVisible({
     timeout: 20000,
   });
   await expect(
-    page.getByRole("button", { name: "Try Again", exact: true }),
+    page.getByRole("button", { name: "Try again", exact: true }),
   ).toBeEnabled();
   await expect(
     page.getByRole("button", { name: "Go Home", exact: true }),

@@ -371,7 +371,7 @@ test("Study positively detects account replacement in outer poll without reading
   await vi.advanceTimersByTimeAsync(3000);
   await vi.waitFor(() => studyMasked(app));
   expect(app.node.textContent).toContain(
-    "You are signed in with a different account. Reload to continue.",
+    "This changed. Reload to continue.",
   );
   expect(api.calls.filter((call) => call.path !== "/api/session")).toHaveLength(
     before,
@@ -382,12 +382,20 @@ test("outer Study history denial cancels the actual browser recorder and borrowe
   const api = http();
   api.active();
   const stopTrack = vi.fn();
+  // A track is an event target: the recorder listens for it ending.
+  const track = Object.assign(new EventTarget(), {
+    readyState: "live" as MediaStreamTrackState,
+    stop() {
+      this.readyState = "ended";
+      stopTrack();
+    },
+  });
   const descriptor = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
   Object.defineProperty(navigator, "mediaDevices", {
     configurable: true,
     value: {
       getUserMedia: vi.fn(async () => ({
-        getTracks: () => [{ stop: stopTrack }],
+        getTracks: () => [track],
       })),
     },
   });
@@ -430,6 +438,7 @@ test("outer Study history denial cancels the actual browser recorder and borrowe
   await vi.waitFor(() => studyMasked(app));
   expect(await outcome).toMatchObject({ status: 403 });
   expect(stopTrack).toHaveBeenCalled();
+  expect(track.readyState).toBe("ended");
   expect(denied.reads).not.toHaveBeenCalled();
   denied.release();
   expect(api.mutations()).toEqual([]);
@@ -736,7 +745,7 @@ test("ordinary Karaoke503 retains the actual result and later explicit status us
   api.fail("attempt", json({ error: "temporary_outage" }, 503));
   await press(app.node, "Check again");
   await vi.waitFor(() =>
-    expect(app.node.textContent).toContain("Couldn't check right now."),
+    expect(app.node.textContent).toContain("Couldn’t load your result."),
   );
   expect(app.node.textContent).toContain("Great work!");
   expect(app.action()).not.toBeNull();
@@ -744,7 +753,7 @@ test("ordinary Karaoke503 retains the actual result and later explicit status us
   await press(app.node, "Check again");
   await vi.waitFor(() =>
     expect(app.node.textContent).not.toContain(
-      "Couldn't check right now.",
+      "Couldn’t load your result.",
     ),
   );
   expect(app.node.textContent).toContain("Great work!");

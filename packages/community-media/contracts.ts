@@ -125,12 +125,16 @@ export interface VideoJournal {
   transactionHash?: `0x${string}`;
   hide?: VideoOperation;
   /** Superseded private operations retained for fee and dispatch recovery. */
-  hideHistory?: { operation: VideoOperation; reason: "unsent" | "reverted" }[];
+  hideHistory?: {
+    operation: VideoOperation;
+    /** `publisher_changed`: the earlier publisher's key may still have sent it,
+     * so its fee stays held. */
+    reason: "unsent" | "reverted" | "publisher_changed";
+  }[];
   removed?: boolean;
-  /** The hide was signed for an earlier configuration, which the contract
-   * refuses. It is never sent again, and this removal stays unfinished. Holds
-   * the later revision that was seen; `true` comes from an earlier release. */
-  hideOutdated?: number | true;
+  /** Set by an earlier release on a hide it could not finish. Dropped when
+   * the hide is signed again. */
+  hideOutdated?: true;
   routinePending?: boolean;
 }
 

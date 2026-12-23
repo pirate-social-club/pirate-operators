@@ -56,6 +56,7 @@ afterEach(() => {
   dispose?.();
   dispose = undefined;
   players.length = 0;
+  delete (document as unknown as { visibilityState?: unknown }).visibilityState;
   document.body.replaceChildren();
   delete (window as unknown as { __pirateLiveMeasurements?: unknown }).__pirateLiveMeasurements;
   vi.unstubAllGlobals();
@@ -324,4 +325,520 @@ test.each(["manifestLoadError", "levelLoadError"])("a %s retry for the previous 
   expect(players).toHaveLength(2);
   expect(players[1]!.destroyed).toBe(false);
   expect(players.map(player => player.starts)).toEqual([0, 0]);
+});
+
+test("unavailable announces an alert and Try again recovers even across an in-flight failing poll", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
+  let calls = 0;
+  let releaseSecond!: (value: Response) => void;
+  const second = new Promise<Response>((resolve) => { releaseSecond = resolve; });
+  vi.stubGlobal("fetch", vi.fn((path: string) => {
+    calls += 1;
+    if (calls === 1) return Promise.resolve(new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }));
+    if (calls === 2) return second;
+    return Promise.resolve({
+      ok: true,
+      json: async () => ({
+        broadcast: {
+          title: "Recovered Watch",
+          playlistPath: "live.m3u8",
+          postId: path.split("/").at(-1),
+          state: "ended",
+          replayPending: true,
+          replayUntilMs: Number.MAX_SAFE_INTEGER,
+        },
+      }),
+    });
+  }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveWatchPage postId={firstPost} />, host);
+  await advance();
+
+  const alert = host.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("Live post unavailable");
+  const retry = Array.from(host.querySelectorAll("button")).find(
+    (button) => button.textContent?.trim() === "Try again",
+  )!;
+  expect(retry).toBeTruthy();
+
+  // Trigger the 2s background poll and hold it in flight while the viewer clicks Try again.
+  await advance(2_000);
+  expect(calls).toBe(2);
+  retry.click();
+  flush();
+  expect(host.querySelector("[data-live-watch]")?.getAttribute("data-live-watch-state")).toBe("loading");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("Loading live post");
+
+  // Even when the superseded in-flight poll fails, the queued explicit retry runs and recovers.
+  releaseSecond(new Response(JSON.stringify({ error: "unavailable" }), { status: 503 }));
+  await advance();
+  expect(calls).toBe(3);
+  expect(host.querySelector("[data-live-watch]")?.getAttribute("data-live-watch-state")).toBe("preparing");
+  expect(host.querySelector('[role="status"]')?.textContent).toContain("The replay is not ready yet.");
+});
+
+test("repeated player failures back off automatic reattach while metadata succeeds, and Try again resets backoff", async () => {
+  const ui = await watch();
+  const retryButton = () =>
+    Array.from(ui.host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Try again",
+    );
+
+  // First fatal failure still reattaches on the next 2 s metadata poll.
+  fail(players[0]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(2);
+
+  // Second fatal failure backs off for 10 s so polls do not flap Try again every 2 s.
+  fail(players[1]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  const buttonDuringBackoff = retryButton();
+  expect(buttonDuringBackoff).toBeTruthy();
+  await advance(8_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  expect(players).toHaveLength(2);
+  expect(retryButton()).toBe(buttonDuringBackoff);
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(3);
+
+  // Third fatal failure backs off for 30 s.
+  fail(players[2]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  await advance(28_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  expect(players).toHaveLength(3);
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(4);
+
+  // Try again bypasses the 30 s backoff immediately and restores focus if playback fails again.
+  fail(players[3]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  retryButton()!.click();
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(5);
+
+  // Because Try again reset backoff, the next failure returns to the first 2 s reattach,
+  // and focus lands back on Try again.
+  fail(players[4]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  expect(document.activeElement).toBe(retryButton());
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(6);
+
+  // A received picture also resets backoff for any later failure.
+  const video = ui.video()!;
+  Object.defineProperty(video, "readyState", { configurable: true, get: () => 2 });
+  video.dispatchEvent(new Event("loadeddata"));
+  fail(players[5]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(7);
+});
+
+test("Try again restores focus only when focus fell to body, never stealing focus from Back", async () => {
+  const ui = await watch();
+  const retryButton = () =>
+    Array.from(ui.host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Try again",
+    );
+  const backButton = () =>
+    ui.host.querySelector<HTMLButtonElement>('button[aria-label="Back"]')!;
+
+  // Case 1: focus dropped to body after clicking Try again -> focus restores to Try again.
+  fail(players[0]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  retryButton()!.focus();
+  retryButton()!.click();
+  await advance();
+  expect(document.activeElement).toBe(document.body);
+  fail(players[1]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(document.activeElement).toBe(retryButton());
+
+  // Case 2: viewer moved focus to Back while retry was in flight -> failure must not steal focus.
+  retryButton()!.click();
+  await advance();
+  backButton().focus();
+  expect(document.activeElement).toBe(backButton());
+  fail(players[2]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  expect(document.activeElement).toBe(backButton());
+});
+
+test("explicit ?lang=ar localizes Live watch status and error copy in RTL without changing document dir or saving preference", async () => {
+  const originalUrl = `${location.pathname}${location.search}${location.hash}`;
+  const setItem = vi.spyOn(Storage.prototype, "setItem");
+  document.documentElement.dir = "ltr";
+  document.documentElement.lang = "en";
+  history.replaceState(null, "", "/posts/watch?lang=ar");
+  try {
+    const ui = await watch();
+    ui.serve({ state: "live", interrupted: true, replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    const interrupted = Array.from(ui.host.querySelectorAll('[role="status"]')).find(
+      (node) => node.textContent?.includes("انقطع البث المباشر"),
+    );
+    expect(interrupted).toBeTruthy();
+    expect(interrupted?.getAttribute("lang")).toBe("ar");
+    expect(interrupted?.getAttribute("dir")).toBe("rtl");
+    expect(ui.host.querySelector("h1")?.textContent).toBe("Watch");
+    expect(document.documentElement.dir).toBe("ltr");
+
+    fail(players[0]!, "bufferAppendError", true, "mediaError");
+    await advance();
+    const alert = ui.host.querySelector('[role="alert"]');
+    expect(alert?.getAttribute("lang")).toBe("ar");
+    expect(alert?.getAttribute("dir")).toBe("rtl");
+    expect(alert?.textContent).toContain("منشور البث المباشر غير متاح");
+    expect(alert?.textContent).toContain("تعذّر تحميل هذا المنشور هنا.");
+    const retry = Array.from(ui.host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "حاول مرة أخرى",
+    );
+    expect(retry?.getAttribute("lang")).toBe("ar");
+    expect(retry?.getAttribute("dir")).toBe("rtl");
+    expect(setItem).not.toHaveBeenCalled();
+  } finally {
+    history.replaceState(null, "", originalUrl);
+  }
+});
+
+test("without ?lang=ar, Live watch ignores navigator.languages and saved preference", async () => {
+  const originalUrl = `${location.pathname}${location.search}${location.hash}`;
+  localStorage.setItem("pirate.ui-language", "ar");
+  vi.spyOn(navigator, "languages", "get").mockReturnValue(["ar", "ar-EG"]);
+  history.replaceState(null, "", "/posts/watch");
+  try {
+    const ui = await watch();
+    fail(players[0]!, "bufferAppendError", true, "mediaError");
+    await advance();
+    const alert = ui.host.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Live post unavailable");
+    expect(alert?.getAttribute("lang")).toBe("en");
+    expect(alert?.getAttribute("dir")).toBe("ltr");
+  } finally {
+    localStorage.removeItem("pirate.ui-language");
+    history.replaceState(null, "", originalUrl);
+  }
+});
+
+test("tapping Unmute sets video.muted to false on the element before calling play()", async () => {
+  const ui = await watch();
+  const video = ui.video()!;
+  expect(video.muted).toBe(true);
+  const mutedAtPlay: boolean[] = [];
+  ui.play.mockImplementation(function (this: HTMLMediaElement) {
+    mutedAtPlay.push(this.muted);
+    return Promise.resolve();
+  });
+
+  const unmute = [...ui.host.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "Unmute",
+  )!;
+  expect(unmute).toBeTruthy();
+  unmute.click();
+  expect(mutedAtPlay).toEqual([false]);
+  expect(video.muted).toBe(false);
+});
+
+async function watchNativeHls() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+  vi.spyOn(FakeHls, "isSupported").mockReturnValue(false);
+  vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockImplementation((type) =>
+    type === "application/vnd.apple.mpegurl" ? "maybe" : "",
+  );
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  let view: Record<string, unknown> = { state: "live", replayUntilMs: Number.MAX_SAFE_INTEGER };
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => ({
+    ok: true,
+    json: async () => ({
+      broadcast: { title: "Native Watch", playlistPath: "live.m3u8", postId: path.split("/").at(-1), ...view },
+    }),
+  })));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveWatchPage postId={firstPost} />, host);
+  await advance();
+  expect(players).toHaveLength(0);
+  return {
+    host,
+    play,
+    load,
+    video: () => host.querySelector("video"),
+    attribute: (name: string) => host.querySelector("[data-live-watch]")!.getAttribute(name),
+    serve: (next: Record<string, unknown>) => { view = next; },
+  };
+}
+
+test("native HLS video error shows unavailable with Try again and recovers on retry", async () => {
+  const ui = await watchNativeHls();
+  const video = ui.video()!;
+  expect(video.getAttribute("src")).toBe(playlist(firstPost));
+
+  video.dispatchEvent(new Event("error"));
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("unavailable");
+  const retry = [...ui.host.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "Try again",
+  );
+  expect(retry).toBeTruthy();
+
+  retry!.click();
+  await advance();
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(ui.video()?.getAttribute("src")).toBe(playlist(firstPost));
+});
+
+test("native HLS rejoins the live edge when returning to view, while respecting a viewer pause", async () => {
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => visibility,
+  });
+  try {
+    const ui = await watchNativeHls();
+    const video = ui.video()!;
+    let currentTime = 12;
+    const seekableEdge = 48;
+    Object.defineProperty(video, "currentTime", {
+      configurable: true,
+      get: () => currentTime,
+      set: (value: number) => { currentTime = value; },
+    });
+    Object.defineProperty(video, "seekable", {
+      configurable: true,
+      get: () => ({ length: 1, start: () => 0, end: () => seekableEdge }),
+    });
+    video.dispatchEvent(new Event("playing"));
+    ui.play.mockClear();
+
+    // Backgrounding pauses the video while hidden; returning to visible rejoins live edge.
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    video.dispatchEvent(new Event("pause"));
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advance();
+
+    expect(currentTime).toBe(seekableEdge - 12);
+    expect(ui.play).toHaveBeenCalledTimes(1);
+
+    // Now the viewer explicitly pauses while visible; returning to visible must respect it.
+    video.dispatchEvent(new Event("playing"));
+    currentTime = 20;
+    video.dispatchEvent(new Event("pause"));
+    ui.play.mockClear();
+    await advance(5_000);
+
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advance();
+
+    expect(currentTime).toBe(20);
+    expect(ui.play).not.toHaveBeenCalled();
+  } finally {
+    delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+  }
+});
+
+// A phone stops or stalls a live picture while the page is hidden. Returning must
+// rejoin it, but must not move a viewer who is already close to live, restart one
+// who paused it, or move a replay. Some phones send "pause" just before the page
+// hides, and that pause is not the viewer's. Playing at the very end runs dry.
+async function hiddenViewer(engine: "hls" | "native", windowStart = 0) {
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+  const ui = engine === "hls" ? await watch() : await watchNativeHls();
+  const video = ui.video()!;
+  const playback = { time: 92, paused: false };
+  let edge = 100;
+  const seek = vi.fn((target: number) => { playback.time = target; });
+  Object.defineProperties(video, {
+    currentTime: { get: () => playback.time, set: seek },
+    paused: { get: () => playback.paused },
+    seekable: { get: () => ({ length: 1, start: () => windowStart, end: () => edge }) },
+  });
+  // The broadcast goes on while the page is hidden.
+  const moveEdge = (next: number, player = players.at(-1)) => {
+    edge = next;
+    if (engine === "hls") {
+      Object.assign(player!, {
+        latestLevelDetails: { live: true, edge: next }, liveSyncPosition: next - 12, maxLatency: 20,
+      });
+    }
+  };
+  moveEdge(100);
+  const show = (next: DocumentVisibilityState) => {
+    visibility = next;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  video.dispatchEvent(new Event("playing"));
+  ui.play.mockClear();
+  return {
+    ui,
+    video,
+    seek,
+    playback,
+    moveEdge,
+    pause: () => {
+      playback.paused = true;
+      video.dispatchEvent(new Event("pause"));
+    },
+    hide: () => show("hidden"),
+    return: async () => {
+      show("visible");
+      await advance();
+    },
+  };
+}
+
+test.each([
+  ["hls", "close to live"], ["native", "close to live"],
+  ["hls", "far behind"], ["native", "far behind"],
+  ["hls", "paused while hidden"], ["native", "paused while hidden"],
+  ["hls", "paused while hidden near the edge"], ["native", "paused while hidden near the edge"],
+  ["hls", "paused just before hiding"], ["native", "paused just before hiding"],
+  ["hls", "paused by the viewer"], ["native", "paused by the viewer"],
+  ["hls", "replay"], ["native", "replay"],
+  ["hls", "ended while hidden"], ["native", "ended while hidden"],
+] as const)("returning to view with %s playback %s", async (engine, mode) => {
+  const viewer = await hiddenViewer(engine);
+  if (mode === "far behind") viewer.playback.time = 60;
+  if (mode === "replay") {
+    viewer.ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+    await advance(2_000);
+    expect(viewer.ui.attribute("data-live-broadcast-state")).toBe("ended");
+  }
+  if (mode === "paused just before hiding") {
+    viewer.pause();
+    await advance(500);
+  }
+  if (mode === "paused by the viewer") {
+    viewer.pause();
+    await advance(5_000);
+  }
+  viewer.hide();
+  if (["paused while hidden", "paused while hidden near the edge", "replay", "ended while hidden"].includes(mode)) {
+    viewer.pause();
+  }
+  await advance(30_000);
+  if (mode === "paused while hidden" || mode === "paused just before hiding") viewer.moveEdge(130);
+  if (mode === "ended while hidden") {
+    // Frozen timers: the page has not read the ending yet, and the finished
+    // recording is now far longer than the viewer's position.
+    viewer.ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+    viewer.moveEdge(600);
+  }
+  await viewer.return();
+
+  // Forward only: a viewer already past the rejoin point resumes where they are.
+  const moved = mode === "far behind" ? [[88]]
+    : mode === "paused while hidden" || mode === "paused just before hiding" ? [[118]]
+    : [];
+  const resumed = !["close to live", "paused by the viewer", "replay"].includes(mode);
+  expect(viewer.seek.mock.calls).toEqual(moved);
+  expect(viewer.ui.play).toHaveBeenCalledTimes(resumed ? 1 : 0);
+});
+
+test.each(["hls", "native"] as const)("%s playback still rejoins when the read on return fails", async engine => {
+  const viewer = await hiddenViewer(engine);
+  viewer.playback.time = 60;
+  viewer.hide();
+  vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+  await viewer.return();
+  expect(viewer.seek.mock.calls).toEqual([[88]]);
+});
+
+test.each(["hls", "native"] as const)("%s playback stays put when the viewer pauses during the read on return", async engine => {
+  const viewer = await hiddenViewer(engine);
+  viewer.playback.time = 60;
+  viewer.hide();
+  let answer!: () => void;
+  const answered = new Promise<void>(resolve => { answer = resolve; });
+  const read = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async (...args) => {
+    await answered;
+    return read(...args);
+  });
+  await viewer.return();
+  viewer.pause();
+  answer();
+  await advance();
+  expect(viewer.seek).not.toHaveBeenCalled();
+});
+
+test("an automatic player rebuild keeps the viewer's pause", async () => {
+  const viewer = await hiddenViewer("hls");
+  viewer.pause();
+  await advance(5_000);
+  fail(players[0]!, "manifestLoadError", true);
+  await advance(750);
+  expect(players).toHaveLength(2);
+  viewer.moveEdge(130);
+  viewer.hide();
+  await viewer.return();
+  expect(viewer.seek).not.toHaveBeenCalled();
+  expect(viewer.ui.play).not.toHaveBeenCalled();
+});
+
+test("a viewer's pause does not carry over to the next post", async () => {
+  const viewer = await hiddenViewer("hls");
+  viewer.pause();
+  await advance(5_000);
+  if (!("showPost" in viewer.ui)) throw new Error("the hls viewer can change posts");
+  viewer.ui.showPost(secondPost);
+  await advance(2_000);
+  expect(players).toHaveLength(2);
+  viewer.moveEdge(130);
+  viewer.hide();
+  await viewer.return();
+  expect(viewer.seek.mock.calls).toEqual([[118]]);
+});
+
+test("returning to view resumes hls.js playback that has no sync position without seeking", async () => {
+  const viewer = await hiddenViewer("hls");
+  Object.assign(players[0]!, { liveSyncPosition: null });
+  viewer.hide();
+  viewer.pause();
+  await viewer.return();
+  expect(viewer.seek).not.toHaveBeenCalled();
+  expect(viewer.ui.play).toHaveBeenCalledTimes(1);
+});
+
+test("returning to view never seeks native playback before the start of the seekable range", async () => {
+  const viewer = await hiddenViewer("native", 95);
+  viewer.hide();
+  viewer.pause();
+  await viewer.return();
+  expect(viewer.seek.mock.calls).toEqual([[95]]);
+  expect(viewer.ui.play).toHaveBeenCalledTimes(1);
+});
+
+test.each(["hls", "native"] as const)("clearing the %s player removes its return-to-view listener", async engine => {
+  const add = vi.spyOn(document, "addEventListener");
+  const remove = vi.spyOn(document, "removeEventListener");
+  const viewer = await hiddenViewer(engine);
+  const listeners = (calls: ReadonlyArray<readonly unknown[]>) =>
+    calls.filter(([type]) => type === "visibilitychange").map(([, listener]) => listener);
+  expect(listeners(add.mock.calls)).not.toHaveLength(0);
+  viewer.ui.serve({ state: "ended", replayUntilMs: 1 });
+  await advance(2_000);
+  expect(viewer.ui.attribute("data-live-watch-state")).toBe("expired");
+  for (const listener of listeners(add.mock.calls)) expect(listeners(remove.mock.calls)).toContain(listener);
 });

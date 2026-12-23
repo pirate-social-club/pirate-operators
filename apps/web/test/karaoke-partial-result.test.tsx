@@ -141,7 +141,7 @@ async function expectAnotherTake(results: HTMLElement) {
 
 test("measured silence keeps the microphone advice", async () => {
   const results = await mountFinished(finishedView({ assessed: 0, silent: 23, linesTotal: 23 }));
-  expect(results.textContent).toContain("No lyrics were detected this time. Check your microphone and try again.");
+  expect(results.textContent).toContain("No lyrics heard. Check your microphone.");
   await expectAnotherTake(results);
 });
 
@@ -158,7 +158,7 @@ test("a stalled provider leaves uncertain lines and offers another take without 
   if (view.state !== "finished") throw new Error("expected finished response");
   view.result.body.presentation = { ...summary, bestCombo: 0 };
   const results = await mountFinished(view);
-  expect(results.textContent).toContain("This take couldn't be measured. Sing again when you're ready.");
+  expect(results.textContent).toContain("This take couldn’t be measured. Sing again.");
   expect(results.textContent).not.toMatch(/microphone|detected/i);
   await expectAnotherTake(results);
 });
@@ -167,7 +167,7 @@ test("one failed measurement rules out microphone advice even with silent lines"
   const results = await mountFinished(finishedView({
     assessed: 0, unmeasured: 1, silent: 10, unpaid: 6, unattempted: 6, linesTotal: 23,
   }));
-  expect(results.textContent).toContain("This take couldn't be measured.");
+  expect(results.textContent).toContain("This take couldn’t be measured.");
   expect(results.textContent).not.toContain("microphone");
   await expectAnotherTake(results);
 });

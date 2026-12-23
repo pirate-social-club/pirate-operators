@@ -1,0 +1,612 @@
+import { createSignal, untrack } from "solid-js";
+import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { expect, fn, userEvent, within } from "storybook/test";
+import { CommunityPageShell } from "../reference/community-page-shell.tsx";
+import { CommunityManagement } from "./community-management.tsx";
+import type { CommunitySettings } from "./community-settings.ts";
+import type { ManagementSection } from "./management-shell.tsx";
+import type { RewardOutcome } from "./reward-tasks.ts";
+import {
+  ACCOUNTS,
+  DANCES,
+  MONEY_TASKS,
+  PAST,
+  SETTINGS,
+  SONGS,
+  tasks as taskFixtures,
+} from "./community-management.fixtures.ts";
+
+// Paper Screens/Community/Management (C84-0) and Flows/Rewards/Manage (a1JRE).
+type ListState = "ready" | "loading" | "failed" | "empty";
+
+interface FixtureProps {
+  section: ManagementSection | null;
+  queue?: ListState;
+  rewards?: ListState;
+  verdict?: "saved" | "saving" | "failed" | "already_reviewed";
+  outcome?: RewardOutcome;
+  oneAtATime?: boolean;
+  /** Money to look after blocks the payments. */
+  money?: boolean;
+  /** How answering for an outside payment ends. */
+  answer?: "short" | "unrecorded";
+  /** A payment was set up and never approved. */
+  unfinished?: boolean;
+  /** A payment that may be out. */
+  checking?: boolean;
+  /** Another task's payment is still open. */
+  blocked?: boolean;
+  /** Checking and cancelling never answer, to hold the screen while one is out. */
+  slow?: boolean;
+  /** Some recordings behind the queue have been removed. */
+  someGone?: boolean;
+  onPay?: (id: string) => void;
+  onExit?: () => void;
+}
+
+/** Holds the lists a server would; no wallet or network runs. */
+function ManagementFixture(props: FixtureProps) {
+  const start = untrack(() => ({
+    section: props.section,
+    queue: props.queue ?? "ready",
+    rewards: props.rewards ?? "ready",
+    oneAtATime: props.oneAtATime,
+    money: props.money,
+    unfinished: props.unfinished,
+    checking: props.checking,
+    blocked: props.blocked,
+  }));
+  const startingTasks = () => {
+    if (start.money) return [];
+    const all = taskFixtures(start.oneAtATime);
+    if (!start.unfinished && !start.checking && !start.blocked) return all;
+    return all.flatMap((task) => {
+      if (task.kind !== "winners") return [];
+      if (start.blocked) return [{ ...task, id: "yesterday", amount: "$40", open: { declined: true } }, task];
+      return [{ ...task, ...(start.checking ? { checking: true } : { open: {} }) }];
+    });
+  };
+  const [section, setSection] = createSignal<ManagementSection | null>(start.section);
+  const [queue, setQueue] = createSignal<ListState>(start.queue);
+  const [rewards, setRewards] = createSignal<ListState>(start.rewards);
+  const [tasks, setTasks] = createSignal(untrack(startingTasks));
+  const [dances, setDances] = createSignal(DANCES);
+  const [settings, setSettings] = createSignal<CommunitySettings>(SETTINGS);
+  const change = async (next: (current: CommunitySettings) => Partial<CommunitySettings>) => {
+    setSettings((current) => ({ ...current, ...next(current) }));
+    return null;
+  };
+  const listState = (state: ListState) => (state === "empty" ? "ready" : state);
+  return (
+    <CommunityManagement
+      communityId="harbor-collective"
+      settings={settings()}
+      actions={{
+        saveProfile: ({ name, description }) =>
+          change((now) => ({ profile: { ...now.profile, name, description } })),
+        saveLink: (link) =>
+          change(({ links }) => ({
+            links: link.id
+              ? links.map((item) => (item.id === link.id ? { ...item, ...link } : item))
+              : [...links, { ...link, id: link.url }],
+          })),
+        removeLink: (id) => change(({ links }) => ({ links: links.filter((item) => item.id !== id) })),
+        checkConnection: async () => null,
+        replaceKey: async (_id, key) =>
+          key === "sk_without_alignment"
+            ? "That key needs Forced Alignment. Turn it on in ElevenLabs."
+            : null,
+        disconnectTelegram: () =>
+          change(({ connections }) => ({ connections: { ...connections, telegram: undefined } })),
+        restorePost: (id) =>
+          change(({ hiddenPosts }) => ({ hiddenPosts: hiddenPosts.filter((item) => item.id !== id) })),
+        openAddress: fn(),
+      }}
+      section={section()}
+      dances={queue() === "empty" ? [] : dances()}
+      queue={{
+        state: listState(queue()),
+        someGone: props.someGone,
+        onRetry: () => setQueue("ready"),
+        onLoadMore: queue() === "empty" ? undefined : fn(),
+      }}
+      tasks={rewards() === "empty" ? [] : tasks()}
+      songs={rewards() === "empty" ? [] : SONGS}
+      rewards={{
+        state: listState(rewards()),
+        drawing: "Closes 18:00",
+        past: rewards() === "empty" ? [] : PAST,
+        onRetry: () => setRewards("ready"),
+      }}
+      testMoney
+      money={
+        start.money
+          ? {
+              tasks: MONEY_TASKS,
+              balance: "$40",
+              onCheckTransaction: async (transaction) =>
+                transaction.includes("missing") ? null : { added: "$50", balance: "$90" },
+              onAnswer: async (_id, forWinner) => (forWinner ? (props.answer ?? "unrecorded") : "cleared"),
+            }
+          : undefined
+      }
+      payments={{
+        accounts: ACCOUNTS,
+        onPay: (task) => {
+          props.onPay?.(task.id);
+          const outcome = props.outcome ?? "done";
+          if (outcome === "done") setTasks((items) => items.filter((item) => item.id !== task.id));
+          return Promise.resolve(outcome);
+        },
+        onCheck: async () => (props.slow ? new Promise<never>(() => {}) : "uncertain"),
+        onResend: async () => "uncertain",
+        onCancel: async (task) => {
+          if (props.slow) await new Promise(() => {});
+          setTasks((items) =>
+            items.map((item) => (item.id === task.id ? { ...item, open: undefined } : item)),
+          );
+        },
+      }}
+      renderDance={() => <div class="size-full bg-muted" />}
+      renderReference={() => <div class="size-full bg-card" />}
+      onSection={setSection}
+      onVerdict={async (id) => {
+        if (props.verdict === "saving") await new Promise(() => {});
+        if (props.verdict === "failed") throw new Error("not saved");
+        setDances((items) => items.filter((item) => item.id !== id));
+        return props.verdict === "already_reviewed" ? "already_reviewed" : undefined;
+      }}
+      onExit={props.onExit ?? fn()}
+    />
+  );
+}
+
+const meta = {
+  title: "Community/Flows/Management",
+  tags: ["flow"],
+  component: ManagementFixture,
+  args: { section: "rewards", onPay: fn(), onExit: fn() },
+  parameters: {
+    layout: "fullscreen",
+    docs: {
+      description: {
+        component:
+          "Where the community owner moderates, runs rewards and changes what setup chose. Lists, saves and wallet outcomes are simulated.",
+      },
+    },
+  },
+} satisfies Meta<typeof ManagementFixture>;
+
+export default meta;
+type Story = StoryObj<typeof meta>;
+
+/** Payment screens sit outside the canvas, on the phone's full screen or in a dialog. */
+const whole = (canvasElement: HTMLElement) => within(canvasElement.ownerDocument.body);
+
+export const Queue: Story = {
+  args: { section: "queue" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /09:00/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Read all" }));
+    await expect(await page.findByText("Judge 0:00 to 0:30. No count-in needed.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Close" }));
+    await userEvent.click(await page.findByRole("button", { name: "Pass" }));
+    await expect(await page.findByRole("button", { name: /12:00/ })).toBeVisible();
+    await expect(page.queryByRole("button", { name: /09:00/ })).not.toBeInTheDocument();
+  },
+};
+
+export const DanceNotSaved: Story = {
+  args: { section: "queue", verdict: "failed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /09:00/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pass" }));
+    await expect(await page.findByRole("alert")).toHaveTextContent("Couldn’t save. Choose again.");
+    await expect(page.getByRole("button", { name: "Pass" })).toBeEnabled();
+  },
+};
+
+export const DanceAlreadyReviewed: Story = {
+  args: { section: "queue", verdict: "already_reviewed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /09:00/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Not passed" }));
+    await expect(await page.findByRole("heading", { name: "Already reviewed" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Back to queue" }));
+    await expect(await page.findByRole("button", { name: /12:00/ })).toBeVisible();
+  },
+};
+
+export const QueueSomeGone: Story = { args: { section: "queue", someGone: true } };
+
+export const QueueEmpty: Story = { args: { section: "queue", queue: "empty" } };
+
+export const QueueLoading: Story = { args: { section: "queue", queue: "loading" } };
+
+export const QueueCouldNotLoad: Story = {
+  args: { section: "queue", queue: "failed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Try again" }));
+    await expect(await page.findByRole("button", { name: /09:00/ })).toBeVisible();
+  },
+};
+
+export const Rewards: Story = {};
+
+export const RewardsEmpty: Story = { args: { rewards: "empty" } };
+
+export const RewardsLoading: Story = { args: { rewards: "loading" } };
+
+export const RewardsCouldNotLoad: Story = {
+  args: { rewards: "failed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Try again" }));
+    await expect(await page.findByRole("button", { name: /Pay winners/ })).toBeVisible();
+  },
+};
+
+export const BuyTickets: Story = {
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Buy today’s tickets/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay $3" }));
+    await expect(await page.findByText("3 tickets for today’s drawing.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByRole("button", { name: /Collect prize/ })).toBeVisible();
+    await expect(page.queryByRole("button", { name: /Buy today’s tickets/ })).not.toBeInTheDocument();
+  },
+};
+
+export const NotEnoughMoney: Story = {
+  args: { outcome: "not_enough" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Buy today’s tickets/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay $3" }));
+    await userEvent.click(await page.findByRole("button", { name: "Add USDC" }));
+    await expect(await page.findByText("Send USDC on Base to the ticket wallet.")).toBeVisible();
+    // The page beneath has its own Back; the payment's comes after it.
+    await userEvent.click(page.getAllByRole("button", { name: "Back" }).at(-1)!);
+    await expect(await page.findByRole("button", { name: "Pay $3" })).toBeEnabled();
+  },
+};
+
+export const CollectPrize: Story = {
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Collect prize/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Collect $120" }));
+    await expect(await page.findByRole("heading", { name: "Collected" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Add prize money" }));
+    await expect(await page.findByText("Send prize money to this address.")).toBeVisible();
+  },
+};
+
+/** Everyone ready is paid by one approval. */
+export const PayWinners: Story = {
+  play: async ({ canvasElement, args }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Review $60" }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByText("$60 sent to 2 people.")).toBeVisible();
+    await expect(args.onPay).toHaveBeenCalledOnce();
+  },
+};
+
+/** When one payment cannot cover everyone, each ready person is paid on their own. */
+export const PayOneAtATime: Story = {
+  args: { oneAtATime: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay nightowl.pirate" }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByText("$30 sent to 1 person.")).toBeVisible();
+  },
+};
+
+/** A payment that may have gone out cannot be paid again. */
+export const PaymentUncertain: Story = {
+  args: { outcome: "uncertain" },
+  play: async ({ canvasElement, args }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Buy today’s tickets/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay $3" }));
+    await expect(await page.findByRole("heading", { name: "Checking this payment" })).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Pay $3" })).not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Close" }));
+    await userEvent.click(await page.findByRole("button", { name: /Checking payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
+    await expect(page.queryByRole("button", { name: "Pay $3" })).not.toBeInTheDocument();
+    await expect(args.onPay).toHaveBeenCalledOnce();
+  },
+};
+
+export const MoneyToDo: Story = {
+  args: { money: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Add gas/ }));
+    await expect(
+      await page.findByText("Send test ETH on MegaETH testnet to the payout account."),
+    ).toBeVisible();
+  },
+};
+
+export const AddPrizeMoney: Story = {
+  args: { money: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Add prize money/ }));
+    await expect(await page.findByText("Test USDm on MegaETH testnet")).toBeVisible();
+    await userEvent.type(page.getByRole("textbox"), "0x7b3e9c41d2a8");
+    await userEvent.click(page.getByRole("button", { name: "Check" }));
+    await expect(await page.findByRole("heading", { name: "Added $50" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByRole("button", { name: /Add gas/ })).toBeVisible();
+  },
+};
+
+export const PrizeMoneyNotFound: Story = {
+  args: { money: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Add prize money/ }));
+    await userEvent.type(await page.findByRole("textbox"), "0xmissing");
+    await userEvent.click(page.getByRole("button", { name: "Check" }));
+    await expect(await page.findByRole("alert")).toHaveTextContent("Not found. It can take 10 minutes");
+  },
+};
+
+export const CheckPayment: Story = {
+  args: { money: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Check a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Yes" }));
+    await expect(await page.findByRole("heading", { name: "Don’t pay this person again" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByRole("button", { name: /Add gas/ })).toBeVisible();
+  },
+};
+
+export const CheckPaymentNeedsMoney: Story = {
+  args: { money: true, answer: "short" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Check a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Yes" }));
+    await expect(await page.findByRole("alert")).toHaveTextContent("Add prize money first.");
+    await userEvent.click(page.getByRole("button", { name: "Add prize money" }));
+    await expect(await page.findByText("Send prize money to this address.")).toBeVisible();
+  },
+};
+
+export const FinishPayment: Story = {
+  args: { unfinished: true },
+  play: async ({ canvasElement, args }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Finish a payment/ }));
+    await expect(await page.findByRole("button", { name: "Approve in wallet" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Cancel payment" }));
+    await expect(await page.findByRole("button", { name: /Pay winners/ })).toBeVisible();
+    await expect(args.onPay).not.toHaveBeenCalled();
+  },
+};
+
+/** A dialog is left by its X, a phone page by Back. */
+async function closePayment(page: ReturnType<typeof whole>) {
+  await userEvent.click(page.queryByRole("button", { name: "Close" }) ?? page.getAllByRole("button", { name: "Back" }).at(-1)!);
+}
+
+/** A declined payment for one person keeps that person the only one on offer. */
+export const OneAtATimeUnfinished: Story = {
+  args: { oneAtATime: true, outcome: "cancelled" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay nightowl.pirate" }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByText("You declined. Nothing was sent.")).toBeVisible();
+    await closePayment(page);
+    await expect(await page.findByRole("button", { name: "Finish" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Pay wavemaker.pirate" })).toBeDisabled();
+  },
+};
+
+export const OneAtATimeUnclear: Story = {
+  args: { oneAtATime: true, outcome: "uncertain" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pay nightowl.pirate" }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByRole("heading", { name: "Checking this payment" })).toBeVisible();
+    await closePayment(page);
+    await expect(await page.findByRole("button", { name: "Check" })).toBeVisible();
+  },
+};
+
+export const PaymentBlocked: Story = {
+  args: { blocked: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await expect(await page.findByText("Finish the other payment first.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Review $60" })).toBeDisabled();
+  },
+};
+
+export const StillChecking: Story = {
+  args: { checking: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
+    await expect(await page.findByText("Still checking.")).toBeVisible();
+  },
+};
+
+export const CheckingNow: Story = {
+  args: { checking: true, slow: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
+    await expect(await page.findByRole("button", { name: "Checking" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Send again" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeDisabled();
+  },
+};
+
+export const Cancelling: Story = {
+  args: { unfinished: true, slow: true },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Finish a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Cancel payment" }));
+    await expect(await page.findByRole("button", { name: "Approve in wallet" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeDisabled();
+  },
+};
+
+export const OpenPaymentWrongAccount: Story = {
+  args: { unfinished: true, outcome: "wrong_account" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Finish a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByRole("button", { name: "Try again" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeEnabled();
+  },
+};
+
+export const OpenPaymentNotEnough: Story = {
+  args: { unfinished: true, outcome: "not_enough" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /Finish a payment/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
+    await expect(await page.findByRole("button", { name: "Add prize money" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeEnabled();
+  },
+};
+
+export const Profile: Story = {
+  args: { section: "profile" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const name = canvas.getByRole("textbox", { name: "Name" });
+    await userEvent.clear(name);
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Enter a name.");
+    await userEvent.type(name, "Harbor Singers");
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByText("Saved")).toBeVisible();
+  },
+};
+
+export const Links: Story = {
+  args: { section: "links" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Add a link" }));
+    await userEvent.type(await canvas.findByRole("textbox", { name: "Name" }), "Shop");
+    const address = canvas.getByRole("textbox", { name: "Address" });
+    await userEvent.type(address, "javascript:alert(1)");
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Enter a web address");
+    await userEvent.clear(address);
+    await userEvent.type(address, "shop.harbor.example");
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByRole("button", { name: /Shop/ })).toBeVisible();
+  },
+};
+
+export const ReplaceKey: Story = {
+  args: { section: "elevenlabs" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Replace key" }));
+    await userEvent.type(await canvas.findByLabelText("ElevenLabs key"), "sk_without_alignment");
+    await userEvent.click(canvas.getByRole("button", { name: "Save" }));
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("needs Forced Alignment");
+    await expect(canvas.getByLabelText("ElevenLabs key")).toHaveValue("");
+  },
+};
+
+/** The community page's More menu, where the owner gets in. */
+export const ManageFromMore: Story = {
+  render: () => (
+    <CommunityPageShell
+      community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }}
+      onManage={fn()}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    // One trigger is the phone's sheet, one the computer's menu; CSS shows one.
+    await userEvent.click(page.getAllByRole("button", { name: "More community options" }).at(-1)!);
+    await expect(await page.findByText("Manage")).toBeInTheDocument();
+  },
+};
+
+export const Sections: Story = {
+  args: { section: null },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await expect(page.getAllByText("Hidden posts")[0]).toBeVisible();
+    await expect(page.getAllByText("Telegram")[0]).toBeVisible();
+  },
+};
+
+export const DanceSaving: Story = {
+  args: { section: "queue", verdict: "saving" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: /09:00/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Pass" }));
+    await expect(await page.findByText("Saving… You can leave.")).toBeVisible();
+  },
+};
+
+export const HiddenPosts: Story = {
+  args: { section: "hidden" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByRole("button", { name: "Restore Weekly listening thread" })).toBeVisible();
+  },
+};
+
+export const Address: Story = {
+  args: { section: "address" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByText("Main address")).toBeVisible();
+  },
+};
+
+export const ElevenLabs: Story = {
+  args: { section: "elevenlabs" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByRole("button", { name: "Check key" })).toBeVisible();
+  },
+};
+
+export const Storage: Story = {
+  args: { section: "storage" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByRole("button", { name: "Check storage" })).toBeVisible();
+  },
+};
+
+export const Telegram: Story = {
+  args: { section: "telegram" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByRole("button", { name: "Disconnect" })).toBeVisible();
+  },
+};

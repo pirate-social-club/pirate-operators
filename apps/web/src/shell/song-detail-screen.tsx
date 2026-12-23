@@ -1,34 +1,27 @@
-import { createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   Avatar,
-  Button,
-  Card,
-  CardContent,
   CommunityAvatar,
-  IconArrowDown,
   IconArrowLeft,
-  IconArrowUp,
-  IconCaretRight,
-  IconChatCircle,
-  IconChatCircleDots,
-  IconDotsThree,
-  IconGift,
   IconButton,
+  IconCaretRight,
+  IconChatCircleDots,
+  IconGift,
   IconMicrophoneStage,
   IconVideoCamera,
-  Input,
   MobilePageHeader,
   Modal,
   ModalContent,
   ModalDescription,
   ModalHeader,
   ModalTitle,
-  Type,
+  Skeleton,
   buttonVariants,
   cn,
 } from "../design-system.ts";
 import { ErrorState } from "../ui/error-state.tsx";
+import { ListSkeleton } from "../ui/list-skeleton.tsx";
 import { SongPlayer } from "./reference/song-player.tsx";
 import {
   ContentOverflowMenu,
@@ -65,43 +58,6 @@ export interface SongEarnActivity {
   readonly onClick?: (href: string) => void;
 }
 
-export interface PostCommentReply {
-  readonly id: string;
-  readonly authorHandle: string;
-  readonly authorAvatarSrc?: string;
-  readonly authorPersonaId?: string;
-  readonly ageLabel: string;
-  readonly replyingTo?: string;
-  readonly body: string;
-  readonly voteCount: number;
-}
-
-export interface PostComment {
-  readonly id: string;
-  readonly authorHandle: string;
-  readonly authorAvatarSrc?: string;
-  readonly authorPersonaId?: string;
-  readonly ageLabel: string;
-  readonly body: string;
-  readonly voteCount: number;
-  readonly replies?: readonly PostCommentReply[];
-}
-
-export type PostCommentComposer =
-  | {
-      readonly mode: "member";
-      readonly avatarFallback: string;
-      readonly avatarSeed?: string;
-      readonly placeholder?: string;
-      readonly onSubmit?: (text: string) => void;
-      readonly onSwitchProfile?: () => void;
-    }
-  | {
-      readonly mode: "visitor";
-      readonly label?: string;
-      readonly onJoin?: () => void;
-    };
-
 export interface SongDetailScreenProps {
   readonly communityName: string;
   readonly communityHref?: string;
@@ -115,13 +71,9 @@ export interface SongDetailScreenProps {
   readonly activities?: readonly SongDetailActivity[];
   /** Hold the row's place until the session decides which activity control shows. */
   readonly activitiesPending?: boolean;
-  /** Optional engagement pills and earn sheet matching Paper Screens/Posts/Post (BWD-0). */
-  readonly voteCount?: number;
-  readonly commentCount?: number;
   /** Activities behind the rewards button. Its number is how many there are. */
   readonly earnActivities?: readonly SongEarnActivity[];
-  readonly comments?: readonly PostComment[];
-  readonly commentComposer?: PostCommentComposer;
+  readonly discussion?: JSX.Element;
   readonly menuActions?: readonly ContentAction[];
   readonly cardActions?: JSX.Element;
   readonly crossOrigin?: "anonymous" | "use-credentials";
@@ -145,133 +97,10 @@ function EarnActivityIcon(props: { kind: SongActivityKind }) {
   return <IconVideoCamera class="size-6" />;
 }
 
-function VotePill(props: { count: number; label: string }) {
-  const [delta, setDelta] = createSignal<-1 | 0 | 1>(0);
-  const total = () => props.count + delta();
-  return (
-    <div
-      class="flex h-11 shrink-0 items-center rounded-full border border-border-soft bg-background px-1"
-      role="group"
-      aria-label={`Votes on ${props.label}`}
-    >
-      <button
-        type="button"
-        aria-label="Upvote"
-        aria-pressed={delta() === 1 ? "true" : "false"}
-        class={cn(
-          "flex size-10 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring",
-          delta() === 1 ? "text-primary-text" : "text-muted-foreground",
-        )}
-        onClick={() => setDelta((cur) => (cur === 1 ? 0 : 1))}
-      >
-        <IconArrowUp class="size-[22px]" />
-      </button>
-      <span class="w-8 shrink-0 text-center text-base leading-6 font-semibold tabular-nums text-muted-foreground">
-        {total()}
-      </span>
-      <button
-        type="button"
-        aria-label="Downvote"
-        aria-pressed={delta() === -1 ? "true" : "false"}
-        class={cn(
-          "flex size-10 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring",
-          delta() === -1 ? "text-destructive-text" : "text-muted-foreground",
-        )}
-        onClick={() => setDelta((cur) => (cur === -1 ? 0 : -1))}
-      >
-        <IconArrowDown class="size-[22px]" />
-      </button>
-    </div>
-  );
-}
-
-function CommentComposerBar(props: {
-  composer: PostCommentComposer;
-  class?: string;
-}) {
-  const [draft, setDraft] = createSignal("");
-  const canSend = () => draft().trim().length > 0;
-  return (
-    <Show
-      when={props.composer.mode === "member"}
-      fallback={
-        <div class={cn("flex w-full", props.class)}>
-          <Button
-            class="h-11 w-full rounded-lg text-base font-semibold"
-            onClick={() =>
-              props.composer.mode === "visitor"
-                ? props.composer.onJoin?.()
-                : undefined
-            }
-          >
-            {props.composer.mode === "visitor"
-              ? (props.composer.label ?? "Join to comment")
-              : "Join to comment"}
-          </Button>
-        </div>
-      }
-    >
-      <form
-        aria-label="Comment on this song"
-        class={cn("flex w-full items-center gap-2", props.class)}
-        onSubmit={(event) => {
-          event.preventDefault();
-          const text = draft().trim();
-          if (!text || props.composer.mode !== "member") return;
-          props.composer.onSubmit?.(text);
-          setDraft("");
-        }}
-      >
-        <button
-          type="button"
-          aria-label="Switch profile"
-          class="flex size-9 shrink-0 items-center justify-center rounded-full bg-surface-skeleton text-base leading-6 font-semibold text-secondary-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-          onClick={() =>
-            props.composer.mode === "member"
-              ? props.composer.onSwitchProfile?.()
-              : undefined
-          }
-        >
-          {props.composer.mode === "member"
-            ? props.composer.avatarFallback
-            : ""}
-        </button>
-        <div class="flex h-11 min-w-0 flex-1 items-center rounded-lg border border-input bg-card px-4 focus-within:ring-2 focus-within:ring-ring">
-          <Input
-            aria-label="Add a comment"
-            placeholder={
-              props.composer.mode === "member"
-                ? (props.composer.placeholder ?? "Add a comment")
-                : "Add a comment"
-            }
-            value={draft()}
-            onInput={(event) => setDraft(event.currentTarget.value)}
-            class="h-full min-w-0 flex-1 border-0 bg-transparent px-0 text-base leading-6 shadow-none focus-visible:ring-0"
-          />
-        </div>
-        <button
-          type="submit"
-          aria-label="Send comment"
-          disabled={!canSend()}
-          class={cn(
-            "flex size-11 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground transition-opacity focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-            canSend() ? "opacity-100" : "opacity-50",
-          )}
-        >
-          <IconArrowUp class="size-5" />
-        </button>
-      </form>
-    </Show>
-  );
-}
-
-/**
- * Reusable post screen driven by plain data and callbacks, matching Paper
- * `Screens/Posts/Post` (`BWD-0`, `BYM-0`, `C3G-0`) and `Parts/Rewards/SongEarnSheet`
- * (`DG9-0`). Keeps no live-app or session dependency so standalone mirrors can
- * adopt it directly.
- */
 export function SongDetailScreen(props: SongDetailScreenProps) {
+  // Reading a JSX getter twice can create two forms with different focus targets.
+  const discussion = createMemo(() => props.discussion);
+  const cardActions = createMemo(() => props.cardActions);
   const [earnOpen, setEarnOpen] = createSignal(false);
   const [earnTerms, setEarnTerms] = createSignal<SongRewardTerms | null>(null);
   let earnSheetFocusTarget: HTMLDivElement | undefined;
@@ -295,13 +124,6 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           : "unavailable";
   const activities = () => props.activities ?? [];
   const earnActivities = () => props.earnActivities ?? [];
-  const hasPills = () =>
-    props.voteCount !== undefined ||
-    props.commentCount !== undefined ||
-    earnActivities().length > 0;
-  const hasFooterBar = () => Boolean(props.commentComposer);
-  const hasDivider = () =>
-    Boolean(props.comments?.length || props.commentComposer);
   const headerMenuActions = () =>
     props.post &&
     !props.loading &&
@@ -315,7 +137,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
       <main
         class={cn(
           "mx-auto w-full min-w-0 max-w-[640px] px-5 pt-[calc(env(safe-area-inset-top)+4.5rem)] md:px-0 md:pt-6 md:pb-12",
-          hasFooterBar() ? "pb-24" : "pb-12",
+          discussion() ? "pb-24" : "pb-12",
           props.mainClass,
         )}
         data-public-post-state={state()}
@@ -396,54 +218,52 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
         <Show
           when={!props.loading}
           fallback={
-            <Card>
-              <CardContent class="p-6">
-                <div role="status">
-                  <Type as="h1" variant="body">Loading song…</Type>
-                </div>
-              </CardContent>
-            </Card>
+            <div role="status" aria-label="Loading song" class="flex flex-col gap-3">
+              <h1 class="sr-only">Loading song…</h1>
+              <div aria-hidden="true" class="flex flex-col gap-3">
+                <Skeleton class="h-5 w-3/4" />
+                <Skeleton class="h-3 w-full" />
+                <Skeleton class="h-[72px] w-full rounded-lg" />
+              </div>
+              <ListSkeleton rows={3} />
+            </div>
           }
         >
           <Show
             when={props.post}
             fallback={
-              <Card>
-                <CardContent class="p-6">
-                  <Show
-                    when={props.error}
-                    fallback={
-                      <ErrorState
-                        headingLevel="h1"
-                        title="Post unavailable"
-                        description="This song is not in this community right now."
-                        tone="blocked"
-                        primaryAction={{
-                          label: "Go home",
-                          href: communityHref(),
-                        }}
-                      />
-                    }
-                  >
-                    <ErrorState
-                      error
-                      headingLevel="h1"
-                      title="Song temporarily unavailable"
-                      description="The community could not be reached. Try again in a moment."
-                      tone="retryable"
-                      primaryAction={
-                        props.onRetry
-                          ? { label: "Try again", onClick: props.onRetry }
-                          : undefined
-                      }
-                      secondaryAction={{
-                        label: "Go home",
-                        href: communityHref(),
-                      }}
-                    />
-                  </Show>
-                </CardContent>
-              </Card>
+              <Show
+                when={props.error}
+                fallback={
+                  <ErrorState
+                    page
+                    headingLevel="h1"
+                    title="This post is gone"
+                    tone="calm"
+                    primaryAction={{
+                      label: "Go home",
+                      href: communityHref(),
+                    }}
+                  />
+                }
+              >
+                <ErrorState
+                  page
+                  error
+                  headingLevel="h1"
+                  title="Couldn’t load this post"
+                  tone="failed"
+                  primaryAction={
+                    props.onRetry
+                      ? { label: "Try again", onClick: props.onRetry }
+                      : undefined
+                  }
+                  secondaryAction={{
+                    label: "Go home",
+                    href: communityHref(),
+                  }}
+                />
+              </Show>
             }
           >
             {(song) => {
@@ -461,7 +281,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                   <article
                     class={cn(
                       "flex min-w-0 flex-col gap-3",
-                      hasDivider() ? "border-b border-border-soft pb-5" : "pb-5",
+                      discussion() ? "border-b border-border-soft pb-5" : "pb-5",
                     )}
                     data-community-post={song().id}
                     lang={props.language}
@@ -534,23 +354,13 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                       readAccess={song().readPlayback}
                     />
 
-                    <Show when={hasPills()}>
+                    <Show when={cardActions() || earnActivities().length > 0}>
                       <div
                         class="flex flex-wrap items-center gap-2 pt-1"
                         role="group"
                         aria-label="Post actions"
                       >
-                        <Show when={props.voteCount !== undefined}>
-                          <VotePill count={props.voteCount!} label={title()} />
-                        </Show>
-                        <Show when={props.commentCount !== undefined}>
-                          <div class="flex h-11 shrink-0 items-center gap-2 rounded-full border border-border-soft bg-background px-4 text-muted-foreground">
-                            <IconChatCircle class="size-[22px] shrink-0" />
-                            <span class="text-base leading-6 font-medium tabular-nums">
-                              {props.commentCount}
-                            </span>
-                          </div>
-                        </Show>
+                        {cardActions()}
                         <Show when={earnActivities().length > 0}>
                           <button
                             type="button"
@@ -571,16 +381,6 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                     <Show when={props.activitiesPending}>
                       <div aria-hidden="true" class="pt-1" data-song-activities-pending>
                         <div class="h-11 rounded-full bg-surface-skeleton" />
-                      </div>
-                    </Show>
-
-                    <Show when={props.cardActions}>
-                      <div
-                        class="flex flex-wrap items-center gap-2 pt-1"
-                        role="group"
-                        aria-label="Post actions"
-                      >
-                        {props.cardActions}
                       </div>
                     </Show>
 
@@ -622,122 +422,11 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                     {props.extraContent}
                   </article>
 
-                  <Show when={props.commentComposer}>
-                    {(composer) => (
-                      <div class="hidden pt-4 pb-1 md:flex">
-                        <CommentComposerBar composer={composer()} />
-                      </div>
-                    )}
-                  </Show>
-
-                  <Show when={props.comments?.length}>
-                    <section
-                      aria-label="Comments"
-                      class="flex flex-col gap-5 pt-5"
-                    >
-                      <For each={props.comments}>
-                        {(comment) => (
-                          <div class="flex flex-col gap-4">
-                            <div class="flex flex-col gap-2">
-                              <div class="flex items-center gap-2">
-                                <CommunityAvatar
-                                  avatarSrc={comment.authorAvatarSrc}
-                                  communityId={
-                                    comment.authorPersonaId ?? comment.id
-                                  }
-                                  displayName={comment.authorHandle}
-                                  size="xs"
-                                />
-                                <span class="text-sm leading-5 font-medium text-foreground">
-                                  {comment.authorHandle}
-                                </span>
-                                <span class="text-sm leading-5 text-muted-foreground">
-                                  {comment.ageLabel}
-                                </span>
-                                <span class="ml-auto flex size-8 shrink-0 items-center justify-center text-muted-foreground">
-                                  <IconDotsThree class="size-5" />
-                                </span>
-                              </div>
-                              <p class="text-base leading-6 text-foreground">
-                                {comment.body}
-                              </p>
-                              <div class="flex items-center gap-2">
-                                <VotePill
-                                  count={comment.voteCount}
-                                  label={`comment by ${comment.authorHandle}`}
-                                />
-                                <button
-                                  type="button"
-                                  class="flex h-11 shrink-0 items-center gap-2 rounded-full border border-border-soft bg-background px-4 text-muted-foreground transition-colors hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring"
-                                >
-                                  <IconChatCircle class="size-[22px] shrink-0" />
-                                  <span class="text-base leading-6 font-medium">
-                                    Reply
-                                  </span>
-                                </button>
-                              </div>
-                            </div>
-
-                            <Show when={comment.replies?.length}>
-                              <For each={comment.replies}>
-                                {(reply) => (
-                                  <div class="flex flex-col gap-2 border-l-2 border-border-soft pl-4">
-                                    <div class="flex items-center gap-2">
-                                      <CommunityAvatar
-                                        avatarSrc={reply.authorAvatarSrc}
-                                        communityId={
-                                          reply.authorPersonaId ?? reply.id
-                                        }
-                                        displayName={reply.authorHandle}
-                                        size="xs"
-                                      />
-                                      <span class="text-sm leading-5 font-medium text-foreground">
-                                        {reply.authorHandle}
-                                      </span>
-                                      <span class="text-sm leading-5 text-muted-foreground">
-                                        {reply.ageLabel}
-                                      </span>
-                                      <span class="ml-auto flex size-8 shrink-0 items-center justify-center text-muted-foreground">
-                                        <IconDotsThree class="size-5" />
-                                      </span>
-                                    </div>
-                                    <Show when={reply.replyingTo}>
-                                      {(target) => (
-                                        <span class="text-xs leading-4 text-muted-foreground">
-                                          Replying to {target()}
-                                        </span>
-                                      )}
-                                    </Show>
-                                    <p class="text-base leading-6 text-foreground">
-                                      {reply.body}
-                                    </p>
-                                    <div class="flex items-center gap-2">
-                                      <VotePill
-                                        count={reply.voteCount}
-                                        label={`reply by ${reply.authorHandle}`}
-                                      />
-                                    </div>
-                                  </div>
-                                )}
-                              </For>
-                            </Show>
-                          </div>
-                        )}
-                      </For>
-                    </section>
-                  </Show>
+                  {discussion()}
                 </div>
               );
             }}
           </Show>
-        </Show>
-
-        <Show when={props.post && !props.loading ? props.commentComposer : undefined}>
-          {(composer) => (
-            <div class="fixed inset-x-0 bottom-0 z-30 border-t border-border-soft bg-background px-5 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:hidden">
-              <CommentComposerBar composer={composer()} />
-            </div>
-          )}
         </Show>
       </main>
 

@@ -120,7 +120,7 @@ test("payment calls agree with independent ABI encoding, never target the sender
     ])
       assert.throws(
         () => guardedRewardCall(payment, action, missing),
-        /not available in this release/,
+        /aren’t available yet/,
       );
   }
   for (const changed of [

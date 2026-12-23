@@ -92,7 +92,7 @@ for (const [label, width, result] of [
     expect(new URL(page.url()).searchParams.has("claim")).toBe(false);
     await expect(
       page.getByText(
-        /fixture-private|Verification is still pending|contact support/,
+        /fixture-private|Still checking\. Your winnings|[Cc]ontact support/,
       ),
     ).toHaveCount(0);
     expect(errors).toEqual([]);
@@ -222,7 +222,7 @@ for (const fail of [false, true]) {
       window.rewardVerificationFixture.claim(),
     );
     expect(claim).toEqual({
-      error: "The account or wallet changed. Reopen your wallet.",
+      error: "This changed. Reopen your wallet.",
     });
     await page.evaluate(() => {
       window.rewardVerificationFixture.resume();
@@ -266,7 +266,7 @@ test("a claim result requested by the original owner is not returned after accou
             .lateVerificationClaim,
       ),
     )
-    .toEqual({ error: "The account or wallet changed. Reopen your wallet." });
+    .toEqual({ error: "This changed. Reopen your wallet." });
   expect((await snapshot(page)).claims).toEqual([
     { id: "credit_0001", owner: "original" },
   ]);
@@ -392,7 +392,7 @@ test("a genuine current simulated verification result still resumes the original
     window.rewardVerificationFixture.settlePoll(0, "verified"),
   );
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();

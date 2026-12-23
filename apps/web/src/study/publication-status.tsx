@@ -34,8 +34,8 @@ export function StudyPublicationStatus(props: {
             : state() === "published" && props.value?.receipt?.confirmed
               ? "This result is published."
               : state() === "failed"
-                ? "This result's publication could not be confirmed."
-                : "Publication is pending."}
+                ? "Couldn’t confirm it."
+                : "Still working."}
         </p>
       </Show>
       <Button

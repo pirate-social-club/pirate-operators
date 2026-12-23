@@ -46,6 +46,7 @@ import type {
   KaraokeWallet,
 } from "../live/learning-consent.ts";
 import { enrollmentDisclosure } from "../live/learning-consent.ts";
+import { readableError, ShownError } from "../ui/readable-error.ts";
 export type {
   KaraokeConsentRequest,
   KaraokeWallet,
@@ -160,7 +161,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     request<T>(path, body);
   const [authRequired, setAuthRequired] = createSignal(false);
   const [authMessage, setAuthMessage] = createSignal(
-    "Sign in again to continue.",
+    "You were signed out. Sign in again.",
   );
   const [song, setSong] = createSignal<TimedSong | null>(null),
     [loaded, setLoaded] = createSignal(false),
@@ -244,8 +245,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       !["1", "2", "3"].includes(activities) ||
       (activities !== "1" && request.target?.version !== 3)
     )
-      throw new Error(
-        "This enrollment cannot be displayed. Reload and try again.",
+      throw new ShownError(
+        "This changed. Reload to continue.",
       );
   };
 
@@ -299,7 +300,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     }
     if (!isCurrentOwner()) return;
     if (last !== "error" && last.state === "none") {
-      returnToStart("Karaoke didn't start");
+      returnToStart("That didn’t work. Try again.");
       return;
     }
     setStartPhase("unknown");
@@ -359,7 +360,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       const loaded = await port.song();
       if (!isCurrentOwner()) return;
       if (!loaded.lines.length)
-        throw new Error("This song does not have scorable lyrics yet.");
+        throw new ShownError("This song does not have scorable lyrics yet.");
       setSong(loaded);
       const previous = await attemptView();
       if (!isCurrentOwner()) return;
@@ -374,11 +375,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         loseAuthority(error);
         return;
       }
-      setNotice(
-        error instanceof Error
-          ? error.message
-          : "Karaoke couldn't be loaded for this song.",
-      );
+      setNotice(readableError(error, "Couldn’t load Karaoke."));
       setSong(null);
     }
     if (isCurrentOwner()) setLoaded(true);
@@ -432,8 +429,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         } else
           stopFailedScoring(
             message.code === "speech_member_daily_limit_reached"
-              ? "You have reached your daily speech practice limit. Try again tomorrow."
-              : "Scoring stopped",
+              ? "Practice is used up today. Try again tomorrow."
+              : "Scoring stopped. Start again.",
           );
       }
     },
@@ -457,14 +454,14 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       )
         return null;
       return state.micError?.code === "permission_denied"
-        ? "Microphone access is blocked"
+        ? "Microphone is off. Allow it, then try again."
         : state.micError?.code === "no_device"
           ? "No microphone found"
           : state.micError
-            ? "Couldn't start audio capture"
+            ? "Couldn’t use the microphone. Try again."
             : state.error?.code === "karaoke_audio_closed"
-              ? "Audio stopped"
-              : "Couldn't connect scoring";
+              ? "Playback stopped"
+              : "That didn’t work. Try again.";
     },
     (message) => {
       if (message) {
@@ -498,7 +495,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         }
       }
       stopFailedScoring(
-        "Scoring stopped",
+        "Scoring stopped. Start again.",
       );
     }
   }
@@ -629,8 +626,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
               ? current.result.body.ticketId
               : null;
         if (recoveredId && recoveredId !== currentTake.ticketId)
-          throw new Error(
-            "The active take changed in another tab. Leave Karaoke to open that take; this take has not been replaced.",
+          throw new ShownError(
+            "This changed. Reload to continue.",
           );
         if (current.state === "open") {
           apply(current);
@@ -664,13 +661,13 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           >("/api/karaoke/enrollment", {}, props.csrf);
           if (!isCurrentOwner()) return;
           if (enrollment.pending)
-            throw new Error(
-              "Your enrollment is still being confirmed. Try again shortly.",
+            throw new ShownError(
+              "Still working. Try again in a moment.",
             );
           if (!enrollment.active) {
             validateEnrollment(enrollment);
             if (!props.wallet)
-              throw new Error("Sign in to continue Karaoke.");
+              throw new ShownError("Sign in to continue Karaoke.");
             const signature = await props.wallet.signConsent(enrollment);
             if (!isCurrentOwner()) return;
             const accepted = await post<{ state: string }>(
@@ -684,8 +681,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             );
             if (!isCurrentOwner()) return;
             if (accepted.state !== "success")
-              throw new Error(
-                "Your enrollment is pending. Try again once it is confirmed.",
+              throw new ShownError(
+                "Still working. Try again in a moment.",
               );
           }
         }
@@ -709,8 +706,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       await until(() => capture.readyFor(ticketId));
       if (!isCurrentOwner()) return;
       if (!capture.readyFor(ticketId))
-        throw new Error(
-          "The microphone connection could not be prepared. Try again.",
+        throw new ShownError(
+          "Couldn’t use the microphone. Try again.",
         );
       const resumed = resume();
       if (resumed) {
@@ -734,13 +731,10 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       }
       cancelPlaybackPosition?.();
       setStarting(false);
-      const message =
-        failure instanceof Error
-          ? failure.message
-          : "This take couldn't start.";
-      if (message === KARAOKE_START_UNKNOWN_MESSAGE) {
+      if (failure instanceof Error && failure.message === KARAOKE_START_UNKNOWN_MESSAGE) {
         void recoverUnknownStart();
       } else {
+        const message = readableError(failure, "That didn’t work. Try again.");
         setStartPhase("idle");
         if (take() || finished()) setNotice(message);
         else setStartError(message);
@@ -831,7 +825,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             ? value.result.body.ticketId
             : null;
       if (expected && actual !== expected) {
-        if (finished()) setResultError("Couldn't check right now.");
+        if (finished()) setResultError("Couldn’t load your result.");
         else setResultPhase("unavailable");
         return;
       }
@@ -849,7 +843,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     } catch (error) {
       if (isCurrentOwner()) {
         if (isLearningAuthorityLoss(error)) loseAuthority(error);
-        else if (finished()) setResultError("Couldn't check right now.");
+        else if (finished()) setResultError("Couldn’t load your result.");
         else setResultPhase("unavailable");
       }
     }
@@ -891,7 +885,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             when={song()}
             fallback={
               <ActivityStatusShell
-                title="Karaoke unavailable"
+                title="Couldn’t load Karaoke"
                 tone="retryable"
                 error
                 exitIcon="close"
@@ -913,7 +907,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       when={startPhase() === "checking"}
                       fallback={
                         <ActivityStatusShell
-                          title="Couldn't check if Karaoke started"
+                          title="Couldn’t confirm it"
                           tone="uncertain"
                           error
                           exitIcon="close"
@@ -969,7 +963,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                     resultPhase() === "checking"
                       ? { title: "Checking your result…", loading: true }
                       : resultPhase() === "unavailable"
-                        ? { title: "Couldn't get your result", tone: "retryable", error: true }
+                        ? { title: "Couldn’t load your result", tone: "retryable", error: true }
                         : notice() && !finished() && take()
                           ? { title: notice()!, tone: "retryable", error: true }
                           : undefined

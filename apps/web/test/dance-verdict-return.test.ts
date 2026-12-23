@@ -73,7 +73,7 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
     {
       title: "Not passed",
       detail:
-        "Your dance didn't pass. The result is public, your video isn't.",
+        "Your dance didn’t pass. The result is public, your video isn’t.",
     },
   );
 
@@ -92,7 +92,7 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
     {
       title: "Not passed",
       detail:
-        "Your dance didn't pass. The result is public, your video isn't.",
+        "Your dance didn’t pass. The result is public, your video isn’t.",
     },
   );
 

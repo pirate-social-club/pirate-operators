@@ -127,6 +127,8 @@ async function startSongStatusFixture(state: {
         profiles: [],
       });
     }
+    if (p === "/api/live/posts")
+      return json(res, 200, { schema: "pirate.community-live-posts/1", communityId: COMMUNITY_ID, livePosts: [] });
     if (p === "/api/feed") {
       return json(res, 200, {
         schema: "pirate.community-feed/1",
@@ -255,7 +257,6 @@ async function submitSong(page: import("@playwright/test").Page, origin: string)
   await page.locator("#song-stem-instrumental").setInputFiles(makeFile("midnight-harbor-inst.mp3"));
   await page.locator("#song-stem-vocals").setInputFiles(makeFile("midnight-harbor-vox.mp3"));
   await page.locator("#song-track-title").fill("Midnight Harbor");
-  await page.locator("[data-composer-forward]").click();
   await page.getByRole("button", { name: "Post", exact: true }).click();
   await page.locator("[data-posted-song]").waitFor({ timeout: 10000 });
 }
@@ -388,7 +389,7 @@ test("unanswered status reads say so and recover by themselves when the connecti
         })
         .toBeGreaterThanOrEqual(reads);
     }
-    await expect(posted).toContainText("Can't reach the server. Still trying.");
+    await expect(posted).toContainText("Can’t reach the server. Still trying.");
     await expect(heading).toBeVisible();
     await expect(posted.getByRole("button")).toHaveCount(1);
 
@@ -400,7 +401,7 @@ test("unanswered status reads say so and recover by themselves when the connecti
     await expect(posted.getByRole("link", { name: "View song", exact: true })).toBeVisible({
       timeout: 5000,
     });
-    await expect(posted).not.toContainText("Can't reach the server");
+    await expect(posted).not.toContainText("Can’t reach the server");
     expect(state.resumePosts).toBe(0);
   } finally {
     await srv.close();
@@ -444,7 +445,7 @@ test("reopening the page while its first status read fails still ends at View so
 
 for (const [name, code, reason] of [
   ["a music match", "recognition_music_match", "The audio matched an existing recording. Nothing was published."],
-  ["an unresolved audio check", "recognition_original_unresolved", "We couldn't check this song's audio. Nothing was published."],
+  ["an unresolved audio check", "recognition_original_unresolved", "We couldn’t check this song’s audio. Nothing was published."],
 ] as const) test(`${name} ends the wait without retrying or showing provider details`, async ({ page }) => {
   const state = {
     jobPhase: "catalog_reserve",

@@ -350,6 +350,49 @@ test("temporary 503 retains the same projection and explicit retry can recover w
   expect(f.requests.some((r) => r.method === "POST")).toBe(false);
 });
 
+test("network drop on post-load refresh shows fixed copy and Try again while keeping loaded balances visible", async () => {
+  const f = http();
+  const x = mount(true);
+  await vi.waitFor(() => expect(x.host.textContent).toContain("0.03"));
+
+  const originalFetch = globalThis.fetch;
+  let failOnce = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new TypeError("Failed to fetch");
+      }
+      return originalFetch(input, init);
+    }),
+  );
+
+  const refresh = x.host.querySelector<HTMLButtonElement>(
+    'button[aria-label="Refresh balances"]',
+  )!;
+  refresh.click();
+
+  await vi.waitFor(() =>
+    expect(x.host.querySelector('[role="alert"]')?.textContent).toContain(
+      "Your wallet could not be refreshed. Check your connection and try again.",
+    ),
+  );
+  expect(x.host.textContent).not.toContain("Failed to fetch");
+  expect(x.host.textContent).toContain("0.03");
+  const retry = [...x.host.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "Try again",
+  )!;
+  expect(retry).toBeTruthy();
+
+  retry.click();
+  await vi.waitFor(() =>
+    expect(x.host.querySelector('[role="alert"]')).toBeNull(),
+  );
+  expect(x.host.textContent).toContain("0.03");
+  expect(f.requests.some((r) => r.method === "POST")).toBe(false);
+});
+
 function expectPermanentlyMasked(x: ReturnType<typeof mount>) {
   const controller = x.controller();
   expect(controller.authorityLost()).toBe(true);
@@ -397,7 +440,7 @@ for (const intermediate of ["session-b", null] as const) {
       await originalController.resumeVerification();
       await expect(
         originalController.claimFromRow("credit_0001"),
-      ).rejects.toThrow("account or wallet changed");
+      ).rejects.toThrow("This changed. Reopen your wallet.");
       expectPermanentlyMasked(x);
       expect(f.requests).toEqual(requests);
       expect(JSON.stringify(f.original)).toBe(f.originalBytes);
@@ -477,5 +520,221 @@ for (const intermediate of ["session-b", null] as const) {
     ]);
     expect(f.requests.some((r) => r.method === "POST")).toBe(false);
     expect(JSON.stringify(f.original)).toBe(f.originalBytes);
+  });
+}
+
+test("LiveRewardWallet uses explicit loadState for initial loading and account-change reloading without comparing notice text", async () => {
+  const firstWallet = wallet(a);
+  const changedWallet = { ...wallet(a), address: "0x" + "22".repeat(20) };
+  let walletReads = 0;
+  const firstRead = deferred<ReturnType<typeof wallet>>();
+  const onAccountChanged = vi.fn();
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <LiveRewardWallet
+        csrf="session-a"
+        onExit={() => {}}
+        onAccountChanged={onAccountChanged}
+        data={{
+          wallet: async () => {
+            walletReads += 1;
+            if (walletReads === 1) return firstRead.promise;
+            return changedWallet;
+          },
+          credits: async () => [credit(a)],
+          claim: async () => {
+            throw Error("unused");
+          },
+          intent: async () => {
+            throw Error("unused");
+          },
+          poll: async () => {
+            throw Error("unused");
+          },
+          operator: async () => {
+            throw Error("unused");
+          },
+        }}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+
+  // Initial loading state before refresh settles shows status, never ErrorState.
+  expect(host.querySelector('[role="status"]')?.textContent).toBe(
+    "Loading wallets…",
+  );
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+
+  firstRead.resolve(firstWallet);
+  await vi.waitFor(() => expect(host.textContent).toContain("0.03"));
+
+  // Identity change transitions to reloading state -> shows loading status, not ErrorState.
+  const refresh = host.querySelector<HTMLButtonElement>(
+    'button[aria-label="Refresh balances"]',
+  )!;
+  refresh.click();
+  await vi.waitFor(() => expect(onAccountChanged).toHaveBeenCalledTimes(1));
+  expect(host.querySelector('[role="status"]')?.textContent).toBe(
+    "Loading wallets…",
+  );
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("explicit ?lang=ar localizes wallet ErrorState and fixed failure notices in RTL while keeping amounts and raw server errors LTR", async () => {
+  const setItem = vi.spyOn(Storage.prototype, "setItem");
+  document.documentElement.dir = "ltr";
+  document.documentElement.lang = "en";
+  history.replaceState(null, "", "/wallet?lang=ar");
+
+  // 1. Initial load failure shows Arabic RTL ErrorState without touching document.dir or localStorage.
+  const f1 = http();
+  f1.deny(503);
+  const x1 = mount(true);
+  f1.releaseErrorBody();
+  await vi.waitFor(() =>
+    expect(x1.host.querySelector('[role="alert"]')?.textContent).toContain(
+      "المحفظة غير متاحة",
+    ),
+  );
+  const initialAlert = x1.host.querySelector('[role="alert"]')!;
+  expect(initialAlert.getAttribute("lang")).toBe("ar");
+  expect(initialAlert.getAttribute("dir")).toBe("rtl");
+  expect(initialAlert.textContent).toContain("تعذّر تحميل محافظك.");
+  // The button is beside the announced words, not inside them.
+  expect(initialAlert.textContent).not.toContain("حاول مرة أخرى");
+  expect(x1.host.textContent).toContain("حاول مرة أخرى");
+  expect(document.documentElement.dir).toBe("ltr");
+  expect(setItem).not.toHaveBeenCalled();
+  x1.dispose();
+
+  // 2. Post-load network refresh drop shows Arabic RTL notice and Try again while keeping amounts untranslated,
+  //    and raw server error text stays LTR without lang="ar".
+  const f2 = http();
+  const x2 = mount(true);
+  await vi.waitFor(() => expect(x2.host.textContent).toContain("0.03"));
+
+  const originalFetch = globalThis.fetch;
+  let mode: "network" | "server" | "ok" = "network";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (mode === "network") {
+        mode = "server";
+        throw new TypeError("Failed to fetch");
+      }
+      if (mode === "server") {
+        mode = "ok";
+        throw new Error("reward_backend_503");
+      }
+      return originalFetch(input, init);
+    }),
+  );
+
+  const refresh = x2.host.querySelector<HTMLButtonElement>(
+    'button[aria-label="Refresh balances"]',
+  )!;
+  refresh.click();
+
+  await vi.waitFor(() =>
+    expect(x2.host.querySelector('[role="alert"]')?.textContent).toContain(
+      "تعذّر تحديث محفظتك. تحقّق من اتصالك وحاول مرة أخرى.",
+    ),
+  );
+  const refreshAlert = x2.host.querySelector('[role="alert"]')!;
+  expect(refreshAlert.getAttribute("lang")).toBe("ar");
+  expect(refreshAlert.getAttribute("dir")).toBe("rtl");
+  expect(x2.host.textContent).toContain("0.03");
+  const retry = [...x2.host.querySelectorAll("button")].find(
+    (button) => button.textContent?.trim() === "حاول مرة أخرى",
+  )!;
+  expect(retry).toBeTruthy();
+  expect(retry.getAttribute("lang")).toBe("ar");
+  expect(retry.getAttribute("dir")).toBe("rtl");
+
+  // Retry returns raw untranslated error code -> stays untranslated with dir="ltr".
+  retry.click();
+  await vi.waitFor(() =>
+    expect(x2.host.querySelector('[role="alert"]')?.textContent).toBe(
+      "reward_backend_503",
+    ),
+  );
+  const rawAlert = x2.host.querySelector('[role="alert"]')!;
+  expect(rawAlert.getAttribute("dir")).toBe("ltr");
+  expect(rawAlert.getAttribute("lang")).toBeNull();
+  expect(setItem).not.toHaveBeenCalled();
+});
+
+test("without ?lang=ar, wallet error copy ignores navigator.languages and saved preference", async () => {
+  localStorage.setItem("pirate.ui-language", "ar");
+  vi.spyOn(navigator, "languages", "get").mockReturnValue(["ar", "ar-EG"]);
+  history.replaceState(null, "", "/wallet");
+  try {
+    const f = http();
+    f.deny(503);
+    const x = mount(true);
+    f.releaseErrorBody();
+    await vi.waitFor(() =>
+      expect(x.host.querySelector('[role="alert"]')?.textContent).toContain(
+        "Wallet unavailable",
+      ),
+    );
+    const alert = x.host.querySelector('[role="alert"]')!;
+    expect(alert.getAttribute("lang")).toBe("en");
+    expect(alert.getAttribute("dir")).toBe("ltr");
+  } finally {
+    localStorage.removeItem("pirate.ui-language");
+  }
+});
+
+for (const [label, url] of [
+  ["missing intent", "/verify/very?return_to=%2Fwallet%3Fclaim%3Dcredit_0001"],
+  [
+    "invalid intent",
+    "/verify/very?return_to=%2Fwallet%3Fclaim%3Dcredit_0001&intent=bad!",
+  ],
+] as const) {
+  test(`/verify/very with ${label} shows palmLinkIncomplete notice, resets URL to /wallet, and leaves wallet not busy`, async () => {
+    const f = http();
+    history.replaceState(null, "", url);
+    const x = mount(true);
+    await vi.waitFor(() =>
+      expect(x.host.querySelector('[role="alert"]')?.textContent).toBe(
+        "This palm verification link is incomplete. Press Claim to start again.",
+      ),
+    );
+    expect(location.pathname).toBe("/wallet");
+    expect(location.search).toBe("");
+    const refresh = x.host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh balances"]',
+    )!;
+    expect(refresh).toBeTruthy();
+    expect(refresh.disabled).toBe(false);
+    const claimButton = [...x.host.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Claim",
+    );
+    expect(claimButton).toBeTruthy();
+    expect(claimButton!.disabled).toBe(false);
+    expect(
+      f.requests.some((r) => /verification-intents/.test(r.path)),
+    ).toBe(false);
+    x.dispose();
+
+    // Also confirm controller state directly (busy === false, verifyingCreditId === null).
+    history.replaceState(null, "", url);
+    const c = mount(false);
+    await vi.waitFor(() =>
+      expect(c.controller().notice()).toBe(
+        "This palm verification link is incomplete. Press Claim to start again.",
+      ),
+    );
+    expect(location.pathname).toBe("/wallet");
+    expect(location.search).toBe("");
+    expect(c.controller().busy()).toBe(false);
+    expect(c.controller().verifyingCreditId()).toBeNull();
   });
 }

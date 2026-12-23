@@ -193,7 +193,7 @@ export function danceResultPresentation(result: DanceResult): {
             title: "Passed",
             detail:
               e.finality !== "safe"
-                ? "Your review is awaiting confirmation."
+                ? "Still working. You can leave and come back."
                 : r.publicationChoice?.releaseState === "released"
                   ? "Your dance passed review. Your video was posted to the community feed."
                   : r.publicationChoice?.releaseState === "private_kept"
@@ -208,8 +208,8 @@ export function danceResultPresentation(result: DanceResult): {
             title: "Not passed",
             detail:
               e.finality !== "safe"
-                ? "Your review is awaiting confirmation."
-                : "Your dance didn't pass. The result is public, your video isn't.",
+                ? "Still working. You can leave and come back."
+                : "Your dance didn’t pass. The result is public, your video isn’t.",
           };
     if (r.localDenied || r.state === "withdrawal_pending")
       return {
@@ -219,15 +219,15 @@ export function danceResultPresentation(result: DanceResult): {
       };
     if (e)
       return {
-        title: "Review awaiting confirmation",
+        title: "Still working",
         detail:
-          "Your review is being confirmed.",
+          "You can leave and come back.",
       };
     if (r.decision || r.state === "decision_pending")
       return {
-        title: "Decision pending",
+        title: "Still working",
         detail:
-          "Your review is being confirmed.",
+          "You can leave and come back.",
       };
     if (r.state === "expired")
       return {
@@ -235,8 +235,8 @@ export function danceResultPresentation(result: DanceResult): {
         detail: "This attempt did not receive a review before its deadline.",
       };
     return {
-      title: "Waiting for review",
-      detail: "There is no review result yet.",
+      title: "Waiting for a reviewer",
+      detail: "No result yet.",
     };
   }
   return {

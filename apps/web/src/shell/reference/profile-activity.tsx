@@ -9,7 +9,9 @@ import {
   onCleanup,
   onSettled,
 } from "solid-js";
-import { Button, Type } from "../../design-system.ts";
+import { Button } from "../../design-system.ts";
+import { ErrorState } from "../../ui/error-state.tsx";
+import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import { CommunityPostCard } from "./community-post-card.tsx";
 import type { CommunityPost } from "./community-model.ts";
 import type { ContentAction } from "./content-overflow-menu.tsx";
@@ -145,34 +147,25 @@ export function ProfileActivity(props: {
       <section aria-label="Posts" data-profile-activity>
         <Show
           when={mounted() && state() !== "loading"}
-          fallback={
-            <Type class="block py-5" role="status" variant="body">
-              Loading posts…
-            </Type>
-          }
+          fallback={<ListSkeleton label="Loading posts" rows={3} class="px-5" />}
         >
           <div class="flex flex-col">
             <For each={items()}>{(item) => <ActivityItem item={item} />}</For>
           </div>
           <Show when={state() === "ready" && items().length === 0}>
-            <Type as="p" class="py-5" variant="body">
-              No posts to show.
-            </Type>
+            <ErrorState page tone="calm" title="No posts yet" />
           </Show>
           <Show when={state() === "error"}>
-            <div class="flex flex-col items-start gap-3 py-5">
-              <Type role="alert" variant="body">
-                Posts could not be loaded.
-              </Type>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  void load(items().length > 0);
-                }}
-              >
-                Try again
-              </Button>
-            </div>
+            <ErrorState
+              page
+              error
+              tone="failed"
+              title="Couldn’t load posts"
+              primaryAction={{
+                label: "Try again",
+                onClick: () => void load(items().length > 0),
+              }}
+            />
           </Show>
           <Show when={state() === "ready" && cursor()}>
             <div class="py-5">

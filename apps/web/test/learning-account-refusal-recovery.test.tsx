@@ -13,7 +13,7 @@ const walletB = `0x${"b".repeat(40)}`;
 const lessonA = "11111111-1111-4111-8111-111111111111";
 const lessonB = "22222222-2222-4222-8222-222222222222";
 const changed =
-  "You are signed in with a different account. Reload to continue.";
+  "This changed. Reload to continue.";
 const disposers: (() => void)[] = [];
 afterEach(() => {
   disposers.splice(0).forEach((dispose) => dispose());
@@ -386,12 +386,12 @@ test("deferred 503 restart keeps the original 3/4 and retries only explicitly wi
   pending.resolve(response({ error: "fixture_restart_refused" }, 503));
   await vi.waitFor(() =>
     expect(host.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
-      "A new lesson could not start. Try again.",
+      "That didn’t work. Try again.",
     ),
   );
   expect(host.textContent).toContain("3/4");
   expect(host.textContent).not.toContain("Loading Study");
-  expect(host.textContent).not.toContain("Study unavailable");
+  expect(host.textContent).not.toContain("Couldn’t load this lesson");
   expect(opened).toEqual([lessonA]);
   expect(seen).toEqual([lessonA]);
   expect(starts).toHaveLength(1);
@@ -589,7 +589,7 @@ async function reachExpired(
   });
   expect(
     [...region.querySelectorAll('[role="alert"]')].some((node) =>
-      node.textContent?.includes("A new lesson could not start"),
+      node.textContent?.includes("That didn’t work. Try again."),
     ),
   ).toBe(false);
   expect(api.counts()).toEqual({
@@ -634,7 +634,7 @@ test.each(["503", "committed-body-lost"] as const)(
         [...originalRegion.querySelectorAll('[role="alert"]')].some(
           (node) =>
             node.textContent?.trim() ===
-            "A new lesson could not start. Try again.",
+            "That didn’t work. Try again.",
         ),
       ).toBe(true),
     );

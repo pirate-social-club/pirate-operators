@@ -1,3 +1,4 @@
+import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
@@ -72,6 +73,7 @@ import {
 } from "./learning-public-readback.ts";
 import {
   createCanonicalChainVerdictPublisherFromEnv,
+  parseCanonicalDanceSourceV2,
   createCanonicalDanceV2RewardReaderFromEnv,
 } from "./dance-canonical-verdict-publisher.ts";
 import {
@@ -3522,6 +3524,23 @@ export async function communityScheduled(
     // of the work below. None of that work waits for the drawing either.
     const drawing = maintainWeb2Drawing(env, config, deployment, ports)
       .then(() => [], (error: unknown) => [error]);
+    // A lost post of an earlier configuration keeps its nonce, and with it every
+    // later post and removal. Free it first. A failure is reported below and
+    // holds up nothing else.
+    const nonces =
+      env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
+        ? await (async () =>
+            freeOutdatedNonce(
+              firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
+              {
+                clock: env.CLOCK_NOW ?? ports.now,
+                history: ports.publicReads?.configurationHistory,
+                danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
+                  ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
+                  : undefined,
+              },
+            ))().then(() => [], (error: unknown) => [error])
+        : [];
     // A stalled publication or Study repair must not starve withdrawals.
     // Start media only after checking fresh community authority. Await both
     // sides before reporting failures to the persistent scheduler.
@@ -3552,6 +3571,7 @@ export async function communityScheduled(
       })(),
     ]);
     const errors = results.flatMap((r) => r.status === "rejected" ? [r.reason] : []);
+    errors.push(...nonces);
     // Read-only payment reconciliation, claim expiry, and treasury audit run
     // last so a slow or failing reward RPC cannot hold media, job recovery,
     // Study retention, or Study/Karaoke maintenance. Failures remain isolated

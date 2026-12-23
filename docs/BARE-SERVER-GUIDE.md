@@ -501,6 +501,10 @@ Create exactly three account-owned API tokens for one account. Cloudflare calls 
 | Workers R2 Storage | None | Edit | Read |
 | Any zone permission | None | None | None |
 
+The account needs three things first. It needs an R2 subscription, [as Cloudflare says](https://developers.cloudflare.com/r2/get-started/), and a `workers.dev` name, which you can see and change under “Workers & Pages”. It also needs the Workers Paid plan: the three Workers are set to 30 seconds of processor time per request, the [Free plan allows 10 milliseconds](https://developers.cloudflare.com/workers/platform/limits/#cpu-time), and only the paid plan lets you raise it. An installation on the Free plan has not been tried.
+
+Count the Workers in the account before you start. The registration command in this step refuses an account with 99 or more. One installation adds three, one here and two in step 9.
+
 The creation and automation tokens need an expiry date, or they are refused. Let both last 60 days, and the machine identity below as well, so that a pause in setup does not end them. Record the 32-character ID of each, which is not the token. The two IDs must differ and become `bootstrapTokenId` and `cloudTokenId`. No setup command changes DNS. If your domain is at Cloudflare, add its records by hand. If a command is refused for a missing permission, stop and tell the reviewer. Do not widen a token, and do not try a second `deploy`.
 
 ### Infisical projects and secrets
@@ -1584,7 +1588,7 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
 
    `result_unknown` does not mean that nothing was sent. After that or any error, do not ask the owner again. Ask the reviewer. If the page was reloaded before the approval, use [the recheck](BARE-SERVER-REFERENCE.md#recheck-a-reloaded-activation) in place of a second `before`.
 
-Approval 4 changes the community’s configuration. Immediately before any later configuration change, check on the server that no removal of a public video is unfinished. The command only reads.
+Approval 4 changes the community’s configuration. Immediately before any later configuration change, check on the server that no removal of a public video and no song is unfinished. The commands only read.
 
 ```sh
 . "$HOME/server.env"
@@ -1593,11 +1597,24 @@ jq '.publicRemovals' "$OUT/inspect-removals.json" &&
 jq -e '.publicRemovals.pending == 0' "$OUT/inspect-removals.json"
 ```
 
-The last line must be `true`. After anything else, do not change the configuration. If `pending` is a number above 0, wait for the next scheduled runs and repeat the command. If the counts are missing or `null`, this release or this server cannot answer, which is not the same as zero. If nothing is printed, read `code` in the file: `unstable_sqlite_snapshot` means that the site was writing at that moment, so repeat the command.
+Check the songs from the same file:
 
-`outdated` counts videos whose post can only be hidden by a later release. They are gone from the site, and another configuration change makes them no worse, so they do not hold you up. This check does not cover a move to another site address.
+```sh
+jq '.publications.countsByPhase' "$OUT/inspect-removals.json" &&
+jq -e '.publisher.lowBalanceJobs.count != null and
+  ([.publications.countsByPhase | to_entries[] | select(.key != "published" and .key != "failed") | .value] | add // 0) == 0' \
+  "$OUT/inspect-removals.json"
+```
 
-If the configuration changes while a removal is pending, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
+The first command lists how many songs are in each state. Every song must be `published` or `failed`. A song in any other state is unfinished, also when the chain has already accepted it. Wait and repeat both checks. If a song stays unfinished, ask the reviewer.
+
+The last line of each check must be `true`. After anything else, do not change the configuration. If `pending` is a number above 0, wait for the next scheduled runs and repeat the command. If the counts are missing or `null`, this release or this server cannot answer, which is not the same as zero. If nothing is printed, read `code` in the file: `unstable_sqlite_snapshot` means that the site was writing at that moment, so repeat the command.
+
+These checks do not cover videos that are still being published, or a move to another site address. Do not change the configuration while any post is unfinished. A song that was posted but does not show yet cannot be completed after the change.
+
+If the configuration changes all the same while a post or a removal is on its way, the schedule repairs it: it sends a lost transaction once more so that the contract refuses it, then signs a removal again. The log names each such send as `publication_bytes_resent`. A lost song fails with `publication_configuration_outdated`, and its author can post it again. If the chain accepted the song before the change, its author is told that it is saved but does not show yet (`publication_outdated_posted`), and must not post it again.
+
+If the log says `publication_nonce_fee_too_low`, the network fee is above what that transaction may pay, and nobody can post until it falls. If you cannot wait, change the publisher address in a new configuration. Leave the old address its money until everything it sent is settled.
 
 ### Wait for the network to settle
 
@@ -1749,6 +1766,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | The server rebooted, or setup says `controller_already_running` before the end | The permanent unit runs in place of the setup service. Follow the two cases before “Open the Wizard” |
 | The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |
 | `recognition_provider_binding_changed` | Stop and keep the records. Do not change the binding or the profile |
+| `bootstrap_inventory_full`, or `bootstrap_inventory_incomplete` with 100 or more Workers in the account | The Cloudflare account has too many Workers for the registration command, which reads one page of the list. `plan` created nothing. Ask the owner of the account which Workers may be deleted, until fewer than 99 are left, or use another account with new tokens. Then run `plan` again. With fewer than 100 Workers, `bootstrap_inventory_incomplete` has another cause: give it to the reviewer |
 | `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
 | A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
 

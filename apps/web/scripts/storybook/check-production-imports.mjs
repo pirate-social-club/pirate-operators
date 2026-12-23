@@ -16,6 +16,8 @@ const supportPaths = [
   "src/test-support/activity-frame-geometry.ts",
   "src/shell/community-shell-story-client.ts",
   "src/telegram/guest-trial-fixtures.ts",
+  // A stand-in song service and saved storage under the real composer host.
+  "src/media/community-song.fixtures.ts",
   "src/wallet/wallet-story-fixtures.ts",
   "src/wallet/reward-operator-story-fixtures.ts",
   "test/dance-story-fixtures.tsx",
@@ -36,6 +38,32 @@ const supportPaths = [
   "../../packages/dance-chain/v2/abi.ts",
   "test/profile-composition-inputs.tsx",
   "test/shell-composition-inputs.tsx",
+  "test/song-engagement.tsx",
+  // Generated tone, picture and guide clock for the video post stories.
+  "test/media-reference/story-doubles.ts",
+  "test/media-reference/story-fixtures-media.ts",
+  // Planned display components the app does not import yet. Listed so their
+  // stories are allowed; the check fails once production imports one, which
+  // is when its line goes.
+  "src/verification/verify-sheet.tsx",
+  "src/verification/verify-sheet-locale.ts",
+  "src/shell/notifications-content.tsx",
+  "src/shell/install-sheets.tsx",
+  // Management is drawn but not mounted: the app has no route to it.
+  "src/shell/management/account-pages.tsx",
+  "src/shell/management/community-management.fixtures.ts",
+  "src/shell/management/community-management.tsx",
+  "src/shell/management/community-settings.ts",
+  "src/shell/management/copy-value.tsx",
+  "src/shell/management/dance-queue.tsx",
+  "src/shell/management/management-shell.tsx",
+  "src/shell/management/payment-holds.ts",
+  "src/shell/management/page-actions.tsx",
+  "src/shell/management/reward-payment.tsx",
+  "src/shell/management/reward-tasks.ts",
+  "src/shell/management/rewards-pages.tsx",
+  "src/shell/management/rewards-section.tsx",
+  "src/shell/management/settings-pages.tsx",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {

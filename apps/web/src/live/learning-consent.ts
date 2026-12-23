@@ -1,3 +1,4 @@
+import { ShownError } from "../ui/readable-error.ts";
 /** Standing enrollment or revocation; sponsored by the community. */
 export interface KaraokeConsentRequest {
   target?: { chainId: number; version: 2 | 3 | 4; contract: string };
@@ -27,8 +28,8 @@ export function enrollmentDisclosure(request: KaraokeConsentRequest) {
       disclosure.publicityPolicy.toLowerCase() !==
         String(request.message.publicityPolicy).toLowerCase()
     )
-      throw new Error(
-        "This enrollment disclosure changed. Reload and try again.",
+      throw new ShownError(
+        "This changed. Reload to continue.",
       );
     return disclosure;
   }

@@ -246,6 +246,8 @@ async function startJourney2Fixture(state: {
         profiles: [],
       });
     }
+    if (p === "/api/live/posts")
+      return json(res, 200, { schema: "pirate.community-live-posts/1", communityId: COMMUNITY_ID, livePosts: [] });
     if (p === "/api/feed") {
       return json(res, 200, {
         schema: "pirate.community-feed/1",
@@ -595,7 +597,7 @@ for (const viewport of [
           await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
           await expect(signInButton).toBeDisabled();
           await expect(signInButton).toHaveAttribute("aria-busy", "true");
-          await expect(page.locator(".live-status")).toHaveCount(0);
+          await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
           const headingDuringWait = await page.locator("h1").first().boundingBox();
           expect(headingDuringWait?.y).toBe(headingBefore!.y);
 
@@ -642,7 +644,7 @@ for (const viewport of [
               .filter({ hasText: "Signed in. Choose a song to study or sing." }),
           ).toHaveText("Signed in. Choose a song to study or sing.");
           expect(state.verifiedChallengeIds).toEqual(["challenge-2"]);
-          await expect(page.locator(".live-status")).toHaveCount(0);
+          await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
           const headingAfterSignIn = await page.locator("h1").first().boundingBox();
           expect(headingAfterSignIn?.y).toBe(headingBefore!.y);
         });
@@ -662,9 +664,9 @@ for (const viewport of [
           };
           await audioInput.setInputFiles(mp3File);
           await page.getByRole("button", { name: "Remove audio" }).click();
-          // Must stay on Song step cleanly with Add audio restored (no dead text tab call).
+          // Must stay on Song step cleanly with Add full song restored (no dead text tab call).
           await expect(
-            page.getByRole("button", { name: "Add audio" }).first(),
+            page.getByRole("button", { name: "Add full song" }).first(),
           ).toBeVisible();
           await expect(page.locator("#song-track-title")).toBeVisible();
 
@@ -672,7 +674,7 @@ for (const viewport of [
           await page.locator("#song-stem-instrumental").setInputFiles(mp3File);
           await page.locator("#song-stem-vocals").setInputFiles(mp3File);
           await page.locator("#song-track-title").fill("Midnight Waves");
-          // Song has no release-settings or videos choice: Next uploads at once.
+          // Song has no release-settings or videos choice: Post uploads and publishes.
           const songText = (await page.locator("main").textContent()) ?? "";
           expect(songText).not.toContain("pirate-owner-catalog/2026-11-13/1");
           expect(songText).not.toContain("Release policy");
@@ -691,7 +693,7 @@ for (const viewport of [
           state.instrumentalGate = new Promise<void>((resolvePromise) => {
             releaseInstrumental1 = resolvePromise;
           });
-          await page.getByRole("button", { name: "Next", exact: true }).click();
+          await page.getByRole("button", { name: "Post", exact: true }).click();
           const uploadingEl = page.locator("[data-composer-uploading]");
           await expect(uploadingEl).toBeVisible({ timeout: 5000 });
           await expect(uploadingEl).toContainText("Uploading");
@@ -735,7 +737,7 @@ for (const viewport of [
             releaseVocals = resolvePromise;
           });
 
-          await page.getByRole("button", { name: "Next", exact: true }).click();
+          await page.getByRole("button", { name: "Post", exact: true }).click();
           const resumed = [...stopped, "PUT instrumental"];
           await expect(uploadingEl).toBeVisible({ timeout: 5000 });
           await expect(uploadingEl).toContainText("1 of 3 files");
@@ -760,29 +762,11 @@ for (const viewport of [
         });
 
         let uploaded: string[] = [];
-        await test.step("Verify Review step content and uploaded media sequence", async () => {
-          // Step 2: Review — Song, Lyrics and a human language label; no release
-          // policy or videos row, zero raw IDs or disclaimers.
-          await expect(page.getByRole("heading", { name: "Review" })).toBeVisible({
-            timeout: 5000,
-          });
-          const reviewText = (await page.locator("main").textContent()) ?? "";
-          expect(reviewText).toContain("Midnight Waves");
-          expect(reviewText).toContain("English");
-          expect(reviewText).not.toContain("Release policy");
-          expect(reviewText).not.toContain("Catalog release");
-          expect(reviewText).not.toMatch(/derivative|post videos/i);
-          expect(reviewText).not.toContain("pirate-owner-catalog/2026-11-13/1");
-          expect(reviewText.toLowerCase()).not.toContain("pirate");
-          expect(reviewText).not.toContain("Nothing is published until");
-
+        await test.step("Publish follows the last file, then survives reload with its View song link", async () => {
           uploaded = [...finalUpload, "sealed vocals"];
-          expect(srv.media).toEqual(uploaded);
-        });
+          await expect.poll(() => srv.media).toEqual([...uploaded, "seal"]);
 
-        await test.step("Post song, reload into Published state, and verify View song link", async () => {
-          // Post -> Processing -> Published -> survives reload.
-          await page.getByRole("button", { name: "Post", exact: true }).click();
+          // Processing -> Published -> survives reload.
           await expect(
             page.getByRole("heading", { name: "Publishing your song" }),
           ).toBeVisible({ timeout: 5000 });

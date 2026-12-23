@@ -53,6 +53,8 @@ const PALM_SCAN_EXPLANATION =
 export function VeryClaimPrompt(props: {
   amountLabel?: string;
   notice?: string;
+  noticeLang?: string;
+  noticeDir?: "ltr" | "rtl";
   busy: boolean;
   /** The last code request ran out of time. */
   timedOut?: boolean;
@@ -89,7 +91,14 @@ export function VeryClaimPrompt(props: {
             </ModalDescription>
           </ModalHeader>
           <Show when={props.notice}>
-            <Type as="p" role="alert" variant="body" class="text-destructive-text">
+            <Type
+              as="p"
+              role="alert"
+              variant="body"
+              class="text-destructive-text"
+              lang={props.noticeLang}
+              dir={props.noticeDir}
+            >
               {props.notice}
             </Type>
           </Show>
@@ -131,6 +140,8 @@ export function VeryClaimPresentation(props: {
   accountLabel?: string;
   qr: string;
   notice: string;
+  noticeLang?: string;
+  noticeDir?: "ltr" | "rtl";
   busy: boolean;
   retrying: boolean;
   verifierOpened?: boolean;
@@ -175,15 +186,13 @@ export function VeryClaimPresentation(props: {
             <ModalDescription>
               <span role="status">
                 {isOpening()
-                  ? "That did not open. Press Claim again in a moment."
+                  ? "Didn’t open. Press Claim again."
                   : scanWithPhone()
                     ? PALM_SCAN_EXPLANATION
                     : waiting()
-                      ? props.accountLabel
-                        ? `Waiting for Very. Come back here when you're done. You'll return to ${props.accountLabel} and this win.`
-                        : "Waiting for Very. Come back here when you're done."
+                      ? "Waiting for Very. Come back here when you’re done."
                       : props.accountLabel
-                        ? `Open Very to scan your palm, or scan the QR code below. You'll return to ${props.accountLabel} and this win.`
+                        ? `Open Very to scan your palm, or scan the QR code below. You’ll return to ${props.accountLabel} and this win.`
                         : "Open Very to scan your palm, or scan the QR code below."}
               </span>
             </ModalDescription>
@@ -246,7 +255,14 @@ export function VeryClaimPresentation(props: {
             </div>
           </Show>
           <Show when={props.notice}>
-            <Type as="p" role="alert" variant="body" class="text-destructive-text">
+            <Type
+              as="p"
+              role="alert"
+              variant="body"
+              class="text-destructive-text"
+              lang={props.noticeLang}
+              dir={props.noticeDir}
+            >
               {props.notice}
             </Type>
           </Show>

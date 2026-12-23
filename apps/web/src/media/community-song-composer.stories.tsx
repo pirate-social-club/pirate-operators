@@ -1,17 +1,17 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { createSignal } from "solid-js";
-import { expect, fn, userEvent, within } from "storybook/test";
-import { CommunitySongComposer } from "./community-ui/post-composer.tsx";
+import { untrack } from "solid-js";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import {
   CommunityComposerHost,
   type ComposerUnavailableState,
 } from "./community-host.tsx";
 import { createCommunityComposerScope } from "./community-composer-scope.ts";
-import { CATALOG_RELEASE_POLICY } from "./community-contracts.ts";
-import type {
-  SongComposerState,
-  SongUploadProgress,
-} from "./reference/src/features/posts/post-composer/types.ts";
+import {
+  browser,
+  hostContext,
+  mp3,
+  service,
+} from "./community-song.fixtures.ts";
 
 const meta = {
   title: "Community/Flows/Song composer",
@@ -21,7 +21,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Production CommunitySongComposer and CommunityComposerHost route states matching Paper Flows/Posts/Song launch (node ZTS-0): Song step and its cover art, Uploading, Review (Song, Lyrics, Language), and distinct profile/community ErrorStates. There is no Release policy or videos step: every song can be used in members' videos and dances.",
+          "The real CommunityComposerHost, over a stand-in song service and saved storage, matching Paper Flows/Posts/Song launch (node ZTS-0): the one-page form with a long title and long lyrics, its cover art, uploading, each state a saved or posted song can be in, and the profile and community ErrorStates. There is no review step, release policy or videos step: every song can be used in members' videos and dances.",
       },
     },
   },
@@ -30,114 +30,120 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-function fixtureMp3(name: string) {
-  const bytes = new Uint8Array(1024);
-  bytes[0] = 0xff;
-  bytes[1] = 0xfb;
-  bytes[2] = 0x90;
-  return new File([bytes], name, { type: "audio/mpeg" });
-}
+const LONG_TITLE =
+  "The Lantern Keeper’s Waltz, as we played it by the water on the last warm night of the year";
+const LONG_LYRICS = [
+  "Verse 1",
+  "Hold the lantern low along the harbor wall",
+  "Count the boats that answer when you call",
+  "Every rope is singing and the tide is slow",
+  "Keep a little light for the ones below",
+  "",
+  "Chorus",
+  "Turn, turn, the evening is long",
+  "Carry it home in the back of a song",
+  "",
+  "Verse 2",
+  "Someone left a window open to the sea",
+  "Someone laid the table out for three",
+  "If the morning finds us where the water ends",
+  "We will walk it back and call it friends",
+  "",
+  "Chorus",
+  "Turn, turn, the evening is long",
+  "Carry it home in the back of a song",
+  "",
+  "Verse 3",
+  "When the last of all the lamps has burned away",
+  "Sing it to the gulls at break of day",
+].join("\n");
 
-const cover = new File(
-  [
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><defs><linearGradient id="g" x2="1" y2="1"><stop stop-color="darkslategray"/><stop offset="1" stop-color="burlywood"/></linearGradient></defs><path fill="url(#g)" d="M0 0h96v96H0z"/></svg>',
-  ],
-  "harbor-at-night-from-the-end-of-the-long-pier.jpg",
-  { type: "image/svg+xml" },
-);
+type Service = ReturnType<typeof service>;
 
-function ComposerPreview(props: {
-  initialStep: 1 | 2;
-  prefilled?: boolean;
-  cover?: "embedded" | "upload";
-  uploading?: boolean;
-  uploadProgress?: { completedFiles: number; totalFiles: number } | null;
-  submitError?: string | null;
-  autoAdvancePrepare?: boolean;
-}) {
-  const [song, setSong] = createSignal<SongComposerState>(
-    props.prefilled
-      ? {
-          title: "Midnight Waves",
-          primaryAudioUpload: fixtureMp3("midnight-waves.mp3"),
-          primaryAudioLabel: "midnight-waves.mp3",
-          instrumentalAudioUpload: fixtureMp3("midnight-waves-inst.mp3"),
-          instrumentalAudioLabel: "midnight-waves-inst.mp3",
-          vocalAudioUpload: fixtureMp3("midnight-waves-vocals.mp3"),
-          vocalAudioLabel: "midnight-waves-vocals.mp3",
-          ...(props.cover
-            ? {
-                coverUpload: cover,
-                coverLabel: cover.name,
-                coverSource: props.cover,
-              }
-            : {}),
-        }
-      : {},
-  );
-  const [lyrics, setLyrics] = createSignal(
-    props.prefilled ? "Hold the melody across the water\nUnder harbor lights" : "",
-  );
-  const [prepared, setPrepared] = createSignal(props.initialStep === 2);
-  const [progress, setProgress] = createSignal<SongUploadProgress | null>(
-    props.uploadProgress ?? null,
-  );
-
+/** The host the application mounts, with nothing drawn around the form. */
+function HostPreview(props: { prepare?: (server: Service) => void }) {
+  const server = service();
+  const prepare = untrack(() => props.prepare);
+  prepare?.(server);
+  const store = browser();
+  const context = hostContext();
+  const scope = createCommunityComposerScope({
+    current: () => context,
+    refreshFeed: async () => {},
+    transport: server.transport,
+    platform: store.platform,
+    observeIntervalMs: 60_000,
+  });
   return (
     <main class="min-h-screen bg-background px-4 text-foreground md:py-8">
       <div class="mx-auto max-w-3xl">
-        <CommunitySongComposer
-          mode="song"
-          presentation="inline"
-          attachmentBarPlacement="inline"
-          availableCapabilities={["song"]}
-          canCreateSongPost
-          initialSongStep={props.initialStep}
-          song={song()}
-          onSongChange={setSong}
-          titleValue={song().title ?? ""}
-          lyricsValue={lyrics()}
-          onLyricsValueChange={setLyrics}
-          onClose={fn()}
-          release={{
-            authorized: () => true,
-            policy: () => CATALOG_RELEASE_POLICY,
-            language: () => "en",
-            issue: () => "",
-          }}
-          songFlowRuntime={{
-            get prepared() {
-              return prepared();
-            },
-            get retained() {
-              return prepared();
-            },
-            locked: props.uploading === true,
-            uploading: props.uploading === true,
-            get uploadProgress() {
-              return progress();
-            },
-            onStopUpload: fn(),
-            prepare: async () => {
-              if (!props.autoAdvancePrepare) return false;
-              setProgress({ completedFiles: 1, totalFiles: 3 });
-              await Promise.resolve();
-              setPrepared(true);
-              setProgress({ completedFiles: 3, totalFiles: 3 });
-              return true;
-            },
-          }}
-          submit={{
-            label: "Post",
-            disabled: !prepared(),
-            loading: false,
-            error: props.submitError ?? null,
-            onSubmit: fn(),
-          }}
-        />
+        <CommunityComposerHost open scope={scope} onOpenChange={fn()} />
       </div>
     </main>
   );
+}
+
+/** Chooses the three recordings and writes a long title and long lyrics. */
+async function fill(canvasElement: HTMLElement, recording = mp3("lantern-keeper-final-mix")) {
+  const canvas = within(canvasElement);
+  // The form unlocks once it has looked for a saved song.
+  await canvas.findByRole("button", { name: "Add instrumental" });
+  await userEvent.upload(canvas.getByLabelText("Upload audio"), recording);
+  const title = canvas.getByLabelText(/^Title/);
+  await waitFor(() => expect(title).not.toHaveValue(""));
+  await userEvent.clear(title);
+  await userEvent.click(title);
+  await userEvent.paste(LONG_TITLE);
+  await userEvent.upload(canvas.getByLabelText("Upload instrumental"), mp3("lantern-keeper-instrumental"));
+  await userEvent.upload(canvas.getByLabelText("Upload vocals"), mp3("lantern-keeper-vocals"));
+  await userEvent.click(canvas.getByLabelText(/^Lyrics/));
+  await userEvent.paste(LONG_LYRICS);
+  return canvas;
+}
+
+async function post(canvasElement: HTMLElement) {
+  const canvas = await fill(canvasElement);
+  const button = canvas.getByRole("button", { name: "Post" });
+  await waitFor(() => expect(button).toBeEnabled());
+  await userEvent.click(button);
+  return canvas;
+}
+
+async function picture() {
+  const surface = document.createElement("canvas");
+  surface.width = surface.height = 96;
+  const paint = surface.getContext("2d")!;
+  const shade = paint.createLinearGradient(0, 0, 96, 96);
+  shade.addColorStop(0, "darkslategray");
+  shade.addColorStop(1, "burlywood");
+  paint.fillStyle = shade;
+  paint.fillRect(0, 0, 96, 96);
+  const blob = await new Promise<Blob>((resolve) => surface.toBlob((value) => resolve(value!), "image/png"));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+/** An MP3 whose own tags carry a title and a picture, as a musician's file does. */
+function tagged(name: string, title: string, art: Uint8Array) {
+  const text = (value: string) => Uint8Array.from(value, (letter) => letter.charCodeAt(0));
+  const join = (...parts: Uint8Array[]) => Uint8Array.from(parts.flatMap((part) => [...part]));
+  const frame = (id: string, body: Uint8Array) => {
+    const head = new Uint8Array(10);
+    head.set(text(id));
+    new DataView(head.buffer).setUint32(4, body.length);
+    return join(head, body);
+  };
+  const body = join(
+    frame("TIT2", text("\0" + title)),
+    frame("APIC", join(text("\0image/png\0\u0003\0"), art)),
+  );
+  const size = Uint8Array.from([21, 14, 7, 0], (shift) => (body.length >> shift) & 127);
+  return new File([join(text("ID3"), Uint8Array.from([3, 0, 0]), size, body)], name, { type: "audio/mpeg" });
+}
+
+async function withEmbeddedCover(canvasElement: HTMLElement) {
+  const canvas = await fill(canvasElement, tagged("lantern-keeper.mp3", "Lantern Keeper", await picture()));
+  await canvas.findByRole("button", { name: "Replace cover art" });
+  return canvas;
 }
 
 function UnavailablePreview(props: { failure: ComposerUnavailableState }) {
@@ -158,124 +164,130 @@ function UnavailablePreview(props: { failure: ComposerUnavailableState }) {
   );
 }
 
-export const SongStepEmpty: Story = {
-  render: () => <ComposerPreview initialStep={1} />,
+export const Empty: Story = {
+  render: () => <HostPreview />,
 };
 
-export const SongStepReady: Story = {
-  render: () => <ComposerPreview initialStep={1} prefilled />,
-};
-
-// Paper shows the song's card with its cover; the cover has its own row so the
-// author can add, replace or remove it before Next.
-export const CoverFromAudioFile: Story = {
+export const Filled: Story = {
+  render: () => <HostPreview />,
   play: async ({ canvasElement }) => {
-    await expect(within(canvasElement).getByRole("button", {
-      name: "From the audio file Replace cover art",
-    })).toBeVisible();
+    const canvas = await fill(canvasElement);
+    await expect(canvas.getByLabelText(/^Title/)).toHaveValue(LONG_TITLE);
+    await expect(canvas.getByLabelText(/^Lyrics/)).toHaveValue(LONG_LYRICS);
+    await expect(canvas.getByRole("button", { name: "Post" })).toBeEnabled();
   },
-  render: () => <ComposerPreview initialStep={1} prefilled cover="embedded" />,
+};
+
+// The cover sits beside the title, so the author can add, replace or remove it.
+export const CoverFromAudioFile: Story = {
+  render: () => <HostPreview />,
+  play: async ({ canvasElement }) => {
+    const canvas = await withEmbeddedCover(canvasElement);
+    await expect(canvas.getByRole("button", { name: "Replace cover art" })).toBeVisible();
+  },
 };
 
 export const CoverRemoved: Story = {
-  render: () => <ComposerPreview initialStep={1} prefilled cover="embedded" />,
+  render: () => <HostPreview />,
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(
-      canvas.getByRole("button", { name: "Remove cover art" }),
-    );
-    await expect(
-      await canvas.findByRole("button", { name: "Add cover art" }),
-    ).toBeVisible();
+    const canvas = await withEmbeddedCover(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Remove cover art" }));
+    await expect(await canvas.findByRole("button", { name: "Add cover art" })).toBeVisible();
     await expect(canvasElement.querySelector("[data-cover-preview]")).toBeNull();
   },
 };
 
 export const OwnCover: Story = {
+  render: () => <HostPreview />,
   play: async ({ canvasElement }) => {
-    await expect(within(canvasElement).getByRole("button", {
-      name: `${cover.name} Replace cover art`,
-    })).toBeVisible();
+    const canvas = await fill(canvasElement);
+    await userEvent.upload(
+      canvas.getByLabelText("Upload cover art"),
+      new File([await picture()], "harbor-at-night.png", { type: "image/png" }),
+    );
+    await expect(await canvas.findByRole("button", { name: "Replace cover art" })).toBeVisible();
   },
-  render: () => <ComposerPreview initialStep={1} prefilled cover="upload" />,
 };
 
 export const CoverRefused: Story = {
-  render: () => <ComposerPreview initialStep={1} prefilled />,
+  render: () => <HostPreview />,
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
+    const canvas = await fill(canvasElement);
     await userEvent.upload(
       canvas.getByLabelText("Upload cover art"),
       new File(["GIF89a"], "harbor.png", { type: "image/png" }),
     );
-    await expect(
-      await canvas.findByText("Choose a JPEG, PNG or WebP image."),
-    ).toBeVisible();
-    await expect(
-      canvas.getByRole("button", { name: "Add cover art" }),
-    ).toBeEnabled();
+    await expect(await canvas.findByText("Choose a JPEG, PNG or WebP image.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Add cover art" })).toBeEnabled();
   },
-};
-
-export const ReviewWithCover: Story = {
-  render: () => <ComposerPreview initialStep={2} prefilled cover="upload" />,
 };
 
 export const Uploading: Story = {
-  render: () => (
-    <ComposerPreview
-      initialStep={1}
-      prefilled
-      uploading
-      uploadProgress={{ completedFiles: 1, totalFiles: 3 }}
-    />
-  ),
-};
-
-export const UploadFailed: Story = {
-  render: () => (
-    <ComposerPreview
-      initialStep={1}
-      prefilled
-      submitError="Posting is unavailable right now. Your song is saved. Try again."
-    />
-  ),
-};
-
-// The normal uploaded state: the draft is retained, so Song and Lyrics show
-// without Change, and Post is ready.
-export const Review: Story = {
-  render: () => (
-    <ComposerPreview initialStep={2} prefilled />
-  ),
+  render: () => <HostPreview prepare={(server) => void server.hold("instrumental")} />,
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await expect(
-      await canvas.findByRole("heading", { name: "Review" }),
-    ).toBeVisible();
-    await expect(canvas.getByText("Midnight Waves")).toBeVisible();
-    await expect(canvas.getByText("English")).toBeVisible();
-    await expect(canvas.queryByRole("button", { name: "Change" })).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Post" })).toBeEnabled();
+    const canvas = await post(canvasElement);
+    await expect(await canvas.findByText("1 of 3 files. Keep this page open.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Stop" })).toBeVisible();
   },
 };
 
-export const ReleaseFlowWalkthrough: Story = {
-  render: () => (
-    <ComposerPreview initialStep={1} prefilled autoAdvancePrepare />
-  ),
+let release = () => {};
+export const NotPosted: Story = {
+  render: () => <HostPreview prepare={(server) => { release = server.hold("instrumental"); }} />,
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    // Song goes straight to Review: no release-policy or videos step.
-    await userEvent.click(canvas.getByRole("button", { name: "Next" }));
-    await expect(
-      await canvas.findByRole("heading", { name: "Review" }),
-    ).toBeVisible();
-    await expect(canvas.getByText("English")).toBeVisible();
-    await expect(canvas.queryByText("Release policy")).toBeNull();
-    await expect(canvas.queryByText("Catalog release")).toBeNull();
-    await expect(canvas.queryByText(/derivative|videos/i)).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Change" })).toBeNull();
+    const canvas = await post(canvasElement);
+    await userEvent.click(await canvas.findByRole("button", { name: "Stop" }));
+    release();
+    await expect(await canvas.findByText("Not posted yet.")).toBeVisible();
+    await expect(await canvas.findByRole("button", { name: "Start again" })).toBeEnabled();
+  },
+};
+
+export const UploadFailed: Story = {
+  render: () => <HostPreview prepare={(server) => server.fail("vocals", 503)} />,
+  play: async ({ canvasElement }) => {
+    const canvas = await post(canvasElement);
+    await expect(await canvas.findByText("Couldn’t upload. Your files are saved.")).toBeVisible();
+    await expect(await canvas.findByRole("button", { name: "Try again" })).toBeEnabled();
+  },
+};
+
+export const PublishUnconfirmed: Story = {
+  render: () => <HostPreview prepare={(server) => server.fail("seal", 503)} />,
+  play: async ({ canvasElement }) => {
+    const canvas = await post(canvasElement);
+    await expect(await canvas.findByRole("button", { name: "Check again" })).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Start again" })).toBeNull();
+  },
+};
+
+export const Published: Story = {
+  render: () => <HostPreview prepare={(server) => { server.state.phase = "published"; }} />,
+  play: async ({ canvasElement }) => {
+    const canvas = await post(canvasElement);
+    await expect(await canvas.findByRole("button", { name: "Post another song" })).toBeVisible();
+  },
+};
+
+export const CouldNotProcess: Story = {
+  render: () => <HostPreview prepare={(server) => {
+    server.state.phase = "failed";
+    server.state.errorCode = "recognition_original_unresolved";
+  }} />,
+  play: async ({ canvasElement }) => {
+    const canvas = await post(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "Couldn’t publish this song" })).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Start again" })).toBeVisible();
+  },
+};
+
+// The server pauses and clears the pause itself: still one state, no button.
+export const PausedOnServer: Story = {
+  render: () => <HostPreview prepare={(server) => { server.state.phase = "uncertain"; }} />,
+  play: async ({ canvasElement }) => {
+    const canvas = await post(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "Publishing your song" })).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Check again" })).toBeNull();
   },
 };
 
@@ -285,8 +297,7 @@ export const ProfileRetryableError: Story = {
       failure={{
         tone: "retryable",
         title: "Couldn’t load your profile",
-        description:
-          "Your community profile is temporarily unavailable. Try again.",
+        description: "",
         actionLabel: "Try again",
         onAction: fn(),
       }}
@@ -298,9 +309,9 @@ export const ProfileAuthRequired: Story = {
   render: () => (
     <UnavailablePreview
       failure={{
-        tone: "blocked",
-        title: "Sign in required",
-        description: "Sign in again to open the song composer.",
+        tone: "calm",
+        title: "You were signed out",
+        description: "",
         actionLabel: "Sign in",
         onAction: fn(),
       }}
@@ -314,7 +325,7 @@ export const CommunityUnavailable: Story = {
       failure={{
         tone: "retryable",
         title: "Couldn’t load this community",
-        description: "The community is temporarily unavailable. Please try again.",
+        description: "",
         actionLabel: "Try again",
         onAction: fn(),
       }}

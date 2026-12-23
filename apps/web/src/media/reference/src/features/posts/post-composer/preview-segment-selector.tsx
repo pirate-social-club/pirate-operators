@@ -43,7 +43,7 @@ export function PostComposerExcerptSelector(props: {
           {props.playing ? (
             <IconPause class="size-4" />
           ) : (
-            <IconPlay class="size-4" filled />
+            <IconPlay class="size-4" />
           )}
         </IconButton>
         <Scrubber

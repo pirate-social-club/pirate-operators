@@ -90,7 +90,7 @@ export const Buffering: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const control = canvas.getByRole("button", {
-      name: "Play Catalog preview",
+      name: "Pause Catalog preview",
     });
     await expect(control).toBeEnabled();
     await expect(control).toHaveAttribute("aria-busy", "true");

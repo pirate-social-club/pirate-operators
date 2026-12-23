@@ -247,7 +247,7 @@ test("bad files stay local and a rejected upload keeps the saved profile", async
     page.getByText("Choose a JPEG, PNG or WebP image."),
   ).toBeVisible();
   await input.setInputFiles({ ...file, buffer: file.buffer.subarray(0, 16) });
-  await expect(page.getByText(/couldn’t be read/)).toBeVisible();
+  await expect(page.getByText(/That image didn’t work/)).toBeVisible();
   expect(writes).toHaveLength(0);
   await input.setInputFiles(file);
   await page.getByText(/I agree.*public/i).click();

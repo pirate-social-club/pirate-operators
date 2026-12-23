@@ -87,7 +87,7 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
         code={refusal()?.code}
         error={inField() ? message() : undefined}
         label="Bot token"
-        line="People can study songs in Telegram without a Pirate account. Create a bot in BotFather and paste its token here."
+        line="Create a bot with BotFather and paste its token here."
         link={{ label: "Open BotFather", href: "https://t.me/BotFather" }}
         note={inField() ? undefined : message()}
         onAction={props.onContinue}
@@ -142,7 +142,7 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
       <p class="text-base leading-6 text-muted-foreground">
         {props.deliveryOff
           ? "Local delivery is off. Finish disconnecting to remove the webhook."
-          : "Send /start to the bot in Telegram to try a song without a Pirate account."}
+          : "Send /start to the bot in Telegram to try a song."}
       </p>
       <Show when={props.disconnectError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
       <Show when={!props.disconnectError && props.cleanupPending}>

@@ -550,7 +550,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await using site = await home({ down });
       const feeds = () =>
         site.requests.filter((path) => path === "/api/media/feed").length;
-      const failed = page.getByText("Couldn’t load the feed.");
+      const failed = page.getByText("Couldn’t load the feed");
       await page.goto(site.origin);
       await expect.poll(feeds).toBe(1);
       await expect(failed).toHaveCount(0);
@@ -689,7 +689,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.goto(site.origin);
       const feeds = () =>
         site.requests.filter((path) => path === "/api/media/feed").length;
-      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      await expect(page.getByText("Couldn’t load the feed")).toBeVisible();
       expect(feeds()).toBe(2);
       await page.waitForTimeout(2_500);
       expect(feeds()).toBe(2);
@@ -774,7 +774,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
           .length;
       const again = page.getByRole("button", { name: "Try again" });
       await page.goto(site.origin);
-      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      await expect(page.getByText("Couldn’t load the feed")).toBeVisible();
       down.clear();
       down.add("/api/media/feed?cursor=3");
       await again.click();
@@ -873,18 +873,59 @@ for (const [screen, viewport] of Object.entries(screens)) {
     test("a notice on Home covers the video and moves nothing", async ({
       page,
     }) => {
-      await using site = await home();
-      await page.goto(`${site.origin}/?study=a&study=b`);
+      // Signing in reads the community again, and by then it cannot be read.
+      const down = new Set<string>();
+      const options: Home = { down };
+      await using site = await home(options);
+      const manifest = JSON.parse(
+        await readFile(join(DIST, ".vite/manifest.json"), "utf8"),
+      ) as Record<string, { file: string }>;
+      const wallet = "/" + Object.entries(manifest).find(([name]) =>
+        name.includes("@megaeth-labs/wallet-sdk"))![1].file;
+      await page.route((url) => url.pathname === wallet, (route) =>
+        route.fulfill({
+          contentType: "application/javascript",
+          body: `export const mega = { async initialise(){},
+            async connect(){return {address:"0x${"1".repeat(40)}"}},
+            async signMessage(){return {status:"success",signature:"fixture-sign-in"}} };`,
+        }));
+      await page.route("**/api/auth/challenge", (route) =>
+        route.fulfill({ json: { id: "fixture-challenge", message: "Fixture sign-in" } }));
+      await page.route("**/api/auth/verify", (route) => {
+        options.signedIn = true;
+        down.add("/api/public/community");
+        return route.fulfill({ json: { authenticated: true, csrf: "fixture" } });
+      });
+      await page.goto(site.origin);
       await plays(page, 1).toBe(true);
-      const notice = (await page
-        .getByRole("status")
-        .filter({ hasText: "Browse songs" })
-        .boundingBox())!;
+      const before = (await videos(page).boundingBox())!;
+      await page
+        .getByRole("button", { name: "Sign in", exact: true })
+        .filter({ visible: true })
+        .first()
+        .click();
+      const refresh = page.locator("[data-refresh-notice]");
+      await expect(refresh).toContainText("Couldn’t refresh");
+      const notice = (await refresh.boundingBox())!;
       const feed = (await videos(page).boundingBox())!;
+      expect(feed).toEqual(before);
       expect(feed.y).toBe(0);
       expect(notice.x).toBeGreaterThan(feed.x);
       expect(notice.x + notice.width).toBeLessThan(feed.x + feed.width);
       expect(notice.y).toBeGreaterThanOrEqual(64);
+    });
+
+    test("a broken activity link says so, and Browse songs leads on", async ({
+      page,
+    }) => {
+      await using site = await home();
+      await page.goto(`${site.origin}/?study=a&study=b`);
+      const missing = page.getByRole("heading", { level: 1, name: "This isn’t here" });
+      await expect(missing).toBeVisible();
+      await page.getByRole("button", { name: "Browse songs" }).click();
+      await expect(page).toHaveURL(/#\/songs$/);
+      await expect(missing).toHaveCount(0);
+      await expect(page.getByRole("region", { name: "Your songs" })).toBeVisible();
     });
 
     test("the community has its own page, with its songs", async ({ page }) => {
@@ -1059,7 +1100,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       before = feeds();
       await go(page, "#/");
       await expect.poll(feeds).toBeGreaterThan(before);
-      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      await expect(page.getByText("Couldn’t load the feed")).toBeVisible();
       await expect(page.locator("[data-media-post]")).toHaveCount(0);
       // Nor is there anything left of them the next time.
       await go(page, "#/community");
@@ -1179,7 +1220,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
 
       await page.goto(`${site.origin}/#/publish`);
       await expect(
-        page.getByRole("heading", { name: "Publishing isn’t available" }),
+        page.getByRole("heading", { name: "Not available here" }),
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Post a video", exact: true }),
@@ -1206,7 +1247,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await using site = await home({ down });
       await page.goto(site.origin);
       await expect(
-        page.getByRole("heading", { name: "Couldn’t load this community" }),
+        page.getByRole("heading", { name: "Couldn’t load the feed" }),
       ).toBeVisible();
       down.clear();
       await page.getByRole("button", { name: "Try again" }).click();

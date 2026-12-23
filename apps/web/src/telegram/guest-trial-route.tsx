@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { Button, IconMicrophone } from "../design-system.ts";
+import { Button, IconMicrophone, IconPlay } from "../design-system.ts";
 import { TelegramConnectionResult } from "./account-settings.tsx";
 import {
   TELEGRAM_TRIAL_COMMUNITY_NAME,
@@ -16,6 +16,7 @@ import {
   type TelegramTrialSong,
 } from "./guest-trial-contract.ts";
 import { createTelegramGuestTrialPreviewBoundary } from "./guest-trial-boundary.ts";
+import { readableError } from "../ui/readable-error.ts";
 
 type Language = "en" | "ar";
 
@@ -386,7 +387,7 @@ export function TelegramGuestTrialRoute(props: {
         setWebsite({
           ...current,
           kind: "failed",
-          error: failure instanceof Error ? failure.message : "The connection could not finish.",
+          error: readableError(failure, "That didn’t work. Try again."),
         });
       });
   }
@@ -468,7 +469,7 @@ export function TelegramGuestTrialRoute(props: {
       >
         <div class="flex items-center gap-3">
           <span class="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
-            ▶
+            <IconPlay class="size-5" />
           </span>
           <div class="min-w-0 flex-1">
                             <h3 class="truncate text-base font-semibold text-foreground">{song().title}</h3>
@@ -481,11 +482,11 @@ export function TelegramGuestTrialRoute(props: {
           <AudioControl src={boundary.mediaUrl("song", props2.songId)} label={`Play ${song().title}`} />
         </div>
         <Show when={props2.reward?.kind === "failed"}>
-          <p class="mt-3 text-sm leading-5 text-muted-foreground">Reward information is unavailable.</p>
+          <p class="mt-3 text-sm leading-5 text-muted-foreground">Couldn’t load rewards.</p>
         </Show>
         <Show when={props2.reward?.kind === "testnet-linking-unavailable"}>
           <p class="mt-3 text-sm leading-5 text-muted-foreground">
-            Testnet reward. Requires linked Study. Linking is unavailable in this trial.
+            Test reward. Requires linked Study. Linking is unavailable in this trial.
           </p>
         </Show>
       </article>
@@ -583,8 +584,8 @@ export function TelegramGuestTrialRoute(props: {
     if (event.kind === "mismatch")
       return (
         <section class="w-full max-w-[320px] rounded-2xl bg-card px-4 py-3 shadow-sm">
-          <h3 class="text-sm font-semibold text-destructive-text">Incorrect. Try again.</h3>
-          <p class="mt-1 text-sm text-muted-foreground">You said “{event.transcript}”</p>
+          <span class="sr-only">Incorrect.</span>
+          <p class="text-sm text-muted-foreground">Heard: “{event.transcript}”</p>
         </section>
       );
     if (event.kind === "unintelligible")
@@ -596,7 +597,7 @@ export function TelegramGuestTrialRoute(props: {
     if (event.kind === "grading-failure")
       return (
         <p class="w-full max-w-[320px] rounded-2xl bg-card px-4 py-3 text-sm text-muted-foreground shadow-sm" role="alert">
-          The grading service is unavailable. Try again.
+          That didn’t work. Try again.
         </p>
       );
     if (event.kind === "result") return <ResultBubble {...event} />;
