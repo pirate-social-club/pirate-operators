@@ -66,6 +66,9 @@ jobs:
           wait $tests || { bad=1; echo TESTS FAILED; }
           cat "$RUNNER_TEMP/types.log"; [ -f "$RUNNER_TEMP/tests.log" ] && tail -150 "$RUNNER_TEMP/tests.log"
           exit $bad
+      - name: Pinned Caddy
+        if: ${{ !cancelled() && inputs.root != '' }}
+        run: harness/ci/install-caddy.sh
       - name: Root types and tests
         if: ${{ !cancelled() && inputs.root != '' }}
         run: |
@@ -74,6 +77,7 @@ jobs:
           (cd apps/community-wizard && npm run build > /dev/null)
           sudo apt-get install -y -q ffmpeg > /dev/null
           bad=0
+          TMPDIR=$(mktemp -d); export TMPDIR
           timeout 1500 node --test --test-concurrency=2 $ROOT > "$RUNNER_TEMP/root-tests.log" 2>&1 || { bad=1; echo ROOT TESTS FAILED; }
           tail -150 "$RUNNER_TEMP/root-tests.log"
           wait $types || { bad=1; echo ROOT TYPES FAILED; cat "$RUNNER_TEMP/root-types.log"; }

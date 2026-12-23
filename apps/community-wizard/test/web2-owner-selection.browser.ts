@@ -543,7 +543,7 @@ test("a publishing step that never gets further is asked for six times, then sto
 
     stuck = false;
     await page.getByRole("button", { name: "Try again", exact: true }).click();
-    await expect.poll(async () => (await f.state()).publishing?.live, { timeout: 20_000 }).toBe(true);
+    await expect.poll(async () => (await f.state()).publishing?.attached, { timeout: 20_000 }).toBe(true);
     await expect(heading("Setup stopped")).toHaveCount(0);
     expect(asked).toBeGreaterThan(6);
   } finally {
