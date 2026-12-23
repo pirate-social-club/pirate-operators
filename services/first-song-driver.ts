@@ -2,7 +2,7 @@ import { requireAuthorizedOwner, requireOwnerIdentity, type OwnerAuthorization }
 import type { ReservationCondition } from "../packages/community/budgets.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
-import type { OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
+import { forPlanning, type OwnerVerification } from "../packages/community/owner-authorization-verifier.ts";
 import { catalogOwner } from "../packages/community/owner-policy.ts";
 import { catalogPublication, type CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
@@ -72,6 +72,8 @@ export interface FirstSongDriverPorts {
   /** Controller-signed owner authorization; required under the unregistered owner policy. */
   ownerAuthorization?: unknown;
   ownerVerification?: OwnerVerification;
+  /** After a broadcast of our own nothing read before it is shared any more. */
+  sharedViewEnds?(): void;
   liveTransport?: import("./community-live-transport.ts").LiveMediaTransport;
   catalog?: CatalogPublicationPorts;
   clock?: import("../packages/community/publication.ts").PublicationClock;
@@ -225,7 +227,7 @@ function openingAuthority(ports: FirstSongDriverPorts, opening: DeliveryOpening 
     config,
     async prove(): Promise<IntentAuthority> {
       const attempt = owner ??= requireOwnerIdentity(record, config, grant.ownerWallet,
-        { ...verification, currentConfiguration: async () => config });
+        { ...forPlanning(verification)!, currentConfiguration: async () => config });
       // A failure is reported to whoever asked and never remembered.
       attempt.catch(() => { if (owner === attempt) owner = undefined; });
       return { config, ownerRecord: canonical(record), owner: await attempt };
@@ -284,8 +286,8 @@ export function firstSongDriver(
   function plannedPosting(): PostingPorts {
     const held = opened(), grant = ports.release.ownerGrant;
     if (!held || !grant) return ports.posting;
-    return { ...ports.posting, currentConfiguration: async () => held.config,
-      ownerReservationCondition: async () => ownerSpendingCondition((await ownerForPlanning())!, grant) };
+    // Reserving the fee is no planning: ports.posting proves the owner live for it.
+    return { ...ports.posting, currentConfiguration: async () => held.config };
   }
   async function authorizeOwner() {
     if (!ports.release.ownerGrant) return;
@@ -394,7 +396,7 @@ export function firstSongDriver(
         await requireStems(ports.db, ports.media, input.row.submission_id);
       if(ports.release.ownerGrant) {
         const original=(await opened()?.prove())?.owner ??
-          await requireOwnerIdentity(ports.ownerAuthorization,ports.managed.configuration,ports.release.ownerGrant.ownerWallet,ports.ownerVerification);
+          await requireOwnerIdentity(ports.ownerAuthorization,ports.managed.configuration,ports.release.ownerGrant.ownerWallet,forPlanning(ports.ownerVerification));
         insist(Math.floor(input.createdAt/1000)>=original.validFrom&&Math.floor(input.createdAt/1000)<original.expiresAt,"publication_original_owner_window_changed",403);
       }
       return requestValue(
@@ -492,9 +494,10 @@ export function firstSongDriver(
         };
         if (catalogOwner(ports.managed.configuration.policies.admission)) {
           insist(ports.catalog,"recognition_runtime_unconfigured",503);
-          return executePosting(operation,{...plannedPosting(),beforeBroadcast,catalogBeforeBroadcast:async()=>{await (await catalogStep(operation,job)).bind();}});
+          return executePosting(operation,{...plannedPosting(),beforeBroadcast,catalogBeforeBroadcast:async()=>{await (await catalogStep(operation,job)).bind();}})
+            .finally(()=>ports.sharedViewEnds?.());
         }
-        return executePosting(operation, {...plannedPosting(),beforeBroadcast});
+        return executePosting(operation, {...plannedPosting(),beforeBroadcast}).finally(()=>ports.sharedViewEnds?.());
       }
       return confirmed(
         await releasePin(

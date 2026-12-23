@@ -105,6 +105,7 @@ import { readConfigurationHistory } from "../packages/community/directory-reader
 import { configurationLogPages } from "../packages/community/directory-log-pages.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
+import { safeViews } from "../packages/community/safe-view.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
 import {
   communityPrivatePractice,
@@ -369,6 +370,8 @@ export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?():Promise<CommunityConfig>;
+  /** The same read for a song delivery's planning, at most seconds old. */
+  planningConfiguration?():Promise<CommunityConfig>;
   /** Required server-side connected composition: authenticate explicit action,
    * reconstruct account/wallet/scope/cutoff/nonce, compare predecessor, and
    * retain the same actionId across uncertain retries. Never trust body facts. */
@@ -531,6 +534,8 @@ const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
 const setupConfigurationBytes = memoryIpfsCache({ entries: 4, bytes: 256 * 1024 });
 /** Where this warm process last finished an authenticated Directory read. */
 const directoryCheckpoints = memoryWeb2HistoryCheckpoints();
+/** One safe block for a few seconds, only for readers that ask for it. */
+const sharedViews = safeViews();
 
 const FIRST_SONG_READY_TTL_MS = 60_000;
 const FIRST_SONG_REFRESH_INTERVAL_MS = 30_000;
@@ -937,7 +942,7 @@ function dependencies(
       evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
     };
   }
-  const readHistorySnapshot = async (): Promise<HistoryRead> => {
+  const readHistorySnapshot = async (reader = client): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
       const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
         policy = {
@@ -947,7 +952,7 @@ function dependencies(
       const read = privatePractice
         ? await readAndCacheWeb2Configuration({
             db: env.DB,
-            client,
+            client: reader,
             profile,
             policy,
             transport,
@@ -955,7 +960,7 @@ function dependencies(
             checkpoints: directoryCheckpoints,
             origin: deployment.origin,
           })
-        : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
+        : await readWeb2Community(reader, profile, policy, transport, configurationBytes, directoryCheckpoints);
       insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
       return {
         history: [...read.history],
@@ -983,7 +988,7 @@ function dependencies(
     (await readHistorySnapshot()).history;
   let historySnapshot: Promise<HistoryRead> | undefined;
   const loadHistorySnapshot = () =>
-    (historySnapshot ??= timing.measure("configuration", readHistorySnapshot));
+    (historySnapshot ??= timing.measure("configuration", () => readHistorySnapshot()));
   const configurationHistory = async (): Promise<CommunityConfig[]> =>
     (await loadHistorySnapshot()).history;
   let registrationBlockPromise: Promise<bigint | undefined> | undefined;
@@ -1026,7 +1031,15 @@ function dependencies(
     };
   return {
     deployment,
-    freshConfiguration:async()=> (await readHistory()).at(-1)!,
+    freshConfiguration:async()=> {
+      const config=(await readHistory()).at(-1)!;
+      sharedViews.seen(config.communityId,hashJson(config));
+      return config;
+    },
+    ...(isWeb2Deployment(deployment) ? {
+      planningConfiguration:async()=> (await sharedViews.read(client,{communityId:deployment.directoryProfile.communityId,
+        configuration:hashJson(deployment.directoryProfile),endpoint:deployment.rpcUrl},readHistorySnapshot)).history.at(-1)!,
+    } : {}),
     privateDance: isWeb2Deployment(deployment)
       ? env.DANCE_PRODUCTION_INPUTS
         ? communityPrivateDanceDefaults(env, {
@@ -3786,7 +3799,10 @@ export async function communityQueue(
     try {
       const job = message.body;
       if (web2) {
-        config = await freshAuthority(ports,deployment)();
+        // A song delivery plans on this read. Each of its effects proves
+        // authority live by itself. Private media has no such second proof.
+        config = await (job.kind === "community-media/1" ? freshAuthority(ports,deployment)
+          : ports.planningConfiguration ?? freshAuthority(ports,deployment))();
         insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
           config.app.origin === deployment.origin, "community_configuration_changed", 503);
         publication = undefined;
@@ -3826,7 +3842,8 @@ export async function communityQueue(
       } else {
         publication ??=
           ports.releaseRuntime?.(activeConfig) ??
-          firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment);
+          firstSongRuntime(env, activeConfig, freshAuthority(ports,deployment),deployment,
+            ports.planningConfiguration && { views: sharedViews, currentConfiguration: ports.planningConfiguration });
         const phase = await runCommunityJob(publication, env.JOBS, job.jobId, job.revision,
           web2 ? { configuration: activeConfig } : undefined);
         if (phase === "published") invalidateFirstSongReadiness(env.DB);

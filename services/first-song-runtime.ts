@@ -25,6 +25,7 @@ import { firstSong } from "./first-song-profile.ts";
 import { isWeb2Deployment, communityIpfsTransport, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { configuredSwarmLiveTransport } from "./community-live-swarm.ts";
 
+import type { SafeViews } from "../packages/community/safe-view.ts";
 export interface FirstSongRuntimeEnv {
   DB: D1Database;
   MEDIA: R2Bucket;
@@ -126,6 +127,12 @@ const postingLimits = {
   maximumGasPrice: "30000000",
   maximumTotalFee: "30000000000000",
 };
+/** For a queue delivery only: what its planning steps may rest on for a few
+ * seconds. Without it every proof of the runtime is live. */
+export interface PlanningReads {
+  views: SafeViews;
+  currentConfiguration(): Promise<CommunityConfig>;
+}
 /**
  * Owner-only unregistered publication. Selected by the configuration's
  * admission policy, never by a request. There is no registration operator,
@@ -139,6 +146,7 @@ export function ownerSongRuntime(
   managedReady: (grant: OwnerBudgetGrant) => Promise<boolean> = (grant) =>
     managedOwnerReleaseConfigured(env, grant, deployment),
   deployment: CommunityDeploymentProfile = firstSong,
+  planning?: PlanningReads,
 ): FirstSongDriverPorts {
   insist(
     /^0x[0-9a-fA-F]{64}$/.test(env.COMMUNITY_PUBLISHER_PRIVATE_KEY) &&
@@ -185,6 +193,11 @@ export function ownerSongRuntime(
   // older kind is checked offline, so its callers read the Directory separately.
   const proofReadsDirectory =
     ownerAuthorizationRecord(ownerAuthorization).authorization.schema === "pirate.owner-publishing-authorization/2";
+  const live = isWeb2Deployment(deployment) ? {
+    client: managedChainClient, currentConfiguration,
+    now: () => Math.floor((env.CLOCK_NOW ?? Date.now)() / 1000),
+    maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
+  } : undefined;
   const runtime: FirstSongDriverPorts = {
     db: env.DB,
     media: env.MEDIA,
@@ -213,11 +226,11 @@ export function ownerSongRuntime(
     },
     acrEndpoint: "https://identify-eu-west-1.acrcloud.com/v1/identify",
     ownerAuthorization,
-    ownerVerification: isWeb2Deployment(deployment) ? {
-      client: managedChainClient, currentConfiguration,
-      now: () => Math.floor((env.CLOCK_NOW ?? Date.now)() / 1000),
-      maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
-    } : undefined,
+    ownerVerification: live && planning ? { ...live, planning: { ...live,
+      currentConfiguration: () => planning.currentConfiguration(),
+      view: { views: planning.views, scope: { communityId: configuration.communityId,
+        configuration: hashJson(configuration), endpoint: deployment.rpcUrl } } } } : live,
+    ...(planning ? { sharedViewEnds: () => planning.views.forget(configuration.communityId) } : {}),
     liveTransport: configuredSwarmLiveTransport(env) ?? undefined,
     async checkServices() {
       insist(await managedReady(grant!), "release_service_unavailable", 503);
@@ -272,9 +285,10 @@ export function firstSongRuntime(
   configuration: CommunityConfig,
   currentConfiguration: () => Promise<CommunityConfig>,
   deployment: CommunityDeploymentProfile = firstSong,
+  planning?: PlanningReads,
 ): FirstSongDriverPorts {
   if (ownerOnly(configuration.policies.admission))
-    return ownerSongRuntime(env, configuration, currentConfiguration, undefined, deployment);
+    return ownerSongRuntime(env, configuration, currentConfiguration, undefined, deployment, planning);
   insist(!isWeb2Deployment(deployment) && configuration.schema!=="pirate.community-config/4",
     "historical_registered_release_profile_required", 503);
   insist(

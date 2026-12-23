@@ -1,11 +1,12 @@
 import type { PublicClient } from "viem";
 import { verifyAccountTypedData } from "./account-signature-verifier.ts";
-import { canonical, CommunityError, insist } from "./common.ts";
+import { canonical, CommunityError, hashJson, insist } from "./common.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import {
   ownerAuthorizationTypedData,
   type SignedOwnerAuthorization,
 } from "./owner-authorization-typed-data.ts";
+import type { SharedSafeView } from "./safe-view.ts";
 
 export interface OwnerVerification {
   client: PublicClient;
@@ -14,7 +15,16 @@ export interface OwnerVerification {
   maxSafeBlockAgeSeconds: bigint;
   /** Only the first Wizard attachment can use canonical inclusion. */
   setup?: boolean;
+  /** The same proof for callers that only plan or report. It may rest on a safe
+   * block a few seconds old. Whatever sends, pins, reserves or pays never asks
+   * for it, and without it those callers are live as well. */
+  planning?: OwnerVerification & { view: SharedSafeView };
+  /** Only `planning` carries this. */
+  view?: SharedSafeView;
 }
+/** Named at every place that rests on the shared view, so all can be listed. */
+export const forPlanning = (verification: OwnerVerification | undefined) =>
+  verification?.planning ?? verification;
 /** Trusted caller selects the client and current authority. Provider exceptions
  * remain unavailable. Wrapped/account verification never uses address recovery. */
 export async function verifyOwnerTypedAuthorization(
@@ -23,7 +33,24 @@ export async function verifyOwnerTypedAuthorization(
   verification?: OwnerVerification,
 ) {
   insist(verification, "owner_authorization_verification_unavailable", 503);
-  const v = verification;
+  const { view } = verification;
+  if (!view) return prove(record, config, verification);
+  insist(
+    !verification.setup &&
+      view.scope.communityId === config.communityId &&
+      view.scope.configuration === hashJson(config),
+    "owner_authorization_verification_unavailable",
+    503,
+  );
+  return view.views.read(verification.client, view.scope, (client) =>
+    prove(record, config, { ...verification, client }),
+  );
+}
+async function prove(
+  record: SignedOwnerAuthorization,
+  config: CommunityConfig,
+  v: OwnerVerification,
+) {
   try {
     // Asked together, judged in the order they were asked before.
     const [chain, head] = await Promise.allSettled([
