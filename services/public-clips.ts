@@ -27,6 +27,8 @@ interface Proof extends ProvedClip {
 type Refused = Omit<Proof, "title" | "published">;
 interface Page {
   readonly config: CommunityConfig;
+  /** No clip was left out of its check as young enough. */
+  readonly whole: boolean;
 }
 /** The part of the installed Dance runtime a public clip needs. */
 interface ClipRuntime {
@@ -67,27 +69,25 @@ export async function publicClipFeed(
   limit: number,
 ): Promise<ReusedClips> {
   const { store, db, communityId } = input,
-    key = keys(communityId),
-    rows = await new MediaRepository(db, communityId).feed(limit);
-  // Every listed clip needs an answer for exactly the rows there are now.
-  if (store.peek<Page>(key.page(limit))) {
-    const songs = await localSongs(db, communityId);
-    if (
-      !rows.every(
-        (row) =>
-          same(store.peek<Proof>(key.clip(row.id)), row, songs) ||
-          same(store.peek<Refused>(key.refused(row.id)), row, songs),
-      )
-    )
-      store.drop(key.page(limit));
-  }
+    key = keys(communityId);
+  /** Every listed clip needs an answer for exactly the rows there are now. */
+  const covered = async () => {
+    const rows = await new MediaRepository(db, communityId).feed(limit),
+      songs = await localSongs(db, communityId);
+    return rows.every(
+      (row) =>
+        same(store.peek<Proof>(key.clip(row.id)), row, songs) ||
+        same(store.peek<Refused>(key.refused(row.id)), row, songs),
+    );
+  };
+  if (store.peek<Page>(key.page(limit)) && !(await covered())) store.drop(key.page(limit));
   // What this request proved itself, in case it may not be kept. A clip it left
   // out as young enough is not in here: that one ends with its own 90 s, also
   // when the others took so long that it has run out meanwhile.
   const own = new Map<string, Proof>(),
     prove = (check: PublicCheck) => provePage(input, limit, check, own);
   const page = await (input.renew
-    ? store.renew<Page>(key.page(limit), prove)
+    ? store.renew<Page>(key.page(limit), prove, async (page) => page.whole && (await covered()))
     : store.read<Page>(key.page(limit), prove, input.background)
   ).catch((error: unknown) => {
     throw reported(error);
@@ -171,7 +171,7 @@ async function provePage(
           if (settled) store.put(key.refused(record.id), known, check.startedAt);
         }
       }
-      return { config };
+      return { config, whole: !answers.some((answer) => answer.young) };
     };
   });
 }

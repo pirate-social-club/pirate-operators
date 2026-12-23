@@ -8,6 +8,7 @@ import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   communityFetch,
+  keptPublicAnswers,
   type CommunityDependencies,
   type CommunityEnv,
 } from "../services/community-application.ts";
@@ -478,6 +479,22 @@ test("Linux installed service renders and preserves COMMUNITY_MIRRORS_JSON throu
       env as never,
     );
     assert.equal(sessionRes.headers.get("access-control-allow-origin"), null);
+
+    // The first good answer of the installed entry also asks for the songs,
+    // which this path alone never does. A refused one before it does not.
+    const works: Promise<unknown>[] = [],
+      ctx = { waitUntil: (work: Promise<unknown>) => { works.push(work); } } as unknown as ExecutionContext,
+      songs = async () => {
+        await Promise.all(works);
+        return keptPublicAnswers.peek(`songs:${input.config.communityId}`) !== undefined;
+      };
+    const refused = await linuxApplication.fetch(new Request(origin + "/api/missing"), env as never, ctx);
+    assert.equal(refused.ok, false);
+    assert.equal(await songs(), false);
+    const first = await linuxApplication.fetch(
+      new Request(origin + "/.well-known/pirate-client.json"), env as never, ctx);
+    assert.equal(first.status, 200);
+    assert.equal(await songs(), true);
   } finally {
     hosted.state.readInstallation = undefined;
     await runtime.dispose();
