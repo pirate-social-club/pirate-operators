@@ -170,7 +170,8 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
       if (purchase.display.source === "server") {
         return purchase.display.phase === "expired"
           ? "The quote has expired. Check your purchase before paying again."
-          : "Not found yet. Don’t pay again.";
+          // Without a hash only the wallet can say whether anything was sent.
+          : purchase.tx ? "Not found yet. Don’t pay again." : "Check your wallet. Don’t pay again.";
       }
       if (purchase.display.source === "receipt") {
         if (purchase.display.outcome === "mined")

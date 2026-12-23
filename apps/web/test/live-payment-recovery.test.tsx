@@ -233,7 +233,9 @@ test("reload with a stored purchase hash shows a reverted receipt and never offe
 
   await ui.click("Review wallet order");
   await appears(() => ui.button("Connect wallet"), "connect after stored buy reload");
-  expect(ui.statuses()).toEqual(["This browser already submitted a purchase. Don’t pay again."]);
+  // The service was asked by itself and has not seen it.
+  await appears(() => ui.statuses().includes("Not found yet. Don’t pay again."), "service asked");
+  expect(ui.statuses()).toHaveLength(1);
   expect(ui.text()).not.toContain("Approve the exact amount, then buy storage.");
   expect(ui.text()).not.toContain("Start within about four days.");
   expectNoSpendButtons(ui.button);
