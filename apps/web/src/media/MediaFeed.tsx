@@ -288,6 +288,8 @@ export function MediaFeed(props: {
     ),
     [hasMore, setHasMore] = createSignal(kept?.cursor !== null),
     [reading, setReading] = createSignal<"now" | "stopped" | "failed">("now"),
+    /** What was kept is on show, and reading it again failed. */
+    [stale, setStale] = createSignal(false),
     [active, setActive] = createSignal<string | undefined>(undefined, {
       ownedWrite: true,
     }),
@@ -306,6 +308,7 @@ export function MediaFeed(props: {
   let root: HTMLElement | undefined;
   /** Set while what is on show has not been read again since it was kept. */
   let unread: ReturnType<typeof setTimeout> | undefined;
+  let keptUntil = 0;
   function settled() {
     clearTimeout(unread);
     unread = undefined;
@@ -377,18 +380,22 @@ export function MediaFeed(props: {
   async function renew(msLeft: number) {
     const readGen = generation;
     const asked = props.kept!.reading();
-    const stale = () => gone || readGen !== generation;
+    const over = () => gone || readGen !== generation;
     busy = true;
+    setReading("now");
+    setStale(false);
+    keptUntil = performance.now() + msLeft;
     // However this read goes, nothing outlives the time it was kept for.
     unread = setTimeout(reload, msLeft);
     let page;
     try {
       page = await props.client.feed();
-      if (stale()) return;
+      if (over()) return;
     } catch (error) {
-      if (stale()) return;
+      if (over()) return;
       busy = false;
       if (refused(error)) empty();
+      else setStale(true);
       setReading("failed");
       return;
     }
@@ -412,7 +419,7 @@ export function MediaFeed(props: {
       setPicture(undefined);
       setItems([]);
       await new Promise((done) => setTimeout(done));
-      if (stale()) return;
+      if (over()) return;
       setItems(next);
     } else {
       const above = items()
@@ -443,6 +450,7 @@ export function MediaFeed(props: {
     generation++;
     cursor = undefined;
     busy = false;
+    setStale(false);
     setItems([]);
     setHasMore(true);
     void read(true);
@@ -640,15 +648,24 @@ export function MediaFeed(props: {
           renderPlaceholder={row}
         />
       </Show>
-      <Show when={stuck()}>
-        <div class="pointer-events-none absolute inset-x-0 top-[calc(env(safe-area-inset-top,0px)+4rem)] z-50 flex justify-center">
+      {/* Below the header: further down it would lie under the video's buttons. */}
+      <Show when={stale() ? shown() : stuck()}>
+        <div data-refresh-notice={stale() ? "" : undefined} class="pointer-events-none absolute inset-x-0 top-[calc(env(safe-area-inset-top,0px)+4rem)] z-50 flex justify-center">
           <div class="pointer-events-auto flex items-center gap-3 rounded-full bg-card p-2">
             <Show when={reading() === "failed"}>
               <p class="pl-2 text-sm text-foreground" role="status">
-                Couldn’t load more.
+                {stale() ? "Couldn’t refresh" : "Couldn’t load more."}
               </p>
             </Show>
-            <Button size="sm" variant="secondary" onClick={() => void read()}>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                if (!stale()) return void read();
+                settled();
+                void renew(Math.max(0, keptUntil - performance.now()));
+              }}
+            >
               {reading() === "failed" ? "Try again" : "Load more"}
             </Button>
           </div>

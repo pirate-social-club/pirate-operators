@@ -199,6 +199,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    [publicVideoCount, setPublicVideoCount] = createSignal<number | undefined>(),
+    // Reads that nobody asked for and that failed, one after the other.
+    [feedMisses, setFeedMisses] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
       readonly song: { readonly postId: string; readonly communityId: string };
       readonly danceIntent: "new_choreography";
@@ -1097,6 +1100,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ...(broadcasts ? { livePosts: broadcasts } : {}),
     });
     setFeed(shown);
+    setFeedMisses(0);
     return shown;
   }
   /** Broadcasts alone: a small read that waits for no chain. */
@@ -1598,7 +1602,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         posts.communityId === boot()?.communityId
       )
         showFeed(read, posts);
-    }).catch(() => undefined);
+    }).catch(() => setFeedMisses((count) => count + 1));
   }, 1_000);
   onCleanup(() => clearInterval(feedRefreshTimer));
   const profileIntegration = createCommunityProfileIntegration({
@@ -2602,7 +2606,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             signIn={() => void startFreshSignIn()} leave={() => navigateInApp("/#/community")} />
         </DeferredFeatureBoundary>}
       </Show>
-      <Show when={error() && boot() && !practiceOpen()}>
+      {/* One missed read is made good by the next. A second one is said. */}
+      <Show when={(error() || (feedMisses() > 1 && (["community", "songs"].includes(view()) || (view() === "home" && !videoHome())))) && boot() && !practiceOpen()}>
         <CouldNotRefresh busy={publicRefreshing() || busy()} onRetry={() => void refresh()} />
       </Show>
       <Show when={!walletPage && !practiceOpen() && !paymentPage() && showsPage()}>
@@ -2703,9 +2708,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             refreshKey={videoFeedVersion()}
                             moderation={videoModeration()}
                             onRevoked={onVideoRemoved}
+                            onCount={setPublicVideoCount}
                           />
                         </DeferredFeatureBoundary>
                       ),
+                      publicFeedCount: publicVideoCount(),
                     }
                   : {}),
               }}

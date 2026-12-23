@@ -33,6 +33,8 @@ export function PublicVideoFeedSection(props: {
   readonly refreshKey: number;
   readonly moderation?: VideoModerationSession | null;
   readonly onRevoked?: (id: string) => void;
+  /** How many videos are on show, after every read. */
+  readonly onCount?: (count: number) => void;
   readonly transport?: typeof fetch;
 }) {
   const [items, setItems] = createSignal<MediaFeedItem[]>([]);
@@ -40,6 +42,7 @@ export function PublicVideoFeedSection(props: {
     (props.transport ?? fetch)(input, init);
   let alive = true;
   let loadGeneration = 0;
+  let count = 0;
   let reading: AbortController | undefined;
   onCleanup(() => {
     alive = false;
@@ -65,8 +68,12 @@ export function PublicVideoFeedSection(props: {
       )
         return;
       setItems(page.items);
+      count = page.items.length;
     } catch {
       /* Fail closed when public media feed is unavailable. */
+    } finally {
+      // Videos that cannot be read are left out; what was on show stays.
+      if (alive && gen === loadGeneration) props.onCount?.(count);
     }
   }
   const moderation = createVideoModeration({

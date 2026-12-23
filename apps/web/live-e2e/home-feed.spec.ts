@@ -1139,10 +1139,15 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await go(page, "#/");
       await expect.poll(feeds).toBeGreaterThan(before);
       await plays(page, 1).toBe(true);
+      const stale = page.locator("[data-refresh-notice]");
+      await expect(stale).toContainText("Couldn’t refresh");
+      options.down!.clear();
+      await stale.getByRole("button", { name: "Try again" }).click();
+      await expect(stale).toHaveCount(0);
+      await plays(page, 1).toBe(true);
 
       await go(page, "#/community");
       await expect(videos(page)).toHaveCount(0);
-      options.down!.clear();
       options.refused!.add("/api/media/feed");
       before = feeds();
       await go(page, "#/");
