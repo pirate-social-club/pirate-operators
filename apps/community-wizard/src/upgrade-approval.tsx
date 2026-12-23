@@ -157,7 +157,7 @@ export function UpgradeApprovalPage(props: {
         <Show when={props.view.release}>
           {(release) => (
             <>
-              <p class="text-base leading-6">Compare these with the release page before you approve.</p>
+              <p class="text-base leading-6">Compare these with what you were given for this release before you approve.</p>
               <Rows
                 mono
                 rows={[
