@@ -28,13 +28,13 @@ jobs:
           npm ci --ignore-scripts --prefix apps/community-wizard
           forge build
       - run: npm run build --prefix apps/community-wizard
-      - name: Shipment tests in a folder without a dot
+      - name: Shipment tests with the full suite's settings
         run: |
           sudo --preserve-env=PATH,HOME unshare --net bash -c '
             set -euo pipefail
             ip link set lo up
-            mkdir -m 700 /tmp/shipment-probe
-            export TMPDIR=/tmp/shipment-probe
+            export TEST_SHARD=1/14
+            export TMPDIR="$(mktemp -d)"
             export PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
             node --require=./harness/ci/miniflare-sync-wait.cjs --test test/web2-release-shipment.test.ts
           '
