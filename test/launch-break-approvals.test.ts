@@ -91,7 +91,8 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
       await assert.rejects(run());
       if (scenario === "held") {
         await assert.rejects(run());
-        assert.equal(writes, 1);
+        // Both were sent once at the same time, and neither is sent again.
+        assert.equal(writes, 2);
         assert.equal(pastes, 0);
       }
       return;
@@ -103,7 +104,7 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
     if (old) assert.equal(await readFile(join(dir, "approval-window-initial.json"), "utf8"), old);
     assert.equal(saved.size, 4);
     assert(!saved.has(policy.names[0]!));
-    assert.equal(writes, !access.canCreate ? 0 : scenario === "partial" ? 4 : scenario === "denied" ? 2 : 4);
+    assert.equal(writes, !access.canCreate ? 0 : 4);
     if (scenario === "expired") {
       const first = new Map(saved), last = guards.slice(-2), start = Date.now();
       const end = (name: string) => JSON.parse(saved.get(name)!).validUntilMs;

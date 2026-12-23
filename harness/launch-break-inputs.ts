@@ -130,8 +130,6 @@ export function check(value: unknown): asserts value {
 
 export interface Context {
   look: Look;
-  /** Gives the steps of a second journal the same notices and times. */
-  steps(journal: Step): Step;
   plan: BreakPlan; io: Ports; step: Step; dir: string; path(name: string): string;
   source(key: Source): Promise<Row>; community: string;
   /** Settles when the registration service is closed. Starts the closing once. */

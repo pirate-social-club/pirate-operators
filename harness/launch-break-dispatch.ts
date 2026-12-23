@@ -5,7 +5,7 @@ import { createJSON, hash } from "../deploy/linux/backend-state.ts";
 import { SECRET_ROLES, parseBootstrapPlan } from "./launch-deploy.ts";
 import { check, evidence, fresh, read, remember, type Context } from "./launch-break-inputs.ts";
 import { withBreakJournal } from "./launch-break-journal.ts";
-import { comparisons, assertVacant, resourcesFor, windowOpen } from "./launch-break-rules.ts";
+import { comparisons, assertVacant, sameAccount, resourcesFor, windowOpen } from "./launch-break-rules.ts";
 import { freshLook } from "./launch-break-approvals.ts";
 
 type Row = Record<string, unknown>;
@@ -46,8 +46,7 @@ export async function earlyEvidence(ctx: Context): Promise<Early | null> {
   } catch { return null; }
 }
 
-/** `sending` is called with the commitment just before the deployment starts. */
-export async function dispatch(ctx: Context, records: Records, sending: (commitment: string) => void) {
+export async function dispatch(ctx: Context, records: Records) {
   const { plan: p, path, dir, source, step, io } = ctx;
   const { site: installationId, prefix, accountId, projectId, automationProject, bootstrapTokenId, cloudTokenId } = p;
   const { proof, install, reference, tx, hostTrust } = records;
@@ -121,7 +120,10 @@ export async function dispatch(ctx: Context, records: Records, sending: (commitm
         for (const name of files) await rename(join(stateDir, name), join(attempt, "previous-" + name));
         for (const name of ["capture-time", "config", "inventory", "candidate", "initial", "empty", "bootstrap"])
           if (existing.includes(name + ".json")) await rename(path(name), join(attempt, "previous-" + name + ".json"));
-        const saved = await records.early, early = saved && Date.now() - saved.stamp < EARLY_MS ? saved : null;
+        const saved = await records.early, recent = saved && Date.now() - saved.stamp < EARLY_MS;
+        const early = recent && sameAccount(await read(join(saved.folder, "inventory.json")),
+          await capture(ctx, ["names", "--account", accountId])) ? saved : null;
+        if (recent && !early) io.notice("The Workers of the account changed while the program signed. They are read again.");
         await createJSON(dir, "capture-time", { at: early?.stamp ?? Date.now() });
         await createJSON(dir, "initial", config("0x" + "0".repeat(64)));
         await createJSON(dir, "candidate", custody);
@@ -157,11 +159,14 @@ export async function dispatch(ctx: Context, records: Records, sending: (commitm
         check(await verifyCustody(catalog, cfg) === (await read(catalog)).evidenceDigest);
         const names = await capture(ctx, ["names", "--account", accountId]);
         assertVacant(cloud, object(names.names));
+        if (!sameAccount(await read(inventory), names)) {
+          io.notice("The Workers of the account changed again. Nothing was deployed. Start the same command again: it reads them anew.");
+          check(false);
+        }
         await createJSON(attempt, "comparisons", { rows: log.rows, vacant: true, accountDigest: hashJson(names.names) });
       });
       await run("deploy", "once", async () => {
         io.notice("Deploy once. Running launch-deploy.");
-        sending(commitment);
         const reply = await io.command("launch-deploy", ["--plan", file, "--approval", approval, "--commitment", commitment]);
         check(reply.action === "deploy" && reply.commitment === commitment && reply.planDigest === planDigest &&
           reply.approval === approval);

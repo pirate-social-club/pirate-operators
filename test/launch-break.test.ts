@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createJSON, hash } from "../deploy/linux/backend-state.ts";
+import { hash } from "../deploy/linux/backend-state.ts";
 import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import type { Ports } from "../harness/launch-break-inputs.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
@@ -33,11 +33,9 @@ import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
 // recorded or before the seal is saved, where it must be repeated, or after it,
 // where it must never be. The empty catalog and the Workers are read while the
 // program signs: that must not hold up the signing, a refused read must be made
-// again, and one that has become old must not be used. The approvals for sealing
-// are written while the deployment runs: the deployment must not wait for them; if
-// they fail, the deployment must still be recorded and never repeated; if the
-// deployment fails, the program must end although nobody saved them; and a
-// deployment refused before it was sent must leave none behind. The next start may come a day later, when the approvals
+// again, and one that has become old must not be used, nor one from before a Worker was
+// added or deployed again. If that happens later still, nothing is deployed before
+// the next start. The next start may come a day later, when the approvals
 // have ended. The killed command may have left the signing key in memory.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
@@ -49,8 +47,7 @@ const forbidden: Record<string, string> = {
   "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign",
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
-  "evidence-beside", "evidence-refused", "evidence-old",
-  "approvals-beside", "approvals-refused", "approvals-unsent", "paste-lost",
+  "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
   "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
@@ -145,8 +142,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let restore: (() => Promise<string>) | undefined;
   let deployed!: () => void;
   const deployment = new Promise<void>(resolve => { deployed = resolve; });
-  let signed!: () => void, approved!: () => void, captures = 0, refusals = 0, sends = 0;
-  const signatures = new Promise<void>(resolve => { signed = resolve; }), approvals = new Promise<void>(resolve => { approved = resolve; });
+  let signed!: () => void, captures = 0, looks = 0;
+  const signatures = new Promise<void>(resolve => { signed = resolve; });
   const notices: string[] = [];
   let armed = scenario === "setup-open", late = ["setup-late", "setup-offline", "setup-cut"].includes(scenario), asked = 0;
   // The registration of the fixture service, and what the server knows of it.
@@ -164,7 +161,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const interruptions = new Set<string>();
   const ports: Ports = {
     wait: async ms => {
-      if (!timedOut) return new Promise(done => setImmediate(done));
+      if (!timedOut) return;
       t.mock.timers.tick(ms);
       // Files are still written at real speed.
       await new Promise(done => setTimeout(done, 1));
@@ -194,10 +191,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     },
     paste(_, values, digest) {
       assert(scenario.startsWith("paste-"));
-      // Nobody is there to save them.
-      if (scenario === "paste-lost" && sends === 1 && !refusals) return;
       assert.equal(digest, hash(JSON.stringify(values)));
-      assert.equal(activated, pastes++ === (scenario === "paste-lost" || tomorrow ? 2 : 1));
+      assert.equal(activated, pastes++ === (tomorrow ? 2 : 1));
       for (const [key, value] of Object.entries(values)) {
         assert(!grants.has(key) || tomorrow && pastes === 2);
         grants.set(key, value);
@@ -236,13 +231,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         // The value is saved, only the answer is lost.
         throw Error("lost");
       },
-      has: async at => {
-        if (scenario === "approvals-refused" && sends && !refusals++) throw Error("refused");
-        return grants.has(at.secretName);
-      },
+      has: async at => grants.has(at.secretName),
       read: async at => ({ value: grants.get(at.secretName)!, version: versions.get(at.secretName) ?? 1 }),
       create: async (at, value) => { if (/ATTACH|HEALTH/.test(at.secretName)) assert(activated);
-        assert(!grants.has(at.secretName)); grants.set(at.secretName, value); if (/SEAL/.test(at.secretName)) approved(); },
+        assert(!grants.has(at.secretName)); grants.set(at.secretName, value); },
     }),
     host: async (_, action, data) => {
       if (action === "registration" && losses-- > 0) return { connectionLost: true };
@@ -392,12 +384,21 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         return { action, commitment, planDigest: intent.planDigest };
       }
       if (name === "launch-evidence-capture") {
-        if (action === "names") return { ok: true, names: { workers: scenario === "occupied" ? [prefix] : [], queues: [], databases: [], buckets: [] } };
+        // One other Worker. It is new, or deployed again, from the first or the second look at the account on.
+        const added = scenario === "evidence-added" && (action === "names" || captures > 0);
+        const again = scenario === "evidence-redeployed" && (action === "names" || captures > 0) || scenario === "account-changed" && looks > 0;
+        const workers = [{ name: "other", deployed_on: again ? "later" : "before" }, ...(added ? [{ name: "added", deployed_on: "later" }] : []),
+          ...(scenario === "occupied" ? [{ name: prefix, deployed_on: null }] : [])];
+        if (action === "names") {
+          looks++;
+          return { ok: true, names: { workers: workers.map(row => row.name), queues: ["jobs"], databases: [], buckets: [] }, deployed: workers };
+        }
         if (action === "inventory" && ++captures === 1) {
           if (scenario === "evidence-beside") await signatures;
           if (scenario === "evidence-refused") throw Error("refused");
         }
-        await save(get("output"), { reads: [{ capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0) }], writer: prefix + "-recognition", otherCatalogs: [] });
+        await save(get("output"), { reads: ["/workers/workers?page=1", "/queues?page=1"].map((path, i) => ({ url: "https://api.example/accounts/a" + path,
+          capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0), response: { result: i ? [{ queue_name: "jobs" }] : workers } })), writer: prefix + "-recognition", otherCatalogs: [] });
         return { ok: true, phase: "before_deploy" };
       }
       if (name === "launch-journal-values")
@@ -407,14 +408,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       deployed();
       const cfg = await read((await read(get("plan"))).config);
       const planDigest = hashJson(cloud), approval = get("approval");
-      if (++sends === 1 && scenario === "approvals-unsent") throw Error("refused");
-      // Whole at once, as launch-deploy.ts writes it: another part of the program waits for this file.
-      await createJSON(cfg.stateDir, "bootstrap-dispatch", { commitment, approval, planDigest });
-      if (scenario === "approvals-beside") await approvals;
+      await save(join(cfg.stateDir, "bootstrap-dispatch.json"), { commitment, approval, planDigest });
       await save(join(cfg.stateDir, "deployment-verified.json"), { profileHash: id, planDigest,
         publishingWorker: { name: prefix, bindings: scenario === "extraBinding" ? [...deployedBindings.publishing, "OTHER"] : deployedBindings.publishing, bundleSha256: scenario === "bundle" ? wrong : id },
         recognitionWorker: { name: prefix + "-recognition", bindings: scenario === "extraRuntimeBinding" ? [...deployedBindings.recognition, "ALCHEMY_UNKNOWN"].sort() : deployedBindings.recognition, bundleSha256: id } });
-      if (lost || scenario === "paste-lost") throw Error("lost");
+      if (lost) throw Error("lost");
       return { action: "deploy", commitment, approval, planDigest };
     },
   };
@@ -437,6 +435,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await assert.rejects(run());
     assert(!events.includes(forbidden[scenario]!));
     if (scenario === "activation") assert.equal(grants.size, 2);
+    // A deployment that the comparison rejects has no approval that a command would accept.
+    if (["extraBinding", "extraRuntimeBinding", "bundle"].includes(scenario)) assert(events.includes("deploy") && grants.size === 0);
     if (scenario.startsWith("close-refused")) {
       assert.equal(events.includes("deploy"), scenario === "close-refused-late");
       assert(notices.some(line => line.includes("COULD NOT BE CLOSED")));
@@ -529,18 +529,14 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await assert.rejects(run());
     assert(!events.includes("stage"));
   }
-  if (scenario === "approvals-refused" || scenario === "approvals-unsent") {
+  if (scenario === "account-changed") {
     await assert.rejects(run());
-    assert.equal(grants.size, 0);
-    assert.equal(await lstat(join(fixed.stateDir, "deployment-verified.json")).then(() => true, () => false), scenario === "approvals-refused");
-  }
-  if (scenario === "paste-lost") {
-    await assert.rejects(run());
-    assert.equal(grants.size, 0);
-    refusals++;
+    assert(!events.includes("deploy") && grants.size === 0);
   }
   if (lost) {
     await assert.rejects(run());
+    // Nothing may be prepared or sealed before the deployment is read back and compared.
+    assert.equal(grants.size, 0);
     // Closing runs beside the deployment and may finish on either side of it.
     assert.equal(events.filter(x => x !== "closed").at(-1), "deploy");
   }
@@ -554,13 +550,12 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   await run();
   assert.deepEqual(events, before);
   assert.equal(exports, scenario === "close-slow" ? 1 : 2);
-  if (scenario === "normal" || scenario.startsWith("evidence-")) assert.equal(captures, /refused|old/.test(scenario) ? 2 : 1);
-  assert.equal(sends, scenario === "approvals-unsent" ? 2 : 1);
-  assert.equal(pastes, scenario === "paste-lost" ? 3 : scenario === "paste-next-day" ? 2 : scenario === "paste-tomorrow" ? 3 : 0);
+  if (scenario === "normal" || scenario.startsWith("evidence-")) assert.equal(captures, /refused|old|added|redeployed/.test(scenario) ? 2 : 1);
+  assert.equal(pastes, scenario === "paste-next-day" ? 2 : scenario === "paste-tomorrow" ? 3 : 0);
   // A finished seal asks for no new approval. An unfinished one gets both.
   for (const part of ["INIT", "SEAL"]) assert.equal(versions.get("MANAGED_ACCESS_APPROVAL_" + part) ?? 1,
     ["seal-tomorrow", "paste-tomorrow"].includes(scenario) ? 2 : 1);
-  assert.equal(grants.size, lost || scenario === "paste-lost" ? 5 : 4);
+  assert.equal(grants.size, lost ? 5 : 4);
   assert(events.indexOf("closed") < events.indexOf("stage"));
   assert.equal(events.filter(x => x === "seal").length, resealed ? 2 : 1);
   assert.equal(events.filter(x => x === "closed").length,
@@ -570,6 +565,6 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
-    ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(scenario === "approvals-unsent" ? ["deploy"] : []), ...(lost || scenario === "paste-lost" ? ["recover"] : []),
+    ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
       ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
 });

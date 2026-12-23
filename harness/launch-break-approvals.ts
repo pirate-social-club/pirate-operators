@@ -61,9 +61,9 @@ export const recognizeDenial = (send: PostOnce): PostOnce => async (...args) => 
   if (response.status === 403) throw new Denied();
   return response;
 };
-export type Group = "recover" | "initial" | "finish";
+type Group = "recover" | "initial" | "finish";
 type Request = {
-  dir: string; step: Step; group: Group; access: Look;
+  dir: string; step: Step; group: Group; recovered?: boolean; access: Look;
   target: { accountId: string; prefix: string; profileHash: string; packageDir: string; bindingDigest: string };
   projectId: string; cloudTokenId: string; commitment: string;
   store(): Promise<RoleStore & { replace(at: RoleLocation, value: string): Promise<void> }>; wait(ms: number): Promise<void>;
@@ -80,8 +80,7 @@ export async function ensureApprovals(req: Request) {
   const start = "approval-window-" + group, file = join(dir, start + ".json");
   await step(start, "repeat", async () => {
     const session = await store();
-    // The initial approvals come first. The others find those two already saved.
-    const absent = group === "finish" ? keys : group === "recover" ? [0, 3, 4] : [0, 1, 2, 3, 4];
+    const absent = group === "finish" ? keys : req.recovered ? [1, 2, 3, 4] : [0, 1, 2, 3, 4];
     for (const i of absent) check(!await session.has(at(i)));
     if (!(await readdir(dir)).includes(start + ".json")) await createJSON(dir, start, { stamp: Date.now() });
   }, evidence(file), async () => freshLook(access));
@@ -108,50 +107,50 @@ export async function ensureApprovals(req: Request) {
   type Saved = Awaited<ReturnType<RoleStore["read"]>>;
   /** Only a new window changes a value, so before one the version is the first. */
   const ours = (i: number, row: Saved) => check(known(i).includes(row.value) && (row.version === 1 || stamps.length > 1));
-  let manual = false;
+  const outcome = (i: number) => join(dir, "approval-" + operations[i] + ".json");
+  const exists = (name: string) => lstat(name).catch(e => { if (e.code !== "ENOENT") throw e; return null; });
+  async function write(i: number, session: Awaited<ReturnType<Request["store"]>>) {
+    if (await exists(outcome(i))) return check(recorded(i, (await read(outcome(i))).valueHash));
+    const sent = "sent-approval-" + operations[i], refused = "denied-" + operations[i];
+    let manual = false;
+    if (await exists(join(dir, refused + ".json"))) {
+      check(recorded(i, (await read(join(dir, refused + ".json"))).valueHash) && !await session.has(at(i)));
+      manual = true;
+    } else if (await exists(join(dir, sent + ".json"))) {
+      // A lost POST or a change held for approval never authorizes a paste.
+      ours(i, await session.read(at(i)));
+    } else {
+      check(!await session.has(at(i)));
+      freshLook(access);
+      if (access.canCreate) {
+        await createJSON(dir, sent, { valueHash: hash(value(i)) });
+        try { await session.create(at(i), value(i)); }
+        catch (error) {
+          if (!(error instanceof Denied)) throw error;
+          await createJSON(dir, refused, { valueHash: hash(value(i)) });
+          check(!await session.has(at(i)));
+          manual = true;
+        }
+        if (!manual) ours(i, await session.read(at(i)));
+      } else manual = true;
+    }
+    await remember(dir, "approval-" + operations[i], { manual, valueHash: hash(value(i)) });
+  }
+  await step("approval-write-" + group, "recover", async () => {
+    const session = await store();
+    await guard();
+    // Both at the same time. Neither is left running when the other one fails.
+    for (const result of await Promise.allSettled(keys.map(i => write(i, session))))
+      if (result.status === "rejected") throw result.reason;
+  }, evidence(...keys.map(outcome)), async () => {
+    await guard();
+    freshLook(access);
+  });
   const pending: number[] = [];
   for (const i of keys) {
-    const key = "approval-" + operations[i], outcome = join(dir, key + ".json");
-    await step(key, "recover", async () => {
-      const session = await store();
-      const sent = "sent-approval-" + operations[i];
-      const exists = (name: string) => lstat(name).catch(e => { if (e.code !== "ENOENT") throw e; return null; });
-      if (await exists(outcome)) {
-        check(recorded(i, (await read(outcome)).valueHash));
-        return;
-      }
-      const refused = "denied-" + operations[i];
-      if (await exists(join(dir, refused + ".json"))) {
-        check(recorded(i, (await read(join(dir, refused + ".json"))).valueHash) && !await session.has(at(i)));
-        manual = true;
-      } else if (await exists(join(dir, sent + ".json"))) {
-        // A lost POST or a change held for approval never authorizes a paste.
-        ours(i, await session.read(at(i)));
-      } else {
-        check(!await session.has(at(i)));
-        freshLook(access);
-        if (!manual && access.canCreate) {
-          await guard();
-          await createJSON(dir, sent, { valueHash: hash(value(i)) });
-          try { await session.create(at(i), value(i)); }
-          catch (error) {
-            if (!(error instanceof Denied)) throw error;
-            await createJSON(dir, refused, { valueHash: hash(value(i)) });
-            check(!await session.has(at(i)));
-            manual = true;
-          }
-          if (!manual) ours(i, await session.read(at(i)));
-        } else manual = true;
-      }
-      await remember(dir, key, { manual, valueHash: hash(value(i)) });
-    }, evidence(outcome), async () => {
-      await guard();
-      freshLook(access);
-    });
-    const result = await read(outcome);
+    const result = await read(outcome(i));
     check(recorded(i, result.valueHash));
-    manual = result.manual === true;
-    if (manual) pending.push(i);
+    if (result.manual === true) pending.push(i);
   }
   /** Waits until every approval of the group is saved with the current window. */
   async function settle() {

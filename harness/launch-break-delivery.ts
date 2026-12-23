@@ -1,49 +1,13 @@
-import { lstat, mkdir } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { bytes32, exact, hashJson, object } from "../packages/community/common.ts";
-import { createJSON, hash } from "../deploy/linux/backend-state.ts";
+import { createJSON } from "../deploy/linux/backend-state.ts";
 import { check, evidence, read, remember, type Context } from "./launch-break-inputs.ts";
-import { ensureApprovals, type Group } from "./launch-break-approvals.ts";
-import { withBreakJournal } from "./launch-break-journal.ts";
+import { ensureApprovals } from "./launch-break-approvals.ts";
 import { bindings, comparisons, windowOpen } from "./launch-break-rules.ts";
 import { dispatch, type Records } from "./launch-break-dispatch.ts";
 
-const exists = (file: string) => lstat(file).then(() => true, e => { if (e.code !== "ENOENT") throw e; return false; });
-
 export async function deliver(ctx: Context, records: Records) {
-  let stopped = false, early: ReturnType<typeof ensureApprovals> | undefined;
-  try { await handOver(ctx, records, (sent, approve) => {
-    if (early) return early;
-    const own = join(ctx.dir, "approvals-initial"), wait = async (ms: number) => {
-      check(!stopped);
-      await ctx.io.wait(ms);
-      check(!stopped);
-    };
-    early = (async () => {
-      // A deployment that is refused before it is sent gets another commitment
-      // the next time. From the moment this file exists, it keeps this one.
-      while (!await exists(sent.file)) await wait(500);
-      check((await read(sent.file)).commitment === sent.commitment);
-      await mkdir(own, { mode: 0o700, recursive: true });
-      let guard: Awaited<ReturnType<typeof ensureApprovals>>;
-      // The order of the steps in one journal is fixed, so these have their own.
-      await withBreakJournal(own, hash(sent.commitment), async journal => { guard = await approve("initial", own, ctx.steps(journal), wait); });
-      return guard!;
-    })();
-    // The step "approvals" reports a failure, after the deployment is recorded.
-    early.catch(() => {});
-    return early;
-  }); } finally {
-    stopped = true;
-    await early?.catch(() => {});
-  }
-}
-
-type Approve = (group: Group, at?: string, steps?: Context["step"], wait?: Context["io"]["wait"]) => ReturnType<typeof ensureApprovals>;
-/** Starts the approvals for preparing and sealing once, beside the deployment. */
-type Beside = (sent: { file: string; commitment: string }, approve: Approve) => ReturnType<typeof ensureApprovals>;
-
-async function handOver(ctx: Context, records: Records, beside: Beside) {
   const { plan: p, path, dir, source, step, io } = ctx;
   const { site: installationId, prefix, accountId, projectId, automationProject, cloudTokenId } = p;
   const { proof, install, reference, tx } = records;
@@ -51,17 +15,15 @@ async function handOver(ctx: Context, records: Records, beside: Beside) {
 
   const { profileHash, bundles } = await read(path("profile"));
   const inputsTrust = await source("inputsTrust"), cfg = path("config");
+  const { commitment, planDigest, recovering } = await dispatch(ctx, records);
   const packageDir = join(dir, "package", "deployment");
   const target = { accountId, prefix, profileHash: bytes32(profileHash), packageDir, bindingDigest: proof.binding };
-  const approvals = (commitment: string): Approve => (group, at = dir, steps = step, wait = ms => io.wait(ms)) => ensureApprovals({
-    dir: at, step: steps, group, access: ctx.look,
+  const approvals = (group: "initial" | "recover" | "finish") => ensureApprovals({
+    dir, step, group, recovered: recovering && group === "initial", access: ctx.look,
     target, projectId: automationProject, cloudTokenId, commitment,
-    store: () => io.approvals(p), wait,
+    store: () => io.approvals(p), wait: ms => io.wait(ms),
     paste: (values, digest) => io.paste(p, values, digest),
   });
-  const initial = (commitment: string) => beside({ file: state("bootstrap-dispatch"), commitment }, approvals(commitment));
-  const { commitment, planDigest, recovering } = await dispatch(ctx, records, initial);
-  const early = initial(commitment), approve = approvals(commitment);
   const machine = async (operation: string) => {
     const result = await io.command("launch-managed-login", ["--installation", installationId, operation,
       "--login-project", projectId, "--config", cfg, "--commitment", commitment, "--project", automationProject,
@@ -76,8 +38,7 @@ async function handOver(ctx: Context, records: Records, beside: Beside) {
   };
 
   if (recovering) {
-    await early;
-    const guard = await approve("recover");
+    const guard = await approvals("recover");
     await step("recover", "repeat", async () => machine("recover"), evidence(path("recover-1")), () => guard("recover"));
   }
   await step("deployment", "repeat", async () => {
@@ -92,8 +53,8 @@ async function handOver(ctx: Context, records: Records, beside: Beside) {
     await remember(dir, "deployed-comparisons", { rows: audit.rows });
   }, evidence(state("deployment-verified"), path("deployed-comparisons")));
   io.notice("Deployment verified. See Deploy once and revoke the creation token.");
-  await step("approvals", "repeat", async () => { await early; }, evidence(join(dir, "approvals-initial", "break.jsonl")));
-  const guard = await early;
+  const guard = await approvals("initial");
+  const exists = (file: string) => lstat(file).then(() => true, e => { if (e.code !== "ENOENT") throw e; return false; });
   const sealedAlready = () => exists(state("sealed"));
   await step("seal", "recover", async () => {
     windowOpen(await source("terms"));
@@ -173,7 +134,7 @@ async function handOver(ctx: Context, records: Records, beside: Beside) {
     }
   }, evidence(state(active), state(active + "-applied")));
 
-  const finish = await approve("finish");
+  const finish = await approvals("finish");
   await step("attach", "repeat", async () => machine("attach"), evidence(path("attach-1")), () => finish("attach"));
   await step("health", "repeat", async () => machine("health"), evidence(path("health-1")), () => finish("health"));
   io.notice("Publishing health confirmed. Revoke the creation token. Continue at " +
