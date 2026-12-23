@@ -652,7 +652,7 @@ describe("what the form says and offers", () => {
     server.state.phase = "uncertain";
     server.state.errorCode = "publication_upload_unclear";
     await page.tap("Post");
-    await until(() => page.text().includes("Still checking your upload."), "the check");
+    await until(() => page.text().includes("Still checking your song."), "the check");
     expect(page.text()).toContain("You can leave this page.");
     expect(page.host.querySelector('[role="progressbar"]')).not.toBeNull();
     expect(page.button("Start again")).toBeUndefined();
