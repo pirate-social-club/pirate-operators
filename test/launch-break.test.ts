@@ -38,7 +38,8 @@ import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
 // added or deployed again. If that happens later still, nothing is deployed before
 // the next start. The next start may come a day later, when the approvals
 // have ended. The deployment may stop after its claim and before its intent, with
-// or without files that a power cut leaves: nothing was deployed, and it begins again.
+// or without files that a power cut leaves, or after its intent and before it creates
+// anything: nothing was deployed, and it begins again.
 // It may also outlive the program and deploy later: then it only recovers. The killed command may have left the signing key in memory.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
@@ -51,7 +52,7 @@ const forbidden: Record<string, string> = {
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
-  "deploy-unbegun", "deploy-killed", "deploy-running", "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
+  "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-running", "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal",
@@ -432,6 +433,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         if (scenario === "deploy-unbegun") await save(join(stateDir, "bootstrap-outcome.json"), {});
         if (scenario === "deploy-killed") for (const name of [".unfinished-bootstrap-outcome.json.1", "deploy-intent.json.1.2.tmp"])
           await writeFile(join(stateDir, name), "{", { mode: 0o600 });
+        if (scenario === "deploy-planless") await save(join(stateDir, "deploy-intent.json"), { phase: "dispatching", marksCreation: true });
         if (scenario !== "deploy-running") throw Error("stopped");
       } else await save(join(cfg.stateDir, "deploy-intent.json"), {});
       await save(join(cfg.stateDir, "deployment-verified.json"), { profileHash: id, planDigest,
@@ -566,7 +568,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     // Closing runs beside the deployment and may finish on either side of it.
     assert.equal(events.filter(x => x !== "closed").at(-1), "deploy");
   }
-  const again = scenario === "deploy-unbegun" || scenario === "deploy-killed", running = scenario === "deploy-running";
+  const again = ["deploy-unbegun", "deploy-killed", "deploy-planless"].includes(scenario), running = scenario === "deploy-running";
   if (again) {
     await assert.rejects(run());
     assert.equal(grants.size, 0);
@@ -580,7 +582,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await new Promise(done => holder.stdout.once("data", done));
     await assert.rejects(run(), /managed_deploy_locked/);
     assert.equal(events.filter(x => x === "deploy").length, 1);
-    await save(join(stateDir, "deploy-intent.json"), {});
+    await save(join(stateDir, "deploy-intent.json"), { phase: "dispatching", marksCreation: true });
+    await save(join(stateDir, "creation-began.json"), {});
     await save(verified, receipt);
     holder.stdin.end("\n");
     await new Promise(done => holder.once("exit", done));
