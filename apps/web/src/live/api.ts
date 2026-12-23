@@ -154,6 +154,8 @@ const messages: Record<string, string> = {
   reward_payout_account_busy:
     "The payout account has an unresolved payment. Check that payment first.",
   reward_payment_old_wallet_check: OLD_PAYMENT_MESSAGE,
+  reward_payment_other_account:
+    "This prize was paid from your other account. Wait a minute, then check the payment.",
   reward_pay_once_not_deployed: PAY_ONCE_MISSING_MESSAGE,
   reward_reserve_not_funded:
     "The verified payout reserve does not cover this payment yet.",

@@ -181,7 +181,9 @@ export class RewardPaymentLifecycle {
     if (!proof) return this.store.paymentView(input);
     insist(
       proof.chainId === 6343 &&
-        proof.account === input.sender &&
+        (proof.account === input.sender ||
+          (proof.paid !== null &&
+            proof.account === this.store.profile.operatorWallet)) &&
         proof.nonce === input.guard_nonce &&
         proof.contract === PAY_ONCE.address &&
         rewardAmount(proof.blockNumber) >= rewardAmount(input.minimum_block),
@@ -206,7 +208,7 @@ export class RewardPaymentLifecycle {
         409,
       );
     const recipientTransfers = proof.transfers.filter(
-      (e) => e.sender === input.sender && e.recipient === input.recipient,
+      (e) => e.sender === proof.account && e.recipient === input.recipient,
     );
     const transfer = recipientTransfers[0];
     // The event says whether it paid. A missing transfer is never a cancellation.
@@ -286,7 +288,10 @@ export class RewardPaymentLifecycle {
             ).toString(),
             (
               rewardAmount(inventory.paid_atomic) +
-              (paid ? rewardAmount(row.amount_atomic) : 0n)
+              // Another account's payment took nothing out of the reserve.
+              (paid && proof.account === input.sender
+                ? rewardAmount(row.amount_atomic)
+                : 0n)
             ).toString(),
             this.store.program,
           ),
