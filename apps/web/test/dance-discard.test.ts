@@ -9,6 +9,11 @@
 //  6. It takes the camera or the take of a dance open in another tab.
 //  7. The unsent recording stays on the phone.
 //  8. It only half works: the other song is still blocked, or this one is.
+//  9. A submission arrives in the middle and its video is erased all the same.
+// 10. The page is left near the end, and every later try fails.
+// 11. A question about an old review (who may see it, or take it back) that was
+//     refused or not answered blocks every song.
+// 12. A reservation is refused for a reason other than time or a closed offer.
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { MediaStatus } from "../../../packages/community-media/contracts.ts";
@@ -24,7 +29,7 @@ function setup() {
   const x = simulatedTerminalJourney(),
     saved = simulatedRecordingStorage(),
     held = new Set<string>(),
-    server = { state: "uploading" as MediaStatus["state"] | "gone", withdrawn: 0, answers: true, loseAnswer: false };
+    server = { state: "uploading" as MediaStatus["state"] | "gone", withdrawn: 0, submitted: false, answers: true, loseAnswer: false };
   const portsAt = (at: typeof scope) => {
     const ports = x.select(at);
     return {
@@ -34,6 +39,7 @@ function setup() {
         withdraw: async (_capture: unknown, id: string): Promise<MediaStatus> => {
           if (!server.answers) throw new TypeError("Failed to fetch");
           if (server.state === "gone") throw new MediaHttpError(404, "media_not_found");
+          if (server.submitted) throw new MediaHttpError(409, "media_submitted");
           server.state = "withdrawn";
           server.withdrawn++;
           if (server.loseAnswer) {
@@ -64,7 +70,7 @@ function setup() {
     await x.prepareTake();
     x.cB.expiresAtMs = x.cA.expiresAtMs + 60_000;
   };
-  return { x, saved, held, server, recorder, start, entry, uploaded };
+  return { x, saved, held, server, portsAt, recorder, start, entry, uploaded };
 }
 
 for (const state of ["uploading", "failed", "ready", "expired", "gone"] as const)
@@ -132,18 +138,132 @@ for (const arrived of [true, false])
     assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
   });
 
-test("a dance that arrives while it is being withdrawn is called sent", async () => {
+test("a dance that arrives before its video is withdrawn is called sent, and keeps its video", async () => {
   const t = setup();
   await t.uploaded();
   const recorder = t.recorder(t.x.scopeB);
-  const status = t.server;
-  Object.defineProperty(status, "state", {
-    get: () => "ready",
-    set: () => { t.x.reviews.set(t.x.cA.captureId, reviewFixture(t.x.cA)); },
+  t.server.state = "ready";
+  Object.defineProperty(t.server, "submitted", {
+    get: () => {
+      t.x.reviews.set(t.x.cA.captureId, reviewFixture(t.x.cA));
+      return true;
+    },
   });
   assert.equal(await recorder.discard(signal()), "sent");
+  assert.equal(t.server.withdrawn, 0);
+  assert.equal(t.server.state, "ready");
   assert.equal((await t.entry()).capture?.captureId, t.x.cA.captureId);
+  assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
 });
+
+for (const submitted of [false, true])
+  test(`a discard cut off after the archive can be done again, ${submitted ? "with" : "without"} an unanswered submission`, async () => {
+    const t = setup();
+    await t.uploaded();
+    t.server.state = "ready";
+    if (submitted) {
+      t.x.transport.mode = "lost_before_acceptance";
+      await assert.rejects(t.x.submit(t.x.select(scope)));
+    }
+    for (let cut = 0; cut < 2; cut++) {
+      const ports = t.portsAt(t.x.scopeB);
+      const half = createDancePreparationController({
+        ...ports,
+        client: { ...ports.client, resetDefiniteCapture: async () => { throw Error("left"); } },
+      });
+      await assert.rejects(half.discard(signal()), /left/);
+    }
+    assert.equal(t.x.f.journey.archives.size, 1);
+    assert.equal(await t.recorder(t.x.scopeB).discard(signal()), "discarded");
+    assert.equal((await t.entry()).capture, null);
+    assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
+  });
+
+const refusedCommand = () => Response.json({ error: "publication_choice_closed" }, { status: 409 });
+for (const answer of ["refused", "none"] as const) {
+  test(`who may see an earlier dance, ${answer === "refused" ? "refused" : "not answered"}, blocks no other song`, async () => {
+    const t = setup();
+    t.x.cB.expiresAtMs = t.x.cA.expiresAtMs;
+    t.x.transport.reviewCommand = answer === "refused" ? refusedCommand : null;
+    const { client } = t.x.select(scope);
+    await assert.rejects(client.updateVisibility!("earlier", 1, true));
+    assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
+  });
+  test(`an earlier withdrawal that was ${answer === "refused" ? "refused blocks nothing" : "not answered is asked again by discarding"}`, async () => {
+    const t = setup();
+    t.x.cB.expiresAtMs = t.x.cA.expiresAtMs;
+    t.x.transport.reviewCommand = answer === "refused" ? refusedCommand : null;
+    const { client } = t.x.select(scope);
+    await assert.rejects(client.withdraw("earlier", 1));
+    if (answer === "none") {
+      await assert.rejects(t.start(t.x.scopeB), /other_original_pending/);
+      // Still no answer: it stays, because the dance may still be out there.
+      await assert.rejects(t.recorder(t.x.scopeB).discard(signal()));
+      await assert.rejects(t.start(t.x.scopeB), /other_original_pending/);
+      t.x.transport.reviewCommand = (commandId) => Response.json({
+        version: "pirate.dance/1", commandId, reviewId: "earlier", revision: 2, state: "withdrawn", intentId: null,
+      });
+      assert.equal(await t.recorder(t.x.scopeB).discard(signal()), "discarded");
+    }
+    assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
+  });
+}
+
+test("a choice of who may see a dance still succeeds when another song started before its answer", async () => {
+  const t = setup();
+  t.x.cB.expiresAtMs = t.x.cA.expiresAtMs;
+  let answer!: () => void, asked!: () => void;
+  const waiting = new Promise<void>((resolve) => { asked = resolve; });
+  t.x.transport.reviewCommand = (commandId) => new Promise<Response>((resolve) => {
+    answer = () => resolve(Response.json({
+      version: "pirate.dance/1", commandId, reviewId: "earlier", revision: 2, state: "awaiting_review", intentId: null,
+    }));
+    asked();
+  });
+  const choice = t.x.select(scope).client.updateVisibility!("earlier", 1, true);
+  await waiting;
+  assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
+  answer();
+  assert.equal((await choice).revision, 2);
+});
+
+test("an earlier withdrawal that is refused when it is asked again leaves that dance sent", async () => {
+  const t = setup();
+  t.x.cB.expiresAtMs = t.x.cA.expiresAtMs;
+  await assert.rejects(t.x.select(scope).client.withdraw("earlier", 1));
+  t.x.transport.reviewCommand = refusedCommand;
+  assert.equal(await t.recorder(t.x.scopeB).discard(signal()), "sent");
+  assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
+});
+
+for (const [status, error, closes] of [
+  [409, "dance_preparation_target_changed", true],
+  [409, "dance_captured_inputs_changed", true],
+  [409, "dance_song_off", true],
+  [404, "public_song_not_found", true],
+  [409, "dance_private_session_changed", false],
+  [403, "dance_private_account_changed", false],
+  [429, "too_many_requests", false],
+  [503, "dance_clock_unavailable", false],
+] as const)
+  test(`a reservation without an answer that is then refused with ${error} ${closes ? "is closed" : "stays"}`, async () => {
+    const t = setup();
+    t.x.cB.expiresAtMs = t.x.cA.expiresAtMs;
+    t.x.transport.captureMode = "lost_before_acceptance";
+    await assert.rejects(t.start(scope));
+    t.x.transport.captureMode = "accepted";
+    t.x.transport.captureRefusal = { status, error };
+    const discard = t.recorder(t.x.scopeB).discard(signal());
+    if (!closes) {
+      await assert.rejects(discard);
+      assert.equal((await t.entry()).captureUnknown, true);
+      return;
+    }
+    assert.equal(await discard, "discarded");
+    assert.equal((await t.entry()).captureUnknown, false);
+    t.x.transport.captureRefusal = null;
+    assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
+  });
 
 for (const answer of ["accepted", "offer_closed", "lost_before_acceptance"] as const)
   test(`a camera whose reservation was not answered: ${answer}`, async () => {

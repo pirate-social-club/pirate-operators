@@ -85,6 +85,8 @@ export interface DanceClient {
   retained?(): Promise<DanceJournalEntry | null>;
   observe?(reviewId: string, signal?: AbortSignal): Promise<AnyDanceReview>;
   acknowledgeRecovery(commandId?: string): Promise<void>;
+  /** Lets go of a command without an answer that need not be asked again. */
+  putAside?(commandId: string): Promise<void>;
   resetDefiniteCapture(captureId?: string, settled?: true): Promise<void>;
   dispose(): void;
 }
@@ -118,6 +120,20 @@ export function isDefiniteCaptureRefusal(
     !error.unknown &&
     ((error.status === 410 && error.code === "dance_capture_expired") ||
       (error.status === 409 && error.code === "dance_offer_closed"))
+  );
+}
+/** The server answered no, for a reason that is not about who asks. Nothing of
+ * this command happened there. */
+export function isDefiniteRefusal(error: unknown): error is DanceClientError {
+  return (
+    error instanceof DanceClientError &&
+    !error.unknown &&
+    error.status !== undefined &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    ![401, 403, 408, 425, 429].includes(error.status) &&
+    error.code !== "dance_request_failed" &&
+    !/account|session/.test(error.code)
   );
 }
 export function privateAccessLost(e: unknown) {
@@ -325,6 +341,12 @@ export function createDanceClient(options: {
             ? { status: 409, code: "dance_offer_closed" }
             : { status: 410, code: "dance_capture_expired" },
         );
+      // The review page reads the review again, and no other song waits for it.
+      else if (
+        /^reviews\/[^/]+\/(visibility|withdraw)$/.test(e.path) &&
+        isDefiniteRefusal(error)
+      )
+        await journal.putAside?.(scope, e.commandId);
       throw error;
     }
     if (e.path === "captures" && captureProfile) {
@@ -597,6 +619,11 @@ export function createDanceClient(options: {
     acknowledgeRecovery: async (commandId) => {
       current();
       await journal.acknowledge(scope, commandId);
+    },
+    putAside: async (commandId) => {
+      current();
+      await journal.putAside?.(scope, commandId);
+      current();
     },
     resetDefiniteCapture: async (captureId, settled) => {
       current();

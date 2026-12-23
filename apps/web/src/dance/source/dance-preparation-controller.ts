@@ -7,6 +7,7 @@ import type { AnyDanceReview, DanceCapture } from "../capture.ts";
 import {
   DanceClientError,
   isDefiniteCaptureRefusal,
+  isDefiniteRefusal,
   privateAccessLost,
 } from "../client.ts";
 import {
@@ -30,6 +31,7 @@ import {
   acceptedCaptureMatches,
   assertCaptureCommand,
   commandReviewId,
+  isVisibilityCommand,
   requireCommandPorts,
   DanceOriginalHeldError,
   reconcileCaptureExpiry,
@@ -133,8 +135,14 @@ export function createDancePreparationController(
   async function retained(guard: () => void) {
     if (!options.client.retained || !options.client.observe)
       throw Error("dance_source_client_port_unavailable");
-    const value = await options.client.retained();
+    let value = await options.client.retained();
     guard();
+    if (value && isVisibilityCommand(value) && options.client.putAside) {
+      await options.client.putAside(value.commandId);
+      guard();
+      value = await options.client.retained();
+      guard();
+    }
     if (
       value &&
       (value.scope.accountId !== options.scope.accountId ||
@@ -646,7 +654,8 @@ export function createDancePreparationController(
           await client.dispatchPrepared(held, signal);
         } catch (error) {
           guard();
-          if (!isDefiniteCaptureRefusal(error)) throw error;
+          // Nothing was recorded for it yet, so any clear no closes it.
+          if (!isDefiniteRefusal(error)) throw error;
           refused = held;
         }
         guard();
@@ -668,9 +677,26 @@ export function createDancePreparationController(
             },
           );
         }
+        await options.client.putAside?.(refused.commandId);
         await options.client.acknowledgeRecovery(refused.commandId);
         guard();
         return "discarded";
+      }
+      if (open && held.subject.startsWith("withdraw:")) {
+        // Asked for already and not answered: the same request again says how
+        // it ended. A clear no lets go of it, and the dance stays sent.
+        let ended: "discarded" | "sent" = "discarded";
+        try {
+          await options.client.recover(signal);
+        } catch (error) {
+          guard();
+          if (!isDefiniteRefusal(error)) throw error;
+          ended = "sent";
+        }
+        guard();
+        await options.client.resetDefiniteCapture(commandReviewId(held)!, true);
+        guard();
+        return ended;
       }
       const wanted = open && held.path !== "captures" ? commandReviewId(held) : null;
       const accepted = await client.acceptedCapture();
@@ -726,23 +752,33 @@ export function createDancePreparationController(
                 throw Error("dance_preparation_resolution_unproven");
             } catch (error) {
               guard();
+              const code = error instanceof MediaHttpError ? error.code : null;
+              // A submission arrived in the meantime, so the server keeps it.
+              if (code === "media_submitted") {
+                sent = await submitted();
+                if (!sent) throw error;
+              }
               // The server no longer keeps it.
-              if (!(error instanceof MediaHttpError && error.code === "media_not_found"))
-                throw error;
+              else if (code !== "media_not_found") throw error;
             }
           }
-          // A submission that was still on its way can have arrived before the
-          // video was withdrawn. After that the server refuses it.
           if (!sent) sent = await submitted();
           if (!sent) await claim?.forget();
           guard();
           if (here && !sent) {
-            await handle.save({
-              capture: old,
-              captureUnknown: false,
-              submission: "none",
-            });
-            guard();
+            // Nothing to save when an earlier try came as far as the archive.
+            if (
+              !entry.capture ||
+              entry.captureUnknown ||
+              entry.submission !== "none"
+            ) {
+              await handle.save({
+                capture: old,
+                captureUnknown: false,
+                submission: "none",
+              });
+              guard();
+            }
             await handle.archive();
             guard();
           } else if (here && entry.submission === "unknown") {

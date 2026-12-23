@@ -68,6 +68,10 @@ export function simulatedTerminalJourney() {
       | "accepted"
       | "lost_before_acceptance"
       | "offer_closed",
+    /** Answers the next reservations with this refusal. */
+    captureRefusal: null as null | { status: number; error: string },
+    /** Answers a command about a review: its visibility or its withdrawal. */
+    reviewCommand: null as null | ((commandId: string) => Response | Promise<Response>),
     outcomeBoundary: (() => {}) as () => void,
     /** What the server says about a dance that it does not have. */
     missing: "dance_not_found",
@@ -89,7 +93,15 @@ export function simulatedTerminalJourney() {
             : Response.json({ error: transport.missing }, { status: 404 });
         }
         const body = JSON.parse(String(init.body));
+        if (/\/(visibility|withdraw)$/.test(path)) {
+          if (!transport.reviewCommand) throw TypeError("SIMULATED no answer");
+          return transport.reviewCommand(body.commandId);
+        }
         if (path.endsWith("captures")) {
+          if (transport.captureRefusal) {
+            const { status, error } = transport.captureRefusal;
+            return Response.json({ error }, { status });
+          }
           if (transport.captureMode === "lost_before_acceptance")
             throw TypeError("SIMULATED capture transport before acceptance");
           if (transport.captureMode === "offer_closed") {
