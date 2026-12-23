@@ -24,6 +24,14 @@ base, way, given = Path(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4])
 class Machine(m.Host):
     setup, keys, library, runtime = base / "s", base / "k", base / "lib", base / "run"
     docker, docker_data, containerd_data = str(base / "no-docker"), str(base / "docker"), str(base / "containerd")
+    mountinfo = base / "mountinfo"
+    def run(self, argv, **options):
+        assert not self.setup.exists()
+        assert argv[0] == "/usr/bin/systemctl" and argv[2:] == ["fstrim.timer"]
+        if way == "unknown": raise OSError()
+        if argv[1] == "is-enabled": return (1, "disabled") if way == "off" else (0, "enabled")
+        assert argv[1] == "is-active"
+        return 0, "active"
     def check(self): pass
     def own(self, path): pass
     def identity(self): return {}
@@ -72,6 +80,30 @@ async function host(t: TestContext) {
 }
 const passed = { error: "reached_first_change" };
 const remedy = "Free or add space on each filesystem listed, then run the same command again. This run started no step.";
+
+test("setup warns once before changes for discard on site and Docker filesystems only", async t => {
+  for (const way of ["on", "off", "unknown", "clean"]) {
+    const { base, start } = await host(t);
+    const options = way === "clean" ? "nodiscard" : "discard";
+    await writeFile(join(base, "mountinfo"), [
+      "1 0 0:1 / / rw - ext4 /dev/root rw,nodiscard",
+      `2 1 0:2 / /site rw - ext4 /dev/site rw,${options},errors=remount-ro`,
+      `3 1 0:3 / /images rw - xfs /dev/images rw,${options}`,
+      "4 1 0:4 / /other rw - ext4 /dev/other rw,discard",
+    ].join("\n"));
+    const space = Object.fromEntries(Object.entries({ s: 1, k: 1, lib: 1, release: 2, state: 2, docker: 3, containerd: 3 })
+      .map(([name, device]) => [name, [device, 100 * GIB]]));
+    const result = await start(way, space);
+    assert.deepEqual(result.error, passed);
+    const warnings = result.rows.filter(row => row.warning);
+    assert.equal(warnings.length, way === "clean" ? 0 : 1);
+    if (way === "clean") continue;
+    assert.match(warnings[0].warning, /discard/);
+    assert.deepEqual(warnings[0].mounts, ["/site", "/images"]);
+    assert.equal(warnings[0].fstrimTimer, way === "unknown" ? "unknown" : way === "off" ? "disabled, active" : "enabled, active");
+    assert.equal(warnings[0].remedy, "Remove only discard from the options for the listed mounts in /etc/fstab, then reboot during maintenance.");
+  }
+});
 
 // Ways this check can fail:
 // 1. It runs after something has changed, or not at all when setup continues.

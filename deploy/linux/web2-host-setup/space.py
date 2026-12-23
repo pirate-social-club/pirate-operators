@@ -80,6 +80,14 @@ class SpaceSteps(Record):
                 if device not in charged:
                     row["required"] += size
                 charged.add(device)
+        mounts = self.h.discard_mounts(found)
+        if mounts:
+            print(json.dumps({
+                "warning": "With discard, deleting files can stall database writes and take the site offline.",
+                "mounts": mounts,
+                "fstrimTimer": self.h.trim_timer(),
+                "remedy": "Remove only discard from the options for the listed mounts in /etc/fstab, then reboot during maintenance.",
+            }), flush=True)
         short = []
         for row in found.values():
             text = f"{', '.join(row['folders'])}: {words(row['free'])} free, {words(row['required'])} required"

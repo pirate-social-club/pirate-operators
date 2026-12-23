@@ -456,6 +456,25 @@ sudo rm /etc/sysctl.d/60-pirate-hns-ports.conf
 sudo sysctl -w "net.ipv4.ip_unprivileged_port_start=$(cat "$HOME/port-floor-before")"
 ```
 
+### Check for discard before setup
+
+Run `findmnt -no TARGET,OPTIONS --target PATH` for Docker's data directory
+(normally `/var/lib/docker`), the containerd store if used, the site release
+and its data directory. Use the nearest existing parent for a new directory.
+Check `systemctl is-enabled fstrim.timer` and `systemctl is-active fstrim.timer`.
+
+Setup checks the filesystems in its space report. If it finds the mount option
+`discard`, it lists the affected mounts and the timer status and continues.
+On a slow virtual disk, deleting files can stall database writes and take the
+site offline. Setup leaves mount options and the timer alone.
+
+Remove only discard from the options for the listed mounts in /etc/fstab, then reboot during maintenance.
+
+If another tool manages a mount, check its configuration with the server owner.
+Repeat the checks after reboot. Weekly `fstrim` sends the same requests in a
+batch, so check the schedule with `systemctl list-timers --all fstrim.timer`
+and plan for a quiet time. An unknown status means setup could not verify it.
+
 ### Run setup for the first time
 
 Every site needs this step, with or without a Handshake name. The administrator runs it in the home folder, where `choices.json` is.
