@@ -925,11 +925,6 @@ function SponsoredSendSheet(
                         <Match when={true}>
                           <Show when={result().tone !== "recoverable"}>
                             <Button
-                              variant={
-                                result().tone === "waiting"
-                                  ? "outline"
-                                  : "default"
-                              }
                               disabled={busy()}
                               onClick={() => void refreshStatus()}
                             >

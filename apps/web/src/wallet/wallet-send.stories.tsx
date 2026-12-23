@@ -149,7 +149,9 @@ export const Review: Story = {
     const sheet = within(await openSendDialog(canvasElement));
     await expect(await sheet.findByText("Balance 12.4 test USDm")).toBeVisible();
     await userEvent.type(sheet.getByLabelText("To"), walletSendStoryAddresses.recipient);
-    await userEvent.type(sheet.getByLabelText("Amount"), "5");
+    const amount = sheet.getByLabelText("Amount");
+    await userEvent.clear(amount);
+    await userEvent.type(amount, "5");
     await userEvent.click(sheet.getByRole("button", { name: "Next" }));
     await expect(
       await sheet.findByRole("button", { name: "Send 5 test USDm" }),
