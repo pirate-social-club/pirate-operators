@@ -619,10 +619,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         error instanceof Error && error.message === "web2_owner_review_changed" ? error : undefined);
       if (!done) {
         if (changed) throw changed;
-        let current = await api.state();
-        while (current.view.busy && !current.view.publishing?.authorized) {
-          await new Promise((resolve) => setTimeout(resolve, 1_000));
-          current = await api.state();
+        let current: Web2Snapshot | undefined;
+        for (let lost = 0; !current || (current.view.busy && !current.view.publishing?.authorized); ) {
+          if (current || lost) await new Promise((resolve) => setTimeout(resolve, 1_000));
+          try {
+            current = await api.state();
+            lost = 0;
+          } catch (error) {
+            // One dropped read says nothing about the preparation.
+            if (isWeb2SessionEnded(error) || ++lost === 5) throw error;
+          }
         }
         if (current.view.publishing?.authorized) return current;
       }

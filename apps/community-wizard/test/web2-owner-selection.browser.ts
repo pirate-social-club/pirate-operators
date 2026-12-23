@@ -418,7 +418,7 @@ for (const change of ["delivered again", "prepared differently", "blocked window
   });
 }
 
-for (const outcome of ["preparation fails", "preparation is saved", "another tab stops", "another tab finishes"] as const) {
+for (const outcome of ["preparation fails", "preparation is saved", "reply is lost", "another tab stops", "another tab finishes"] as const) {
   test(`closing the wallet window on Approval 3 never strands the page (${outcome})`, async ({ page, context }) => {
     test.setTimeout(180_000);
     const previous = process.cwd();
@@ -442,8 +442,9 @@ for (const outcome of ["preparation fails", "preparation is saved", "another tab
         if (new URL(request.url()).pathname.endsWith("/publishing-prepare")) prepares.push(request.method());
       });
       // The server answers "busy" for as long as somebody's preparation runs.
-      let running = elsewhere;
+      let running = elsewhere, dropped = 0;
       await page.route("**/api/web2/state", async (route) => {
+        if (dropped-- > 0) return route.abort();
         const response = await route.fetch();
         const body = await response.json();
         if (running) body.view.busy = true;
@@ -454,6 +455,14 @@ for (const outcome of ["preparation fails", "preparation is saved", "another tab
         running = true;
         sent.resolve();
         await release.promise;
+        if (outcome === "reply is lost") {
+          // Saved, but the page never hears it, and the next read fails too.
+          await route.fetch();
+          dropped = 1;
+          await route.abort();
+          setTimeout(() => { running = false; }, 1_500);
+          return;
+        }
         running = false;
         if (outcome === "preparation fails") return route.fulfill({ status: 503, json: { error: "managed_inputs_unavailable" } });
         await route.fulfill({ response: await route.fetch() });
@@ -467,6 +476,11 @@ for (const outcome of ["preparation fails", "preparation is saved", "another tab
       // The page notices a closed window within 100 ms.
       await page.waitForTimeout(500);
       await expect(page.getByRole("heading", { name: "Installing your community" })).toHaveCount(0);
+      // Another press waits for the first one.
+      await page.evaluate(() => {
+        for (const button of document.querySelectorAll("button")) if (button.textContent?.includes("Approve")) button.click();
+      });
+      expect(context.pages()).toHaveLength(elsewhere ? 2 : 1);
       if (outcome === "another tab finishes") {
         const authorized = other!.waitForResponse("**/api/web2/publishing-authorize");
         await approve(other!).click();
@@ -482,6 +496,13 @@ for (const outcome of ["preparation fails", "preparation is saved", "another tab
         await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible({ timeout: 15_000 });
         await expect(approve(page)).toBeEnabled();
         expect(signed).toEqual([]);
+      }
+      if (outcome === "reply is lost") {
+        // What was saved is used, not prepared again.
+        const authorized = page.waitForResponse("**/api/web2/publishing-authorize");
+        await approve(page).click();
+        expect((await authorized).status()).toBe(200);
+        expect(signed).toHaveLength(1);
       }
       expect(prepares).toHaveLength(elsewhere ? 0 : 1);
     } finally {
