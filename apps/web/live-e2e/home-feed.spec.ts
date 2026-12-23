@@ -605,18 +605,59 @@ for (const [screen, viewport] of Object.entries(screens)) {
     test("a notice on Home covers the video and moves nothing", async ({
       page,
     }) => {
-      await using site = await home();
-      await page.goto(`${site.origin}/?study=a&study=b`);
+      // Signing in reads the community again, and by then it cannot be read.
+      const down = new Set<string>();
+      const options: Home = { down };
+      await using site = await home(options);
+      const manifest = JSON.parse(
+        await readFile(join(DIST, ".vite/manifest.json"), "utf8"),
+      ) as Record<string, { file: string }>;
+      const wallet = "/" + Object.entries(manifest).find(([name]) =>
+        name.includes("@megaeth-labs/wallet-sdk"))![1].file;
+      await page.route((url) => url.pathname === wallet, (route) =>
+        route.fulfill({
+          contentType: "application/javascript",
+          body: `export const mega = { async initialise(){},
+            async connect(){return {address:"0x${"1".repeat(40)}"}},
+            async signMessage(){return {status:"success",signature:"fixture-sign-in"}} };`,
+        }));
+      await page.route("**/api/auth/challenge", (route) =>
+        route.fulfill({ json: { id: "fixture-challenge", message: "Fixture sign-in" } }));
+      await page.route("**/api/auth/verify", (route) => {
+        options.signedIn = true;
+        down.add("/api/public/community");
+        return route.fulfill({ json: { authenticated: true, csrf: "fixture" } });
+      });
+      await page.goto(site.origin);
       await plays(page, 1).toBe(true);
-      const notice = (await page
-        .getByRole("status")
-        .filter({ hasText: "Browse songs" })
-        .boundingBox())!;
+      const before = (await videos(page).boundingBox())!;
+      await page
+        .getByRole("button", { name: "Sign in", exact: true })
+        .filter({ visible: true })
+        .first()
+        .click();
+      const refresh = page.locator("[data-refresh-notice]");
+      await expect(refresh).toContainText("Couldn’t refresh");
+      const notice = (await refresh.boundingBox())!;
       const feed = (await videos(page).boundingBox())!;
+      expect(feed).toEqual(before);
       expect(feed.y).toBe(0);
       expect(notice.x).toBeGreaterThan(feed.x);
       expect(notice.x + notice.width).toBeLessThan(feed.x + feed.width);
       expect(notice.y).toBeGreaterThanOrEqual(64);
+    });
+
+    test("a broken activity link says so, and Browse songs leads on", async ({
+      page,
+    }) => {
+      await using site = await home();
+      await page.goto(`${site.origin}/?study=a&study=b`);
+      const missing = page.getByRole("heading", { level: 1, name: "This isn’t here" });
+      await expect(missing).toBeVisible();
+      await page.getByRole("button", { name: "Browse songs" }).click();
+      await expect(page).toHaveURL(/#\/songs$/);
+      await expect(missing).toHaveCount(0);
+      await expect(page.getByRole("region", { name: "Your songs" })).toBeVisible();
     });
 
     test("the community has its own page, with its songs", async ({ page }) => {
