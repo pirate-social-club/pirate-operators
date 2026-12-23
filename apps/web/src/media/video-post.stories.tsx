@@ -574,7 +574,10 @@ export const LastVideoUnreadable: Story = {
     await expect(removed).not.toHaveBeenCalled();
     await userEvent.click(await button(canvasElement, "Start over"));
     await userEvent.click(await page.findByRole("button", { name: "Delete video" }));
-    await waitFor(() => expect(title(canvasElement)).toBe("Song"));
+    await waitFor(() =>
+      expect(canvasElement.querySelector("[data-song-choice-screen]")).not.toHaveAttribute("aria-hidden"),
+    );
+    await expect(title(canvasElement)).toBe("Song");
     await expect(removed).toHaveBeenCalledTimes(1);
   },
 };
