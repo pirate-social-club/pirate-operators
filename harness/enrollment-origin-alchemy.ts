@@ -116,15 +116,15 @@ async function environment(change: Change) {
 export async function changeRegistrar(change: Change) {
   const { directory, target, armed, before, pkg } = change;
   const expected = { stack: target.prefix, stage: "managed" };
+  const modules = await realpath(join(directory, "node_modules"));
+  const load = (name: string) => import(pathToFileURL(join(modules, name)).href);
+  const env = await environment(change);
   // Only a removal of the key may go on from a change that broke off. Alchemy
   // deletes a secret only if it recorded the upload, and that record can be
   // missing. So the first change puts a worthless value in place of the key.
   // That one is recorded, and the next change removes it like any other key.
   const interrupted = before.interrupted === "broken", bound = armed || interrupted;
   insist(!before.interrupted || !armed, "enrollment_change_interrupted");
-  const modules = await realpath(join(directory, "node_modules"));
-  const load = (name: string) => import(pathToFileURL(join(modules, name)).href);
-  const env = await environment(change);
   if (interrupted) {
     env[registrarBinding] = "removed";
     env[untilBinding] = EMPTIED;
