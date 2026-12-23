@@ -1,3 +1,5 @@
+import { withoutVisitor } from "./public-result-store.ts";
+
 /** Runs the scheduler's work with the public answers kept ready beside it. The
  * next tick starts only after this one has ended, on the same one-minute grid,
  * so work that takes longer would leave them to run out. */
@@ -39,7 +41,7 @@ export async function warmPublicResults(
     paths.map(async (path) => {
       const work: Promise<unknown>[] = [];
       try {
-        const answer = await ask(path, (refresh) => work.push(refresh));
+        const answer = await ask(path, withoutVisitor((refresh) => { work.push(refresh); }));
         good ||= answer.ok;
         await answer.body?.cancel();
       } catch {
