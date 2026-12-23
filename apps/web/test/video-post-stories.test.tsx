@@ -192,7 +192,8 @@ function twoTabs() {
     if (path.includes("/capability"))
       return Response.json({ version: "pirate.community-media/1", publicPosting: { allowed: true, reason: "fixture" }, privateReview: { allowed: false, reason: "fixture" } });
     let id = path.split("/")[3]!;
-    if (init?.method === "POST") {
+    if (path.endsWith("/retry")) states.set(id, "queued");
+    else if (init?.method === "POST") {
       const { requestId } = JSON.parse(String(init.body)) as { requestId: string };
       id = `media-${requestId}`;
       if (!states.has(id)) host.reserved.push(id);
@@ -202,9 +203,12 @@ function twoTabs() {
       host.received.push((init.body as File).name);
       states.set(id, "queued");
     }
-    return Response.json({ id, state: states.get(id), purpose: "public-feed", canRetry: false, expiresAt: 4_102_444_800_000 });
+    const failed = states.get(id) === "failed";
+    return Response.json({ id, state: states.get(id), purpose: "public-feed", canRetry: failed, ...(failed ? { error: "media_render_timeout" } : {}), expiresAt: 4_102_444_800_000 });
   };
-  const open = async (fileName: string) => {
+  /** The host fails what it was working on. */
+  const fail = () => { for (const id of states.keys()) states.set(id, "failed"); };
+  const mount = () => {
     const left = vi.fn();
     const root = document.createElement("div");
     document.body.append(root);
@@ -255,12 +259,16 @@ function twoTabs() {
       }, { timeout: 5_000 });
       await userEvent.click(found);
     };
+    return { root, left, press };
+  };
+  const open = async (fileName: string) => {
+    const { root, left, press } = mount();
     await press("Next");
     await vi.waitFor(() => expect(root.textContent).toContain("Choose a video"), { timeout: 5_000 });
     await userEvent.upload(root.querySelector<HTMLInputElement>('input[type="file"]')!, new File([fileName], fileName, { type: "video/mp4" }));
     return { root, left, post: () => press("Post") };
   };
-  return { host, open, saved: () => saved?.file.name };
+  return { host, fail, mount, open, saved: () => saved?.file.name };
 }
 
 test("a video chosen in one tab is the one sent after another tab has posted", async () => {
@@ -300,4 +308,45 @@ test("another tab's unfinished video stays, and the one chosen here waits on its
   await first.post();
   await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
   expect(host.received).toEqual(["second.mp4", "first.mp4"]);
+}, 40_000);
+
+test("a video the host has failed since keeps its only copy, and can be retried before the one chosen here", async () => {
+  const { host, fail, mount, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  const second = await open("second.mp4");
+  await second.post();
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  fail();
+
+  await first.post();
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Your last video isn’t finished."), { timeout: 5_000 });
+  expect(saved()).toBe("second.mp4");
+  expect(host.reserved).toHaveLength(1);
+
+  // What the line says to do.
+  const third = mount();
+  await third.press("Try again");
+  await vi.waitFor(() => expect(third.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  await first.post();
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["second.mp4", "first.mp4"]);
+}, 40_000);
+
+test("while the host cannot be asked, the last video's copy stays, also when New video is opened", async () => {
+  const { host, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  await first.post();
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+
+  host.online = false;
+  const next = await open("next.mp4");
+  await next.post();
+  await vi.waitFor(() => expect(next.root.textContent).toContain("Your last video isn’t finished."), { timeout: 5_000 });
+  expect(saved()).toBe("first.mp4");
+  expect(host.reserved).toHaveLength(1);
+
+  host.online = true;
+  await next.post();
+  await vi.waitFor(() => expect(next.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["first.mp4", "next.mp4"]);
 }, 40_000);
