@@ -26,6 +26,7 @@ class Machine(m.Host):
     docker, docker_data, containerd_data = str(base / "no-docker"), str(base / "docker"), str(base / "containerd")
     mountinfo = base / "mountinfo"
     def run(self, argv, **options):
+        if way == "tools": return super().run(argv, **options)
         assert not self.setup.exists()
         assert argv[0] == "/usr/bin/systemctl" and argv[2:] == ["fstrim.timer"]
         if way == "unknown": raise OSError()
