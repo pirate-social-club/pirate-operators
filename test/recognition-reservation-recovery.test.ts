@@ -49,7 +49,12 @@ for(const boundary of [
     assert.ok(fault.fired());
     const before=(await rows(s.app.f.community.db,'external_operations')).filter(r=>r.step==='publication'),obligation=await catalogObligation(s.app.f.community.db,s.jobId);
     // Simulated elapsed lease time at restart; neither phase nor effect is seeded.
+    const asked=(path:string)=>f.requests.filter(request=>new URL(request.url).pathname===path).length,questions=asked('/v1/reservations/status');
     offset+=180001;f.restart();assert.equal((await drive(f,s.jobId)).phase,'published');
+    if(target==='catalog_confirm') {
+      assert.ok(asked('/v1/reservations/status')>questions,'a new process was not given the answer, so it asks');
+      assert.equal(asked('/v1/reservations/commit'),1);
+    }
     const after=(await rows(s.app.f.community.db,'external_operations')).find(r=>r.step==='publication')!;
     if(before[0])assert.equal(after.prepared_json,before[0].prepared_json);
     if(obligation.posting_json)assert.equal((await catalogObligation(s.app.f.community.db,s.jobId)).posting_json,obligation.posting_json);

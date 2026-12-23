@@ -69,8 +69,11 @@ test("a catalog step reads the Directory once, then before each request that can
   assert.equal((await loadJob(h.app.f.community.db, song.jobId)).phase, "published");
   assert.deepEqual(ready?.sent, ["/v1/reservations/status"], "the answer just checked is not asked for again");
   assert.equal(ready?.reads, 2, "one for the step and one after the reply");
-  assert.deepEqual(confirm?.sent, ["/v1/reservations/commit", "/v1/reservations/status"]);
-  assert.equal(confirm?.reads, 4, "one for the step, one before the commit and one after each reply");
+  assert.deepEqual(confirm?.sent, ["/v1/reservations/commit"], "nor is the commit just answered");
+  assert.equal(confirm?.reads, 3, "one for the step, one before the commit and one after its reply");
+  const { promotion_receipt_json: receipt } = (await h.app.f.community.db.prepare("SELECT promotion_receipt_json FROM publication_catalog_obligations WHERE job_id=?")
+    .bind(song.jobId).first<{ promotion_receipt_json: string }>())!;
+  assert.equal(JSON.parse(receipt).payload.purpose, "publication_promoted", "the reply to the commit itself is kept");
 });
 
 test("authority that changes after a step opens stops the reservation before it is sent", { timeout: 180000 }, async (t) => {
