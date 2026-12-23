@@ -404,7 +404,7 @@ const web2Corrections: Record<string,string> = {
   web2_activation_approval_failed:"The network refused the approval. Nothing changed. Approve again.",
   web2_activation_transaction_reverted:"The network refused the approval after setup had recorded it. Stop and ask the administrator.",
   web2_activation_directory_unavailable:"Couldn’t read your community on the network. Try again in a minute.",
-  web2_server_clock_behind:"This server’s clock is behind.",
+  web2_server_clock_behind:"This server’s clock is behind. Set it, then try again.",
   web2_activation_configuration_mismatch:"Your community on the network has other settings than you approved. Stop and ask the administrator.",
   web2_activation_safe_block_reorganized:"The network changed while this step was checked. Try again.",
   web2_activation_onchain_effect_incomplete:"The network recorded only part of the approval. Stop and ask the administrator.",
