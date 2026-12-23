@@ -11,6 +11,7 @@ import {
 import {
   assertCapture,
   assertCurrent,
+  captureTarget,
   type DanceSourcePorts,
   danceTargetKey,
 } from "./ports.ts";
@@ -116,6 +117,35 @@ export function createDancePreparationController(
       throw Error("dance_account_changed");
     return value;
   }
+  /** A camera left open on another song, without a take and past its time,
+   * can no longer be used there. Put it away so it does not hold this song. */
+  async function putAwayUnused(guard: () => void, signal: AbortSignal) {
+    const left = await requireCommandPorts(options).acceptedCapture();
+    guard();
+    if (!left?.receiptJson || acceptedCaptureMatches(left, options)) return;
+    const old = JSON.parse(left.receiptJson) as DanceCapture;
+    if (now() < old.expiresAtMs) return;
+    const scope = { ...options.scope, ...captureTarget(old) };
+    const entry = await options.journal.read(scope, guard);
+    guard();
+    if (
+      entry.capture?.captureId !== old.captureId ||
+      entry.captureUnknown ||
+      entry.upload ||
+      entry.submission !== "none"
+    )
+      return;
+    // closeTerminal checks all of this again under that song's own lock.
+    await createDancePreparationController({
+      ...options,
+      scope,
+      currentScope: () => {
+        guard();
+        return scope;
+      },
+    }).closeTerminal(signal);
+    guard();
+  }
   return {
     async prepare(
       expectedTerms: string,
@@ -214,6 +244,8 @@ export function createDancePreparationController(
         p = options.consent;
       if (p.admission !== "admitted" || acceptedTermsHash !== p.termsHash)
         throw Error("dance_terms_admission_held");
+      // Before this song's lock, so that two songs never wait for each other.
+      await putAwayUnused(guard, signal);
       return options.journal.exclusive(options.scope, guard, async (handle) => {
         let entry = handle.read();
         const original = await retained(guard);
@@ -545,9 +577,10 @@ export function createDancePreparationController(
         guard();
       });
     },
-    async cancelBeforeTake(signal: AbortSignal) {
+    /** Whether there was a reservation to cancel. */
+    async cancelBeforeTake(signal: AbortSignal): Promise<boolean> {
       const guard = begin(signal);
-      await options.journal.exclusive(options.scope, guard, async (handle) => {
+      return options.journal.exclusive(options.scope, guard, async (handle) => {
         const entry = handle.read(),
           original = await retained(guard);
         if (
@@ -557,8 +590,10 @@ export function createDancePreparationController(
           (original && !original.receiptJson)
         )
           throw Error("dance_response_unknown");
-        if (entry.capture) await handle.save({ terminal: "canceled" });
+        if (!entry.capture) return false;
+        await handle.save({ terminal: "canceled" });
         guard();
+        return true;
       });
     },
   };

@@ -422,12 +422,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   // Until /api/session answers, the visitor may already be signed in, and
   // starting sign-in would discard that answer. Capabilities may still load.
-  const signInAvailable = () =>
-    Boolean(
-      boot() &&
-        sessionReady() &&
-        (!capabilitiesReady() || capabilities()?.signIn === true),
-    );
+  // Only the community's own no takes the button away: a failed read of what it
+  // offers is no answer, and without a button there is no way on.
+  const signInPossible = () => sessionReady() && capabilities()?.signIn !== false;
+  const signInAvailable = () => Boolean(boot()) && signInPossible();
   const [danceSwitchPending, setDanceSwitchPending] = createSignal<
     string | null
   >(null);
@@ -2334,7 +2332,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           ended={sessionEnded()}
           titleInHeader={!walletPage || location.pathname === "/wallet"}
           onRetry={() => void refresh()}
-          onSignIn={signInAvailable() ? () => void startFreshSignIn() : undefined}
+          // Also while the community could not load: the sheet then says so.
+          onSignIn={signInPossible() ? () => void startFreshSignIn() : undefined}
           onSignOut={(gateRoute() === "settings" || gateRoute() === "profile") && viewer()
             ? () => void profileLogout().catch(() => toast.error("That didn’t work. Try again."))
             : undefined}

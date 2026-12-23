@@ -433,7 +433,10 @@ export function createDanceRecorder(
       release();
       releaseLease();
       ready = null;
-      await preparation.cancelBeforeTake(signal);
+      // Nothing was recorded, so nothing is kept: the next dance, this one or
+      // another, starts with its own reservation.
+      if (await preparation.cancelBeforeTake(signal))
+        await preparation.closeTerminal(signal);
     },
     pause() {
       release();
