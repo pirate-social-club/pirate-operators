@@ -17,6 +17,8 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import {
+  acceptVerifiedArtifacts,
+  handOverVerifiedArtifacts,
   verifyWeb2BootstrapRelease,
   installedExecutionPaths,
   type Web2BootstrapRelease,
@@ -301,11 +303,16 @@ export async function createWeb2BootstrapInstallation(
       finish();
     }
   }
-  // Reads that only observe rest on the release check of the service start. The
-  // page repeats them every few seconds while it waits. Everything that writes,
-  // starts or activates reads all release files itself, as does a service whose
-  // start handed no check over.
-  const observingScope = () => verificationScope ?? createInstalledArtifactVerificationScope();
+  // The page repeats the reads that only observe every few seconds. They compare
+  // every release path with the check of the service start and read all bytes
+  // only if one moved. Everything that writes, starts or activates reads all
+  // release files itself, as does a service whose start handed no check over.
+  const observingScope = () => {
+    const scope = createInstalledArtifactVerificationScope();
+    if (verificationScope)
+      acceptVerifiedArtifacts(scope, handOverVerifiedArtifacts(verificationScope));
+    return scope;
+  };
   const port: LinuxWeb2Installation = {
     handshakeRedirectServed: () => installation?.handshakeRedirectServed?.(),
     stateWriterConflicts: () => exclusive(() => binder.stateWriterConflicts()),

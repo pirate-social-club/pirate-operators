@@ -1669,10 +1669,13 @@ fi
       polls.push((await started.port.status(selection)).state);
     assert.equal(polls.at(-1), "running");
     assert(polls.length > 1);
-    assert.equal(capture.count(), 0, "observing rests on the check of the start");
+    assert.equal(capture.count(), 0, "observing compares with the check of the start");
     assert.equal((await started.port.apply(selection)).state, "running");
     assert.equal(capture.count(), 1, "apply keeps its own full check");
     await f.tamperFile("wizard/index.html", "TAMPERED_AFTER_START\n");
+    capture.reset();
+    await assert.rejects(started.port.status(selection), /complete_release_bytes_changed/);
+    assert.equal(capture.count(), 1, "a moved file makes observing read the release");
     capture.reset();
     await assert.rejects(started.port.apply(selection), /complete_release_bytes_changed/);
     assert.equal(capture.count(), 1);
