@@ -106,7 +106,11 @@ Build with Node 24.18.1 on x86-64 Linux from a clean checkout of the reviewed co
 
 `listenerBundle` is the page that opens under an ENS name. Build it first from the same clean commit, into a new folder outside the checkout. The example leaves it out. Setup then refuses `ensName` with `host_setup_ens_page_not_in_release`.
 
-Warning: do NOT set `listenerBundle` for a release that must upgrade an installed site. The upgrade check does not know these files yet and refuses the release. Use the field only for a new server that needs an ENS name. It goes next to `wizardDist` and names the folder below.
+The field goes next to `wizardDist` and names the folder below. The same release can serve a new server and upgrade an installed site. Three limits apply to the upgrade:
+
+- Use the upgrade tools that accept a delivery of kind `pirate.web2-upgrade-delivery/2`. The older tools know only `/1`. They refuse a `/2` delivery with `delivery_kind_unsupported`, and a release with the page that was packed as `/1` with `build_inputs_mismatch`.
+- Set the field in every later release too. Once a site has an ENS name, the preparation refuses a planned upgrade to a release without the page, with `web2_prepare_listener_removed`, because the server could no longer renew it.
+- Such an upgrade has passed in automated tests only. No complete upgrade of a running site with the page is on record yet.
 
 ```sh
 cd "$CHECKOUT/apps/web" && npm run build:listener-bundle -- --source-commit "$HEAD" --out-dir "$LISTENER_BUNDLE"
