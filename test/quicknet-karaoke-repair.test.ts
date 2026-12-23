@@ -120,7 +120,7 @@ test("6343 ignores an unstarted ticket and a browser-only index", async t => {
 
 // Real issuer and operator routes over the offline private V5 completion fixture.
 // Only capture state, the clock, service transport and injected faults are simulated.
-type Mode = "ordinary" | "early" | "dropped" | "unresolved" | "late";
+type Mode = "ordinary" | "early" | "singing" | "dropped" | "unresolved" | "late";
 async function offline(t: import("node:test").TestContext, mode: Mode = "ordinary") {
   const memory = new MemoryD1();
   t.after(() => memory.close());
@@ -379,6 +379,23 @@ test("6343 pending early finish qualifies on retry before nominal song end", asy
     [["learner_01", (f.start + 7) * 1000]]);
   assert.equal(f.result()?.body.status, "completed");
   assert.equal(f.state.writes, 1);
+});
+
+test("6343 a singer still singing at the cutoff cannot hold the drawing open", async t => {
+  const f = await timed(t, "singing");
+  // One second before the cutoff on the operator's clock the take could still count.
+  f.state.now--;
+  await f.pending();
+  f.at(f.e.cutoffAt);
+  assert.deepEqual((await f.offers.close(f.id)).entries, []);
+  const plan = await f.offers.sealPlan(f.id);
+  assert.equal(f.result(), undefined);
+  // The song then ends normally. Its result is completed, but after the cutoff.
+  f.at((f.start + 40) * 1000);
+  assert.deepEqual(await repairKaraokeRewardResults(f.ports, f.terms), []);
+  assert.equal(f.result()?.body.status, "completed");
+  assert.ok(f.result()!.body.endedAt * 1000 >= f.e.cutoffAt);
+  assert.deepEqual(await f.offers.sealPlan(f.id), plan);
 });
 
 test("6343 pending disconnect closes without an entry once abandonment is signed", async t => {

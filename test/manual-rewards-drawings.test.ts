@@ -32,7 +32,7 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
 
   const profile = f.store.profile, sender = anchorWallet(profile);
   const blocks = [{ ms: f.now() - MINUTE, txs: [] as Mined[] }];
-  const chain = { drop: false, lost: false, revert: false, pruned: false, safeLag: 0, count: 7 };
+  const chain = { drop: false, lost: false, revert: false, pruned: false, safeLag: 0, count: 7, baseFee: 1_000_000 };
   let pool: Mined[] = [];
   const sends: string[] = [];
   const mine = (extra: Mined[] = []) => {
@@ -41,7 +41,7 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
     for (const tx of txs) { assert.equal(tx.nonce, chain.count++); tx.block = blocks.length; }
     blocks.push({ ms: f.now(), txs });
   };
-  const block = (n: number) => ({ number: numberToHex(n), hash: rewardHash(5000 + n), baseFeePerGas: "0xf4240",
+  const block = (n: number) => ({ number: numberToHex(n), hash: rewardHash(5000 + n), baseFeePerGas: numberToHex(chain.baseFee),
     timestamp: numberToHex(Math.floor(blocks[n].ms / 1000)), transactions: blocks[n].txs.map((tx) => tx.hash) });
   const rpc: typeof fetch = async (_url, init) => {
     const { id, method, params } = JSON.parse(String(init?.body));
@@ -90,6 +90,7 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
           .bind(hash).first("raw"), raw);
         sends.push(raw);
         assert.ok(tx.nonce !== undefined && tx.data);
+        if (tx.maxFeePerGas! < chain.baseFee) throw Error("max fee per gas less than block base fee");
         if (!chain.drop && tx.nonce >= chain.count && !pool.some((p) => p.hash === hash))
           pool.push({ hash, raw, nonce: tx.nonce, data: tx.data, reverted: chain.revert });
         if (chain.lost || chain.drop) throw Error("connection lost with " + raw);
@@ -117,6 +118,7 @@ async function installation(overrides: Partial<RewardsProfile> = { ...group, dra
       chain: { ...f.chain, balanceAt: async () => "500" }, ...groupAnchors(profile, rpc),
       ...(signer.use ? { drawingSender: {
         ...(real?.remainingDrawings ? { remainingDrawings: real.remainingDrawings } : {}),
+        ...(real?.outpriced ? { outpriced: real.outpriced } : {}),
         prepare: (input) => { signer.prepared.push(input); return signer.use!.prepare(input); },
         submit: (input) => signer.use!.submit(input),
       } satisfies DrawingSender } : {}),
@@ -387,6 +389,105 @@ suite("an expired stored seal is reused, never replaced by a miss, and judged by
   assert.equal(await f.held(), "0");
   await f.reopens("9");
 });
+
+// Whatever was sent: one content for each nonce, and never above the ceiling.
+const onlyFeesDiffer = (sends: string[]) => {
+  const contents = new Map<number, string>();
+  for (const raw of sends) {
+    const { hash: _hash, r: _r, s: _s, v: _v, yParity: _y, maxFeePerGas, maxPriorityFeePerGas, ...content } =
+      parseTransaction(raw as Hex) as Record<string, unknown>;
+    assert.ok((maxFeePerGas as bigint) <= 300_000_000n);
+    assert.ok(((maxPriorityFeePerGas as bigint | undefined) ?? 0n) <= 1n);
+    const text = JSON.stringify(content, (_key, value) => typeof value === "bigint" ? String(value) : value);
+    const nonce = content.nonce as number;
+    assert.equal(contents.get(nonce) ?? text, text);
+    contents.set(nonce, text);
+  }
+};
+
+for (const late of [false, true]) {
+  suite("a seal the base fee has passed is sent again at a higher fee " + (late ? "after" : "before") + " the deadline", async (f) => {
+    await f.attached();
+    f.at(f.terms.cutoffAt);
+    f.chain.drop = true;
+    await f.act("close");
+    f.chain.drop = false;
+    const [, first] = await f.intents();
+    const data = parseTransaction(f.sends.at(-1) as Hex).data;
+    // Above every fee the service may pay: refused by name, and nothing changes.
+    f.chain.baseFee = 300_000_001;
+    if (late) f.at(f.beforeMs);
+    assert.equal((await f.act("recover", "drawing_01", 503)).error, "drawing_fee_ceiling");
+    assert.deepEqual((await f.intents())[1], first);
+    f.chain.baseFee = 30_000_001;
+    f.mine();
+    await Promise.all([f.tick(), f.act("recover")]);
+    const [, second] = await f.intents();
+    assert.deepEqual([second.kind, second.nonce], ["seal", "8"]);
+    assert.notEqual(second.hash, first.hash);
+    const sent = parseTransaction(f.sends.at(-1) as Hex);
+    assert.deepEqual([sent.nonce, sent.data, sent.maxFeePerGas], [8, data, 300_000_000n]);
+    assert.equal(new Set(f.sends).size, 3); // opening, seal, one replacement
+    onlyFeesDiffer(f.sends);
+    f.mine();
+    assert.equal((await f.tick()).phase, late ? "missed" : "sealed");
+    if (late) {
+      assert.equal(await f.held(), "0");
+      f.chain.baseFee = 1_000_000;
+      await f.reopens("9");
+    }
+  });
+}
+
+for (const late of [false, true]) {
+  suite("a first seal mined instead of its replacement " + (late ? "after the deadline is a miss" : "in time still counts"), async (f) => {
+    await f.attached();
+    f.at(f.terms.cutoffAt);
+    f.chain.drop = true;
+    await f.act("close");
+    const [, first] = await f.intents();
+    const { data } = parseTransaction(f.sends.at(-1) as Hex);
+    f.chain.baseFee = 30_000_001;
+    f.mine();
+    await f.tick(); // signs and sends the replacement, which the network drops
+    const [, second] = await f.intents();
+    assert.notEqual(second.hash, first.hash);
+    // Too high for the replacement as well: refused, and no third signature.
+    f.chain.baseFee = 300_000_001;
+    f.mine();
+    assert.equal((await f.act("recover", "drawing_01", 503)).error, "drawing_fee_ceiling");
+    assert.deepEqual((await f.intents())[1], second);
+    onlyFeesDiffer(f.sends);
+    f.chain.baseFee = 1_000_000;
+    if (late) f.setNow(f.beforeMs);
+    f.mine([{ hash: first.hash as Hex, nonce: 8, data: data! }]);
+    assert.equal((await f.tick()).phase, late ? "missed" : "sealed");
+    const evidence = JSON.parse((await f.store.offer("drawing_01")).settlement_evidence!);
+    assert.equal((late ? evidence.second : evidence.seal).transactionHash, first.hash);
+    assert.equal(await f.held(), late ? "0" : "500");
+  });
+
+  suite("an opening the base fee has passed is sent again, and counts when " + (late ? "the first" : "the second") + " is mined", async (f) => {
+    f.chain.drop = true;
+    await f.open();
+    const [first] = await f.intents();
+    const { data } = parseTransaction(f.sends.at(-1) as Hex);
+    f.chain.drop = late;
+    f.chain.baseFee = 30_000_001;
+    f.mine();
+    await f.tick();
+    const [second] = await f.intents();
+    assert.deepEqual([second.kind, second.nonce], ["open", "7"]);
+    assert.notEqual(second.hash, first.hash);
+    assert.equal(new Set(f.sends).size, 2);
+    onlyFeesDiffer(f.sends);
+    f.mine(late ? [{ hash: first.hash as Hex, nonce: 7, data: data! }] : []);
+    assert.equal((await f.tick()).phase, "open");
+    assert.equal((await f.call("GET", "/drawings")).phase, "open");
+    assert.equal((await f.store.offer("drawing_01")).purchase_hash, late ? first.hash : second.hash);
+    assert.equal(await f.held(), "500");
+  });
+}
 
 suite("the pair and its signed opening commit together or not at all", async (f) => {
   await f.db.prepare(`CREATE TRIGGER fail_intent BEFORE INSERT ON reward_drawing_intents
