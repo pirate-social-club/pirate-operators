@@ -16,7 +16,9 @@ async function checkWaitLayout(page: Page, label: string) {
 }
 
 async function readElapsed(page: Page): Promise<number> {
+  // Only the running step has a time.
   const locator = page.locator("[data-wait-elapsed]");
+  await expect(page.locator('li[aria-current="step"] [data-wait-elapsed]')).toHaveCount(1);
   await expect(locator).toBeVisible();
   await expect(locator).toHaveAttribute("aria-live", "off");
   const { raw, text } = await locator.evaluate((el) => ({
@@ -25,13 +27,13 @@ async function readElapsed(page: Page): Promise<number> {
   }));
   expect(raw).toMatch(/^\d+$/);
   const seconds = Number(raw);
-  const match = text.match(/^Elapsed (\d+):([0-5]\d)$/);
+  const match = text.match(/^(\d+):([0-5]\d)$/);
   expect(match, `unexpected elapsed text "${text}"`).not.toBeNull();
   expect(Number(match![1]) * 60 + Number(match![2])).toBe(seconds);
   return seconds;
 }
 
-test("setup waits show live elapsed feedback, reset on kind and step changes, and emit no extra requests", async ({
+test("setup waits with steps show the time of the running one, reset on kind and step changes, and emit no extra requests", async ({
   page,
   context,
 }) => {
@@ -81,7 +83,7 @@ test("setup waits show live elapsed feedback, reset on kind and step changes, an
       page.locator('section[aria-busy="true"] ol > li').evaluateAll((items) =>
         items.map(
           (li) =>
-            `${li.getAttribute("aria-current") ? "now" : li.querySelector(".text-success") ? "done" : "todo"} ${li.textContent!.trim()}`,
+            `${li.getAttribute("aria-current") ? "now" : li.querySelector(".text-success") ? "done" : "todo"} ${li.querySelector("[data-wait-step]")!.textContent!.trim()}`,
         ),
       );
 
@@ -109,13 +111,11 @@ test("setup waits show live elapsed feedback, reset on kind and step changes, an
     await expect(heading("Getting your install ready")).toBeVisible();
     await prepareEntered;
     expect(await page.locator('section[aria-busy="true"] ol').count()).toBe(0);
-    const prepareStart = await readElapsed(page);
-    expect(prepareStart).toBeLessThan(15);
+    await expect(page.locator("[data-wait-elapsed]")).toHaveCount(0);
     await checkWaitLayout(page, "wait-preparing");
 
     const requestsBeforePrepareTick = web2Requests;
     await context.clock.fastForward(65_000);
-    await expect.poll(() => readElapsed(page)).toBeGreaterThanOrEqual(prepareStart + 65);
     expect(web2Requests).toBe(requestsBeforePrepareTick);
 
     releasePrepare();
@@ -193,7 +193,6 @@ test("setup waits show live elapsed feedback, reset on kind and step changes, an
     await expect(heading("Installing your community")).toBeVisible({ timeout: 15_000 });
     await installObserveEntered;
     await expect.poll(() => rows()).toEqual(["done Setting up the app", "now Starting it"]);
-    expect(await page.locator('section[aria-busy="true"] ol [data-wait-elapsed]').count()).toBe(0);
     const installStart = await readElapsed(page);
     expect(installStart).toBeLessThan(15);
     await checkWaitLayout(page, "wait-installing-stepped");
@@ -214,7 +213,6 @@ test("setup waits show live elapsed feedback, reset on kind and step changes, an
     ];
     await expect.poll(() => rows(), { timeout: 15_000 }).toEqual(confirmingRows);
     await confirmEntered;
-    expect(await page.locator('section[aria-busy="true"] ol [data-wait-elapsed]').count()).toBe(0);
     // Elapsed timer must reset after kind and step transition.
     const confirmStart = await readElapsed(page);
     expect(confirmStart).toBeLessThan(15);
@@ -240,7 +238,6 @@ test("setup waits show live elapsed feedback, reset on kind and step changes, an
     ];
     await expect.poll(() => rows(), { timeout: 15_000 }).toEqual(fundingRows);
     await topupEntered;
-    expect(await page.locator('section[aria-busy="true"] ol [data-wait-elapsed]').count()).toBe(0);
     // Elapsed timer must reset when progress.current advances within the same wait kind.
     const fundingStart = await readElapsed(page);
     expect(fundingStart).toBeLessThan(15);
@@ -281,13 +278,11 @@ test("setup waits show live elapsed feedback, reset on kind and step changes, an
     await expect(heading("Turning on publishing")).toBeVisible({ timeout: 15_000 });
     await restartEntered;
     expect(await page.locator('section[aria-busy="true"] ol').count()).toBe(0);
-    const activatingStart = await readElapsed(page);
-    expect(activatingStart).toBeLessThan(15);
+    await expect(page.locator("[data-wait-elapsed]")).toHaveCount(0);
     await checkWaitLayout(page, "wait-activating");
 
     const requestsBeforeActivatingTick = web2Requests;
     await context.clock.fastForward(30_000);
-    await expect.poll(() => readElapsed(page)).toBeGreaterThanOrEqual(activatingStart + 30);
     expect(web2Requests).toBe(requestsBeforeActivatingTick);
 
     releaseRestart();

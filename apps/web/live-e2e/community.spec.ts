@@ -1577,6 +1577,16 @@ for (const width of [390, 1280]) {
     }
     const broadcasting = page.locator("[data-live-broadcasting]");
     await expect(broadcasting).toBeVisible({ timeout: 15_000 });
+    if (width === 1280) {
+      // The card is gone and the whole picture has the page to itself.
+      const box = (await preview.boundingBox())!;
+      expect(box.width).toBeGreaterThan(720);
+      expect(Math.abs(box.width / box.height - 16 / 9)).toBeLessThan(0.02);
+      await expect(page.getByRole("complementary", { name: "Community information" })).toBeHidden();
+      const path = test.info().outputPath("live-on-a-computer.png");
+      await page.screenshot({ path });
+      await test.info().attach("live-on-a-computer", { path, contentType: "image/png" });
+    }
     const broadcast = [...liveStore.broadcasts.values()][0]!;
     const dialog = page.getByRole("dialog", { name: "End live?" });
     const keep = dialog.getByRole("button", { name: "Keep going" });

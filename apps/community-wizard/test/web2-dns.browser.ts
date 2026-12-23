@@ -119,8 +119,13 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     expect((await f.state()).dns?.control).toBe("mismatch");
 
     // Correcting the record verifies the proof and returns to Addresses with
-    // a tick. Routing is only observed here and checked during installation.
+    // a tick, but not while the domain leads to another server.
     f.dnsAnswers.txt.set(first.txtName, [first.value]);
+    f.dnsAnswers.a.set("songs.example.com", ["203.0.113.99"]);
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(txtCard).toContainText("Found");
+    await expect(aCard).toContainText("Points elsewhere");
+    await expect(page.getByText("Your domain doesn’t lead to this server yet.", { exact: true })).toBeVisible();
     f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
     await expect(heading("Addresses")).toBeVisible();
@@ -148,6 +153,9 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
     await expect(txtCard).toContainText("Doesn’t match");
     f.dnsAnswers.txt.set("_pirate-challenge.listen.music.example.com", [second.challenge!.value]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
+    // A record that is still on its way holds nobody up.
+    await expect(aCard).toContainText("Not found yet");
+    await page.getByRole("button", { name: "Continue anyway", exact: true }).click();
     await expect(heading("Addresses")).toBeVisible();
     await expect(page.getByText("listen.music.example.com", { exact: true })).toBeVisible();
 

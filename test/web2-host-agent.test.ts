@@ -533,6 +533,10 @@ test("real managed key channel serve + authenticated secret read + profile signi
   // An installed agent must not silently follow a changed policy. Only
   // the separately pinned successor can use the staged upgrade admission.
   const previousUnit = await emitWeb2HostAgentUnit(f.configFile);
+  const firstUnitText = await readFile(previousUnit.emittedUnitPath, "utf8");
+  await writeFile(previousUnit.emittedUnitPath, "[Unit]\n");
+  await assert.rejects(() => emitWeb2HostAgentUnit(f.configFile), /web2_agent_existing_material_mismatch/);
+  await writeFile(previousUnit.emittedUnitPath, firstUnitText);
   const live = {
     schema: "pirate.web2-live-policy/1", enabled: true,
     hostWallet: "0x" + "12".repeat(20),
@@ -622,6 +626,14 @@ test("real managed key channel serve + authenticated secret read + profile signi
   assert.notEqual(successorUnit.emittedUnitPath, previousUnit.emittedUnitPath);
   assert.equal(successorUnit.unitName, previousUnit.unitName);
   assert.equal((await emitWeb2HostAgentUnit(f.configFile)).emittedStatus, "reused");
+  // What an attempt with another release, or one cut while writing, left behind.
+  const unitText = await readFile(successorUnit.emittedUnitPath, "utf8");
+  for (const left of [unitText.replace(/^ExecStart=.*$/m, "ExecStart=/another/release"), "", unitText.slice(0, 40)]) {
+    await writeFile(successorUnit.emittedUnitPath, left);
+    assert.equal((await emitWeb2HostAgentUnit(f.configFile)).emittedStatus, "created");
+    assert.equal(await readFile(successorUnit.emittedUnitPath, "utf8"), unitText);
+    assert.equal((await lstat(successorUnit.emittedUnitPath)).mode & 0o777, 0o600);
+  }
   const upgraded = await startWeb2HostAgent(f.configFile);
   t.after(() => upgraded.close().catch(() => {}));
   const next = await createManagedKeyClient({

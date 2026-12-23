@@ -1,7 +1,7 @@
 /** Worker-safe pure append-only migration profile and top-level SQL statement
  * verification for same-installation Linux Web2 schema upgrades.
  *
- * Uses both an exact reviewed digest profile and a proper top-level SQLite
+ * Uses both a list of reviewed migrations with their digests and a proper top-level SQLite
  * statement lexer/parser (respecting CREATE TRIGGER BEGIN ... END blocks,
  * comments, and quoted literals/identifiers) rather than keyword scanning. */
 
@@ -10,17 +10,6 @@ export interface MigrationPlanEntry {
   sha256: string;
   sql: string;
   statements: string[];
-}
-
-export interface AppendOnlyMigrationProfile {
-  readonly id: string;
-  /** "inherited" keeps whatever the prior ledger already had. */
-  readonly privateDance: boolean | "inherited";
-  readonly allowedAlteredTables?: ReadonlyArray<string>;
-  readonly migrations: ReadonlyArray<{
-    readonly name: string;
-    readonly sha256: string;
-  }>;
 }
 
 export const REWARD_CLAIM_EXPIRY_MIGRATION_NAME =
@@ -32,108 +21,140 @@ export const STUDY_GRADER_V5_MIGRATION_NAME = "0028_study_grader_v5.sql";
 export const STUDY_GRADER_V5_MIGRATION_SHA256 =
   "ab3f1b719b58a46a40c45582859cc049e5629353e79d0b5e8d8a4561071ab99a";
 
-const DANCE_PRIVATE_ENTRY = {
-  name: "0022_dance_private_practice.sql",
-  sha256:
-    "18c41e8e0bcb281ceda86b1bd6f3f3859232c143bd8728aebbd5bd1597f6f4d3",
-} as const;
+export interface ReviewedMigration {
+  readonly name: string;
+  readonly sha256: string;
+  /** How many statements split-migrations.py makes of it. */
+  readonly statements: number;
+  /** The one table that it changes. Everything else it only adds. */
+  readonly alters?: string;
+  /** The columns that it adds to that table, as written, in order. Without them
+   * the change needs a check of its own here and in web2-initialization.ts. */
+  readonly adds?: readonly string[];
+  /** Must be in the resulting ledger. */
+  readonly needs?: readonly string[];
+  /** Must not be in it. */
+  readonly refuses?: readonly string[];
+  /** One of these in the resulting ledger means that the release has the
+   * feature. Then a later migration may not leave this one out. Without this
+   * field no release may, so name the feature of an optional part. */
+  readonly feature?: readonly string[];
+}
 
-const DANCE_PRIVATE_VERDICT_ENTRY = {
-  name: "0023_dance_private_verdict_release.sql",
-  sha256:
-    "dfa29b5cfa6bf55317506be2862ab3a1c9dbaf362fc719d539a84ed43aaaa57f",
-} as const;
+const LIVE = "0029_live.sql", QUICKNET = "0030_quicknet.sql", LIVE_PAID = "0031_live_paid_orders.sql";
+const DANCE_PRIVATE = "0022_dance_private_practice.sql", DANCE_PRIVATE_VERDICT = "0023_dance_private_verdict_release.sql";
+const REWARDS = "0011_manual_rewards.sql", REWARD_CLOSURE = "0014_reward_closure_snapshots.sql";
 
-const REWARD_CLAIM_EXPIRY_ENTRY = {
-  name: REWARD_CLAIM_EXPIRY_MIGRATION_NAME,
-  sha256: REWARD_CLAIM_EXPIRY_MIGRATION_SHA256,
-} as const;
+/** Older than the list, but needed by it. An installed ledger must have these bytes. */
+const NEEDED_PINS: Readonly<Record<string, string>> = {
+  [REWARDS]: "7de556f8d9619f17eef00f982e5bc483bc15b46afb51967972b1815b2acef7eb",
+  [REWARD_CLOSURE]: "f473e9aa10574255000a3cb9632d887aeb0b03cfc50546ccadf45ed5c521666d",
+};
 
-const STUDY_GRADER_V5_ENTRY = {
-  name: STUDY_GRADER_V5_MIGRATION_NAME,
-  sha256: STUDY_GRADER_V5_MIGRATION_SHA256,
-} as const;
+/** Every reviewed migration after 0021, in order. A new migration is one more
+ * row, also for a site with paid Live (web2-live-paid-ledger.ts). 0025 to 0027
+ * are the earlier Live tables, which no upgrade appends. */
+export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
+  {
+    name: DANCE_PRIVATE,
+    sha256: "18c41e8e0bcb281ceda86b1bd6f3f3859232c143bd8728aebbd5bd1597f6f4d3",
+    statements: 27,
+    needs: [DANCE_PRIVATE_VERDICT],
+    feature: [DANCE_PRIVATE, DANCE_PRIVATE_VERDICT],
+  },
+  {
+    name: DANCE_PRIVATE_VERDICT,
+    sha256: "dfa29b5cfa6bf55317506be2862ab3a1c9dbaf362fc719d539a84ed43aaaa57f",
+    statements: 3,
+    needs: [DANCE_PRIVATE],
+    feature: [DANCE_PRIVATE, DANCE_PRIVATE_VERDICT],
+  },
+  {
+    name: REWARD_CLAIM_EXPIRY_MIGRATION_NAME,
+    sha256: REWARD_CLAIM_EXPIRY_MIGRATION_SHA256,
+    statements: 3,
+    alters: "reward_offers",
+    adds: ["settled_at INTEGER"],
+    needs: [REWARDS],
+    feature: [REWARDS],
+  },
+  {
+    name: STUDY_GRADER_V5_MIGRATION_NAME,
+    sha256: STUDY_GRADER_V5_MIGRATION_SHA256,
+    statements: 6,
+    alters: "study_attempts",
+  },
+  {
+    name: LIVE,
+    sha256: "e542a5b0eca1c5734a0b4bacccdde3153eff23884b21c45e9b0a7effe7c9e936",
+    statements: 7,
+    needs: [STUDY_GRADER_V5_MIGRATION_NAME],
+    // The same tables under other numbers.
+    refuses: ["0025_live_swarm_publication.sql", "0026_live_broadcast_admission.sql", "0027_live_ingest_identity.sql"],
+    feature: [LIVE, LIVE_PAID],
+  },
+  {
+    name: QUICKNET,
+    sha256: "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627",
+    statements: 3,
+    alters: "reward_inventory",
+    adds: ["funding_high TEXT", "audit_high TEXT"],
+    // Not the SQL but the order needs 0029: after this one, Live could never be added.
+    needs: [REWARDS, REWARD_CLOSURE, REWARD_CLAIM_EXPIRY_MIGRATION_NAME, STUDY_GRADER_V5_MIGRATION_NAME, LIVE],
+    feature: [REWARDS],
+  },
+  {
+    name: LIVE_PAID,
+    sha256: "0fa100bde40788c658688a46a1caa6e74d8b38b7f50a4dd0318262ebbecb29f9",
+    statements: 1,
+    needs: [LIVE],
+    feature: [LIVE, LIVE_PAID],
+  },
+  {
+    name: "0032_drawing_sender.sql",
+    sha256: "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07",
+    statements: 1,
+    needs: [QUICKNET],
+    feature: [REWARDS],
+  },
+];
 
-export const LIVE_QUICKNET_AFTER_STUDY_PROFILE_ID = "live-quicknet-after-study-v1";
+/** Names that signed approvals and saved receipts already use. Any other tail
+ * is named after its numbers. */
+const TAIL_IDS: Readonly<Record<string, string>> = {
+  "0022-0023": "private-dance-v1",
+  "0022-0023-0024": "private-dance-rewards-expiry-v1",
+  "0024": "rewards-expiry-v1",
+  "0029": "live-after-study-v1",
+  "0029-0030": "live-quicknet-after-study-v1",
+  "0028": "study-grader-v5-v1",
+  "0022-0023-0024-0028": "private-dance-rewards-expiry-study-grader-v5-v1",
+  "0024-0028": "rewards-expiry-study-grader-v5-v1",
+};
 
-const LIVE_AFTER_STUDY_ENTRY = {
-  name: "0029_live.sql",
-  sha256: "e542a5b0eca1c5734a0b4bacccdde3153eff23884b21c45e9b0a7effe7c9e936",
-} as const;
-
-const QUICKNET_ENTRY = {
-  name: "0030_quicknet.sql",
-  sha256: "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627",
-} as const;
-
-/** Bounded supported append-only migration profiles:
- * - private-dance-v1: 0022 + 0023 (pre-PR-139 privateDance)
- * - private-dance-rewards-expiry-v1: 0022 + 0023 + 0024 (current main privateDance + reward claim expiry)
- * - rewards-expiry-v1: 0024 only (current main base rewards without privateDance)
- * - live-after-study-v1: 0029 only, after Study v5 without legacy Live
- * - live-quicknet-after-study-v1: 0029 + 0030 on Study v5 with reward inventory
- * - study-grader-v5-v1: 0028 only, on an installation that is otherwise current
- * - the two 0024 profiles again, each followed by 0028 */
-export const SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES: ReadonlyArray<AppendOnlyMigrationProfile> =
-  [
-    {
-      id: "private-dance-v1",
-      privateDance: true,
-      allowedAlteredTables: [],
-      migrations: [DANCE_PRIVATE_ENTRY, DANCE_PRIVATE_VERDICT_ENTRY],
-    },
-    {
-      id: "private-dance-rewards-expiry-v1",
-      privateDance: true,
-      allowedAlteredTables: ["reward_offers"],
-      migrations: [
-        DANCE_PRIVATE_ENTRY,
-        DANCE_PRIVATE_VERDICT_ENTRY,
-        REWARD_CLAIM_EXPIRY_ENTRY,
-      ],
-    },
-    {
-      id: "rewards-expiry-v1",
-      privateDance: false,
-      allowedAlteredTables: ["reward_offers"],
-      migrations: [REWARD_CLAIM_EXPIRY_ENTRY],
-    },
-    {
-      id: "live-after-study-v1",
-      privateDance: "inherited",
-      allowedAlteredTables: [],
-      migrations: [LIVE_AFTER_STUDY_ENTRY],
-    },
-    {
-      id: LIVE_QUICKNET_AFTER_STUDY_PROFILE_ID,
-      privateDance: "inherited",
-      allowedAlteredTables: ["reward_inventory"],
-      migrations: [LIVE_AFTER_STUDY_ENTRY, QUICKNET_ENTRY],
-    },
-    {
-      id: "study-grader-v5-v1",
-      privateDance: "inherited",
-      allowedAlteredTables: ["study_attempts"],
-      migrations: [STUDY_GRADER_V5_ENTRY],
-    },
-    {
-      id: "private-dance-rewards-expiry-study-grader-v5-v1",
-      privateDance: true,
-      allowedAlteredTables: ["reward_offers", "study_attempts"],
-      migrations: [
-        DANCE_PRIVATE_ENTRY,
-        DANCE_PRIVATE_VERDICT_ENTRY,
-        REWARD_CLAIM_EXPIRY_ENTRY,
-        STUDY_GRADER_V5_ENTRY,
-      ],
-    },
-    {
-      id: "rewards-expiry-study-grader-v5-v1",
-      privateDance: false,
-      allowedAlteredTables: ["reward_offers", "study_attempts"],
-      migrations: [REWARD_CLAIM_EXPIRY_ENTRY, STUDY_GRADER_V5_ENTRY],
-    },
-  ];
+/** Accept any unbroken tail of the reviewed migrations, so that a site can skip
+ * releases. A gap that is already installed stays as it is, because nothing can
+ * be added before it any more. */
+function reviewedTail(
+  prior: ReadonlyArray<{ name: string; sha256: string }>,
+  appended: ReadonlyArray<{ name: string; sha256: string }>,
+): ReviewedMigration[] {
+  const refuse = (): never => {
+    throw Error("web2_upgrade_unreviewed_migration_append_profile");
+  };
+  const list = REVIEWED_APPEND_ONLY_MIGRATIONS;
+  const ledger = new Map([...prior, ...appended].map((m) => [m.name, m.sha256]));
+  const pin = (name: string) => NEEDED_PINS[name] ?? list.find((row) => row.name === name)?.sha256;
+  const rows = appended.map((m) => list.find((row) => row.name === m.name && row.sha256 === m.sha256) ?? refuse());
+  for (const row of rows) {
+    if (row.needs?.some((name) => ledger.get(name) !== pin(name)) || row.refuses?.some((name) => ledger.has(name))) refuse();
+  }
+  const installed = prior.at(-1)!.name, last = rows.at(-1)!.name;
+  for (const row of list) {
+    if (row.name > installed && row.name < last && !ledger.has(row.name) && (row.feature?.some((name) => ledger.has(name)) ?? true)) refuse();
+  }
+  return rows;
+}
 
 export interface ValidatedAppendOnlyTransition {
   mode: "same_schema" | "append_only";
@@ -595,6 +616,11 @@ function parseReviewedRewardClaimExpiryStatement(
 const STUDY_ATTEMPT_COLUMNS =
   "attempt_id,account_id,community_id,request_id,line_json,policy,started_at,completed_at,state,audio_digest,audio_duration_ms,lesson_id,presentation_number,take_number,grade_json,failure";
 
+const spelled = (statement: string) =>
+  tokenizeSqlite(statement)
+    .map((token) => token.value)
+    .join(" ");
+
 /** The one table rebuild an upgrade may run: 0028 recreates study_attempts with
  * a wider grader CHECK. The table is dropped, so every statement must match in
  * order, above all the copy of every column that precedes the drop. */
@@ -610,10 +636,6 @@ function verifyReviewedStudyGraderV5Statements(
   const created = parseTopLevelAdditiveSqlStatement(create, 28);
   if (created.kind !== "table" || created.objectName !== "study_attempts_v5")
     refuse();
-  const spelled = (statement: string) =>
-    tokenizeSqlite(statement)
-      .map((token) => token.value)
-      .join(" ");
   const expected = [
     `INSERT INTO study_attempts_v5(${STUDY_ATTEMPT_COLUMNS}) SELECT ${STUDY_ATTEMPT_COLUMNS} FROM study_attempts;`,
     "DROP TABLE study_attempts;",
@@ -626,20 +648,6 @@ function verifyReviewedStudyGraderV5Statements(
     !rest.every((statement, i) => spelled(statement) === spelled(expected[i]!))
   )
     refuse();
-}
-
-// The SQL digest pins the file. Check the split that D1 actually executes too.
-function verifyQuicknetStatements(statements: readonly string[]) {
-  const [funding, audit, slots] = statements;
-  if (
-    statements.length !== 3 ||
-    funding !== "ALTER TABLE reward_inventory ADD COLUMN funding_high TEXT;" ||
-    audit !== "\nALTER TABLE reward_inventory ADD COLUMN audit_high TEXT;" ||
-    !slots
-  ) throw Error("web2_upgrade_non_additive_migration_statement");
-  const created = parseTopLevelAdditiveSqlStatement(slots, 30);
-  if (created.kind !== "table" || created.objectName !== "reward_anchor_slots")
-    throw Error("web2_upgrade_non_additive_migration_statement");
 }
 
 function parseMigrationNumericPrefix(name: string): number {
@@ -685,10 +693,11 @@ async function verifyMigrationEntries(
  * - Requires prior to be an exact byte-identical prefix of successor.
  * - For same-schema (zero appended migrations), returns mode: "same_schema".
  * - For schema-migrating upgrades (appended.length > 0), requires BOTH:
- *   1. Exact match against a bounded reviewed append-only profile, AND
+ *   1. An unbroken tail of the reviewed migrations with their exact digests, AND
  *   2. Top-level parsed additive SQL verification of every statement in every
  *      appended migration (including proper CREATE TRIGGER BEGIN..END parsing),
- *      or the exact statements of a reviewed 0024, 0028 or 0030. */
+ *      with the exact columns that its row adds, or the exact statements of 0024
+ *      or 0028. */
 export async function validateAppendOnlyMigrationTransition(
   priorPrefix: ReadonlyArray<{ name: string; sha256: string }>,
   successorMigrations: readonly MigrationPlanEntry[],
@@ -726,37 +735,9 @@ export async function validateAppendOnlyMigrationTransition(
     };
   }
 
-  const matchedProfile = SUPPORTED_APPEND_ONLY_MIGRATION_PROFILES.find(
-    (profile) =>
-      profile.migrations.length === appended.length &&
-      profile.migrations.every(
-        (expected, idx) =>
-          appended[idx]!.name === expected.name &&
-          appended[idx]!.sha256 === expected.sha256,
-      ),
-  );
-  if (
-    !matchedProfile ||
-    (matchedProfile.id === LIVE_QUICKNET_AFTER_STUDY_PROFILE_ID &&
-      (!priorPrefix.some((m) => m.name === "0011_manual_rewards.sql" &&
-        m.sha256 === "7de556f8d9619f17eef00f982e5bc483bc15b46afb51967972b1815b2acef7eb") ||
-       !priorPrefix.some((m) => m.name === "0014_reward_closure_snapshots.sql" &&
-        m.sha256 === "f473e9aa10574255000a3cb9632d887aeb0b03cfc50546ccadf45ed5c521666d") ||
-       !priorPrefix.some((m) => m.name === REWARD_CLAIM_EXPIRY_ENTRY.name &&
-        m.sha256 === REWARD_CLAIM_EXPIRY_ENTRY.sha256))) ||
-    (matchedProfile.migrations[0]?.name === LIVE_AFTER_STUDY_ENTRY.name &&
-      (priorPrefix.at(-1)?.name !== STUDY_GRADER_V5_ENTRY.name ||
-        priorPrefix.at(-1)?.sha256 !== STUDY_GRADER_V5_ENTRY.sha256 ||
-        priorPrefix.some((m) => /^002[567]_/.test(m.name))))
-  ) {
-    throw Error("web2_upgrade_unreviewed_migration_append_profile");
-  }
+  const rows = reviewedTail(priorPrefix, appended);
 
-  for (const migration of appended) {
-    if (migration.name === QUICKNET_ENTRY.name) {
-      verifyQuicknetStatements(migration.statements);
-      continue;
-    }
+  for (const [index, migration] of appended.entries()) {
     if (
       migration.name === REWARD_CLAIM_EXPIRY_MIGRATION_NAME &&
       migration.sha256 === REWARD_CLAIM_EXPIRY_MIGRATION_SHA256
@@ -784,8 +765,18 @@ export async function validateAppendOnlyMigrationTransition(
     }
     const expectedVersion = parseMigrationNumericPrefix(migration.name);
     let sawSetupVersion = false;
+    // The digest pins the file. Check the split that D1 actually executes too.
+    const { alters, adds = [], statements } = rows[index]!;
+    const columns = adds.map((column) => spelled(`ALTER TABLE ${alters} ADD COLUMN ${column};`));
+    if (migration.statements.length !== statements) {
+      throw Error("web2_upgrade_non_additive_migration_statement");
+    }
     for (const stmt of migration.statements) {
       if (!stmt.trim()) continue;
+      if (columns.length && spelled(stmt) === columns[0]) {
+        columns.shift();
+        continue;
+      }
       const parsed = parseTopLevelAdditiveSqlStatement(stmt, expectedVersion);
       if (parsed.kind === "setup_schema_version") {
         if (sawSetupVersion) {
@@ -794,19 +785,18 @@ export async function validateAppendOnlyMigrationTransition(
         sawSetupVersion = true;
       }
     }
+    if (columns.length) throw Error("web2_upgrade_non_additive_migration_statement");
   }
 
   const appendedDigest = await sha256Hex(
     JSON.stringify(appended.map((m) => ({ name: m.name, sha256: m.sha256 }))),
   );
+  const numbers = appended.map((m) => m.name.slice(0, 4)).join("-");
   return {
     mode: "append_only",
-    profileId: matchedProfile.id,
-    requiresPrivateDance:
-      matchedProfile.privateDance === "inherited"
-        ? priorPrefix.some((m) => m.name === DANCE_PRIVATE_ENTRY.name)
-        : matchedProfile.privateDance,
-    allowedAlteredTables: [...(matchedProfile.allowedAlteredTables ?? [])],
+    profileId: TAIL_IDS[numbers] ?? `append-${numbers}-v1`,
+    requiresPrivateDance: successorMigrations.some((m) => m.name === DANCE_PRIVATE),
+    allowedAlteredTables: rows.flatMap((row) => row.alters ?? []),
     priorCount: priorPrefix.length,
     successorCount: successorMigrations.length,
     priorLedgerDigest,

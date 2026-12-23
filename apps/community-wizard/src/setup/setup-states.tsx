@@ -47,6 +47,7 @@ export interface WaitPageProps {
   kind: WaitKind;
   /** Steps from `waitProgress`. Omit when no runner fact places the wait. */
   progress?: WaitProgress;
+  /** Beside the running step. Counted here when it is not given. */
   elapsed?: string;
   /** Optional line override when the runner is checking an existing effect. */
   line?: string;
@@ -57,7 +58,7 @@ export function WaitPage(props: WaitPageProps) {
   const steps = () => props.progress?.steps ?? [];
   const [seconds, setSeconds] = createSignal(0);
   createEffect(
-    () => (props.elapsed === undefined ? `${props.kind}:${props.progress?.current ?? ""}` : null),
+    () => (props.elapsed === undefined && steps().length ? `${props.kind}:${props.progress?.current ?? ""}` : null),
     (key) => {
       if (key === null) {
         setSeconds(0);
@@ -77,15 +78,6 @@ export function WaitPage(props: WaitPageProps) {
       <section aria-busy="true" aria-live="polite" class="flex flex-col items-center gap-5">
         <Spinner class="size-14 text-primary" />
         <StateText line={props.line ?? wait().line} title={wait().title} />
-        <Show when={props.elapsed === undefined}>
-          <p
-            aria-live="off"
-            class="text-sm tabular-nums text-muted-foreground"
-            data-wait-elapsed={seconds()}
-          >
-            Elapsed {formatWaitElapsed(seconds())}
-          </p>
-        </Show>
         <Show when={steps().length}>
           <ol class="mt-2 flex w-[400px] max-w-full flex-col gap-3.5 rounded-xl border border-border px-6 py-5">
             <For each={steps()}>
@@ -115,9 +107,11 @@ export function WaitPage(props: WaitPageProps) {
                         <span class="size-2 rounded-full border-2 border-border" />
                       </Show>
                     </span>
-                    <span class="flex-1">{label}</span>
-                    <Show when={state() === "current" && props.elapsed}>
-                      <span class="tabular-nums text-muted-foreground">{props.elapsed}</span>
+                    <span class="flex-1" data-wait-step>{label}</span>
+                    <Show when={state() === "current"}>
+                      <span aria-live="off" class="tabular-nums text-muted-foreground" data-wait-elapsed={seconds()}>
+                        {props.elapsed ?? formatWaitElapsed(seconds())}
+                      </span>
                     </Show>
                   </li>
                 );

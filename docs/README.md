@@ -25,6 +25,7 @@ Start here. When another document conflicts with these, the release plan wins.
 - [Fresh managed publishing and recognition](self-hosting/managed-install.md) — cloud package, deployment and both delivery methods for one installation.
 - [Managed Workers, once per release](self-hosting/managed-worker-prebundle.md) — the Worker file that the release builder makes.
 - [Launch check commands](self-hosting/launch-commands.md) — safe-block, terms, registration export, digest and Approval 4 checks.
+- [Publishing limits](self-hosting/publishing-limits.md) — what each signed limit counts, how many songs it is enough for, and what happens at its end.
 - [Launch contract sends](self-hosting/launch-contracts.md) — the Learning and Dance contracts.
 - [Fresh Linux Web2 release shipment](self-hosting/web2-release-shipment.md) — packing, checking and importing a release.
 - [Attended launch window](self-hosting/wizard-operator-launch.md) — desktop tool for stopped-host delivery only.

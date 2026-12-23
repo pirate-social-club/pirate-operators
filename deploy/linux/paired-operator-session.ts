@@ -179,6 +179,14 @@ export function createPairedOperatorSession(
       );
     },
 
+    /** Why no code can be entered now. Null after a browser has connected. */
+    pairingRefusal(): "expired" | "locked" | null {
+      syncClock();
+      if (closed || !pairingActivated || sessionState !== "unpaired") return null;
+      if (pairing === null) return "expired";
+      return attemptsLimited && pairingAttempts >= MAX_PAIRING_ATTEMPTS ? "locked" : null;
+    },
+
     beginPairingAttempt(): { generation: number } {
       syncClock();
       assert(

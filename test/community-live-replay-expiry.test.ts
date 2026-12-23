@@ -83,6 +83,7 @@ async function setupCommunityFixture() {
       cookie,
       "x-csrf-token": login.csrf,
       origin: context.origin,
+      "x-live-capture": crypto.randomUUID(),
     };
     const postsFixture = releasePostsFixture(publisher, configuration);
     const deployment = {
@@ -228,9 +229,20 @@ test("lost replay media stays expired after a clock correction and pending media
       endedAtMs: f.now() - 5_000, replayUntilMs: until, replayPending: true,
     });
     const media = () => f.call(`/api/public/live/${postId}/segment-1.m4s`);
+    // The post keeps its place while nobody can watch it, and says why.
+    const listed = async (replay: string) => {
+      for (const path of ["/api/feed", "/api/live/posts", "/api/public/community"]) {
+        const page = await f.call(path);
+        assert.equal(page.status, 200);
+        const body = await page.json() as { livePosts: { postId: string; replay?: string }[] };
+        assert.deepEqual(body.livePosts.filter(row => row.postId === postId).map(row => row.replay), [replay], path);
+      }
+    };
     assert.equal((await media()).status, 503);
+    await listed("preparing");
     f.setNow(until);
     assert.equal((await media()).status, 410);
+    await listed("ended");
     await f.community.db.prepare(
       "UPDATE live_broadcasts SET broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.replayLostAtMs',?) " +
       "WHERE community_id=? AND broadcast_id=?",
@@ -239,12 +251,7 @@ test("lost replay media stays expired after a clock correction and pending media
     const response = await media();
     assert.equal(response.status, 410);
     assert.deepEqual(await response.json(), { error: "live_replay_expired" });
-    for (const path of ["/api/feed", "/api/public/community"]) {
-      const page = await f.call(path);
-      assert.equal(page.status, 200);
-      const body = await page.json() as { livePosts: { postId: string }[] };
-      assert(!body.livePosts.some(row => row.postId === postId), path);
-    }
+    await listed("ended");
   } finally {
     await f.community.dispose();
   }
@@ -302,6 +309,10 @@ test("feed and scheduled cleanup honor the 72-hour cutoff for owned replay media
       broadcast: { id: string; postId: string; slug: string; replayUntilMs: number };
     };
     assert.equal(expired.replayUntilMs, t0 + REPLAY_WINDOW_MS);
+    // Heartbeats follow the real clock, not the one of this test.
+    await f.community.db.prepare(
+      "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+    ).bind(Date.now(), expired.id).run();
 
     const upload = async (broadcastId: string, name: string, content: string) => {
       const bytes = new TextEncoder().encode(content);
@@ -487,14 +498,20 @@ test("feed and scheduled cleanup honor the 72-hour cutoff for owned replay media
       "unexpired replay media must not be deleted before cutoff",
     );
 
-    // At the exact 72-hour cutoff: excluded from /api/feed, media endpoint returns 410, metadata stays 200.
+    // At the exact 72-hour cutoff: marked as ended in /api/feed, media endpoint returns 410, metadata stays 200.
     f.setNow(expired.replayUntilMs);
     const feedAtCutoff = (await (await f.call("/api/feed")).json()) as {
-      livePosts: Array<{ postId: string }>;
+      livePosts: Array<{ postId: string; state: string; replay?: string }>;
     };
     const feedIds = feedAtCutoff.livePosts.map((row) => row.postId);
-    assert.ok(!feedIds.includes(expired.postId), "expired replay must be excluded from /api/feed");
-    assert.ok(!feedIds.includes(legacyPostId), "expired legacy replay must not reappear from stale R2 JSON");
+    const replayOf = (postId: string) => feedAtCutoff.livePosts.find((row) => row.postId === postId)?.replay;
+    assert.equal(replayOf(expired.postId), "ended", "an expired replay keeps its post and says that it ended");
+    assert.equal(replayOf(unexpiredPostId), undefined, "a replay that can be watched carries no mark");
+    assert.deepEqual(
+      feedAtCutoff.livePosts.filter((row) => row.postId === legacyPostId).map(({ state, replay }) => [state, replay]),
+      [["ended", "ended"]],
+      "expired legacy replay must not come back as live from stale R2 JSON",
+    );
     assert.ok(feedIds.includes(activePostId), "active live broadcast must remain in /api/feed");
     assert.ok(feedIds.includes(unexpiredPostId), "unexpired replay must remain in /api/feed");
 

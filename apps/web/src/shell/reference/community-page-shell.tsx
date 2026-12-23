@@ -702,7 +702,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       <div
         class={
           props.composer
-            ? "grid gap-8 px-4 pb-6 max-md:has-[.live-broadcast-surface]:px-0 max-md:has-[.live-broadcast-surface]:pb-0 lg:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
+            ? "group/composer grid gap-8 px-4 pb-6 max-md:has-[.live-broadcast-surface]:px-0 max-md:has-[.live-broadcast-surface]:pb-0 lg:grid-cols-[minmax(0,1fr)_20rem] lg:has-[[data-live-stage]]:grid-cols-1 md:p-8"
             : tab() === "about"
               ? "grid gap-8 px-5 pb-8 pt-5 lg:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
               : "grid gap-8 p-5 lg:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
@@ -809,7 +809,8 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           class={
             !props.composer && tab() === "about"
               ? "flex flex-col gap-4 lg:col-span-2 lg:max-w-3xl"
-              : "max-lg:contents lg:flex lg:min-w-0 lg:flex-col lg:gap-4"
+              // A live has the page to itself.
+              : "max-lg:contents lg:flex lg:min-w-0 lg:flex-col lg:gap-4 lg:group-has-[[data-live-stage]]/composer:hidden"
           }
         >
           <div

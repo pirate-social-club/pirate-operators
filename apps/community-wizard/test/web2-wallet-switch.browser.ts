@@ -124,6 +124,19 @@ test("Approval 1 shows the connected wallet and one click connects another", asy
       await expect(row(page, "Connected wallet")).toHaveText(firstWallet);
     }
 
+    // A typing mistake: back to the name, and the corrected one is asked for.
+    await button(page, "Back").click();
+    await expect(heading(page, "Name your community")).toBeVisible();
+    expect((await f.read()).request).toBeNull();
+    await page.getByLabel("Community name").fill("Corrected Name");
+    await button(page, "Continue").click();
+    await expect(heading(page, "Connect storage")).toBeVisible();
+    await button(page, "Save").click();
+    await expect(heading(page, "Addresses")).toBeVisible();
+    await button(page, "Continue").click();
+    await button(page, "Connect wallet").click();
+    await expect(row(page, "Community")).toHaveText("Corrected Name");
+
     wallet.next = secondWallet;
     wallet.calls.length = 0;
     await button(page, "Use another wallet").click();

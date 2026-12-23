@@ -18,6 +18,7 @@ Any copy of this file may start. It checks the release against the digest, takes
 the upgrade program from that release into a folder of root, and starts it. So
 the program always belongs to the release that it installs.
 """
+import errno
 import hashlib
 import json
 import os
@@ -213,6 +214,7 @@ def upgrade(folder, digest, flags, site):
         stage, h.facts = h.stage(), h.done.get("facts")
         if h.facts:
             h.home = h.facts["stateRoot"]
+        h.clear_copies()
         if stage == "done" or (stage == "rolled_back" and "--continue" in flags):
             h.disarm()
             return finish(stage)
@@ -265,7 +267,12 @@ def main(argv):
         # Everything after this knows only the folder, also after a restart.
         argv = [str(folder), digest, *sorted(flags), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:
-        program = install(folder, digest)
+        try:
+            program = install(folder, digest)
+        except OSError as error:
+            shutil.rmtree(LIBRARY / ("." + digest), ignore_errors=True)
+            refuse("upgrade_program_not_installed", folder=str(LIBRARY), cause=errno.errorcode.get(error.errno, type(error).__name__),
+                   next="The site keeps running. Look at the free space of that disk, then repeat the command.")
         os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])
     # Here and not in `install`, which can be the one of an older release.
     point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")

@@ -170,7 +170,9 @@ const scopeOf=(scope:InstalledArtifactVerificationScope)=>{
   assert(found,"invalid_installed_artifact_verification_scope");
   return found;
 };
-/** Create an unforgeable verification scope bounded to one operation. Never share across operations or restarts. */
+/** Create an unforgeable verification scope bounded to one operation. Never share across operations or restarts.
+ * The one exception is the service start's own scope. Requests of that same process may use it to read an
+ * upgrade's records, because a site that was never upgraded reads no release file for them either. */
 export function createInstalledArtifactVerificationScope():InstalledArtifactVerificationScope {
   const scope=Object.freeze({}) as InstalledArtifactVerificationScope;
   verifiedArtifactScopes.set(scope,{verified:new Map(),handed:new Map()});
