@@ -455,10 +455,15 @@ export async function acquireWeb2ServiceControl(
           return;
         }
         await assertHeld();
+        // Everything this owner ran has stopped. A full disk must not keep the
+        // lock, or the service hangs without serving until it is killed.
         await original.record("web2-service-control-stopped", {
           controlDirectory: directory,
           persistentResourcesRetained: true,
           backupAndWriterBarriersReleased: false,
+        }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOSPC" && error.code !== "EDQUOT") throw error;
+          process.stderr.write("The disk is full. The service stopped without its last record.\n");
         });
         await assertHeld();
         const current = await lstat(path);

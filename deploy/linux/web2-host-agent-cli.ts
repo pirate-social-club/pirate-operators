@@ -6,7 +6,8 @@
  *
  * Zero side effects on module import. Never prints secret material or untrusted
  * paths on error. Under systemd Type=notify (NOTIFY_SOCKET set), signals
- * readiness via systemd-notify --ready after the Unix socket is listening.
+ * readiness via systemd-notify --ready after the Unix socket is listening, and
+ * until then asks for more start time while it checks the release on a slow disk.
  * If this agent restarts, the running Web2 host service reattaches by itself. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -69,17 +70,22 @@ export function parseWeb2HostAgentArgs(args: readonly string[]): ParsedWeb2HostA
   return { action, configFile };
 }
 
-async function notifySystemdReadyIfPresent(): Promise<void> {
+/** The unit has no start limit of its own, so systemd stops a start after 90 s.
+ * An installed unit must stay byte for byte the same, so the agent asks instead. */
+const START_EXTENSION = { everyMs: 20_000, bySeconds: 60, forMs: 15 * 60_000 };
+
+async function notifySystemdIfPresent(state: string, timeout = 5_000): Promise<void> {
   if (!process.env.NOTIFY_SOCKET) return;
-  await execFileAsync("/usr/bin/systemd-notify", ["--ready"], {
-    timeout: 5_000,
+  await execFileAsync("/usr/bin/systemd-notify", [state], {
+    timeout,
     env: { PATH: "/usr/bin:/bin", NOTIFY_SOCKET: process.env.NOTIFY_SOCKET },
   });
 }
 
 export async function runWeb2HostAgentCli(
   args: readonly string[],
-  io: { stdout?: (line: string) => void; stderr?: (line: string) => void; verificationScope?: InstalledArtifactVerificationScope } = {},
+  io: { stdout?: (line: string) => void; stderr?: (line: string) => void; verificationScope?: InstalledArtifactVerificationScope;
+    /** Test-only. */ extendEveryMs?: number } = {},
 ) {
   const writeOut = io.stdout ?? ((line: string) => process.stdout.write(line));
   const writeErr = io.stderr ?? ((line: string) => process.stderr.write(line));
@@ -99,6 +105,7 @@ export async function runWeb2HostAgentCli(
 
     let running: Awaited<ReturnType<typeof startWeb2HostAgent>> | undefined;
     let stopRequested = false;
+    const cancellation = new AbortController();
     let stopping = false;
     let finish!: () => void;
     let fail!: (err: unknown) => void;
@@ -118,21 +125,36 @@ export async function runWeb2HostAgentCli(
         if (!stream.listeners("error").includes(ignoreLostTerminal))
           stream.on("error", ignoreLostTerminal);
       stopRequested = true;
+      cancellation.abort(new Error("web2_agent_stopped_before_ready"));
       triggerClose();
     };
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
     process.on("SIGHUP", onSignal);
+    const began = performance.now();
+    const extension = setInterval(() => {
+      if (stopRequested || performance.now() - began > START_EXTENSION.forMs) return;
+      // A lost request is repeated. Without any, the usual limit applies.
+      void notifySystemdIfPresent(`EXTEND_TIMEOUT_USEC=${START_EXTENSION.bySeconds * 1_000_000}`, 15_000).catch(() => {});
+    }, io.extendEveryMs ?? START_EXTENSION.everyMs);
     try {
       running = await startWeb2HostAgent(parsed.configFile, {
+        signal: cancellation.signal,
         notifyReady: async () => {
+          clearInterval(extension);
           if (stopRequested) return;
-          await notifySystemdReadyIfPresent();
+          await notifySystemdIfPresent("READY=1");
         },
       });
       if (stopRequested) triggerClose();
       await done;
+    } catch (error) {
+      // Nothing was opened yet, so there is nothing to clean up.
+      if (stopRequested && error === cancellation.signal.reason)
+        return { ok: true as const, result: { stopped: true } };
+      throw error;
     } finally {
+      clearInterval(extension);
       process.removeListener("SIGINT", onSignal);
       process.removeListener("SIGTERM", onSignal);
       process.removeListener("SIGHUP", onSignal);

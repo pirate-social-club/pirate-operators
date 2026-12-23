@@ -563,6 +563,10 @@ export async function createWeb2Installation(
   // Each Docker command has its own limit. A clock over several of them would
   // also count the evidence saved in between and fail a start on a slow disk.
   const serviceStop = signal ?? new AbortController().signal;
+  // Creating or restarting containers has no clock of its own either: each
+  // Docker command in it has a limit. A service stop does not cut it short,
+  // because a half-created container is refused at the next start.
+  const unhurried = new AbortController().signal;
   // A restart changes StartedAt for both features. An unchanged companion
   // must already have been applied on these instances, or be covered by the
   // exact restart intent being resumed. Never certify a staged file on sight.
@@ -1324,7 +1328,7 @@ export async function createWeb2Installation(
           } else {
             await retain(selected.planDirectory, "web2-start-intent", intent);
             await current();
-            await controller.create(AbortSignal.timeout(180000), current);
+            await controller.create(unhurried, current);
           }
         }
         await retainPublicIngress(ingress, lease);
@@ -1572,7 +1576,7 @@ export async function createWeb2Installation(
             409,
           );
           await controller.start(
-            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            unhurried,
             assertStartBuffer,
           );
         } else {
@@ -1624,12 +1628,12 @@ export async function createWeb2Installation(
           }
           if (!allStopped) {
             await controller.stopForRestart(
-              AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
+              unhurried,
               assertStopBuffer,
             );
           }
           await controller.start(
-            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            unhurried,
             assertStartBuffer,
           );
         }
@@ -1967,7 +1971,7 @@ export async function createWeb2Installation(
             409,
           );
           await controller.start(
-            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            unhurried,
             assertStartBuffer,
           );
         } else {
@@ -2022,12 +2026,12 @@ export async function createWeb2Installation(
           }
           if (!allStopped) {
             await controller.stopForRestart(
-              AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
+              unhurried,
               assertStopBuffer,
             );
           }
           await controller.start(
-            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            unhurried,
             assertStartBuffer,
           );
         }
