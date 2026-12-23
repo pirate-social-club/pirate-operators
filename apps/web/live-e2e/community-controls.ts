@@ -13,7 +13,12 @@ export async function chooseRelease(
     new URL("./fixtures/owner-ui-silence.mp3", import.meta.url),
   );
   const file = { name: filename, mimeType: "audio/mpeg", buffer };
-  await page.locator('input[aria-label="Upload audio"]').setInputFiles(file);
+  const audio = page.locator('input[aria-label="Upload audio"]');
+  const picker = page.locator('input[aria-label="Choose a song file"]');
+  await expect(audio.or(picker).first()).toBeAttached();
+  // A live host starts on New post; choosing a song there opens the form.
+  if (await picker.count()) await picker.setInputFiles(file);
+  await audio.setInputFiles(file);
   await page
     .locator("#song-stem-instrumental")
     .setInputFiles({ ...file, name: "Instrumental-" + filename });
@@ -23,10 +28,9 @@ export async function chooseRelease(
   await expect(page.locator("#song-track-title")).toBeEditable();
   await page.locator("#song-track-title").fill(title);
   await page.locator("#song-lyrics").fill(lyrics);
-  // Song goes straight to Review: this one Next starts the upload.
+  // One page: Post uploads and publishes, and the caller presses it.
   await expect(page.getByRole("checkbox")).toHaveCount(0);
   await expect(page.getByRole("radio", { name: /^(General|18\+)$/ })).toHaveCount(0);
-  await page.getByRole("button", { name: "Next", exact: true }).click();
 }
 export async function retainedRelease(page: Page, accountId: string) {
   return page.evaluate(

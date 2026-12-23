@@ -22,9 +22,9 @@ import {
   IconMusicNote,
   IconShareNetwork,
   IconVideoCamera,
-  Spinner,
   createMediaQuery,
 } from "../design-system.ts";
+import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLivePostView } from "../api-contract.ts";
 import { livePostCard } from "../shell/live-post-card.tsx";
 import {
@@ -34,6 +34,7 @@ import {
 } from "./client.ts";
 import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts";
 import type { KeptFeed, KeptPicture } from "./kept-feed.ts";
+import { FeedSkeleton, frameClass } from "./feed-skeleton.tsx";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
 
 export interface FeedActivity {
@@ -53,10 +54,6 @@ const PAGES = 5;
 
 /** How long after a first list that failed it is asked for again. */
 const RETRY_MS = 2_000;
-
-/** Full screen on a phone, a 9:16 card on a desktop. */
-const frameClass =
-  "relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg";
 
 const activityIcon = {
   study: IconChatCircleDots,
@@ -112,14 +109,19 @@ function FeedVideo(props: {
   const [paused, setPaused] = createSignal(false, { ownedWrite: true });
   const desktop = createMediaQuery("(min-width: 768px)");
   const playing = () => props.context.autoplay() && !paused();
+  // A browser may refuse sound for one video. That one plays muted and says so;
+  // the person's choice stays, and it is asked for again on the next video.
+  const [refused, setRefused] = createSignal(false, { ownedWrite: true });
   // Swiping back to a video plays it, whoever paused it before.
   createEffect(
     () => props.context.active(),
     (active) => {
-      if (!active) setPaused(false);
+      if (active) return;
+      setPaused(false);
+      setRefused(false);
     },
   );
-  const muted = () => props.context.muted() ?? true;
+  const muted = () => refused() || (props.context.muted() ?? true);
 
   const rail = () => (
     <div class="flex flex-col items-center gap-2 md:gap-6" data-feed-rail>
@@ -180,6 +182,7 @@ function FeedVideo(props: {
                 setPaused(playing());
               }}
               onPlayFailed={() => setPaused(true)}
+              onMutedFallback={() => setRefused(true)}
             />
           </Show>
           {/* What is written over a video stays readable on a bright one. */}
@@ -207,7 +210,10 @@ function FeedVideo(props: {
             }
             onToggleMute={() => {
               props.context.markUserInteracted();
-              props.context.reportMuteToggle(!muted());
+              // On a refused video the choice is already sound: a tap only has
+              // to turn it on here.
+              if (refused()) setRefused(false);
+              else props.context.reportMuteToggle(!muted());
             }}
           />
           {/* Both corners clear the phone's 4rem tabs. */}
@@ -245,23 +251,6 @@ function FeedLive(props: { live: PublicLivePostView }) {
     >
       <div class={frameClass}>{livePostCard(props.live)}</div>
     </article>
-  );
-}
-
-function FeedMessage(props: {
-  text: string;
-  action: string;
-  onAction: () => void;
-}) {
-  return (
-    <div class="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
-      <p class="text-lg font-semibold text-foreground" role="status">
-        {props.text}
-      </p>
-      <Button variant="secondary" onClick={() => props.onAction()}>
-        {props.action}
-      </Button>
-    </div>
   );
 }
 
@@ -605,23 +594,31 @@ export function MediaFeed(props: {
     >
       <h1 class="sr-only">For You</h1>
       <Show when={state() === "loading"}>
-        <div class="flex h-full items-center justify-center">
-          <Spinner size="lg" label="Loading" />
-        </div>
+        <FeedSkeleton />
       </Show>
       <Show when={state() === "failed" && !shown()}>
-        <FeedMessage
-          text="Couldn’t load the feed."
-          action="Try again"
-          onAction={() => void read()}
-        />
+        <div class="flex h-full items-center">
+          <ErrorState
+            page
+            error
+            tone="failed"
+            title="Couldn’t load the feed"
+            primaryAction={{ label: "Try again", onClick: () => void read() }}
+          />
+        </div>
       </Show>
       <Show when={state() === "ready" && !shown()}>
-        <FeedMessage
-          text="Nothing here yet"
-          action={hasMore() ? "Load more" : "Browse songs"}
-          onAction={() => (hasMore() ? void read() : props.onBrowse())}
-        />
+        <div class="flex h-full items-center">
+          <ErrorState
+            page
+            tone="calm"
+            title="Nothing here yet"
+            primaryAction={{
+              label: hasMore() ? "Load more" : "Browse songs",
+              onClick: () => (hasMore() ? void read() : props.onBrowse()),
+            }}
+          />
+        </div>
       </Show>
       <Show when={shown()}>
         <VerticalFeed

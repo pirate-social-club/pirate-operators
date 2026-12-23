@@ -30,6 +30,37 @@ test("generated pages are readable with JavaScript disabled and carry preview me
   await context.close();
 });
 
+test("inline locale script sits below CSP and above the stylesheet so boot.js starts without waiting for CSS", async ({ page }) => {
+  let releaseCss!: () => void;
+  const cssHeld = new Promise<void>(resolve => { releaseCss = resolve; });
+  let bootRequestedBeforeCssFinished = false;
+  let cssFinished = false;
+
+  await page.route("**/public/document-v1.css", async route => {
+    await cssHeld;
+    await route.continue();
+    cssFinished = true;
+  });
+  await page.route("**/app/boot.js", async route => {
+    bootRequestedBeforeCssFinished = !cssFinished;
+    releaseCss();
+    await route.continue();
+  });
+
+  const response = await page.goto(`${origin()}/`);
+  expect(response?.status()).toBe(200);
+  const html = await response!.text();
+  const cspIndex = html.indexOf('http-equiv="Content-Security-Policy"');
+  const inlineScriptIndex = html.indexOf("<script>(function resolveInterfaceLanguage");
+  const stylesheetIndex = html.indexOf('<link rel="stylesheet" href="/public/document-v1.css">');
+  const bootScriptIndex = html.indexOf('<script type="module" src="/app/boot.js"></script>');
+  expect(cspIndex).toBeGreaterThan(-1);
+  expect(inlineScriptIndex).toBeGreaterThan(cspIndex);
+  expect(stylesheetIndex).toBeGreaterThan(inlineScriptIndex);
+  expect(bootScriptIndex).toBeGreaterThan(stylesheetIndex);
+  expect(bootRequestedBeforeCssFinished).toBe(true);
+});
+
 test("statuses: deep links, client fallback, real 404 and 410", async ({ page }) => {
   const noSlash = await page.goto(`${origin()}/posts/first-song`);
   expect(noSlash?.status()).toBe(200);

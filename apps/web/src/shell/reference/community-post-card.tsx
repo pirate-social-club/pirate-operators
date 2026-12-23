@@ -1,10 +1,10 @@
 import { livePostCard } from "../live-post-card.tsx";
-import { SongContentFrame } from "../player/song-content-frame.tsx";
 // Independently owned presentation from src/features/community/page-shell/page-shell.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Exact extraction/adapter boundaries: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
 import { Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { CommunityAvatar, IconMusicNote, Type } from "../../design-system.ts";
+import type { LocaleCode } from "../../locale.ts";
 import { SongPlayer } from "./song-player.tsx";
 import {
   ContentOverflowMenu,
@@ -21,25 +21,25 @@ function SongPost(props: {
   detail?: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
   isolatePlayback?: boolean;
+  locale?: LocaleCode;
 }) {
+  // Paper draws a song on a post as the song tile.
   return (
-    <SongContentFrame
+    <SongPlayer
+      compact
+      variant="tile"
+      listed={!props.detail}
+      postId={props.post.id}
       title={props.post.mediaTitle ?? props.post.title}
-      artworkSrc={props.post.mediaSrc}
       artist={props.post.mediaArtist}
+      artworkSrc={props.post.mediaSrc}
       titleHref={props.titleHref}
       nativeNavigation={props.nativeNavigation}
-      detail={props.detail}
-    >
-      <SongPlayer
-        compact
-        postId={props.post.id}
-        title={props.post.mediaTitle ?? props.post.title}
-        cacheAccess={false}
-        crossOrigin={props.crossOrigin}
-        readAccess={props.post.readPlayback}
-      />
-    </SongContentFrame>
+      cacheAccess={false}
+      crossOrigin={props.crossOrigin}
+      locale={props.locale}
+      readAccess={props.post.readPlayback}
+    />
   );
 }
 
@@ -54,6 +54,7 @@ export function CommunityPostCard(props: {
   detail?: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
   isolatePlayback?: boolean;
+  locale?: LocaleCode;
 }) {
   const author = () => props.post.authorHandle ?? "Unknown author";
   return (
@@ -208,6 +209,7 @@ export function CommunityPostCard(props: {
             detail={props.detail}
             crossOrigin={props.crossOrigin}
             isolatePlayback={props.isolatePlayback}
+            locale={props.locale}
           />
         </Show>
       </Show>

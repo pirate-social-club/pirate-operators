@@ -55,7 +55,7 @@ export function closeAvailability(
 ) {
   const row = readiness?.offers?.[offer.offerId];
   if (offer.state !== "open")
-    return { ready: false, reason: "Entries already closed." };
+    return { ready: false, reason: "Offer closed." };
   if (
     readiness?.schema !== "pirate.reward-close-readiness/1" ||
     !Number.isSafeInteger(readiness.checkedAt) ||

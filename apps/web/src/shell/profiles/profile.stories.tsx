@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { expect, within } from "storybook/test";
 import { ProfileCompositionInput } from "../../../test/profile-composition-inputs.tsx";
 
 // Reused from origin/main (`f4605c0`): real CommunityProfilePage over a
@@ -31,4 +32,11 @@ export const ProfileUnavailableOnce: Story = {
 };
 export const ActivityUnavailableOnce: Story = {
   args: { scenario: "activity-error" },
+};
+/** No .pirate handle yet: the profile offers to get one. */
+export const GetHandle: Story = {
+  args: { scenario: "empty", canGetHandle: true },
+  play: async ({ canvasElement }) => {
+    await expect(await within(canvasElement).findByRole("button", { name: "Get handle" })).toBeVisible();
+  },
 };

@@ -122,7 +122,7 @@ export function TelegramConnectionResult(props: {
       </Show>
       <Show when={props.state === "failed"}>
         <Type as="p" role="alert">
-          {props.error ?? "The connection could not finish."}
+          {props.error ?? "That didn’t work. Try again."}
         </Type>
         <Button onClick={() => props.onRetry()}>Try again</Button>
       </Show>

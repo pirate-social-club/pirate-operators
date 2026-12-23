@@ -66,7 +66,7 @@ function createSlot(slot: Slot, changed: () => void) {
     setBusy(true);
     setError("");
     const result = await prepare(file, slot).catch(
-      () => "That image couldn’t be read. Choose another.",
+      () => "That image didn’t work. Choose another.",
     );
     if (current !== generation) return;
     if (typeof result === "string") setError(result);

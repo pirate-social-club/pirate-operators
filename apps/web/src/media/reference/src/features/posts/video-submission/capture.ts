@@ -16,6 +16,7 @@ import {
 } from "mediabunny";
 
 import { GUIDED_TAKE_MAX_DURATION_SECONDS } from "./clip-duration.ts";
+import { acquireScreenWakeLock } from "../../../../../../wake-lock.ts";
 import { playCameraPreview } from "./camera-preview.ts";
 import {
   createCaptureFailureBoundary,
@@ -97,6 +98,7 @@ export async function inspectVideoFile(
   options: {
     readonly maxDurationSeconds?: number;
     readonly requirePortrait?: boolean;
+    readonly canRecord?: boolean;
   } = {},
 ): Promise<File> {
   const declared = file.type.toLowerCase().split(";")[0]?.trim();
@@ -148,6 +150,7 @@ export async function inspectVideoFile(
       averageFrameRate,
       durationSeconds: duration,
       maxDurationSeconds: maxDuration,
+      canRecord: options.canRecord,
     });
     if (problem !== null || video === null)
       throw new VideoCaptureError(
@@ -544,7 +547,9 @@ export async function startOriginalVideoCapture(
   };
   const tracks = stream.getTracks();
   const orientation = globalThis.screen?.orientation;
+  const wakeLock = acquireScreenWakeLock();
   const release = () => {
+    wakeLock.release();
     stopCanvasPump();
     if (!drainAbort.signal.aborted) drainAbort.abort(captureAborted());
     clearInterval(timer);
@@ -761,7 +766,7 @@ export async function startOriginalVideoCapture(
         const failure = new VideoCaptureError(
           changed ? "orientation_lost" : "encoder_failed",
           changed
-            ? "Capture dimensions changed. Retake in one orientation."
+            ? "Don’t turn your phone while recording. Record again."
             : "Recording failed. Try again or upload a video.",
         );
         encodeError ??= failure;

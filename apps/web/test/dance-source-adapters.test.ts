@@ -285,7 +285,7 @@ test("old unknown submit recovers before opposite withdrawal; D1 decision is not
   await c.act(v.result, { operation: "withdraw" }, signal());
   assert.equal(f.calls.includes("recover"), true);
   assert.equal(f.calls.includes("withdraw"), false);
-  assert.equal(danceResultPresentation(v.result).title, "Decision pending");
+  assert.equal(danceResultPresentation(v.result).title, "Still working");
 });
 test("only definite expired submission permits reset; unknown transport remains latched across reload", async () => {
   for (const definite of [false, true]) {

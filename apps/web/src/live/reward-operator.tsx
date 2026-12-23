@@ -100,12 +100,12 @@ export function LiveRewardOperator(props: {
         error instanceof Error
           ? (error as Error & { code?: string }).code ===
             "reward_cutoff_not_confirmed"
-            ? "Waiting for the chain to confirm the cutoff. Refresh in a few minutes; entries have not closed."
+            ? "Still working. Entries have not closed."
             : (error as Error & { code?: string }).code ===
                 "reward_cutoff_not_reached"
               ? "Entries are still open until the cutoff."
               : error.message
-          : "The operation could not complete.",
+          : "That didn’t work. Try again.",
       );
     } finally {
       setBusy(false);

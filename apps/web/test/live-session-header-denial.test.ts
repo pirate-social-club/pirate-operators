@@ -16,7 +16,7 @@ for (const status of [401, 403]) {
       context.mock.method(globalThis, "fetch", async () => response);
       await assert.rejects(
         get("/api/session"),
-        /Sign in|temporarily unavailable/,
+        /Sign in|Couldn’t load the community/,
       );
       assert.equal(reads, 0);
     },
@@ -27,7 +27,7 @@ test("ordinary account-change refusal retains its decoded recovery message", asy
   context.mock.method(globalThis, "fetch", async () =>
     Response.json({ error: "study_account_changed" }, { status: 409 }),
   );
-  await assert.rejects(get("/api/session"), /different account/);
+  await assert.rejects(get("/api/session"), /another account/);
 });
 
 test("a current session response keeps its actual private identity", async (context) => {

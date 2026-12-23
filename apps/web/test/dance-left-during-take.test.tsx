@@ -27,8 +27,7 @@ import {
   simulatedSource,
 } from "./dance-source-fixtures.ts";
 
-const LEFT_THE_PAGE =
-  "The recording stopped when you left the page. Record again.";
+const LEFT_THE_PAGE = "Recording stoppedYou left the page. Record again.";
 const GENERIC =
   "Your recording was interrupted. Resume to continue with the saved recording, if one exists.";
 

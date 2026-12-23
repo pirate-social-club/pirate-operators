@@ -17,6 +17,7 @@ import {
   type TextPostDraft,
 } from "./reference/src/features/posts/text-submission/text-post-panel.tsx";
 import type { TextSubmissionStore } from "./reference/src/features/posts/text-submission/text-submission-store.tsx";
+import { ReleaseStopped } from "./community-song-controller.ts";
 import { PostComposer } from "./reference/src/features/posts/post-composer/post-composer.tsx";
 import type {
   PostComposerProps,
@@ -41,7 +42,11 @@ export interface SongComposerPort {
   };
   /** Actual coordinator submit/reconciliation; never an optimistic receipt. */
   readonly publish: () => Promise<SongSubmissionHandover>;
+  /** How to clear a finished song's saved copy, when that is possible. */
+  readonly startAgain?: (submissionId: string) => (() => void) | undefined;
   readonly chooseFile: (file: File) => void;
+  /** A song is already begun or sent, so Song returns to it. */
+  readonly hasSong?: () => boolean;
   readonly unresolved: () => boolean;
   /** Owned backend-specific composition; defaults to the preserved reference. */
   readonly render?: (events: {
@@ -58,6 +63,8 @@ export interface CommunityPostComposerProps {
   readonly accountId: string;
   readonly client: MediaClient;
   readonly video?: VideoComposerPorts;
+  /** Opens the broadcast, which its owner mounts outside this composer. */
+  readonly onLive?: () => void;
   readonly text?: TextComposerPort;
   readonly song?: SongComposerPort;
   readonly onMediaReady?: (media: ReadyMedia) => void;
@@ -132,6 +139,9 @@ function ComposerSession(props: CommunityPostComposerProps) {
   });
   const [draft, setDraft] = createSignal<TextPostDraft>(emptyTextPostDraft);
   const [submittedSongId, setSubmittedSongId] = createSignal<string>();
+  // A plain flag beside the signal: two taps can arrive before the signal
+  // has written, and the second must not report a failure.
+  let posting = false;
   const [songBusy, setSongBusy] = createSignal(false);
   const [songError, setSongError] = createSignal<string | null>(null);
   const close = () => {
@@ -159,7 +169,8 @@ function ComposerSession(props: CommunityPostComposerProps) {
     props.onOpenChange(false);
   };
   const postSong = async () => {
-    if (songBusy() || !props.song?.capability.allowed) return;
+    if (posting || !props.song?.capability.allowed) return;
+    posting = true;
     setSongBusy(true);
     setSongError(null);
     try {
@@ -174,25 +185,31 @@ function ComposerSession(props: CommunityPostComposerProps) {
         throw new Error("Song receipt changed authority");
       props.song.owner.adopt(receipt);
       setSubmittedSongId(receipt.submissionId);
-    } catch {
-      if (current()) setSongError("Posting didn't finish. Press Post again.");
+    } catch (failure) {
+      if (current() && !(failure instanceof ReleaseStopped))
+        setSongError("Couldn’t post your song.");
     } finally {
+      posting = false;
       if (current()) setSongBusy(false);
     }
   };
   const textAllowed = () => props.text?.capability.allowed === true;
   const songOrVideo = () =>
     props.song?.capability.allowed === true || Boolean(props.video);
+  // A live host's New post stays up even when a restored song turns out to be
+  // sent already; Song is how they get to it.
   const postedSong = () =>
-    props.song?.owner
-      .items()
-      .find(
-        (item) =>
-          item.submissionId ===
-            (submittedSongId() ?? props.initialSongSubmissionId) &&
-          item.accountId === props.accountId &&
-          item.communityId === props.community.id,
-      );
+    mode() === "text" && props.onLive
+      ? undefined
+      : props.song?.owner
+          .items()
+          .find(
+            (item) =>
+              item.submissionId ===
+                (submittedSongId() ?? props.initialSongSubmissionId) &&
+              item.accountId === props.accountId &&
+              item.communityId === props.community.id,
+          );
   return (
     <Show
       when={postedSong()}
@@ -211,11 +228,12 @@ function ComposerSession(props: CommunityPostComposerProps) {
                   unavailable={
                     !props.accountId
                       ? "Choose your active community profile before posting."
-                      : !textAllowed() && !songOrVideo()
-                        ? "Posting isn’t available right now."
+                      : !textAllowed() && !songOrVideo() && !props.onLive
+                        ? "Not available here."
                         : undefined
                   }
-                  textUnavailable={!textAllowed() && songOrVideo()}
+                  textUnavailable={!textAllowed() && (songOrVideo() || Boolean(props.onLive))}
+                  onLive={props.onLive}
                   onSong={
                     props.song?.capability.allowed
                       ? (file) => {
@@ -224,6 +242,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
                         }
                       : undefined
                   }
+                  onResumeSong={props.song?.hasSong?.() ? () => setMode("song") : undefined}
                   onVideo={props.video ? () => setMode("video") : undefined}
                 />
               }
@@ -283,6 +302,7 @@ function ComposerSession(props: CommunityPostComposerProps) {
           onClose={close}
           onCheck={props.song!.owner.check}
           onRetry={props.song!.owner.retry}
+          onStartAgain={props.song?.startAgain?.(item().submissionId)}
           onBindOriginal={props.song!.owner.bindOriginal}
           onRetryOriginal={props.song!.owner.retryOriginal}
           onDismiss={(id) => {

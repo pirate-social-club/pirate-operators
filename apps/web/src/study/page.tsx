@@ -22,6 +22,7 @@ import {
   ensureStudyEnrollment,
   type StudyEnrollmentView,
 } from "../live/study-enrollment.ts";
+import { readableError } from "../ui/readable-error.ts";
 
 export interface StudyPageProps {
   postId: string;
@@ -85,7 +86,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const [error, setError] = createSignal("");
   const [auth, setAuth] = createSignal(false);
   const [authMessage, setAuthMessage] = createSignal(
-    "Sign in again to continue.",
+    "You were signed out. Sign in again.",
   );
   const [publication, setPublication] =
     createSignal<LearningPublicationView | null>(null);
@@ -189,11 +190,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       );
     } catch (error) {
       if (!current() || generation !== revision) return;
-      setError(
-        error instanceof Error
-          ? error.message
-          : "This study session couldn't be loaded.",
-      );
+      setError(readableError(error, "Try again."));
     }
   }
   function observe(lesson: StudyLesson) {
@@ -294,7 +291,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
             fallback={<StudyLoading onExit={props.onExit} />}
           >
             <StudyRouteLoadFailureState
-              title="Study unavailable"
+              title="Couldn’t load this lesson"
               description={error()}
               onRetry={() => void load()}
               onGoHome={props.onExit}

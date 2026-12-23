@@ -1,0 +1,312 @@
+// The page states (Paper Patterns/States/PageStates) through the real app
+// entry, with only HTTP stubbed. Ways this can fail:
+//  1. A community that is not open yet shows an error, words about networks or
+//     registration, a Try again, or controls that cannot work yet.
+//  2. Two messages at once: a line above the page as well as the page's own.
+//  3. The wrong state wins. The order is: not open, could not load, signed out,
+//     then the page's own.
+//  4. Nothing rechecks, or it rechecks too often, keeps going while the tab is
+//     hidden or after opening, or restarts the wait on reload.
+//  5. When it opens, the visitor lands somewhere other than what they asked for.
+//  6. Server or browser text reaches the page: a code, "Failed to fetch".
+//  7. "Sign in" flashes while the session is still being checked, or is shown
+//     where signing in is not possible.
+//  8. A public page is hidden from a signed-out visitor.
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
+
+const id = "0x" + "1".repeat(64);
+const postId = "0x" + "2".repeat(64);
+const CONFIG = "/.well-known/pirate-client.json";
+
+interface Server {
+  community: "open" | "not-open" | "broken" | "offline" | "slow";
+  session: "out" | "in" | "pending" | "broken" | "refused";
+  signIn: boolean;
+  reads: string[];
+  release?: () => void;
+}
+
+let server: Server;
+let host: HTMLElement;
+let dispose: (() => void) | undefined;
+
+const fail = (status: number, error: string) => Response.json({ error }, { status });
+
+async function answer(input: RequestInfo | URL): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+  server.reads.push(url.pathname);
+  if (url.pathname === "/api/session") {
+    if (server.session === "pending")
+      await new Promise<void>((resolve) => { server.release = resolve; });
+    if (server.session === "broken") return fail(500, "internal_error");
+    if (server.session === "refused") return fail(403, "session_refused");
+    if (server.session !== "in") return fail(401, "session_required");
+    return Response.json({ authenticated: true, authorId: "0x" + "3".repeat(64), mossAddress: "0x" + "4".repeat(40),
+      csrf: "c", creator: null, pendingConnection: null, publicResults: "on", publisher: false });
+  }
+  if ([CONFIG, "/api/public/community", "/api/capabilities", "/api/feed"].includes(url.pathname)) {
+    if (server.community === "slow") await new Promise<void>(() => {});
+    if (server.community === "offline") throw new TypeError("Failed to fetch");
+    if (server.community === "broken") return fail(500, "community_storage_unreadable");
+    if (server.community === "not-open") return fail(503, "community_registration_confirming");
+  }
+  if (url.pathname === "/api/live/posts")
+    return Response.json({ schema: "pirate.community-live-posts/1", communityId: id, livePosts: [] });
+  if (url.pathname === CONFIG)
+    return Response.json({ schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin,
+      apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
+  if (url.pathname === "/api/public/community")
+    return Response.json({ communityId: id, name: "Harbor Collective", posts: [{
+      manifest: { schema: "pirate.community-post/3", postId, authorId: "0x" + "5".repeat(64), title: "Harbor Lights", language: "en", rating: "general" },
+      audioUrl: "/api/public/posts/" + postId + "/audio", postUrl: "/api/public/posts/" + postId, transactionHash: id }] });
+  if (url.pathname === "/api/capabilities")
+    return Response.json({ schema: "pirate.community-capabilities/1", signIn: server.signIn, study: true,
+      learningServiceMode: "internal", policyVersion: "x" });
+  if (url.pathname === "/api/logout") {
+    server.session = "out";
+    return Response.json({});
+  }
+  return fail(404, "not_found");
+}
+
+/** Let real I/O finish: the stubbed replies and the lazy parts of the page. */
+const turn = async (times = 30) => {
+  for (let n = 0; n < times; n++) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+async function open(url: string, set: Partial<Server> = {}) {
+  server = { community: "open", session: "out", signIn: true, reads: [], ...set };
+  history.replaceState(null, "", url);
+  host = document.body.appendChild(document.createElement("div"));
+  host.id = "app";
+  vi.resetModules();
+  const app = await import("../src/live/entry.tsx");
+  dispose = app.disposeApplication;
+}
+
+const text = () => host.textContent ?? "";
+const shows = (words: string) => vi.waitFor(() => expect(text()).toContain(words), { timeout: 30_000, interval: 100 });
+const buttons = (name: string) =>
+  [...host.querySelectorAll("button, a")].filter((node) => node.textContent!.trim() === name) as HTMLElement[];
+const marks = () => [...host.querySelectorAll("[data-status-glyph]")].map((n) => n.getAttribute("data-status-glyph"));
+const reads = () => server.reads.filter((path) => path === CONFIG).length;
+
+function hidden(value: boolean) {
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (value ? "hidden" : "visible") });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+beforeEach(() => {
+  vi.stubGlobal("fetch", answer);
+  localStorage.clear();
+});
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  vi.useRealTimers();
+  Reflect.deleteProperty(document, "visibilityState");
+  document.body.replaceChildren();
+});
+
+const RAW = /registration|confirming|network|_|TypeError|Failed to fetch|\bHTTP\b/;
+
+test.each([
+  "/", "/#/community", "/#/songs", "/#/account", "/#/settings", "/#/notifications", "/#/publish",
+  "/wallet", `/?study=${postId}`, `/#/live-payment/${"a".repeat(64)}`,
+])("a community that is not open yet is the only thing on %s", async (url) => {
+  await open(url, { community: "not-open" });
+  await shows("Almost ready");
+  expect(text()).toBe("Almost readyThis page will open by itself in a few minutes.");
+  expect(host.querySelectorAll("button, a, nav")).toHaveLength(0);
+  expect(marks()).toEqual(["waiting"]);
+});
+
+test("it rechecks by itself, waits while hidden, then opens the page that was asked for", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  await open("/#/notifications", { community: "not-open" });
+  for (let n = 0; n < 200 && !text().includes("Almost ready"); n++) await turn();
+  expect(text()).toContain("Almost ready");
+  const after = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); await turn(); };
+  let seen = reads();
+  await after(14_000);
+  expect(reads()).toBe(seen);
+  await after(1_000);
+  expect(reads()).toBe(seen + 1);
+  // Eight checks in the first two minutes, then every thirty seconds.
+  for (let n = 0; n < 7; n++) await after(15_000);
+  expect(reads()).toBe(seen + 8);
+  await after(15_000);
+  expect(reads()).toBe(seen + 8);
+  await after(15_000);
+  expect(reads()).toBe(seen + 9);
+  // A recheck is one light read, not the whole load.
+  expect(server.reads.filter((path) => path === "/api/session")).toHaveLength(1);
+  hidden(true);
+  seen = reads();
+  await after(5 * 60_000);
+  expect(reads()).toBe(seen);
+  hidden(false);
+  await turn();
+  expect(reads()).toBe(seen + 1);
+  server.community = "open";
+  await after(30_000);
+  for (let n = 0; n < 200 && !text().includes("Sign in to see notifications"); n++) await turn();
+  expect(text()).toContain("Sign in to see notifications");
+  expect(location.hash).toBe("#/notifications");
+  seen = reads();
+  await after(5 * 60_000);
+  expect(reads()).toBe(seen);
+});
+
+test("the slow wording comes fifteen minutes after this visitor first saw it", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  await open("/#/community", { community: "not-open" });
+  for (let n = 0; n < 200 && !text().includes("Almost ready"); n++) await turn();
+  await vi.advanceTimersByTimeAsync(14 * 60_000);
+  await turn();
+  expect(buttons("Check again")).toHaveLength(0);
+  // A reload does not start the wait again.
+  dispose!();
+  document.body.replaceChildren();
+  await open("/#/community", { community: "not-open" });
+  for (let n = 0; n < 200 && !text().includes("Almost ready"); n++) await turn();
+  await vi.advanceTimersByTimeAsync(60_000);
+  await turn();
+  expect(text()).toContain("This is taking longer than usual.");
+  server.community = "open";
+  buttons("Check again")[0]!.click();
+  for (let n = 0; n < 200 && !text().includes("Harbor Lights"); n++) await turn();
+  expect(text()).toContain("Harbor Lights");
+});
+
+test.each([
+  ["/#/community", "Couldn’t load songs"],
+  ["/#/notifications", "Couldn’t load notifications"],
+  ["/#/account", "Couldn’t load your profile"],
+  ["/#/settings", "Couldn’t load your settings"],
+  ["/#/songs", "Couldn’t load your songs"],
+])("a failed load is one message with one button on %s", async (url, title) => {
+  await open(url, { community: "broken" });
+  await shows(title);
+  expect(marks()).toEqual(["failed"]);
+  expect(buttons("Try again")).toHaveLength(1);
+  expect(buttons("Sign in")).toHaveLength(0);
+  expect(host.querySelector("#app-content")!.textContent).not.toMatch(RAW);
+  server.community = "open";
+  buttons("Try again")[0]!.click();
+  await vi.waitFor(() => expect(text()).not.toContain(title), { timeout: 30_000, interval: 100 });
+});
+
+test.each(["/#/account", "/#/settings"])("a member can still sign out from %s while nothing loads", async (url) => {
+  await open(url, { community: "broken", session: "in" });
+  await shows("Try again");
+  await vi.waitFor(() => expect(buttons("Sign out")).toHaveLength(1), { timeout: 30_000, interval: 100 });
+  buttons("Sign out")[0]!.click();
+  await vi.waitFor(() => expect(server.reads).toContain("/api/logout"), { timeout: 30_000, interval: 100 });
+});
+
+test("no connection says so, in our words", async () => {
+  await open("/#/community", { community: "offline" });
+  await shows("Can’t connect");
+  expect(text()).toContain("Check your connection.");
+  expect(host.querySelector("#app-content")!.textContent).not.toMatch(RAW);
+});
+
+test.each([
+  ["/wallet", "Sign in to see your wallet"],
+  ["/#/account", "Sign in to see your profile"],
+  ["/#/settings", "Sign in to change your settings"],
+  ["/#/notifications", "Sign in to see notifications"],
+  ["/#/publish", "Sign in to post"],
+  ["/#/songs", "Sign in to see your songs"],
+])("signed out on %s is calm, with one Sign in", async (url, title) => {
+  await open(url);
+  await shows(title);
+  expect(marks()).toEqual(["calm"]);
+  expect(buttons("Sign in")).toHaveLength(1);
+});
+
+test("a refused session reads as signed out, with a way back in", async () => {
+  await open("/#/account", { session: "refused" });
+  await shows("Sign in to see your profile");
+  expect(marks()).toEqual(["calm"]);
+  expect(buttons("Sign in")).toHaveLength(1);
+  expect(buttons("Try again")).toHaveLength(0);
+});
+
+test("a signed-out visitor still reads the public community", async () => {
+  await open("/#/community");
+  await shows("Harbor Lights");
+  expect(marks()).toEqual([]);
+});
+
+test("nothing says Sign in while the session is being checked", async () => {
+  await open("/#/notifications", { session: "pending" });
+  await shows("Notifications");
+  await vi.waitFor(() => expect(server.release).toBeDefined(), { timeout: 30_000 });
+  await turn(200);
+  expect(text()).not.toContain("Sign in");
+  expect(host.querySelector("[data-list-skeleton]")).not.toBeNull();
+  server.session = "out";
+  server.release!();
+  await shows("Sign in to see notifications");
+});
+
+test.each(["/#/notifications", "/wallet"])("nothing says Sign in on %s before the community answers", async (url) => {
+  await open(url, { community: "slow" });
+  await vi.waitFor(() => expect(server.reads).toContain("/api/session"), { timeout: 30_000 });
+  await turn(200);
+  expect(text()).not.toContain("Sign in to");
+  expect(host.querySelector("[data-list-skeleton]")).not.toBeNull();
+});
+
+test("a practice link opens by itself once the community does", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  await open(`/?study=${postId}`, { community: "not-open" });
+  for (let n = 0; n < 200 && !text().includes("Almost ready"); n++) await turn();
+  server.community = "open";
+  await vi.advanceTimersByTimeAsync(15_000);
+  for (let n = 0; n < 400 && !text().includes("Sign in to study"); n++) await turn();
+  expect(text()).toContain("Sign in to study");
+  expect(host.querySelector(".live-study-overlay h1")!.textContent).toBe("Harbor Lights");
+  expect(location.search).toBe(`?study=${postId}`);
+});
+
+test("a session that could not be checked is a failed load, not signed out", async () => {
+  await open("/wallet", { session: "broken" });
+  await shows("Couldn’t load your wallet");
+  expect(text()).not.toContain("Sign in");
+  expect(buttons("Try again")).toHaveLength(1);
+});
+
+test("where signing in is off there is no button to press", async () => {
+  await open("/#/notifications", { signIn: false });
+  await shows("Sign in to see notifications");
+  await turn(200);
+  expect(buttons("Sign in")).toHaveLength(0);
+});
+
+test("a signed-out practice link shows the song and one button", async () => {
+  await open(`/?study=${postId}`);
+  await shows("Sign in to study");
+  expect(host.querySelector(".live-study-overlay h1")!.textContent).toBe("Harbor Lights");
+  expect(buttons("Sign in to study")).toHaveLength(1);
+});
+
+test("a payment link does not say the post is unavailable while it loads", async () => {
+  await open(`/#/live-payment/${"a".repeat(64)}`, { session: "pending" });
+  await vi.waitFor(() => expect(server.release).toBeDefined(), { timeout: 30_000 });
+  await turn(200);
+  expect(text()).not.toContain("This isn’t here");
+  expect(host.querySelector("[data-list-skeleton]")).not.toBeNull();
+});
+
+test("a practice link to a missing song is one message with a way on", async () => {
+  await open(`/?study=${id}`);
+  await shows("This isn’t here");
+  expect(marks()).toEqual(["calm"]);
+  expect(text()).not.toContain("Harbor Lights");
+  expect(buttons("Browse songs")).toHaveLength(1);
+});

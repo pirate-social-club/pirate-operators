@@ -31,6 +31,7 @@ import {
   KaraokePlaybackGraph,
   type KaraokePlaybackInterruption,
 } from "./playback-graph.ts";
+import { acquireScreenWakeLock } from "../wake-lock.ts";
 // A TypeScript AudioWorklet must be bundled as a module URL, or addModule
 // receives an uncompiled data URL in the built application.
 import workletModuleUrl from "./capture-processor.ts?worker&url";
@@ -118,6 +119,20 @@ export function useKaraokeCapture(
   const enabledTicketId = createMemo(() =>
     options.enabled ? options.ticketId : null,
   );
+  const wakeLockNeeded = createMemo(() => {
+    const status = state()?.status;
+    return (
+      status === "requesting-mic" ||
+      status === "connecting" ||
+      status === "reconnecting" ||
+      status === "active"
+    );
+  });
+  createEffect(wakeLockNeeded, (needed) => {
+    if (!needed) return;
+    const lock = acquireScreenWakeLock();
+    return () => lock.release();
+  });
   createEffect(enabledTicketId, (ticketId) => {
     if (!ticketId) {
       recoveryGeneration += 1;

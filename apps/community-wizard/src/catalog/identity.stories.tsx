@@ -4,7 +4,8 @@ import { IdentityPreview } from "./identity-preview.tsx";
 // Proposed frames: community avatar and cover beside the name, and the bot
 // profile on the Telegram step. Not yet on the approved Paper board.
 const meta = {
-  title: "Wizard/Screens/Community preview/Identity",
+  id: "wizard-screens-community-preview-identity",
+  title: "Wizard/Screens/Community preview (prototype)/Identity",
   tags: ["screen"],
   component: IdentityPreview,
 } satisfies Meta<typeof IdentityPreview>;

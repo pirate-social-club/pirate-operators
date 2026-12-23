@@ -4,9 +4,9 @@ import type { StudyingAttemptRejection } from "./studying-route-model.ts";
 /** Product floor for browser-reported elapsed capture time, not decoded audio. */
 export const STUDY_MIN_RECORDING_DURATION_MS = 1_000;
 export const STUDY_SHORT_RECORDING_MESSAGE =
-  "Record for at least one second, then try again.";
+  "Record at least one second.";
 export const STUDY_PROVIDER_REVIEW_MESSAGE =
-  "This lesson can't continue. Start a new one.";
+  "This lesson ended. Start a new one.";
 
 /** Handle declared recovery details before the generic 400/409 reload path. */
 export function studyingRecordingFailure(

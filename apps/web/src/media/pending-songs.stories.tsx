@@ -11,7 +11,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Feed cards for submitted songs in progress, paused on the server, review, failure, published, and post-reload restored states.",
+          "Feed cards for submitted songs in progress, paused on the server, failure, published, and post-reload restored states.",
       },
     },
   },
@@ -97,24 +97,6 @@ export const PausedOnServer: Story = {
             resumable: true,
             reasonCode: "catalog_pending",
             progress: { completed: 5, total: 6 },
-          },
-        },
-      ]}
-    />
-  ),
-};
-
-export const ManualReview: Story = {
-  render: () => (
-    <PendingList
-      items={[
-        {
-          ...baseItem,
-          view: {
-            status: "manual_review",
-            submissionId: baseItem.submissionId,
-            reasonCode: "review_required",
-            reviewRef: "review-1",
           },
         },
       ]}

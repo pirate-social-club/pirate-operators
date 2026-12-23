@@ -1,7 +1,6 @@
 // Coordinator browser harness only. Drives the actual owned composition and
 // copied original controller/steps; it does not pretend to be a release service.
 import { render } from "@solidjs/web";
-import { createSignal } from "solid-js";
 import { CommunitySongComposer } from "../src/media/community-ui/post-composer.tsx";
 import { OWNER_RELEASE_POLICY } from "../src/media/community-contracts.ts";
 function check(value: unknown, message: string): asserts value {
@@ -12,10 +11,7 @@ const settle = () =>
     requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
   );
 async function composerCase(root: HTMLElement, policy: string) {
-  let prepareCalls = 0,
-    posted = 0,
-    finish!: (value: boolean) => void;
-  const [prepared, setPrepared] = createSignal(false);
+  let posted = 0;
   const file = new File(["fixture"], "fixture.mp3", { type: "audio/mpeg" });
   const dispose = render(
     () => (
@@ -33,26 +29,7 @@ async function composerCase(root: HTMLElement, policy: string) {
         release={{
           authorized: () => true,
           policy: () => policy,
-          language: () => "en",
           issue: () => "",
-        }}
-        songFlowRuntime={{
-          get prepared() {
-            return prepared();
-          },
-          get retained() {
-            return prepared();
-          },
-          locked: false,
-          prepare: async () => {
-            prepareCalls++;
-            return new Promise<boolean>((resolve) => {
-              finish = (value) => {
-                setPrepared(value);
-                resolve(value);
-              };
-            });
-          },
         }}
         submit={{
           label: "Post",
@@ -81,48 +58,22 @@ async function composerCase(root: HTMLElement, policy: string) {
   try {
     await settle();
     noReleaseSettings("Song");
-    const next = button("Next");
-    check(next, "source Song Next absent");
-    // Song's Next uploads straight away; there is no release-settings step.
-    next.click();
-    button("Next")?.click();
-    await settle();
-    check(
-      Number(prepareCalls) === 1,
-      "duplicate preparation escaped original advancing guard",
-    );
-    finish(false);
-    await settle();
-    check(
-      button("Next") && !button("Post"),
-      "failed prepare advanced",
-    );
-    button("Next")!.click();
-    await settle();
-    finish(true);
-    await settle();
-    check(
-      root.textContent?.includes("Review") &&
-        !root.textContent?.includes("Remix and sell"),
-      "backend review claims unsupported licensing",
-    );
-    check(!root.textContent?.includes("Declared rating"), "unexpected age on Review");
+    // One page and one button: nothing to advance to, nothing to review.
+    check(!button("Next") && !button("Continue"), "a second step is offered");
+    check(!root.textContent?.includes("Remix and sell"), "form claims unsupported licensing");
+    check(!root.textContent?.includes("Declared rating"), "unexpected age on the form");
+    check(!root.textContent?.includes("Language"), "the form asks for a language");
     for (const path of ["/terms", "/privacy"])
       check(!root.querySelector(`a[href="${path}"]`), `unexpected in-flow ${path} link`);
-    noReleaseSettings("Review");
-    check(!button("Change"), "uploaded draft offered Change on fixed fields");
-    check(root.textContent?.includes("English"), "review omitted the language");
     const post = button("Post");
     check(post, "source Post action absent");
     post.click();
     check(posted === 1, "actual submit callback not used");
     return {
       cases: [
-        "source step composition",
-        "Song uploads with no release-settings step",
-        "same-call duplicate guard",
-        "failed prepare stays",
-        "prepared review submits",
+        "one-page composition",
+        "no release settings or language",
+        "Post submits",
       ],
       acceptance: "fixture UI only, no provider or publication",
     };

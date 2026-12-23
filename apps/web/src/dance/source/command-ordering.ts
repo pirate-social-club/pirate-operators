@@ -29,7 +29,7 @@ export function originalHoldCopy(error: unknown): string | null {
     error instanceof Error &&
     error.message.startsWith("dance_legacy_original_missing")
   )
-    return "This saved request is missing its original command details. It remains held; no replacement recording was started.";
+    return "This recording is on hold.";
   if (!(error instanceof DanceOriginalHeldError)) return null;
   const e = error.original;
   let id = e.commandId;

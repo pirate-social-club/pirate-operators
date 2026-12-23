@@ -1,4 +1,5 @@
 import type { CommunityJoinView } from "../api-contract.ts";
+import { readableError, ShownError } from "../ui/readable-error.ts";
 
 export interface MemberOwner {
   /** Local generation identity only. Never sent as ownership authority. */
@@ -13,14 +14,14 @@ export interface MembershipState {
   readonly joinUncertain: boolean;
   readonly error: string | null;
 }
-export class MemberActionError extends Error {
+export class MemberActionError extends ShownError {
   readonly code: string;
   constructor(code: string, message: string) { super(message); this.code = code; }
 }
 class MemberRefusal extends Error {
   readonly view: CommunityJoinView;
   constructor(view: CommunityJoinView) {
-    super(view.state === "blocked" ? view.correction : "The original request was refused.");
+    super(view.state === "blocked" ? view.correction : "You can’t do this.");
     this.view = view;
   }
 }
@@ -38,7 +39,7 @@ const integer = (value: unknown): value is number =>
 
 function base(value: unknown, schema: string): asserts value is Record<string, unknown> {
   if (!record(value) || value.schema !== schema || !text(value.ownerScope) ||
-    !integer(value.revision)) throw Error("The community response could not be verified.");
+    !integer(value.revision)) throw new ShownError("Something went wrong.");
 }
 export function decodeJoin(value: unknown): CommunityJoinView {
   base(value, "pirate.community-join/1");
@@ -49,7 +50,7 @@ export function decodeJoin(value: unknown): CommunityJoinView {
     (value.state === "blocked" &&
       ["admission_refused", "policy_unavailable", "service_unavailable"].includes(String(value.reason)) &&
       text(value.correction));
-  if (!valid) throw Error("The membership response could not be verified.");
+  if (!valid) throw new ShownError("Something went wrong.");
   return value as unknown as CommunityJoinView;
 }
 /** One small owner-scoped controller. Server intent/journal owns durability.
@@ -92,7 +93,7 @@ export function createCommunityMembership(options: {
       sync();
       if (!owner || g !== generation || current.key !== owner.key ||
         current.csrf !== owner.csrf)
-        throw new MemberActionError("stale", "This account or view changed. Check the original request.");
+        throw new MemberActionError("stale", "This changed. Check again.");
       return current;
     };
   }
@@ -109,20 +110,20 @@ export function createCommunityMembership(options: {
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
       guard();
-      if (abort.signal.aborted) throw new MemberActionError("unavailable", "The response is unknown. Check the original request.");
+      if (abort.signal.aborted) throw new MemberActionError("unavailable", "Couldn’t confirm it. Check before you try again.");
       // Mask private state at the HTTP boundary, even for HTML/empty bodies.
       if (response.status === 401 || response.status === 403) {
         const status = response.status;
         clear(); ownerScope = null;
         options.authLost(status);
-        throw new MemberActionError("sign_in", "Sign in again to check the original request.");
+        throw new MemberActionError("sign_in", "You were signed out. Sign in again.");
       }
       const unavailable = () => new MemberActionError("unavailable",
-        response.status === 429 ? "Please wait, then check the original request." :
-          "The community service is unavailable. Check the original request again.");
+        response.status === 429 ? "Still working. Check again in a moment." :
+          "Couldn’t reach the community. Check again.");
       const result: unknown = await response.json().catch(() => { throw unavailable(); });
       guard();
-      if (abort.signal.aborted) throw new MemberActionError("unavailable", "The response is unknown. Check the original request.");
+      if (abort.signal.aborted) throw new MemberActionError("unavailable", "Couldn’t confirm it. Check before you try again.");
       if (!response.ok) {
         // Actual producer refusals use 503/422, not success status. No other
         // error-status body may manufacture accepted/queued/consumed facts.
@@ -139,13 +140,13 @@ export function createCommunityMembership(options: {
     if (ownerScope !== null && value.ownerScope !== ownerScope) {
       clear(); ownerScope = null;
       options.authLost("scope_changed");
-      throw new MemberActionError("sign_in", "The owner scope changed. Sign in again before continuing.");
+      throw new MemberActionError("sign_in", "You were signed out. Sign in again.");
     }
-    if (value.revision < joinRevision) throw Error("The community returned an older revision. Check again.");
+    if (value.revision < joinRevision) throw new ShownError("The community returned an older revision. Check again.");
     ownerScope = value.ownerScope;
     joinRevision = value.revision;
   }
-  const message = (error: unknown) => error instanceof Error ? error.message : "Check the original request again.";
+  const message = (error: unknown) => readableError(error, "Check again.");
   const stale = (error: unknown) => error instanceof MemberActionError &&
     (error.code === "stale" || error.code === "sign_in");
   async function readJoin(guard: () => MemberOwner) {
@@ -153,7 +154,7 @@ export function createCommunityMembership(options: {
     const value = decodeJoin(await request("/api/community/join", guard));
     guard(); acceptScope(value);
     if (state.join?.state === "accepted" && value.state !== "accepted")
-      throw Error("Membership could not be reconciled. Check again.");
+      throw new ShownError("Couldn’t confirm it. Check again.");
     joinReadAt = value.state === "unknown" ? now() + value.retryAfterMs : 0;
     update({ join: value, joinUncertain: value.state === "unknown" });
   }

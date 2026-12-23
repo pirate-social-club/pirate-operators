@@ -1,7 +1,8 @@
 import { DanceAsyncResizeStory } from "../../test/dance-async-resize-story-fixtures.tsx";
 
 export default {
-  title: "Dance/Flows/Async resize repair",
+  id: "dance-flows-async-resize-repair",
+  title: "Dance/Flows/Regressions/Async resize",
   // The tier lives in metadata so the sidebar can group feature-first.
   tags: ["flow"],
   globals: { viewport: { value: "dancePhone" } },
@@ -11,7 +12,7 @@ export default {
       dancePhone: { name: "Dance phone", styles: { width: "390px", height: "844px" } },
       danceDesktop: { name: "Dance desktop", styles: { width: "1280px", height: "800px" } },
     } },
-    docs: { description: { component: "UNRUN engineering boundary extensions, no exact Paper frame. Actual product pages/original machine/controllers with named simulated owner/media/camera/HTTP/storage. The play changes a live browse-only scenario during a deferred operation; actual native viewport resize is a separate required Root gate. No original plays or assertions removed. Shared font/harness and design acceptance remain held." } },
+    docs: { description: { component: "Switch between recording and browsing while a camera or upload request is pending. These examples simulate the device, account and network. Check actual viewport changes in a browser." } },
   },
 };
 async function until(root: HTMLElement, check: () => boolean) {

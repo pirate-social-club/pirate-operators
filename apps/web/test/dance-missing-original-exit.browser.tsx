@@ -23,7 +23,7 @@ export async function runDanceMissingOriginalExitBrowserCase(host: HTMLElement) 
   try {
     await until(() => !!findButton("Preview recording"));
     findButton("Preview recording")!.click();
-    await until(() => host.textContent?.includes("The preview isn’t available") === true);
+    await until(() => host.textContent?.includes("Couldn’t load the preview.") === true);
     if (host.querySelector("video"))
       throw new globalThis.Error("Missing original produced a preview");
     noRecapture();

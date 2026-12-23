@@ -565,15 +565,17 @@ export async function startStudy(page: Page) {
     .getByRole("link", { name: "Study", exact: true })
     .click();
 }
+// A signed-out activity names itself on its one button.
+const signInButton = /^Sign in( to (study|sing))?$/;
 export async function signInCurrent(page: Page) {
   await page
-    .getByRole("button", { name: "Sign in", exact: true })
+    .getByRole("button", { name: signInButton })
     .first()
     .click();
   if (new URL(page.url()).searchParams.has("study")) {
     await expect(studyOverlay(page)).toBeVisible();
     await expect(
-      studyOverlay(page).getByRole("button", { name: "Sign in", exact: true }),
+      studyOverlay(page).getByRole("button", { name: signInButton }),
     ).toHaveCount(0);
   } else {
     await expect(

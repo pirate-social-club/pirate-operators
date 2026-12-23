@@ -8,9 +8,9 @@ type KaraokePublication = {
 type Shown = "pending" | "confirming" | "private" | "failed" | "published";
 const WORDS: Record<Shown, string> = {
   pending: "Your result is saved but not published yet.",
-  confirming: "Publication is awaiting confirmation.",
+  confirming: "Still working.",
   private: "Your result is saved but not published.",
-  failed: "Your result is saved but could not be published.",
+  failed: "Saved, but not published.",
   published: "Your result is published.",
 };
 

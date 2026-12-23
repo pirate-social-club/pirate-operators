@@ -68,7 +68,9 @@ export interface StudyingClient {
 
 /** Microphone seam: start capture, then return the exact bounded audio bytes. */
 export interface StudyingRecorder {
-  start: () => Promise<void>;
+  start: (options?: {
+    onInterrupted?: (message: string) => void;
+  }) => Promise<void>;
   stop: () => Promise<{
     audio: Blob;
     contentType: "audio/webm" | "audio/ogg" | "audio/mp4" | "audio/wav";

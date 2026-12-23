@@ -30,3 +30,21 @@ export function seekMedia(
   media.currentTime = Math.max(0, Math.min(duration, ms / 1000));
   return true;
 }
+
+// A native pause cannot cancel a start that is still waiting for access
+// or metadata. Keep that intent with the session that owns the element.
+const managed = new WeakMap<HTMLMediaElement, () => void>();
+
+export function registerPlaybackPause(
+  media: HTMLMediaElement,
+  pause: () => void,
+) {
+  managed.set(media, pause);
+  return () => managed.delete(media);
+}
+
+export function pauseMedia(media: HTMLMediaElement) {
+  const pause = managed.get(media);
+  if (pause) pause();
+  else media.pause();
+}

@@ -45,6 +45,8 @@ interface Release {
   postId: string;
   jobId: string;
   phase: ReleasePhase;
+  /** Set where a test needs a particular reason for a job that ended. */
+  errorCode?: string;
   master: Buffer | null;
   artwork: Buffer | null;
   sealed: boolean;
@@ -718,12 +720,12 @@ export async function serveCommunity(
         submissionId: row.submissionId,
         postId: row.postId,
         phase: row.phase,
-        errorCode:
-          row.phase === "failed"
+        errorCode: row.errorCode ??
+          (row.phase === "failed"
             ? "fixture_rejected"
             : row.phase === "held"
               ? "fixture_held"
-              : null,
+              : null),
         resumable: row.phase === "uncertain",
       });
     }
@@ -945,13 +947,14 @@ export async function serveCommunity(
     storedUploads: () => counts.stored,
     uploadCalls: () => counts.upload,
     counts,
-    phase(value: ReleasePhase) {
+    phase(value: ReleasePhase, errorCode?: string) {
       if (!current()) throw new Error("No fixture job");
       if (value === "published") {
         expect(current()!.sealed).toBe(true);
         expect(current()!.master).toBeTruthy();
       }
       current()!.phase = value;
+      if (errorCode) current()!.errorCode = errorCode;
     },
     /** The server deletes an old upload that was never sent for publishing. */
     expireUpload() {

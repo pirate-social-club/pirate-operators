@@ -6,6 +6,7 @@ import {
   Button,
   Card,
   FormNote,
+  IconBroadcast,
   IconButton,
   IconMusicNote,
   IconVideoCamera,
@@ -36,7 +37,11 @@ export interface TextPostPanelProps {
   readonly onClose: () => void;
   /** Absent when the surface cannot start that kind of post. */
   readonly onSong?: (file: File) => void;
+  /** A song is already begun or sent: Song goes back to it, with no file to choose. */
+  readonly onResumeSong?: () => void;
   readonly onVideo?: () => void;
+  /** Present only for the community's live host. */
+  readonly onLive?: () => void;
   /** Why posting is unavailable, such as no profile for this community. */
   readonly unavailable?: string;
   /** This community takes songs or videos but no text: offer only those. */
@@ -72,30 +77,32 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
   const isMobile = createPhoneLayout();
 
   const songEntry = () => (
-    <Show when={props.onSong}>
+    <Show when={props.onSong || props.onResumeSong}>
       <Button
         class="min-w-0 px-3"
         aria-label="Post a song"
         leadingIcon={<IconMusicNote class="size-5" />}
-        onClick={() => songInput?.click()}
+        onClick={() => (props.onResumeSong ? props.onResumeSong() : songInput?.click())}
         type="button"
         variant="outline"
       >
         Song
       </Button>
-      <input
-        accept=".mp3,audio/mpeg"
-        aria-label="Choose a song file"
-        class="sr-only"
-        onChange={(event) => {
-          const file = event.currentTarget.files?.[0];
-          event.currentTarget.value = "";
-          if (file) props.onSong?.(file);
-        }}
-        ref={songInput}
-        tabindex={-1}
-        type="file"
-      />
+      <Show when={!props.onResumeSong}>
+        <input
+          accept=".mp3,audio/mpeg"
+          aria-label="Choose a song file"
+          class="sr-only"
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (file) props.onSong?.(file);
+          }}
+          ref={songInput}
+          tabindex={-1}
+          type="file"
+        />
+      </Show>
     </Show>
   );
   const videoEntry = () => (
@@ -109,6 +116,19 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
         variant="outline"
       >
         Video
+      </Button>
+    </Show>
+  );
+  const liveEntry = () => (
+    <Show when={props.onLive}>
+      <Button
+        class="min-w-0 px-3"
+        leadingIcon={<IconBroadcast class="size-5" />}
+        onClick={() => props.onLive?.()}
+        type="button"
+        variant="outline"
+      >
+        Live
       </Button>
     </Show>
   );
@@ -202,6 +222,7 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
               <div class="flex flex-wrap items-center gap-2 border-t border-border-soft pt-4">
                 {songEntry()}
                 {videoEntry()}
+                {liveEntry()}
                 <Show when={!props.textUnavailable}>
                   <Button
                     class="ms-auto min-w-24"
@@ -241,6 +262,7 @@ export function TextPostPanel(props: TextPostPanelProps): JSX.Element {
           >
             {songEntry()}
             {videoEntry()}
+            {liveEntry()}
           </div>
           <Show when={!props.textUnavailable}>
             <footer

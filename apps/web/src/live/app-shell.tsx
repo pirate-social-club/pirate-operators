@@ -175,7 +175,6 @@ export function CommunityAppShell(props: {
       onHomeClick={() => go("/#/")}
       onNavigate={navigateItem}
       onNavigateCommunity={go}
-      communityState={{ kind: "hidden" }}
       communities={knownCommunities()}
       currentPath={
         props.view === "community" || props.view === "song"
@@ -216,7 +215,7 @@ export function CommunityAppShell(props: {
     />
   );
   return (
-    <Show when={policy().mode !== "bare"} fallback={props.children}>
+    <Show when={policy().mode !== "bare"} fallback={<>{props.children}<Toaster /></>}>
       <div
         class="min-h-screen bg-background text-foreground"
         data-application-chrome
@@ -284,7 +283,6 @@ export function CommunityAppShell(props: {
                 <SheetTitle>Navigation</SheetTitle>
               </SheetHeader>
               <NavigationDrawer
-                state={{ kind: "hidden" }}
                 communities={knownCommunities()}
                 storeComingSoon={props.storeComingSoon}
                 scope={{
@@ -303,7 +301,6 @@ export function CommunityAppShell(props: {
                     : undefined
                 }
                 onNavigate={go}
-                onRetry={() => {}}
               />
             </SheetContent>
           </Sheet>
@@ -344,6 +341,7 @@ export function CommunityAppShell(props: {
               >
                 <div class="md:hidden">
                   <AppHeader
+                    class="border-b-0 bg-background backdrop-blur-none"
                     forceMobile
                     hideBrand
                     showCreateAction={false}

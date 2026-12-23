@@ -266,7 +266,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
         if (privateAccessLost(error)) {
           clear();
           setPhase("anonymous");
-        } else setMessage("This dance couldn’t be loaded. Try again.");
+        } else setMessage("Couldn’t load this dance. Try again.");
       }
     } finally {
       if (
@@ -319,7 +319,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
       }
       setRecording(source);
     } catch {
-      setMessage("Recording isn’t available for this dance right now.");
+      setMessage("Not available here.");
     }
   };
   async function more() {
@@ -372,7 +372,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
         if (privateAccessLost(error)) {
           clear();
           setPhase("anonymous");
-        } else setMessage("More dances couldn’t be loaded. Try again.");
+        } else setMessage("Couldn’t load more dances. Try again.");
       }
     } finally {
       if (alive && attempt === generation && !pending.signal.aborted)
@@ -438,7 +438,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
         </Button>
       </Show>
       <Show when={phase() === "error"}>
-        <p role="alert">Dances couldn’t be loaded.</p>
+        <p role="alert">Couldn’t load dances.</p>
         <Button variant="secondary" onClick={() => void load()}>
           Check again
         </Button>
@@ -627,8 +627,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                       }
                                     >
                                       <p>
-                                        Recording isn’t available for this dance
-                                        right now.
+                                        Not available here.
                                       </p>
                                     </Show>
                                     <Show

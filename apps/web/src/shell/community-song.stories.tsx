@@ -1,58 +1,22 @@
+import { createSignal, onCleanup, Show } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, within } from "storybook/test";
-import { ShellCompositionPreview } from "../../test/shell-composition-inputs.tsx";
+import { ShellCompositionPreview, songEarnActivities, songPostComment } from "../../test/shell-composition-inputs.tsx";
+import { createDiscussion, PlannedSong, type PostComment } from "../../test/song-engagement.tsx";
+import { VerifySheet, type VerifyDevice, type VerifyState } from "../verification/verify-sheet.tsx";
+import { SignInSheet } from "../live/sign-in-sheet.tsx";
 import { CommunityAppShell } from "../live/app-shell.tsx";
+import { publicPlaybackAccess } from "./playback-access.ts";
 import { SongPlaybackProvider } from "./player/playback-context.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
 import {
   SongDetailScreen,
-  type PostComment,
-  type PostCommentComposer,
   type SongDetailScreenProps,
-  type SongEarnActivity,
 } from "./song-detail-screen.tsx";
 
-// Tiny valid 1-second silent PCM WAV so clicking Play in Storybook works offline.
-const STORY_SILENT_WAV_URL =
-  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YQAAAAA=";
+const readStoryPlayback = async () => publicPlaybackAccess("/storybook/silence.wav");
 
-const readStoryPlayback = async () => ({
-  playback_url: STORY_SILENT_WAV_URL,
-  expires_at: Date.now() + 60_000,
-  renew_after: Date.now() + 30_000,
-});
-
-// Paper Parts/Rewards/SongEarnSheet (node DG9-0) fixtures.
-const EARN_ACTIVITIES: readonly SongEarnActivity[] = [
-  {
-    kind: "study",
-    label: "Study",
-    href: "/study/harbor-lights",
-    rewards: [
-      { label: "$1M lottery", kind: "lottery" },
-      { label: "10 $COOL", kind: "token" },
-    ],
-    onClick: fn(),
-  },
-  {
-    kind: "karaoke",
-    label: "Karaoke",
-    href: "/karaoke/harbor-lights",
-    rewards: [
-      { label: "$1M lottery", kind: "lottery" },
-      { label: "5 USDC", kind: "usdc" },
-      { label: "10 $COOL", kind: "token" },
-    ],
-    onClick: fn(),
-  },
-  {
-    kind: "dance",
-    label: "Dance",
-    href: "/dance/harbor/songs/harbor-lights",
-    rewards: [{ label: "10 $COOL", kind: "token" }],
-    onClick: fn(),
-  },
-];
+const EARN_ACTIVITIES = songEarnActivities("harbor-lights").map(activity => ({ ...activity, onClick: fn() }));
 
 // Paper Screens/Posts/Post (node BWD-0) song post fixture.
 const SONG_POST: CommunityPost = {
@@ -78,16 +42,7 @@ const LONG_TITLE_ANONYMOUS_SONG_POST: CommunityPost = {
   readPlayback: readStoryPlayback,
 };
 
-const MEMBER_COMMENTS: readonly PostComment[] = [
-  {
-    id: "comment-wavemaker",
-    authorHandle: "wavemaker",
-    authorPersonaId: "wavemaker",
-    ageLabel: "1h",
-    body: "Harbor Lights, every morning this week.",
-    voteCount: 6,
-  },
-];
+const MEMBER_COMMENTS = [songPostComment("Harbor Lights")];
 
 const THREAD_COMMENTS: readonly PostComment[] = [
   {
@@ -118,25 +73,86 @@ const THREAD_COMMENTS: readonly PostComment[] = [
   },
 ];
 
-const MEMBER_COMPOSER: PostCommentComposer = {
-  mode: "member",
-  avatarFallback: "H",
-  placeholder: "Add a comment",
-  onSubmit: fn(),
-  onSwitchProfile: fn(),
-};
-
-const VISITOR_COMPOSER: PostCommentComposer = {
-  mode: "visitor",
-  label: "Join to comment",
-  onJoin: fn(),
-};
-
 interface SongPostStoryProps extends SongDetailScreenProps {
   readonly signedIn?: boolean;
+  readonly member?: boolean;
+  readonly comments?: readonly PostComment[];
+}
+
+// Stands in for the check a phone or scanner completes elsewhere. Nothing is sent.
+function StoryVerification(props: { onCancel: () => void; onVerified: () => void }) {
+  const device: VerifyDevice = window.matchMedia("(max-width: 767px)").matches ? "iphone" : "desktop";
+  const [state, setState] = createSignal<VerifyState>({ step: "start" });
+  let timer: number | undefined;
+  const stop = () => window.clearTimeout(timer);
+  const complete = () => {
+    stop();
+    timer = window.setTimeout(props.onVerified, 2500);
+  };
+  const back = () => {
+    stop();
+    setState({ step: "start" });
+  };
+  const cancel = () => {
+    stop();
+    props.onCancel();
+  };
+  onCleanup(stop);
+  return (
+    <VerifySheet
+      state={state()}
+      device={device}
+      qrSrc="/storybook/sample-scan.svg"
+      onCloseAutoFocus={event => event.preventDefault()}
+      onChoose={method => {
+        setState({ step: "scan", method });
+        // A computer has nothing to press: the phone that scans the code finishes.
+        if (device === "desktop") complete();
+      }}
+      onOpenApp={method => {
+        setState({ step: "waiting", method });
+        complete();
+      }}
+      onBack={back}
+      onRetry={back}
+      onCancel={cancel}
+      onClose={cancel}
+    />
+  );
 }
 
 function SongPostStoryFrame(props: SongPostStoryProps) {
+  const [signedIn, setSignedIn] = createSignal(props.signedIn ?? true);
+  const [joined, setJoined] = createSignal(props.signedIn !== false && props.member === true);
+  const [dialog, setDialog] = createSignal<"sign-in" | "verify">();
+  let pending: { resume: () => void; opener: Element | null; focus?: "composer" } | undefined;
+  const finish = (confirmed: boolean) => {
+    const action = pending;
+    pending = undefined;
+    setDialog(undefined);
+    if (!action) return;
+    if (confirmed) {
+      setJoined(true);
+      action.resume();
+    }
+    if (confirmed && action.focus === "composer") return;
+    if (action.opener instanceof HTMLElement) {
+      const opener = action.opener;
+      requestAnimationFrame(() => { if (opener.isConnected) opener.focus({ preventScroll: true }); });
+    }
+  };
+  const afterSignIn = () => {
+    setSignedIn(true);
+    setDialog(undefined);
+    const action = pending;
+    if (action) requestAnimationFrame(() => { if (pending === action) setDialog("verify"); });
+  };
+  const request = (resume: () => void, focus?: "composer") => {
+    if (joined()) return resume();
+    pending = { resume, focus, opener: document.activeElement };
+    setDialog(signedIn() ? "verify" : "sign-in");
+  };
+  const thread = createDiscussion(props.comments ?? [], { ready: joined, request });
   return (
     <SongPlaybackProvider scopeKey="story:harbor-collective">
       <CommunityAppShell
@@ -145,14 +161,23 @@ function SongPostStoryFrame(props: SongPostStoryProps) {
         view="song"
         walletPage={false}
         practiceOpen={false}
-        signedIn={props.signedIn ?? true}
+        signedIn={signedIn()}
         ready
         busy={false}
         canSignIn
-        accountHandle={(props.signedIn ?? true) ? "harbor.8s28" : undefined}
-        onSignIn={fn()}
+        accountHandle={signedIn() ? "harbor.8s28" : undefined}
+        onSignIn={() => setDialog("sign-in")}
       >
-        <SongDetailScreen {...props} />
+        <Show when={props.comments} fallback={<SongDetailScreen {...props} />}>
+          <PlannedSong {...props} thread={thread} earnActivities={EARN_ACTIVITIES} />
+        </Show>
+        <Show when={dialog() === "sign-in"}>
+          <SignInSheet open state="choose" onContinue={afterSignIn}
+            onOpenChange={open => { if (!open) finish(false); }} />
+        </Show>
+        <Show when={dialog() === "verify"}>
+          <StoryVerification onCancel={() => finish(false)} onVerified={() => finish(true)} />
+        </Show>
       </CommunityAppShell>
     </SongPlaybackProvider>
   );
@@ -166,11 +191,8 @@ const meta = {
     communityName: "Harbor Collective",
     post: SONG_POST,
     ageLabel: "2h",
-    voteCount: 18,
-    commentCount: 24,
-    earnActivities: EARN_ACTIVITIES,
     comments: MEMBER_COMMENTS,
-    commentComposer: MEMBER_COMPOSER,
+    member: true,
     menuActions: [{ label: "Publication receipt", run: fn() }],
     signedIn: true,
     onBack: fn(),
@@ -182,7 +204,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "The song post route (`src/shell/song-detail-screen.tsx` mounted by `src/shell/community-pages.tsx`), matching Paper `Screens/Posts/Post` (`BWD-0`, `BYM-0`, `C3G-0`) and `Parts/Rewards/SongEarnSheet` (`DG9-0`).",
+          "The app route uses CommunityPages. Planned engagement examples supply optional inputs to SongDetailScreen for Paper’s Screens/Posts/Post and Parts/Rewards/SongEarnSheet. The planned examples use the kit pills. Continue simulates sign-in with a handle. Reading and listening stay open. Joining gates votes, comments and replies and opens the shared VerifySheet, where a story-only timer stands in for the check. No identity or comment leaves this story.",
       },
     },
   },
@@ -238,26 +260,71 @@ export const AppRouteCheckingSession: Story = {
 export const AppRouteWithoutRewards: Story = {
   parameters: { controls: { disable: true } },
   render: () => <ShellCompositionPreview scenario="song-detail" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const activities = within(await page.findByRole("navigation", { name: "Song activities" }));
+    await expect(activities.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
+    await expect(activities.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=a");
+    await expect(page.queryByRole("group", { name: "Post actions" })).toBeNull();
+    await expect(page.queryByRole("form", { name: "Comment on this song" })).toBeNull();
+    const options = page.getByRole("button", { name: "Post options" });
+    await userEvent.click(options);
+    const menu = within(canvasElement.ownerDocument.body);
+    await expect(await menu.findByText("Publication receipt")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+  },
 };
 
 export const SignedIn: Story = {
+  name: "Member engagement (planned)",
   play: async ({ canvasElement }) => {
     const main = within(canvasElement).getByRole("main");
     const form = within(main).getByRole("form", { name: "Comment on this song" });
-    await expect(within(form).getByRole("textbox", { name: "Add a comment" })).toBeVisible();
-    await expect(within(form).getByRole("button", { name: "Send comment" })).toBeDisabled();
+    const field = within(form).getByRole("textbox", { name: "Add a comment" });
+    const send = within(form).getByRole("button", { name: "Send comment" });
+    await expect(field).toBeVisible();
+    await expect(send).toBeDisabled();
+    await userEvent.type(field, "  Play it again  ");
+    await userEvent.click(send);
+    await expect(await within(main).findByText("Play it again")).toBeVisible();
+    await userEvent.click(within(main).getAllByRole("button", { name: "Reply" })[0]);
+    await expect(await within(form).findByRole("textbox", { name: "Add a reply" })).toBeVisible();
+    await userEvent.click(within(main).getByRole("button", { name: "Cancel" }));
+    await expect(field).toHaveValue("");
+    await expect(send).toBeDisabled();
   },
 };
 
 export const Visitor: Story = {
+  name: "Visitor thread (planned)",
   args: {
     signedIn: false,
     comments: THREAD_COMMENTS,
-    commentComposer: VISITOR_COMPOSER,
+    member: false,
+  },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByText("Same. The second verse.")).toBeVisible();
+    await expect(page.queryByRole("textbox", { name: "Add a comment" })).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Join to comment" }));
+    const dialog = await within(document.body).findByRole("dialog", { name: "Sign in" });
+    await expect(within(dialog).getByRole("button", { name: "Continue" })).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+  },
+};
+
+export const JoinCheck: Story = {
+  name: "Join after proving you're human (planned)",
+  args: { signedIn: true, member: false, comments: THREAD_COMMENTS },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(within(canvasElement).getByRole("button", { name: "Join to comment" }));
+    const dialog = await within(document.body).findByRole("dialog");
+    await expect(within(dialog).getByText("Prove you're human")).toBeVisible();
   },
 };
 
 export const EarnSheet: Story = {
+  name: "Activity rewards (planned)",
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(canvas.getByRole("button", { name: "Rewards, 3 activities" }));
@@ -274,11 +341,7 @@ export const AnonymousSongOnlyLongTitle: Story = {
     signedIn: false,
     post: LONG_TITLE_ANONYMOUS_SONG_POST,
     ageLabel: undefined,
-    voteCount: undefined,
-    commentCount: undefined,
-    earnActivities: undefined,
     comments: undefined,
-    commentComposer: undefined,
     activities: undefined,
   },
 };
@@ -291,19 +354,13 @@ export const Loading: Story = {
   args: {
     loading: true,
     post: undefined,
-    voteCount: undefined,
-    commentCount: undefined,
     comments: undefined,
-    commentComposer: undefined,
   },
 };
 
 export const Unavailable: Story = {
   args: {
     post: undefined,
-    voteCount: undefined,
-    commentCount: undefined,
     comments: undefined,
-    commentComposer: undefined,
   },
 };

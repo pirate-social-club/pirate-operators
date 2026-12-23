@@ -10,6 +10,8 @@ import {
 } from "../../design-system.ts";
 import type { CommunityAccountProps } from "./pages.tsx";
 import { CommunityProfileEditor } from "./editor.tsx";
+import { SignedOut } from "../../ui/page-states.tsx";
+import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 const publicHref = (id: string) => "/#profile-" + id;
 
 const settingsRowClass =
@@ -60,7 +62,7 @@ export function CommunityAccountSettings(
         setError(
           action === "private-history" &&
             (error as { code?: string })?.code === "study_history_expired"
-            ? "This private history has expired."
+            ? "This history has expired."
             : failure,
         );
     } finally {
@@ -105,29 +107,26 @@ export function CommunityAccountSettings(
           when={owner()}
           fallback={
             <div class="flex flex-col gap-4 py-4">
-              <Type class="text-muted-foreground">
-                {props.integration.state().view.kind === "anonymous"
-                  ? "Sign in to manage your profile."
-                  : props.integration.state().view.kind === "unavailable"
-                    ? "Your account could not be checked."
-                    : "Checking your account…"}
-              </Type>
-              <div class="flex flex-wrap items-center gap-3">
-                <Show
-                  when={
-                    props.integration.state().view.kind === "anonymous" &&
+              <Show when={props.integration.state().view.kind === "anonymous"}>
+                {/* The app asks first; here the account stopped being signed in. */}
+                <SignedOut
+                  page="settings"
+                  ended
+                  busy={pending()}
+                  onSignIn={
                     props.canSignIn
+                      ? () => void run(props.signIn, "Couldn’t sign in. Try again.")
+                      : undefined
                   }
-                >
-                  <Button
-                    disabled={pending()}
-                    onClick={() =>
-                      void run(props.signIn, "Sign in could not be completed.")
-                    }
-                  >
-                    Sign in
-                  </Button>
-                </Show>
+                />
+              </Show>
+              <Show when={props.integration.state().view.kind === "loading"}>
+                <ListSkeleton label="Checking your account" rows={4} />
+              </Show>
+              <Show when={props.integration.state().view.kind === "unavailable"}>
+                <Type class="text-muted-foreground">Couldn’t load your account.</Type>
+              </Show>
+              <div class="flex flex-wrap items-center gap-3">
                 <Show
                   when={props.integration.state().view.kind === "unavailable"}
                 >
@@ -150,7 +149,7 @@ export function CommunityAccountSettings(
                     onClick={() =>
                       void run(
                         props.logout,
-                        "Sign out failed. Please try again.",
+                        "That didn’t work. Try again.",
                         "sign-out",
                       )
                     }
@@ -249,7 +248,7 @@ export function CommunityAccountSettings(
                     onClick={() =>
                       void run(
                         props.services!.privateHistory!,
-                        "Private history could not be downloaded. Try again.",
+                        "That didn’t work. Try again.",
                         "private-history",
                       )
                     }
@@ -319,7 +318,7 @@ export function CommunityAccountSettings(
               onClick={() =>
                 void run(
                   props.logout,
-                  "Sign out failed. Please try again.",
+                  "That didn’t work. Try again.",
                   "sign-out",
                 )
               }

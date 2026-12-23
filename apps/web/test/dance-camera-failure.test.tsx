@@ -115,21 +115,18 @@ async function pressed(host: HTMLElement, label: string) {
 }
 
 test.each([
-  [
-    "permission",
-    "Camera or microphone access is off. Allow access in your browser, then retry.",
-  ],
-  ["no_camera", "No camera or microphone found."],
-  ["camera_busy", "Couldn’t start the camera. Close other apps using it, then retry."],
-] as [DanceStoryMode, string][])(
+  ["permission", "Camera is off", "Allow camera and microphone in your browser."],
+  ["no_camera", "No camera found", "You need a camera and microphone to dance."],
+  ["camera_busy", "Couldn’t start the camera", "Close other apps using it."],
+] as [DanceStoryMode, string, string][])(
   "a camera that fails in %s mode says so in words a dancer can act on",
-  async (mode, shown) => {
+  async (mode, title, line) => {
     const host = document.createElement("div");
     document.body.append(host);
     disposers.push(render(() => <DanceStory mode={mode} />, host));
     await pressed(host, "Open Dance 1 · 8.013 s");
     await pressed(host, "Do this dance");
-    await vi.waitFor(() => expect(host.textContent).toContain(shown), {
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toBe(title + line), {
       timeout: 5000,
     });
     expect(host.querySelector('[aria-label="Captured Dance terms"]')).toBeNull();
@@ -137,6 +134,6 @@ test.each([
     expect(host.textContent).not.toContain("Accept and continue");
     expect(host.textContent).not.toContain("browser text");
     if (mode !== "permission")
-      expect(host.textContent).not.toContain("access is off");
+      expect(host.textContent).not.toContain("Camera is off");
   },
 );

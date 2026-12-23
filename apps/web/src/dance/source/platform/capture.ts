@@ -15,6 +15,7 @@ import {
 } from "mediabunny";
 
 import { GUIDED_TAKE_MAX_DURATION_SECONDS } from "./clip-duration.ts";
+import { acquireScreenWakeLock } from "../../../wake-lock.ts";
 import {
   cameraFailure,
   createCaptureFailureBoundary,
@@ -154,7 +155,7 @@ export async function inspectVideoFile(
     ) {
       throw new VideoCaptureError(
         "invalid_media",
-        "The camera didn’t save a vertical video. Record again before uploading.",
+        "The recording stopped. Record again.",
       );
     }
     return new File([file], file.name, {
@@ -244,7 +245,7 @@ async function assertRecordingCapability(): Promise<void> {
   ) {
     throw new VideoCaptureError(
       "capability_unavailable",
-      "This browser can’t record video. Upload a video instead.",
+      "This browser can’t record. Try another browser.",
     );
   }
 }
@@ -307,7 +308,7 @@ async function portraitEncodingTrack(
   if (!context || typeof canvas.captureStream !== "function") {
     throw new VideoCaptureError(
       "capability_unavailable",
-      "This browser can’t save vertical video. Upload a video instead.",
+      "This browser can’t record. Try another browser.",
     );
   }
   const cameraView = document.createElement("video");
@@ -330,7 +331,7 @@ async function portraitEncodingTrack(
     if (!cameraView.videoWidth || !cameraView.videoHeight) {
       throw new VideoCaptureError(
         "capability_unavailable",
-        "The camera did not provide a usable frame. Retake the video.",
+        "The recording stopped. Record again.",
       );
     }
     const paint = () => {
@@ -355,7 +356,7 @@ async function portraitEncodingTrack(
         if (firstFrame)
           throw new VideoCaptureError(
             "capability_unavailable",
-            "The camera could not draw a portrait frame.",
+            "This browser can’t record. Try another browser.",
           );
         onFrameFailure();
         return;
@@ -368,7 +369,7 @@ async function portraitEncodingTrack(
     if (!outputTrack) {
       throw new VideoCaptureError(
         "capability_unavailable",
-        "The camera could not provide a portrait recording track.",
+        "This browser can’t record. Try another browser.",
       );
     }
     return {
@@ -427,7 +428,9 @@ export async function startOriginalVideoCapture(
   };
   const tracks = stream.getTracks();
   const orientation = globalThis.screen?.orientation;
+  const wakeLock = acquireScreenWakeLock();
   const release = () => {
+    wakeLock.release();
     clearInterval(timer);
     orientation?.removeEventListener("change", rotated);
     portraitTrack?.track.removeEventListener("ended", trackEnded);
@@ -464,14 +467,14 @@ export async function startOriginalVideoCapture(
     if (document.visibilityState === "hidden") {
       boundary.fail(
         "interrupted",
-        "The recording stopped because you left the page. Record again.",
+        "The recording stopped. Record again.",
       );
     }
   };
   const trackEnded = () =>
     boundary.fail(
       "encoder_failed",
-      "The camera or microphone stopped. Try recording again.",
+      "The recording stopped. Record again.",
     );
   try {
     const video = stream.getVideoTracks()[0];
@@ -485,7 +488,7 @@ export async function startOriginalVideoCapture(
     const sound = audio.getSettings();
     portraitTrack = await portraitEncodingTrack(stream, video, () => {
       frameFailed = true;
-      boundary.fail("encoder_failed", "Recording stopped. Try again.");
+      boundary.fail("encoder_failed", "The recording stopped. Record again.");
     });
     const { width, height } = portraitTrack;
     const pixels = width * height;
@@ -508,7 +511,7 @@ export async function startOriginalVideoCapture(
     if (!hardwareAcceleration || !audioCodec) {
       throw new VideoCaptureError(
         "capability_unavailable",
-        "This browser can’t record with this phone’s camera and microphone.",
+        "This browser can’t record. Try another browser.",
       );
     }
     const videoConfig: VideoEncodingConfig = {
@@ -614,12 +617,12 @@ export async function startOriginalVideoCapture(
           if (frameFailed)
             throw new VideoCaptureError(
               "encoder_failed",
-              "Recording stopped. Try again.",
+              "The recording stopped. Record again.",
             );
           if (!target.buffer)
             throw new VideoCaptureError(
               "encoder_failed",
-              "The recording couldn’t be saved. Try again.",
+              "Couldn’t save. Try again.",
             );
           return await inspectVideoFile(
             new File([target.buffer], "original-video.mp4", {

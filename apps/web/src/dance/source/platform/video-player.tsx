@@ -319,8 +319,8 @@ export function VideoPlayer(props: {
                     {props.state.thumbnail === "pending"
                       ? "Thumbnail is being prepared."
                       : props.state.thumbnail === "ready"
-                        ? "Thumbnail could not be loaded yet."
-                        : "Thumbnail is unavailable."}
+                        ? "Couldn’t load the thumbnail."
+                        : "Not available here."}
                   </p>
                 </Show>
               </>
@@ -402,8 +402,7 @@ export function VideoPlayer(props: {
             }
           >
             <p role="status">
-              Playback is unavailable. Your access may have changed, or delivery
-              needs attention.
+              Couldn’t load the video.
             </p>
             <button
               class={card() ? "underline underline-offset-4" : undefined}

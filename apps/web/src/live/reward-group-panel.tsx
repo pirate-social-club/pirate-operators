@@ -31,8 +31,8 @@ const FRESH_MS = 90000;
 type Terms = Omit<Extract<DrawingAction, { action: "open" }>, "action">;
 
 const refusals: Record<string, string> = {
-  drawing_balance_low: "Add gas funds to the drawing account, then try again.",
-  drawing_fee_ceiling: "Network fees are high. Try again later.",
+  drawing_balance_low: "Add money for fees to the drawing account, then try again.",
+  drawing_fee_ceiling: "Fees are high. Try again later.",
   reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",
   reward_anchor_busy: "Another drawing is still in progress. Finish it first.",
   reward_window_invalid:
@@ -44,15 +44,15 @@ const refusals: Record<string, string> = {
   reward_group_close_late: "The seal deadline has passed.",
   reward_cutoff_not_reached: "Entries are still open.",
   reward_cutoff_not_confirmed:
-    "The chain has not confirmed the closing time yet. Try again in a few minutes.",
+    "Still working. Try again in a few minutes.",
   reward_round_unavailable: "The random result is not public yet.",
   reward_unsafe_round:
-    "The chain has not confirmed the random result yet. Try again in a few minutes.",
+    "Still working. Try again in a few minutes.",
 };
 function explain(error: unknown) {
   if (error instanceof CommunityRequestError)
     return refusals[error.code ?? ""] ?? error.message;
-  return "The connection was lost. Try the same step again.";
+  return "Can’t connect. Check your connection.";
 }
 
 export function RewardGroupPanel(props: {
@@ -255,7 +255,7 @@ export function RewardGroupPanel(props: {
   const text = () => {
     if (problem() === "denied")
       return "Sign in with the operator account to manage drawings.";
-    if (problem()) return "Could not check the drawing.";
+    if (problem()) return "Couldn’t load the drawing.";
     const value = status();
     if (!value) return "Checking the drawing…";
     const { phase, next, opensAt, cutoffAt, sealBeforeMs } = value;
@@ -267,17 +267,17 @@ export function RewardGroupPanel(props: {
         return `Entries open at ${time(opensAt)}.`;
       if (cutoffAt !== undefined && now() < cutoffAt)
         return `Entries close at ${time(cutoffAt)}.`;
-      return "Waiting for the chain to confirm the closing time.";
+      return "Waiting for the closing time to be confirmed.";
     }
     if (phase === "sealing")
       return `Sealing the entries. The deadline is ${time(sealBeforeMs)}.`;
     if (phase === "sealed")
       return next === "settle"
         ? "The random result is ready."
-        : "Entries are sealed. Waiting for the random result.";
+        : "Entries are closed. Waiting for the result.";
     if (phase === "missed")
       return "The seal deadline passed. This drawing pays nobody.";
-    if (phase === "blocked") return "The drawing cannot continue yet.";
+    if (phase === "blocked") return "The drawing can’t continue yet.";
     const record = props.offers.find((o) => o.offerId === value.offerId);
     return record?.state === "no_prize"
       ? "The drawing is settled with no prize."

@@ -60,7 +60,7 @@ export async function whileSettling<T>(
 
 export const stillSettling = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "live_quote_settling";
-export const reserveWaitEnded = "Swarm prices are still updating. Nothing was reserved. Try again in a few minutes.";
+export const reserveWaitEnded = "Prices are updating. Nothing was reserved.";
 
 function check(value: unknown): asserts value {
   if (!value) throw new CheckoutUnavailable();

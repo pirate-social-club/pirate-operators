@@ -45,7 +45,7 @@ export function DeferredFeatureError(props: DeferredFeatureErrorProps) {
       title={`${props.feature} could not be loaded`}
       description={
         props.description ??
-        "Reload this page to fetch the latest app files and try again."
+        "Reload to continue."
       }
       primaryAction={{
         label: "Reload page",

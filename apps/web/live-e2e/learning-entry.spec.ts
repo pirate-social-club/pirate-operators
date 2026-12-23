@@ -132,7 +132,7 @@ test("Web2 without private Karaoke hides the song action and refuses a direct li
   await expect(activityLink(page, "Study")).toBeVisible();
   await expect(activityLink(page, "Karaoke")).toHaveCount(0);
   await page.goto(`${origin}/?sing=${fixture.postId}`);
-  await expect(page.getByRole("status").filter({ hasText: "Karaoke is unavailable in this community. You can still play this song." })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Not available here" })).toBeVisible();
   await expect(karaoke(page)).toHaveCount(0);
   expect(fixture.attemptReads()).toBe(0);
 });
@@ -326,7 +326,7 @@ test("Escape cancels a failed sign-in retry while the session recheck is pending
   }
 });
 
-for (const failure of [503, 403, "transport"] as const) {
+for (const failure of [503, "transport"] as const) {
   test(`a pending Study click can retry session failure ${failure} without opening MOSS`, async ({ page }) => {
     const fixture = await serveLearningEntry(page, "web2-private");
     const release = await holdSession(page, failure);
@@ -336,7 +336,7 @@ for (const failure of [503, 403, "transport"] as const) {
       await activityLink(page, "Study").click();
       await expect(page).toHaveURL(songUrl);
       release();
-      await expect(page.getByText("Couldn’t check your sign-in. Please try again.")).toBeVisible();
+      await expect(page.getByText("Couldn’t check your sign-in. Try again.")).toBeVisible();
       await expect(page).toHaveURL(songUrl);
       await expect(study(page)).toHaveCount(0);
       expect(fixture.counts.walletLoads).toBe(0);
@@ -352,6 +352,27 @@ for (const failure of [503, 403, "transport"] as const) {
     }
   });
 }
+
+// A refused session is a signed-out one, so the click goes on into sign-in.
+test("a pending Study click whose session is refused starts one sign-in", async ({ page }) => {
+  const fixture = await serveLearningEntry(page, "web2-private");
+  const release = await holdSession(page, 403);
+  try {
+    await openSong(page);
+    const songUrl = page.url();
+    await activityLink(page, "Study").click();
+    await expect(page).toHaveURL(songUrl);
+    expect(fixture.signInRequests).toEqual([]);
+    release();
+    await readyStudy(page);
+    expect(new URL(page.url()).searchParams.get("study")).toBe(fixture.postId);
+    expect(fixture.signInRequests).toEqual(["/api/auth/challenge", "/api/auth/verify"]);
+    expect(fixture.counts.starts).toBe(1);
+    await expect(page.getByText("Couldn’t check your sign-in. Try again.")).toHaveCount(0);
+  } finally {
+    release();
+  }
+});
 
 for (const scenario of ["cancelling while signed out", "cancelling after a pending session", "using Back and Forward"] as const) {
   test(`Study intent clears after ${scenario} during the first MOSS prompt`, async ({ page }) => {

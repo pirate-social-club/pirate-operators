@@ -17,13 +17,24 @@ import {
 } from "../../../../../../design-system.ts";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 import {
-  audioRefusalMessage,
   PendingSongs,
   SONG_PUBLISHING_TEXT,
   SONG_UNREACHABLE_TEXT,
   SongProgressBar,
   songWaitText,
 } from "./pending-songs.tsx";
+import {
+  SONG_ON_HOLD_HEADING,
+  SONG_ON_HOLD_TEXT,
+  SONG_PAUSED_HEADING,
+  SONG_PAUSED_TEXT,
+  SONG_SAVED_HEADING,
+  SONG_SAVED_TEXT,
+  songFailureMessage,
+  songOnHold,
+  songPaused,
+  songSaved,
+} from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
 /** The song a page's after-Post state names: who posted it, and which one. */
@@ -64,6 +75,8 @@ export interface PostedSongProps {
   readonly onClose: () => void;
   readonly onCheck: (submissionId: string) => void;
   readonly onRetry: (submissionId: string) => void;
+  /** Drops the saved copy of a finished song, to post again or post another. */
+  readonly onStartAgain?: () => void;
   readonly onRetryOriginal?: (submissionId: string) => void;
   readonly onBindOriginal?: (submissionId: string, link: string) => void;
   readonly onDismiss: (submissionId: string) => void;
@@ -78,9 +91,9 @@ export interface PostedSongProps {
  *
  * From Post until the song is public there is one state: a pause the server
  * clears by itself looks the same as work, and nothing asks the author to
- * check. Paper draws processing, published, failed and waiting for review. The
- * states it does not draw (naming an original song, blocked, ended) keep the
- * pending card's own wording and controls inside this page.
+ * check. Paper draws processing, published and failed. The states it does not
+ * draw (naming an original song, blocked, ended) keep the pending card's own
+ * wording and controls inside this page.
  */
 export function PostedSong(props: PostedSongProps): JSX.Element {
   const phone = createPhoneLayout();
@@ -95,17 +108,10 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       status === "uploading" ||
       status === "published" ||
       status === "processing_failed" ||
+      // Never reached here: a held song is reported as failed, marked as held.
       status === "manual_review"
     );
   });
-
-  const reviewDetail = () => {
-    const current = view();
-    return current.status === "manual_review" &&
-      current.reasonCode === "moderation_unavailable"
-      ? "Automatic checks aren't available right now, so a moderator will check this song."
-      : "A moderator will check this song.";
-  };
 
   const header = () => (
     <header
@@ -178,26 +184,32 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             "status",
           )}
         </Match>
-        <Match when={view().status === "processing_failed"}>
+        <Match when={songSaved(view())}>
+          {state(
+            <IconCheckCircle aria-hidden="true" class="size-14 text-muted-foreground" />,
+            SONG_SAVED_HEADING,
+            SONG_SAVED_TEXT,
+            "status",
+          )}
+        </Match>
+        <Match when={songPaused(view())}>
+          {state(
+            <IconClock aria-hidden="true" class="size-14 text-muted-foreground" />,
+            SONG_PAUSED_HEADING,
+            SONG_PAUSED_TEXT,
+            "status",
+          )}
+        </Match>
+        <Match when={view().status === "processing_failed" || view().status === "manual_review"}>
           {state(
             <IconWarningCircle
               aria-hidden="true"
               class="size-14 text-destructive-text"
             />,
-            "Couldn't publish this song",
-            audioRefusalMessage(view()) ?? "Nothing was published.",
+            songOnHold(view()) ? SONG_ON_HOLD_HEADING : "Couldn’t publish this song",
+            // Without a listed reason nobody knows that nothing was published.
+            songOnHold(view()) ? SONG_ON_HOLD_TEXT : songFailureMessage(view()) ?? title(),
             "alert",
-          )}
-        </Match>
-        <Match when={view().status === "manual_review"}>
-          {state(
-            <IconClock
-              aria-hidden="true"
-              class="size-14 text-muted-foreground"
-            />,
-            "Waiting for review",
-            reviewDetail(),
-            "status",
           )}
         </Match>
         <Match when={true}>
@@ -227,35 +239,90 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     </Show>
   );
 
+  const wide = () => (phone() ? "h-12 w-full" : "min-w-40");
   const action = () => {
     const current = view();
     if (current.status === "published") {
       // A full page load, as the pending card's link does: the post page is
       // server-rendered for its canonical address.
       return (
-        <a
-          class={cn(
-            buttonVariants({ size: "lg" }),
-            phone() ? "h-12 w-full" : "min-w-40",
-          )}
-          href={current.postHref}
-          rel="external"
-        >
-          View song
-        </a>
+        <>
+          <a
+            class={cn(buttonVariants({ size: "lg" }), wide())}
+            href={current.postHref}
+            rel="external"
+          >
+            View song
+          </a>
+          <Show when={props.onStartAgain}>
+            <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="ghost">
+              Post another song
+            </Button>
+          </Show>
+        </>
       );
     }
     if (current.status === "processing_failed" && current.retryable) {
       return (
+        <>
+          <Button
+            class={wide()}
+            disabled={props.item.rerunning}
+            loading={props.item.rerunning}
+            onClick={() => props.onRetry(props.item.submissionId)}
+            size="lg"
+            type="button"
+          >
+            Try again
+          </Button>
+          <Show when={props.onStartAgain}>
+            <Button
+              class={wide()}
+              disabled={props.item.rerunning}
+              onClick={() => props.onStartAgain?.()}
+              size="lg"
+              type="button"
+              variant="ghost"
+            >
+              Start again
+            </Button>
+          </Show>
+        </>
+      );
+    }
+    // On the chain already: the way on is offered at once.
+    if (songSaved(current) && props.onStartAgain) {
+      return (
+        <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="ghost">
+          Post another song
+        </Button>
+      );
+    }
+    // Published, and the feed has not shown the song for a minute: the host
+    // offers another post so that this one cannot block it.
+    if (current.status === "reconciling" && props.onStartAgain) {
+      return (
+        <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="outline">
+          Post another song
+        </Button>
+      );
+    }
+    if (
+      (current.status === "processing_failed" || current.status === "manual_review") &&
+      props.onStartAgain
+    ) {
+      // Only a listed reason proves this song can be posted again. Any other
+      // leaves this way out, which empties the form.
+      const again = songFailureMessage(current) !== null;
+      return (
         <Button
-          class={phone() ? "h-12 w-full" : "min-w-40"}
-          disabled={props.item.rerunning}
-          loading={props.item.rerunning}
-          onClick={() => props.onRetry(props.item.submissionId)}
+          class={wide()}
+          onClick={() => props.onStartAgain?.()}
           size="lg"
           type="button"
+          variant={again ? "default" : "ghost"}
         >
-          Try again
+          {again ? "Start again" : "Post another song"}
         </Button>
       );
     }
@@ -277,7 +344,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               {body()}
             </div>
             <Show when={action()}>
-              {(button) => <div class="flex justify-center">{button()}</div>}
+              {(button) => <div class="flex flex-col items-center gap-2">{button()}</div>}
             </Show>
           </Card>
         }
@@ -289,7 +356,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
           </div>
           <Show when={action()}>
             {(button) => (
-              <footer class="sticky bottom-0 z-20 -mx-4 border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3">
+              <footer class="sticky bottom-0 z-20 -mx-4 flex flex-col gap-2 border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3">
                 {button()}
               </footer>
             )}

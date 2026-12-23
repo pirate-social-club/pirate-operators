@@ -85,60 +85,6 @@ export interface NavigationCommunity {
   readonly avatarSrc?: string | null;
 }
 
-/** Supply popular entries in descending member-count order. */
-export interface CommunityNavigationData {
-  readonly joined: readonly NavigationCommunity[];
-  readonly popular: readonly NavigationCommunity[];
-  /** Communities where the viewer has server-confirmed moderation access. */
-  readonly moderated: readonly NavigationCommunity[];
-}
-
-export type CommunityNavigationState =
-  | { readonly kind: "hidden" }
-  | { readonly kind: "loading" }
-  | { readonly kind: "error" }
-  | { readonly kind: "ready"; readonly data: CommunityNavigationData };
-
-export const sidebarCommunityLimit = 5;
-
-function uniqueCommunities(
-  communities: readonly NavigationCommunity[],
-  excluded = new Set<string>(),
-) {
-  const seen = new Set(excluded);
-  return communities.filter((community) => {
-    if (seen.has(community.communityId)) return false;
-    seen.add(community.communityId);
-    return true;
-  });
-}
-
-/** One projection for the desktop sidebar and phone drawer, with no recents. */
-export function communityNavigationSections(
-  data: CommunityNavigationData,
-  limit = sidebarCommunityLimit,
-) {
-  const moderated = uniqueCommunities(data.moderated);
-  const moderatedIds = new Set(
-    moderated.map((community) => community.communityId),
-  );
-  const joined = uniqueCommunities(data.joined, moderatedIds);
-  const popular = uniqueCommunities(
-    data.popular,
-    new Set([
-      ...moderatedIds,
-      ...joined.map((community) => community.communityId),
-    ]),
-  );
-  const communities = [...joined, ...popular];
-  return {
-    communities: communities.slice(0, limit),
-    moderated,
-    // Keep overflow reachable without adding a redundant link to short lists.
-    seeAllJoined: uniqueCommunities(data.joined).length > limit,
-  };
-}
-
 /** Host scope is supplied by verified application context, never a route guess. */
 export type ApplicationNavigationScope =
   | { readonly kind: "platform" }

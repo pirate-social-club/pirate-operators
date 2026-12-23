@@ -256,7 +256,7 @@ export function WalletHub(props: WalletHubProps) {
               fallback={
                 <Type variant="caption">
                   {props.assetsUnavailable
-                    ? "Balances are unavailable. You can still receive tokens to your selected profile wallet."
+                    ? "Balances aren’t showing. You can still receive."
                     : view().connected
                       ? "No assets yet. Receive tokens to get started."
                       : "Connect a wallet to see your assets."}

@@ -66,7 +66,7 @@ export function mossSponsoredSendDependencies(options: {
       next.decimals !== initial.decimals
     )
       throw new WalletPortResponseValidationError(
-        "The account or wallet changed. Reopen Send from your wallet.",
+        "The account changed. Reopen Send.",
       );
     return next;
   };
@@ -97,7 +97,7 @@ export function mossSponsoredSendDependencies(options: {
         const view = check();
         if (key !== identity)
           throw new WalletPortResponseValidationError(
-            "Wallet identity changed.",
+            "The wallet or amount changed. Start again.",
           );
         return { address: view.address };
       },
@@ -108,7 +108,7 @@ export function mossSponsoredSendDependencies(options: {
           sender.toLowerCase() !== view.address.toLowerCase()
         )
           throw new WalletPortResponseValidationError(
-            "Wallet currency changed.",
+            "The wallet or amount changed. Start again.",
           );
         return view.balanceAtomic === null
           ? undefined
@@ -118,7 +118,7 @@ export function mossSponsoredSendDependencies(options: {
         const view = check();
         if (key !== identity)
           throw new WalletPortResponseValidationError(
-            "Wallet identity changed.",
+            "The wallet or amount changed. Start again.",
           );
         if (!adapter) return null;
         const intent = await adapter.current(view);
@@ -139,7 +139,7 @@ export function mossSponsoredSendDependencies(options: {
             (amount !== "max" && quote.amountAtomic !== amount)
           )
             throw new WalletPortResponseValidationError(
-              "The quoted recipient or amount changed.",
+              "The wallet or amount changed. Start again.",
             );
           return quote;
         } catch (error) {
@@ -147,7 +147,7 @@ export function mossSponsoredSendDependencies(options: {
           throw new WalletPortInputError(
             error instanceof Error
               ? error.message
-              : "This balance cannot cover the Send and its reserved fee.",
+              : "Not enough balance for this and the fee.",
           );
         }
       },
@@ -160,7 +160,7 @@ export function mossSponsoredSendDependencies(options: {
           quote.amountAtomic !== amount
         )
           throw new WalletPortResponseValidationError(
-            "The prepared Send changed.",
+            "The payment changed. Check its status.",
           );
         validateSendQuote(view, quote);
         // Preserve server-side intent identity even after a lost prepare response or another tab's request.
@@ -173,7 +173,7 @@ export function mossSponsoredSendDependencies(options: {
         const next = validateSendIntent(view, await service.prepare(quote));
         if (!sameSendQuote(quote, next.quote))
           throw new WalletPortResponseValidationError(
-            "The prepared Send changed.",
+            "The payment changed. Check its status.",
           );
         return sendRecord(view, next);
       },
@@ -181,7 +181,7 @@ export function mossSponsoredSendDependencies(options: {
         const view = check();
         if (approval.intent.payment.paymentId !== id)
           throw new WalletPortResponseValidationError(
-            "The prepared Send changed.",
+            "The payment changed. Check its status.",
           );
         const next = sameSendIntent(
           view,
@@ -200,7 +200,7 @@ export function mossSponsoredSendDependencies(options: {
           before = await service.current(view);
         if (!before || before.payment.paymentId !== id)
           throw new WalletPortResponseValidationError(
-            "The recorded send changed. Nothing was signed.",
+            "Nothing new was signed. Check your last send.",
           );
         return sendRecord(
           check(),
@@ -217,7 +217,7 @@ export function mossSponsoredSendDependencies(options: {
           before.payment.everDispatched
         )
           throw new WalletPortResponseValidationError(
-            "The recorded send changed. Check its nonce before cancellation.",
+            "The payment changed. Check its status.",
           );
         return sendRecord(
           check(),

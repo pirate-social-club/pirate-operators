@@ -558,7 +558,7 @@ test("Wizard http.ts -> web2-api.ts and web api.ts discriminate stale-caused err
   const expectedWizard =
     "Waiting for network confirmation.";
   const expectedWeb =
-    "Waiting for network confirmation. Your release is saved.";
+    "Still working. Your song is saved.";
   assert.equal(JARGON_OR_COUNTDOWN.test(expectedWizard), false);
   assert.equal(JARGON_OR_COUNTDOWN.test(expectedWeb), false);
 

@@ -144,7 +144,7 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
   await page.reload();
   await expect(
     page.getByRole("alert").filter({
-      hasText: "Community posts are temporarily unavailable.",
+      hasText: "Couldn’t load posts.",
     }),
   ).toBeVisible();
   await expect(page.getByText("No posts in this community yet.")).toHaveCount(0);

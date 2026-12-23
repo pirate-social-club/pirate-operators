@@ -23,7 +23,7 @@ import {
 } from "./community-controls.ts";
 
 test("Web2 owner can open the composer with membership disabled and no join or name requests", async ({page}) => {
-  const state = await serve(page, true, false, true, "strict-origin", {membership: false, joined: false});
+  const state = await serve(page, true, false, true, "strict-origin", {membership: false, joined: false, liveHost: false});
   await page.goto(origin + "/#/join");
   await expect(page.getByRole("heading", {name: "Browser Fixture Community"})).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -56,7 +56,7 @@ test("a community that posts songs and videos but no text offers those without c
     const composer = page.getByRole("main", { name: "Create a post", exact: true });
     await expect(composer.getByRole("button", { name: "Post a song", exact: true })).toBeVisible();
     await expect(composer.getByRole("button", { name: "Post a video", exact: true })).toBeVisible();
-    await expect(page.getByText(/Posting isn.t available right now/)).toHaveCount(0);
+    await expect(page.getByText("Not available here.")).toHaveCount(0);
     await composer.getByLabel("Choose a song file").setInputFiles({
       name: "harbor.mp3", mimeType: "audio/mpeg", buffer: Buffer.from([0xff, 0xfb, 0x90, 0x64]),
     });
@@ -325,10 +325,9 @@ test("an existing session can sign out after a reload during a directory outage"
 }) => {
   await serve(page, true, true);
   await page.goto(origin + "/#/account");
-  await page.getByRole("link", { name: "Settings", exact: true }).click();
-  await expect(page.locator(".live-status")).toContainText(
-    "temporarily unavailable",
-  );
+  await expect(
+    page.getByRole("heading", { name: "Couldn’t load your profile" }),
+  ).toBeVisible();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeEnabled();
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(
@@ -366,7 +365,7 @@ test("a signed-in learner sees no creator setup or release controls, even on the
 test("saved binary and release intent survive an interrupted upload and reload; held/rejected jobs cannot publish", async ({
   page,
 }) => {
-  const state = await serve(page, true, false, true);
+  const state = await serve(page, true, false, true, "strict-origin", { liveHost: false });
   await page.goto(origin + "/#/publish");
   const composer = page.getByRole("main", {
     name: "Create a post",
@@ -383,6 +382,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     "saved-song.mp3",
     "A saved lyric line",
   );
+  await composer.getByRole("button", { name: "Post", exact: true }).click();
   await expect(composer.getByRole("alert")).toBeVisible();
   expect(state.reservations()).toBe(1);
   expect(state.storedUploads()).toBe(1);
@@ -412,6 +412,9 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     );
   }
   await expect(
+    page.getByRole("button", { name: "Start again", exact: true }),
+  ).toBeVisible();
+  await expect(
     page.getByRole("button", { name: "Post another song", exact: true }),
   ).toHaveCount(0);
   const writesBeforeReload = state.events.filter(
@@ -419,7 +422,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   ).length;
   await page.reload();
   await expect(
-    composer.getByRole("button", { name: "Next", exact: true }),
+    composer.getByRole("button", { name: "Post", exact: true }),
   ).toBeEnabled();
   await expect(composer.getByRole("checkbox")).toHaveCount(0);
   await expect(
@@ -440,11 +443,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   // The current source reconciles the committed master via GET. It must not
   // repeat the older form's second PUT merely to preserve its obsolete count.
   expect(state.uploadCalls()).toBe(1);
-  await composer.getByRole("button", { name: "Next", exact: true }).click();
-  await expect(
-    composer.getByRole("button", { name: "Post", exact: true }),
-  ).toBeEnabled();
-  expect(state.counts.seals).toBe(0); // Ready audio/stems are not a Post receipt.
+  expect(state.counts.seals).toBe(0); // Saved audio is not a Post receipt.
   await composer.getByRole("button", { name: "Post", exact: true }).click();
   await expect(
     page.locator('[data-posted-song-status="processing"]'),
@@ -469,6 +468,9 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="reconciling"]'),
   ).toBeVisible();
   await expect(
+    page.getByRole("button", { name: "Start again", exact: true }),
+  ).toHaveCount(0);
+  await expect(
     page.getByRole("button", { name: "Post another song", exact: true }),
   ).toHaveCount(0);
   await expect(
@@ -492,32 +494,48 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="processing_failed"]'),
   ).toBeVisible();
   await expect(
-    page.getByText("Nothing was published.", { exact: true }),
+    page.getByRole("heading", { name: "This song is on hold", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("It hasn’t been published.", { exact: true }),
   ).toBeVisible();
   expect((await retainedRelease(page, state.accountId))!.job!.errorCode).toBe(
     "fixture_held",
   );
+  // A reason nobody listed: the same song is not offered a second time.
+  await expect(
+    page.getByRole("button", { name: "Start again", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Post another song", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Check again", exact: true }),
+  ).toHaveCount(0);
   await expect(
     page.getByRole("link", { name: "View song", exact: true }),
   ).toHaveCount(0);
-  state.phase("failed");
+  state.phase("failed", "recognition_music_match");
   await page.reload();
   await expect(
     page.locator('[data-posted-song-status="processing_failed"]'),
   ).toBeVisible();
   await expect(
     page.getByRole("heading", {
-      name: "Couldn't publish this song",
+      name: "Couldn’t publish this song",
       exact: true,
     }),
   ).toBeVisible();
   expect((await retainedRelease(page, state.accountId))!.job!.errorCode).toBe(
-    "fixture_rejected",
+    "recognition_music_match",
   );
+  await expect(
+    page.getByRole("button", { name: "Check again", exact: true }),
+  ).toHaveCount(0);
   expect(state.reservations()).toBe(1);
   expect(state.counts.resumes).toBe(0);
   await page
-    .getByRole("button", { name: "Post another song", exact: true })
+    .getByRole("button", { name: "Start again", exact: true })
     .click();
   await expect(page.locator("#song-track-title")).toBeEditable();
   expect(await retainedRelease(page, state.accountId)).toBeNull();
@@ -602,46 +620,95 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   });
 });
 
-test("a saved song whose upload has expired says so, keeps everything, and is uploaded once more and published", async ({
+test("a song lost to changed settings is started again after a reload and published with the same three files", async ({
   page,
 }) => {
-  const state = await serve(page, true, false, true, "strict-origin", {
-    loseMasterAck: false,
-  });
+  // A live host comes back to New post after a reload, so this one is not live.
+  const state = await serve(page, true, false, true, "strict-origin", { loseMasterAck: false, liveHost: false });
+  await page.goto(origin + "/#/publish");
+  const composer = page.getByRole("main", { name: "Create a post", exact: true });
+  const post = composer.getByRole("button", { name: "Post", exact: true });
+  const processing = page.locator('[data-posted-song-status="processing"]');
+  await chooseRelease(page, "Lost to a change", "lost-song.mp3", "A kept line");
+  await post.click();
+  await expect(processing).toBeVisible();
+
+  state.phase("failed", "publication_configuration_outdated");
+  await page.reload();
+  await expect(
+    page.locator('[data-posted-song-status="processing_failed"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByText("The community’s settings changed. Nothing was published.", { exact: true }),
+  ).toBeVisible();
+  // The three files now come out of the browser's storage, and Start again
+  // deletes that copy while the form still holds them.
+  await page.getByRole("button", { name: "Start again", exact: true }).click();
+  await expect(page.locator("#song-track-title")).toHaveValue("Lost to a change");
+  await expect(page.locator("#song-lyrics")).toHaveValue("A kept line");
+  await post.click();
+  await expect(processing).toBeVisible();
+
+  const releases = state.releases();
+  expect(releases).toHaveLength(2);
+  const [first, second] = releases;
+  const sent = (release: (typeof releases)[number]) => [
+    release.audioSha256,
+    ...release.stems.map((stem) => `${stem.slot} ${stem.sha256}`).sort(),
+  ];
+  expect(second!.key).not.toBe(first!.key);
+  expect(sent(first!)).toHaveLength(3);
+  expect(sent(second!)).toEqual(sent(first!));
+  expect(state.counts.seals).toBe(2);
+
+  state.phase("published");
+  state.publishedFacts(true);
+  await page.reload();
+  await expect(
+    page.locator('[data-posted-song-status="published"]'),
+  ).toBeVisible();
+  expect(state.releases().filter((release) => release.phase === "published")).toHaveLength(1);
+  expect(state.releases()).toHaveLength(2);
+});
+
+test("a saved song whose upload has expired keeps everything, and one press of Post uploads it again and publishes", async ({
+  page,
+}) => {
+  // The first Post stores the audio and loses the answer, so an upload is left unfinished.
+  const state = await serve(page, true, false, true, "strict-origin", { liveHost: false });
   await page.goto(origin + "/#/publish");
   const composer = page.getByRole("main", { name: "Create a post", exact: true });
   const post = composer.getByRole("button", { name: "Post", exact: true });
   await chooseRelease(page, "Kept song", "kept-song.mp3", "A kept line");
-  await expect(post).toBeEnabled();
+  await post.click();
+  await expect(composer.getByRole("alert")).toBeVisible();
   const saved = await retainedRelease(page, state.accountId);
   expect(saved!.submissionId).toBe(state.releases()[0].submissionId);
 
   // More than a week later the server has cleared the upload away.
   state.expireUpload();
   await page.reload();
-  await expect(composer.getByRole("alert")).toHaveText(
-    "Your earlier upload has expired. Your song is still saved here. Choose Next to upload it again.",
-  );
+  await expect
+    .poll(async () => (await retainedRelease(page, state.accountId))?.submissionId)
+    .toBeUndefined();
+  await expect(composer.getByText("Not posted yet.", { exact: true })).toBeVisible();
+  await expect(composer.getByRole("alert")).toHaveCount(0);
   await expect(page.locator("#song-track-title")).toHaveValue("Kept song");
   await expect(page.locator("#song-lyrics")).toHaveValue("A kept line");
   const kept = await retainedRelease(page, state.accountId);
-  expect(kept!.submissionId).toBeUndefined();
   expect(kept!.requestId).toBe(saved!.requestId);
   expect(kept!.body).toEqual(saved!.body);
   expect(kept!.files).toEqual(saved!.files);
   expect(state.reservationRequests).toHaveLength(1);
 
-  await composer.getByRole("button", { name: "Next", exact: true }).click();
-  await expect(post).toBeEnabled();
-  await expect(composer.getByRole("alert")).toHaveCount(0);
-  expect(state.reservationRequests).toHaveLength(2);
-  expect(state.reservationRequests[1]).toEqual(state.reservationRequests[0]);
-  expect(state.reservations()).toBe(1);
-  expect(state.storedUploads()).toBe(2);
   await post.click();
   await expect(
     page.locator('[data-posted-song-status="processing"]'),
   ).toBeVisible();
+  expect(state.reservationRequests).toHaveLength(2);
+  expect(state.reservationRequests[1]).toEqual(state.reservationRequests[0]);
+  expect(state.reservations()).toBe(1);
+  expect(state.storedUploads()).toBe(2);
   expect(state.counts.seals).toBe(1);
   state.phase("published");
   state.publishedFacts(true);
@@ -721,7 +788,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
     page.getByRole("heading", { name: "Notifications", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText("Nothing yet.", { exact: true }),
+    page.getByText("Nothing yet", { exact: true }),
   ).toBeVisible();
   await nav.getByRole("link", { name: "Profile", exact: true }).click();
   await expect(
@@ -731,7 +798,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   // Real owner/profile and an explicitly empty current catalogue for this author.
   await expect(page.locator("[data-profile-activity]")).toBeVisible();
   await expect(
-    page.getByText("No posts to show.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(/followers|following/i)).toHaveCount(0);
   await page.getByRole("link", { name: "Settings", exact: true }).click();
@@ -749,7 +816,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await expect(page.locator("[data-profile-layout]")).toBeVisible();
   await page.goto(origin + "/#/unknown");
   await expect(
-    page.getByRole("heading", { name: "Post unavailable" }),
+    page.getByRole("heading", { name: "This isn’t here" }),
   ).toBeVisible();
 });
 
@@ -875,6 +942,7 @@ test("mobile community, library, post and composer use the accepted route chrome
 }) => {
   await serve(page, true, false, true, "strict-origin", {
     songs: true,
+    liveHost: false,
   });
   for (const width of [320, 390, 767]) {
     await page.setViewportSize({ width, height: 844 });
@@ -943,7 +1011,7 @@ test("mobile community, library, post and composer use the accepted route chrome
       page.getByRole("heading", { name: "Notifications", exact: true }),
     ).toBeVisible();
     await expect(
-      page.getByText("Nothing yet.", { exact: true }),
+      page.getByText("Nothing yet", { exact: true }),
     ).toBeVisible();
     await footer.getByRole("button", { name: "Profile", exact: true }).click();
     await expect(
@@ -1019,7 +1087,7 @@ test("mobile community, library, post and composer use the accepted route chrome
       page.getByRole("button", { name: "Close composer", exact: true }),
     ).toBeInViewport();
     await expect(
-      page.getByRole("button", { name: "Next", exact: true }),
+      page.getByRole("button", { name: "Post", exact: true }),
     ).toBeInViewport();
     await noHorizontalOverflow(page);
     await page.screenshot({
@@ -1027,6 +1095,24 @@ test("mobile community, library, post and composer use the accepted route chrome
       fullPage: true,
     });
   }
+});
+
+test("community retry explains connection and response failures without showing diagnostics", async ({ page }) => {
+  await serve(page, true, false, false, "strict-origin");
+  const endpoint = origin + "/api/public/community";
+  await page.route(endpoint, route => route.fulfill({
+    contentType: "application/json", body: "<internal response>",
+  }), {times: 1});
+  await page.route(endpoint, route => route.abort("internetdisconnected"), {times: 1});
+  await page.goto(origin);
+  const retry = page.getByRole("button", { name: "Try again", exact: true });
+  await expect(page.getByText("Check your connection.")).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("Failed to fetch");
+  await retry.click();
+  await expect(page.getByRole("heading", { name: "Couldn’t load the feed" })).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("internal response");
+  await retry.click();
+  await expect(page.getByText("No posts in this community yet.")).toBeVisible();
 });
 
 test("feed error is not an empty community and retains the source retry control", async ({
@@ -1180,7 +1266,7 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
   await expect(
     page
       .locator(".live-study-overlay")
-      .getByRole("heading", { name: "Sign in to study", exact: true }),
+      .getByRole("button", { name: "Sign in to study", exact: true }),
   ).toBeVisible();
   await expect(
     page
@@ -1190,26 +1276,22 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
   expect(new URL(page.url()).searchParams.get("study")).toBe(savedLink);
   await page
     .locator(".live-study-overlay")
-    .getByRole("button", { name: "Sign in", exact: true })
+    .getByRole("button", { name: "Sign in to study", exact: true })
     .click();
   await readyStudy(page);
   expect(new URL(page.url()).searchParams.get("study")).toBe(savedLink);
   expect(state.counts.starts).toBe(1);
   await page.goto(new URL(state.url).origin + "/?study=missing");
   await expect(
-    page.getByText("This song is unavailable in this community.", {
-      exact: false,
-    }),
+    page.getByRole("heading", { name: "This isn’t here" }),
   ).toBeVisible();
   await page.goto(new URL(state.url).origin + "/?study=a&sing=b");
   await expect(
-    page.getByText("This practice link is invalid.", { exact: false }),
+    page.getByRole("heading", { name: "This isn’t here" }),
   ).toBeVisible();
   await page.goto(new URL(state.url).origin + "/#song-missing");
   await expect(
-    page.getByText("This song is unavailable in this community.", {
-      exact: false,
-    }),
+    page.getByRole("heading", { name: "This post is gone" }),
   ).toBeVisible();
 });
 
@@ -1221,10 +1303,10 @@ test("intentional owner-profile refusal remains unavailable rather than an inven
   });
   await page.goto(origin + "/#/account");
   await expect(
-    page.getByRole("heading", { name: "Profile unavailable", exact: true }),
+    page.getByRole("heading", { name: "Couldn’t load this profile", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("alert")).toContainText(
-    "The profile could not be loaded.",
+    "Couldn’t load this profile",
   );
   await expect(page.locator("[data-profile-layout]")).toHaveCount(0);
   await page.getByRole("link", { name: "Settings", exact: true }).click();
@@ -1282,14 +1364,17 @@ test("anonymous mobile publish keeps the community sign-in path and no private c
   await page.setViewportSize({ width: 390, height: 844 });
   await serve(page);
   await page.goto(origin + "/#/publish");
+  // A signed-out visitor on a phone is asked to sign in right there, and no
+  // private composer mounts.
+  await expect(page.getByRole("heading", { name: "Sign in to post" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(1);
+  await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(0);
+  await noHorizontalOverflow(page);
+  // Close leads to the community, where the footer profile tab also reaches sign-in.
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.locator("[data-community-page]")).toBeVisible();
   await expect(
     page.getByText("No posts in this community yet.", { exact: true }),
-  ).toBeVisible();
-  // A signed-out visitor on a phone can find Sign in right on the first screen
-  // and also through the footer profile tab; no private composer mounts.
-  await expect(
-    page.getByRole("button", { name: "Sign in", exact: true }).first(),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Profile", exact: true })
@@ -1359,7 +1444,7 @@ for (const policy of ["same-origin", "strict-origin"]) {
       await expect(signInButton).toBeDisabled();
       await expect(signInButton).toHaveAttribute("aria-busy", "true");
     }
-    await expect(page.locator(".live-status")).toHaveCount(0);
+    await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Connect creator wallet" }),
     ).toHaveCount(0);
@@ -1467,6 +1552,6 @@ test("a returning Live host waits for interruption and explicitly resumes the or
   await expect(action).toBeEnabled({ timeout: 8000 });
   expect(writes).toEqual([]);
   await action.click();
-  await expect(panel.getByText("Couldn’t resume. Check the other page and try again.")).toBeVisible();
+  await expect(panel.getByText("Couldn’t resume. Check your other page.")).toBeVisible();
   expect(writes).toEqual(["/api/live/broadcast/returning/resume"]);
 });

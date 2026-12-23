@@ -74,7 +74,7 @@ test("a changing paginated credit list refuses duplicate accounting instead of d
     });
   await assert.rejects(
     rewardsData("fixture-csrf").credits("11111111-1111-4111-8111-111111111111"),
-    /reward list changed/,
+    /This changed\. Refresh to check again\./,
   );
   assert.equal(pages, 2);
 });

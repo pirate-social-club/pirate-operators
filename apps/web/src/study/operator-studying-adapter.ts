@@ -63,7 +63,7 @@ export function operatorStudyPayload(
 }
 
 const reviewRequired = () =>
-  Object.assign(new Error("The recording outcome is still being checked."), {
+  Object.assign(new Error("Still working. Try again in a moment."), {
     status: 409,
     details: {
       reason_code: "study_provider_outcome_unknown",
@@ -77,7 +77,7 @@ const neverCompleted = (error: unknown) => error instanceof TypeError;
  * doubt at the speech service. Not a status and not a provider outcome: the
  * card stays as it was and the learner may try again. */
 const notSent = () =>
-  Object.assign(new Error("Your answer could not be saved. Try again."), {
+  Object.assign(new Error("Couldn’t save. Try again."), {
     code: "study_answer_not_sent",
   });
 const refused = (message: string) =>
@@ -96,9 +96,9 @@ export function operatorStudyResult(
   if (attempt.state === "unavailable")
     throw refused(
       attempt.failure === "speech_member_daily_limit_reached"
-        ? "You have reached your daily speech practice limit. Try again tomorrow."
+        ? "Practice is used up today. Try again tomorrow."
         : lesson.speechRetryAfter
-        ? "Speech is busy. Your answer was not counted. Wait a minute, then try again."
+        ? "Wait a minute, then record again."
         : "The speech service declined that recording. Record a new answer.",
     );
   // The server reads an upload body before claiming assessing. A ready
@@ -178,7 +178,7 @@ export function createOperatorStudyingClient(
     value.current.attempt.attemptId === reservedUnanswered.attemptId;
   const ensureCurrent = (revision = generation) => {
     if (!active || options.isActive?.() === false || revision !== generation)
-      throw Object.assign(new Error("This Study was closed or replaced."), {
+      throw Object.assign(new Error("This changed. Reload to continue."), {
         code: "study_view_closed",
       });
   };
@@ -346,7 +346,7 @@ export function createOperatorStudyingClient(
         return Promise.reject(
           Object.assign(
             new Error(
-              "This community provides spoken Study cards. Translation cards are unavailable.",
+              "Not available here.",
             ),
             { code: "study_translation_unavailable" },
           ),
@@ -360,7 +360,7 @@ export function createOperatorStudyingClient(
       )
         return Promise.reject(
           Object.assign(
-            new Error("The saved card changed. Refresh the lesson."),
+            new Error("This changed. Reload to continue."),
             { status: 409 },
           ),
         );

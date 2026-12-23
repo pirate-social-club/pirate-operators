@@ -43,7 +43,7 @@ export function validateSendQuote(
     !Number.isSafeInteger(quote.expiresAt) ||
     (now !== null && (quote.expiresAt <= now || quote.expiresAt - now > 600000))
   )
-    throw Error("This Send quote changed or expired. Request a fresh quote.");
+    throw Error("The quote changed. Get a new one.");
   sendRecipient(quote.recipient, view);
   const amount = atomic(quote.amountAtomic),
     balance = atomic(quote.balanceAtomic),
@@ -58,7 +58,7 @@ export function validateSendQuote(
     (quote.fee.estimatedAtomic !== null &&
       atomic(quote.fee.estimatedAtomic) > reserve)
   )
-    throw Error("This balance cannot cover the Send and its reserved fee.");
+    throw Error("Not enough balance for this and the fee.");
   return quote;
 }
 export function validateSendIntent(
@@ -76,7 +76,7 @@ export function validateSendIntent(
     p.decimals !== q.decimals ||
     p.amountAtomic !== q.amountAtomic
   )
-    throw Error("The prepared Send changed. Check its status.");
+    throw Error("The payment changed. Check its status.");
   checkRewardPayment(p, "pay");
   return intent;
 }
@@ -91,7 +91,7 @@ export function sameSendIntent(
     before.payment.paymentId !== after.payment.paymentId ||
     before.payment.guardNonce !== after.payment.guardNonce
   )
-    throw Error("The prepared Send changed. Check its status.");
+    throw Error("The payment changed. Check its status.");
   return after;
 }
 export function sameSendQuote(a: WalletSendQuoteV1, b: WalletSendQuoteV1) {
