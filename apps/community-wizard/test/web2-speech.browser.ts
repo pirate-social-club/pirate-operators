@@ -127,6 +127,7 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await key.fill("sk_fixture_speech_alpha");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Couldn’t reach ElevenLabs. Try again.", { exact: true })).toBeVisible();
+    await expect(key).toHaveValue("sk_fixture_speech_alpha");
     expect((await f.state()).speechCredential).toEqual({ state: "empty" });
     f.elevenlabs.unavailable = false;
 
