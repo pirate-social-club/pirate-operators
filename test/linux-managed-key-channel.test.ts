@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
-import { access, chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -423,13 +423,9 @@ test("a running client reattaches to each restarted agent after one shared proof
 
 test("a client without reattachment still refuses a replaced socket", { timeout: 20_000 }, async (t) => {
   const f = await reattachFixture(t);
+  // A second name keeps the old inode, so the replacement cannot reuse its number.
+  await link(f.socket, join(f.agentDirectory, "held.sock"));
   await f.stopAgent();
-  // Hold the old inode number so the replacement cannot reuse it.
-  const holder = createServer();
-  await new Promise<void>((resolve) => holder.listen(join(f.agentDirectory, "holder.sock"), resolve));
-  const held = createServer();
-  await new Promise<void>((resolve) => held.listen(join(f.agentDirectory, "held.sock"), resolve));
-  t.after(() => { holder.close(); held.close(); });
   await f.startAgent();
   await assert.rejects(
     f.pinned.withKey("master", 1, async () => {}), /key_agent_changed/);
