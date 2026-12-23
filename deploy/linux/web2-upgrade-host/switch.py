@@ -155,7 +155,17 @@ class Switch:
             if state["state"] != "completed" and state["journalPhase"] != "starting":
                 return "undo"
             # The reply was lost, or the new version did not answer yet.
-        return "forward" if state["state"] == "completed" else "undo"
+        if state["state"] == "completed":
+            self.require_cleaned(state)
+            return "forward"
+        return "undo"
+
+    def require_cleaned(self, state):
+        """The journal goes last. While it is there the service refuses to start and
+        the new version holds its work, so only `upgrade` again can end this. The
+        saved stage stays one that a repeat and the boot unit continue."""
+        require(state.get("journalPhase") is None, "upgrade_cleanup_unfinished", 5,
+                next="The upgrade is complete, but its journal is still there. Repeat the command. Both services stay stopped until then.")
 
     def go_back(self):
         """The tool decides whether it can still go back. Never force it. Before the
@@ -169,6 +179,9 @@ class Switch:
             if state == "completed":
                 require(found.get("activeGeneration") == self.h.facts["nextGeneration"] and found.get("forwardOnlyBoundaryCrossed") is True,
                         "completed_state_unclear", 5)
+                if phase is not None:
+                    self.mark("held")
+                self.require_cleaned(found)
                 return "forward"  # A person has finished the upgrade with the tool itself.
             if state == "idle":
                 return "back"

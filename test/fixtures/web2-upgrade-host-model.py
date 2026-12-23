@@ -136,7 +136,7 @@ class Server:
         self.effect("write " + unit, lambda: self.files.__setitem__(unit, data))
 
     def status(self):
-        state = self.moving or ("in_progress" if self.journal else "completed" if self.boot == 2 else "idle")
+        state = self.moving or ("in_progress" if self.journal not in (None, "completed") else "completed" if self.boot == 2 else "idle")
         return {"state": state, "activeGeneration": self.boot, "journalPhase": self.journal,
                 "forwardOnlyBoundaryCrossed": self.boot == 2 or self.journal == "starting"}
 
@@ -156,7 +156,7 @@ class Server:
             return False
         if action in ("rollback", "restore-backup"):
             moving = "rolling_back" if action == "rollback" else "restoring"
-            if self.moving not in (None, moving) or (self.journal == "starting") != (action == "restore-backup"):
+            if self.boot == 2 or self.moving not in (None, moving) or (self.journal == "starting") != (action == "restore-backup"):
                 return False
             self.effect(action + " begins", lambda: setattr(self, "moving", moving))
             assert action == "rollback" or "--successor-never-opened" in flags, "a job of the new version keeps the site down"
@@ -170,17 +170,21 @@ class Server:
         assert flags == ("--wait-for-chain-until", "1234567890123"), "the site would stay closed past the signed moment"
         if self.moving:
             return False
-        if self.boot == 2:
-            return True
         order = [*self.phases, "starting"]
-        for phase in order[order.index(self.journal) if self.journal else 0:]:
+        for phase in order[order.index(self.journal) if self.journal else 0:] if self.boot == 1 else []:
             self.effect("phase " + phase, lambda: setattr(self, "journal", phase))
             if phase == self.fail_at:
                 self.fail_at = phase if self.always else None
                 return False
         def complete():
-            self.boot, self.journal = 2, None
-        self.effect("completed", complete)
+            self.boot, self.journal = 2, "completed"
+        if self.boot == 1:
+            self.effect("phase completed", complete)
+        if self.journal and self.fail_at == "completed":
+            self.fail_at = "completed" if self.always else None
+            return False
+        if self.journal:
+            self.effect("journal removed", lambda: setattr(self, "journal", None))
         return True
 
 
@@ -238,7 +242,7 @@ class Upgrade(unittest.TestCase):
     def test_a_power_cut_at_any_moment_needs_nobody(self):
         for phases in (BEFORE, ROTATED):
             self.every_cut(nobody, phases=phases)
-            for phase in [*phases, "starting"]:
+            for phase in [*phases, "starting", "completed"]:
                 self.every_cut(nobody, phases=phases, fail_at=phase)
             self.every_cut(nobody, phases=phases, fail_at="starting", always=True)
 
@@ -247,7 +251,7 @@ class Upgrade(unittest.TestCase):
             for _ in range(4):
                 if command(s) in (0, 4):
                     return
-        for phase in (None, "created", "starting"):
+        for phase in (None, "created", "starting", "completed"):
             self.every_cut(repeat, fail_at=phase)
         self.every_cut(repeat, fail_at="starting", always=True)
 
@@ -260,6 +264,24 @@ class Upgrade(unittest.TestCase):
         s.always = False
         s.fail_at = None
         self.assertEqual(command(s), 0)  # A repeat asks the owner again.
+        self.ends(s, 2)
+
+    def test_a_completed_upgrade_with_its_journal_is_not_done(self):
+        """The service refuses to start over the journal, and `done` ends every repeat."""
+        s = Server(fail_at="completed", always=True)
+        self.assertEqual(command(s), 5)
+        self.assertEqual((s.stage(), s.running.get(WEB), s.on, s.armed), ("held", None, set(), True))
+        s.always, s.fail_at = False, None
+        nobody(s)
+        self.ends(s, 2)
+
+    def test_a_person_who_was_cut_while_completing_it_by_hand_can_repeat(self):
+        s = Server(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        self.assertEqual((command(s), s.stage()), (5, "undo"))
+        s.boot, s.journal, s.moving = 2, "completed", None
+        self.assertEqual((command(s), s.stage()), (5, "held"))
+        self.assertEqual(command(s), 0)
         self.ends(s, 2)
 
     def test_a_restore_that_lost_the_new_container_goes_on(self):
