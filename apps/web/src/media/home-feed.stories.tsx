@@ -56,6 +56,8 @@ function Home(props: {
       <MediaFeed
         client={props.client}
         live={props.live}
+        liveHost="harbor"
+        community="Harbor Sound"
         activities={() => activities}
         onSong={fn()}
         share={() => ({ label: "Share song", open: fn() })}

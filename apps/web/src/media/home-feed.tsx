@@ -18,6 +18,9 @@ export function HomeFeed(props: {
   /** As the community feed lists them. Home shows only one that is on, and its
    * replay in the same place if it ends meanwhile. */
   livePosts?: readonly PublicLivePostView[];
+  /** The name shown for an author. */
+  nameOf?: (authorId: string) => string | undefined;
+  communityName?: string;
   activities: (postId: string) => readonly FeedActivity[];
   navigate: (href: string) => void;
   startAt?: string;
@@ -78,6 +81,8 @@ export function HomeFeed(props: {
       <MediaFeed
         client={client}
         live={broadcast()}
+        liveHost={broadcast()?.authorId && props.nameOf?.(broadcast()!.authorId!)}
+        community={props.communityName}
         startAt={props.startAt}
         kept={props.kept}
         onVideo={props.onVideo}

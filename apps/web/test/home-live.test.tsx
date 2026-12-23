@@ -16,6 +16,7 @@ const onAir: PublicLivePostView = {
   postId: `0x${"a".repeat(64)}`,
   slug: "harbor-set-aaaa",
   title: "Harbor set",
+  authorId: `0x${"d".repeat(64)}`,
   state: "live",
   postUrl: "/posts/harbor-set-aaaa/",
   startedAtMs: 1_797_800_000_000,
@@ -96,6 +97,8 @@ async function home(options: {
       communityId={communityId}
       songs={[]}
       livePosts={live()}
+      nameOf={(id) => (id === onAir.authorId ? "harbor" : undefined)}
+      communityName="Harbor Sound"
       activities={() => []}
       navigate={() => {}}
       startAt={options.startAt}
@@ -126,7 +129,8 @@ test("an active broadcast opens home once, at its Community address", async () =
   expect(page.links().map((link) => link.getAttribute("href"))).toEqual([onAir.postUrl]);
   // The whole document changes, as it does from the Community feed.
   expect(page.links()[0]!.rel).toBe("external");
-  expect(page.links()[0]!.textContent).toContain("Live");
+  expect(page.links()[0]!.getAttribute("aria-label")).toBe("Live Harbor set");
+  expect(page.links()[0]!.textContent).toBe("LiveharborHarbor setHarbor Sound");
   // A broadcast is not the video home reopens on.
   expect(page.seen).toEqual([]);
 });

@@ -27,8 +27,8 @@ const sameJoin = (a: AuthorJoin, b: AuthorJoin) =>
  * ambiguous authors projection is not an authoritative public identity, and
  * no avatar or profile link is asserted without a public label. Without one
  * the author reads as "User" plus six characters from the author id. */
-function authorJoinResolver(
-  feed: CommunityFeed,
+export function authorJoinResolver(
+  feed: Pick<CommunityFeed, "communityId">,
   authors?: ShellPostAuthors,
 ): (authorId: string) => AuthorJoin {
   const rows =
@@ -46,25 +46,46 @@ function authorJoinResolver(
     };
   };
 }
-function projectLivePosts(feed: CommunityFeed): CommunityPost[] {
-  return (feed.livePosts ?? []).map((live): CommunityPost => ({
-    id: live.postId,
-    kind: "video",
-    title: live.title,
-    body: live.title,
-    live,
-    technicalAuthorId: live.authorId,
-    authorHandle: "Community live",
-    publishedAt: new Date(live.startedAtMs).toISOString(),
-    readPlayback: async () => {
-      throw new Error("Live posts open their watch page");
-    },
-  }));
+/** The authors a feed names. The lookup takes 100 at most, and refuses all of
+ * them for one id it cannot read, so the songs' come first. */
+export function feedAuthorIds(feed: CommunityFeed | null | undefined): string[] {
+  const ids = new Set(feed?.posts.map((song) => song.manifest.authorId));
+  for (const { authorId } of feed?.livePosts ?? [])
+    if (ids.size < 100 && authorId && /^0x[0-9a-f]{64}$/.test(authorId)) ids.add(authorId);
+  return [...ids];
+}
+function projectLivePosts(
+  feed: CommunityFeed,
+  joinOf: (authorId: string) => AuthorJoin,
+): CommunityPost[] {
+  return (feed.livePosts ?? []).map((live): CommunityPost => {
+    // One from before hosts were recorded names nobody.
+    const host: AuthorJoin = live.authorId ? joinOf(live.authorId) : { handle: "Community live" };
+    return {
+      id: live.postId,
+      kind: "video",
+      title: live.title,
+      body: live.title,
+      live,
+      technicalAuthorId: live.authorId,
+      authorHandle: host.handle,
+      authorAvatarSrc: host.avatarSrc,
+      authorHref: host.href,
+      publishedAt: new Date(live.startedAtMs).toISOString(),
+      readPlayback: async () => {
+        throw new Error("Live posts open their watch page");
+      },
+    };
+  });
 }
 /** Broadcasts come first, except one whose replay is over. That takes its own
  * place in time among the songs, whose order stays the server's. */
-function withLivePosts(feed: CommunityFeed, songs: CommunityPost[]): CommunityPost[] {
-  const live = projectLivePosts(feed);
+function withLivePosts(
+  feed: CommunityFeed,
+  songs: CommunityPost[],
+  joinOf: (authorId: string) => AuthorJoin,
+): CommunityPost[] {
+  const live = projectLivePosts(feed, joinOf);
   const over = live.filter((post) => post.live?.replay === "ended");
   const posts = live.filter((post) => post.live?.replay !== "ended");
   for (const song of songs) {
@@ -102,7 +123,7 @@ export function projectSongPosts(
       readPlayback: async () => publicPlaybackAccess(song.audioUrl),
     };
   });
-  return withLivePosts(feed, songPosts);
+  return withLivePosts(feed, songPosts, joinOf);
 }
 
 /** Instance-scoped stable projector for one mounted shell. Referential
@@ -159,7 +180,7 @@ export function createPostProjector(): (
       projections.set(song, { post, last: join, setJoin });
       return post;
     });
-    return withLivePosts(feed, songPosts);
+    return withLivePosts(feed, songPosts, joinOf);
   };
 }
 

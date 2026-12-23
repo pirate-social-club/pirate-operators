@@ -252,6 +252,9 @@ export function MediaFeed(props: {
   kept?: KeptFeed;
   /** The broadcast that is on now, if there is one. */
   live?: PublicLivePostView;
+  /** Who broadcasts it, and where. */
+  liveHost?: string;
+  community?: string;
   /** The video to open on, when it is still among the first ones. */
   startAt?: string;
   onVideo?: (id: string) => void;
@@ -546,7 +549,7 @@ export function MediaFeed(props: {
       when={items().find((item) => item.id === id)}
       fallback={
         <Show when={props.live?.postId === id ? props.live : undefined}>
-          {(live) => <FeedLive live={live()} />}
+          {(live) => <FeedLive live={live()} host={props.liveHost} community={props.community} />}
         </Show>
       }
     >
