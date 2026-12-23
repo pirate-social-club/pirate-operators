@@ -585,7 +585,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="reconciling"]'),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Published", exact: true }),
+    page.getByRole("heading", { name: "Posted", exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("link", { name: "View song", exact: true }),
@@ -596,7 +596,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="published"]'),
   ).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Published", exact: true }),
+    page.getByRole("heading", { name: "Posted", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("link", { name: "View song", exact: true }),

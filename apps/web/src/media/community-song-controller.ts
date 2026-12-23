@@ -5,7 +5,7 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
-import { songSavedOnServer } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { RUNNING_PHASES, songSavedOnServer, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 export type { SongUploadProgress };
 import {
@@ -285,20 +285,7 @@ function publishProgress(value: CommunityJobView["progress"]) {
     ? { progress: { completed: value.completed, total: value.total } }
     : {};
 }
-const phases = [
-  "catalog_reserve",
-  "admission",
-  "pin_audio",
-  "pin_lyrics",
-  "registration",
-  "pin_manifest",
-  "publication",
-  "catalog_confirm",
-  "published",
-  "uncertain",
-  "held",
-  "failed",
-];
+const phases = [...RUNNING_PHASES, "published", "held", "failed"];
 
 /** The two codes under which a running job waits on the publishing permission.
  * The server takes no resume for them, so on "uncertain" it answers resumable
@@ -566,9 +553,11 @@ export class CommunitySongController {
     // away), and no publish request can have taken it.
     const unfinished =
       !draft.jobId && !row.jobId && ["reserved", "uploading"].includes(row.state);
+    // A job has the recording, whether or not this page knows the job's phase.
     const master =
       !unfinished &&
       (this.require().master ||
+        !!row.jobId ||
         ["uploaded", "sealed", ...phases].includes(row.state));
     const pending =
       (draft.pending === "audio" && master) ||
@@ -867,21 +856,37 @@ export class CommunitySongController {
     const draft = this.require();
     if (!draft.jobId || !draft.submissionId)
       throw new Error("Publication job is not confirmed.");
-    const job = await this.http<CommunityJobView>(
+    const answer = await this.http<CommunityJobView>(
       `/api/jobs/${encodeURIComponent(draft.jobId)}`,
       {},
       signal,
     );
+    // The server never takes "posted" back, so neither does this page: a later
+    // answer without it may be an older server's, as during a deployment. Only
+    // that fact is carried over; the rest of the answer counts as it came.
+    const job: CommunityJobView =
+      draft.job?.posted === true && draft.job.jobId === answer.jobId
+        ? { ...answer, posted: true }
+        : answer;
+    // A page opened before an update must survive what the server says after it.
+    // The job's identity and what may be resumed are held to what this page
+    // knows; a phase or a reason it does not know reads as running.
     if (
       job.schema !== "pirate.publication-job-view/1" ||
       job.jobId !== draft.jobId ||
       job.submissionId !== draft.submissionId ||
       job.postId !== draft.postId ||
-      !phases.includes(job.phase) ||
-      job.resumable !==
-        (job.phase === "uncertain" &&
-          !songSavedOnServer(job) &&
-          !waitsOnPermission(job.errorCode))
+      typeof job.phase !== "string" ||
+      !job.phase.trim() ||
+      (job.resumable !== false &&
+        !(
+          job.resumable === true &&
+          job.phase === "uncertain" &&
+          // A posted song is not offered a resume either way, so nothing
+          // hangs on the flag there.
+          (songSavedReason(job) === "publication_posted" ||
+            (songSavedReason(job) === null && !waitsOnPermission(job.errorCode)))
+        ))
     )
       throw new Error("Job reply changed saved publication authority.");
     await this.save({
@@ -894,6 +899,14 @@ export class CommunitySongController {
     });
     this.assertActive();
     const progress = publishProgress(job.progress);
+    // Read like a running song, so that it turns published by itself.
+    const reason = songSavedReason(job);
+    const saved = reason && {
+      status: "processing" as const,
+      submissionId: draft.submissionId,
+      phase: "publish" as const,
+      reasonCode: reason,
+    };
     if (job.phase === "published") {
       const feed = await this.http<CommunityFeed>("/api/feed", {}, signal);
       this.assertActive();
@@ -902,14 +915,17 @@ export class CommunitySongController {
           post.manifest.postId === draft.postId &&
           post.manifest.authorId === draft.authorId,
       );
+      // A posted song that the feed does not show yet stays posted.
       if (feed.communityId !== draft.communityId || matches.length !== 1)
-        return {
-          status: "reconciling",
-          submissionId: draft.submissionId,
-          resumable: false,
-          reasonCode: null,
-          ...progress,
-        };
+        return (
+          saved || {
+            status: "reconciling",
+            submissionId: draft.submissionId,
+            resumable: false,
+            reasonCode: null,
+            ...progress,
+          }
+        );
       const proof = await this.http<{
         schema: string;
         post: { communityId: string; postId: string; authorId: string };
@@ -931,14 +947,7 @@ export class CommunitySongController {
         postHref: `/#song-${draft.postId}`,
       };
     }
-    // Read like a running song, so that it turns published by itself.
-    if (songSavedOnServer(job))
-      return {
-        status: "processing",
-        submissionId: draft.submissionId,
-        phase: "publish",
-        reasonCode: "publication_outdated_posted",
-      };
+    if (saved) return saved;
     // The server says these two on any running phase, "uncertain" included.
     // Published has returned above, and held and failed are ends.
     if (
@@ -954,7 +963,8 @@ export class CommunitySongController {
         reasonCode: job.errorCode,
         ...progress,
       };
-    if (job.phase === "uncertain")
+    // Without a resume it is only running, whatever the reason.
+    if (job.phase === "uncertain" && job.resumable)
       return {
         status: "reconciling",
         submissionId: draft.submissionId,

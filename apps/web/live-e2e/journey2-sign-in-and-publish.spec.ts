@@ -766,7 +766,7 @@ for (const viewport of [
           uploaded = [...finalUpload, "sealed vocals"];
           await expect.poll(() => srv.media).toEqual([...uploaded, "seal"]);
 
-          // Processing -> Published -> survives reload.
+          // Processing -> Posted -> survives reload.
           await expect(
             page.getByRole("heading", { name: "Publishing your song" }),
           ).toBeVisible({ timeout: 5000 });
@@ -774,7 +774,7 @@ for (const viewport of [
           state.publishedInFeed = true;
           await page.reload({ waitUntil: "domcontentloaded" });
           await expect(
-            page.getByRole("heading", { name: "Published" }),
+            page.getByRole("heading", { name: "Posted", exact: true }),
           ).toBeVisible({ timeout: 8000 });
           await expect(
             page.getByRole("link", { name: "View song", exact: true }),

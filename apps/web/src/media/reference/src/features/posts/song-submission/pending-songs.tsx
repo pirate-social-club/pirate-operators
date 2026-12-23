@@ -18,11 +18,14 @@ import {
   SONG_ON_HOLD_TEXT,
   SONG_PAUSED_HEADING,
   SONG_PAUSED_TEXT,
+  SONG_POSTED_HEADING,
+  SONG_POSTED_TEXT,
   SONG_SAVED_HEADING,
   SONG_SAVED_TEXT,
   songFailureMessage,
   songOnHold,
   songPaused,
+  songPosted,
   songSaved,
 } from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
@@ -158,6 +161,8 @@ function songTitle(title: string): string {
 function attention(
   view: SongSubmissionView,
 ): { readonly text: string; readonly tone: "status" | "alert" } | null {
+  if (songPosted(view))
+    return { text: `${SONG_POSTED_HEADING}. ${SONG_POSTED_TEXT}`, tone: "status" };
   if (songSaved(view))
     return { text: `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`, tone: "status" };
   if (songPaused(view))
@@ -235,7 +240,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
         const titleId = `pending-song-title-${submissionId}`;
         const statusId = `pending-song-status-${submissionId}`;
         const statusText = () => {
-          if (item().view.status === "published") return "Published";
+          if (item().view.status === "published") return SONG_POSTED_HEADING;
           if (publishing()) return songProcessingStatusText(item().view);
           return note()?.text ?? null;
         };
@@ -283,7 +288,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                     role="status"
                     variant="caption"
                   >
-                    Published
+                    {SONG_POSTED_HEADING}
                   </Type>
                 </Show>
                 <Show when={publishing()}>
