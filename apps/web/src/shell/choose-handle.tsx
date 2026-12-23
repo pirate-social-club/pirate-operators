@@ -2,11 +2,11 @@ import { Show, createUniqueId } from "solid-js";
 import {
   Modal,
   ModalContent,
-  ModalHeader,
   ModalTitle,
   Button,
   Input,
 } from "../design-system.ts";
+import { StatusGlyph } from "../ui/error-state.tsx";
 import { canCloseHandle, type HandleStepState } from "./handle-step.ts";
 
 export interface ChooseHandleProps {
@@ -19,33 +19,42 @@ export interface ChooseHandleProps {
   readonly onClose: () => void;
 }
 
-/** Paper Flows/Auth/ChooseHandle: one field with a fixed suffix and one button.
- * Phone: a bottom sheet closed by tapping outside. Desktop: a 440px dialog
- * with a close mark. The required sheet has no way to close until it fails.
- * When the chain is slow to confirm, both say so, and a sheet that can be
- * closed offers to. */
+/** Paper Flows/Auth/ChooseHandle (node a1679), on the sign-in surface and one
+ * height. Choosing shows a field, with everything at its left edge. From the
+ * claim on it is one centred message. Phone: a bottom sheet closed by tapping
+ * outside. Desktop: a 440px dialog with a close mark. The required sheet has no
+ * way to close until it fails. When the chain is slow to confirm, both say so,
+ * and a sheet that can be closed offers to. */
 export function ChooseHandle(props: ChooseHandleProps) {
   const id = createUniqueId();
   let field: HTMLInputElement | undefined;
   const phase = () => props.state.phase;
   const closable = () => canCloseHandle(props.state);
-  const confirming = () => phase() === "getting" && props.state.confirming;
+  const choosing = () => !["getting", "done", "failed"].includes(phase());
+  const slow = () => phase() === "getting" && props.state.confirming;
   const hint = () => {
     switch (phase()) {
-      case "quote-retry": return "Couldn’t check availability. Try again.";
+      case "quote-retry": return "Couldn’t check that handle.";
       case "checking": return "Checking…";
-      case "getting": return confirming()
-        ? "Still confirming your handle…" : "Available.";
       case "available": return "Available.";
       case "taken": return "That handle is taken. Try another.";
       case "invalid": return props.state.invalid === "hyphens"
         ? "No hyphen first, last, or third and fourth."
         : "Use lowercase letters, numbers and hyphens.";
-      case "failed": return "Couldn’t get it. Try later from your profile.";
       default: return "8–63 characters.";
     }
   };
-  const error = () => ["taken", "invalid", "failed"].includes(phase());
+  const wrong = () => phase() === "taken" || phase() === "invalid";
+  const message = () => {
+    const name = props.state.claim?.name ?? props.state.label + "." + props.state.tld;
+    switch (phase()) {
+      case "done": return { kind: "done", title: name, line: "Your handle is ready.", button: "Done" } as const;
+      case "failed": return { kind: "failed", title: "Couldn’t claim handle",
+        line: "Try later from your profile.", button: "Close" } as const;
+      default: return { kind: "waiting", title: slow() ? "Still claiming handle…" : "Claiming handle…",
+        line: name, button: slow() && closable() ? "Continue" : undefined } as const;
+    }
+  };
   return (
     <Modal open={props.state.mode !== null} forceMobile={props.forceMobile}
       onOpenChange={(open) => { if (!open && closable()) props.onClose(); }}>
@@ -55,7 +64,7 @@ export function ChooseHandle(props: ChooseHandleProps) {
         hideCloseButton={!closable()}
         hideCloseButtonOnMobile
         onOpenAutoFocus={(event) => {
-          if (field && phase() !== "done") { event.preventDefault(); field.focus(); }
+          if (field && choosing()) { event.preventDefault(); field.focus(); }
         }}
         onCloseAutoFocus={(event) => {
           const target = props.returnFocus();
@@ -63,70 +72,59 @@ export function ChooseHandle(props: ChooseHandleProps) {
             event.preventDefault(); target.focus({ preventScroll: true });
           }
         }}
-        class="max-h-[90dvh] overflow-y-auto rounded-t-[var(--radius-sheet)] bg-background px-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] pt-6 sm:max-w-[440px] sm:rounded-[var(--radius-xl)] sm:p-8"
+        class="flex max-h-[90dvh] min-h-[252px] w-full max-w-[440px] flex-col justify-center gap-0 overflow-y-auto px-5 py-[31px] max-md:max-w-none"
       >
-        <div class="flex flex-col gap-6" data-handle-phase={phase()} data-handle-mode={props.state.mode ?? "closed"}>
-          <Show when={phase() === "done"} fallback={
-            <>
-              <ModalHeader class="text-start">
-                <ModalTitle>Choose your handle</ModalTitle>
-              </ModalHeader>
-              <form class="flex flex-col gap-5" onSubmit={(event) => {
-                event.preventDefault();
-                if (phase() === "failed") props.onClose();
-                else props.onSubmit();
-              }}>
-                <div class="flex flex-col gap-2">
-                  <label class="text-sm font-semibold" for={id + "-handle"}>Handle</label>
-                  <div class="flex items-center rounded-[var(--radius-lg)] border border-input bg-background px-4 focus-within:ring-2 focus-within:ring-ring" dir="ltr">
-                    <Input ref={(element: HTMLInputElement) => { field = element; }}
-                      id={id + "-handle"}
-                      class="min-w-0 border-0 px-0 shadow-none focus-visible:ring-0"
-                      value={props.state.label} autocomplete="off" autocapitalize="none"
-                      inputmode="text" enterkeyhint="go" spellcheck={false} maxlength={63}
-                      disabled={phase() === "getting" || phase() === "failed"}
-                      aria-describedby={id + "-hint"}
-                      aria-invalid={error() && phase() !== "failed" ? "true" : undefined}
-                      onInput={(event) => props.onInput(event.currentTarget.value)}
-                    />
-                    <span class="shrink-0 text-muted-foreground">.{props.state.tld}</span>
-                  </div>
-                  <p id={id + "-hint"} role="status" aria-live="polite"
-                    class={"text-sm " + (error() ? "text-destructive-text" : "text-muted-foreground")}>
-                    {hint()}
-                  </p>
-                </div>
-                <Show when={phase() === "failed"} fallback={
-                  <div class="flex flex-col gap-3">
-                    <Button class="w-full" type="submit" loading={phase() === "getting"}
-                      disabled={phase() !== "available" && phase() !== "quote-retry"}>
-                      {phase() === "quote-retry" ? "Try again"
-                        : phase() === "getting" ? "Getting your handle…" : "Get handle"}
-                    </Button>
-                    <Show when={phase() === "quote-retry" && props.state.mode === "required"}>
-                      <Button class="w-full" type="button" variant="outline" onClick={() => props.onClose()}>
-                        Continue without a handle
-                      </Button>
-                    </Show>
-                    <Show when={confirming() && closable()}>
-                      <Button class="w-full" type="button" variant="outline" onClick={() => props.onClose()}>
-                        Continue without waiting
-                      </Button>
-                    </Show>
-                  </div>
-                }>
-                  <Button class="w-full" type="submit">Close</Button>
-                </Show>
-              </form>
-            </>
+        <div data-handle-phase={phase()} data-handle-mode={props.state.mode ?? "closed"}>
+          <Show when={choosing()} fallback={
+            <div class="flex flex-col items-center text-center">
+              <div class="flex max-w-full flex-col items-center" role={phase() === "failed" ? "alert" : "status"}
+                aria-busy={phase() === "getting" ? "true" : undefined}>
+                <StatusGlyph kind={message().kind}
+                  class={message().kind === "waiting" ? "text-primary" : undefined} />
+                <ModalTitle class="mt-4 max-w-full break-all text-center text-xl font-semibold leading-7"
+                  dir={phase() === "done" ? "ltr" : undefined}>
+                  {message().title}
+                </ModalTitle>
+                <p class="mt-2 max-w-full break-all text-base leading-6 text-muted-foreground"
+                  dir={phase() === "getting" ? "ltr" : undefined}>
+                  {message().line}
+                </p>
+              </div>
+              <Show when={message().button}>
+                <Button class="mt-6 w-full" size="lg" onClick={() => props.onClose()}>{message().button}</Button>
+              </Show>
+            </div>
           }>
-            <ModalHeader class="text-start">
-              <ModalTitle>Your handle is ready</ModalTitle>
-            </ModalHeader>
-            <p class="break-all text-center text-xl font-semibold" dir="ltr" role="status">
-              {props.state.claim?.name}
-            </p>
-            <Button class="w-full" onClick={() => props.onClose()}>Done</Button>
+            <form class="flex flex-col" onSubmit={(event) => { event.preventDefault(); props.onSubmit(); }}>
+              <ModalTitle class="text-start text-xl font-semibold leading-7">Choose your handle</ModalTitle>
+              <label class="sr-only" for={id + "-handle"}>Handle</label>
+              <div class="mt-5 flex h-11 items-center rounded-[var(--radius-lg)] border border-input bg-background px-4 focus-within:ring-2 focus-within:ring-ring" dir="ltr">
+                <Input ref={(element: HTMLInputElement) => { field = element; }}
+                  id={id + "-handle"}
+                  class="h-full min-w-0 border-0 px-0 shadow-none focus-visible:ring-0"
+                  value={props.state.label} autocomplete="off" autocapitalize="none"
+                  inputmode="text" enterkeyhint="go" spellcheck={false} maxlength={63}
+                  aria-describedby={id + "-hint"}
+                  aria-invalid={wrong() ? "true" : undefined}
+                  onInput={(event) => props.onInput(event.currentTarget.value)}
+                />
+                <span class="shrink-0 text-muted-foreground">.{props.state.tld}</span>
+              </div>
+              <p id={id + "-hint"} role="status" aria-live="polite"
+                class={"mt-2 text-start text-base leading-6 "
+                  + (wrong() || phase() === "quote-retry" ? "text-destructive-text" : "text-muted-foreground")}>
+                {hint()}
+              </p>
+              <Button class="mt-4 w-full" size="lg" type="submit"
+                disabled={phase() !== "available" && phase() !== "quote-retry"}>
+                {phase() === "quote-retry" ? "Try again" : "Claim handle"}
+              </Button>
+              <Show when={phase() === "quote-retry" && props.state.mode === "required"}>
+                <Button class="mt-3 w-full" size="lg" type="button" variant="outline" onClick={() => props.onClose()}>
+                  Continue without a handle
+                </Button>
+              </Show>
+            </form>
           </Show>
         </div>
       </ModalContent>

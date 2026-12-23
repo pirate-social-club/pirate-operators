@@ -27,7 +27,7 @@ test("first sign-in offers a prefilled handle once; the first post requires one 
   await page.keyboard.press("Escape");
   await expect(required).toBeVisible();
   await expect(required.getByText("Available.")).toBeVisible();
-  await required.getByRole("button", { name: "Get handle" }).click();
+  await required.getByRole("button", { name: "Claim handle" }).click();
 
   // Once the claim settles the sheet goes and the post form is there,
   // without a second press.
@@ -62,7 +62,7 @@ test("when the handle service fails, the post goes through without one", async (
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Post", exact: true }).click();
   const required = page.getByRole("dialog", { name: "Choose your handle" });
-  await expect(required.getByText("Couldn’t get it. Try later from your profile.")).toBeVisible();
+  await expect(required.getByText("Couldn’t claim handle")).toBeVisible();
   await required.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("main", { name: "Create a post", exact: true })).toBeVisible();
@@ -81,7 +81,7 @@ test("claiming a .pirate handle and publishing a song credits the feed card to t
   const offer = page.getByRole("dialog", { name: "Choose your handle" });
   await expect(offer).toBeVisible();
   await expect(offer.getByText("Available.")).toBeVisible();
-  await offer.getByRole("button", { name: "Get handle" }).click();
+  await offer.getByRole("button", { name: "Claim handle" }).click();
   const ready = page.getByRole("dialog", { name: "Your handle is ready" });
   await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
   await ready.getByRole("button", { name: "Done", exact: true }).click();
@@ -157,7 +157,7 @@ test("a pre-existing profile displayName is kept when a .pirate handle is claime
   const offer = page.getByRole("dialog", { name: "Choose your handle" });
   await expect(offer).toBeVisible();
   await expect(offer.getByText("Available.")).toBeVisible();
-  await offer.getByRole("button", { name: "Get handle" }).click();
+  await offer.getByRole("button", { name: "Claim handle" }).click();
   const ready = page.getByRole("dialog", { name: "Your handle is ready" });
   await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
   await ready.getByRole("button", { name: "Done", exact: true }).click();
@@ -194,7 +194,7 @@ test("a song posted before the claim sync initially shows the fallback label and
 
   // Claim the handle; the pre-existing song fixes itself to the handle without a reload.
   await expect(offer.getByText("Available.")).toBeVisible();
-  await offer.getByRole("button", { name: "Get handle" }).click();
+  await offer.getByRole("button", { name: "Claim handle" }).click();
   const ready = page.getByRole("dialog", { name: "Your handle is ready" });
   await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
   await ready.getByRole("button", { name: "Done", exact: true }).click();
@@ -210,8 +210,8 @@ test("a song posted before the claim sync initially shows the fallback label and
   expect(state.profileMutations).toHaveLength(1);
 });
 
-const slowConfirm = "Still confirming your handle…";
-const couldNotGet = "Couldn’t get it. Try later from your profile.";
+const slowConfirm = "Still claiming handle…";
+const couldNotGet = "Couldn’t claim handle";
 
 /** Claims the suggested handle in a service whose chain has not settled it yet. */
 async function slowClaim(page: Page, sheet: Locator) {
@@ -223,9 +223,9 @@ async function slowClaim(page: Page, sheet: Locator) {
     async claim() {
       await expect(sheet.getByText("Available.")).toBeVisible();
       const claimed = page.waitForResponse((response) => response.url().endsWith("/api/pirate-names/claims"));
-      await sheet.getByRole("button", { name: "Get handle" }).click();
+      await sheet.getByRole("button", { name: "Claim handle" }).click();
       await (await claimed).finished();
-      await expect(sheet.getByRole("button", { name: "Getting your handle…" })).toBeVisible();
+      await expect(sheet.getByRole("heading", { name: "Claiming handle…", exact: true })).toBeVisible();
     },
     /** Moves the clock on one read at a time. A jump past the app's ten second
      * request limit would cancel whichever read is still on its way. */
@@ -266,7 +266,7 @@ test("an optional sheet can be left while confirming, and the first post still w
   await page.clock.install();
   await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
   const sheet = page.getByRole("dialog", { name: "Choose your handle" });
-  const slow = await slowClaim(page, sheet), leave = sheet.getByRole("button", { name: "Continue without waiting" });
+  const slow = await slowClaim(page, sheet), leave = sheet.getByRole("button", { name: "Continue", exact: true });
   await page.goto(origin + "/#/");
   await slow.claim();
   await expect(leave).toHaveCount(0);
