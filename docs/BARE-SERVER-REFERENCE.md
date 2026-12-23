@@ -1512,7 +1512,7 @@ The guide builds these files with commands. The tables say what each field means
 | `schema`, `hostname`, `serverIpv4` | `pirate.web2-host-setup/1`, the lowercase hostname and the public address |
 | `communityKey` | `0x` and 64 lowercase hex characters. Without it, setup makes one |
 | `shipment` | `sha256`, with `directory` or an HTTPS `url` |
-| `features` | Any of `study`, `karaoke`, `dance`, `live`, `rewards`, `telegram`. `telegram` adds the Wizard's optional step for a bot, and has no part in `services.json` |
+| `features` | Any of `study`, `karaoke`, `dance`, `live`, `rewards`, `telegram`. `study` and `karaoke` need `dance`. `telegram` adds the Wizard's optional step for a bot, and has no part in `services.json` |
 | `drawingSender`, `installDocker` | `true` or `false`, by default `false` |
 | `serviceUser` | Leave it out. Setup uses the account with ID `1000`, or creates `pirate` if there is none |
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |

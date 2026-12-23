@@ -265,6 +265,29 @@ except m.Stop as stop: print(json.dumps(stop.report))
 });
 
 // Ways this check can fail:
+// 1. Setup accepts Study or Karaoke without Dance, and the Wizard then stops
+//    for good, after the community is registered.
+// 2. It also refuses a selection that the Wizard can finish.
+test("setup refuses Study or Karaoke without Dance when it reads the choices", async t => {
+  const file = join(await root(t), "choices.json");
+  const choose = async (features: string[]) => {
+    await writeFile(file, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10",
+      shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) }, features }));
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+try: print(json.dumps({"features": m.load_choices(sys.argv[2])["features"]}))
+except m.Stop as stop: print(json.dumps(stop.report))
+`, join(linux, "web2-host-setup-cli.py"), file]);
+    return JSON.parse(stdout) as object;
+  };
+  for (const features of [["study"], ["karaoke"], ["study", "karaoke", "live", "rewards", "telegram"]])
+    assert.deepEqual(await choose(features), { error: "study_and_karaoke_require_dance" });
+  for (const features of [[], ["live"], ["dance"], ["study", "dance"], ["karaoke", "dance"], ["study", "karaoke", "dance", "live", "rewards", "telegram"]])
+    assert.deepEqual(await choose(features), { features });
+});
+
+// Ways this check can fail:
 // 1. The signed policy leaves Telegram out, so the Wizard never offers the step.
 // 2. A site that did not choose it gets it.
 // 3. The state folder is one that the container cannot write or that the graph refuses.

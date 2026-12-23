@@ -4,7 +4,7 @@ One command prepares a new Ubuntu 24.04 x86-64 server for a Web2 community and s
 
 The command sends no transaction and moves no funds. It does not deploy contracts or cloud services. Those steps belong to the operator tooling, which runs elsewhere from a reviewed checkout.
 
-This procedure has isolated tests only. It has not been run on a real server.
+Setup has prepared two sites on a test server that already had Docker and other sites. It has not been run on an empty server.
 
 ## Who does what
 

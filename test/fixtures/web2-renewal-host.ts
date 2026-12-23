@@ -45,7 +45,8 @@ export async function populatedHost(
     installed?: boolean;
     beforeExpiry?: boolean;
     foreground?: boolean;
-    practice?: boolean;
+    /** "learning" is Study and Karaoke without Dance. */
+    practice?: boolean | "learning";
     prebound?: boolean;
     wrongSigner?: boolean;
   },
@@ -180,7 +181,11 @@ export async function populatedHost(
   const policy = host.sign({
     ...(options?.practice
       ? {
-          privatePracticeTemplate: renewalPractice(draft, root),
+          privatePracticeTemplate: renewalPractice(
+            draft,
+            root,
+            options.practice !== "learning",
+          ),
           preassignedCommunityKey: configuration.communityKey,
         }
       : {}),
