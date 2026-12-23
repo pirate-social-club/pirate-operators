@@ -26,13 +26,14 @@ class NamesSteps(Record):
         offer = self.offered()
         require(offer, "names_already_in_choices")
         folder, redirects = self.directory(self.keys / "names"), self.directory(self.keys / "redirects")
-        access = str(folder / "owner-access.txt")
+        access = folder / "owner-access.txt"
+        access.unlink(missing_ok=True)  # A killed page leaves its link, which is dead.
         request = self.request("names", {
             "schema": "pirate.web2-host-names/1", "installationId": self.id, "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"],
             "offer": offer, "portsClosed": self.h.low_ports_restricted(), "directory": str(folder), "redirects": str(redirects),
             "dist": str(self.release / "wizard"), "frontPort": self.c["ports"]["front"], "innerPort": self.c["ports"]["inner"]})
-        print(json.dumps({"status": "names_page_opening", "readThisFile": access,
-                          "next": "The file holds the link for the owner. This command waits until the owner has finished."}), flush=True)
+        print(json.dumps({"status": "names_page_opening", "readThisFile": str(access),
+                          "next": "The file holds the link for the owner and exists once the page is open. This command waits until the owner has finished."}), flush=True)
         waiting = Stop("awaiting_names", 3, next="Run the same command again to open the page again.")
         try:
             status, _ = self.node("web2-host-names-cli.ts", "--action", "serve", "--request", request, installed=True, allow=(0, 2), seconds=SECONDS)

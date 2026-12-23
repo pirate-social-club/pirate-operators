@@ -493,12 +493,18 @@ test("browser document navigation on expired pairing or session returns clean 40
   const expiredSetupNav = await rawRequest("GET", "/?setup=linux-web2", navHeaders);
   assertCleanHtml403(expiredSetupNav.res, expiredSetupNav.text);
 
-  // Cross-site navigation and originless POST /pair must still receive exact JSON 403.
+  // A link clicked on another website is refused with words, and without the form.
+  // A cross-site or originless POST /pair must still receive exact JSON 403.
   const crossSiteRoot = await rawRequest("GET", "/", {
     ...navHeaders,
     "sec-fetch-site": "cross-site",
   });
-  assertClean403(crossSiteRoot.res, crossSiteRoot.text);
+  assert.equal(crossSiteRoot.res.status, 403);
+  assert.equal(crossSiteRoot.res.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.match(crossSiteRoot.text, /Paste the link into the address bar/);
+  assert.doesNotMatch(crossSiteRoot.text, /<form|<script/);
+  const crossSiteApi = await rawRequest("GET", "/api/web2/state", { ...navHeaders, "sec-fetch-site": "cross-site" });
+  assertClean403(crossSiteApi.res, crossSiteApi.text);
 
   const crossSitePair = await rawRequest(
     "POST",

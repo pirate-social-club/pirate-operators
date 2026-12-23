@@ -2,6 +2,7 @@
 // both or none, before the server prepares anything to sign.
 import { createSignal, For, onSettled, Show } from "solid-js";
 import type { HostNamesView } from "../../../packages/community-setup/host-names.ts";
+import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-request-timeout.ts";
 import { Button, IconCheckCircle, Type } from "./design-system.ts";
 import { isWeb2SessionEnded, safeErrorCode } from "./setup/setup-failure.ts";
 import { RecordRow } from "./setup/setup-pages.tsx";
@@ -38,7 +39,7 @@ async function call(path: "state" | "save" | "finish", csrf?: string, body?: Nam
     method: body ? "POST" : "GET",
     credentials: "same-origin",
     cache: "no-store",
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(web2RequestTimeoutMs(body ? "POST" : "GET", "/api/names/" + path)),
     ...(body
       ? { headers: { "Content-Type": "application/json", "X-Wizard-Token": csrf! }, body: JSON.stringify(body) }
       : {}),

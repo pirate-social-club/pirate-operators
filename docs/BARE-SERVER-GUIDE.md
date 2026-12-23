@@ -524,7 +524,7 @@ Skip this if the community will have neither a Handshake name nor an ENS name. D
    ```
 
 2. It prints the path of a private file as `readThisFile`. The administrator reads that file with `sudo cat` in a second terminal and gives the owner the `ssh` command and the link, by phone or private message. The link works once and lasts 24 hours. A new one then replaces it in the same file.
-3. The owner runs the `ssh` command, opens the link, enters one name, both or none, and chooses Save.
+3. The owner runs the `ssh` command, pastes the link into the address bar of a new tab, enters one name, both or none, and chooses Save.
 4. The page shows an `A` and a `TLSA` record for the Handshake name. The owner sets both where they manage that name. An ENS name needs nothing yet. [Its Content value](#ens-name) comes from the Status page once the community is online.
 5. If the page asks for the low ports, the administrator [opens them](#open-the-low-ports-for-a-handshake-name).
 6. The owner chooses Finish. Setup prints `names_saved` and goes on to its usual stop.
@@ -1068,7 +1068,7 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
      -L "$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
    ```
 
-3. The owner opens the link. It connects by itself, and the Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
+3. The owner pastes the link into the address bar of a new tab. A click in webmail only shows a page that says so. The link connects by itself, and the Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
 4. The administrator confirms the pairing on the server.
 
    ```sh

@@ -2,6 +2,7 @@
 //
 // Ways this can fail:
 // - the link shows the code form and waits, or leaves the code in the address;
+// - a link clicked in webmail shows raw data, or uses the link up;
 // - a refusal does not stand at its own field, or clears what was typed;
 // - the records are missing, or the page widens on a phone;
 // - Change loses the names, or Finish does not end the page.
@@ -9,6 +10,8 @@
 // The page, its server and the pairing are real. Only the ENS reader is a stand-in.
 import { expect, test } from "@playwright/test";
 import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +33,16 @@ test("the owner opens one link, enters both names and sees what to set", async (
   }, { readEns: (async ({ ensName }: { ensName: string }) => ({ state, ensName })) as unknown as typeof hostEnsName });
   try {
     const link = /^Then open (\S+)$/m.exec(await readFile(served.accessFile, "utf8"))![1]!;
+    // Another site than 127.0.0.1 for the browser, as webmail is.
+    const mail = createServer((_, reply) => { reply.setHeader("Content-Type", "text/html"); reply.end(`<a href="${link}">Link</a>`); });
+    await new Promise<void>((resolve) => mail.listen(0, "127.0.0.1", resolve));
+    try {
+      await page.goto(`http://localhost:${(mail.address() as AddressInfo).port}/`);
+      await page.getByRole("link", { name: "Link" }).click();
+      await expect(page.getByRole("heading", { name: "Paste the link into the address bar" })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    } finally { mail.closeAllConnections(); mail.close(); }
+    await page.goto("about:blank");
     await page.goto(link);
     await expect(page.getByRole("heading", { name: "Add names" })).toBeVisible();
     expect(page.url()).toBe(served.origin + "/?setup=web2-names");

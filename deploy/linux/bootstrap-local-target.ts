@@ -54,6 +54,10 @@ const PAIRING_REQUIRED_HTML =
  * reload never sends a used or wrong one again. */
 const PAIRING_LINK_SCRIPT =
   '<script>const code=location.hash.slice(1);if(/^[A-Za-z0-9_-]{43}$/.test(code)){history.replaceState(null,"","/");const form=document.forms[0];form.code.value=code;form.requestSubmit();}</script>';
+/** For a link that was clicked on another website, such as webmail. The refusal
+ * protects the pairing attempts, so the owner has to enter the address. */
+const FOREIGN_LINK_HTML =
+  '<!doctype html><meta name="viewport" content="width=device-width"><title>Paste the link</title><main role="alert"><h1>Paste the link into the address bar</h1><p>This page does not open from a link on another website, such as webmail. Copy the link, open a new tab and paste it into the address bar. The link still works.</p></main>';
 /** Only this proxy may set it. web2-provisioning-preflight.ts reads it. */
 const SERVICE_HOME_HEADER = "x-pirate-service-home";
 
@@ -140,7 +144,10 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     await input.assertHeld();
     assert(!sessionState.isClosed() && (req.socket.remoteAddress==="127.0.0.1" || req.socket.remoteAddress==="::ffff:127.0.0.1"));
     assert(req.headers.host==="127.0.0.1:"+input.frontPort && (!req.headers.origin || req.headers.origin===origin));
-    assert(req.headers["sec-fetch-site"]!=="cross-site");
+    if(req.headers["sec-fetch-site"]==="cross-site"){
+      assert(req.method==="GET" && isBrowserDocumentPairingDenial(req,origin,true));
+      res.writeHead(403,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"same-origin"}).end(FOREIGN_LINK_HTML);return;
+    }
     hostChecked=true;
     // Ordinary same-origin form navigation needs a non-opaque Origin. With
     // no-referrer Chrome sends Origin:null and the exact-origin guard refuses.

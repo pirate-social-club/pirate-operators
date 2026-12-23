@@ -79,6 +79,7 @@ export async function servePairedPage(input: {
   const close = async () => {
     clearInterval(renewal);
     closed = true;
+    await unlink(join(directory, OWNER_ACCESS_FILE)).catch(() => {}); // Its link is dead now.
     await paired.close();
   };
   try {

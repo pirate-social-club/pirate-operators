@@ -5,7 +5,8 @@
 // 4. Root takes a name that the service account wrote without checking it again.
 // 5. The chosen names do not reach the files that are signed, or reach them with other records
 //    than the page showed. Without names something changes.
-// 6. Names can change after the policy was prepared, or setup goes on with closed ports.
+// 6. A rerun points to the link of a page that was killed, or a slow ENS answer cuts off a save.
+// 7. Names can change after the policy was prepared, or setup goes on with closed ports.
 // Only the root account, the network and the ENS reader are stand-ins.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -129,6 +130,7 @@ test("a name that the choices file holds is not offered, and an unfinished visit
   assert.deepEqual(await one.send("save", { hns: null, ens: "my-songs.eth" }), { status: 400, code: "host_names_ens_invalid" });
   await one.send("save", { hns: "club.18p", ens: null });
   await first.served.close();
+  await assert.rejects(readFile(first.served.accessFile), { code: "ENOENT" });
   const second = await page(t, { offer: ["hns"] }, undefined, first.base);
   const two = await owner(second.served.accessFile), { view } = await two.read();
   assert.deepEqual([view.state, view.hns], ["choose", "club.18p"]);
@@ -184,6 +186,26 @@ except m.Stop as stop: print(json.dumps(stop.report))
   const last = async () => { await ended; return rows.at(-1); };
   return { base, rows, child, last, visit: () => until(async () => owner(rows[0].readThisFile)) };
 }
+
+test("a rerun after a killed page never points to the old link", { timeout: 90_000 }, async t => {
+  const base = await root(t, "k/a-example/names", "release/wizard", "s/a-example/inbox", "s/a-example/requests");
+  const access = join(base, "k/a-example/names/owner-access.txt"), dead = "Then open http://127.0.0.1:1/#" + "A".repeat(43) + "\n";
+  await writeFile(access, dead, { mode: 0o600 });
+  const s = await setup(t, { base });
+  for (const end = performance.now() + 30_000; !s.rows.length && performance.now() < end;) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(s.rows[0].readThisFile, access);
+  assert.notEqual(await readFile(access, "utf8").catch(() => null), dead);
+  await s.visit();
+});
+
+test("a save that waits for a slow ENS answer still reaches the owner", { timeout: 60_000 }, async t => {
+  const { served } = await page(t, {}, (async (request) => {
+    await new Promise(resolve => setTimeout(resolve, 33_000)); // Longer than other requests may take.
+    return free(request);
+  }) as typeof hostEnsName);
+  const { send } = await owner(served.accessFile);
+  assert.equal((await send("save", { hns: null, ens: "my-songs.eth" })).ens, "my-songs.eth");
+});
 
 test("setup waits for the owner and takes the Handshake name into the facts that are signed", { timeout: 90_000 }, async t => {
   const s = await setup(t), { send } = await s.visit();
