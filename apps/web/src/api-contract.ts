@@ -14,10 +14,15 @@ export interface CommunityClientConfig {
   readonly fixture?: true;
 }
 /** One thing a member can open. `at` is when it happened, in Unix milliseconds. */
+/** The parts of the site's work in the background. */
+export type MaintenanceJob =
+  | "authority" | "drawing" | "lost_posts" | "media" | "posts" | "live_posts" | "replay_cleanup"
+  | "upload_cleanup" | "study_history" | "study" | "karaoke" | "rewards";
 export type CommunityNotification = Readonly<{ id: string; at: number }> &
   (
     | Readonly<{ kind: "claim_ready"; amountAtomic: string; tokenDecimals: number }>
     | Readonly<{ kind: "dance_reviewed"; verdict: "pass" | "not_passed" }>
+    | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob }>
   );
 /** GET /api/notifications: the signed-in member's own list, newest first. */
 export interface CommunityNotifications {

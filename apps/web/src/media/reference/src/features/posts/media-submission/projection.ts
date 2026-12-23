@@ -34,6 +34,7 @@ export type SongSubmissionView =
       readonly reasonCode?:
         | "publication_fee_exceeds_cap"
         | "publication_publisher_balance_low"
+        | "community_registration_confirming"
         | "publication_permission_ended"
         | "publication_upload_unclear"
         | "publication_outdated_posted"

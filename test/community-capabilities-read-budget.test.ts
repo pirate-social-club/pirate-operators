@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { communityFetch, type CommunityEnv, type CommunityDependencies } from "../services/community-application.ts";
 import { CommunityPrivateDance } from "../services/community-private-dance.ts";
+import { createPublicResults } from "../services/public-song-feed.ts";
 import { firstSong } from "../services/first-song-profile.ts";
 import {
   CATALOG_OWNER_POLICY,
@@ -365,4 +366,44 @@ test("shared checkReleaseReady keeps upload path fresh re-reads while capabiliti
   }
   assert.equal(freshCalls, 0);
   assert.equal(danceCurrentCalls, 0);
+});
+
+// Guarded here: an opening answer that waits for the chain, one that offers
+// posting or rewards from a kept configuration, one that outlives its 90 s, and
+// a full answer that takes over any of that reuse.
+test("the opening answer needs no chain read and never grants posting", { timeout: 180000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
+  t.after(f.close);
+  let now = Date.now(),
+    refreshes: Promise<unknown>[] = [];
+  f.application.env.PUBLIC_RESULTS = createPublicResults(() => now);
+  f.application.env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  const ask = async (path: string) => {
+    const start = f.chain.rpcMethods.length,
+      response = await f.application.fetch(path),
+      body = (await response.json()) as Record<string, unknown>,
+      chainReads = f.chain.rpcMethods.length - start;
+    await Promise.all(refreshes);
+    refreshes = [];
+    return { status: response.status, body, chainReads };
+  };
+  assert.equal((await ask("/api/capabilities/opening")).status, 200);
+  const opening = await ask("/api/capabilities/opening"),
+    full = await ask("/api/capabilities");
+  assert.equal(opening.chainReads, 0);
+  assert.ok(full.chainReads > 0, "the full answer still asks the chain");
+  assert.deepEqual([full.body.upload, full.body.publication], [true, true]);
+  assert.deepEqual(
+    [opening.body.upload, opening.body.publication, opening.body.rewards, opening.body.creatorConnection],
+    [false, false, undefined, false],
+  );
+  for (const shown of ["signIn", "study", "studyRuntime", "learningServiceMode", "dance", "publicVideo", "policyVersion"])
+    assert.deepEqual(opening.body[shown], full.body[shown], shown);
+
+  f.chain.unavailable(true);
+  assert.equal((await ask("/api/capabilities/opening")).status, 200);
+  assert.notEqual((await ask("/api/capabilities")).status, 200);
+  now += 91_000;
+  assert.notEqual((await ask("/api/capabilities/opening")).status, 200);
+  f.chain.unavailable(false);
 });

@@ -141,6 +141,11 @@ without confirmation (or 48 hours for pre-upgrade entries before their first
 168-hour refresh), the Wizard says “This name may no longer open your page.”
 Check only reads ENS and the site's mirror configuration.
 
+A renewal that is skipped, for example while the site does not answer, records
+no failure. The Wizard therefore also warns once two days have passed since the
+last renewal. It also warns after three failures in a row. In both cases it says
+what the owner can do and offers Publish for the same page, which renews it.
+
 A new host can name the `rootCid` in its first signed policy. See
 [ENS mirror from the first day](host-setup.md#ens-mirror-from-the-first-day).
 

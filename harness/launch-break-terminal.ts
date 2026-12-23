@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { readFile, realpath } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
@@ -17,7 +17,10 @@ import { bytes32, hashText, hashJson, insist, object } from "../packages/communi
 import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { infisicalRoleStore, postOnce } from "./create-install-roles.ts";
 import { openInfisicalCli } from "./launch-deploy.ts";
+import { clearLeftKey } from "./launch-key-custody.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
+import { startGuard } from "./launch-registration-guard.ts";
+import { unanswered, unopened } from "./launch-registration-window.ts";
 import type { Ports } from "./launch-break-inputs.ts";
 
 const folder = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
@@ -31,22 +34,35 @@ function environment() {
   return { ...env };
 }
 
-const waits = new Set(["registration_inclusion_unconfirmed", "registration_export_observation_changed",
+const waits = new Set<string>([...unanswered, ...unopened, "registration_inclusion_unconfirmed", "registration_export_observation_changed",
   "install_receipt_unavailable"]);
+/** Refusals that the guide explains. They stop the program under their own name. */
+const explained = new Set<unknown>(["enrollment_change_interrupted"]);
 export function lostRead(result: { status: number | null; signal: string | null; stdout: string; error?: Error }) {
   return result.status === 255 || (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
     (result.status === 0 && !result.stdout?.trim() && !result.signal);
 }
 // Never relay a child stream, argv, SDK exception or provider message.
-function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
-  const result = spawnSync(program, args, { input, encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
-    maxBuffer: 16 * 1024 ** 2, cwd: process.cwd() });
+// Not synchronous, because closing the registration runs beside other commands.
+async function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
+  const result = await new Promise<{ status: number | null; signal: string | null; stdout: string; stderr: string; error?: Error }>(done => {
+    const child = execFile(program, args, { encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
+      maxBuffer: 16 * 1024 ** 2, cwd: process.cwd() }, (error, stdout, stderr) => {
+      const status = error ? typeof error.code === "number" ? error.code : null : 0;
+      const timedOut = error?.killed && String(error.code) !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+      done({ status, signal: error?.signal ?? null, stdout, stderr, ...(error && status === null
+        ? { error: timedOut ? Object.assign(Error(), { code: "ETIMEDOUT" }) : error } : {}) });
+    });
+    // A child that ends before it reads its input reports that by its status.
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(input);
+  });
   if (readOnly && lostRead(result))
     return { connectionLost: true };
   insist(!result.error && !result.signal, "break_interrupted");
   if (result.status === 0) return object(JSON.parse(result.stdout));
   const error = object(JSON.parse(result.stderr.trim() || result.stdout)).error;
-  insist(typeof error === "string" && waits.has(error), "break_child_refused");
+  insist(typeof error === "string" && waits.has(error), explained.has(error) ? String(error) : "break_child_refused");
   return { error };
 }
 
@@ -58,8 +74,21 @@ const registration = `sudo -n jq -ce '
   elif ($ops | length) != 1 then error("ambiguous")
   elif $ops[0].state == "consumed" then
     {state:"consumed", enrollmentId:$e.enrollmentId, transactionHash:$ops[0].transactionHash}
-  elif (["planned","signed","dispatched"] | index($ops[0].state)) != null then {state:"waiting"}
+  elif $ops[0].state == "planned" then {state:"waiting"}
+  elif (["signed","dispatched"] | index($ops[0].state)) != null then {state:"waiting", sent:true}
   else error("stopped") end' "$STATE/wizard/web2-wizard-original.json"`;
+/** Public values only. The signature is reduced to whether it exists. */
+const approved = `w="$STATE/wizard/web2-wizard-original.json"
+if sudo -n test -f "$w"; then
+  sudo -n jq -cen --slurpfile w "$w" --slurpfile policy "$KEYS/signed/binding-policy.json" --slurpfile steps "$SETUP/steps.json" '
+    if ($w|length)!=1 or ($policy|length)!=1 or ($steps|length)!=1 then error("ambiguous")
+    elif $w[0].controllerSignature == null then {waiting:true}
+    else {name:$w[0].request.name, preparation:($w[0].plan | {profile,config,uri}), hostPolicy:$policy[0],
+      hostTrust:$steps[0].issuer.trust, credential:$steps[0].credential} end'
+else
+  sudo -n test ! -e "$w"
+  printf '%s\\n' '{"waiting":true}'
+fi`;
 const records = `sudo -n jq -cen --slurpfile w "$STATE/wizard/web2-wizard-original.json" \
   --slurpfile original "$STATE/plans/web2-original.json" '
   if ($w|length) == 1 and ($original|length) == 1 then
@@ -143,6 +172,10 @@ export const terminal: Ports = {
     }
     return invoke(process.execPath, [join(folder, "harness/" + name + ".ts"), ...args], env);
   },
+  leftKey: () => clearLeftKey(),
+  guard(request, review, closeAtMs, log) {
+    check(startGuard({ request, review, closeAtMs, log, env: environment() }));
+  },
   async approvals(plan) {
     const target = infisicalTarget("https://app.infisical.com", "staging");
     const env = environment();
@@ -157,11 +190,14 @@ export const terminal: Ports = {
       INFISICAL_CLIENT_SECRET: await login("INFISICAL_CLIENT_SECRET"),
     } });
     const reader = infisicalRoleStore(machine, plan.automationProject, async () => { throw Error(); }, target);
-    return { has: reader.has, read: reader.read, async create(at, value) {
-      const sdk = await preflightManagedInfisicalGate({
-        env: { ...env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: target.siteUrl },
-      });
-      const writer = infisicalRoleStore(sdk, plan.automationProject, recognizeDenial(postOnce), target);
+    const operator = () => preflightManagedInfisicalGate({
+      env: { ...env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: target.siteUrl },
+    });
+    return { has: reader.has, read: reader.read, async replace({ secretPath, secretName }, secretValue) {
+      await (await operator()).secrets().updateSecret(secretName, { projectId: plan.automationProject,
+        environment: target.environment, secretPath, secretValue });
+    }, async create(at, value) {
+      const writer = infisicalRoleStore(await operator(), plan.automationProject, recognizeDenial(postOnce), target);
       await writer.create(at, value);
     } };
   },
@@ -169,6 +205,7 @@ export const terminal: Ports = {
     const env = environment();
     let command: string;
     if (action === "registration") command = registration;
+    else if (action === "approved") command = approved;
     else if (action === "records") command = records;
     else if (action === "activation") command = activation;
     else if (action === "before-approval") command = `if sudo -n test -f "$STATE/wizard/web2-signing-accepted.json"; then
@@ -203,7 +240,7 @@ umask 077
 test "$SITE" = ${quote(plan.site)}
 test "$STATE" = ${quote(plan.state)}
 ${command}`;
-    const result = invoke("/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+    const result = await invoke("/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
       "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data
         ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "", action !== "stage");

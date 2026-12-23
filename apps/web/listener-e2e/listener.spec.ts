@@ -499,6 +499,68 @@ test("signed-out phone (390x844) omits disabled Karaoke shortcut and opens the m
   await context.close();
 });
 
+for (const profile of [
+  { label: "desktop", viewport: { width: 1440, height: 900 } },
+  { label: "mobile", viewport: { width: 390, height: 844 } },
+] as const) {
+  test(`shows the cover, the community picture and the song artwork without cookies (${profile.label})`, async ({
+    browser,
+  }, testInfo) => {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: profile.viewport });
+    // A cookie that an ordinary cross-site image request would carry.
+    await context.addCookies([
+      { name: "pirate_picture_cookie_probe", value: "eligible", url: harness.canonicalOrigin, secure: true, sameSite: "None" },
+    ]);
+    const page = await context.newPage();
+    const watcher = watchBrowser(page);
+    await watcher.attachCspListener();
+    await harness.publishFixtureSong();
+    harness.setPictures(true);
+    try {
+      harness.clearRequests();
+      await page.goto(`${harness.mirrorOrigin}/`);
+      const row = page.locator(`[data-community-post="${harness.postId}"]`);
+      const drawn = (image: import("@playwright/test").Locator) =>
+        expect.poll(() => image.evaluate((node: HTMLImageElement) => node.complete && node.naturalWidth)).toBe(2);
+      await expect(row).toContainText(harness.authorDisplayName);
+      await drawn(page.locator("[data-community-banner] img"));
+      await drawn(page.getByRole("img", { name: harness.communityName }).first());
+      await drawn(row.locator("img[aria-hidden='true']"));
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+      await page.screenshot({ path: testInfo.outputPath(`pictures-${profile.label}.png`) });
+
+      const pictures = harness.requests.filter((r) => /\/(avatar\.jpg|cover\.jpg|artwork)$/.test(r.pathname));
+      expect([...new Set(pictures.map((r) => r.pathname))].sort()).toEqual([
+        "/api/public/community/avatar.jpg",
+        "/api/public/community/cover.jpg",
+        `/api/public/posts/${harness.postId}/artwork`,
+      ]);
+      expect(pictures.every((r) => r.status === 200 && r.acao === "*" && r.acac === null && !r.hasCookie)).toBe(true);
+
+      // The song's own page has the artwork and the community picture too.
+      await page.goto(`${harness.mirrorOrigin}/#song-${harness.postId}`);
+      await drawn(row.locator("img[aria-hidden='true']"));
+      await drawn(page.getByRole("img", { name: harness.communityName }).filter({ visible: true }).first());
+
+      // Pictures that do not load leave the page readable.
+      await page.route(/\/(avatar\.jpg|cover\.jpg|artwork)$/, (route) => route.abort());
+      await page.goto(`${harness.mirrorOrigin}/`);
+      await page.reload();
+      await expect(row).toContainText(harness.songTitle);
+      await expect(page.locator("[data-community-banner] img")).toHaveCount(0);
+      await expect(row.locator("img")).toHaveCount(0);
+
+      const violations = await watcher.readViolations();
+      expect(violations.pageErrors).toEqual([]);
+      expect(violations.cspViolations).toEqual([]);
+      (receipt.checks as Record<string, unknown>)[`pictures_${profile.label}`] = summarizeRequests(pictures);
+    } finally {
+      harness.setPictures(false);
+      await context.close();
+    }
+  });
+}
+
 // The player is a file of its own. While it is late or missing, the row must
 // stay readable and a tap where the player belongs must not leave the page.
 const playerFiles = /\/app\/assets\/song-player-[^/]+\.js$/;

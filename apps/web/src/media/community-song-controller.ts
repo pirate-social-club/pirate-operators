@@ -996,7 +996,9 @@ export class CommunitySongController {
         ? { reasonCode: "publication_fee_exceeds_cap" as const }
         : job.errorCode === "publication_publisher_balance_low"
           ? { reasonCode: "publication_publisher_balance_low" as const }
-          : {}),
+          : job.errorCode === "community_registration_confirming"
+            ? { reasonCode: "community_registration_confirming" as const }
+            : {}),
       ...progress,
     };
   }

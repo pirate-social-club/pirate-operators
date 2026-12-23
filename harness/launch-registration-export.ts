@@ -54,10 +54,12 @@ await report(async () => {
 
   // The included and settled journals cannot be substituted for each other.
   const observed = await pinnedJSON(args.observation, args["observation-sha256"]);
+  // The version that served when the registration was read, open or closed.
+  const version = "armedVersionId" in observed ? "armedVersionId" : "disarmedVersionId";
   exact(observed, ["review", "transactionHash", "nonce", "blockNumber", "blockHash",
-    "communityId", ...(included ? ["disarmedVersionId"] : ["safeBlockNumber", "safeBlockHash"])]);
-  if (included) insist(typeof observed.disarmedVersionId === "string" &&
-    /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\s\S])/.test(observed.disarmedVersionId),
+    "communityId", ...(included ? [version] : ["safeBlockNumber", "safeBlockHash"])]);
+  if (included) insist(typeof observed[version] === "string" &&
+    /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}(?![\s\S])/.test(observed[version]),
     "registration_export_observation_changed", 409);
   const transactionHash = bytes32(observed.transactionHash);
   const registration = draft.enrollment.operations.find((op) => op.kind === "registration");

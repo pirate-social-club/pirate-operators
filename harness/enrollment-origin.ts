@@ -11,7 +11,10 @@ import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.t
 import { prepareWeb2Registration } from "../packages/community/web2-registration-chain.ts";
 import { ledger, preflight, includedRegistration, safeRegistration, type LedgerPorts } from "./enrollment-origin-ledger.ts";
 
-export interface WorkerState { versionId: string; armed: boolean }
+/** `interrupted` after a change that broke off. Alchemy holds an unfinished state
+ * while it is "broken". Once "emptied", a worthless value stands in place of the
+ * key. No saved state has it, so only a removal of the key goes on from here. */
+export interface WorkerState { versionId: string; armed: boolean; interrupted?: "broken" | "emptied" }
 export interface OriginPorts extends LedgerPorts {
   target: { prefix: string; accountId: string; databaseId: string; workerId: string; packageDigest: Hex };
   inspect(): Promise<WorkerState>;
@@ -62,7 +65,16 @@ type Binding = Awaited<ReturnType<typeof selection>>["binding"];
 type Pending = { nonce: number; requestHash: Hex };
 type Preview = { binding: Binding; before: WorkerState; pending: Pending | null; nonce: number; originalHash: Hex | null };
 type Safe = NonNullable<Awaited<ReturnType<typeof safeRegistration>>>;
+type Witness = Awaited<ReturnType<typeof includedRegistration>> &
+  { review: Hex; armedVersionId?: string; disarmedVersionId?: string };
 type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe; inclusionFile?: string };
+
+/** Before a registration. An unfinished change would only be refused at opening, after approval 1. */
+export async function settledService(io: Pick<OriginPorts, "inspect">): Promise<WorkerState> {
+  const state = await io.inspect();
+  insist(!state.interrupted, "enrollment_change_interrupted");
+  return state;
+}
 
 export async function runOrigin(directory: string, input: unknown, io: OriginPorts,
   action: string, reviewed?: string): Promise<Report> {
@@ -84,7 +96,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   }
   let preview = await read<Preview>("preview");
   if (action === "plan" && !preview) {
-    const before = await io.inspect();
+    const before = await settledService(io);
     insist(!before.armed, "service_already_armed");
     const state = await ledger(io, selected);
     if (!state.original) selected.live();
@@ -127,30 +139,68 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     } else await remember("registration", { review, ...safe });
     return { ...report(removed ? "closed" : "safe"), pending: state.pending, registration: safe };
   }
+  /** From the start of the change on, the removal may or may not have reached the
+   * service. Only a later look at the service can say that it is closed. */
+  async function remove(serving: WorkerState) {
+    let sent = false;
+    try {
+      await io.change(false, serving, async () => {
+        await check(serving);
+        if (!await read("disarm-intent")) await createJSON(directory, "disarm-intent", { review });
+        sent = true;
+      });
+    } catch (error) {
+      insist(!sent, "disarm_outcome_unknown");
+      throw error;
+    }
+  }
+  async function contained(changed: WorkerState): Promise<Report> {
+    insist((await read<{ review: string }>("disarm-intent"))?.review === review, "missing_disarm_intent");
+    const after = await io.inspect();
+    // Unfinished, or the same version with the key. The removal can be repeated.
+    insist(!after.interrupted && canonical(after) !== canonical(changed), "disarm_outcome_unknown");
+    insist(!after.armed && after.versionId !== changed.versionId && after.versionId !== before.versionId,
+      "disarm_outcome_unknown_do_not_retry");
+    await remember("disarmed", after);
+    // Removal succeeded independently of D1/RPC availability. Never reuse
+    // a stale receipt as fresh evidence of successful registration.
+    try {
+      const observed = await observe(true);
+      if (observed.phase === "closed") return observed;
+    } catch { /* Run observe again to diagnose the outstanding registration. */ }
+    return report("contained");
+  }
   if (action === "observe-inclusion") {
-    insist(!originalHash && started?.review === review && closing?.review === review &&
-      closed && !closed.armed && closed.versionId !== before.versionId, "verified_disarm_required");
+    // Readable while the service is still open, so that closing can run beside
+    // the next steps. A removal that has started must be verified first.
     const armed = await read<WorkerState>("armed");
-    insist(armed?.armed && armed.versionId !== closed.versionId && armed.versionId !== before.versionId,
+    insist(!originalHash && started?.review === review && armed?.armed && armed.versionId !== before.versionId,
       "verified_disarm_required");
-    await check(closed);
+    if (closing || closed) insist(closing?.review === review && closed && !closed.armed &&
+      closed.versionId !== before.versionId && closed.versionId !== armed.versionId, "verified_disarm_required");
+    const serving = closed ?? armed;
+    await check(serving);
     const state = await ledger(io, selected);
     const included = await includedRegistration(io, state, nonce);
     if (pending) insist(canonical(pending) === canonical(state.pending), "planned_original_changed");
-    await check(closed);
+    await check(serving);
     await remember("pending", { review, ...state.pending });
     await remember("original", { review, transactionHash: included.transactionHash });
     // Every witness is kept. A later one may only follow a replaced block of
-    // the same transaction. The last file is the current witness.
-    const witness = { review, ...included, disarmedVersionId: closed.versionId };
-    let name = "inclusion";
-    for (let n = 2, saved = await read<typeof witness>(name); saved && canonical(saved) !== canonical(witness); n++) {
-      insist(canonical({ ...saved, blockNumber: "", blockHash: "" }) === canonical({ ...witness, blockNumber: "", blockHash: "" }) &&
-        (await io.client.getBlock({ blockNumber: BigInt(saved.blockNumber) })).hash !== saved.blockHash,
+    // the same transaction. The last file is the current witness. It names the
+    // version that served when it was first read.
+    const witness: Witness = { review, ...included,
+      ...(closed ? { disarmedVersionId: closed.versionId } : { armedVersionId: armed.versionId }) };
+    const original = ({ blockNumber: _n, blockHash: _h, armedVersionId: _a, disarmedVersionId: _d, ...rest }: Witness) => canonical(rest);
+    let name = "inclusion", saved = await read<Witness>(name);
+    for (let n = 2; saved; n++) {
+      insist(original(saved) === original(witness), "origin_evidence_changed");
+      if (saved.blockHash === witness.blockHash && saved.blockNumber === witness.blockNumber) break;
+      insist((await io.client.getBlock({ blockNumber: BigInt(saved.blockNumber) })).hash !== saved.blockHash,
         "origin_evidence_changed");
-      saved = await read<typeof witness>(name = "inclusion-" + n);
+      saved = await read<Witness>(name = "inclusion-" + n);
     }
-    await remember(name, witness);
+    if (!saved) await remember(name, witness);
     return { ...report("included"), pending: state.pending, inclusionFile: name + ".json" };
   }
   if (originalHash) {
@@ -175,39 +225,41 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   }
   insist((await read<{ review: string }>("arm-intent"))?.review === review, "missing_arm_intent");
   let armed = await read<WorkerState>("armed");
-  if (!armed) {
+  const live = action === "disarm" && !closed ? await io.inspect() : undefined;
+  if (live?.interrupted) {
+    // The change broke off, so nobody knows what it did. Removing the key is
+    // right in every case, and leaves a state that the next plan can start from.
+    // It takes two changes, and a break between them goes on here as well.
+    if (!armed && live.armed) await remember("armed", armed = { versionId: live.versionId, armed: true });
+    let state = live;
+    for (let n = 0; state.interrupted && n < 2; n++) {
+      await remove(state);
+      state = await io.inspect();
+    }
+    return contained(live);
+  }
+  // Without `armed`, a break was closed before the key was ever in the service.
+  if (!armed && !closed) {
     armed = await io.inspect();
-    insist(armed.armed && armed.versionId !== before.versionId, "arm_outcome_unknown_do_not_retry");
+    insist(armed.armed && !armed.interrupted && armed.versionId !== before.versionId, "arm_outcome_unknown_do_not_retry");
     await remember("armed", armed);
   }
-  insist(armed.armed && armed.versionId !== before.versionId, "armed_version_invalid");
+  insist(armed ? armed.armed && armed.versionId !== before.versionId : closed, "armed_version_invalid");
   if (action === "arm-service") {
-    await check(armed);
+    await check(armed!);
     return report("armed");
   }
   if (action === "disarm") {
     // Containment must remain available even with no RPC, no D1 or an
     // expired installation. Never report registration merely from removal.
-    if (!closing) {
+    // Removing the key again is harmless. If an earlier removal never reached
+    // the service, the same version still serves with the key.
+    if (armed && (!closing || canonical(await io.inspect()) === canonical(armed))) {
       await check(armed);
-      await io.change(false, armed, async () => {
-        await check(armed!);
-        await createJSON(directory, "disarm-intent", { review });
-      });
+      await remove(armed);
     }
-    insist((await read<{ review: string }>("disarm-intent"))?.review === review, "missing_disarm_intent");
-    const after = await io.inspect();
-    insist(!after.armed && after.versionId !== armed.versionId && after.versionId !== before.versionId,
-      "disarm_outcome_unknown_do_not_retry");
-    await remember("disarmed", after);
-    // Removal succeeded independently of D1/RPC availability. Never reuse
-    // a stale receipt as fresh evidence of successful registration.
-    try {
-      const observed = await observe(true);
-      if (observed.phase === "closed") return observed;
-    } catch { /* Run observe again to diagnose the outstanding registration. */ }
-    return report("contained");
+    return contained(armed ?? before);
   }
-  await check(closed ?? armed);
+  await check((closed ?? armed)!);
   return observe(!!closed);
 }

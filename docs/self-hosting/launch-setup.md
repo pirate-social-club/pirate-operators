@@ -1,0 +1,65 @@
+# Setup with one start
+
+The operator starts one program when the setup page is open. It does the operator’s part of steps 8 and 9 of the [bare server guide](../BARE-SERVER-GUIDE.md) and ends before approval 4. No second person has to compare digests: the program compares every record itself, and the owner sees the address, the wallet and the limits in the approvals. This path has not run on a real server yet. [Timed install](timed-install.md) has every command from an empty server to the open site.
+
+| While the owner | The program |
+| --- | --- |
+| enters the name, the keys and the DNS record | checks the operator tools, the files in the settings, the login and the registration service |
+| gives approval 1 | compares address, wallets and community with the settings, plans the registration and opens it |
+| gives approval 2 | closes the service, reads the registration, signs, packages, deploys, prepares and seals the databases, and hands the result to the server |
+| reviews the limits and gives approval 3 | attaches publishing and checks its health |
+
+## Start
+
+Use the operator tools, the signed-in profile, the SSH alias and the environment described in [the publishing handoff](launch-break.md#before-you-start). Make `directory` first, as a new private folder with mode 0700.
+
+```sh
+clean_env node harness/launch-setup.ts "$SETTINGS" "$LOOK"
+```
+
+`SETTINGS` is a private JSON file. It has the fields of [the handoff plan](launch-break.md#prepare-the-plan) with these differences.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `pirate.launch-setup/1` |
+| `directory` | Absolute path of the new private folder for all records |
+| `approved` | `origin`, `controller`, `publisher` and `communityKey` as approved in step 6 of the guide |
+| `pins` | As in the plan, with `complete` for `complete.json` from step 4, and without `request` and `credential` |
+| `review`, `name` | Leave out. The program takes them from the plan and the Wizard |
+
+`LOOK` is the [administrator statement](launch-break.md#administrator-statement). Its `pin` is the SHA-256 of `SETTINGS`.
+
+One thing no program can check: whether the song catalog belongs to this site alone, and who else has access to it. The owner confirms that when the catalog account is made.
+
+## If it stops
+
+Start the same command again with the same files. It continues where it stopped, and never repeats a registration, a signature or a deployment. Changed settings are refused.
+
+If the network is lost, the program waits and goes on when it is back.
+
+## How long registration is open
+
+While registration is open, the service at Cloudflare holds the registrar key. It is open from the line “Opening registration” until “The registration service is closed.” Everything the program can compare is compared before that. Afterwards the service closes in each of these cases.
+
+| What happens | When it closes |
+| --- | --- |
+| The registration is sent or included | At once |
+| Nothing is sent | The program starts to close 11 minutes after opening, so that it is closed after 15 |
+| The program stops with an error | Before it ends |
+| The program is killed, or its terminal is closed | A second process closes it within a few minutes. Its log is `attempt-1/guard.log` |
+| The connection of the operator’s computer is lost | As soon as the connection is back |
+| The operator’s computer is off or asleep | The service stops using the key 15 minutes after opening |
+
+The last limit is inside the service. Opening writes an end time beside the key, and the service neither prepares nor sends a registration after it. The key itself stays in the service until it is closed, so start the same command again when the computer is back: it closes the service first.
+
+Only a registration service that was created with this release has this limit. The tools of this release refuse an older one. Close it with the tools that opened it, and create a new service.
+
+If nothing was sent, the same command makes a new plan in the next folder, `attempt-2`, and opens registration again when the owner is ready. If something was sent, it waits for that result and never sends another. If the owner closed the setup page, ask them to open it again. If other sites use the same registration service, agree on the time with them first.
+
+If the line “THE REGISTRATION SERVICE COULD NOT BE CLOSED” appears, run the printed `disarm` command until it answers `contained` or `closed`. It may be repeated, also after a change that was cut off. `arm_outcome_unknown_do_not_retry` means that opening never finished and the service holds no key. After `disarm_outcome_unknown_do_not_retry` something else changed the service: do not repeat it, and get help before the next registration.
+
+If the program stops with `enrollment_change_interrupted` before approval 1, an earlier opening or closing was cut off. Go on with the setup that opened the service: start its command again, or run `disarm` with its request and review. Then start this one again.
+
+After a lost reply from a signature or the deployment, follow [the handoff page](launch-break.md#if-a-reply-is-lost). After the deployment, revoke the creation token at Cloudflare. Nothing waits for that.
+
+`timing.jsonl` in `directory` and in the last `attempt-…/journal/publishing-break` holds the duration of each part.

@@ -52,6 +52,7 @@ import { canonicalPath, communityPinSourcePath } from "../packages/recognition/c
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
+import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
 import {
@@ -83,6 +84,7 @@ import {
   installationReadbackMessage,
   installationReadbackTypedData,
 } from "../packages/community/web2-installation-readback.ts";
+import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -105,7 +107,6 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
-import { configurationLogPages } from "../packages/community/directory-log-pages.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
@@ -388,6 +389,10 @@ export interface CommunityDependencies {
     ports: AuthorityRecoveryPorts;
   };
   configuration(): Promise<CommunityConfig>;
+  /** Whether this community is in a block that is not safe yet, so that no job may start. */
+  awaitsSafe?(): Promise<boolean>;
+  /** The configuration at a safe block alone, for signed evidence. */
+  settledConfiguration?(): Promise<CommunityConfig>;
   verifyLogin: VerifyLogin;
   creatorHealth(): Promise<boolean>;
   creatorTransport?: CreatorConnectionService["transport"];
@@ -924,9 +929,14 @@ function web2PrivateDanceV2Factory(
     });
   };
 }
+/** `opening` says what a first installation may do before safe has reached its
+ * registration or first activation. `included` serves it from the block it is
+ * in. `settled` refuses until it is safe, so that a job is tried again instead
+ * of acting on the configuration before it. */
 function dependencies(
   env: CommunityEnv,
   timing = new RequestTiming(),
+  opening: "included" | "settled" = "settled",
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -939,6 +949,8 @@ function dependencies(
   // Each deployment version selects its own closed authenticated reader.
   interface HistoryRead {
     history: CommunityConfig[];
+    /** Read above the safe block. Nothing durable may keep its block. */
+    provisional?: true;
     web2Registration?: {
       profile: ReturnType<typeof parseWeb2ProfileDocument>;
       through: bigint;
@@ -946,7 +958,7 @@ function dependencies(
       evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
     };
   }
-  const readHistorySnapshot = async (): Promise<HistoryRead> => {
+  const readSettledSnapshot = async (): Promise<HistoryRead> => {
     if (isWeb2Deployment(deployment)) {
       const profile = parseWeb2ProfileDocument(deployment.directoryProfile),
         policy = {
@@ -989,6 +1001,43 @@ function dependencies(
       ),
     };
   };
+  const readHistorySnapshot = async (): Promise<HistoryRead> => {
+    let settled: HistoryRead | undefined, refusal: unknown;
+    try {
+      settled = await readSettledSnapshot();
+    } catch (error) {
+      refusal = error;
+    }
+    const web2 = isWeb2Deployment(deployment) && !!env.NATIVE_APPLICATION_ORIGINAL_JSON;
+    // The activities are bound once the owner has approved them. Until safe has
+    // that revision, it still answers with the one before.
+    const behind = settled ? !!privatePractice && settled.history.length === 1 : notYetSafe(refusal);
+    if (web2 && behind) {
+      const included = await includedWeb2Configuration({
+        env, deployment, client, transport, cache: setupConfigurationBytes, privatePractice,
+        dancePolicy: config => resolveWeb2PrivateDanceV2Inputs(env, config, ordinaryPublicReads)?.policy,
+      }).catch((error: unknown) => {
+        if (settled && opening === "settled") throw error;
+        return undefined;
+      });
+      if (included) {
+        insist(opening === "included", "community_registration_confirming", 503);
+        const { observed } = included;
+        return {
+          history: [...observed.history],
+          provisional: true,
+          web2Registration: {
+            profile: parseWeb2ProfileDocument(deployment.directoryProfile),
+            through: observed.blockNumber,
+            blockHash: observed.blockHash,
+            evidence: observed.configurationEvidence,
+          },
+        };
+      }
+    }
+    if (!settled) throw refusal;
+    return settled;
+  };
   const readHistory = async (): Promise<CommunityConfig[]> =>
     (await readHistorySnapshot()).history;
   let historySnapshot: Promise<HistoryRead> | undefined;
@@ -1023,8 +1072,8 @@ function dependencies(
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
       configurationBlock: async () => {
-        const read = (await loadHistorySnapshot()).web2Registration;
-        return read && { blockNumber: read.through, blockHash: read.blockHash };
+        const { web2Registration: read, provisional } = await loadHistorySnapshot();
+        return read && !provisional ? { blockNumber: read.through, blockHash: read.blockHash } : undefined;
       },
       artwork: {
         posts: () => postsWithArtwork(env.DB),
@@ -1065,6 +1114,8 @@ function dependencies(
     async configuration() {
       return (await configurationHistory()).at(-1)!;
     },
+    awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
+    settledConfiguration: async () => (await readSettledSnapshot()).history.at(-1)!,
     publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
       const client = megaethReadClient(undefined,deployment.rpcUrl);
@@ -1217,7 +1268,11 @@ export async function communityFetch(
       businessEnv = await web2PublishingActivationEnvironment(env, original);
     }
     // Bind the verified activation before constructing the HTTP media factory.
-    const base = provided ?? dependencies(businessEnv, timing);
+    // Prizes, payouts and paying for a livestream wait for the safe block.
+    const { pathname } = new URL(request.url);
+    const base = provided ?? dependencies(businessEnv, timing,
+      /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
+        (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included");
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
@@ -1242,6 +1297,8 @@ function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeplo
   if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
   return ports.freshConfiguration??ports.configuration;
 }
+/** The part of /api/capabilities that decides nothing but what a page shows. */
+const openingCapabilitiesPath = "/api/capabilities/opening";
 function web2ExcludedPath(path: string) {
   return /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
     ["/api/study", "/api/karaoke", "/api/learning", "/api/media", "/api/dance", "/api/member-name",
@@ -1258,6 +1315,15 @@ function privateKaraokePath(path: string) {
     ["/api/karaoke", "/karaoke", "/attempt", "/api/operator/song-alignment", "/api/public/karaoke/results"].some(
       (prefix) => path === prefix || path.startsWith(prefix + "/"),
     );
+}
+/** Everything from the invitation to the proof of payment. */
+function livePaymentPath(method: string, path: string) {
+  if (method === "POST") return path.startsWith("/api/live/setup") || path.startsWith("/api/live/payment-confirmation/");
+  return method === "GET" && (
+    /^\/api\/live\/setup\/[a-f0-9-]{36}(?:\/payment-link)?$/.test(path) ||
+    path === "/api/live/reserved-setup" ||
+    path.startsWith("/api/live/payment-review/") ||
+    path.startsWith("/api/public/live-payment/"));
 }
 function livePaymentSelected(env: CommunityEnv, ports: CommunityDependencies) {
   return paidLiveSelected(env) || "liveStartAdmission" in ports || "liveOrderQuote" in ports;
@@ -1299,7 +1365,10 @@ async function communityFetchBusiness(
           url.pathname === "/api/live/posts" ||
           url.pathname === "/api/feed")) ||
       ((request.method === "GET" || request.method === "HEAD") &&
-        /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof)$/.test(
+        (url.pathname === "/api/public/community/avatar.jpg" ||
+          url.pathname === "/api/public/community/cover.jpg")) ||
+      ((request.method === "GET" || request.method === "HEAD") &&
+        /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof|artwork)$/.test(
           url.pathname,
         ) &&
         !url.search);
@@ -2106,6 +2175,8 @@ async function communityFetchBusiness(
         context,
         rewards: rewards(),
         dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
+        failing: () => scheduledJobs.failing(),
+        controller: async () => (await configuration()).controller,
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);
@@ -2300,14 +2371,10 @@ async function communityFetchBusiness(
     const liveStarted = performance.now();
     let writer: FirstSongDriverPorts["liveTransport"];
     let paidStart: LiveStartAdmission | undefined;
-    if (((request.method === "POST" && (url.pathname.startsWith("/api/live/setup") ||
-        url.pathname.startsWith("/api/live/payment-confirmation/"))) ||
-         (request.method === "GET" && (
-           /^\/api\/live\/setup\/[a-f0-9-]{36}(?:\/payment-link)?$/.test(url.pathname) ||
-           url.pathname === "/api/live/reserved-setup" ||
-           url.pathname.startsWith("/api/live/payment-review/") ||
-           url.pathname.startsWith("/api/public/live-payment/")))) &&
-        livePaymentSelected(env, ports)) {
+    if (livePaymentPath(request.method, url.pathname) && livePaymentSelected(env, ports)) {
+      // Refuses by name while the registration is not safe. Some of these
+      // routes read no configuration of their own, or hide why it failed.
+      await ports.awaitsSafe?.();
       // Select before resolving authority. Runtime fallback cannot grant a free start.
       const owner = env.LIVE_PAID_OWNER;
       const host = env.LIVE_HOST_WALLET?.trim().toLowerCase();
@@ -2358,6 +2425,7 @@ async function communityFetchBusiness(
         if(web2) insist(canonical(await configuration(true))===canonical(config),"community_authority_changed",409);
         return {config,ports:runtime};
       },
+      async () => !!(await ports.awaitsSafe?.()),
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded
@@ -2365,71 +2433,13 @@ async function communityFetchBusiness(
     // provisional evidence to the public cache or use it for a capability.
     const pendingConfiguration = async () => {
       const client = ports.publicReads?.client;
-      if (!web2 || !client || !env.NATIVE_APPLICATION_ORIGINAL_JSON ||
-          env.NATIVE_APPLICATION_UPGRADE_JSON) return;
-      const plan = (await web2ApplicationOriginal(env)).record.body;
-      if (plan.generation !== 1) return;
-      const registration = plan.enrollment, profile = parseWeb2ProfileDocument(deployment.directoryProfile);
-      const evidence = registration.schema === "pirate.linux-web2-enrollment-evidence/1";
-      if (!evidence && (registration.schema !== "pirate.linux-web2-installation-authorization/1" ||
-          !recoverableWeb2Registration(plan.draft))) return;
-      const hash = evidence ? registration.transactionHash
-        : plan.draft.enrollment.operations.find(op => op.kind === "registration")?.transactionHash;
-      // The anchor only narrows the search. The reader proves revision one again.
-      let anchor: { blockNumber: bigint; blockHash: Hex; transactionHash: Hex } | undefined;
-      if (hash) {
-        // Look up the present block. The network may have moved the registration.
-        const receipt = await client.getTransactionReceipt({ hash }).catch(() => null);
-        insist(receipt && receipt.transactionHash === hash && receipt.status === "success",
-          "installation_readback_unavailable", 503);
-        anchor = { blockNumber: receipt.blockNumber, blockHash: receipt.blockHash, transactionHash: hash };
-      } else {
-        // The owner approved this installation before the registration was sent.
-        const [height, approvedHash] = "includedBlock" in registration
-          ? [registration.includedBlock, registration.includedBlockHash]
-          : [registration.safeBlock, registration.safeBlockHash];
-        const [approvedAt, head] = await Promise.all([
-          client.getBlock({ blockNumber: BigInt(height) }).catch(() => null), client.getBlock({ blockTag: "latest" })]);
-        if (approvedAt?.hash === approvedHash && typeof head.number === "bigint") {
-          search: for await (const page of configurationLogPages(client, profile, BigInt(height), head.number))
-            for (const log of page) if (log.args.revision === 1n) {
-              anchor = { blockNumber: log.blockNumber, blockHash: log.blockHash, transactionHash: log.transactionHash };
-              break search;
-            }
-        }
-      }
-      const observed = await readWeb2Community(
-        client, profile,
-        { now: () => BigInt(Math.floor(Date.now() / 1000)),
-          maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds) },
-        communityIpfsTransport(deployment), setupConfigurationBytes, undefined, "latest", anchor,
-      );
-      if (observed.eligibility.status !== "available") return;
-      const { config, history, configurationEvidence: { log } } = observed;
-      const approved = plan.draft.configuration;
-      checkedConfiguration(config);
-      if (!history[0] || approved.configurationRevision !== 1 ||
-          canonical(history[0]) !== canonical(approved)) return;
-      if (config.configurationRevision === 1) {
-        if (history.length !== 1 || log.args.revision !== 1n ||
-            log.args.uri !== plan.draft.enrollment.configurationUri) return;
-      } else {
-        if (config.configurationRevision !== 2 || history.length !== 2 ||
-            log.args.revision !== 2n || !privatePractice ||
-            canonical(config) !== canonical({ ...approved, configurationRevision: 2,
-              learningRecords: config.learningRecords })) return;
-        if (privatePractice.activities.study) requirePrivateStudy(env, config, privatePractice);
-        if (privatePractice.activities.karaoke) requirePrivateKaraoke(env, config, privatePractice);
-        const dance = privatePractice.activities.dance;
-        if (dance) {
-          const runtime = resolveWeb2PrivateDanceV2Inputs(env, config, publicReads);
-          insist(runtime && dance.kind === "private-v2" && hashJson(runtime.policy) === dance.policyHash,
-            "dance_private_v2_runtime_required", 503);
-        }
-      }
-      const stable = await client.getBlock({ blockTag: "safe" });
-      if (typeof stable.number !== "bigint" || log.blockNumber <= stable.number) return;
-      return { plan, config, log };
+      if (!web2 || !client) return;
+      const pending = await includedWeb2Configuration({
+        env, deployment, client, transport: communityIpfsTransport(deployment), cache: setupConfigurationBytes,
+        privatePractice, dancePolicy: config => resolveWeb2PrivateDanceV2Inputs(env, config, publicReads)?.policy,
+      });
+      if (pending) checkedConfiguration(pending.config);
+      return pending;
     };
     // Caddy replaces this value with its socket peer. It never trusts
     // forwarding headers. The upstream itself listens only on loopback.
@@ -2455,7 +2465,7 @@ async function communityFetchBusiness(
     }
     const readbackConfiguration = async () => {
       try {
-        return await configuration();
+        return checkedConfiguration(await (ports.settledConfiguration ?? ports.configuration)());
       } catch (error) {
         if (!web2 || !env.NATIVE_APPLICATION_ORIGINAL_JSON) throw error;
         const client = ports.publicReads?.client;
@@ -2598,36 +2608,24 @@ async function communityFetchBusiness(
     }
     let config: CommunityConfig;
     let songs: Awaited<ReturnType<typeof publicSongFeed>> | undefined;
-    try {
-      const kept =
-        web2 && env.PUBLIC_RESULTS && request.method === "GET"
-          ? {
-              store: env.PUBLIC_RESULTS,
-              communityId: context.communityId,
-              configuration,
-              reads: publicReads,
-              renew: env.PUBLIC_RESULTS_RENEW === true,
-              background: env.LIVE_WAIT_UNTIL ?? (() => {}),
-            }
-          : undefined;
-      if (kept && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
-        songs = await publicSongFeed({ ...kept, db: env.DB });
-      config =
-        songs?.config ??
-        (await (kept && url.pathname === "/.well-known/pirate-client.json"
-          ? publicConfiguration(kept)
-          : configuration()));
-    } catch (error) {
-      // While the installation is only included, give the browser a reason
-      // to wait. Never expose a pending configuration or grant any capability.
-      if (web2 && env.NATIVE_APPLICATION_ORIGINAL_JSON && request.method === "GET" &&
-          ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities"].includes(url.pathname)) {
-        const pending = await pendingConfiguration().catch(() => undefined);
-        if (pending?.config.configurationRevision === 1)
-          return reply({ error: "community_registration_confirming" }, 503);
-      }
-      throw error;
-    }
+    const kept =
+      web2 && env.PUBLIC_RESULTS && request.method === "GET"
+        ? {
+            store: env.PUBLIC_RESULTS,
+            communityId: context.communityId,
+            configuration,
+            reads: publicReads,
+            renew: env.PUBLIC_RESULTS_RENEW === true,
+            background: env.LIVE_WAIT_UNTIL ?? (() => {}),
+          }
+        : undefined;
+    if (kept && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
+      songs = await publicSongFeed({ ...kept, db: env.DB });
+    config =
+      songs?.config ??
+      (await (kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
+        ? publicConfiguration(kept)
+        : configuration()));
     /** The Dance runtime this release installed, or null when its inputs do
      * not verify. */
     const danceRuntime = () => resolveDanceRuntime(config);
@@ -2666,7 +2664,10 @@ async function communityFetchBusiness(
       };
       return reply(boot);
     }
-    if (request.method === "GET" && url.pathname === "/api/capabilities") {
+    if (request.method === "GET" && ["/api/capabilities", openingCapabilitiesPath].includes(url.pathname)) {
+      // What a page needs to open: no chain read of its own, and nothing about
+      // posting or money. Those stay off here until /api/capabilities says so.
+      const forOpening = url.pathname === openingCapabilitiesPath;
       let releaseReady = false;
       const checkRelease = async () => {
         try {
@@ -2689,7 +2690,7 @@ async function communityFetchBusiness(
         // The entry point is account-wide. The selected song and member
         // authority are checked again before a public release.
         publicVideo = runtime.hasPublicPosting;
-        publicVideoPublishing = publicVideo && runtime.media.publishingAvailable();
+        publicVideoPublishing = !forOpening && publicVideo && runtime.media.publishingAvailable();
         try {
           const candidate = await runtime.danceCapability(false);
           if (candidate) danceCapability = candidate;
@@ -2712,12 +2713,14 @@ async function communityFetchBusiness(
         }
         catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
       };
-      const [, , creatorConnection] = await Promise.all([
-        checkRelease(),
-        checkDance(),
-        creatorAvailable(config),
-        checkRewards(),
-      ]);
+      const [creatorConnection] = forOpening
+        ? await Promise.all([false, checkDance()])
+        : await Promise.all([
+            creatorAvailable(config),
+            checkDance(),
+            checkRelease(),
+            checkRewards(),
+          ]);
       let privateStudy=false;
       if(web2 && privatePractice?.activities.study) {
         try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
@@ -2733,7 +2736,7 @@ async function communityFetchBusiness(
         ...(publicVideo ? { publicVideo: true, publicVideoPublishing } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
         ...(danceSongs ? { danceSongs } : {}),
-        ...((!web2 && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
+        ...((!web2 && !forOpening && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",
@@ -2835,6 +2838,8 @@ async function communityFetchBusiness(
       const encoded = url.pathname === avatarUrl ? images?.avatar : images?.cover;
       insist(encoded && !url.search, "not_found", 404);
       security.set("content-type", "image/jpeg");
+      // The .eth page reads both pictures from another origin, without cookies.
+      security.set("access-control-allow-origin", "*");
       const body = request.method === "HEAD" ? null : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
       return new Response(body, { headers: security });
     }
@@ -3595,80 +3600,100 @@ async function maintainWeb2Rewards(
     ports.now,
   );
 }
-export async function communityScheduled(
+/** Each part stands alone: what fails or waits in one holds up no other. */
+async function maintainWeb2Community(
   env: CommunityEnv,
-  provided?: CommunityDependencies,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+  provided: CommunityDependencies | undefined,
+  run: ScheduledJobs["run"],
+  report: (errors: unknown[]) => void,
 ) {
-  const deployment=provided?.deployment??deploymentProfile(env);
-  if (isWeb2Deployment(deployment)) {
-    const ports = provided??dependencies(env), config = await freshAuthority(ports,deployment)();
-    insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
-      config.app.origin === deployment.origin, "community_configuration_changed", 503);
-    // A seal has a deadline, so the drawing step starts now and waits for none
-    // of the work below. None of that work waits for the drawing either.
-    const drawing = maintainWeb2Drawing(env, config, deployment, ports)
-      .then(() => [], (error: unknown) => [error]);
-    // A lost post of an earlier configuration keeps its nonce, and with it every
-    // later post and removal. Free it first. A failure is reported below and
-    // holds up nothing else.
-    const nonces =
-      env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
-        ? await (async () =>
-            freeOutdatedNonce(
-              firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
-              {
-                clock: env.CLOCK_NOW ?? ports.now,
-                history: ports.publicReads?.configurationHistory,
-                danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
-                  ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
-                  : undefined,
-              },
-            ))().then(() => [], (error: unknown) => [error])
-        : [];
-    // A stalled publication or Study repair must not starve withdrawals.
-    // Start media only after checking fresh community authority. Await both
-    // sides before reporting failures to the persistent scheduler.
-    const results = await Promise.allSettled([
-      maintainWeb2Media(env, deployment, ports, config, provided),
-      (async () => {
-        await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
-          env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()));
-        await recoverLivePublications(env);
-        const [liveCleanup, uploadCleanup, studyWork] = await Promise.allSettled([
-          cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now),
-          cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now),
-          (async () => {
-            await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
-            const [study] = await Promise.allSettled([
-              maintainWeb2Study(env, deployment, ports, config),
-              alignWeb2Karaoke(env, deployment, ports, config),
-            ]);
-            if (study.status === "rejected") throw study.reason;
-          })(),
-        ]);
-        const subErrors = [
-          ...(liveCleanup.status === "rejected" ? [liveCleanup.reason] : []),
-          ...(uploadCleanup.status === "rejected" ? [uploadCleanup.reason] : []),
-          ...(studyWork.status === "rejected" ? [studyWork.reason] : []),
-        ];
-        if (subErrors.length > 1) throw new AggregateError(subErrors, "community_scheduled_failed");
-        if (subErrors.length) throw subErrors[0];
-      })(),
-    ]);
-    const errors = results.flatMap((r) => r.status === "rejected" ? [r.reason] : []);
-    errors.push(...nonces);
+  // A seal has a deadline, so the drawing step starts now and waits for none
+  // of the work below. None of that work waits for the drawing either. Only the
+  // public random value has no deadline: its sources are asked less and less.
+  const drawing = run("drawing", () => maintainWeb2Drawing(env, config, deployment, ports),
+    (code) => code === "reward_relay_unavailable" ? usual : urgent);
+  // A lost post of an earlier configuration keeps its nonce, and with it every
+  // later post and removal. Free it first. A failure is reported below and
+  // holds up nothing else.
+  const nonces =
+    env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
+      ? await run("lost_posts", async () =>
+          freeOutdatedNonce(
+            firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
+            {
+              clock: env.CLOCK_NOW ?? ports.now,
+              history: ports.publicReads?.configurationHistory,
+              danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
+                ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
+                : undefined,
+            },
+          ))
+      : [];
+  // Start media only after checking fresh community authority. Await every
+  // part before reporting failures to the persistent scheduler.
+  const parts = await Promise.all([
+    run("media", () => maintainWeb2Media(env, deployment, ports, config, provided)),
+    (async () => [
+      ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
+        env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
+      ...await run("live_posts", () => recoverLivePublications(env)),
+      ...(await Promise.all([
+        run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now)),
+        run("upload_cleanup", () => cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now)),
+        (async () => [
+          ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, config.communityId, ports.now)),
+          ...(await Promise.all([
+            run("study", () => maintainWeb2Study(env, deployment, ports, config)),
+            run("karaoke", () => alignWeb2Karaoke(env, deployment, ports, config)),
+          ])).flat(),
+        ])(),
+      ])).flat(),
+    ])(),
+  ]);
+  report([
+    ...parts.flat(),
+    ...nonces,
     // Read-only payment reconciliation, claim expiry, and treasury audit run
     // last so a slow or failing reward RPC cannot hold media, job recovery,
     // Study retention, or Study/Karaoke maintenance. Failures remain isolated
     // and visible to the scheduler. It never submits or retries a payment.
-    try {
-      await maintainWeb2Rewards(env, config, deployment, ports);
-    } catch (error) {
-      errors.push(error);
-    }
-    errors.push(...await drawing);
-    if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
-    if (errors.length) throw errors[0];
+    ...await run("rewards", () => maintainWeb2Rewards(env, config, deployment, ports)),
+    ...await drawing,
+  ]);
+}
+
+export async function communityScheduled(
+  env: CommunityEnv,
+  provided?: CommunityDependencies,
+  /** The scheduler's own clock for each job. Without it every job runs now. */
+  jobs?: ScheduledJobs,
+) {
+  const deployment=provided?.deployment??deploymentProfile(env);
+  if (isWeb2Deployment(deployment)) {
+    const run: ScheduledJobs["run"] = async (job, work, pause, dueAgainMs) =>
+      jobs ? jobs.run(job, work, pause, dueAgainMs) : work().then(() => [], (error: unknown) => [error]);
+    const report = (all: unknown[]) => {
+      // One cause, such as a missing table, can stop several jobs. Say it once.
+      const errors = all.filter((error, at) => !(error instanceof Error) || error instanceof AggregateError ||
+        all.findIndex((other) => other instanceof Error && other.message === error.message) === at);
+      if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
+      if (errors.length) throw errors[0];
+    };
+    const ports = provided??dependencies(env);
+    let config: CommunityConfig | undefined;
+    // Nothing starts without fresh authority, so this one is asked for again at
+    // once and for longer, and on every tick after that.
+    const authority = await run("authority", async () => {
+      const read = await freshAuthority(ports,deployment)();
+      insist(read.schema === "pirate.community-config/4" && read.communityId === deployment.directoryProfile.communityId &&
+        read.app.origin === deployment.origin, "community_configuration_changed", 503);
+      config = read;
+    }, () => urgent, 0);
+    if (!config) return report(authority);
+    await maintainWeb2Community(env, deployment, ports, config, provided, run, report);
     return;
   }
   const failures: unknown[] = [];
@@ -3956,12 +3981,20 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
     now,
   });
 }
+const scheduledJobs = new ScheduledJobs();
+/** Less than the minute between two ticks, or two rounds in a long one. */
+const WARM_NOT_BEFORE_MS = 45_000;
+let warmedAt = -Infinity;
 /** The scheduler tick of an entry point: maintenance, and warm public answers. */
 export async function communityTick(env: CommunityEnv) {
   const deployment = deploymentProfile(env),
-    maintenance = () => communityScheduled(env);
+    maintenance = () => communityScheduled(env, undefined, scheduledJobs);
   if (!isWeb2Deployment(deployment)) return maintenance();
   await warmDuring(maintenance, async () => {
+    // A tick that is repeated for one failed job does not prove the page again.
+    const now = Date.now();
+    if (now >= warmedAt && now - warmedAt < WARM_NOT_BEFORE_MS) return;
+    warmedAt = now;
     await warmPublicResults(
       (path, waitUntil) =>
         communityFetch(new Request(deployment.origin + path), {

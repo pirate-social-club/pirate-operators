@@ -193,8 +193,9 @@ test("the shipped packer makes one reproducible .eth archive from pinned files o
 });
 
 // The builder on main at 884ce951, before it shared this packing code, made
-// these from the same browser files. A new value changes the .eth page of
-// every community, so change it only on purpose. The packer above and the
+// the same archive, apart from the page's policy: since then img-src names the
+// site, for its pictures. A new value changes the .eth page of every
+// community, so change it only on purpose. The packer above and the
 // release builder both write their archive with packListenerSite.
 test("the packing code makes the archive that the earlier builder made", async (t) => {
   const outDir = await mkdtemp(join(tmpdir(), "listener-parity-"));
@@ -222,11 +223,11 @@ test("the packing code makes the archive that the earlier builder made", async (
   });
   assert.equal(
     carRecord.rootCid,
-    "bafybeigsm4mv4ij767ili7r2whfs74ofs3m66n4wwmdodb3wlv3vvh7xku",
+    "bafybeia4nx5tdnjgwqhxbnfck3bgzrxocswqtggzmgs7wbtelrljaylcpy",
   );
   assert.equal(
     carRecord.carSha256,
-    "9072573ccf13fa66dea10fb117611dfc088a24dba6b7066200e6c6e39f566bfb",
+    "dd9e8618d66db40d71e7ed89c3453d11a6ee85bcc1ac242f6140d46f86a0857c",
   );
 });
 

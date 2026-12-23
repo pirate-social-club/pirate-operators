@@ -241,6 +241,17 @@ test("CommunitySongController names a waiting reasonCode on processing status on
     reasonCode: "publication_publisher_balance_low",
   });
 
+  // A new community's song waits for its block before anything has started it.
+  errorCode = "community_registration_confirming";
+  phase = "catalog_reserve";
+  assert.deepEqual(await controller.observe(), {
+    status: "processing",
+    submissionId,
+    phase: "analysis",
+    reasonCode: "community_registration_confirming",
+  });
+  phase = "publication";
+
   // 5) Any other code, or a cleared one, carries no reasonCode.
   for (const other of ["publication_operator_not_quiescent", null]) {
     errorCode = other;

@@ -1,7 +1,8 @@
-// The signed-in member's own list: a prize to claim and a reviewed dance.
+// The signed-in member's own list: a prize to claim, a reviewed dance
+// and, for the operator, work of the site that keeps failing.
 import { createSignal, onCleanup } from "solid-js";
 import { formatUnits } from "viem";
-import type { CommunityNotification, CommunityNotifications } from "../api-contract.ts";
+import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
 import {
   NotificationsContent,
   type NotificationResult,
@@ -10,6 +11,22 @@ import {
 import { compactRelativeTime } from "../shell/reference/relative-time.ts";
 import { danceUrl } from "../shell/routing.ts";
 import { get } from "./api.ts";
+
+/** For the operator only. */
+const jobNames: Partial<Record<MaintenanceJob, string>> = {
+  authority: "Reading the community from the chain",
+  drawing: "The prize drawing",
+  lost_posts: "Finishing posts",
+  media: "Finishing videos",
+  posts: "Finishing posts",
+  live_posts: "Saving live videos",
+  replay_cleanup: "Cleaning up storage",
+  upload_cleanup: "Cleaning up storage",
+  study_history: "Removing old Study history",
+  study: "Study",
+  karaoke: "Karaoke timing",
+  rewards: "Checking prize payments",
+};
 
 const mark = (item: CommunityNotification) => `${item.kind}:${item.id}`;
 
@@ -49,6 +66,8 @@ export function LiveNotifications(props: {
         // Never /wallet?claim=, which claims as it loads.
         href: "/wallet",
       };
+    if (item.kind === "site_job_failing")
+      return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.` };
     const passed = item.verdict === "pass",
       href = danceUrl(new URL(location.href), props.communityId, { kind: "result", reviewId: item.id }).href,
       open = props.openDance;

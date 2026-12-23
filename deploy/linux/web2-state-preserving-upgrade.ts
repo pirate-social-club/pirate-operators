@@ -76,6 +76,7 @@ import {
 import {
   verifyInstalledRelease,
   verifyWeb2BootstrapRelease,
+  type InstalledArtifactVerificationScope,
   type FullRelease,
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
@@ -8023,6 +8024,7 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
   policy: SignedRecord<Web2RuntimeBindingPolicy>;
   bootstrap: SignedRecord<Web2BootstrapRelease>;
   trust: TrustAnchor;
+  verificationScope?: InstalledArtifactVerificationScope;
 }): Promise<VerifiedCompletedWeb2Upgrade | null> {
   const policy = verifyRecord(input.policy, input.trust);
   const planDirectory = policy.bindingDirectory;
@@ -8133,7 +8135,7 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
     409,
   );
 
-  const launchRelease = await verifyInstalledRelease(launch.release, input.trust);
+  const launchRelease = await verifyInstalledRelease(launch.release, input.trust, input.verificationScope);
   insist(
     launchRelease.schema === "pirate.complete-linux-web2-release/1" &&
       launchRelease.artifactDigest === bootstrap.artifactDigest &&

@@ -25,14 +25,16 @@ const loginProject = "--login-project";
  * the machine login cannot send it to another site. */
 const siteOption = "--infisical-url", environmentOption = "--infisical-environment";
 const direct = "managed-machine.ts";
+const custody = "launch-key-custody.ts";
+const custodyConfig = [...config, "role-plan", "role-plan-digest", "identities", "identities-sha256"];
 const routes = {
   init: [direct, ["--action", "init"], config],
   attach: [direct, ["--action", "attach"], config],
   health: [direct, ["--action", "health"], config],
   recover: [direct, ["--action", "recover"], config],
   "rehearsal-seal": [direct, ["--action", "seal"], [...config, "signer"]],
-  seal: ["launch-key-custody.ts", ["seal"],
-    [...config, "role-plan", "role-plan-digest", "identities", "identities-sha256"]],
+  seal: [custody, ["seal"], custodyConfig],
+  "init-seal": [custody, ["init-seal"], custodyConfig],
 } as const;
 
 /** The one recognition writer in the approved config names the prefix. */
@@ -107,7 +109,7 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
   const { siteUrl, environment } = target;
   const args = [process.execPath, command, ...fixed, ...forwarded, siteOption, siteUrl, environmentOption, environment];
   const child: Record<string, string> = {};
-  if (route === "seal") Object.assign(child, login);
+  if (script === custody) Object.assign(child, login);
   else {
     child.PATH = "/usr/bin:/bin";
     if (login.TMPDIR) child.TMPDIR = login.TMPDIR;

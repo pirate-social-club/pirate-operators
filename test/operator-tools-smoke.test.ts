@@ -22,6 +22,7 @@ const run = promisify(execFile), root = join(import.meta.dirname, "..");
 
 /** The first stop of each command when it is started without arguments. */
 const stops: Record<string, [code: number, reason: string]> = {
+  "launch-setup": [1, '{"error":"setup_arguments_required"}'],
   "launch-break": [1, '{"error":"break_arguments_required"}'],
   "launch-contracts": [1, "launch_contract_usage"],
   "megaeth/deploy-community-activation": [1, "activation_deploy_directory_and_posts_required"],

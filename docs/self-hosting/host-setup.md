@@ -25,7 +25,7 @@ With that key, the contract deployment and the server setup start together.
 | Server setup, up to the installed release | At once | Nothing |
 | DNS record for the hostname | At once | The server's address |
 | Learning contract | At once | The community key, the approved inputs and a funded deployer |
-| Dance contract | After Learning is `verified` at a safe block | Learning's proof. Dance has its own terms and approval |
+| Dance contract | As soon as Learning is `verified` | Learning's proof. Dance has its own terms and approval |
 | Registration service | At once | The reviewed policy |
 | Account funding | When setup prints `awaiting_services` | Addresses created on the server |
 | Live writer admission | When setup prints `awaiting_services` | The token digest and feed address from the server |
@@ -40,7 +40,17 @@ No contract depends on a server key, address or certificate. If you leave `commu
 
 Never send Dance before `launch-contracts.ts --action verify` reports Learning as `verified`. See [launch contract sends](launch-contracts.md).
 
-## 1. Check the shipment
+## 1. Get the shipment
+
+If the release is public, [download it on the server](upgrade.md#download-a-release) with one command. That checks every file against the release digest, which is `shipmentSha256`. Then take the setup program from it:
+
+```sh
+SHIPMENT=/srv/pirate-downloads/$COMMIT
+tar -xf "$SHIPMENT/release-primary.tar" --strip-components=4 \
+  release/source/deploy/linux/web2-host-setup-cli.py release/source/deploy/linux/web2-host-setup
+```
+
+Name that folder as `shipment.directory` in step 2. The rest of this step is for six files that came another way.
 
 Get `shipmentSha256`, `receiverSha256` and `setupSha256` from the person who approved the release, by a separate route. As an ordinary user, put the six files in a private folder and compare. The receiver refuses to run as root.
 

@@ -13,7 +13,7 @@ import {
   approvalUnknown, createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
 } from "../media/live-storage-payment.tsx";
 import {
-  CheckoutUnavailable, liveCheckout, stillSettling, whileSettling, type LiveCheckout,
+  CheckoutUnavailable, liveCheckout, networkUnconfirmed, stillSettling, whileSettling, type LiveCheckout,
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState, type Refusal, youCanLeave } from "./live-payment-state.ts";
 
@@ -145,6 +145,8 @@ function PayFrame(props: { screen: Screen; tx?: string; extra?: JSX.Element; onC
 
 const confirmationWindowMs = 5 * 60_000;
 const dontPayAgain = "Don’t pay again.";
+/** A new community takes no payment before its registration is final. */
+const unconfirmed: Screen = { mark: "recoverable", title: "This community is being confirmed", detail: "Paying opens in a few minutes." };
 const time = (at: number, day: boolean) => new Intl.DateTimeFormat("en-GB", {
   hour: "2-digit", minute: "2-digit", ...(day ? { day: "numeric", month: "short" } : {}),
 }).format(at);
@@ -160,7 +162,7 @@ export function LiveOrder(props: {
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
   type Order = { value: Public; payment: PaymentState };
-  const [order, setOrder] = createSignal<Order | "loading" | "failed">("loading");
+  const [order, setOrder] = createSignal<Order | "loading" | "failed" | "unconfirmed">("loading");
   const loaded = () => {
     const current = order();
     return typeof current === "string" ? undefined : current;
@@ -206,8 +208,8 @@ export function LiveOrder(props: {
       if (stopped) return;
       setOrder({ value, payment: initialPayment(value.view) });
       if (value.view.phase === "review") watchQuote(value.funding.expiresAtMs);
-    } catch {
-      if (!stopped) setOrder("failed");
+    } catch (error) {
+      if (!stopped) setOrder(networkUnconfirmed(error) ? "unconfirmed" : "failed");
     }
   }
   onSettled(() => { void read(); });
@@ -241,7 +243,7 @@ export function LiveOrder(props: {
     }));
   });
   function retry() {
-    if (order() !== "failed") return;
+    if (order() !== "failed" && order() !== "unconfirmed") return;
     setOrder("loading");
     void read();
   }
@@ -426,7 +428,7 @@ export function LiveOrder(props: {
       !(step?.kind === "problem" && step.about.sent);
   };
   return <Show when={loaded()?.value} keyed fallback={
-    <PayFrame onClose={props.leave} screen={order() === "failed"
+    <PayFrame onClose={props.leave} screen={order() === "unconfirmed" ? { ...unconfirmed, button: { label: "Try again", press: retry } } : order() === "failed"
       ? { mark: "recoverable", title: "Couldn’t load this payment", detail: "Check the link.", button: { label: "Try again", press: retry } }
       : { mark: "waiting", title: "Opening this payment" }} />
   }>
@@ -454,7 +456,7 @@ export function LivePaymentPage(props: {
   onCleanup(() => lifetime.abort());
   const client = liveCheckout(current, lifetime.signal);
   const handle = route.split("/").at(-1)!;
-  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "failed";
+  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "failed";
   const [reserving, setReserving] = createSignal<Reserving>("ready");
   const [settling, setSettling] = createSignal(false);
   async function reserve() {
@@ -465,7 +467,7 @@ export function LivePaymentPage(props: {
       current();
       setReserving("reserved");
     } catch (error) {
-      if (!lifetime.signal.aborted) setReserving(stillSettling(error) ? "settling" : "failed");
+      if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : "failed");
     }
   }
   const screen = (): Screen => {
@@ -480,6 +482,7 @@ export function LivePaymentPage(props: {
         button: { label: "Done", press: () => props.leave() } };
       case "settling": return { mark: "recoverable", title: "Couldn’t get the price", detail: "Try again in a few minutes.",
         button: { label: "Try again", press } };
+      case "unconfirmed": return { ...unconfirmed, button: { label: "Try again", press } };
       case "failed": return { mark: "uncertain", title: "Couldn’t reserve", detail: "Ask the host before trying again.",
         button: { label: "Try again", press } };
     }

@@ -26,6 +26,7 @@ import { assertNoInProgressRenewalOrActivationRestart } from "../deploy/linux/we
 import { createJSON, hash } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
+import { remember } from "../deploy/linux/web2-managed-record.ts";
 import { retainPublicIngress, type PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { retainWeb2Record } from "../deploy/linux/web2-runtime-binding.ts";
 import { restoreWeb2PreMigrationBackup, type Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
@@ -259,6 +260,16 @@ test("a record cut by a full disk or a power loss is written whole by the next r
     assert.equal((await lstat(join(root, file))).nlink, 1);
     assert.deepEqual(await readFile(join(root, file)), whole);
   }
+  // The installation records of setup are cut at the same place, by a real kill.
+  const saved = join(root, "record.json"), module = new URL("../deploy/linux/web2-managed-record.ts", import.meta.url).href;
+  const cut = await run(["-c", "exec \"$@\"", "bash", process.execPath, "--input-type=module", "-e", `import fs from "node:fs/promises"; import { syncBuiltinESMExports } from "node:module";
+    fs.unlink = () => process.kill(process.pid, "SIGKILL"); syncBuiltinESMExports();
+    await (await import(${JSON.stringify(module)})).remember(${JSON.stringify(saved)}, { a: 1 });`]);
+  assert.equal(cut.signal, "SIGKILL", cut.stderr);
+  assert.equal((await lstat(saved)).nlink, 2);
+  await remember(saved, { a: 1 });
+  assert.equal((await lstat(saved)).nlink, 1);
+  await assert.rejects(remember(saved, { a: 2 }), { code: "install_destination_conflict" });
   // Any other second name stays a refusal.
   await link(join(root, "evidence.json"), join(root, "somebody-elses-name"));
   await assert.rejects(readPrivateJSON(join(root, "evidence.json")), /backend_private_file_required/);

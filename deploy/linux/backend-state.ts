@@ -25,14 +25,18 @@ const unfinishedPrefix = (path: string) => `.unfinished-${basename(path)}.`;
 /** Create a private file whole or not at all, and never replace one. A full disk
  * leaves nothing. A power cut can leave the unfinished name, never a part of the
  * file at its own path. Fails with EEXIST if the path is taken. `proceed` runs
- * right before the file gets its name, and may still throw to prevent that. */
-export async function writePrivateFileOnce(path: string, bytes: Uint8Array, proceed?: () => void) {
+ * right before the file gets its name, and may still throw to prevent that.
+ * With `after`, the file gets its name only once that has ended either way,
+ * and `named` is told when it has it. */
+export async function writePrivateFileOnce(path: string, bytes: Uint8Array, proceed?: () => void, after?: Promise<unknown>, named?: () => void) {
   const temporary = join(dirname(path), unfinishedPrefix(path) + randomUUID());
   try {
     const file = await open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
     try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+    await after?.catch(() => {});
     proceed?.();
     await link(temporary, path);
+    named?.();
   } finally {
     await unlink(temporary).catch((error) => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
   }
@@ -66,10 +70,11 @@ export async function privateFile(path: string, maxBytes: number) {
     return handle;
   } catch (error) { await handle.close(); throw error; }
 }
-export async function createJSON(directory: string, name: string, value: unknown) {
+const jsonBody = (value: unknown) => Buffer.from(JSON.stringify(value) + "\n");
+export async function createJSON(directory: string, name: string, value: unknown, named?: { after: Promise<unknown>; done(): void }) {
+  const body = jsonBody(value), path = join(directory, name + ".json");
   await privateDirectory(directory); assert(safeId(name), "backend_evidence_name_invalid");
-  const body = Buffer.from(JSON.stringify(value) + "\n"), path = join(directory, name + ".json");
-  await writePrivateFileOnce(path, body); return { relativePath: name + ".json", sha256: hash(body) };
+  await writePrivateFileOnce(path, body, undefined, named?.after, named?.done); return { relativePath: name + ".json", sha256: hash(body) };
 }
 export async function processIdentity(pid: number, mode?: "spawned-child") {
   const prefix = "/proc/" + pid;
@@ -112,6 +117,7 @@ export async function acquireOperation(directory: string, operationId: string, i
   const fileId = hash(operationId);
   const intentRef = await createJSON(directory, "intent-" + fileId, { operationId, installationId, intentDigest, intent });
   let sequence = 0, previous = intentRef.sha256, released = false;
+  let lastNamed: Promise<unknown> = Promise.resolve();
   async function assertHeld() {
     assert(!released && sameProcess(holder, await processIdentity(process.pid)), "backend_custody_changed");
     const fd = await privateFile(leasePath, 65536);
@@ -124,9 +130,17 @@ export async function acquireOperation(directory: string, operationId: string, i
     directory, operationId, installationId, holder, intentRef, assertHeld,
     async record(phase: string, facts: unknown) {
       await assertHeld(); assert(safeId(phase));
-      const ref = await createJSON(directory, fileId + "-" + String(++sequence).padStart(4, "0") + "-" + hash(phase).slice(0, 16),
-        { operationId, installationId, sequence, previous, phase, at: Date.now(), facts });
-      previous = ref.sha256; return ref;
+      // Records of commands that run side by side are flushed side by side. Each
+      // takes its place in the chain here and gets its name only after the one
+      // before it, so a crash still leaves an unbroken history.
+      const value = { operationId, installationId, sequence: ++sequence, previous, phase, at: Date.now(), facts };
+      previous = hash(jsonBody(value));
+      const after = lastNamed; let done!: () => void;
+      lastNamed = new Promise<void>((resolve) => { done = resolve; });
+      try {
+        return await createJSON(directory, fileId + "-" + String(value.sequence).padStart(4, "0") + "-" + hash(phase).slice(0, 16),
+          value, { after, done });
+      } finally { done(); }
     },
     async release(): Promise<never> {
       await assertHeld();

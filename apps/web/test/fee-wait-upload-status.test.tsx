@@ -103,6 +103,19 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
     },
   });
   await shows("Waiting for funds to post.", "Waiting for funds to post.");
+
+  setItem({
+    ...feeWaitItem,
+    view: {
+      status: "processing",
+      submissionId,
+      phase: "analysis",
+      reasonCode: "community_registration_confirming",
+    },
+  });
+  const network = "Waiting for the network to confirm this new community.";
+  await shows(network, network);
+
   setItem(normalProcessingItem);
   await shows("Posting your song.", "You can leave this page.");
 

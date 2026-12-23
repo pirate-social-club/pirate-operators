@@ -1,8 +1,9 @@
-import { createMemo, onCleanup, Show } from "solid-js";
+import { createMemo, onCleanup, Show, untrack } from "solid-js";
 import { StudyPage } from "../study/page.tsx";
 import { createStudyStartHandoff, type StudyStartHandoff } from "../study/client.ts";
 import { KaraokePage } from "../karaoke/page.tsx";
 import type { KaraokeHistoryTicket } from "../karaoke/saved-history.ts";
+import { sameValues } from "./same-values.ts";
 import type { KaraokeWallet } from "./learning-consent.ts";
 import type { LearningActionOwner } from "./learning-action-owner.ts";
 
@@ -37,7 +38,8 @@ export interface LearningPageMountProps {
   ) => void;
 }
 
-/** A new URL, session or community disposes the original page/controller. */
+/** A new URL, session or community disposes the original page/controller. A
+ * later answer about the community does so only if this activity runs on it. */
 export function LearningPageMount(props: LearningPageMountProps) {
   // Survives only the keyed page owners below. Different communities, accounts,
   // CSRF sessions and posts can never borrow another pending start.
@@ -54,29 +56,31 @@ export function LearningPageMount(props: LearningPageMountProps) {
     const route = props.route;
     return route && props.communityId
       ? {
-          route: {
-            ...route,
-            lessonId: route.kind === "study"
-              ? props.studyLessonAtMount?.(route.postId) ?? route.lessonId
-              : undefined,
-          },
+          route,
           communityId: props.communityId,
           account: props.account,
           csrf: props.csrf,
           signInPermission: props.signInPermission,
-          serviceMode: props.serviceMode,
+          serviceMode: route.kind === "sing" ? props.serviceMode : undefined,
           privateKaraoke: route.kind === "sing" ? props.privateKaraoke : undefined,
           studyRuntime: route.kind === "study" ? props.studyRuntime : undefined,
-          studyStart: route.kind === "study" ? studyStart(route.postId) : undefined,
           historyGeneration: props.historyGeneration ?? 0,
         }
       : null;
-  });
+  }, { equals: (before, after) => sameValues(before, after) });
   return (
     <Show when={snapshot()} keyed>
       {(owner) => {
         const lease = props.actions.claim();
         onCleanup(lease.release);
+        // Read once here: an open Study writes its lesson into the address, and
+        // that is no reason to mount it again.
+        const { lessonId, start } = untrack(() => owner.route.kind === "study"
+          ? {
+              lessonId: props.studyLessonAtMount?.(owner.route.postId) ?? owner.route.lessonId,
+              start: studyStart(owner.route.postId),
+            }
+          : { lessonId: undefined, start: undefined });
         const onLessonOpened = (lessonId: string) => {
           if (!lease.current()) return;
           if (owner.studyRuntime === "private-v5") props.onLessonOpened(lessonId, owner.studyRuntime);
@@ -127,10 +131,10 @@ export function LearningPageMount(props: LearningPageMountProps) {
                 title={owner.route.title}
                 csrf={owner.csrf}
                 wallet={props.wallet}
-                lessonId={owner.route.lessonId}
+                lessonId={lessonId}
                 signInPermission={owner.signInPermission}
                 studyRuntime={owner.studyRuntime}
-                startHandoff={owner.studyStart}
+                startHandoff={start}
                 onExit={props.onExit}
                 onConnect={props.onConnect}
                 onLessonOpened={onLessonOpened}
