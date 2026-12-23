@@ -82,12 +82,14 @@ const session = {
   creator: null, pendingConnection: null, publisher: false, publicResults: "off",
 } as unknown as CommunitySessionView;
 
-function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}) {
+/** A test with its own order passes that order's expiry: one that differs from
+ * the reviewed price, even by a millisecond, is rightly never offered. */
+function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}, expiresAtMs?: number) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const calls: string[] = [];
   const funding = {
     method: "contract", network: "Gnosis", community, contractAddress: postage,
-    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "review", transactions: [],
+    amountDisplay: amount, expiresAtMs: expiresAtMs ?? Date.now() + 600_000, phase: "review", transactions: [],
   };
   const review = {
     community, payer, owner, order, token, perChunk: String(per), total: String(total),
@@ -974,7 +976,7 @@ test("a new community's payment pages say what they wait for and open afterwards
 
   const payment = mountView(() => page(paymentRoute), {
     ["GET /api/public/live-payment/" + handle]: [refused, [200, { funding }]],
-  });
+  }, funding.expiresAtMs);
   await appears(() => payment.line() === wait, "the payment link names the wait");
   for (const label of spend) expect(payment.button(label), label).toBeUndefined();
   expect(payment.text()).not.toContain("Check the link");
