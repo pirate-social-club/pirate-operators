@@ -61,10 +61,12 @@ import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.
 import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
+import { keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
 import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+  POSTING_WALLET_POLL_MS,
   PUBLISHING_DELIVERY_POLL_MS,
   classifyObserveFailure,
   isActivationPendingError,
@@ -88,6 +90,7 @@ import {
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
+import { PostingWalletRow } from "./setup/posting-wallet-row.tsx";
 import { StorageRow } from "./setup/storage-row.tsx";
 import {
   ConnectTelegramPage,
@@ -115,23 +118,25 @@ import "./setup/setup.css";
  * which re-derives the page from a fresh snapshot. */
 
 type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "storage" | "speech" | "wallet";
-type ApprovalError = "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
+type ApprovalError = "failed" | "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
 /** A connected account that the services file does not name. */
 const DIFFERENT_WALLET = "web2_controller_not_selected";
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
+type ApprovalStep = "register" | "install" | "publish" | "activate";
 type Failure =
   | (StoppedFailureBase & {
       recovery?: Recovery;
       /** The explicit step Try again runs, where re-reading state is not enough. */
       retry?: () => Promise<Web2Snapshot>;
     })
-  | { kind: "approval"; error: ApprovalError }
+  /** Shown on the page of this approval, and nowhere else. */
+  | { kind: "approval"; error: ApprovalError; step?: ApprovalStep }
   | { kind: "connection-lost" }
   | { kind: "session-ended" };
 
 class WalletError extends Error {
-  constructor(readonly kind: Exclude<ApprovalError, "expired">, message: string) {
+  constructor(readonly kind: Exclude<ApprovalError, "expired" | "failed">, message: string) {
     super(message);
   }
 }
@@ -177,12 +182,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     }
     const pub = next.view.publishing;
     if (!pub || pub.live) setExpiredGrant(undefined);
+    // The server follows a transaction now. A kept one is never sent again.
+    if (sent() && (next.view.activation?.transactionHash || next.view.activation?.live)) keepSent(null);
     setRawSnapshot(next);
   };
   const [busy, setBusy] = createSignal(false);
   const [checkingStorage, setCheckingStorage] = createSignal(false);
   const [storageCheckError, setStorageCheckError] = createSignal<{ message: string; code?: string }>();
-  const [failure, setFailure] = createSignal<Failure | null>(null);
+  const [heldFailure, setFailure] = createSignal<Failure | null>(null);
+  /** Another tab can move setup on while an approval fails here. The page that
+   * then waits must go on by itself, so that failure does not count there. */
+  const failure = (): Failure | null => {
+    const held = heldFailure();
+    if (held?.kind !== "approval" || !held.step) return held;
+    const page = shownPage();
+    return !page || (page.page === "approve" && page.kind === held.step) ? held : null;
+  };
   const [screen, setScreen] = createSignal<Screen | null>(null);
   const [storageDetour, setStorageDetour] = createSignal(false);
   const [speechDetour, setSpeechDetour] = createSignal(false);
@@ -192,7 +207,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
-  const [storageError, setStorageError] = createSignal<"rejected" | "unreachable">();
+  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "unreachable">();
   const [pending, setPending] = createSignal(pendingRequest());
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
@@ -380,6 +395,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       !current.installationUnconfirmed && installRunning();
   }
 
+  /** A timer can fire before the page has noticed that the session ended, such
+   * as after a computer's sleep. Then nothing more is asked. */
+  const sessionOver = () => {
+    const anchor = sessionAnchor();
+    return anchor !== null && remainingSessionSeconds(anchor) <= 0;
+  };
+
   /** Runs one server step. Unknown failures stop setup; a lost transport
    * shows the connection page; an ended pairing shows the session page. */
   async function perform(
@@ -393,6 +415,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   ) {
     const { readOnly, transient, recovery } = options;
     if (busy() || (!readOnly && view()?.busy)) return false;
+    if (sessionOver()) {
+      setToken("");
+      setFailure({ kind: "session-ended" });
+      return false;
+    }
     setBusy(true);
     try {
       setSnapshot(await work());
@@ -416,9 +443,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";
       const storageBlocked = stopped.code === "web2_storage_check_required";
       if (stopped.code === "web2_signed_home_required") stopped.detail = stopped.message;
+      const asked = shownPage();
       // Do not offer a retry while the state read can still resolve the failure.
       const nextFailure: Failure | null = e instanceof WalletError
-        ? { kind: "approval", error: e.kind }
+        ? { kind: "approval", error: e.kind, step: asked?.page === "approve" ? asked.kind : undefined }
+        // The chain is sure that it failed, so the same approval is asked again.
+        : stopped.code === "web2_activation_approval_failed" ? { kind: "approval", error: "failed", step: "activate" }
         : speechBlocked || storageBlocked ? null : { ...stopped, recovery };
       try {
         setSnapshot(await api.state());
@@ -428,6 +458,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           resetAttempts();
           setFailure(null);
           return true;
+        }
+        if (nextFailure?.kind === "approval" && nextFailure.error === "failed") {
+          resetAttempts();
+          setActivationLooked(true);
         }
         setFailure(nextFailure);
       } catch (lost) {
@@ -500,7 +534,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (!poll) return;
       let cancelled = false;
       const timer = window.setInterval(() => {
-        if (!cancelled && !busy()) {
+        if (!cancelled && !busy() && !sessionOver()) {
           const previousFailure = failure();
           void api
             .state()
@@ -659,6 +693,50 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     return result.transactionHash;
   }
 
+  // Approval 4 can have been sent although this page never got its transaction:
+  // its window closed early, or another tab asked for it. So the chain is read
+  // before approval 4 is offered. Preparing it reads the chain already.
+  const [activationLooked, setActivationLooked] = createSignal(false);
+  // The one that the wallet did return, until the server has recorded it.
+  const [sent, setSent] = createSignal(sentActivation());
+  const keepSent = (value: SentActivation | null) => {
+    keepSentActivation(value);
+    setSent(value);
+  };
+  /** Safe to repeat: the server takes the same transaction again. */
+  async function recordActivation(activation: SentActivation): Promise<Web2Snapshot> {
+    try {
+      const next = await send("activation-confirm", { ...activation });
+      keepSent(null);
+      return next;
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (isActivationPendingError(error)) {
+        const fresh = await api.state();
+        if (fresh.view.activation?.transactionHash === activation.transactionHash) {
+          keepSent(null);
+          return fresh;
+        }
+      }
+      // It failed for good, or the server follows another tab's transaction.
+      if (code === "web2_activation_approval_failed") keepSent(null);
+      if (code === "web2_activation_transaction_changed") {
+        keepSent(null);
+        return api.state();
+      }
+      throw error;
+    }
+  }
+  /** Finishes with an approval that already took effect. Null when none did. */
+  async function finishSentActivation(): Promise<Web2Snapshot | null> {
+    try {
+      return await send("activation-reconcile");
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code === "web2_activation_transaction_required") return null;
+      throw error;
+    }
+  }
+
   // Where a fresh or reloaded session resumes before enrollment: the earliest
   // incomplete step. Afterwards the operator owns navigation.
   const activeScreen = (): Screen => {
@@ -780,6 +858,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       });
     return list;
   };
+  /** The A record was looked up, and it is missing or names another server. */
+  const pointsAway = () =>
+    dnsVerified() && records().some((record) => record.type === "A" && record.status !== undefined && record.status !== "found");
   async function selectDomain() {
     const next = domainDraft().trim().toLowerCase();
     if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(next) || next.endsWith(".eth")) return setDomainError("invalid");
@@ -793,7 +874,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const control = dns()?.control;
     if (control === "verified") {
       setAddressDraft(undefined);
-      go("addresses");
+      // Ownership is shown, but members would not reach this server yet.
+      if (!pointsAway()) go("addresses");
     } else setDnsCheckFailed(control === "unavailable");
   }
   async function removeDomain() {
@@ -885,7 +967,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           if (outcome?.state === "ok") storageDone();
           else setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
         }
+        return;
       }
+      setStorageError("empty");
       return;
     }
     const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -911,7 +995,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     clearPendingRequest();
     setPending(null);
     if (outcome?.state === "saved") storageDone();
-    else setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
+    else if (outcome?.state === "declined") setStorageError("rejected");
+    else {
+      // Filebase did not answer, so nothing was saved. The key stays to try again.
+      setToken(entered);
+      setStorageError("unreachable");
+    }
   }
   /** Settles a save whose reply was lost, by its retained request id. */
   async function reconcileStorage(requestId: string) {
@@ -926,7 +1015,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setPending(null);
     }
     if (storageOutcome()?.state === "saved") storageDone();
-    else setStorageError("unreachable");
+    else setStorageError("not-saved");
   }
   // Required community speech key ----------------------------------------
   async function speechAct(
@@ -1263,6 +1352,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     }
     clearPendingTelegramRequest();
     setPendingTelegram(null);
+    if (outcome.state === "unavailable") setTelegramToken(entered);
     setTelegramError(outcome.state === "declined" ? "rejected" : "unreachable");
   }
   async function disconnectTelegram() {
@@ -1335,6 +1425,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setFailure(null);
     await chooseWallet({ another: true, clear: true });
   }
+  /** Until Approval 1 is signed, everything entered can still be corrected. */
+  async function backFromRegister() {
+    if (await perform(() => send("selection-clear"))) go("name");
+  }
   async function chooseWallet(input: { another: boolean; clear?: boolean; draft?: CommunityAddress }) {
     const { another, clear, draft } = input;
     setConnectError(undefined);
@@ -1385,7 +1479,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return;
     }
     // Approval 1 shows its own error when the earlier choice is still saved.
-    if (f?.kind === "approval" && f.error !== "expired" && !continuation()) {
+    if (f?.kind === "approval" && f.error !== "expired" && f.error !== "failed" && !continuation()) {
       setFailure(null);
       setConnectError(f.error === "wrong-wallet" ? "not-finished" : f.error);
     }
@@ -1412,6 +1506,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const conflicted = new Map<string, number>();
   /** Most extra wait after a refusal, so two tabs on one step fall out of step. */
   const CONFLICT_SPREAD_MS = 1000;
+  /** How often a step without its own follow-up was asked for again. */
+  const repeated = new Map<string, number>();
   /** Refused steps whose state was read again after that wait. */
   const reread = new Set<string>();
   /** Every expected recipient has a sent top-up. */
@@ -1722,7 +1818,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return {
           page: "wait",
           kind: "activating-activities",
-          auto: ["activation-prepare", () => send("activation-prepare")],
+          auto: ["activation-prepare", async () => {
+            const next = await send("activation-prepare");
+            setActivationLooked(true);
+            return next;
+          }],
         };
       }
       if (activation.transactionHash) {
@@ -1741,20 +1841,63 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           ],
         };
       }
+      const returned = sent();
+      if (returned && returned.requestDigest === activation.requestDigest)
+        return {
+          page: "wait",
+          kind: "activating-activities",
+          auto: [`activation-confirm:${returned.transactionHash}`, () => recordActivation(returned)],
+        };
+      if (!activationLooked()) {
+        return {
+          page: "wait",
+          kind: "resuming",
+          auto: [
+            "activation-reconcile",
+            async () => {
+              const finished = await finishSentActivation();
+              if (finished) return finished;
+              resetAttempts();
+              setActivationLooked(true);
+              return api.state();
+            },
+            {
+              every: ACTIVATION_OBSERVE_MS,
+              budget: ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+              unsettled: "The network is still confirming activation.",
+              unsettledCode: "web2_activation_safe_block_pending",
+            },
+          ],
+        };
+      }
       const batch = activation.batch;
       const requestDigest = activation.requestDigest;
       return {
         page: "approve",
         kind: "activate",
         approve: async () => {
-          const transactionHash = await executeActivationBatch(batch, requestDigest);
+          let transactionHash: Hex;
           try {
-            return await send("activation-confirm", { transactionHash, requestDigest });
-          } catch (error) {
-            if (isActivationPendingError(error)) {
-              const fresh = await api.state();
-              if (fresh.view.activation?.transactionHash === transactionHash) return fresh;
+            transactionHash = await executeActivationBatch(batch, requestDigest);
+          } catch (unfinished) {
+            let finished: Web2Snapshot | null;
+            try {
+              finished = await finishSentActivation();
+            } catch {
+              // Not known yet. The page waits and looks again before it offers this.
+              setActivationLooked(false);
+              return api.state();
             }
+            if (finished) return finished;
+            throw unfinished;
+          }
+          const returned = { transactionHash, requestDigest };
+          keepSent(returned);
+          try {
+            return await recordActivation(returned);
+          } catch (error) {
+            // Another tab moved setup on. The page sends it again on fresh state.
+            if ((error as { code?: string } | null)?.code === "web2_revision_changed") return api.state();
             throw error;
           }
         },
@@ -1802,7 +1945,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
     if (page?.page === "publishing-gap") return "publishing";
-    if (page?.page === "approve" && (page.kind === "register" || page.kind === "install")) return "approval";
+    if (page?.page === "live" && view()?.postingWallet) return "posting-wallet";
+    // Another tab can give these approvals. Approval 3 is prepared anew by its press.
+    if (page?.page === "approve" && page.kind !== "publish") return "approval";
     if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
     return page?.page === "wait" && (page.kind === "registration-closed" || page.kind === "registration-outdated")
       ? "registration" : undefined;
@@ -1816,7 +1961,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     let latest = 0;
     let reading = false;
     const read = async () => {
-      if (busy()) return;
+      if (busy() || sessionOver()) return;
       const turn = ++latest;
       reading = true;
       try {
@@ -1834,7 +1979,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     };
     const timer = window.setInterval(() => {
       if (!reading) void read();
-    }, PUBLISHING_DELIVERY_POLL_MS);
+    }, waiting === "posting-wallet" ? POSTING_WALLET_POLL_MS : PUBLISHING_DELIVERY_POLL_MS);
     // A read from before the computer slept may never answer, so do not wait for it.
     const onVisible = () => {
       if (document.visibilityState === "visible") void read();
@@ -1955,8 +2100,21 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           return later(OBSERVE_MS);
         }
         if (rereadSince.has(key)) return later(OBSERVE_MS);
-        if (then) setFailure({ kind: "stopped", message: then.unsettled, detail: then.unsettled, retry: then.retry, recovery });
-        return;
+        if (then) {
+          setFailure({ kind: "stopped", message: then.unsettled, detail: then.unsettled, retry: then.retry, recovery });
+          return;
+        }
+        // The page still needs this step: ask again a few times, then offer
+        // Try again. While the server works, state is polled instead.
+        if (view()?.busy) return;
+        const times = repeated.get(key) ?? 0;
+        if (times >= OBSERVE_TEMPORARY_LIMIT) {
+          const message = "This step didn’t finish.";
+          setFailure({ kind: "stopped", message, detail: message });
+          return;
+        }
+        repeated.set(key, times + 1);
+        return later(OBSERVE_MS);
       }
       // A bounded observation stops setup once its budget has passed.
       if (then.budget !== undefined) {
@@ -2003,6 +2161,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     rereadSince.clear();
     observedSince.clear();
     conflicted.clear();
+    repeated.clear();
     reread.clear();
   }
   function tryAgain() {
@@ -2010,6 +2169,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const stopped = currentFailure?.kind === "stopped" ? currentFailure : undefined;
     resetAttempts();
     setFailure(null);
+    // What stopped setup can have been an approval that was sent.
+    setActivationLooked(false);
     if (stopped?.recovery?.action === "install") {
       void perform(retrySavedInstall, { recovery: installRecovery });
       return;
@@ -2169,7 +2330,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "addresses"}>
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
-                  handshakeName={handshake() === null ? null : handshake()?.hostname}
+                  handshakeName={handshake()?.hostname}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go("add-domain")}
                   onContinue={() => void leaveAddresses()}
@@ -2196,6 +2357,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   checkFailed={dnsCheckFailed()}
                   onBack={() => go("add-domain")}
                   onCheck={() => void checkDomain()}
+                  onContinue={pointsAway() ? () => go("addresses") : undefined}
                   records={records()}
                 />
               </Match>
@@ -2299,6 +2461,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       busy={busy()}
                       error={error()}
                       onApprove={approve}
+                      onBack={view()?.walletChangeAvailable ? () => void backFromRegister() : undefined}
                       onUseAnother={useAnother()}
                       rows={approvalRows("register")}
                       total={total()}
@@ -2352,6 +2515,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     <Show when={speech()}>
                       <SpeechRow connected={speechKey.accepted()} onReplace={speechKey.replace} />
                     </Show>
+                    <Show when={view()?.postingWallet}>{(wallet) => <PostingWalletRow wallet={wallet()} />}</Show>
                     <Show when={telegram()}>
                       {(tg) => (
                         <TelegramRow

@@ -43,12 +43,23 @@ export function hasDanceExpiredOutcome(
 }
 export type DanceCaptureReset =
   | { commandId: string; captureId: string }
-  | { captureId: string; keepUnrelated: true };
+  | {
+      captureId: string;
+      keepUnrelated: true;
+      /** The server was asked about this dance, so a request for it that was
+       * never answered need not be sent again. */
+      settled?: true;
+    };
 export interface DanceJournal {
   reserve(entry: DanceJournalEntry): Promise<DanceJournalEntry>;
   active(scope: DanceJournalScope): Promise<DanceJournalEntry | null>;
   latest(scope: DanceJournalScope): Promise<DanceJournalEntry | null>;
   acknowledge(scope: DanceJournalScope, commandId?: string): Promise<void>;
+  /** This command holds nothing any more. It stays in the history. `again`:
+   * no answer came. A choice of who may see a dance is then sent again. */
+  putAside?(scope: DanceJournalScope, commandId: string, again?: true): Promise<void>;
+  /** Put aside and still to be sent again, oldest first. */
+  aside?(scope: DanceJournalScope): Promise<DanceJournalEntry[]>;
   accept(entry: DanceJournalEntry, receiptJson: string): Promise<void>;
   definiteCaptureReset(
     scope: DanceJournalScope,
@@ -70,6 +81,8 @@ export interface DanceJournalState {
   accepted: Record<string, DanceJournalEntry>;
   latest?: DanceJournalEntry;
   history?: Record<string, DanceJournalEntry>;
+  /** Ids in the history that are to be sent again. */
+  again?: string[];
 }
 const key = (s: DanceJournalScope) =>
   JSON.stringify([s.communityId, s.accountId]);
@@ -223,6 +236,19 @@ export function danceJournalOperations(
         if (commandId === undefined || v.latest?.commandId === commandId)
           v.latest = undefined;
       }),
+    putAside: (s, commandId, again) =>
+      transact(s, true, (v) => {
+        const active = v.active?.commandId === commandId ? v.active : undefined;
+        if (!again) v.again = v.again?.filter((id) => id !== commandId);
+        if (!active) return;
+        (v.history ??= {})[commandId] = active;
+        if (again && /^reviews\/[^/]+\/visibility$/.test(active.path))
+          v.again = [...(v.again ?? []), commandId];
+        v.active = null;
+      }),
+    aside: (s) =>
+      transact(s, false, (v) =>
+        (v.again ?? []).flatMap((id) => v.history?.[id] ?? [])),
     accept: (e, receiptJson) =>
       transact(e.scope, true, (s) => {
         if (
@@ -237,6 +263,13 @@ export function danceJournalOperations(
             old.receiptJson === receiptJson
           )
             return;
+          // Put aside while its answer was still on the way.
+          const aside = s.history?.[e.commandId];
+          if (aside && !aside.outcome && sameOriginalCommand(aside, e)) {
+            s.history![e.commandId] = { ...e, receiptJson };
+            s.again = s.again?.filter((id) => id !== e.commandId);
+            return;
+          }
           throw Error("dance_journal_conflict");
         }
         s.accepted[e.subject] = { ...e, receiptJson };
@@ -245,6 +278,19 @@ export function danceJournalOperations(
       }),
     definiteCaptureReset: (s, expected) =>
       transact(s, true, (v) => {
+        if (
+          v.active &&
+          expected &&
+          "settled" in expected &&
+          expected.settled === true &&
+          [
+            "submission:" + expected.captureId,
+            "withdraw:" + expected.captureId,
+          ].includes(v.active.subject)
+        ) {
+          (v.history ??= {})[v.active.commandId] = v.active;
+          v.active = null;
+        }
         if (v.active) throw Error("dance_response_unknown");
         const old = v.accepted.capture;
         const oldId = old ? captureId(old, s) : undefined;

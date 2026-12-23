@@ -1,19 +1,22 @@
 import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import { isServer } from "@solidjs/web";
 import { createActor } from "xstate";
-import type { MediaClient } from "./client.ts";
+import { mediaReason, type MediaClient } from "./client.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import {
-  MEDIA_VERSION,
   type MediaDanceIntent,
   type PublishedMediaSong,
   type ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 import {
   MediaAttemptController,
+  mediaHeldByHost,
+  mediaMaySendAnew,
+  mediaMayStartOver,
   mediaNeedsStartOver,
   type MediaAttemptStorage,
 } from "./media-attempt.ts";
+import { UnreadableCopy } from "./community-browser-storage.ts";
 import { createMediaOwnerLifetime } from "./media-owner-lifetime.ts";
 import {
   createVideoComposerMachine,
@@ -80,6 +83,7 @@ export interface VideoFlowProps {
 
 /** The pinned statechart is the sole video flow owner. This projection binds
  * its ComposerOperations seam to actual media HTTP and browser device ports. */
+const HELD = "Your video has uploaded.";
 export function useCommunityVideoFlow(props: VideoFlowProps) {
   const owner = {
     accountId: props.accountId,
@@ -196,28 +200,6 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     },
     isCurrentOwner: lifetime.current,
   });
-  const publiclyPosted = async () => {
-    const record = controller.current,
-      ready = record?.status?.ready;
-    if (!record || !ready || record.status?.state !== "ready") return false;
-    try {
-      const page = await owner.client.feed();
-      const matches = page.items.filter((item) => item.id === ready.id);
-      const match = matches.length === 1 ? matches[0] : undefined;
-      return (
-        page.version === MEDIA_VERSION &&
-        match !== undefined &&
-        match.songKey === ready.songKey &&
-        match.songRevision === ready.songRevision &&
-        match.title === record.song.title &&
-        match.readyAt === ready.readyAt &&
-        match.durationMs === ready.rendition.durationMs &&
-        match.playbackUrl === `/api/media/${ready.id}/playback`
-      );
-    } catch {
-      return false;
-    }
-  };
   const media = new VideoComposerMedia({
     ...props.ports.device,
     prepareGuideSource: props.ports.prepareGuideSource,
@@ -278,23 +260,16 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const operations: ComposerOperations = {
     async restore(signal) {
       try {
-        await controller.restore({ reconcileHeld: false });
+        await controller.openNew();
       } catch (error) {
+        if (error instanceof UnreadableCopy)
+          return { record: null, released: false, resume: false, unreadable: true };
         if (!controller.current) throw error;
-      }
-      if (
-        controller.current?.status?.state === "ready" &&
-        !controller.current.pending &&
-        !controller.current.authenticationHold &&
-        (await publiclyPosted())
-      ) {
-        await controller.completePublished();
-        return { record: null, released: true, resume: false };
       }
       const record = controller.current;
       if (!signal.aborted && record) showFile(record.file);
       // Reconciliation retains the same identity; restoring never creates a
-      // new attempt or reports media readiness as public publication.
+      // new attempt.
       return { record, released: false, resume: false };
     },
     checkPlayback: async (selection, signal) => {
@@ -361,24 +336,21 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         }
         signal.throwIfAborted();
         await controller.submit();
-        // Media readiness alone is not publication. One existing signed-out
-        // feed read must independently echo the exact public media identity
-        // and same-origin playback href before the reference machine exits.
-        const posted = await publiclyPosted();
-        if (posted) await controller.completePublished();
-        return { posted };
+        // Paper Flows/Posts/Video: the author leaves for the community page once
+        // the host has the video. It shows there when ready.
+        return { posted: mediaHeldByHost(controller.current) };
       } finally {
         signal.removeEventListener("abort", abort);
       }
     },
+    dropUnreadable: () => controller.dropUnreadable(),
     async startOver() {
       await controller.startOver();
+      if (controller.current) throw new ShownError(HELD);
     },
     async refresh() {
       await controller.refresh();
-      const posted = await publiclyPosted();
-      if (posted) await controller.completePublished();
-      return posted;
+      return mediaHeldByHost(controller.current);
     },
     canCapture: (context) =>
       Boolean(props.accountId && props.communityId && approvedFor(context)),
@@ -395,9 +367,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       Boolean(
         !context.record?.authenticationHold &&
           (context.record?.pending ||
-            ["receiving", "queued", "processing", "ready"].includes(
-              context.record?.status?.state ?? "",
-            )),
+            context.record?.status?.state === "receiving" ||
+            mediaHeldByHost(context.record)),
       ),
     onPosted: exit,
     onExit: exit,
@@ -456,9 +427,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       !record()?.stopped &&
       (record()?.pending === "upload" || record()?.status?.state === "uploading"));
   const stopped = () => Boolean(record()?.stopped) && !busy();
+  const failed = () => record()?.status?.state === "failed";
   const completedUpload = () =>
-    ["queued", "processing", "ready"].includes(record()?.status?.state ?? "") &&
-    !record()?.pending;
+    mediaHeldByHost(record()) && !record()?.authenticationHold;
   const playLive = (element: HTMLVideoElement) => {
     const notify = lifetime.capture();
     const source = element.srcObject;
@@ -528,6 +499,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     if (!isServer) document.removeEventListener("visibilitychange", visibility);
   });
   // The original composition consumes accessors; no replacement UI statechart.
+  const unreadable = () =>
+    snapshot().matches("unreadable") || snapshot().matches("droppingUnreadable");
   return {
     mobile,
     excerptStore,
@@ -574,14 +547,18 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     takeMismatch: () => mismatchFor(model()),
     profileReady: () => Boolean(props.accountId && props.communityId),
     interactionBusy: () => busy() || finalizing(),
-    editing: () => !record(),
+    editing: () => !record() && !unreadable(),
     reservationExpired: () => record()?.status?.state === "expired",
     needsStartOver: () => mediaNeedsStartOver(record()),
     otherDestination: () => false,
+    unreadable,
+    droppingUnreadable: () => snapshot().matches("droppingUnreadable"),
+    dropUnreadable: () => send({ type: "DROP_UNREADABLE" }),
     reviewVisible: () => file() !== null && !record(),
     uploadUnconfirmed: () => Boolean(record()?.pending),
     uploading,
-    stopped,
+    canStartOver: () =>
+      !busy() && mediaMayStartOver(record()),
     // The stop is saved before the status read, so a failed read changes nothing.
     stopUpload: () => void controller.stop().catch(() => {}),
     completedUpload,
@@ -596,24 +573,24 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
             ? snapshot().matches("submitting")
               ? "Uploading video…"
               : "Couldn’t confirm it. Your video is saved here. Try again to resume the same upload."
+            : mediaMaySendAnew(record())
+              ? "Your video wasn’t posted. It’s saved here. Try again."
             : ["withdrawn", "revoked", "expired"].includes(
                   record()?.status?.state ?? "",
                 )
               ? "This isn’t here. Start over."
-              : record()?.status?.state === "failed" &&
-                  !record()?.status?.canRetry
-                ? "That video didn’t work. Choose another."
-                : record()?.rejection
-                  ? "That video didn’t work. Choose another."
-                  : completedUpload()
-                    ? // The server holds it until the permission is renewed.
-                      record()?.status?.error === "publication_permission_ended" &&
-                      record()?.status?.state !== "ready"
-                      ? "Posting is paused."
-                      : "Your video has uploaded."
-                    : busy()
-                      ? "Uploading video…"
-                      : "That didn’t work. Try again.",
+              : record()?.rejection?.endsWith("song_revision_changed") && mediaNeedsStartOver(record())
+                ? "The song changed. Start over."
+              : failed() || record()?.rejection
+                ? (mediaReason(record()?.rejection ?? record()?.status?.error) ??
+                  (mediaNeedsStartOver(record())
+                    ? "That video didn’t work. Choose another."
+                    : "That didn’t work. Try again."))
+                : completedUpload()
+                  ? HELD
+                  : busy()
+                    ? "Uploading video…"
+                    : "That didn’t work. Try again.",
     posted: exit,
     clearPreviewUrls,
     openSongSheet: () => send({ type: "OPEN_SONG" }),

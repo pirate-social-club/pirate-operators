@@ -13,6 +13,7 @@ import {
   type TelegramNativeMessage,
 } from "../packages/telegram/messages.ts";
 import { TelegramGrants } from "./telegram-grants.ts";
+import { laterToken } from "./telegram-token-change.ts";
 import type { TelegramStudySession } from "../packages/telegram/work.ts";
 import {
   telegramNoticeLocal,
@@ -24,6 +25,8 @@ import type { TelegramGrantCapture } from "../packages/telegram/transitions.ts";
 export interface TelegramOutbound {
   effectId: string;
   actor: ChatActor;
+  /** The connection it was queued under, once a new token has taken it over. */
+  queuedBy?: ChatActor;
   sequence: number;
   payload: TelegramNativeMessage;
   payloadDigest: string;
@@ -46,6 +49,17 @@ const MAX_RATE_LIMIT_TRIES = 8;
 const MAX_RETRYABLE_TRIES = 3;
 const MAX_RETRY_DELAY_MS = 3600_000;
 const SEND_LEASE_MS = 30_000;
+/** Telegram has no way to ask whether a message arrived. A reply that may be
+ * lost is sent again after these pauses: seeing it twice is better than never. */
+const UNCONFIRMED_PAUSES_MS = [5_000, 30_000, 120_000];
+const unconfirmedPause = (row: TelegramOutbound) =>
+  // A whole song is large, and slow to repeat.
+  row.payload.kind === "song" && row.tries > 1
+    ? undefined
+    : UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)];
+
+/** Members whose reply was due while the bot's token no longer worked. */
+export const LOST_REPLY = "lost-reply:";
 
 export const isTerminalOutboxRow = (row: TelegramOutbound) =>
   row.state === "sent" ||
@@ -124,7 +138,16 @@ export class TelegramOutbox {
         previous = oldKey
           ? this.grants.store.get<TelegramOutbound>(oldKey)
           : undefined;
-      const payloadDigest = digest({ payload, guard: guard ?? null, actor });
+      // The same message queued before a token change is still the same.
+      const generation =
+        previous && laterToken(actor, previous.queuedBy ?? previous.actor)
+          ? (previous.queuedBy ?? previous.actor).generation
+          : actor.generation;
+      const payloadDigest = digest({
+        payload,
+        guard: guard ?? null,
+        actor: { ...actor, generation },
+      });
       if (previous) {
         telegramCheck(
           previous.payloadDigest === payloadDigest,
@@ -255,6 +278,7 @@ export class TelegramOutbox {
           break;
         }
         this.grants.store.set(key, { ...stored, state: "cancelled" });
+        if (laterToken(scope, stored.actor)) this.noteLostReply(stored);
         this.grants.store.set(headKey, head + 1);
       }
       if (!currentActor) {
@@ -273,6 +297,40 @@ export class TelegramOutbox {
     if (!this.grants.store.get<TelegramOutbound>(nextKey)) {
       this.grants.store.delete(`outbox-ready:${actorKey(actor)}`);
     }
+  }
+  /** A song is the whole answer to /download, so its loss is said. Call before
+   * the head advances, in the same transaction. */
+  private tellSongUnsent(row: TelegramOutbound) {
+    if (row.payload.kind !== "song") return;
+    this.enqueue(row.actor, `${row.effectId}:unsent`, {
+      kind: "text",
+      text: "The song may not have arrived. Send /download to try again, or play it on the website.",
+    });
+  }
+  /** The token no longer works, so nothing can be said now. */
+  private noteLostReply(row: TelegramOutbound) {
+    if (row.payload.kind !== "pin")
+      this.grants.store.set(LOST_REPLY + actorKey(row.actor), row.actor);
+  }
+  private tellLostReply(actor: ChatActor) {
+    this.grants.store.delete(LOST_REPLY + actorKey(actor));
+    this.enqueue(actor, `lost-reply:${actor.generation}`, {
+      kind: "text",
+      text: "Send /resume to go on.",
+    });
+  }
+  /** Once the bot has a new token, tells each of these members how to go on. */
+  tellLostReplies(scope: BotScope) {
+    return this.grants.store.transaction(() =>
+      this.grants.store
+        .entries<ChatActor>(LOST_REPLY)
+        .filter(({ value }) => laterToken(scope, value))
+        .map(({ value }) => {
+          const actor = { ...value, generation: scope.generation };
+          this.tellLostReply(actor);
+          return actor;
+        }),
+    );
   }
   private cancelDependentPin(
     actor: ChatActor,
@@ -316,6 +374,21 @@ export class TelegramOutbox {
         (requireLeaseExpired && current.nextAt > now)
       )
         return;
+      // Content removed while it was being sent is not sent again.
+      const pause =
+        digest(current.payload) === digest(row.payload)
+          ? unconfirmedPause(current)
+          : undefined;
+      if (pause !== undefined) {
+        this.grants.store.set(key, {
+          ...current,
+          state: "pending",
+          failure,
+          // An expired lease has already waited.
+          nextAt: requireLeaseExpired ? now : now + pause,
+        });
+        return;
+      }
       this.grants.store.set(key, {
         ...current,
         state: "unknown",
@@ -336,6 +409,7 @@ export class TelegramOutbox {
           escalatedAt: now,
         },
       );
+      this.tellSongUnsent(row);
       const pinCancelled = this.cancelDependentPin(
         row.actor,
         row.effectId,
@@ -366,8 +440,10 @@ export class TelegramOutbox {
         this.grants.store.set(headKey, head + 1);
         continue;
       }
+      if (scope && laterToken(value.actor, scope)) break;
       if (scope && !sameScope(value.actor, scope)) {
         this.grants.store.set(key, { ...value, state: "cancelled" });
+        if (laterToken(scope, value.actor)) this.noteLostReply(value);
         this.grants.store.set(headKey, head + 1);
         continue;
       }
@@ -508,6 +584,12 @@ export class TelegramOutbox {
               failure,
               resolvedAt: now,
             });
+            if (
+              failure === "telegram_generation_inactive" ||
+              failure === "telegram_not_connected"
+            )
+              this.noteLostReply(row);
+            else this.tellSongUnsent(row);
             const pinCancelled = this.cancelDependentPin(
               row.actor,
               row.effectId,
@@ -551,6 +633,7 @@ export class TelegramOutbox {
                 escalatedAt: now,
               },
             );
+            this.noteLostReply(row);
             const pinCancelled = this.cancelDependentPin(
               row.actor,
               row.effectId,
@@ -608,6 +691,7 @@ export class TelegramOutbox {
                 failure,
                 resolvedAt: now,
               });
+              this.tellSongUnsent(row);
               const pinCancelled = this.cancelDependentPin(
                 row.actor,
                 row.effectId,
@@ -640,6 +724,7 @@ export class TelegramOutbox {
                 failure,
                 resolvedAt: now,
               });
+              this.tellSongUnsent(row);
               const pinCancelled = this.cancelDependentPin(
                 row.actor,
                 row.effectId,
@@ -680,6 +765,9 @@ export class TelegramOutbox {
       // Retention can scrub a payload while a delivery is in flight. Never
       // restore a stale captured private body when its receipt returns.
       const current = this.grants.store.get<TelegramOutbound>(key)!;
+      const lost = this.grants.store.get<ChatActor>(LOST_REPLY + actorKey(row.actor));
+      // The same token works again.
+      if (lost && sameScope(lost, row.actor)) this.tellLostReply(row.actor);
       this.grants.store.set(key, {
         ...current,
         state: "sent",

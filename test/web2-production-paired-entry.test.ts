@@ -21,6 +21,7 @@ import { communityTelegramSocket } from "../deploy/linux/community-release-path.
 import { openInstalledCommunitySpeech } from "../deploy/linux/community-speech-bootstrap.ts";
 import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
 import { fetchCommunitySpeechSocket } from "../deploy/linux/community-speech-socket.ts";
+import { journalFixture } from "./telegram-fixture.ts";
 import { fetchCommunityTelegramSocket, listenCommunityTelegram } from "../deploy/linux/community-telegram-socket.ts";
 import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import {
@@ -2358,7 +2359,12 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
     return storage;
   };
 
-  const storage404 = makeAlarmStorage();
+  const journal404 = journalFixture();
+  t.after(journal404.close);
+  const storage404 = Object.assign(makeAlarmStorage(), {
+    sql: journal404.storage.sql,
+    transactionSync: journal404.storage.transactionSync,
+  });
   const disconnectedDo = new TelegramSignupFreeStateImplementation(
     { storage: storage404 } as unknown as DurableObjectState,
     {
@@ -2371,6 +2377,12 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
   );
   await disconnectedDo.alarm();
   assert.equal(await storage404.getAlarm(), null, "confirmed 404 disconnect must stay idle with zero new alarms");
+  // While somebody waits for the bot, it looks whether it is connected again.
+  journal404.store.set("lost-reply:waiting-member", {});
+  const from404 = Date.now();
+  await disconnectedDo.alarm();
+  const armed404 = await storage404.getAlarm();
+  assert(armed404 !== null && armed404 >= from404 + 300_000 && armed404 < from404 + 330_000);
 
   const storage503 = makeAlarmStorage();
   const unavailable503Do = new TelegramSignupFreeStateImplementation(
@@ -2401,6 +2413,32 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
   await assert.rejects(unavailableThrowDo.alarm(), /socket_temporarily_closed/);
   const armedThrow = await storageThrow.getAlarm();
   assert(typeof armedThrow === "number" && armedThrow > 0, "lookup throw must re-arm durable alarm");
+
+  // A cold start needs the community's chain records. While they cannot be
+  // read, every failed alarm leaves a later one, at most a minute away.
+  const storageChain = makeAlarmStorage();
+  const chainDownDo = new TelegramSignupFreeStateImplementation(
+    { storage: storageChain } as unknown as DurableObjectState,
+    {
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify({
+        ...services.registration.deployment,
+        rpcUrl: "https://127.0.0.1:9",
+      }),
+      COMMUNITY_TELEGRAM_SERVICE: {
+        async fetch() {
+          return Response.json({ botId: "9511969501", generation: 1 });
+        },
+      },
+    } as never,
+  );
+  const pauses: number[] = [];
+  for (let i = 0; i < 8; i++) {
+    await storageChain.setAlarm(Number.MAX_SAFE_INTEGER);
+    const from = Date.now();
+    await assert.rejects(chainDownDo.alarm());
+    pauses.push(((await storageChain.getAlarm()) as number) - from);
+  }
+  assert.ok(pauses[0]! >= 1000 && pauses[7]! >= 60_000 && pauses[7]! < 120_000, pauses.join());
 
   // 2. End-to-end Miniflare DO recovery: guest /start is acknowledged (200),
   //    /v1/active returns 503 on the first two alarm ticks, then recovers to 200

@@ -60,9 +60,17 @@ export interface RewardCredit {
   token_decimals: number;
   amount_atomic: string;
   paid_atomic: string;
+  song_key?: string;
+  /** Null when the song is no longer shown, or cannot be read just now. */
+  song_title?: string | null;
+  /** The end of the drawing that was won. */
+  won_at?: number;
   claim: {
     status: "unclaimed" | "accepted" | "subject_conflict" | "expired";
-    payout_status: "awaiting_payment" | "sending" | "confirmed";
+    /** `unconfirmed`: opened in a wallet, and nobody can say yet how it ended. */
+    payout_status: "awaiting_payment" | "sending" | "unconfirmed" | "confirmed";
+    /** When a prize that is not claimed, or is on hold, lapses. */
+    claim_by?: number | null;
   };
   payment_id: string | null;
 }
@@ -81,6 +89,8 @@ export interface RewardAvailableOffers {
     cutoffAt: number;
     ticketCount: number;
     mode?: "quicknet-6343";
+    /** How likely the song is to win this draw. */
+    chance?: { numerator: string; denominator: string };
   }[];
 }
 export interface RewardWalletView {
@@ -98,6 +108,9 @@ export interface RewardWalletView {
     cutoffAt: number;
     state: RewardOffer["state"];
     qualified: boolean | null;
+    /** While `qualified` is null: whether this member sang the song in time,
+     * as far as is known. Absent where something else than singing counts. */
+    sung?: boolean;
   }[];
 }
 export interface RewardPayment {

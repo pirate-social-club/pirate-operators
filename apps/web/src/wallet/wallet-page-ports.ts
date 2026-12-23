@@ -11,6 +11,9 @@ export interface LiveRewardWalletProps {
   send?: (view: RewardWalletView) => Promise<void>;
   sendAdapter?: WalletSendAdapterV1;
   onAccountChanged?: () => void;
+  /** Asks who is signed in now. Another tab may have signed in as someone else. */
+  checkSession?: () => Promise<void>;
+  accountInDoubt?: boolean;
   /** Optional existing session presentation, accepted only for this exact MOSS address. */
   identity?: WalletIdentityPresentation;
   /** Optional explicit locale override (defaults to `?lang=ar` in the live app). */

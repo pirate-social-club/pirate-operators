@@ -17,6 +17,7 @@ import {
 import { excerptLengthMs, formatExcerptTime } from "../post-composer/song-excerpt.ts";
 import { songLengthForClip } from "./clip-duration.ts";
 import { SongReviewPreview } from "./song-review-preview.tsx";
+import { UnreadableVideo } from "../../../../../unreadable-video.tsx";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
 export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const flow = props.flow;
@@ -68,7 +69,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     uploadUnconfirmed,
     completedUpload,
     uploading,
-    stopped,
+    canStartOver,
     stopUpload,
     statusText,
     posted,
@@ -160,7 +161,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
       {/* The song choice is a screen of its own and names itself. */}
       <Show when={!(editing() && songSheetOpen())}>
         <h1 class="sr-only">
-          {reviewVisible() ? "Review" : record() || !mobile ? "Video" : "New video"}
+          {reviewVisible() ? "Review" : record() || flow.unreadable() || !mobile ? "Video" : "New video"}
         </h1>
       </Show>
       <input
@@ -403,6 +404,14 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           }
         />
       </Show>
+      <Show when={flow.unreadable()}>
+        <UnreadableVideo
+          dropping={flow.droppingUnreadable()}
+          error={error()}
+          onDrop={flow.dropUnreadable}
+          onExit={props.onExit}
+        />
+      </Show>
       <Show when={record() && !reviewVisible()}>
         <ActionFooterShell
           class="bg-background text-foreground"
@@ -444,7 +453,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                           ? "Start over"
                           : "Try again"}
                     </Button>
-                    <Show when={stopped()}>
+                    <Show when={canStartOver()}>
                       <Button
                         class="w-full"
                         variant="ghost"

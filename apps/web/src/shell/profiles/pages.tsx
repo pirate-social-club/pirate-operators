@@ -1,7 +1,7 @@
 import { fallbackUserName } from "../fallback-name.ts";
 import { fragmentNavigationHref } from "../routing.ts";
 import { songArtworkSrc } from "../song-artwork.ts";
-import { CommunityAccountSettings } from "./settings.tsx";
+import { CommunityAccountSettings, openEditorNext } from "./settings.tsx";
 export { CommunityAccountSettings } from "./settings.tsx";
 import {
   createEffect,
@@ -30,9 +30,12 @@ import {
 import {
   ProfileActivity,
   type ProfileActivityDependencies,
+  type ProfileActivityItem,
 } from "../reference/profile-activity.tsx";
 import { publicPlaybackAccess } from "../playback-access.ts";
+import { PostedVideo } from "../../media/posted-video.tsx";
 import { ProfileRequestError, type ProfileClient } from "./client.ts";
+import { newestFirst } from "./newest-first.ts";
 import type { CommunitySessionView } from "../../api-contract.ts";
 import { ProfileModeration } from "./moderation.tsx";
 import type { CommunityProfileIntegration } from "./integration.ts";
@@ -50,6 +53,8 @@ export interface CommunityAccountProps {
   signIn: () => Promise<void>;
   logout: () => Promise<void>;
   canSignIn: boolean;
+  /** The community posts videos, so a person's posts include theirs. */
+  publicVideo?: boolean;
   /** Existing authenticated session can log out while profile/config reads fail. */
   canSignOut?: boolean;
   /** Claim handle: shown on your own profile until a .pirate handle settles. */
@@ -83,48 +88,85 @@ export const publicProfileAuthor = (hash: string): string | undefined =>
 function activityDependencies(
   client: ProfileClient,
   profile: PublicProfile,
+  publicVideo: boolean,
   invalidate: () => void,
 ): ProfileActivityDependencies {
+  const { authorId } = profile;
+  const author = (from: PublicProfile) => ({
+    technicalAuthorId: authorId,
+    authorHandle: from.displayName ?? fallbackUserName(authorId),
+    authorAvatarSrc: from.avatarRef ?? undefined,
+    authorHref: publicHref(authorId),
+  });
+  type Item = ProfileActivityItem & { readonly at?: number };
+  const songs = async (cursor: string | null, signal: AbortSignal) => {
+    try {
+      const page = await client.activity(authorId, cursor, signal);
+      return {
+        nextCursor: page.nextCursor,
+        items: page.items.map((song): Item => {
+          const at = song.manifest.publishedAt && song.manifest.publishedAt * 1000;
+          return {
+            kind: "post",
+            at: at || undefined,
+            activity_id: song.manifest.postId,
+            community_id: profile.communityId,
+            href: song.postUrl,
+            post: {
+              ...author(page.profile),
+              id: song.manifest.postId,
+              kind: "song",
+              title: song.manifest.title,
+              mediaTitle: song.manifest.title,
+              mediaSrc: songArtworkSrc(song),
+              body: "",
+              publishedAt: at ? new Date(at).toISOString() : undefined,
+              readPlayback: async () => publicPlaybackAccess(song.audioUrl),
+            },
+          };
+        }),
+      };
+    } catch (error) {
+      if (
+        !signal.aborted &&
+        error instanceof ProfileRequestError &&
+        ["profile_activity_changed", "profile_cursor_expired"].includes(error.code)
+      )
+        invalidate();
+      throw error;
+    }
+  };
+  const videos = async (cursor: string | null, signal: AbortSignal) => {
+    const page = await client.videos!(authorId, cursor, signal);
+    return {
+      nextCursor: page.nextCursor,
+      items: page.items.map((video): Item => ({
+        kind: "post",
+        at: video.readyAt,
+        activity_id: video.id,
+        community_id: profile.communityId,
+        post: {
+          ...author(profile),
+          id: video.id,
+          kind: "video",
+          title: video.title,
+          body: "",
+          publishedAt: new Date(video.readyAt).toISOString(),
+          get video() {
+            return <PostedVideo item={video} />;
+          },
+          readPlayback: async () => {
+            throw new Error("Videos play in place");
+          },
+        },
+      })),
+    };
+  };
+  const read = newestFirst<Item>(songs, publicVideo && client.videos ? videos : undefined);
   return {
     loadPage: async ({ profileId, cursor, signal }) => {
-      if (profileId !== profile.authorId)
-        throw new Error("profile_authority_changed");
-      let page: Awaited<ReturnType<ProfileClient["activity"]>>;
-      try {
-        page = await client.activity(profileId, cursor, signal);
-      } catch (error) {
-        if (
-          !signal.aborted &&
-          error instanceof ProfileRequestError &&
-          ["profile_activity_changed", "profile_cursor_expired"].includes(
-            error.code,
-          )
-        )
-          invalidate();
-        throw error;
-      }
-      return {
-        next_cursor: page.nextCursor,
-        items: page.items.map((song) => ({
-          kind: "post" as const,
-          activity_id: song.manifest.postId,
-          community_id: profile.communityId,
-          href: song.postUrl,
-          post: {
-            id: song.manifest.postId,
-            kind: "song" as const,
-            title: song.manifest.title,
-            mediaTitle: song.manifest.title,
-            mediaSrc: songArtworkSrc(song),
-            body: "",
-            technicalAuthorId: song.manifest.authorId,
-            authorHandle: page.profile.displayName ?? fallbackUserName(page.profile.authorId),
-            authorAvatarSrc: page.profile.avatarRef ?? undefined,
-            authorHref: publicHref(profileId),
-            readPlayback: async () => publicPlaybackAccess(song.audioUrl),
-          },
-        })),
-      };
+      if (profileId !== authorId) throw new Error("profile_authority_changed");
+      return read(cursor, signal);
     },
   };
 }
@@ -205,7 +247,7 @@ export function CommunityProfilePage(
     const value = profile(),
       client = props.integration.client();
     return value && client
-      ? activityDependencies(client, value, () =>
+      ? activityDependencies(client, value, props.publicVideo === true, () =>
           setActivityEpoch((epoch) => epoch + 1),
         )
       : undefined;
@@ -220,6 +262,10 @@ export function CommunityProfilePage(
       state.view.kind === "ready" &&
       state.view.owner.profile.authorId === profile()?.authorId
     );
+  };
+  const canEdit = () => {
+    const current = props.integration.state().view;
+    return owns() && current.kind === "ready" && current.owner.capabilities.metadata;
   };
   const moderation = createMemo(() => {
     const session = props.session;
@@ -407,8 +453,11 @@ export function CommunityProfilePage(
                         ? undefined
                         : new URL(location.href),
                     )}
+                    onClick={() => {
+                      if (canEdit()) openEditorNext();
+                    }}
                   >
-                    Settings
+                    {canEdit() ? "Edit" : "Settings"}
                   </a>
                 </Show>
               }

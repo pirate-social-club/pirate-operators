@@ -1,7 +1,7 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
-import { Button, IconArrowLeft, Type } from "../design-system.ts";
+import { Button, IconArrowLeft, Spinner, Type } from "../design-system.ts";
 import {
   liveStatusLocale,
   liveStatusLocaleAttrs,
@@ -11,6 +11,7 @@ import {
   type LiveWatchStatusKey,
 } from "./live-watch-locale.ts";
 import type { LocaleCode } from "../locale.ts";
+import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
 
@@ -33,9 +34,19 @@ export function LiveWatchPage(props: {
   const t = (key: LiveWatchStatusKey) => liveWatchStatusMessage(locale, key);
   const openedAtMs = Date.now();
   const [broadcast, setBroadcast] = createSignal<PublicLiveBroadcastView | null>(null);
-  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired" | "preparing">("loading");
+  const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "gone" | "expired" | "preparing">("loading");
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
+  // The viewer's own connection: reads that failed in a row, and a player whose
+  // requests failed after it had shown a picture. One late read is no loss, and
+  // a live the host dropped says so itself.
+  const [failedReads, setFailedReads] = createSignal(0);
+  const [playerLost, setPlayerLost] = createSignal(false);
+  const reconnecting = () => {
+    const current = broadcast();
+    return current !== null && (failedReads() >= 2 ||
+      (playerLost() && !current.interrupted && measurements().firstPictureMs !== undefined));
+  };
   let video: HTMLVideoElement | undefined;
   let retryButton: HTMLElement | undefined;
   let hls: Hls | undefined;
@@ -53,8 +64,9 @@ export function LiveWatchPage(props: {
   let reading = false;
   let retryRequested = false;
 
-  const notePlaybackFailure = () => {
+  const notePlaybackFailure = (network = false) => {
     if (disposed) return;
+    setPlayerLost(network);
     playbackFailures += 1;
     // Keep the first automatic reattach on the next 2 s metadata poll, then
     // back off to 10 s and 30 s until a picture arrives or Try again runs.
@@ -78,6 +90,7 @@ export function LiveWatchPage(props: {
       const current = await readCurrent();
       if (disposed) return;
       retryRequested = false;
+      setFailedReads(0);
       const previousPostId = broadcast()?.postId;
       if (previousPostId && previousPostId !== current.postId) {
         playbackFailures = 0;
@@ -85,6 +98,7 @@ export function LiveWatchPage(props: {
         attachAttempt = 0;
         focusRetryOnUnavailable = false;
         viewerPaused = false;
+        setPlayerLost(false);
       }
       setBroadcast(current);
       const nextState =
@@ -103,8 +117,14 @@ export function LiveWatchPage(props: {
         focusRetryOnUnavailable = false;
       }
       setState(nextState);
-    } catch {
-      if (explicit && !disposed) setState("unavailable");
+    } catch (error) {
+      if (disposed) return;
+      // Reads go on: a live that is still being set up answers this as well.
+      if (error instanceof Error && error.message === "live_broadcast_not_found") setState("gone");
+      else {
+        setFailedReads((count) => explicit ? 2 : count + 1);
+        if (explicit) setState("unavailable");
+      }
     } finally {
       reading = false;
       if (retryRequested && !disposed) {
@@ -269,6 +289,7 @@ export function LiveWatchPage(props: {
           // Restart this player: a rebuild would fetch the same playlist but lose the
           // buffer, the position and a user pause. Both kinds of retry share one limit.
           const restartInPlace = data.details.startsWith("levelLoad");
+          setPlayerLost(true);
           clearTimeout(retryTimer);
           retryTimer = setTimeout(() => {
             if (!restartInPlace) return attach(current);
@@ -278,7 +299,7 @@ export function LiveWatchPage(props: {
           return;
         }
         publishMeasurements({ playbackError: [data.type, data.details, data.error?.message].filter(Boolean).join(":") });
-        if (data.fatal && !disposed) notePlaybackFailure();
+        if (data.fatal && !disposed) notePlaybackFailure(data.type === "networkError");
       });
       // hls.js 1.7.4 can merge a small gap behind the playhead and then
       // wait forever for that range before issuing EOS. Preserve normal gap
@@ -342,7 +363,10 @@ export function LiveWatchPage(props: {
       player.on(Hls.Events.LEVEL_UPDATED, recoverFollower);
       media.addEventListener("seeking", restoreHole, true);
       media.addEventListener("timeupdate", checkFinalRange);
-      player.on(Hls.Events.LEVEL_UPDATED, checkFinalRange);
+      player.on(Hls.Events.LEVEL_UPDATED, () => {
+        setPlayerLost(false);
+        checkFinalRange();
+      });
       player.on(Hls.Events.DESTROYING, () => {
         media.removeEventListener("waiting", noteWait);
         media.removeEventListener("playing", clearWait);
@@ -354,6 +378,7 @@ export function LiveWatchPage(props: {
       player.on(Hls.Events.FRAG_BUFFERED, (_event, { frag }) => {
         if (frag.type === "main" && typeof frag.sn === "number")
           bufferedSN = Math.max(bufferedSN, frag.sn);
+        setPlayerLost(false);
         checkFinalRange();
         if (!frameCallback) measureFrame();
       });
@@ -366,11 +391,14 @@ export function LiveWatchPage(props: {
     }
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
       const media = video;
-      const onLoadedData = () => measureFrame();
+      const onLoadedData = () => {
+        setPlayerLost(false);
+        measureFrame();
+      };
       const onNativeError = () => {
         if (disposed || video !== media) return;
         publishMeasurements({ playbackError: "nativeHlsError" });
-        notePlaybackFailure();
+        notePlaybackFailure(media.error?.code === 2); // MEDIA_ERR_NETWORK
       };
       media.addEventListener("loadeddata", onLoadedData, { once: true });
       media.addEventListener("error", onNativeError);
@@ -417,6 +445,17 @@ export function LiveWatchPage(props: {
     current.state === "live"
       ? t("preparingVideo")
       : t("preparingRecording");
+  const reconnectingMark = () => (
+    <div
+      role="status"
+      lang={statusAttrs.lang}
+      dir={statusAttrs.dir}
+      class="inline-flex items-center gap-2.5 rounded-full bg-black/60 px-3 py-1.5 text-sm font-semibold leading-5 text-white"
+    >
+      <Spinner decorative />
+      {t("reconnecting")}
+    </div>
+  );
   return (
     <main
       class="fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white"
@@ -438,11 +477,13 @@ export function LiveWatchPage(props: {
           <IconArrowLeft class="size-5" />
         </Button>
         <div class="min-w-0 flex-1">
-          <Type as="h1" class="truncate text-white" variant="body-strong">
-            {broadcast()?.title ?? "Live"}
-          </Type>
+          <Show when={state() !== "gone"}>
+            <Type as="h1" class="truncate text-white" variant="body-strong">
+              {broadcast()?.title ?? "Live"}
+            </Type>
+          </Show>
         </div>
-        <Show when={broadcast()?.state === "live"}>
+        <Show when={state() !== "gone" && !reconnecting() && broadcast()?.state === "live"}>
           <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
             <Show
               when={!broadcast()?.interrupted}
@@ -501,16 +542,28 @@ export function LiveWatchPage(props: {
                   <Type as="p" class="text-white/80" variant="caption">{t("replayEnded")}</Type>
                 </div>
               </Show>
-              <Show when={state() === "unavailable"}>
-                <div
-                  role="alert"
+              <Show when={state() === "gone"}>
+                <ErrorState
+                  page
+                  headingLevel="h1"
+                  tone="calm"
+                  title={t("postGone")}
                   lang={statusAttrs.lang}
                   dir={statusAttrs.dir}
-                  class="grid justify-items-center gap-2"
-                >
-                  <Type as="h2" class="text-white" variant="h2">{t("postUnavailable")}</Type>
-                  <Type as="p" class="text-white/80" variant="caption">{t("postLoadFailed")}</Type>
-                </div>
+                />
+              </Show>
+              <Show when={state() === "unavailable"}>
+                <Show when={!reconnecting()} fallback={reconnectingMark()}>
+                  <div
+                    role="alert"
+                    lang={statusAttrs.lang}
+                    dir={statusAttrs.dir}
+                    class="grid justify-items-center gap-2"
+                  >
+                    <Type as="h2" class="text-white" variant="h2">{t("postUnavailable")}</Type>
+                    <Type as="p" class="text-white/80" variant="caption">{t("postLoadFailed")}</Type>
+                  </div>
+                </Show>
                 <Button
                   class="border-white/30 bg-white/10 text-white hover:bg-white/20"
                   lang={statusAttrs.lang}
@@ -561,7 +614,7 @@ export function LiveWatchPage(props: {
               }}
             />
             <div class="pointer-events-none absolute inset-x-0 top-0 grid place-items-center p-8">
-              <Show when={measurements().firstPictureMs === undefined}>
+              <Show when={!reconnecting() && measurements().firstPictureMs === undefined}>
                 <div
                   role="status"
                   lang={statusAttrs.lang}
@@ -573,6 +626,9 @@ export function LiveWatchPage(props: {
                 </div>
               </Show>
             </div>
+            <Show when={reconnecting()}>
+              <div class="pointer-events-none absolute inset-0 grid place-items-center">{reconnectingMark()}</div>
+            </Show>
             <div class="absolute bottom-4 right-4 flex gap-2">
               <Button
                 class="rounded-full bg-black/60 text-white hover:bg-black/80"

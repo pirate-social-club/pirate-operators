@@ -1,8 +1,8 @@
 // Palm-scan claim sheets matching Paper Flows/Wallet/Claim:
-// - VeryClaimPrompt (2QA-0 phone / 2WW-0 desktop): compact pre-launch prompt before opening Very.
+// - VeryClaimPrompt: the human check before Very opens, in the words of Paper Parts/Verification/VerifySheet.
 //   On a computer it only stands in while the QR code loads, and offers New code when there is none to show.
-// - VeryClaimPresentation (2RP-0 waiting + 2XE-0 verifier panel): active waiting state with QR fallback and direct Very link.
-//   On a computer it is only the QR code to scan with a phone; app links stay on phones and tablets.
+// - VeryClaimPresentation: a phone waits for Very, or offers to open it again when it did not open.
+//   A computer shows the QR code to scan with a phone; app links stay on phones and tablets.
 // Preserves real testnet Very verification intents, QR code, launch URL, and cancel/check flow.
 import { Show } from "solid-js";
 import type { VerificationIntent } from "../../../../../packages/rewards/contracts.ts";
@@ -47,8 +47,8 @@ export function safeVerifierLaunchUrl(
   }
 }
 
-const PALM_SCAN_EXPLANATION =
-  "You need a palm scan before you can claim. It takes about a minute.";
+const TITLE = "Prove you’re human";
+const USE_THE_APP = "Use the Very app.";
 
 /** Takes the place of the line under the heading. */
 function ClaimNotice(props: { notice?: string; noticeLang?: string; noticeDir?: "ltr" | "rtl" }) {
@@ -67,7 +67,6 @@ function ClaimNotice(props: { notice?: string; noticeLang?: string; noticeDir?: 
 }
 
 export function VeryClaimPrompt(props: {
-  amountLabel?: string;
   notice?: string;
   noticeLang?: string;
   noticeDir?: "ltr" | "rtl";
@@ -98,11 +97,9 @@ export function VeryClaimPrompt(props: {
           />
           <ModalHeader class="gap-1.5 text-start">
             <ModalTitle>
-              {props.amountLabel
-                ? `Claim ${props.amountLabel}`
-                : "Claim your winnings"}
+              {TITLE}
             </ModalTitle>
-            <Show when={props.notice} fallback={<ModalDescription>{PALM_SCAN_EXPLANATION}</ModalDescription>}>
+            <Show when={props.notice} fallback={<ModalDescription>{USE_THE_APP}</ModalDescription>}>
               <ClaimNotice {...props} />
             </Show>
           </ModalHeader>
@@ -118,14 +115,14 @@ export function VeryClaimPrompt(props: {
                   ? "Opening Very…"
                   : props.timedOut
                     ? "New code"
-                    : "Scan palm"
+                    : "Open Very"
                 : props.busy
                   ? "Loading QR code…"
                   : "New code"}
             </Button>
             <Button
               type="button"
-              variant="secondary"
+              variant="outline"
               class="h-12 w-full"
               onClick={props.onCancel}
             >
@@ -140,8 +137,6 @@ export function VeryClaimPrompt(props: {
 
 export function VeryClaimPresentation(props: {
   intent: VerificationIntent;
-  amountLabel?: string;
-  accountLabel?: string;
   qr: string;
   notice: string;
   noticeLang?: string;
@@ -156,9 +151,12 @@ export function VeryClaimPresentation(props: {
   const isOpening = () => props.intent.state === "opening";
   const safeLaunchUrl = () =>
     isOpening() ? null : safeVerifierLaunchUrl(props.intent.launch_url);
-  const waiting = () =>
-    !isOpening() && (props.verifierOpened !== false || !safeLaunchUrl());
   const scanWithPhone = () => !!safeLaunchUrl() && !deviceRunsVerifierApp();
+  // A computer cannot see the scan begin, so it only shows the code.
+  const waiting = () =>
+    !isOpening() &&
+    !scanWithPhone() &&
+    (props.verifierOpened !== false || !safeLaunchUrl());
   return (
     <Modal
       open
@@ -183,84 +181,57 @@ export function VeryClaimPresentation(props: {
           />
           <ModalHeader class="gap-1.5 text-start">
             <ModalTitle>
-              {props.amountLabel
-                ? `Claim ${props.amountLabel}`
-                : "Claim your winnings"}
+              {TITLE}
             </ModalTitle>
             <Show when={!props.notice} fallback={<ClaimNotice {...props} />}>
               <ModalDescription>
                 <span role="status">
                   {isOpening()
                     ? "Didn’t open. Press Claim again."
-                    : scanWithPhone()
-                      ? PALM_SCAN_EXPLANATION
-                      : waiting()
-                        ? "Waiting for Very. Come back here when you’re done."
-                        : props.accountLabel
-                          ? `Open Very to scan your palm, or scan the QR code below. You’ll return to ${props.accountLabel} and this win.`
-                          : "Open Very to scan your palm, or scan the QR code below."}
+                    : waiting()
+                      ? "Waiting for Very. Come back here when you’re done."
+                      : USE_THE_APP}
                 </span>
               </ModalDescription>
             </Show>
           </ModalHeader>
-          <Show when={!isOpening() && (props.qr || safeLaunchUrl())}>
+          <Show when={scanWithPhone() && props.qr}>
             <div
               data-very-verifier-panel
-              class="flex w-full flex-col items-center gap-3 rounded-xl border border-border-soft bg-card p-4"
+              class="mx-auto w-full max-w-88 rounded-lg bg-white p-2"
             >
-              <Type
-                as="p"
-                variant="label"
-                class="self-start text-foreground"
-              >
-                {scanWithPhone()
-                  ? "Scan with your phone"
-                  : "Scan with the Very app"}
-              </Type>
-              <Show when={props.qr}>
-                <div
-                  class={cn(
-                    "rounded-lg bg-white p-2",
-                    scanWithPhone() && "w-full max-w-88",
-                  )}
-                >
-                  <img
-                    src={props.qr}
-                    width={scanWithPhone() ? "336" : "240"}
-                    height={scanWithPhone() ? "336" : "240"}
-                    alt="Scan with Very to verify this claim"
-                    class={
-                      scanWithPhone()
-                        ? "block aspect-square h-auto w-full"
-                        : "block size-60"
-                    }
-                  />
-                </div>
-              </Show>
-              <Show when={scanWithPhone() ? null : safeLaunchUrl()}>
-                {(href) => {
-                  const native = () => isNativeVerifierScheme(href());
-                  return (
-                    <a
-                      href={href()}
-                      target={native() ? undefined : "_blank"}
-                      rel={native() ? undefined : "noopener noreferrer"}
-                      onClick={() => {
-                        if (!native()) props.onOpenVerifier?.();
-                      }}
-                      class={cn(
-                        buttonVariants(),
-                        "inline-flex h-11 w-full items-center justify-center",
-                      )}
-                    >
-                      Open Very
-                    </a>
-                  );
-                }}
-              </Show>
+              <img
+                src={props.qr}
+                width="336"
+                height="336"
+                alt="Scan with Very to verify this claim"
+                class="block aspect-square h-auto w-full"
+              />
             </div>
           </Show>
           <div class="flex w-full flex-col gap-2">
+            <Show when={isOpening() || waiting() || scanWithPhone() ? null : safeLaunchUrl()}>
+              {(href) => {
+                const native = () => isNativeVerifierScheme(href());
+                return (
+                  <a
+                    href={href()}
+                    target={native() ? undefined : "_blank"}
+                    rel={native() ? undefined : "noopener noreferrer"}
+                    onClick={() => {
+                      // The page notices by itself when the app opened over it.
+                      if (!native()) props.onOpenVerifier?.();
+                    }}
+                    class={cn(
+                      buttonVariants(),
+                      "inline-flex h-12 w-full items-center justify-center",
+                    )}
+                  >
+                    Open Very
+                  </a>
+                );
+              }}
+            </Show>
             <Show when={!isOpening() && props.retrying}>
               <Button
                 type="button"
@@ -273,7 +244,7 @@ export function VeryClaimPresentation(props: {
             </Show>
             <Button
               type="button"
-              variant="secondary"
+              variant="outline"
               class="h-12 w-full"
               onClick={props.onCancel}
             >

@@ -1,3 +1,4 @@
+import { MAXIMUM_POST_GAS_PRICE } from "../packages/community/post-limits.ts";
 import { publishingAttachment } from "../deploy/linux/web2-publishing-attachment.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import { requireAuthorizedOwner, requireOwnerIdentity } from "../packages/community/owner-authorization.ts";
@@ -19,6 +20,7 @@ import {
   reserveOwnerBudget,
   validateOwnerGrant,
   type OwnerBudgetGrant,
+  OWNER_POST_FEE_WEI,
 } from "../packages/release/owner-grant.ts";
 import { requireOwnerGrantScope } from "../packages/release/owner-release.ts";
 import { firstSong } from "./first-song-profile.ts";
@@ -123,8 +125,8 @@ export function publicPostsProfile(deployment: CommunityDeploymentProfile = firs
 }
 const postingLimits = {
   maximumGas: "1000000",
-  maximumGasPrice: "30000000",
-  maximumTotalFee: "30000000000000",
+  maximumGasPrice: MAXIMUM_POST_GAS_PRICE.toString(),
+  maximumTotalFee: String(OWNER_POST_FEE_WEI),
 };
 /**
  * Owner-only unregistered publication. Selected by the configuration's

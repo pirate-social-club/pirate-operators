@@ -32,6 +32,8 @@ export interface WalletPageProps {
   readonly canSignIn: boolean;
   readonly busy: boolean;
   readonly onSignIn: () => void;
+  readonly checkSession?: () => Promise<void>;
+  readonly accountInDoubt?: boolean;
 }
 
 /** Holds the page still while its answer, or its code, is on the way. */
@@ -66,10 +68,13 @@ export function WalletPage(props: WalletPageProps) {
         ? true
         : null,
   );
+  // A new session starts the wallet over: nothing of the old account stays.
+  const csrf = createMemo(() => props.session?.csrf ?? null);
   return (
     <Show when={props.ready} fallback={<Loading />}>
       <Show
-        when={props.session}
+        when={csrf()}
+        keyed
         fallback={
           <Notice>
             <SignedOut
@@ -92,21 +97,23 @@ export function WalletPage(props: WalletPageProps) {
             >
               <Show
                 when={rewards()}
-                fallback={<LazyMemberWallet address={session().mossAddress} />}
+                fallback={<LazyMemberWallet address={props.session?.mossAddress ?? ""} checkSession={props.checkSession} accountInDoubt={props.accountInDoubt} />}
               >
                 <Show
                   when={operator()}
                   fallback={
                     <div class="px-4 py-6 md:py-8">
                       <LazyRewardWallet
-                        csrf={session().csrf}
+                        csrf={session}
                         onExit={() => location.assign("/")}
+                        checkSession={props.checkSession}
+                        accountInDoubt={props.accountInDoubt}
                       />
                     </div>
                   }
                 >
                   <LazyRewardOperator
-                    csrf={session().csrf}
+                    csrf={session}
                     onExit={() => location.assign("/wallet")}
                   />
                 </Show>

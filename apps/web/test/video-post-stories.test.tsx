@@ -3,11 +3,14 @@
 // a story that no longer reaches its screen fails here.
 import { render } from "@solidjs/web";
 import { flush } from "solid-js";
+import { userEvent } from "storybook/test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mediaClient } from "../src/media/client.ts";
 import { CommunityPostComposer } from "../src/media/community-post-composer.tsx";
+import type { MediaAttempt } from "../src/media/media-attempt.ts";
 import type { VideoComposerPorts } from "../src/media/video-flow.ts";
 import meta, * as stories from "../src/media/video-post.stories.tsx";
+import { storyGuide } from "./media-reference/story-doubles.ts";
 
 const disposers: (() => void)[] = [];
 const HEADINGS: Record<string, string> = {
@@ -19,7 +22,14 @@ const HEADINGS: Record<string, string> = {
   ChooseFileComputer: "Video",
   Uploading: "Video",
   UploadStopped: "Video",
-  UploadedPostingPaused: "Video",
+  NoRoom: "Video",
+  NoRoomTriedAgain: "Video",
+  UploadedThenLeaves: "Video",
+  NextAfterUpload: "Song",
+  SongTakesNoVideos: "Video",
+  UploadRanOut: "Video",
+  LastVideoUnreadable: "Song",
+  FailedWithReason: "Video",
 };
 
 beforeEach(() => {
@@ -157,3 +167,277 @@ test("the song is read and decoded once, however often its start changes", async
   expect(decodes).toBe(1);
   expect(readBytes).toHaveBeenCalledTimes(1);
 }, 20_000);
+
+/** Two tabs of one browser: they share the saved copy and its lock, and a host
+ * that tells their videos apart by request. */
+function twoTabs() {
+  const community = { id: "0x" + "2".repeat(64), name: "Harbor Collective" };
+  const song = { postId: "0x" + "3".repeat(64), title: "Midnight Waves" };
+  const timing = { sample_rate_hz: 48_000, policy_revision: 1, min_clip_duration_samples: 3 * 48_000, max_clip_duration_samples: 15 * 48_000 } as const;
+  const unused = async (): Promise<never> => { throw new Error("Not used on a computer."); };
+  let saved: MediaAttempt | null = null;
+  let lock: Promise<unknown> = Promise.resolve();
+  const storage: VideoComposerPorts["storage"] = {
+    exclusive: (work) => {
+      const next = lock.then(work);
+      lock = next.catch(() => {});
+      return next;
+    },
+    load: async () => saved,
+    save: async (record) => { saved = record; },
+    remove: async () => { saved = null; },
+  };
+  const host = { online: true, slow: false, reserved: [] as string[], received: [] as string[], withdrawn: [] as string[] };
+  const states = new Map<string, string>();
+  const transport: typeof fetch = async (input, init) => {
+    const path = String(input);
+    if (path.includes("/capability"))
+      return Response.json({ version: "pirate.community-media/1", publicPosting: { allowed: true, reason: "fixture" }, privateReview: { allowed: false, reason: "fixture" } });
+    let id = path.split(/[/?]/)[3]!;
+    if (path.endsWith("/retry")) states.set(id, "queued");
+    else if (init?.method === "POST") {
+      const { requestId } = JSON.parse(String(init.body)) as { requestId: string };
+      id = `media-${requestId}`;
+      if (!states.has(id)) host.reserved.push(id);
+      states.set(id, states.get(id) ?? "uploading");
+    } else if (!host.online) throw new TypeError("offline");
+    else if (init?.method === "DELETE") {
+      // It keeps a video that it has whole (test/community-media-owned.test.ts).
+      if (path.endsWith("?unless=held") && states.get(id) === "queued")
+        return Response.json({ error: "media_already_held" }, { status: 409 });
+      host.withdrawn.push(id);
+      states.set(id, "withdrawn");
+    } else if (init?.method === "PUT") {
+      if (host.slow)
+        await new Promise((_resolve, reject) =>
+          init.signal?.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError"))),
+        );
+      host.received.push((init.body as File).name);
+      states.set(id, "queued");
+    }
+    const failed = states.get(id) === "failed";
+    return Response.json({ id, state: states.get(id), purpose: "public-feed", canRetry: failed, ...(failed ? { error: "media_render_timeout" } : {}), expiresAt: 4_102_444_800_000 });
+  };
+  /** The host fails what it was working on. */
+  const fail = () => { for (const id of states.keys()) states.set(id, "failed"); };
+  const mount = () => {
+    const left = vi.fn();
+    const root = document.createElement("div");
+    document.body.append(root);
+    disposers.push(render(() => (
+      <CommunityPostComposer
+        open
+        onOpenChange={left}
+        community={community}
+        accountId="22222222-2222-4222-8222-222222222222"
+        client={mediaClient(() => "test", transport)}
+        video={{
+          storage,
+          songPicker: async () => ({ nextCursor: null, songs: [] }),
+          songReader: async () => ({ ...song, audioUrl: "blob:song", readBytes: async () => new Blob() }),
+          songPreflight: async (request) => ({
+            state: "ready",
+            song_post_id: song.postId,
+            audio_revision: 1,
+            canonical_duration_samples: 214 * 48_000,
+            interval_policy: timing,
+            interval: request.body.interval ? { accepted: true } : null,
+          }),
+          prepareGuideSource: unused,
+          resolveSong: async () => ({
+            version: "pirate.video-song-resolution/1",
+            sourcePostId: song.postId,
+            audioRevision: 1,
+            song: { communityId: community.id, songKey: "midnight-waves", songRevision: 1, audioSha256: "a".repeat(64), durationSamples: 214 * 48_000, title: song.title },
+          }),
+          device: {
+            createGuideAudio: () => storyGuide(),
+            openPreview: unused,
+            startCapture: unused as never,
+            inspectFile: async (file) => file,
+            measureDuration: async () => 12_000,
+          },
+        }}
+        initialMode="video"
+        initialVideo={{ song: { postId: song.postId, communityId: community.id } }}
+      />
+    ), root));
+    const press = async (name: string) => {
+      const found = await vi.waitFor(() => {
+        const button = [...root.querySelectorAll("button")].find((each) => each.textContent?.trim() === name);
+        expect(button, name).toBeDefined();
+        expect(button!.disabled, name).toBe(false);
+        return button!;
+      }, { timeout: 5_000 });
+      await userEvent.click(found);
+    };
+    return { root, left, press };
+  };
+  const open = async (fileName: string) => {
+    const { root, left, press } = mount();
+    await press("Next");
+    await vi.waitFor(() => expect(root.textContent).toContain("Choose a video"), { timeout: 5_000 });
+    await userEvent.upload(root.querySelector<HTMLInputElement>('input[type="file"]')!, new File([fileName], fileName, { type: "video/mp4" }));
+    return { root, left, press, post: () => press("Post") };
+  };
+  return { host, fail, mount, open, saved: () => saved?.file.name };
+}
+
+test("a video chosen in one tab is the one sent after another tab has posted", async () => {
+  const { host, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  const second = await open("second.mp4");
+  await second.post();
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["second.mp4"]);
+
+  await first.post();
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["second.mp4", "first.mp4"]);
+  expect(host.reserved).toHaveLength(2);
+  expect(saved()).toBe("first.mp4");
+}, 30_000);
+
+test("another tab's unfinished video stays, and the one chosen here waits on its review page", async () => {
+  const { host, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  const second = await open("second.mp4");
+  host.online = false;
+  await second.post();
+  await vi.waitFor(() => expect(second.root.textContent).toContain("Couldn’t confirm it."), { timeout: 5_000 });
+
+  await first.post();
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Your last video isn’t finished."), { timeout: 5_000 });
+  expect(first.root.textContent).not.toContain("Your video has uploaded.");
+  expect(saved()).toBe("second.mp4");
+  expect(host.reserved).toHaveLength(1);
+  // Longer than the page waits before it looks at an upload again.
+  await new Promise((resolve) => setTimeout(resolve, 3_500));
+  expect(first.left).not.toHaveBeenCalled();
+
+  host.online = true;
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 10_000 });
+  await first.post();
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["second.mp4", "first.mp4"]);
+}, 40_000);
+
+test("Start over in one tab leaves a newer video of another tab posted and saved", async () => {
+  const { host, mount, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  host.slow = true;
+  await first.post();
+  await first.press("Stop");
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  host.slow = false;
+  // Another tab finishes that one, and then posts the next.
+  const second = mount();
+  await second.press("Try again");
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  const third = await open("third.mp4");
+  await third.post();
+  await vi.waitFor(() => expect(third.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["first.mp4", "third.mp4"]);
+
+  await first.press("Start over");
+  await vi.waitFor(() =>
+    expect(first.root.querySelector("[data-song-choice-screen]")?.getAttribute("aria-hidden")).toBeNull(),
+    { timeout: 5_000 },
+  );
+  expect(first.root.textContent).not.toContain("Couldn’t start over");
+  expect(host.withdrawn).toEqual([]);
+  expect(saved()).toBe("third.mp4");
+}, 40_000);
+
+test("Start over in one tab leaves the same video posted when another tab has finished it", async () => {
+  const { host, mount, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  host.slow = true;
+  await first.post();
+  await first.press("Stop");
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  host.slow = false;
+  const second = mount();
+  await second.press("Try again");
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.reserved).toHaveLength(1);
+
+  await first.press("Start over");
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Your video has uploaded."), { timeout: 5_000 });
+  expect(host.withdrawn).toEqual([]);
+  expect(saved()).toBe("first.mp4");
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 10_000 });
+}, 40_000);
+
+test("a video that another tab finished and let go is posted here too, not sent a second time", async () => {
+  const { host, mount, open } = twoTabs();
+  const first = await open("first.mp4");
+  host.slow = true;
+  await first.post();
+  await first.press("Stop");
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  host.slow = false;
+  const second = mount();
+  await second.press("Try again");
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  // New video opens at the song and lets that copy go.
+  const third = mount();
+  await third.press("Next");
+
+  await first.press("Try again");
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.reserved).toHaveLength(1);
+  expect(host.received).toEqual(["first.mp4"]);
+}, 40_000);
+
+test("Start over withdraws the stopped video this tab shows", async () => {
+  const { host, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  host.slow = true;
+  await first.post();
+  await first.press("Stop");
+  await first.press("Start over");
+  await vi.waitFor(() => expect(saved()).toBeUndefined(), { timeout: 5_000 });
+  expect(host.withdrawn).toEqual(host.reserved);
+}, 30_000);
+
+test("a video the host has failed since keeps its only copy, and can be retried before the one chosen here", async () => {
+  const { host, fail, mount, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  const second = await open("second.mp4");
+  await second.post();
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  fail();
+
+  await first.post();
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Your last video isn’t finished."), { timeout: 5_000 });
+  expect(saved()).toBe("second.mp4");
+  expect(host.reserved).toHaveLength(1);
+
+  // What the line says to do.
+  const third = mount();
+  await third.press("Try again");
+  await vi.waitFor(() => expect(third.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  await first.post();
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["second.mp4", "first.mp4"]);
+}, 40_000);
+
+test("while the host cannot be asked, the last video's copy stays, also when New video is opened", async () => {
+  const { host, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  await first.post();
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+
+  host.online = false;
+  const next = await open("next.mp4");
+  await next.post();
+  await vi.waitFor(() => expect(next.root.textContent).toContain("Your last video isn’t finished."), { timeout: 5_000 });
+  expect(saved()).toBe("first.mp4");
+  expect(host.reserved).toHaveLength(1);
+
+  host.online = true;
+  await next.post();
+  await vi.waitFor(() => expect(next.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["first.mp4", "next.mp4"]);
+}, 40_000);

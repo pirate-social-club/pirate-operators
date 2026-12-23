@@ -152,6 +152,7 @@ export function createWizardServer(
         await integrations.authorizeWeb2!(req, "read");
         await integrations.web2.refreshPublishingDelivery?.();
         await integrations.web2.refreshRegistrationService?.();
+        await integrations.web2.refreshPostingWallet?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -337,7 +338,7 @@ export function createWizardServer(
               (error.code === STATE_WRITER_CODE
                 ? stateWriterMessage(error.details)
                 : web2Corrections[error.code]) ??
-              "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
+              "This step didn’t finish. Try again.",
           });
         }
       }
@@ -352,7 +353,7 @@ export function createWizardServer(
           error:
             web2Corrections[assertionCode] ??
             namespaceCorrections[assertionCode] ??
-            "This Web2 step did not complete. Retain the original request and reconcile before retrying.",
+            "This step didn’t finish. Try again.",
         });
       else if(error && typeof error==="object" && "code" in error && typeof error.code==="string" && namespaceCorrections[error.code])
         json(409,{code:error.code,error:namespaceCorrections[error.code]});
@@ -361,7 +362,7 @@ export function createWizardServer(
       else
         json(502, {
           error:
-            "This step did not complete. Check the runner configuration and service access. Some credentials may already be saved; retry safely. Provider errors are withheld to protect secrets.",
+            "This step didn’t finish. Try again. If this message returns, ask the administrator.",
         });
     }
   });
@@ -398,14 +399,16 @@ const web2Corrections: Record<string,string> = {
   backend_home_changed:"The service on this server is running with a different HOME than its signed settings require. Stop it with the host runbook's stop procedure and correct HOME for the service. After it is started again, reconcile before retrying.",
   web2_approval_expired:"This approval expired.",
   owner_grant_outside_window:"Publishing limits expired. Update the host publishing grant to continue.",
-  web2_activation_transaction_pending:"The activation transaction is submitted and waiting to be indexed on chain. Wait and reconcile before retrying.",
-  web2_activation_safe_block_pending:"The network is still confirming the activation transaction. Wait and reconcile before retrying.",
-  web2_activation_transaction_reverted:"The activation transaction reverted on chain. Inspect the transaction before retrying.",
-  web2_activation_directory_unavailable:"The directory state could not be verified on chain. Wait and reconcile before retrying.",
-  web2_activation_configuration_mismatch:"The on-chain revision 2 configuration did not match the prepared activation record. Inspect the community state before retrying.",
-  web2_activation_safe_block_reorganized:"The chain changed during activation verification. Reconcile before retrying.",
-  web2_activation_onchain_effect_incomplete:"The on-chain activation did not complete every expected contract update. Inspect the community state before retrying.",
-  web2_activation_contracts_not_deployed:"The expected community activity contracts were not found at the checked block.",
+  web2_activation_transaction_pending:"The network is still confirming the approval. Wait, then try again.",
+  web2_activation_safe_block_pending:"The network is still confirming the approval. Wait, then try again.",
+  web2_activation_approval_failed:"The network refused the approval. Nothing changed. Approve again.",
+  web2_activation_transaction_reverted:"The network refused the approval after setup had recorded it. Stop and ask the administrator.",
+  web2_activation_directory_unavailable:"Couldn’t read your community on the network. Try again in a minute.",
+  web2_server_clock_behind:"This server’s clock is behind. Set it, then try again.",
+  web2_activation_configuration_mismatch:"Your community on the network has other settings than you approved. Stop and ask the administrator.",
+  web2_activation_safe_block_reorganized:"The network changed while this step was checked. Try again.",
+  web2_activation_onchain_effect_incomplete:"The network recorded only part of the approval. Stop and ask the administrator.",
+  web2_activation_contracts_not_deployed:"The Study, Karaoke and Dance contracts aren’t on the network. Stop and ask the administrator.",
   web2_activation_learning_community_mismatch:"This server’s Learning contract belongs to a different community. Ask the reviewer to check the launch contracts.",
   web2_activation_dance_community_mismatch:"This server’s Dance contract belongs to a different community. Ask the reviewer to check the launch contracts.",
   web2_activation_dance_learning_mismatch:"This server’s Dance contract uses a different Learning contract. Ask the reviewer to check the launch contracts.",
@@ -413,42 +416,42 @@ const web2Corrections: Record<string,string> = {
   hosted_directory_code_changed:"The community directory on the network doesn’t match this release. Ask the reviewer before continuing.",
   hosted_chain_reorganized:"The network changed while this step was checked. Try again once. If this message returns, stop and ask the reviewer.",
   install_chain_reorganized:"The network replaced a block that this installation was checked against. Try again once. If this message returns, stop and ask the reviewer.",
-  web2_binding_policy_expired:"This host binding policy has expired. Refresh host provisioning before continuing.",
-  publisher_custody_binding_unavailable:"The preprovisioned server publisher custody binding is unavailable. No new enrollment or gas allocation is authorized.",
-  web2_publishing_authority_unavailable:"Authenticated Pirate grant selection and admission are unavailable. Retain this enrollment; publishing and installation are unavailable.",
-  web2_host_admission_buffer_insufficient:"Not enough host admission time remains to complete publishing activation. Nothing was attached and no restart was started.",
-  web2_publishing_attached_admission_insufficient:"Publishing grant attached and retained, but too little host admission time remained to complete service activation. Check installation status before reconciling.",
-  web2_publishing_capabilities_inactive:"Publishing grant attached and retained, but /api/capabilities did not report upload and publication active. Reconcile before retrying.",
-  web2_publishing_capabilities_invalid:"Publishing grant attached and retained, but /api/capabilities returned an invalid response. Reconcile before retrying.",
-  web2_publishing_activation_state_ambiguous:"Container state changed during publishing activation. No second restart was issued; inspect the host before reconciling.",
-  web2_post_receipt_draft_changed:"The registration draft no longer matches the retained original installation. Reconcile the original record instead of replacing it.",
-  web2_original_installation_changed:"The retained installation plan or custody binding changed. Reconcile the original host records before retrying.",
-  web2_publishing_registration_required:"A confirmed on-chain community registration and retained original installation are required before activating.",
-  web2_private_practice_template_unavailable:"This installation policy does not carry a signed private-practice activation template.",
-  web2_private_practice_activation_changed:"The retained private-practice activation record differs from the confirmed on-chain activation. Inspect the host before retrying.",
-  web2_private_practice_activation_plan_missing:"The retained original installation plan is missing for private-practice activation. Reconcile installation status before retrying.",
-  web2_private_practice_activation_digest_invalid:"The private-practice activation request digest did not match the retained activation record. Reconcile before retrying.",
+  web2_binding_policy_expired:"This server’s setup permission expired. Ask the administrator to renew it.",
+  publisher_custody_binding_unavailable:"The server’s publishing key isn’t available. Ask the administrator.",
+  web2_publishing_authority_unavailable:"Publishing isn’t available on this server yet. Ask the administrator.",
+  web2_host_admission_buffer_insufficient:"This server’s setup permission ends too soon to turn on publishing. Ask the administrator to renew it.",
+  web2_publishing_attached_admission_insufficient:"Publishing is approved, but this server’s setup permission ends too soon. Ask the administrator to renew it.",
+  web2_publishing_capabilities_inactive:"Publishing is approved, but your community hasn’t turned it on yet. Wait a minute, then try again.",
+  web2_publishing_capabilities_invalid:"Publishing is approved, but your community gave no clear answer. Wait a minute, then try again.",
+  web2_publishing_activation_state_ambiguous:"Your community restarted while publishing was turned on. Stop and ask the administrator.",
+  web2_post_receipt_draft_changed:"The saved registration no longer matches this setup. Stop and ask the administrator.",
+  web2_original_installation_changed:"The saved installation changed on the server. Stop and ask the administrator.",
+  web2_publishing_registration_required:"Register and install your community first.",
+  web2_private_practice_template_unavailable:"Study, Karaoke and Dance aren’t set up on this server. Ask the administrator.",
+  web2_private_practice_activation_changed:"The saved approval differs from the one on the network. Stop and ask the administrator.",
+  web2_private_practice_activation_plan_missing:"The saved installation plan is missing. Stop and ask the administrator.",
+  web2_private_practice_activation_digest_invalid:"The saved approval doesn’t match this step. Stop and ask the administrator.",
   web2_installation_start_timeout:"The community did not answer before the startup wait expired. Your approval is saved; wait for it to finish or try again.",
-  original_install_transaction_unavailable:"The original registration transaction could not be read from the chain. Retry once the RPC node has the confirmed transaction.",
-  original_web2_runtime_unavailable:"The original Web2 installation runtime is unavailable on this host. Reconcile installation status before retrying.",
-  web2_managed_grant_admission_unavailable:"The managed service has not confirmed this exact grant admission. Reconcile the retained attachment before retrying.",
-  web2_browser_publisher_proof_refused:"The server publisher must sign through its configured custody binding. Browser publisher proofs cannot authorize a new gas allocation.",
-  web2_installation_status_required:"The host has yet to confirm the previous Install. Read installation status or retry the same reviewed installation.",
-  web2_installation_readback_unavailable:"The host could not confirm the current installation status. The last confirmed observation is retained.",
-  web2_reselection_unavailable:"Reload the current installation. Re-selection requires a settled registration and the original reviewed plan.",
-  web2_installation_retirement_required:"The host could not confirm retirement of the previous installation. Check its archive, services and active state before trying again.",
-  web2_original_authorization_changed:"This runner already retains the accepted authorization. Reload and reconcile its original bytes.",
-  web2_publishing_attachment_required:"Complete the separate owner review and reconcile managed grant admission before installation.",
-  web2_controller_address_invalid: "Enter a complete controller address with a valid checksum, or use its lowercase form. Nothing new was prepared.",
-  web2_publisher_address_invalid: "Enter a complete publisher address with a valid checksum, or use its lowercase form. Nothing new was prepared.",
-  web2_setup_unavailable: "The hosted Web2 setup adapter is not connected to this runner.",
-  web2_installation_unavailable: "The real Linux Web2 installer is unavailable. Enrollment is retained; nothing is reported installed.",
-  hosted_signing_request_changed: "The service returned different signing terms. No wallet request is authorized. Reconnect to the selected service.",
-  web2_revision_changed: "Another tab or request advanced setup. Refresh the original runner before continuing.",
+  original_install_transaction_unavailable:"Couldn’t read your registration on the network. Try again in a minute.",
+  original_web2_runtime_unavailable:"Your community isn’t running on this server. Try again. If this message returns, stop and ask the administrator.",
+  web2_managed_grant_admission_unavailable:"The publishing service hasn’t confirmed your approval yet. Try again in a minute.",
+  web2_browser_publisher_proof_refused:"Only this server’s own key can publish. Ask the administrator.",
+  web2_installation_status_required:"The server hasn’t confirmed the installation yet. Wait a minute, then try again.",
+  web2_installation_readback_unavailable:"Couldn’t read the installation on the server. Try again in a minute.",
+  web2_reselection_unavailable:"The installation can’t be changed now. Reload the page.",
+  web2_installation_retirement_required:"The previous installation is still on the server. Ask the administrator.",
+  web2_original_authorization_changed:"Your approval is already saved. Reload the page.",
+  web2_publishing_attachment_required:"Turn on publishing first.",
+  web2_controller_address_invalid: "That wallet address isn’t valid. Connect the wallet again.",
+  web2_publisher_address_invalid: "The server’s publishing address isn’t valid. Ask the administrator.",
+  web2_setup_unavailable: "Setup isn’t available on this server. Ask the administrator.",
+  web2_installation_unavailable: "This server can’t install a community. Ask the administrator.",
+  hosted_signing_request_changed: "The service changed what you approve. Nothing was signed. Stop and ask the administrator.",
+  web2_revision_changed: "Setup continued in another tab. Reload the page.",
   invalid_community_image: "The image couldn’t be saved. Choose another image or remove it and continue.",
-  web2_original_selection_changed: "This runner retains an existing community request. Reconcile that original instead of replacing it.",
-  hosted_request_refused: "The hosted service refused this step or is unavailable. Keep the original request and check enrollment status.",
-  hosted_status_unavailable: "Could not read enrollment status from the hosted service. Your registration request is still kept; try checking status again.",
+  web2_original_selection_changed: "This server already has a community in setup. Reload the page.",
+  hosted_request_refused: "The registration service refused this step or didn’t answer. Try again in a minute.",
+  hosted_status_unavailable: "The registration service didn’t answer. Try again in a minute.",
   speech_credential_unavailable: "This server can’t keep an ElevenLabs key.",
   speech_credential_key_invalid: "That doesn’t look like an ElevenLabs key. Copy it again.",
   speech_credential_generation_changed: "The key was changed in another tab. Enter it again.",
@@ -456,12 +459,12 @@ const web2Corrections: Record<string,string> = {
   web2_telegram_origin_required: "Your community must be live first.",
   web2_telegram_generation_changed: "The bot was changed in another tab. Reload and try again.",
   web2_telegram_disconnect_pending: "Finish disconnecting the current bot first.",
-  web2_telegram_state_corrupt: "The saved Telegram setup on this server could not be read.",
-  web2_registration_retry_required: "Registration was not confirmed. Check registration status, or retry the original registration.",
-  pilot_notice_required: "Read and accept the selected pilot notice before preparation.",
-  invalid_invite: "Use the complete 64-character invitation from the pilot service.",
-  hosted_invitation_refused: "The service refused this invitation before preparation. You may correct it while keeping this community selection.",
-  hosted_authorization_refused: "The service rejected the authorization before new effects. Select the named account and authorize again; the community request is retained.",
+  web2_telegram_state_corrupt: "The saved Telegram setup can’t be read. Ask the administrator.",
+  web2_registration_retry_required: "Registration isn’t confirmed yet. Try again.",
+  pilot_notice_required: "Accept the notice first.",
+  invalid_invite: "Enter the whole invitation code.",
+  hosted_invitation_refused: "That invitation didn’t work. Check it and enter it again.",
+  hosted_authorization_refused: "The registration service refused the approval. Approve again.",
   web2_safe_block_stale: "Waiting for network confirmation.",
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
   web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",

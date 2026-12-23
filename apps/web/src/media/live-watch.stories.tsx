@@ -9,11 +9,11 @@ const slug = "saturday-studio-session-abababab";
 // The viewer polls the same metadata endpoint until unmount. Intercept only
 // this fixture's request and restore fetch on story teardown.
 function replay(
-  state: "preparing" | "expired" | "unavailable" | "recover-preparing" | "interrupted",
+  state: "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
 ) {
   return () => {
     const pending = state === "preparing" || state === "recover-preparing";
-    const isInterrupted = state === "interrupted";
+    const isInterrupted = state === "interrupted" || state === "reconnecting";
     const now = Date.now();
     const endedAtMs = now - (pending ? 60_000 : 4 * 86_400_000);
     const broadcast: PublicLiveBroadcastView = isInterrupted
@@ -25,7 +25,7 @@ function replay(
           postPath: "/posts/" + slug + "/",
           title: "Saturday studio session",
           state: "live",
-          interrupted: true,
+          interrupted: state === "interrupted",
           startedAtMs: now - 10 * 60_000,
           replayUntilMs: now + 72 * 3_600_000,
           playlistPath: "live.m3u8",
@@ -76,7 +76,9 @@ function replay(
     window.fetch = async (input, init) => {
       if (input !== "/api/public/live/" + postId) return original(input, init);
       attempts += 1;
-      if (state === "unavailable") return Response.json({ error: "not_found" }, { status: 404 });
+      if (state === "unavailable") return Response.json({ error: "service_unavailable" }, { status: 503 });
+      if (state === "reconnecting" && attempts > 1) throw new TypeError("Failed to fetch");
+      if (state === "gone") return Response.json({ error: "live_broadcast_not_found" }, { status: 404 });
       if (state === "recover-preparing" && attempts === 1) {
         return Response.json({ error: "service_unavailable" }, { status: 503 });
       }
@@ -137,6 +139,19 @@ export const Unavailable: Story = {
   },
 };
 
+/** A deleted song's link opens here too: only the server knows what it was. */
+export const Gone: Story = {
+  beforeEach: replay("gone"),
+  play: async ({ args, canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "This post is gone" })).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Try again" })).toBeNull();
+    await expect(canvas.queryByText("Live")).toBeNull();
+    await userEvent.click(canvas.getByRole("button", { name: "Back" }));
+    await expect(args.onBack).toHaveBeenCalledOnce();
+  },
+};
+
 export const UnavailableRecovery: Story = {
   beforeEach: replay("recover-preparing"),
   play: async ({ canvasElement }) => {
@@ -165,6 +180,16 @@ export const UnavailableArabic: Story = {
     await userEvent.click(retry);
     const restored = await canvas.findByRole("button", { name: "حاول مرة أخرى" });
     await expect(restored).toHaveFocus();
+  },
+};
+
+/** The viewer's own connection is gone: no red Live mark over an old picture. */
+export const Reconnecting: Story = {
+  beforeEach: replay("reconnecting"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("Reconnecting", {}, { timeout: 10_000 })).toBeVisible();
+    await expect(canvas.queryByText("Live")).toBeNull();
   },
 };
 

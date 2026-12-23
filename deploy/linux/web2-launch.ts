@@ -790,6 +790,7 @@ async function launch(
         communityTelegram,
         communityDanceRenderer,
         nativeUpgradeFile,
+        graph.stateRoots.configuration!,
       ),
     );
     await syncDirectory(scratch);

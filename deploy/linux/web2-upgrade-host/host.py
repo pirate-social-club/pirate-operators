@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 from base import (
-    DOCKER, KEPT_SOCKETS, LOCK, RUNTIME, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, plain_path, require,
+    DOCKER, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, plain_path, require,
     require_space, same, say, sha256, sync_dir, write,
 )
 from machine import Machine
@@ -24,6 +24,7 @@ AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner
 
 # Work that only the running version finishes, web2-live-paid-state.ts and web2-reward-payment-state.ts.
 UNFINISHED = {
+    "web2_live_capture_active": "A live is running or being prepared, and the upgrade would cut it off for good. Repeat the command when it has ended.",
     "web2_live_paid_capture_active": "A live is running or being prepared. Repeat the command when it has ended.",
     "web2_live_paid_replay_unsettled": "The replay of an ended live is not finished. The running site finishes it by itself, or gives it up when "
                                        "the replay expires. Repeat the command some minutes later.",
@@ -32,6 +33,13 @@ UNFINISHED = {
     "web2_upgrade_old_reward_payment_in_flight": "A prize payment that was opened in the wallet is not settled, and the new version cannot settle it. "
                                                  "Settle it on the running site until it is confirmed or cancelled, then repeat the command. "
                                                  "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
+}
+# The upgrade tool would refuse this too, but only after the stop.
+UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. The site keeps running. "
+WHY = {
+    "full": "It is copied beside the backups to look at it, and there is no room. Free or add space on that disk, then repeat the command.",
+    "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
+    None: "Repeat the command. If it says this again, the database may be damaged. Ask for help before you upgrade.",
 }
 
 
@@ -97,34 +105,37 @@ class Host(Machine):
 
     def check_space(self):
         """What the release's own check wants, and a little more. That check comes
-        after the stop, so a refusal there costs an outage."""
+        after the stop, so a refusal there costs an outage. Then every other disk
+        that is written: without room for the receipts, not even the old site
+        could be started again. The copy of the database to look at it goes to the
+        maintenance folder, before the others are made there."""
         f = self.facts
         try:
             size = int(self.as_service(["size", f["databaseDirectory"]]))
-            needs = [(f["maintenanceDirectory"], 2 * size), (f["databaseDirectory"], size),
-                     *((p, 0) for p in (f["stateRoot"], f["bindingDirectory"], self.done["place"]["root"], *self.docker_folders()))]
+            copies = f["databaseCopies"]  # From web2-upgrade-space.ts.
+            needs = [(f["maintenanceDirectory"], copies["maintenance"] * size), (f["databaseDirectory"], copies["database"] * size),
+                     *((p, 0) for p in (f["stateRoot"], f["bindingDirectory"], self.done["place"]["root"], *self.docker_folders(),
+                                     RECORDS, SETUP, KEYS, SYSTEM))]
         except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
                        next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
-        require_space(needs, SPACE_MARGIN)
+        require_space(needs, SPACE_MARGIN, [(RUNTIME, 0)])
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to
         approve again."""
         row = self.helper("live-work", service=self.facts["service"])
         code, until = row.get("code"), row.get("until")
-        if code == "web2_live_paid_state_unavailable":
-            # A busy database can be unreadable for a moment. The tool decides.
-            say(warning="live_work_unknown")
-            return
+        require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
+                next=UNREADABLE + WHY[row.get("why")])
         require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
-                next=UNFINISHED.get(code, "The state of the paid lives does not fit this site. Repeating does not help."))
+                next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
 
     def check_rewards(self):
-        code = self.helper("reward-payments", service=self.facts["service"]).get("code")
-        if code == "web2_upgrade_reward_payment_state_unavailable":
-            say(warning="reward_payments_unknown")  # As above, the tool decides.
-            return
+        row = self.helper("reward-payments", service=self.facts["service"])
+        code = row.get("code")
+        require(code != "web2_upgrade_reward_payment_state_unavailable", "reward_payments_unknown", code=code,
+                next=UNREADABLE + WHY[row.get("why")])
         require(code is None, "reward_payment_unfinished", code=code, next=UNFINISHED.get(code))
 
     def stage(self):
@@ -177,6 +188,7 @@ class Host(Machine):
             good = (f["installationId"] == self.id
                     and all(plain_path(f[k]) for k in ("service", "priorRoot", "bindingDirectory", "resourceDirectory", "stateRoot",
                                                        "databaseDirectory", "maintenanceDirectory", "socketDirectory", "controlDirectory"))
+                    and f["databaseCopies"].keys() == {"maintenance", "database"} and all(number(n, 1, 9) for n in f["databaseCopies"].values())
                     and number(f["generation"], 1, 2 ** 31) and f["nextGeneration"] == f["generation"] + 1
                     and number(f["priorExpiresAt"], 1, 2 ** 53) and number(f["priorAdmissionExpiresAt"], 1, 2 ** 53)
                     and re.fullmatch("0x[0-9a-fA-F]{64}", f["communityId"]) and f["names"].keys() == {"hns", "ens"}

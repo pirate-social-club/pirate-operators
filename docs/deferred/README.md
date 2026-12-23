@@ -16,6 +16,13 @@ The owner-only first-song pilot does not use creator wallets, DATA registration,
 
 HNS is optional later attachment work. It is not required for Web2 registration, discovery, gas eligibility, or the first invited pilot.
 
+## Publishing limits
+
+- [Raising signed publishing limits](raising-publishing-limits.md)
+- [When a recognition quota is used up](recognition-quota-end.md)
+
+New sites start with the largest limits. The early replacement of a signed grant is the way to raise them later, and is not finished.
+
 ## Learning publication and learner history
 
 - [Learner-held language history](learner-history.md)
@@ -45,8 +52,14 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Supplemental song alignment](song-alignment.md)
 - [Portable storage boundary](storage-provider-boundary.md)
 - [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
+- [Lives that an old page left open](live-without-heartbeats.md)
 
 These are supporting design inputs, not deployed service commitments.
+
+## Reports
+
+A list of reports inside the community comes after launch. Until then Report opens the community's own page for them, and shows only where that page is set.
+
 ## Deferred Linux delivery acceptance
 
 - [Linux community delivery acceptance](linux-community-delivery-acceptance.md)

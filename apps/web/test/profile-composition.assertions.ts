@@ -17,7 +17,7 @@ export async function assertEmptyProfile(page: Page) {
   expect(current.search).toBe("?fixture=profile&case=empty");
   const settings = page
     .locator("[data-profile-layout]")
-    .getByRole("link", { name: "Settings", exact: true });
+    .getByRole("link", { name: "Edit", exact: true });
   await expect(settings).toHaveCount(1);
   await expect(settings).toBeVisible();
   const href = await settings.getAttribute("href");

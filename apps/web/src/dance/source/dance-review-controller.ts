@@ -22,6 +22,7 @@ import {
   assertCommandTarget,
   assertRequestedReview,
   commandReviewId,
+  isVisibilityCommand,
   requireCommandPorts,
   resultReviewId,
   DanceOriginalHeldError,
@@ -63,11 +64,24 @@ export function createDanceReviewController(
     assertCurrent(options, signal);
     if (disposed) throw Error("dance_review_scope_changed");
   };
-  const peek = async (guard: () => void) => {
+  /** `own` is the review that this page is about. */
+  const peek = async (guard: () => void, own: string | undefined) => {
     if (!options.client.retained || !options.client.observe)
       throw Error("dance_source_client_port_unavailable");
     const value = await options.client.retained();
     guard();
+    if (
+      value &&
+      isVisibilityCommand(value) &&
+      commandReviewId(value) !== own &&
+      options.client.putAside
+    ) {
+      await options.client.putAside(value.commandId);
+      guard();
+      const next = await options.client.retained();
+      guard();
+      return next;
+    }
     return value;
   };
   const terminalRefusal = (entry: {
@@ -200,8 +214,9 @@ export function createDanceReviewController(
     const client = requireCommandPorts(options),
       entry = await options.journal.read(options.scope, guard);
     guard();
-    const global = await peek(guard),
-      desired = options.reviewId ?? localCaptureId ?? entry.capture?.captureId;
+    const desired =
+        options.reviewId ?? localCaptureId ?? entry.capture?.captureId,
+      global = await peek(guard, desired);
     if (!desired) throw Error("dance_original_command_missing");
     if (global && !global.receiptJson && commandReviewId(global) !== desired)
       throw new DanceOriginalHeldError(global);
@@ -384,7 +399,7 @@ export function createDanceReviewController(
     hasOutstanding: async (signal: AbortSignal) => {
       const guard = guardFor(signal);
       guard();
-      const p = await peek(guard);
+      const p = await peek(guard, options.reviewId ?? localCaptureId);
       if (
         p &&
         !p.receiptJson &&
@@ -406,7 +421,7 @@ export function createDanceReviewController(
       guard();
       assertRequestedReview(expected, options.reviewId ?? localCaptureId);
       // Original intent recovery always precedes a different/opposite action.
-      const outstanding = await peek(guard);
+      const outstanding = await peek(guard, resultReviewId(expected));
       if (outstanding && !outstanding.receiptJson) {
         if (commandReviewId(outstanding) !== resultReviewId(expected))
           throw new DanceOriginalHeldError(outstanding);

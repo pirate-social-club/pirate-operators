@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { render } from "@solidjs/web";
+import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { LiveRewardWallet } from "../src/live/rewards.tsx";
+import { useRewardWalletController } from "../src/wallet/use-reward-wallet.ts";
 import { CommunityRequestError } from "../src/live/api.ts";
 import type {
   ClaimOutcome,
@@ -76,10 +78,22 @@ function makeExpiredCredit(): RewardCredit {
   };
 }
 
+/** The sheet names the wallet that is paid, and nothing is claimed before it. */
+async function confirmClaim() {
+  const claim = await vi.waitFor(() => {
+    const sheet = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(sheet?.textContent).toContain("Pays to ");
+    return Array.from(sheet!.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Claim",
+    )!;
+  });
+  claim.click();
+}
+
 beforeEach(() => {
   window.history.replaceState(null, "", "/wallet");
   vi.spyOn(window, "open").mockReturnValue(null);
-  // These cases follow the phone flow, with its tap on Scan palm.
+  // These cases follow the phone flow, with its tap on Open Very.
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
   );
@@ -177,12 +191,13 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
       (b) => b.textContent?.trim() === "Claim",
     )!;
     claimBtn.click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     expect(claimCalls).toBe(1);
 
     const scanBtn = Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
-    ).find((b) => b.textContent?.trim() === "Scan palm")!;
+    ).find((b) => b.textContent?.trim() === "Open Very")!;
     scanBtn.click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -279,9 +294,10 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     Array.from(host1.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === "Claim")!
       .click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
-      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .find((b) => b.textContent?.trim() === "Open Very")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -305,9 +321,10 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     Array.from(host2.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === "Claim")!
       .click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
-      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .find((b) => b.textContent?.trim() === "Open Very")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -340,9 +357,10 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     Array.from(host3.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === "Claim")!
       .click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
-      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .find((b) => b.textContent?.trim() === "Open Very")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -399,6 +417,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
       (b) => b.textContent?.trim() === "Claim",
     )!;
     claimBtn.click();
+    await confirmClaim();
     await vi.waitFor(() => {
       expect(host.textContent).toContain(
         "This reward can no longer be claimed.",
@@ -456,12 +475,13 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(host.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === "Claim")!
       .click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
 
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .find((b) => b.textContent?.trim() === "Open Very")!
       .click();
 
     await vi.waitFor(() => {
@@ -536,11 +556,12 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(host.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === "Claim")!
       .click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .find((b) => b.textContent?.trim() === "Open Very")!
       .click();
     await vi.waitFor(() => {
       expect(polled).toEqual(["intent_other_wallet", "intent_own_wallet"]);
@@ -602,12 +623,13 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(host.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === "Claim")!
       .click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
 
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .find((b) => b.textContent?.trim() === "Open Very")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -633,6 +655,106 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(18_000);
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
+  });
+
+  // The scan ended after its five minutes: the server refuses the code, and the
+  // prize is still held. It must not be called gone, and a new scan must follow.
+  test("a scan that ends after its code expired keeps the prize and offers a new scan on a phone", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let intents = 0, polls = 0;
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(false)],
+      claim: async () => ({ outcome: "verification_missing", credit: makeCredit(false) }),
+      intent: async (): Promise<VerificationIntent> => ({
+        intent_id: `intent_000${++intents}`,
+        state: "pending",
+        expires_at: Date.now() + 300_000,
+        launch_url: "https://verify.example/palm",
+      }),
+      poll: async (id): Promise<VerificationIntent> => {
+        polls += 1;
+        if (id === "intent_0001")
+          throw new CommunityRequestError("That didn’t work. Try again.", 409, "reward_verification_expired");
+        return { intent_id: id, state: "pending", expires_at: Date.now() + 300_000, launch_url: "https://verify.example/palm" };
+      },
+      operator: async () => { throw Error("unused"); },
+      operation: async () => { throw Error("unused"); },
+    };
+    const host = mount(() => <LiveRewardWallet csrf="csrf-late-scan" onExit={() => {}} data={data} />);
+    await vi.advanceTimersByTimeAsync(0);
+    const press = (root: ParentNode, name: string) =>
+      Array.from(root.querySelectorAll("button")).find((b) => b.textContent?.trim() === name)!.click();
+    press(host, "Claim");
+    await confirmClaim();
+    await vi.advanceTimersByTimeAsync(0);
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    press(dialog()!, "Open Very");
+    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Code expired. Your winnings are held."));
+    expect(document.body.textContent).not.toContain("can no longer be claimed");
+    press(dialog()!, "Open Very");
+    await vi.waitFor(() => expect([intents, polls]).toEqual([2, 2]));
+    expect(dialog()?.textContent).not.toContain("expired");
+  });
+
+  // Closing Send asks for the balance again. A read that began before the send
+  // arrived is no answer to that.
+  test("a balance asked for during a refresh is read again after it", async () => {
+    const answers: ((balance: string) => void)[] = [];
+    const wallet = createRoot((dispose) => {
+      disposers.push(dispose);
+      return useRewardWalletController({
+        csrf: "csrf-again",
+        onExit: () => {},
+        data: {
+          wallet: () => new Promise((resolve) => answers.push((balanceAtomic) => resolve(makeView({ balanceAtomic })))),
+          credits: async () => [],
+        } as unknown as RewardsData,
+      });
+    });
+    void wallet.run(wallet.refresh);
+    await vi.waitFor(() => expect(wallet.busy()).toBe(true));
+    wallet.refreshAfterSend();
+    wallet.refreshAfterSend();
+    expect(answers.length).toBe(1);
+    answers[0]!("100");
+    await vi.waitFor(() => expect(answers.length).toBe(2));
+    answers[1]!("40");
+    await vi.waitFor(() => expect([wallet.busy(), wallet.view()?.balanceAtomic]).toEqual([false, "40"]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(answers.length).toBe(2);
+  });
+
+  test("a balance read after a send leaves the message of a claim on screen", async () => {
+    let reads = 0;
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
+    const wallet = createRoot((dispose) => {
+      disposers.push(dispose);
+      return useRewardWalletController({
+        csrf: "csrf-message",
+        onExit: () => {},
+        data: {
+          wallet: async () => { reads++; return makeView(); },
+          credits: async () => [makeCredit(false)],
+          claim: async () => {
+            await answered;
+            return { outcome: "subject_conflict", credit: makeCredit(false) };
+          },
+        } as unknown as RewardsData,
+      });
+    });
+    await vi.waitFor(() => expect([wallet.busy(), reads]).toEqual([false, 1]));
+    const claiming = wallet.run(() => wallet.claim("credit_0001"));
+    await vi.waitFor(() => expect(wallet.busy()).toBe(true));
+    wallet.refreshAfterSend();
+    answer();
+    await claiming;
+    const message = wallet.notice();
+    expect(message).not.toBe("");
+    // The claim reads once itself; the one after the send follows.
+    await vi.waitFor(() => expect([wallet.busy(), reads]).toEqual([false, 3]));
+    expect(wallet.notice()).toBe(message);
   });
 
   test("state === 'opening' with null launch_url from intent() or poll() stops polling with zero infinite requests and clean /wallet", async () => {
@@ -698,11 +820,12 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(host1.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === "Claim")!
       .click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .find((b) => b.textContent?.trim() === "Open Very")!
       .click();
 
     await vi.waitFor(() => {
@@ -732,11 +855,12 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     Array.from(host2.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === "Claim")!
       .click();
+    await confirmClaim();
     await vi.advanceTimersByTimeAsync(0);
     Array.from(
       document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     )
-      .find((b) => b.textContent?.trim() === "Scan palm")!
+      .find((b) => b.textContent?.trim() === "Open Very")!
       .click();
     await vi.waitFor(() => {
       expect(pollCalls).toBe(1);
@@ -805,6 +929,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
       (b) => b.textContent?.trim() === "Claim",
     )!;
     claimBtn.click();
+    await confirmClaim();
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
@@ -869,6 +994,7 @@ describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure
       (b) => b.textContent?.trim() === "Claim",
     )!;
     claimBtn.click();
+    await confirmClaim();
 
     await vi.waitFor(() => {
       expect(host.querySelector('[role="alert"]')?.textContent).toContain(

@@ -17,8 +17,17 @@
 // 5. From a review of #118: the network comes back while the phone is still
 //    locked. The reconnect handler resumes the journey as if the dancer had
 //    returned, and preparation reopens the camera behind a hidden tab.
+// 6. The dancer closes the camera without a take and opens the dance again.
+//    The panel says a recording was interrupted, though there never was one.
+// 7. The last dance of this song has its verdict. The dancer taps Try again and
+//    reads "interrupted" and "finished" before a camera is offered.
+// 8. The connection drops while the dance is reserved. The panel says a
+//    recording was interrupted, or trying again reserves a second dance.
+// 9. Flip leaves the first camera running, strands the dancer when the other
+//    camera does not open, or opens a camera after they have left.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { DanceClientError } from "../src/dance/client.ts";
 import { DanceRecorderPanel } from "../src/dance/source/dance-recorder-panel.tsx";
 import { createDanceRecorder } from "../src/dance/source/dance-recorder.ts";
 import {
@@ -26,6 +35,7 @@ import {
   mediaFixture,
   reviewFixture,
   sha,
+  simulatedCanonicalReview,
   simulatedRecordingStorage,
   simulatedSource,
 } from "./dance-source-fixtures.ts";
@@ -69,7 +79,7 @@ function freshSource() {
 }
 function mount(
   fixture: Fixture,
-  options?: { readonly openCamera?: () => Promise<MediaStream> },
+  options?: { readonly openCamera?: (facing?: "user" | "environment") => Promise<MediaStream> },
 ) {
   const recordings = simulatedRecordingStorage();
   const opened: string[] = [];
@@ -81,9 +91,9 @@ function mount(
         assertCurrent: () => {},
         release: async () => {},
       }),
-      openCamera: async () => {
+      openCamera: async (facing) => {
         opened.push("camera");
-        if (options?.openCamera) return options.openCamera();
+        if (options?.openCamera) return options.openCamera(facing);
         // SAFETY: a trackless stand-in; nothing reads frames in these tests.
         return { getTracks: () => [] } as unknown as MediaStream;
       },
@@ -203,6 +213,115 @@ test("leaving on the camera screen and returning shows the camera again", async 
   expect(button("Resume recording")).toBeUndefined();
   // One reservation, reused when returning to the camera before any take.
   expect(fixture.calls.filter((call) => call === "capture")).toHaveLength(1);
+});
+
+test("closing the camera without a take and opening the dance again shows the camera", async () => {
+  const fixture = freshSource();
+  const first = mount(fixture);
+  await vi.waitFor(() => expect(first.state()).toBe("camera"));
+  first.button("Close video capture")!.click();
+  await vi.waitFor(() => expect(fixture.calls).toContain("reset"));
+  disposers.splice(0).forEach((dispose) => dispose());
+
+  const again = mount(fixture);
+  await vi.waitFor(() => expect(again.state()).toBe("camera"));
+  expect(again.host.textContent).not.toContain("interrupted");
+  expect(again.button("Record again")).toBeUndefined();
+});
+
+test("dancing again after a verdict opens the camera at once", async () => {
+  const fixture = freshSource();
+  await fixture.seed({
+    submission: "accepted",
+    upload: { requestId: "SIMULATED_original_media", recordingSha256: sha(16), bytes: 4, mediaId: "media", put: "acknowledged", status: null },
+  });
+  fixture.setReview(simulatedCanonicalReview(fixture.c, "not_passed"));
+  const seen: string[] = [];
+  const { host, state } = mount(fixture);
+  const watch = new MutationObserver(() => seen.push(host.textContent ?? ""));
+  watch.observe(host, { childList: true, subtree: true, characterData: true });
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  watch.disconnect();
+  expect(seen.join(" ")).not.toMatch(/interrupted|finished|in time/);
+});
+
+test("a connection lost while reserving says so, and trying again sends the same request", async () => {
+  const fixture = freshSource();
+  const dispatch = fixture.client.dispatchPrepared!;
+  const sent: string[] = [];
+  fixture.client.dispatchPrepared = async (entry, signal) => {
+    sent.push(entry.commandId);
+    if (sent.length === 1) throw new DanceClientError("dance_response_unknown", true);
+    return dispatch(entry, signal);
+  };
+  const { host, button, state } = mount(fixture);
+  await vi.waitFor(() => expect(host.textContent).toContain("Connection lost"));
+  expect(host.textContent).not.toContain("interrupted");
+  button("Try again")!.click();
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  expect(new Set(sent).size).toBe(1);
+});
+
+function cameras(refuse?: "environment") {
+  const open: string[] = [], asked: string[] = [];
+  return {
+    open,
+    asked,
+    openCamera: async (facing: "user" | "environment" = "user") => {
+      asked.push(facing);
+      if (facing === refuse) throw Error("simulated_camera_busy");
+      open.push(facing);
+      // SAFETY: only stop() is used; nothing reads frames in these tests.
+      return {
+        getTracks: () => [{ stop: () => { if (open.includes(facing)) open.splice(open.indexOf(facing), 1); } }],
+      } as unknown as MediaStream;
+    },
+  };
+}
+
+test("Flip changes the camera, runs one at a time and keeps the reservation", async () => {
+  const fixture = freshSource(), phone = cameras();
+  const { button, state } = mount(fixture, phone);
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  button("Flip")!.click();
+  await vi.waitFor(() => expect(phone.open).toEqual(["environment"]));
+  await vi.waitFor(() => expect(button("Record")?.disabled).toBe(false));
+  button("Flip")!.click();
+  await vi.waitFor(() => expect(phone.open).toEqual(["user"]));
+  expect(fixture.calls.filter((call) => call === "capture")).toHaveLength(1);
+});
+
+test("a second camera that does not open gives the first one back", async () => {
+  const phone = cameras("environment");
+  const { host, button, state } = mount(freshSource(), phone);
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  button("Flip")!.click();
+  await vi.waitFor(() => expect(phone.asked).toEqual(["user", "environment", "user"]));
+  await vi.waitFor(() => expect(button("Record")?.disabled).toBe(false));
+  expect(phone.open).toEqual(["user"]);
+  expect(host.textContent).not.toContain("Couldn’t");
+});
+
+test("leaving while the camera flips leaves no camera running", async () => {
+  const phone = cameras();
+  let answer!: () => void;
+  const held = new Promise<void>((resolve) => { answer = resolve; });
+  const { button, state, leave } = mount(freshSource(), {
+    openCamera: async (facing) => {
+      if (facing === "environment") await held;
+      return phone.openCamera(facing);
+    },
+  });
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  button("Flip")!.click();
+  await leave();
+  answer();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(phone.asked).toContain("environment");
+  expect(phone.open).toEqual([]);
+  setVisibility("visible");
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  expect(phone.open).toHaveLength(1);
 });
 
 async function mountOnReview() {

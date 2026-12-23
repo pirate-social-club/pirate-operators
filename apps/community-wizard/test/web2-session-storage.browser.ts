@@ -30,7 +30,7 @@ async function checkSessionHeaderNoOverlap(page: Page, label: string) {
     const geometry = await page.evaluate(() => {
       const header = document.querySelector("header");
       const title = header?.querySelector("span");
-      const badge = document.querySelector("[data-session-remaining]");
+      const badge = document.querySelector("[data-session-badge]");
       if (!header || !title || !badge) return null;
       const h = header.getBoundingClientRect();
       const t = title.getBoundingClientRect();
@@ -204,7 +204,9 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
     const w = await openLiveWizard(page, context);
     const { f, heading } = w;
     try {
-      // First verify the widest countdown format (59m 59s) does not overlap the header on desktop or mobile.
+      // An hour is no news, so nothing shows. The widest warning (4m 59s) must not
+      // overlap the header on desktop or mobile.
+      let remaining = "3599";
       // Every state handler here stays for the whole test. Removing the last route
       // while the page still loads can stall a request and hold back "load".
       await page.route("**/api/web2/state", async (route) => {
@@ -213,16 +215,20 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
           response,
           headers: {
             ...response.headers(),
-            "x-pirate-session-remaining-seconds": "3599",
+            "x-pirate-session-remaining-seconds": remaining,
           },
         });
       });
       await w.open();
       await expect(heading("Your community is live")).toBeVisible();
-      const badge = page.locator("[data-session-remaining]");
+      const badge = page.locator("[data-session-badge]");
+      await expect(page.locator("[data-session-remaining]")).toHaveAttribute("data-session-remaining", /^35\d\d$/);
+      await expect(badge).toHaveCount(0);
+      remaining = "299";
+      await w.open();
       await expect(badge).toBeVisible();
       await expect(badge).toHaveAttribute("aria-live", "off");
-      await expect(badge).toContainText(/Session 59m 5[0-9]s/);
+      await expect(badge).toContainText(/Session 4m [0-5][0-9]s/);
       await checkSessionHeaderNoOverlap(page, "live-with-long-session-badge");
 
       // Inject a short X-Pirate-Session-Remaining-Seconds header on authenticated state responses.
@@ -284,7 +290,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
     try {
       await w.open();
       await expect(heading("Your community is live")).toBeVisible();
-      await expect(page.locator("[data-session-remaining]")).toHaveCount(0);
+      await expect(page.locator("[data-session-badge], [data-session-remaining]")).toHaveCount(0);
       // Without a saved Filebase token, Check storage stays disabled.
       const storageSection = page.locator("[data-storage-row]");
       await expect(storageSection).toContainText("Not connected");

@@ -62,6 +62,69 @@ async function operatorApi(
   };
 }
 
+// The wallet page is told who sang while a draw is undecided. Ways to fail: a
+// member who never sang is told to wait, a singer is told nothing, another
+// member's take or one outside the window counts, or the chance is not said.
+test("6343 the wallet knows who sang before the entries close, and the offer says its chance", async () => {
+  const f = await manualRewardsFixture({ mode: "quicknet-6343", ticketWallet: "", quicknet: {
+    numerator: "1", denominator: "2", prizeAtomic: "500", delayMs: 600000, sealMarginMs: 60000,
+    verifierCodeHash: rewardHash(11),
+  } });
+  try {
+    const context = { communityId: rewardHash(700) as `0x${string}`, origin: "https://community.example" };
+    const [singer, other] = f.principals;
+    for (const [i, p] of [singer, other].entries())
+      await f.db.prepare(
+        "INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) VALUES(?,?,?,?,?,?,?)",
+      ).bind(hashText(String(i).repeat(64)), context.communityId, context.origin,
+        p.accountId, "binding_" + i, "csrf_" + i, Date.now() + 1000000).run();
+    const opensAt = f.now() - 60_000, cutoffAt = f.now() + 60_000;
+    await f.store.init();
+    for (const [id, song, entries] of [
+      ["offer_open_1", 500, null], ["offer_open_2", 501, null],
+      ["offer_shut_1", 502, JSON.stringify([{ accountId: singer.accountId }])],
+    ] as const)
+      await f.db.prepare(
+        "INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state,entries_json) VALUES(?,?,?,?,?,?,?,'[]',?,'{}',?,?)",
+      ).bind(f.store.program, id, String(song), rewardHash(song), cutoffAt, opensAt, rewardHash(300),
+        rewardHash(song + 1000), entries ? "closed" : "open", entries).run();
+    const take = (wallet: string, song: number, ended: number, n: number) => f.db.prepare(
+      "INSERT INTO karaoke_state(key,value) VALUES(?,?)",
+    ).bind(`publicKaraokeResult:${wallet}:${rewardHash(1)}:${rewardHash(n)}`, JSON.stringify({
+      postId: rewardHash(1),
+      result: { body: { songHash: rewardHash(song), endedAt: ended / 1000, mode: "performance" } },
+    })).run();
+    const read = async (i: number, path: string) => {
+      const response = await rewardsCommunityApi(new Request(context.origin + path, {
+        headers: { cookie: "__Host-community_session=" + String(i).repeat(64) },
+      }), {
+        db: f.db, profile: f.store.profile, chain: f.chain, verification: f.provider,
+        sources: f.sources, now: f.now, songs: async () => [],
+      }, context, new Headers());
+      assert.equal(response!.status, 200);
+      return await response!.json() as Record<string, unknown>;
+    };
+    const drawings = async (i: number) => Object.fromEntries(
+      ((await read(i, "/api/rewards/wallet")).drawings as
+        { offerId: string; qualified: boolean | null; sung?: boolean }[])
+        .map((d) => [d.offerId, [d.qualified, d.sung]]));
+    const nobody = { offer_open_1: [null, false], offer_open_2: [null, false], offer_shut_1: [false, undefined] };
+    assert.deepEqual(await drawings(1), nobody);
+    // Too early, too late, and in time for one song.
+    await take(singer.wallet, 501, opensAt - 1000, 1);
+    await take(singer.wallet, 501, cutoffAt, 2);
+    await take(singer.wallet, 500, opensAt + 1000, 3);
+    assert.deepEqual(await drawings(0),
+      { offer_open_1: [null, true], offer_open_2: [null, false], offer_shut_1: [true, undefined] });
+    assert.deepEqual(await drawings(1), nobody);
+    const { offers } = await read(1, "/api/rewards/offers") as { offers: { chance: unknown }[] };
+    assert.equal(offers.length, 2);
+    for (const offer of offers) assert.deepEqual(offer.chance, { numerator: "1", denominator: "2" });
+  } finally {
+    await f.dispose();
+  }
+});
+
 for (const mode of ["simulated", "live-testnet"] as const) {
   test(mode + " refuses authenticated anchor operations before provider access", async () => {
     const f = await manualRewardsFixture({ mode });

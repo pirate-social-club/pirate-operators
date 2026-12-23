@@ -4,7 +4,7 @@
 // sheet "Proposed · Connect Telegram". Saving the token is the connection:
 // the server checks it with Telegram, keeps it and sets up delivery.
 import { Show, type ParentProps } from "solid-js";
-import { Button, IconTelegramLogo } from "../design-system.ts";
+import { Button, buttonVariants, cn, IconTelegramLogo } from "../design-system.ts";
 import { CommunityIdentityCard } from "./community-images.tsx";
 import { SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
@@ -159,10 +159,7 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
     <SetupShell>
       <SetupHeading
         error={error()}
-        line={{
-          before: "",
-          link: { label: props.username, href: `https://t.me/${props.username.replace(/^@/, "")}` },
-        }}
+        line={props.username}
         onBack={props.onBack}
         title="Telegram"
       />
@@ -184,6 +181,17 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
           >
             {props.pending ? "Resume Telegram setup" : "Replace"}
           </Button>
+        </Show>
+        {/* A bot that is switched off would not answer. */}
+        <Show when={!props.disconnectFailed}>
+          <a
+            class={cn(buttonVariants({ size: "lg", variant: "outline" }), "px-6")}
+            href={`https://t.me/${props.username.replace(/^@/, "")}`}
+            rel="noreferrer"
+            target="_blank"
+          >
+            Open in Telegram
+          </a>
         </Show>
         <Show when={props.disconnectFailed || cleaning()}>
           <Button

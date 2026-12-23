@@ -160,6 +160,30 @@ export const MegapotShares: Story = {
   },
 };
 
+/** Presses Claim on the row, then on the sheet that names the wallet. */
+async function claimWin(canvasElement: HTMLElement) {
+  await userEvent.click(
+    await within(canvasElement).findByRole("button", { name: "Claim" }),
+  );
+  const sheet = within(
+    await within(canvasElement.ownerDocument.body).findByRole("dialog"),
+  );
+  await expect(sheet.getByText(/^Pays to /)).toBeVisible();
+  await userEvent.click(sheet.getByRole("button", { name: "Claim" }));
+}
+
+export const ConfirmClaim: Story = {
+  args: { scenario: "claimable" },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole("button", { name: "Claim" }),
+    );
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByText(/^Pays to /),
+    ).toBeVisible();
+  },
+};
+
 export const ClaimableWinnings: Story = {
   args: { scenario: "claimable" },
   play: async ({ canvasElement }) => {
@@ -167,10 +191,10 @@ export const ClaimableWinnings: Story = {
     await expect(
       await canvas.findByRole("button", { name: "Claim" }),
     ).toBeEnabled();
-    await expect(canvas.getByText("Held for you")).toBeVisible();
+    await expect(canvas.getByText(/^Claim within 30 days/)).toBeVisible();
     await expect(canvas.getByText("Claimed")).toBeVisible();
-    await expect(canvas.getByText("Sent to your wallet")).toBeVisible();
-    await expect(canvas.getByText("Held")).toBeVisible();
+    await expect(canvas.getByText("Paid")).toBeVisible();
+    await expect(canvas.getByText("On hold")).toBeVisible();
   },
 };
 
@@ -179,19 +203,16 @@ export const VerifyToClaim: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const body = within(canvasElement.ownerDocument.body);
-    await userEvent.click(
-      await canvas.findByRole("button", { name: "Claim" }),
-    );
+    await claimWin(canvasElement);
     await expect(
-      await body.findByRole("heading", { name: "Claim 5.00 test USDm" }),
+      await body.findByRole("heading", { name: "Prove you’re human" }),
     ).toBeVisible();
     await expect(
       await body.findByAltText("Scan with Very to verify this claim"),
     ).toBeVisible();
     await expect(
-      body.getByText(/You need a palm scan before you can claim/),
+      body.getByText("Use the Very app."),
     ).toBeVisible();
-    await expect(body.queryByRole("button", { name: "Scan palm" })).toBeNull();
     await expect(
       body.getByRole("button", { name: "Cancel" }),
     ).toBeEnabled();
@@ -204,12 +225,7 @@ export const ClaimWaiting: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const body = within(canvasElement.ownerDocument.body);
-    await userEvent.click(
-      await canvas.findByRole("button", { name: "Claim" }),
-    );
-    await expect(
-      await body.findByText("Scan with your phone"),
-    ).toBeVisible();
+    await claimWin(canvasElement);
     await expect(
       await body.findByAltText("Scan with Very to verify this claim"),
     ).toBeVisible();
@@ -224,13 +240,11 @@ export const ClaimFailureRetry: Story = {
   args: { scenario: "claim-retry" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(
-      await canvas.findByRole("button", { name: "Claim" }),
-    );
+    await claimWin(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
       "Couldn’t confirm the claim. Try again.",
     );
-    await userEvent.click(canvas.getByRole("button", { name: "Claim" }));
+    await claimWin(canvasElement);
     await expect(
       await canvas.findByText("Waiting to be paid. Payments go out daily."),
     ).toBeVisible();
@@ -241,9 +255,7 @@ export const ClaimExpired: Story = {
   args: { scenario: "claim-expired" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(
-      await canvas.findByRole("button", { name: "Claim" }),
-    );
+    await claimWin(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
       "This reward can no longer be claimed.",
     );
@@ -252,24 +264,22 @@ export const ClaimExpired: Story = {
 };
 
 // A phone waits for this tap. A computer asks for the code on the Claim click.
-async function tapScanPalmOnPhone(canvasElement: HTMLElement) {
+async function tapOpenVeryOnPhone(canvasElement: HTMLElement) {
   if (!deviceRunsVerifierApp()) return;
   const body = within(canvasElement.ownerDocument.body);
-  await userEvent.click(await body.findByRole("button", { name: "Scan palm" }));
+  await userEvent.click(await body.findByRole("button", { name: "Open Very" }));
 }
 
 export const ClaimSubjectConflict: Story = {
   args: { scenario: "claim-conflict" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(
-      await canvas.findByRole("button", { name: "Claim" }),
-    );
-    await tapScanPalmOnPhone(canvasElement);
+    await claimWin(canvasElement);
+    await tapOpenVeryOnPhone(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
       "This palm is linked to another account. Your winnings are held.",
     );
-    await expect(canvas.getByText("Held")).toBeVisible();
+    await expect(canvas.getByText("On hold")).toBeVisible();
   },
 };
 
@@ -277,10 +287,8 @@ export const ClaimOpeningRecovery: Story = {
   args: { scenario: "claim-opening" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(
-      await canvas.findByRole("button", { name: "Claim" }),
-    );
-    await tapScanPalmOnPhone(canvasElement);
+    await claimWin(canvasElement);
+    await tapOpenVeryOnPhone(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent(
       "Didn’t open. Press Claim again.",
     );

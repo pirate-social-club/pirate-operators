@@ -167,7 +167,7 @@ export const Saved: Story = {
   args: { answer: "stored" },
   play: async ({ canvasElement }) => {
     const page = await pass(canvasElement);
-    await expect(await page.findByText("Saved")).toBeVisible();
+    await waitFor(() => expect(page.getAllByRole("listitem")).toHaveLength(2));
     await expect(page.queryByRole("alert")).not.toBeInTheDocument();
     await expect(page.getAllByRole("button", { name: /Review by/ })).toHaveLength(2);
   },
@@ -185,7 +185,7 @@ export const LeftWhileSaving: Story = {
     const page = await pass(canvasElement);
     await page.findByText("Saving… You can leave.");
     await userEvent.click(page.getByRole("button", { name: "Back" }));
-    await expect(await page.findByText("Saving…")).toBeVisible();
+    await expect(await page.findAllByRole("listitem")).toHaveLength(3);
   },
 };
 export const NotSaved: Story = {

@@ -1,7 +1,5 @@
 import { Show } from "solid-js";
 import {
-  Checkbox,
-  CheckboxLabel,
   FormNote,
   IconButton,
   IconImage,
@@ -14,7 +12,7 @@ import type { createProfileMedia } from "./profile-media.ts";
 type Media = ReturnType<typeof createProfileMedia>;
 
 // Member version of the community identity picker, with the profile's own
-// initial, same-origin saved images and explicit publication consent.
+// initial, same-origin saved images.
 export function ProfileMediaField(props: {
   media: Media;
   available: boolean;
@@ -202,17 +200,6 @@ export function ProfileMediaField(props: {
         <Type role="alert" class="text-destructive-text">
           {cover.error()}
         </Type>
-      </Show>
-      <Show when={props.media.selected()}>
-        <Checkbox
-          checked={props.media.consent()}
-          onChange={props.media.setConsent}
-          disabled={props.locked || props.media.busy()}
-        >
-          <CheckboxLabel>
-            I agree to make each full image public when I save my profile.
-          </CheckboxLabel>
-        </Checkbox>
       </Show>
     </section>
   );

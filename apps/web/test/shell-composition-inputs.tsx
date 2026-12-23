@@ -10,7 +10,8 @@ import type {
 import { CommunityAppShell } from "../src/live/app-shell.tsx";
 import { CommunityPages } from "../src/shell/community-pages.tsx";
 import { projectSongPosts } from "../src/shell/decentralized-adapter.ts";
-import type { ShellIntegrations } from "../src/shell/interfaces.ts";
+import type { ShellIntegrations, ShellPublicVideo } from "../src/shell/interfaces.ts";
+import { PostedVideo } from "../src/media/posted-video.tsx";
 import type { ProfileActivityDependencies } from "../src/shell/reference/profile-activity.tsx";
 import type { PostComment, SongEarnActivity } from "./song-engagement.tsx";
 import type { AppView } from "../src/shell/routing.ts";
@@ -21,8 +22,11 @@ export const shellCompositionCases = [
   "community-initial-error",
   "community-error",
   "community-song",
+  "community-videos",
   "community-long-title",
   "community-publisher",
+  "community-telegram",
+  "community-live",
   "song-detail",
   "song-detail-rewards",
   "song-detail-rewards-visitor",
@@ -65,6 +69,25 @@ const feed: CommunityFeed = {
     lyricsText: "Fixture lyric line",
   })),
 };
+
+const hoursAgo = (hours: number) => Date.now() - hours * 3_600_000;
+const timedFeed: CommunityFeed = {
+  ...feed,
+  posts: feed.posts.map((song, index) => ({
+    ...song,
+    manifest: { ...song.manifest, publishedAt: Math.floor(hoursAgo(2 + index * 24) / 1000) },
+  })),
+};
+const videos: readonly ShellPublicVideo[] = [1, 5].map((hours) => ({
+  id: `video-${hours}`,
+  title: `Fixture song ${hours === 1 ? "a" : "b"}`,
+  authorId: "published-fixture-author-id",
+  readyAt: hoursAgo(hours),
+  picture: () => (
+    <PostedVideo item={{ id: `video-${hours}`, title: `Fixture song ${hours === 1 ? "a" : "b"}`, playbackUrl: "/storybook/silence.wav" }} />
+  ),
+  menuActions: () => [],
+}));
 
 const longTitleFeed: CommunityFeed = {
   schema: "pirate.community-feed/1",
@@ -116,6 +139,7 @@ export function ShellCompositionPreview(props: {
       "community-initial-error",
       "community-error",
       "community-song",
+      "community-videos",
       "community-long-title",
       "song-detail-web2-long-title",
       "song-detail-unavailable",
@@ -140,6 +164,7 @@ export function ShellCompositionPreview(props: {
           },
         }
       : {}),
+    ...(props.scenario === "community-videos" ? { publicVideos: () => videos } : {}),
     ...(props.scenario === "library-streaks"
       ? {
           songProgress: {
@@ -162,6 +187,7 @@ export function ShellCompositionPreview(props: {
     )
       return null;
     if (props.scenario === "community-empty") return { ...feed, posts: [] };
+    if (props.scenario === "community-videos") return timedFeed;
     if (
       props.scenario === "community-long-title" ||
       props.scenario === "song-detail-web2-long-title"
@@ -214,6 +240,7 @@ export function ShellCompositionPreview(props: {
               ? undefined
               : "Songs released by this community."
           }
+          telegramBot={props.scenario === "community-telegram" ? "@harborlightsbot" : undefined}
           communityId={feed.communityId}
           feed={currentFeed()}
           session={session()}
@@ -231,7 +258,8 @@ export function ShellCompositionPreview(props: {
           }
           study={!songOnlyWeb2()}
           karaoke={!songOnlyWeb2()}
-          publisher={props.scenario === "community-publisher"}
+          publisher={props.scenario === "community-publisher" || props.scenario === "community-live"}
+          hostLive={props.scenario === "community-live" ? () => record("resume") : undefined}
           canSignIn
           rewards={props.scenario.startsWith("song-detail-rewards")}
           offers={
@@ -245,6 +273,7 @@ export function ShellCompositionPreview(props: {
                       drawingId: "1",
                       ticketCount: 0,
                       mode: "quicknet-6343",
+                      chance: { numerator: "1", denominator: "2" },
                       opensAt: Date.now() - 60_000,
                       cutoffAt: Date.now() + 86_400_000,
                     },

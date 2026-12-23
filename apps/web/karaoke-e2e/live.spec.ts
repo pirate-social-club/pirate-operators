@@ -314,7 +314,7 @@ test("a reload resumes the open take where the song is and still scores it", asy
   await expect(
     page
       .locator(".live-karaoke-overlay")
-      .getByRole("button", { name: "Start", exact: true }),
+      .getByRole("button", { name: "Resume", exact: true }),
   ).toBeVisible({ timeout: 30000 });
   // The old page is gone and no new capture has started. Retained grades alone
   // cannot prove that this fresh page's audio is accepted by the same take.
@@ -328,7 +328,7 @@ test("a reload resumes the open take where the song is and still scores it", asy
     (row) => row.ticketId === active[0].ticketId,
   )!;
   expect(cursor).toBeTruthy();
-  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
   await expect
     .poll(
       async () => {

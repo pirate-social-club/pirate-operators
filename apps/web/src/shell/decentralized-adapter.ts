@@ -3,7 +3,7 @@ import { createSignal } from "solid-js";
 import type { CommunityFeed } from "../api-contract.ts";
 import type { LibrarySong } from "./reference/your-songs-page.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
-import type { ShellIntegrations, ShellPostAuthors } from "./interfaces.ts";
+import type { ShellIntegrations, ShellPostAuthors, ShellPublicVideo } from "./interfaces.ts";
 import { publicPlaybackAccess } from "./playback-access.ts";
 import { activityUrl } from "./routing.ts";
 import { songArtworkSrc } from "./song-artwork.ts";
@@ -27,8 +27,8 @@ const sameJoin = (a: AuthorJoin, b: AuthorJoin) =>
  * ambiguous authors projection is not an authoritative public identity, and
  * no avatar or profile link is asserted without a public label. Without one
  * the author reads as "User" plus six characters from the author id. */
-function authorJoinResolver(
-  feed: CommunityFeed,
+export function authorJoinResolver(
+  feed: Pick<CommunityFeed, "communityId">,
   authors?: ShellPostAuthors,
 ): (authorId: string) => AuthorJoin {
   const rows =
@@ -46,26 +46,80 @@ function authorJoinResolver(
     };
   };
 }
-function projectLivePosts(feed: CommunityFeed): CommunityPost[] {
-  return (feed.livePosts ?? []).map((live): CommunityPost => ({
-    id: live.postId,
-    kind: "video",
-    title: live.title,
-    body: live.title,
-    live,
-    technicalAuthorId: live.authorId,
-    authorHandle: "Community live",
-    publishedAt: new Date(live.startedAtMs).toISOString(),
-    readPlayback: async () => {
-      throw new Error("Live posts open their watch page");
-    },
-  }));
+/** The authors a feed names. The lookup takes 100 at most, and refuses all of
+ * them for one id it cannot read, so the songs' come first. */
+export function feedAuthorIds(
+  feed: CommunityFeed | null | undefined,
+  videos: readonly { readonly authorId?: string }[] = [],
+): string[] {
+  const ids = new Set(feed?.posts.map((song) => song.manifest.authorId));
+  for (const { authorId } of [...(feed?.livePosts ?? []), ...videos])
+    if (ids.size < 100 && authorId && /^0x[0-9a-f]{64}$/.test(authorId)) ids.add(authorId);
+  return [...ids];
+}
+function projectLivePosts(
+  feed: CommunityFeed,
+  joinOf: (authorId: string) => AuthorJoin,
+): CommunityPost[] {
+  return (feed.livePosts ?? []).map((live): CommunityPost => {
+    // One from before hosts were recorded names nobody.
+    const host: AuthorJoin = live.authorId ? joinOf(live.authorId) : { handle: "Community live" };
+    return {
+      id: live.postId,
+      kind: "video",
+      title: live.title,
+      body: live.title,
+      live,
+      technicalAuthorId: live.authorId,
+      authorHandle: host.handle,
+      authorAvatarSrc: host.avatarSrc,
+      authorHref: host.href,
+      publishedAt: new Date(live.startedAtMs).toISOString(),
+      readPlayback: async () => {
+        throw new Error("Live posts open their watch page");
+      },
+    };
+  });
+}
+/** Broadcasts come first, except one whose replay is over. That takes its own
+ * place in time among the songs, whose order stays the server's. */
+function withLivePosts(
+  feed: CommunityFeed,
+  songs: CommunityPost[],
+  joinOf: (authorId: string) => AuthorJoin,
+): CommunityPost[] {
+  const live = projectLivePosts(feed, joinOf);
+  const over = live.filter((post) => post.live?.replay === "ended");
+  const posts = live.filter((post) => post.live?.replay !== "ended");
+  for (const song of songs) {
+    while (over[0] && song.publishedAt && over[0].publishedAt! >= song.publishedAt)
+      posts.push(over.shift()!);
+    posts.push(song);
+  }
+  return [...posts, ...over];
 }
 /** The manifest's own publish time, or none. */
 const songPublishedAt = (song: CommunityFeed["posts"][number]) =>
   song.manifest.publishedAt
     ? new Date(song.manifest.publishedAt * 1000).toISOString()
     : undefined;
+/** Puts the videos among the songs, newest first, and keeps each list's own
+ * order. A broadcast stays on top until its replay is over; a song without a
+ * time is an old one. */
+export function withVideosByTime(
+  posts: readonly CommunityPost[],
+  videos: readonly CommunityPost[],
+): CommunityPost[] {
+  const time = (post: CommunityPost) =>
+    post.live && post.live.replay !== "ended" ? Infinity : post.publishedAt ? Date.parse(post.publishedAt) : -Infinity;
+  const merged: CommunityPost[] = [];
+  let next = 0;
+  for (const post of posts) {
+    while (next < videos.length && time(videos[next]!) > time(post)) merged.push(videos[next++]!);
+    merged.push(post);
+  }
+  return [...merged, ...videos.slice(next)];
+}
 /** Preserve server ordering. No rating, time, engagement or profile is inferred. */
 export function projectSongPosts(
   feed: CommunityFeed,
@@ -89,7 +143,7 @@ export function projectSongPosts(
       readPlayback: async () => publicPlaybackAccess(song.audioUrl),
     };
   });
-  return [...projectLivePosts(feed), ...songPosts];
+  return withLivePosts(feed, songPosts, joinOf);
 }
 
 /** Instance-scoped stable projector for one mounted shell. Referential
@@ -102,28 +156,64 @@ export function projectSongPosts(
 export function createPostProjector(): (
   feed: CommunityFeed,
   authors?: ShellPostAuthors,
+  videos?: readonly ShellPublicVideo[],
 ) => CommunityPost[] {
   const projections = new WeakMap<
     object,
     { post: CommunityPost; last: AuthorJoin; setJoin: (join: AuthorJoin) => void }
   >();
-  return (feed, authors) => {
-    const joinOf = authorJoinResolver(feed, authors);
-    const songPosts = feed.posts.map((song): CommunityPost => {
-      const join = joinOf(song.manifest.authorId);
-      const cached = projections.get(song);
-      if (cached) {
-        if (!sameJoin(cached.last, join)) {
-          cached.last = join;
-          cached.setJoin(join);
-        }
-        return cached.post;
+  const keep = (
+    source: object,
+    join: AuthorJoin,
+    build: (join: () => AuthorJoin) => CommunityPost,
+  ): CommunityPost => {
+    const cached = projections.get(source);
+    if (cached) {
+      if (!sameJoin(cached.last, join)) {
+        cached.last = join;
+        cached.setJoin(join);
       }
-      const [joinValue, setJoin] = createSignal<AuthorJoin>(join, {
-        equals: sameJoin,
-        ownedWrite: true,
-      });
-      const post: CommunityPost = {
+      return cached.post;
+    }
+    const [joinValue, setJoin] = createSignal<AuthorJoin>(join, {
+      equals: sameJoin,
+      ownedWrite: true,
+    });
+    const post = build(joinValue);
+    projections.set(source, { post, last: join, setJoin });
+    return post;
+  };
+  return (feed, authors, videos = []) => {
+    const joinOf = authorJoinResolver(feed, authors);
+    const videoPosts = videos.map((video) =>
+      keep(video, video.authorId ? joinOf(video.authorId) : {}, (joinValue) => ({
+        id: video.id,
+        kind: "video",
+        title: video.title,
+        body: "",
+        technicalAuthorId: video.authorId,
+        publishedAt: new Date(video.readyAt).toISOString(),
+        get authorHandle() {
+          return joinValue().handle;
+        },
+        get authorAvatarSrc() {
+          return joinValue().avatarSrc;
+        },
+        get authorHref() {
+          return joinValue().href;
+        },
+        get video() {
+          return video.picture();
+        },
+        get menuActions() {
+          return video.menuActions();
+        },
+        readPlayback: async () => {
+          throw new Error("Videos play in place");
+        },
+      })));
+    const songPosts = feed.posts.map((song) =>
+      keep(song, joinOf(song.manifest.authorId), (joinValue) => ({
         id: song.manifest.postId,
         kind: "song",
         title: song.manifest.title,
@@ -142,11 +232,8 @@ export function createPostProjector(): (
           return joinValue().href;
         },
         readPlayback: async () => publicPlaybackAccess(song.audioUrl),
-      };
-      projections.set(song, { post, last: join, setJoin });
-      return post;
-    });
-    return [...projectLivePosts(feed), ...songPosts];
+      })));
+    return withVideosByTime(withLivePosts(feed, songPosts, joinOf), videoPosts);
   };
 }
 

@@ -13,6 +13,7 @@ import {
 } from "../packages/community/common.ts";
 import type {
   RewardChain,
+  RewardCredit,
   RewardOfferInput,
   RewardSources,
   RewardVerificationProvider,
@@ -57,6 +58,30 @@ export interface RewardsApiPorts {
    * whose stored purchase requires on-chain closure evidence (such as Dance-
    * pinned offers on a simulated Web2 installation). */
   closureConfirmedCutoffTimestamp?: () => Promise<number>;
+}
+/** The offers whose song this wallet sang in time. It reads the index of public
+ * results, and only decides what the wallet page says: who enters a draw is
+ * decided when its entries close, from the signed results. */
+async function sungSongs(db: D1Database, wallet: string, offers: readonly OfferRow[]) {
+  const prefix = `publicKaraokeResult:${wallet.toLowerCase()}:`;
+  const takes = await db
+    .prepare(
+      `SELECT DISTINCT lower(json_extract(value,'$.result.body.songHash')) AS song,
+              CAST(json_extract(value,'$.result.body.endedAt') AS INTEGER)*1000 AS ended
+       FROM karaoke_state WHERE key>=? AND key<? AND json_valid(value)
+         AND json_extract(value,'$.result.body.mode')='performance'
+         AND CAST(json_extract(value,'$.result.body.endedAt') AS INTEGER)*1000>=?`,
+    )
+    .bind(prefix, prefix + "\uffff", Math.min(...offers.map((offer) => offer.opens_at)))
+    .all<{ song: string; ended: number }>()
+    .catch(() => ({ results: [] as { song: string; ended: number }[] }));
+  return new Set(
+    offers
+      .filter((offer) => takes.results.some((take) =>
+        take.song === offer.song_key.toLowerCase() &&
+        take.ended >= offer.opens_at && take.ended < offer.cutoff_at))
+      .map((offer) => offer.offer_id),
+  );
 }
 /** Uses the pilot's host-only account cookie. No central persona or Privy authentication is accepted. */
 export async function rewardsCommunityApi(
@@ -105,6 +130,15 @@ export async function rewardsCommunityApi(
   const reply = (value: unknown) => Response.json(value, { headers });
   const get = () => insist(request.method === "GET", "method_not_allowed", 405),
     post = () => insist(request.method === "POST", "method_not_allowed", 405);
+  // A win is worth showing without its song when the songs cannot be read.
+  const titled = async (credits: RewardCredit[]): Promise<RewardCredit[]> => {
+    if (!credits.length) return credits;
+    const songs = await (ports.songs?.() ?? Promise.resolve([])).catch(() => []);
+    return credits.map((credit) => ({
+      ...credit,
+      song_title: songs.find((s) => s.songKey === credit.song_key)?.title ?? null,
+    }));
+  };
   const isOperator = principal.wallet === ports.profile.operatorWallet;
   if (path === "/api/rewards/offers") {
     get();
@@ -126,6 +160,10 @@ export async function rewardsCommunityApi(
         cutoffAt: r.cutoff_at,
         ticketCount: (JSON.parse(r.ticket_ids_json) as string[]).length,
         ...(ports.profile.mode === "quicknet-6343" ? { mode: ports.profile.mode } : {}),
+        ...(ports.profile.quicknet ? { chance: {
+          numerator: ports.profile.quicknet.numerator,
+          denominator: ports.profile.quicknet.denominator,
+        } } : {}),
       })),
     });
   }
@@ -143,6 +181,12 @@ export async function rewardsCommunityApi(
         store.program,
       )
       .all<OfferRow>();
+    const undecided = ports.profile.mode === "quicknet-6343"
+      ? drawings.results.filter((row) => row.entries_json === null)
+      : [];
+    const sung = undecided.length
+      ? await sungSongs(ports.db, principal.wallet, undecided)
+      : new Set<string>();
     const value: RewardWalletView = {
       schema: "pirate.learner-wallet/1",
       address: principal.wallet,
@@ -163,6 +207,7 @@ export async function rewardsCommunityApi(
             : (JSON.parse(row.entries_json) as { accountId: string }[]).some(
                 (e) => e.accountId === principal.accountId,
               ),
+        ...(undecided.includes(row) ? { sung: sung.has(row.offer_id) } : {}),
       })),
     };
     return reply({ ...value, accountId: principal.accountId });
@@ -180,7 +225,7 @@ export async function rewardsCommunityApi(
     return reply({
       object: "reward_credit_list",
       accountId: principal.accountId,
-      items: items.map((r) => store.creditView(r, now)),
+      items: await titled(items.map((r) => store.creditView(r, now))),
       next_cursor: rows.length > limit ? items.at(-1)!.credit_id : null,
     });
   }
@@ -189,7 +234,8 @@ export async function rewardsCommunityApi(
   );
   if (claim) {
     post();
-    return reply(await claims.claim(principal, claim[1]));
+    const result = await claims.claim(principal, claim[1]);
+    return reply({ ...result, credit: (await titled([result.credit]))[0]! });
   }
   if (path === "/api/rewards/claim-verification-intents") {
     post();

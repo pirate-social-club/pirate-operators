@@ -423,7 +423,11 @@ export function LiveOrder(props: {
       ? { ...said, detail: "You can go live now.", button: { label: "Open camera", press: openCamera } }
       : { ...said, button: done };
     // Without a session only the public status is known, and nothing looks further.
-    if (!props.payer) return { ...said, mark: now.recorded ? "done" : said.mark };
+    if (!props.payer) {
+      const button = props.signIn && { label: "Sign in", press: props.signIn };
+      return now.recorded ? { mark: "done", title: "Paid", detail: "Sign in to check the storage.", button }
+        : { ...said, button };
+    }
     const hindered = now.lost && current?.hindered();
     if (hindered) return { mark: "recoverable", title: hindered.title, detail: hindered.detail, button: again };
     if (now.unclear) return { ...said, button: again };

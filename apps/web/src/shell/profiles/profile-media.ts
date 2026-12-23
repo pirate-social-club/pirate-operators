@@ -78,31 +78,22 @@ function createSlot(slot: Slot, changed: () => void) {
 }
 
 export function createProfileMedia(onChange: () => void) {
-  const [consent, setConsent] = createSignal(false);
-  const changed = () => {
-    setConsent(false);
-    onChange();
-  };
-  const avatar = createSlot("avatar", changed);
-  const cover = createSlot("cover", changed);
+  const avatar = createSlot("avatar", onChange);
+  const cover = createSlot("cover", onChange);
   const selected = () => !!(avatar.draft() || cover.draft());
   const busy = () => avatar.busy() || cover.busy();
-  const blocked = () => busy() || (selected() && !consent());
 
   return {
     avatar,
     cover,
     selected,
     busy,
-    consent,
-    setConsent,
-    blocked,
     reset() {
       avatar.reset();
       cover.reset();
     },
     fields(profile: PublicProfile, available: boolean) {
-      if (blocked() || (selected() && !available))
+      if (busy() || (selected() && !available))
         throw new Error("profile_media_not_ready");
       const nextAvatar = avatar.draft(),
         nextCover = cover.draft();

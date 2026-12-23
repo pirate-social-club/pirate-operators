@@ -85,7 +85,10 @@ export interface DanceClient {
   retained?(): Promise<DanceJournalEntry | null>;
   observe?(reviewId: string, signal?: AbortSignal): Promise<AnyDanceReview>;
   acknowledgeRecovery(commandId?: string): Promise<void>;
-  resetDefiniteCapture(captureId?: string): Promise<void>;
+  /** Lets another dance go first. A command without an answer is sent again
+   * in the background, now and when Dance is next opened. */
+  putAside?(commandId: string): Promise<void>;
+  resetDefiniteCapture(captureId?: string, settled?: true): Promise<void>;
   dispose(): void;
 }
 export class DanceClientError extends Error {
@@ -118,6 +121,20 @@ export function isDefiniteCaptureRefusal(
     !error.unknown &&
     ((error.status === 410 && error.code === "dance_capture_expired") ||
       (error.status === 409 && error.code === "dance_offer_closed"))
+  );
+}
+/** The server answered no, for a reason that is not about who asks. Nothing of
+ * this command happened there. */
+export function isDefiniteRefusal(error: unknown): error is DanceClientError {
+  return (
+    error instanceof DanceClientError &&
+    !error.unknown &&
+    error.status !== undefined &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    ![401, 403, 408, 425, 429].includes(error.status) &&
+    error.code !== "dance_request_failed" &&
+    !/account|session/.test(error.code)
   );
 }
 export function privateAccessLost(e: unknown) {
@@ -325,6 +342,12 @@ export function createDanceClient(options: {
             ? { status: 409, code: "dance_offer_closed" }
             : { status: 410, code: "dance_capture_expired" },
         );
+      // The review page reads the review again, and no other song waits for it.
+      else if (
+        /^reviews\/[^/]+\/(visibility|withdraw)$/.test(e.path) &&
+        isDefiniteRefusal(error)
+      )
+        await journal.putAside?.(scope, e.commandId);
       throw error;
     }
     if (e.path === "captures" && captureProfile) {
@@ -358,6 +381,16 @@ export function createDanceClient(options: {
     })().finally(() => {
       recovery = null;
     }));
+  }
+  let asideSent: Promise<void> = Promise.resolve(), asideAt = -Infinity;
+  /** The same requests as before: the server takes each one once, and refuses
+   * one that a later choice has overtaken. */
+  function sendAside() {
+    asideAt = performance.now();
+    asideSent = asideSent.then(async () => {
+      for (const entry of (await journal.aside?.(scope)) ?? [])
+        await send(entry).catch(() => { /* Unanswered, it waits for the next time. */ });
+    }).catch(() => { /* Then the journal could not be read. */ });
   }
   async function mutate<T>(
     subject: string,
@@ -524,13 +557,9 @@ export function createDanceClient(options: {
         signal,
       );
       current();
+      // The server has the dance. Its review goes on without this browser, so
+      // it need not hold another dance until a verdict.
       assertDanceReview(review, captureTarget(capture), capture);
-      if (
-        review.localDenied ||
-        !review.canonical?.canonical ||
-        review.canonical.finality !== "safe"
-      )
-        throw Error("dance_original_not_safely_completed");
       await journal.definiteCaptureReset(scope, { commandId, captureId });
       current();
     },
@@ -591,6 +620,8 @@ export function createDanceClient(options: {
     recover,
     retained: async () => {
       current();
+      // A page that waits for a review reads this every two seconds.
+      if (performance.now() - asideAt > 30_000) sendAside();
       const result =
         (await journal.active(scope)) ?? (await journal.latest(scope));
       current();
@@ -602,12 +633,19 @@ export function createDanceClient(options: {
       current();
       await journal.acknowledge(scope, commandId);
     },
-    resetDefiniteCapture: async (captureId) => {
+    putAside: async (commandId) => {
+      current();
+      await journal.putAside?.(scope, commandId, true);
+      current();
+      sendAside();
+    },
+    resetDefiniteCapture: async (captureId, settled) => {
       current();
       if (captureId)
         await journal.definiteCaptureReset(scope, {
           captureId,
           keepUnrelated: true,
+          ...(settled ? { settled } : {}),
         });
       else await journal.definiteCaptureReset(scope);
       current();

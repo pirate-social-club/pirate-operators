@@ -20,11 +20,14 @@ export interface MediaClient {
     publicPosting: MediaCapability;
     privateReview: MediaCapability;
   }>;
-  reserve(intent: MediaIntent): Promise<MediaStatus>;
-  upload(id: string, file: File, signal?: AbortSignal): Promise<MediaStatus>;
-  status(id: string): Promise<MediaStatus>;
-  retry(id: string): Promise<MediaStatus>;
-  withdraw(id: string, signal?: AbortSignal): Promise<MediaStatus>;
+  // `account` is whose video it is. The host refuses when another is signed in.
+  reserve(intent: MediaIntent, account?: string): Promise<MediaStatus>;
+  upload(id: string, file: File, signal?: AbortSignal, account?: string): Promise<MediaStatus>;
+  status(id: string, account?: string): Promise<MediaStatus>;
+  retry(id: string, account?: string): Promise<MediaStatus>;
+  withdraw(id: string, signal?: AbortSignal, account?: string): Promise<MediaStatus>;
+  /** Withdraws an unfinished upload. Refused once the host has the whole video. */
+  abandon(id: string, account?: string): Promise<MediaStatus>;
   revoke?(id: string, signal?: AbortSignal): Promise<void>;
 }
 /** A parsed HTTP refusal is distinct from a lost or malformed acknowledgement. */
@@ -38,44 +41,53 @@ export class MediaHttpError extends ShownError {
     this.code = code;
   }
 }
+const messages: Record<string, string> = {
+  derivative_video_blocked:
+    "This song’s owner doesn’t allow videos to be posted to it.",
+  media_public_posting_not_permitted:
+    "Public video posting is not enabled for this account.",
+  media_processor_unavailable:
+    "Your recording is saved. Try again later.",
+  media_processing_failed:
+    "That video didn’t work. Choose another.",
+  media_source_too_short:
+    "The recording must cover the entire selected song segment.",
+  media_video_too_short:
+    "The picture is shorter than your part of the song.",
+  media_commit_outcome_unknown:
+    "Couldn’t confirm it. Check before you try again.",
+  media_private_policy_unconfigured:
+    "Not available here.",
+  media_video_invalid:
+    "Choose an MP4, MOV or WebM video with a valid picture.",
+  media_recording_mismatch:
+    "That file didn’t match. Choose it again.",
+  media_song_revision_changed:
+    "This changed. Reload to continue.",
+  media_account_inactive:
+    "Reconnect your community account before continuing.",
+  media_upload_expired:
+    "The upload expired. Start again with the same recording.",
+  media_too_large: "Choose a video smaller than 32 MiB.",
+  media_retry_unavailable:
+    "That video didn’t work. Choose another.",
+  media_capacity_full:
+    "There’s no room for another video. Remove one in Settings, or try later.",
+  media_capacity_full_unfinished:
+    "You have too many unfinished videos. Finish one, or try later.",
+  media_capacity_full_community:
+    "Too many videos are being posted here. Try later.",
+  media_capacity_full_today:
+    "You’ve posted the most videos for one day. Try tomorrow.",
+};
 export function mediaErrorText(code: string) {
-  const messages: Record<string, string> = {
-    derivative_video_blocked:
-      "This song’s owner doesn’t allow videos to be posted to it.",
-    media_public_posting_not_permitted:
-      "Public video posting is not enabled for this account.",
-    media_processor_unavailable:
-      "Your recording is saved. Try again later.",
-    media_processing_failed:
-      "That video didn’t work. Choose another.",
-    media_source_too_short:
-      "The recording must cover the entire selected song segment.",
-    media_video_too_short:
-      "The picture must cover the entire selected song segment. A longer audio track does not extend the video.",
-    media_commit_outcome_unknown:
-      "Couldn’t confirm it. Check before you try again.",
-    media_private_policy_unconfigured:
-      "Not available here.",
-    media_video_invalid:
-      "Choose an MP4, MOV or WebM video with a valid picture.",
-    media_recording_mismatch:
-      "That file didn’t match. Choose it again.",
-    media_song_revision_changed:
-      "This changed. Reload to continue.",
-    media_account_inactive:
-      "Reconnect your community account before continuing.",
-    media_upload_expired:
-      "The upload expired. Start again with the same recording.",
-    media_too_large: "Choose a video smaller than 32 MiB.",
-    media_retry_unavailable:
-      "That video didn’t work. Choose another.",
-    media_capacity_full:
-      "The community's video storage allowance is full. Withdraw an unused recording or try later.",
-  };
-  return (
-    messages[code] ??
-    "That didn’t work. Try again."
-  );
+  return messages[code] ?? "That didn’t work. Try again.";
+}
+/** Why a video was refused or failed, or nothing when the code gives no reason. */
+export function mediaReason(code?: string): string | undefined {
+  return code && !["media_processing_failed", "media_retry_unavailable"].includes(code)
+    ? messages[code]
+    : undefined;
 }
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */
 export function mediaClient(
@@ -136,11 +148,13 @@ export function mediaClient(
       );
     return body as T;
   }
+  const of = (account?: string): Record<string, string> =>
+    account ? { "x-media-account": account } : {};
   return {
     videos: (accountId, cursor, signal) =>
       call<OwnerVideoPage>(
         `/api/media${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
-        { cache: "no-store", signal, headers: { "x-media-account": accountId } },
+        { cache: "no-store", signal, headers: of(accountId) },
       ),
     feed: (cursor) =>
       call(
@@ -154,17 +168,20 @@ export function mediaClient(
       call(
         `/api/media/capability?songKey=${encodeURIComponent(songKey)}&songRevision=${songRevision}`,
       ),
-    reserve: (intent) =>
+    reserve: (intent, account) =>
       call("/api/media", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...of(account) },
         body: JSON.stringify(intent),
       }),
-    upload: (id, file, signal) =>
-      call(`/api/media/${id}/upload`, { method: "PUT", body: file, signal }),
-    status: (id) => call(`/api/media/${id}`),
-    retry: (id) => call(`/api/media/${id}/retry`, { method: "POST" }),
-    withdraw: (id, signal) => call(`/api/media/${id}`, { method: "DELETE", signal }),
+    upload: (id, file, signal, account) =>
+      call(`/api/media/${id}/upload`, { method: "PUT", body: file, signal, headers: of(account) }),
+    status: (id, account) => call(`/api/media/${id}`, { headers: of(account) }),
+    retry: (id, account) => call(`/api/media/${id}/retry`, { method: "POST", headers: of(account) }),
+    abandon: (id, account) =>
+      call(`/api/media/${id}?unless=held`, { method: "DELETE", headers: of(account) }),
+    withdraw: (id, signal, account) =>
+      call(`/api/media/${id}`, { method: "DELETE", signal, headers: of(account) }),
     revoke: async (id, signal) => {
       if (!/^[a-f0-9-]{36}$/.test(id))
         throw new MediaHttpError(400, "media_not_found");

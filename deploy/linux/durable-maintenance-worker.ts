@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { integer, QueueFailure, requireQueue } from "./durable-queue-store.ts";
+import { heldForUpgrade, type UpgradeHold } from "../../services/upgrade-hold.ts";
 
 // A fixed-interval recovery scan for the actual community scheduled handler.
 // Missed intervals coalesce; this is not a general cron/workflows replacement.
@@ -14,7 +15,7 @@ interface MaintenanceState {
   nextAt: number; tick: Tick;
   last: { id: string; scheduledAt: number; completedAt: number; attempts: number; outcome: "ok" | "failed-no-retry" } | null;
 }
-interface MaintenanceEnvironment {
+interface MaintenanceEnvironment extends UpgradeHold {
   MAINTENANCE_CONFIGURATION: string;
   // Only the private controller may set this scheduler binding after verification.
   MAINTENANCE_PREDECESSOR_CONFIGURATION?: string;
@@ -147,6 +148,7 @@ export class PersistentMaintenance extends DurableObject<MaintenanceEnvironment>
   }
   async alarm(): Promise<void> {
     await this.#ready;
+    if (await heldForUpgrade(this.env, this.ctx.storage)) return;
     const tick = await this.#claim(); if (!tick) return;
     let result = { outcome: "exception", noRetry: false };
     try {

@@ -34,6 +34,15 @@ export const WithSongs: Story = {
     await expect(first.queryByRole("group", { name: "Post actions" })).toBeNull();
   },
 };
+export const WithVideos: Story = {
+  args: { scenario: "community-videos" },
+  play: async ({ canvasElement }) => {
+    const posts = await within(canvasElement).findAllByRole("article");
+    await expect(posts.map((post) => post.getAttribute("data-community-post"))).toEqual(["video-1", "a", "video-5", "b", "c"]);
+    await expect(within(posts[0]!).getByRole("button", { name: "Play Fixture song a" })).toBeVisible();
+    await expect(within(posts[0]!).getByText(/^User [A-Z0-9]{6}$/)).toBeVisible();
+  },
+};
 export const LongTitle: Story = { args: { scenario: "community-long-title" } };
 export const Loading: Story = { args: { scenario: "community-loading" } };
 export const InitialLoadUnavailable: Story = {
@@ -45,4 +54,22 @@ export const FeedUnavailable: Story = {
 export const NoSongsYet: Story = { args: { scenario: "community-empty" } };
 export const SignedInPublisher: Story = {
   args: { scenario: "community-publisher" },
+};
+/** The link is there only while a bot is connected. Phones keep it under About. */
+export const TelegramConnected: Story = {
+  args: { scenario: "community-telegram" },
+  play: async ({ canvasElement, userEvent }) => {
+    const page = within(canvasElement);
+    await page.findAllByRole("article");
+    const about = page.queryByRole("tab", { name: "About" }) ?? page.queryByRole("button", { name: "About" });
+    if (about) await userEvent.click(about);
+    await expect(await page.findByRole("link", { name: "Open Practice on Telegram" })).toHaveAttribute(
+      "href",
+      "https://t.me/harborlightsbot",
+    );
+  },
+};
+/** The host's broadcast is still on: one way back to its controls. */
+export const YourLivestream: Story = {
+  args: { scenario: "community-live" },
 };
