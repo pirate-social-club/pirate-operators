@@ -162,6 +162,7 @@ test("an unknown phase reads as running, not as saved or failed, whatever comes 
 test("a resume stays bound to uncertain and the job's identity stays strict", async () => {
   for (const answer of [
     { phase: "a_phase_from_later", errorCode: null, resumable: true },
+    { phase: " ", errorCode: null, resumable: false },
     { phase: "pin_audio", errorCode: "something_new", resumable: true },
     { phase: "uncertain", errorCode: "publication_outdated_posted", resumable: true },
     { phase: "a_phase_from_later", errorCode: null, resumable: false, postId: "0x" + "9".repeat(64) },
