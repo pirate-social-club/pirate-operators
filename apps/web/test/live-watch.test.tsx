@@ -380,6 +380,18 @@ test("unavailable announces an alert and Try again recovers even across an in-fl
 
 // "Gone" is final to a reader, so only the host's own answer may say it, and a
 // live that is still being set up answers the same until it starts.
+test("the watch page says that the host's microphone is off, until it is on again", async () => {
+  const ui = await watch();
+  const live = { state: "live", replayUntilMs: Number.MAX_SAFE_INTEGER };
+  expect(ui.host.textContent).not.toContain("Mic off");
+  ui.serve({ ...live, micOff: true });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("Mic off");
+  ui.serve(live);
+  await advance(2_000);
+  expect(ui.host.textContent).not.toContain("Mic off");
+});
+
 test("a replay says how long it is and until when it can be watched, and a live says neither", async () => {
   const ui = await watch();
   expect(ui.host.textContent).not.toMatch(/Replay|Available until/);

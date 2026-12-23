@@ -1,7 +1,7 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
-import { Button, IconArrowLeft, Spinner, Type } from "../design-system.ts";
+import { Button, IconArrowLeft, IconMicrophone, Spinner, Type } from "../design-system.ts";
 import {
   liveStatusLocale,
   liveStatusLocaleAttrs,
@@ -498,6 +498,20 @@ export function LiveWatchPage(props: {
             <Type as="h1" class="truncate text-white" variant="body-strong">
               {broadcast()?.title ?? "Live"}
             </Type>
+          </Show>
+          <Show when={state() === "ready" && !reconnecting() && broadcast()?.micOff}>
+            <p
+              role="status"
+              class="flex w-fit items-center gap-1 text-[13px] font-semibold leading-4 text-white/85"
+              lang={statusAttrs.lang}
+              dir={statusAttrs.dir}
+            >
+              <span aria-hidden="true" class="relative grid size-3.5 place-items-center">
+                <IconMicrophone class="size-3.5" />
+                <span class="absolute h-4 w-px -rotate-45 bg-current" />
+              </span>
+              {t("micOff")}
+            </p>
           </Show>
           <Show when={replaying()}>
             {(current) => (
