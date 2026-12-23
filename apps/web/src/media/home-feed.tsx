@@ -1,5 +1,6 @@
 import { createMemo, createSignal, onCleanup } from "solid-js";
-import { shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
+import { publicReport } from "../../../../packages/community/public-report.ts";
+import { reportContent, shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
 import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
@@ -27,6 +28,8 @@ export function HomeFeed(props: {
   moreBelowHeader?: boolean;
   moderation?: VideoModerationSession | null;
   onRevoked?: (id: string) => void;
+  /** Where the community takes reports. */
+  reportUrl?: string;
   refreshKey?: number;
   transport?: typeof fetch;
 }) {
@@ -42,6 +45,7 @@ export function HomeFeed(props: {
     onRevoked: (id) => props.onRevoked?.(id),
     onRefresh: () => setLocalRefresh((v) => v + 1),
   });
+  const reportUrl = () => publicReport(props.reportUrl).reportUrl;
   let live = true;
   let taps = 0;
   let reading: Promise<SongIdentity | null> | undefined;
@@ -84,6 +88,15 @@ export function HomeFeed(props: {
         onRevoke={
           moderation.allowed()
             ? (item) => moderation.requestRevoke(item)
+            : undefined
+        }
+        onReport={
+          reportUrl()
+            ? (item) =>
+                void reportContent(
+                  reportUrl()!,
+                  new URL(item.playbackUrl, location.origin).href,
+                )
             : undefined
         }
         share={(item) => {

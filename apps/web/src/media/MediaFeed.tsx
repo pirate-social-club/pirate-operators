@@ -103,6 +103,7 @@ function FeedVideo(props: {
   picture?: HTMLCanvasElement;
   onSong: () => void;
   onRevoke?: () => void;
+  onReport?: () => void;
   moreBelowHeader: boolean;
 }) {
   // ownedWrite: the effect below writes it from its apply phase.
@@ -197,17 +198,14 @@ function FeedVideo(props: {
           <MediaMore
             isMuted={muted()}
             belowHeader={props.moreBelowHeader}
-            actions={
-              props.onRevoke
-                ? [
-                    {
-                      id: "revoke",
-                      label: "Remove video",
-                      onSelect: props.onRevoke,
-                    },
-                  ]
-                : undefined
-            }
+            actions={[
+              ...(props.onReport
+                ? [{ id: "report", label: "Report", onSelect: props.onReport }]
+                : []),
+              ...(props.onRevoke
+                ? [{ id: "revoke", label: "Remove video", onSelect: props.onRevoke }]
+                : []),
+            ]}
             onToggleMute={() => {
               props.context.markUserInteracted();
               // On a refused video the choice is already sound: a tap only has
@@ -274,6 +272,8 @@ export function MediaFeed(props: {
   share: (item: MediaFeedItem) => FeedShare;
   onSong: (item: MediaFeedItem) => void;
   onRevoke?: (item: MediaFeedItem) => void;
+  /** Only where the community has a place for reports. */
+  onReport?: (item: MediaFeedItem) => void;
   onBrowse: () => void;
   moreBelowHeader?: boolean;
   refreshKey?: number;
@@ -583,6 +583,9 @@ export function MediaFeed(props: {
           onSong={() => props.onSong(item())}
           onRevoke={
             props.onRevoke ? () => props.onRevoke!(item()) : undefined
+          }
+          onReport={
+            props.onReport ? () => props.onReport!(item()) : undefined
           }
           moreBelowHeader={props.moreBelowHeader ?? false}
         />

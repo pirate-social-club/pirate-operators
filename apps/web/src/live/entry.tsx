@@ -2341,6 +2341,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
             onRevoked={onVideoRemoved}
+            reportUrl={reportUrl()}
             refreshKey={videoFeedVersion()}
           />
         </DeferredFeatureBoundary>
@@ -2381,6 +2382,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     gate().kind === "signed-out" || practiceSignIn() !== null ||
     (gate().kind === "failed" && sessionStatus() === "unavailable") ||
     (sessionStatus() === "ready" && !viewer() && (gateRoute() === "songs" || gateRoute() === "order"));
+  const notificationsUnread = createUnreadNotifications({
+    communityId: () => boot()?.communityId ?? "",
+    authorId: () => session()?.authorId,
+    open: () => !walletPage && view() === "notifications",
+  });
   const appShell = () => (
     <CommunityAppShell
       storeComingSoon
@@ -2392,13 +2398,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       view={!videoHome() && view() === "community" ? "home" : view()}
       fullScreen={fullScreenHome()}
       walletPage={walletPage}
-  const notificationsUnread = createUnreadNotifications({
-    communityId: () => boot()?.communityId ?? "",
-    authorId: () => session()?.authorId,
-    open: () => !walletPage && view() === "notifications",
-  });
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
+      notificationsUnread={notificationsUnread()}
       // A failed load is a finished page: its own button must work.
       ready={!!boot() || gate().kind === "failed"}
       busy={busy() || settling()}
@@ -2410,7 +2412,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     >
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
         <DeferredFeatureBoundary
-      notificationsUnread={notificationsUnread()}
           feature="Handle picker"
           loadingFallback={null}
           exitLabel="Close"
@@ -2458,8 +2459,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           busy={busy() || settling()}
           onSignIn={() => void startFreshSignIn()}
           checkSession={recheckWalletSession}
-        />
           accountInDoubt={accountInDoubt()}
+        />
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
         <div class="live-study-overlay">
@@ -2481,6 +2482,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           exitLabel="Back to community"
           onExit={closeDance}
         >
+          <DanceCommunityName value={name}>
           <DancePublicationAvailable value={videoPublishing}>
             <LazyDancePageMount
               communityId={boot()?.communityId ?? ""}
@@ -2493,7 +2495,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
               onCreateDance={
                 videoPublishing() ? openNewDanceComposer : undefined
-          <DanceCommunityName value={name}>
               }
               onOpenQueue={() => openDance({ kind: "queue" })}
               onBack={closeDance}
@@ -2512,6 +2513,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               onAccessLost={danceAccessLost}
             />
           </DancePublicationAvailable>
+          </DanceCommunityName>
         </DeferredFeatureBoundary>
       </Show>
       <Show when={practiceSignIn()}>
@@ -2524,7 +2526,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               art={screen().art !== undefined}
               artworkSrc={screen().art?.src}
               title={screen().title}
-          </DanceCommunityName>
               ctaLabel={screen().button}
               busy={busy() || settling()}
               onConnect={signInAvailable() ? () => void startFreshSignIn() : undefined}
@@ -2729,6 +2730,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             moderation={videoModeration()}
                             onRevoked={onVideoRemoved}
                             onCount={setPublicVideoCount}
+                            reportUrl={reportUrl()}
                           />
                         </DeferredFeatureBoundary>
                       ),

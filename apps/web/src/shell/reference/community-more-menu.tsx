@@ -62,6 +62,21 @@ export async function shareCommunityLink(
   }
 }
 
+/**
+ * Opens the community's own page for reports. That page knows nothing of
+ * this one, so what is reported goes along as a copied address. The
+ * copy comes first: a page that has lost the focus may not copy.
+ */
+export async function reportContent(reportUrl: string, address: string) {
+  try {
+    await navigator.clipboard.writeText(address);
+    toast.success("Link copied");
+  } catch {
+    toast.error("Couldn’t copy the link.");
+  }
+  window.open(reportUrl, "_blank", "noopener,noreferrer");
+}
+
 const triggerClass =
   "grid size-10 shrink-0 place-items-center rounded-full bg-background/75 text-foreground backdrop-blur-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 

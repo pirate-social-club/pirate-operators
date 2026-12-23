@@ -14,6 +14,7 @@ import {
   Type,
   buttonVariants,
 } from "../design-system.ts";
+import { reportContent } from "./reference/community-more-menu.tsx";
 import { CommunityPageShell } from "./reference/community-page-shell.tsx";
 import { ProfileLayout } from "./reference/profile-layout.tsx";
 import { ProfileActivity } from "./reference/profile-activity.tsx";
@@ -517,6 +518,18 @@ export function CommunityPages(props: CommunityPagesProps) {
                       );
                     },
                   },
+                  ...(publicReport(props.reportUrl).reportUrl
+                    ? [
+                        {
+                          label: "Report",
+                          run: () =>
+                            void reportContent(
+                              publicReport(props.reportUrl).reportUrl!,
+                              `${location.origin}/#song-${cardPost()!.id}`,
+                            ),
+                        },
+                      ]
+                    : []),
                   ...(props.integrations?.songOperator
                     ? [
                         { label: "Edit title", run: () => editSong("title") },
