@@ -1,4 +1,5 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
+import { createUnreadNotifications } from "./notifications-seen.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
@@ -52,7 +53,7 @@ import {
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
-import { DancePublicationAvailable } from "../dance/publication-context.ts";
+import { DanceCommunityName, DancePublicationAvailable } from "../dance/publication-context.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
@@ -186,6 +187,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [communityCover, setCommunityCover] = createSignal<string>(),
     [description, setDescription] = createSignal(""),
     [reportUrl, setReportUrl] = createSignal<string>(),
+    [telegramBot, setTelegramBot] = createSignal<string>(),
     [view, setView] = createSignal(appView(location.hash)),
     [fragment, setFragment] = createSignal(location.hash),
     [dancing, setDancing] = createSignal(initialDance),
@@ -200,6 +202,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
+    [publicVideoCount, setPublicVideoCount] = createSignal<number | undefined>(),
+    // Reads that nobody asked for and that failed, one after the other.
+    [feedMisses, setFeedMisses] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
       readonly song: { readonly postId: string; readonly communityId: string };
       readonly danceIntent: "new_choreography";
@@ -995,6 +1000,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     navigateInApp("/#/");
   }
   let newestRead: Promise<void> | undefined;
+  let appliedRead = 0;
+  // An answer named another account, and no later one has said who it is.
+  const [accountInDoubt, setAccountInDoubt] = createSignal(false);
   /** A later read takes the place of this one, so whoever waits, waits for it.
    * `keep: false` is for a sign-in that has just replaced the old session. */
   async function refreshSession(options?: { keep?: boolean }) {
@@ -1027,10 +1035,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     } finally {
       clearTimeout(timer);
     }
-    if (request !== sessionRead) return;
+    if (request !== sessionRead) {
+      if (next && before && request > appliedRead &&
+        (next.authorId !== before.authorId || next.mossAddress !== before.mossAddress))
+        setAccountInDoubt(true);
+      return;
+    }
     // The member stays as they were, so a draft or a camera is not torn down.
     // The server still checks every request made with the session we hold.
     if (keep && unread && before) return;
+    appliedRead = request;
+    setAccountInDoubt(false);
     const ready = next !== null || confirmedAnonymous;
     if (!ready) {
       const pending = pendingLearning;
@@ -1072,6 +1087,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     readonly name?: string;
     readonly description?: string;
     readonly reportUrl?: string;
+    readonly telegramBot?: string;
     readonly avatarUrl?: string;
     readonly coverUrl?: string;
     readonly posts?: unknown;
@@ -1131,6 +1147,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setCommunityCover(undefined);
       setDescription("");
       setReportUrl(undefined);
+      setTelegramBot(undefined);
       document.title = "Community";
     }
   }
@@ -1154,7 +1171,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     feedReadsOpen++;
     try {
       // One that never answers must not stop every later read.
-      return await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+      const next = await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+      if (next.communityId === boot()?.communityId) setTelegramBot(next.telegramBot);
+      return next;
     } finally {
       feedReadsOpen--;
       feedDueAt = performance.now() + FEED_FRESH_MS;
@@ -1180,6 +1199,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       ...(broadcasts ? { livePosts: broadcasts } : {}),
     }));
     setFeed(shown);
+    setFeedMisses(0);
     return shown;
   }
   /** Broadcasts alone: a small read that waits for no chain. */
@@ -1351,6 +1371,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setBoot(config);
     setName(community.name);
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
+    setTelegramBot(community.telegramBot);
     setCommunityAvatar(
       community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
     );
@@ -1683,7 +1704,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         posts.communityId === boot()?.communityId
       )
         showFeed(read, posts);
-    }).catch(() => undefined);
+    }).catch(() => setFeedMisses((count) => count + 1));
   }, 1_000);
   onCleanup(() => clearInterval(feedRefreshTimer));
   const profileIntegration = createCommunityProfileIntegration({
@@ -2413,6 +2434,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
             onRevoked={onVideoRemoved}
+            reportUrl={reportUrl()}
             refreshKey={videoFeedVersion()}
           />
         </DeferredFeatureBoundary>
@@ -2453,6 +2475,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     gate().kind === "signed-out" || practiceSignIn() !== null ||
     (gate().kind === "failed" && sessionStatus() === "unavailable") ||
     (sessionStatus() === "ready" && !viewer() && (gateRoute() === "songs" || gateRoute() === "order"));
+  const notificationsUnread = createUnreadNotifications({
+    communityId: () => boot()?.communityId ?? "",
+    authorId: () => session()?.authorId,
+    open: () => !walletPage && view() === "notifications",
+  });
   const appShell = () => (
     <CommunityAppShell
       storeComingSoon
@@ -2466,6 +2493,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       walletPage={walletPage}
       practiceOpen={practiceOpen()}
       signedIn={!!session()}
+      notificationsUnread={notificationsUnread()}
       // A failed load is a finished page: its own button must work.
       ready={!!boot() || gate().kind === "failed"}
       busy={busy() || settling()}
@@ -2524,6 +2552,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           busy={busy() || settling()}
           onSignIn={() => void startFreshSignIn()}
           checkSession={recheckWalletSession}
+          accountInDoubt={accountInDoubt()}
         />
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
@@ -2546,6 +2575,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           exitLabel="Back to community"
           onExit={closeDance}
         >
+          <DanceCommunityName value={name}>
           <DancePublicationAvailable value={videoPublishing}>
             <LazyDancePageMount
               communityId={boot()?.communityId ?? ""}
@@ -2576,6 +2606,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               onAccessLost={danceAccessLost}
             />
           </DancePublicationAvailable>
+          </DanceCommunityName>
         </DeferredFeatureBoundary>
       </Show>
       <Show when={practiceSignIn()}>
@@ -2689,7 +2720,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             signIn={() => void startFreshSignIn()} leave={() => navigateInApp("/#/community")} />
         </DeferredFeatureBoundary>}
       </Show>
-      <Show when={error() && boot() && !practiceOpen()}>
+      {/* One missed read is made good by the next. A second one is said. */}
+      <Show when={(error() || (feedMisses() > 1 && (["community", "songs"].includes(view()) || (view() === "home" && !videoHome())))) && boot() && !practiceOpen()}>
         <CouldNotRefresh busy={publicRefreshing() || busy()} onRetry={() => void refresh()} />
       </Show>
       <Show when={!walletPage && !practiceOpen() && !paymentPage() && showsPage()}>
@@ -2746,6 +2778,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               bannerSrc={communityCover()}
               description={description()}
               reportUrl={reportUrl()}
+              telegramBot={telegramBot()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               session={session()}
@@ -2790,9 +2823,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             refreshKey={videoFeedVersion()}
                             moderation={videoModeration()}
                             onRevoked={onVideoRemoved}
+                            onCount={setPublicVideoCount}
+                            reportUrl={reportUrl()}
                           />
                         </DeferredFeatureBoundary>
                       ),
+                      publicFeedCount: publicVideoCount(),
                     }
                   : {}),
               }}

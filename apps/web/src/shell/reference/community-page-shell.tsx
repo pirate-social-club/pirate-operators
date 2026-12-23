@@ -52,6 +52,8 @@ export interface CommunityPageShellProps {
   joinBusy?: boolean;
   joinDisabled?: boolean;
   joinLabel?: string;
+  /** What went wrong with the last action, said beside its button. */
+  actionNotice?: string;
   onManage?: () => void;
   /**
    * The viewer's profile for this community, drawn as a round button in the
@@ -97,7 +99,8 @@ export interface CommunityPageShellProps {
   composer?: () => JSX.Element;
   /** The viewer's own posts still being delivered, shown above the feed. */
   feedLead?: () => JSX.Element;
-  /** How many entries the lead holds, so an empty feed is not called empty. */
+  /** How many entries the lead holds, so an empty feed is not called empty.
+   * Undefined while that is still being read. */
   feedLeadCount?: number;
   /** Server-backed activity summary supplied by the owning activity lane. */
   aboutLeaderboard?: () => JSX.Element;
@@ -554,13 +557,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
             <Show
               when={props.onCreatePost || props.onFollowToggle || props.onJoin}
             >
+              <div class={props.composer ? "hidden" : "mt-5 lg:mt-0 lg:w-[16.75rem] lg:shrink-0"}>
               <div
                 aria-label="Community actions"
-                class={
-                  props.composer
-                    ? "hidden"
-                    : "mt-5 grid h-11 grid-cols-2 gap-3 lg:mt-0 lg:w-[16.75rem] lg:shrink-0"
-                }
+                class="grid h-11 grid-cols-2 gap-3"
                 data-community-actions-reserved
                 role="group"
               >
@@ -654,6 +654,14 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                       : (props.createPostLabel ?? "Post")}
                   </Button>
                 </Show>
+              </div>
+              <p
+                class="mt-2 text-sm text-destructive-text empty:hidden"
+                data-community-action-notice
+                role="status"
+              >
+                {props.actionNotice}
+              </p>
               </div>
             </Show>
           </div>
@@ -752,10 +760,10 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                         when={
                           sortedPosts().length > 0 ||
                           hasAgeLocks() ||
-                          props.feedLead !== undefined
+                          (props.feedLead !== undefined && props.feedLeadCount !== 0)
                         }
                         fallback={
-                          <ErrorState page tone="calm" title="No posts yet" />
+                          <ErrorState page tone="calm" title="No songs yet" />
                         }
                       >
                         <div

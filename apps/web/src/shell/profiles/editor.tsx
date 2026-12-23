@@ -81,7 +81,7 @@ export interface CommunityProfileEditorProps {
 }
 
 /**
- * Metadata and consented images share one revision and one recoverable save.
+ * Metadata and images share one revision and one recoverable save.
  * Existing images can still be cleared when uploads are unavailable.
  */
 export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
@@ -144,7 +144,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
 
   const handleSubmit = async (event: SubmitEvent) => {
     event.preventDefault();
-    if (locked() || media.blocked()) return;
+    if (locked() || media.busy()) return;
     setValidationError("");
     setSavedNotice("");
 
@@ -210,7 +210,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
     >
       <FormSectionHeading
         title="Edit profile"
-        description="Display name and bio are visible on your public community profile."
+        description="Everyone can see your name, bio and pictures."
       />
 
       <div class="flex flex-col gap-2">
@@ -314,7 +314,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       </Show>
 
       <div class="flex flex-wrap items-center gap-3 pt-1">
-        <Button type="submit" disabled={locked() || media.blocked()}>
+        <Button type="submit" disabled={locked() || media.busy()}>
           {saving() ? "Saving…" : "Save profile"}
         </Button>
         <Button

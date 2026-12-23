@@ -57,6 +57,22 @@ test("no songs yet is calm and draws no button", async () => {
   expect(host.querySelector("button")).toBeNull();
 });
 
+// The app cannot read a member's own history yet. Their page must not say so
+// over songs they can practise, nor leave a community without songs blank.
+test("without a history the member sees the community's songs, or that there are none", async () => {
+  const song = { id: "a", title: "Low Tide", studyPath: "/?study=a" };
+  const host = await mount(() => (
+    <YourSongsPage songs={[]} state="not-yet-available" trending={[song]} navigate={() => {}} />
+  ));
+  expect(host.textContent).toContain("Low Tide");
+  expect(host.textContent).not.toMatch(/coming soon|No songs yet/);
+  const empty = await mount(() => (
+    <YourSongsPage songs={[]} state="not-yet-available" trending={[]} navigate={() => {}} />
+  ));
+  expect(mark(empty)).toBe("calm");
+  expect(empty.textContent).toContain("No songs yet");
+});
+
 test("signed out is calm, not a fault, and its Sign in signs in", async () => {
   const onSignIn = vi.fn();
   const host = await mount(() => (

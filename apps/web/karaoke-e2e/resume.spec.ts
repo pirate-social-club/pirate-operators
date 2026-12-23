@@ -142,10 +142,10 @@ test("Karaoke refresh restores the song and reuses the server take without a new
   await page.reload();
   // Route restoration is automatic; no second Sing tap after refresh.
   await expect(
-    page.getByRole("button", { name: "Start", exact: true }),
+    page.getByRole("button", { name: "Resume", exact: true }),
   ).toBeVisible({ timeout: 20000 });
   await page
-    .getByRole("button", { name: "Start", exact: true })
+    .getByRole("button", { name: "Resume", exact: true })
     .click();
   await expect(page.getByRole("region", { name: "Results" })).toBeVisible({
     timeout: 90000,

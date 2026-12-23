@@ -832,7 +832,7 @@ test("reload with delayed audio metadata preserves position and shows fresh late
     await assertLearnerSession(page);
     await expect(page).toHaveURL(/[?&]sing=/);
     await page
-      .getByRole("button", { name: "Start", exact: true })
+      .getByRole("button", { name: "Resume", exact: true })
       .click();
     await expect.poll(() => restored, { timeout: 10000 }).toBe(true);
     expect(

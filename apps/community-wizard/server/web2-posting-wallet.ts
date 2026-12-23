@@ -5,9 +5,10 @@ import type { Address, Hex } from "viem";
 import { MAXIMUM_POST_GAS_PRICE } from "../../../packages/community/post-limits.ts";
 
 /** Two songs and a video used 377,648 to 378,053 gas each on the test network
- * (2026-12-23). The site asks for up to 463,668 first, and waits below that. */
+ * (2026-12-23). The site set their gas limits at 463,174 to 463,668, and waits
+ * while the wallet cannot pay the whole limit. */
 const POST_USES = 378_000n;
-const POST_NEEDS = 464_000n;
+const POST_NEEDS = 463_668n;
 /** Videos and Dance results are paid from the same wallet. */
 export const LOW_POSTS = 100;
 const READ_EVERY_MS = 60_000;
@@ -21,11 +22,17 @@ export interface Web2PostingWalletView {
   balance?: {
     posts: number;
     low: boolean;
-    /** Absent when they could not be counted, or when nothing is low. */
+    /** Absent when they could not be counted, or when posts can be paid. */
     waitingSongs?: number;
   };
   /** The network asks for more than the site pays, so no post goes out. */
   feesTooHigh?: true;
+}
+
+/** Songs of one community that wait, by what they wait for. */
+export interface WaitingSongs {
+  funds: number;
+  fees: number;
 }
 
 export interface PostingWalletChain {
@@ -36,8 +43,7 @@ export interface PostingWalletChain {
 export function createPostingWallet(input: {
   chain: PostingWalletChain;
   chainId: number;
-  /** Songs of this community that wait for funds. */
-  waitingSongs?(communityId: Hex): Promise<number>;
+  waitingSongs?(communityId: Hex): Promise<WaitingSongs>;
   now?: () => number;
   limitMs?: number;
 }) {
@@ -47,7 +53,7 @@ export function createPostingWallet(input: {
   let reading: Promise<void> | undefined;
 
   // The count copies the site's tables, so there is never more than one.
-  let counting: Promise<number | undefined> | undefined;
+  let counting: Promise<WaitingSongs | undefined> | undefined;
 
   function count(communityId: Hex) {
     return (counting ??= Promise.resolve(input.waitingSongs?.(communityId))
@@ -82,12 +88,14 @@ export function createPostingWallet(input: {
         balance: { posts, low },
         ...(gasPrice > MAXIMUM_POST_GAS_PRICE ? { feesTooHigh: true as const } : {}),
       };
-      if (low && !view.feesTooHigh) {
+      if (low || view.feesTooHigh) {
         const shown = view;
-        // A slow count comes later. The low balance is known and shows now.
-        const counted = count(communityId).then((waitingSongs) => {
-          if (view === shown && waitingSongs !== undefined)
-            view = { ...shown, balance: { posts, low, waitingSongs } };
+        // A slow count comes later. What is known shows now.
+        const counted = count(communityId).then((songs) => {
+          if (view !== shown || !songs) return;
+          // Songs that found the wallet empty wait for the lower price as well.
+          const waitingSongs = songs.funds + (shown.feesTooHigh ? songs.fees : 0);
+          view = { ...shown, balance: { posts, low, waitingSongs } };
         });
         await Promise.race([counted, late]);
       }

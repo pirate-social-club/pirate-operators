@@ -1,5 +1,5 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-surface.tsx; independently owned Paper/owner corrections recorded in the 2026-11-12 packet.
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 
 import {
@@ -152,6 +152,9 @@ function SayItBackState(props: { state: Extract<StudyingSurfaceState, { kind: "s
 
       {/* A miss shows only what was heard; the owner dropped the word diff and
           the "comes back later" line (Paper, 2026-10-12). */}
+      <Show when={props.state.phase === "correct"}>
+        <StudyResultBox correct />
+      </Show>
       <Show when={props.state.phase === "wrong"}>
         <StudyResultBox correct={false} heard={props.state.heardTranscript} />
       </Show>
@@ -470,6 +473,24 @@ export function StudyingSurface(props: StudyingSurfaceProps) {
   const secondaryAction = () => props.onStudyAgain;
   const showHeader = createMemo(() => !complete());
   const hasPrimaryAction = createMemo(() => Boolean(primaryLabel()));
+
+  // Enter presses the main button and Escape the close mark, wherever the
+  // focus is. A control that has the focus keeps its own Enter.
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.repeat || event.isComposing ||
+      event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+      document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+    if (event.key === "Escape" && showHeader()) props.onExit?.();
+    else if (
+      event.key === "Enter" && hasPrimaryAction() && !primaryActionDisabled(props.state) &&
+      !(event.target instanceof Element &&
+        event.target.closest("a, button, input, select, textarea, [contenteditable]"))
+    ) primaryAction()?.();
+    else return;
+    event.preventDefault();
+  };
+  document.addEventListener("keydown", onKeyDown);
+  onCleanup(() => document.removeEventListener("keydown", onKeyDown));
 
   return (
     <LearningActivityFrame

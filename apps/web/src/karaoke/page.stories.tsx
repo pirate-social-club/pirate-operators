@@ -262,7 +262,7 @@ export const RecoveredOpenTake: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(
-      await canvas.findByRole("button", { name: /^Start$/ }),
+      await canvas.findByRole("button", { name: /^Resume$/ }),
     );
     await expect(
       await canvas.findByRole("button", { name: "Start singing" }),

@@ -48,7 +48,7 @@ export type StudyingSurfaceState =
     heardTranscript?: string;
     /** Token diff for the last miss, preserved for the wrong-phase feedback. */
     diff?: StudyingTranscriptDiff;
-    phase: "idle" | "acquiring" | "listening" | "checking" | "blocked" | "wrong";
+    phase: "idle" | "acquiring" | "listening" | "checking" | "blocked" | "correct" | "wrong";
     /** True once the card is spent, so the miss is final rather than retryable. */
     revealReference?: boolean;
     /** Whether a spent card is coming back later in this lesson. */
@@ -211,6 +211,8 @@ export function primaryActionLabel(
       return state.priceLabel ? `Buy ${state.priceLabel}` : "Buy";
     case "say_it_back":
       if (state.phase === "wrong") return state.revealReference ? "Continue" : "Record";
+      // The next card follows by itself.
+      if (state.phase === "correct") return undefined;
       if (state.phase === "checking") return "Checking…";
       if (state.phase === "acquiring") return "Starting microphone…";
       return state.phase === "listening" ? "Stop" : sayItBackIdleLabel ?? "Record";

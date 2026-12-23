@@ -250,7 +250,9 @@ async function assertRecordingCapability(): Promise<void> {
   }
 }
 
-async function openCameraStream(): Promise<MediaStream> {
+export type CameraFacing = "user" | "environment";
+
+async function openCameraStream(facingMode: CameraFacing = "user"): Promise<MediaStream> {
   try {
     // Phone cameras size themselves by their landscape sensor. Asking for
     // 1920x1080 made the Pixel 8 front camera deliver native 1080x1920
@@ -259,7 +261,7 @@ async function openCameraStream(): Promise<MediaStream> {
     // the centered portrait crop below.
     return await navigator.mediaDevices.getUserMedia({
       video: {
-        facingMode: "user",
+        facingMode,
         width: { ideal: 1920 },
         height: { ideal: 1080 },
         frameRate: { ideal: 30, max: 30 },
@@ -274,9 +276,9 @@ async function openCameraStream(): Promise<MediaStream> {
 /** Opens the camera for a live preview before recording, so the capture
  * screen shows the camera immediately. The caller stops the tracks when the
  * preview is abandoned; a recording started from it stops them itself. */
-export async function openCameraPreview(): Promise<MediaStream> {
+export async function openCameraPreview(facingMode?: CameraFacing): Promise<MediaStream> {
   await assertRecordingCapability();
-  return openCameraStream();
+  return openCameraStream(facingMode);
 }
 
 /** Android may return landscape camera frames even for exact portrait media
