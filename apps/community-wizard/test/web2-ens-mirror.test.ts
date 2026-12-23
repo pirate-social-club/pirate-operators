@@ -2052,8 +2052,11 @@ test("after a failed first publish, a changed plan or account can publish once, 
   assert.deepEqual(await publish(), failed("ens_mirror_publish_unavailable"));
   assert.deepEqual([first.generated, first.publishes], [1, 0]);
 
-  // Storage gets another account's key. That account makes its own key once.
+  // Storage gets another account's key. It could be the wrong one, so the first
+  // press only says so. The next one makes that account's own key, once.
   account = second;
+  assert.deepEqual(await publish(), failed("ens_mirror_ipns_key_missing"));
+  assert.deepEqual([second.generated, second.pinned], [0, false]);
   assert.deepEqual(await publish(), failed("ens_mirror_publish_unavailable"));
   failPublish = false;
   const published = await publish();
