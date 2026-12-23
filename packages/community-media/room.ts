@@ -8,7 +8,7 @@ export const DISK_RESERVE = 5 * 1024 ** 3;
 
 /** Bytes of room, or nothing if the host does not say. */
 export async function mediaRoom(
-  host: Pick<Fetcher, "fetch"> | undefined,
+  host: { fetch(request: Request): Promise<Response> } | undefined,
   origin: string,
 ): Promise<number | undefined> {
   try {
