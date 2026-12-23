@@ -8,12 +8,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { dirname, isAbsolute, normalize } from "node:path";
+import type { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { privateDirectory } from "./backend-state.ts";
 import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import { readPrivateJSON } from "./installed-records.ts";
 import {
+  createInstalledArtifactVerificationScope,
+  handOverVerifiedArtifacts,
   installedExecutionPaths,
+  VERIFIED_ARTIFACTS_PIPE,
   verifyWeb2BootstrapRelease,
   type InstalledArtifactVerificationScope,
 } from "./installed-release.ts";
@@ -46,7 +50,7 @@ function sanitizedBootEnvironment(
 
 /** Verify the persisted private operator boot entry and resolve the exact
  * packaged node binary, tsx loader, and web2-service.ts entrypoint to run.
- * Only provisioning passes a scope. The launcher below always checks for itself. */
+ * Provisioning passes the scope of its session. The launcher below passes a new one. */
 export async function resolveWeb2ServiceBootCommand(
   configurationFile: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -120,11 +124,17 @@ export async function resolveWeb2ServiceBootCommand(
 export async function runInstalledWeb2Service(
   configurationFile: string,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  const cmd = await resolveWeb2ServiceBootCommand(configurationFile);
+  const scope = createInstalledArtifactVerificationScope();
+  const cmd = await resolveWeb2ServiceBootCommand(configurationFile, process.env, scope);
   const child = spawn(cmd.node, cmd.argv, {
-    env: cmd.env,
-    stdio: "inherit",
+    env: { ...cmd.env, [VERIFIED_ARTIFACTS_PIPE.variable]: String(VERIFIED_ARTIFACTS_PIPE.fd) },
+    stdio: ["inherit", "inherit", "inherit", "pipe"],
   });
+  // The service need not hash every file again: this pipe has no name, so only
+  // this process can tell it what was just checked.
+  const pipe = child.stdio[3] as Writable;
+  pipe.on("error", () => {}); // The service ended early. Its exit is reported below.
+  pipe.end(handOverVerifiedArtifacts(scope));
   const forward = (sig: NodeJS.Signals) => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill(sig);
