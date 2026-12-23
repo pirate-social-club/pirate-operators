@@ -44,6 +44,26 @@ export function checkTelegramSelection(
   }
 }
 
+/** The bot as it is now. The owner approves an upgrade that keeps exactly this
+ * one. A connection begun or ended but not confirmed by Telegram has no live bot:
+ * the upgrade leaves it as it is, to be finished in setup afterwards. A connected
+ * bot with missing files is refused here, while the site still runs. */
+export async function installedTelegram(wizardDirectory: string): Promise<TelegramExpectation> {
+  const folder = join(wizardDirectory, "telegram-bot");
+  let state: Web2TelegramBotView & { schema: string };
+  try {
+    state = await readPrivateJSON(join(folder, "state.json"), 65536);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { disconnected: true, generation: 0 };
+    throw error;
+  }
+  insist(state.schema === "pirate.web2-telegram-setup/1" && ["connected", "disconnected", "disconnecting"].includes(state.state),
+    "web2_upgrade_telegram_setup_unfinished", 409);
+  if (state.state !== "connected") return { disconnected: true, generation: state.generation };
+  await verifyTelegramGeneration(folder, state);
+  return { botId: state.botId!, generation: state.generation };
+}
+
 async function checkCustody(folder: string, expected: TelegramExpectation) {
   // Missing state is legitimate only for an explicitly fresh installation.
   let state: Web2TelegramBotView & { schema: string };
@@ -59,7 +79,7 @@ async function checkCustody(folder: string, expected: TelegramExpectation) {
     insist(state.botId === expected.botId, custody, 409);
     await verifyTelegramGeneration(folder, state);
   } else {
-    insist(state.state === "disconnected", custody, 409);
+    insist(state.state !== "connected", custody, 409);
   }
 }
 
@@ -120,7 +140,7 @@ export async function openUpgradeTelegram(input: {
     const view = await opened.setup.read();
     insist(view.generation === expected.generation && ("botId" in expected
       ? view.state === "connected" && view.botId === expected.botId
-      : view.state === "disconnected"), custody, 409);
+      : view.state !== "connected"), custody, 409);
     return opened;
   } catch (error) {
     await opened.close();
