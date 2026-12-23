@@ -194,6 +194,12 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
     },
   ]);
 
+  // The player is a later file, so wait for it before looking at its element.
+  const playButton = postCard.getByRole("button", {
+    name: `Play ${published.songTitle}`,
+  });
+  await expect(playButton).toBeVisible();
+
   const audioBeforePlay = await page.evaluate(() => {
     const audio = document.querySelector("audio");
     if (!audio) return null;
@@ -209,9 +215,6 @@ test("empty feed, outage distinction, publication reload, audio 206 play+seek, a
     srcAttr: null,
   });
 
-  const playButton = postCard.getByRole("button", {
-    name: `Play ${published.songTitle}`,
-  });
   await playButton.click();
 
   await expect
@@ -495,3 +498,91 @@ test("signed-out phone (390x844) omits disabled Karaoke shortcut and opens the m
 
   await context.close();
 });
+
+// The player is a file of its own. While it is late or missing, the row must
+// stay readable and a tap where the player belongs must not leave the page.
+const playerFiles = /\/app\/assets\/song-player-[^/]+\.js$/;
+
+for (const view of ["feed", "song"] as const) {
+  test(`a late or missing player file leaves the ${view} view usable`, async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({
+      ignoreHTTPSErrors: true,
+      viewport: { width: 390, height: 844 },
+    });
+    const page = await context.newPage();
+    const watcher = watchBrowser(page);
+    await watcher.attachCspListener();
+    await harness.publishFixtureSong();
+    const address = `${harness.mirrorOrigin}/${view === "song" ? `#song-${harness.postId}` : ""}`;
+    const row = page.locator(`[data-community-post="${harness.postId}"]`);
+    const slot = row.locator("[data-player-slot]");
+    const play = row.getByRole("button", { name: `Play ${harness.songTitle}` });
+    const pause = row.getByRole("button", { name: `Pause ${harness.songTitle}` });
+    const readable = async () => {
+      await expect(row).toContainText(harness.songTitle);
+      await expect(row.locator("a[data-action='open-canonical-song']")).toBeVisible();
+    };
+    const playsOnFirstTap = async () => {
+      await play.click();
+      await expect(pause).toBeVisible();
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              [...document.querySelectorAll("audio")].filter(
+                (audio) => !audio.paused && audio.currentTime > 0.15,
+              ).length,
+          ),
+        )
+        .toBe(1);
+    };
+
+    // Held back: the row is there, a tap does nothing, then Play works at once.
+    let release = () => {};
+    let held = 0;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await page.route(playerFiles, async (route) => {
+      held++;
+      await gate;
+      await route.continue();
+    });
+    await page.goto(address);
+    await readable();
+    await expect.poll(() => held).toBeGreaterThan(0);
+    await expect(slot.getByRole("button")).toHaveCount(0);
+    const before = (await slot.boundingBox())!;
+    await page.mouse.click(
+      before.x + before.width / 2,
+      before.y + before.height / 2,
+    );
+    await page.mouse.click(before.x + 22, before.y + 22);
+    // A navigation would need a moment to show.
+    await page.waitForTimeout(500);
+    expect(page.url()).toBe(address);
+    expect(await page.locator("audio").count()).toBe(0);
+    release();
+    await expect(play).toBeVisible();
+    expect((await slot.boundingBox())!.height).toBe(before.height);
+    await playsOnFirstTap();
+    expect(page.url()).toBe(address);
+
+    // Blocked for good: the row stays and says so. Try again loads the page anew.
+    await page.unroute(playerFiles);
+    await page.route(playerFiles, (route) => route.abort());
+    await page.reload();
+    await readable();
+    await expect(slot).toContainText("Couldn’t load the player.");
+    await expect(play).toHaveCount(0);
+    await page.unroute(playerFiles);
+    await slot.getByRole("button", { name: "Try again" }).click();
+    await playsOnFirstTap();
+    expect(page.url()).toBe(address);
+
+    const violations = await watcher.readViolations();
+    expect(violations.pageErrors).toEqual([]);
+    expect(violations.cspViolations).toEqual([]);
+    await context.close();
+  });
+}

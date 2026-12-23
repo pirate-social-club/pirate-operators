@@ -1601,9 +1601,23 @@ for (const scenario of [
         root, "3".repeat(40), "4".repeat(40), image,
         await loadMigrationAndSchemaPlan(hash("release-tree:gen3")),
         "gen3", f.trust, f.signingKey, undefined,
-        { "operator.mjs": "// fixture operator\n", "dance-renderer.mjs": "// fixture renderer\n" },
+        {
+          "operator.mjs": "// fixture operator\n",
+          "dance-renderer.mjs": "// fixture renderer\n",
+          // The first release with the ENS page, on a site with an ENS name. A
+          // planned upgrade may not take the page away from such a site again,
+          // but the return after a failed switch must always be possible.
+          ...(scenario === "committed" ? {
+            "listener/inventory.json": "{}\n", "listener/pack-listener.mjs": "// pack\n",
+          } : {}),
+        },
       );
       const body = structuredClone(first.successorPolicyBody);
+      if (scenario === "committed") {
+        assert.ok(bootstrap.body.files["listener/pack-listener.mjs"]);
+        await assert.rejects(readFile(join(body.graph.releaseRoot, "listener/pack-listener.mjs")), { code: "ENOENT" });
+        body.ensMirrorAdmissionSha256 = hash("ens-mirror-admission:gen3");
+      }
       body.generation = 3;
       body.bootstrapArtifactDigest = bootstrap.body.artifactDigest;
       body.bootstrapSourceDigest = bootstrap.body.sourceDigest;

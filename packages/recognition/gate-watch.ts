@@ -1,5 +1,6 @@
 // Durable, redacted history of the shared recognition gate: an alert when it is
-// held too long, and who ended or repaired a hold. Every field is a fixed word,
+// held too long or a song waits too long for its lookup, and who ended or
+// repaired a hold. Every field is a fixed word,
 // a hash or a number, so no provider answer, community or credential is kept.
 import { insist } from "../community/common.ts";
 import { inspectRecognition } from "./operator-recovery.ts";
@@ -13,7 +14,9 @@ export interface RecognitionGateAlert {
   event: "recognition_gate_alert";
   /** Null when no song is at the gate. */
   reservationId: string | null;
-  status: "automatic" | "resolvable" | "blocked";
+  /** `waiting`: a song waits for its next lookup without the gate.
+   * `refused`: the service itself ended the song. */
+  status: "automatic" | "resolvable" | "blocked" | "waiting" | "refused";
   reason: string;
   heldMs: number;
 }
@@ -74,5 +77,26 @@ export async function watchGate(db: D1Database, namespace: string, now: number, 
   ]);
   if (results[1]!.meta.changes !== 1) return;
   try { sink({ event: "recognition_gate_alert", reservationId: found.reservationId, status: found.status, reason: found.reason, heldMs }); }
+  catch { /* The saved alert stands without its log line. */ }
+}
+
+const WAITING = "identification_waiting";
+/** One look each minute at the songs that wait without the gate. Their age runs
+ * from the first lookup, so other songs passing the gate do not reset it. One
+ * alert for all of them, for the oldest, after ten minutes and then hourly. */
+export async function watchWaiting(db: D1Database, namespace: string, now: number, sink: RecognitionGateAlertSink = logGateAlert) {
+  const first = "COALESCE(CASE WHEN json_valid(c.receipt_json) THEN json_extract(c.receipt_json,'$.attempts[0].startedAt') END,c.started_at)";
+  const oldest = await db.withSession("first-primary").prepare(`SELECT r.reservation_id AS id,${first} AS since,c.request_sha256 AS request
+    FROM shared_recognition_reservations r JOIN shared_recognition_original_calls c ON c.reservation_id=r.reservation_id
+    WHERE r.namespace=? AND r.state='identification_unknown' AND r.recording_id IS NULL AND c.state='received'
+      AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_gate g WHERE g.namespace=r.namespace AND g.reservation_id=r.reservation_id)
+    ORDER BY since,id LIMIT 1`).bind(namespace).first<{ id: string; since: number; request: string }>();
+  if (!oldest || now - oldest.since <= GATE_ALERT_AFTER_MS) return;
+  const saved = await db.prepare(`INSERT INTO shared_recognition_gate_events(namespace,holder,kind,reason,actor_role,evidence_sha256,held_ms,created_at)
+    SELECT ?,?,'alert','${WAITING}','service',?,?,? WHERE NOT EXISTS(SELECT 1 FROM shared_recognition_gate_events
+      WHERE namespace=? AND kind='alert' AND reason='${WAITING}' AND created_at>?)`)
+    .bind(namespace, oldest.id, oldest.request, now - oldest.since, now, namespace, now - GATE_ALERT_REPEAT_MS).run();
+  if (saved.meta.changes !== 1) return;
+  try { sink({ event: "recognition_gate_alert", reservationId: oldest.id, status: "waiting", reason: WAITING, heldMs: now - oldest.since }); }
   catch { /* The saved alert stands without its log line. */ }
 }

@@ -1518,11 +1518,12 @@ The guide builds these files with commands. The tables say what each field means
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |
 | `caddy`, `ports` | A local copy of Caddy, and `front`, `inner` and `upstream` |
 | `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
+| `ensName`, `ensKey`, `ensRpcUrl` | The ENS name of the site. Setup makes and signs its page. Not together with `ensMirrorAdmissionFile`. See [ENS name](BARE-SERVER-GUIDE.md#ens-name) |
 | `ensMirrorAdmissionFile` | Path of the host-signed ENS mirror admission, a private file of the service account. Needs `mirrors` in `services.json`, 1 to 16 CIDs with the `rootCid` of the admission |
 
 The commitment covers the exact bytes of the admission. A fault in the redirect or in the admission at a later start switches off only that name. The journal says `hns_redirect_disabled` or `ens_mirror_disabled` with a reason, the host inspection shows the same under `names`, and the site itself still starts. `ingress_port_in_use` in the journal means that another program holds port 80 or 443.
 
-After the first run, only `services`, `recognition`, `caddy` and, until the review, `ensMirrorAdmissionFile` may change. Any other change stops with `choices_changed`.
+After the first run, only `services`, `recognition`, `caddy` and, until the review, `ensName`, `ensKey`, `ensRpcUrl` and `ensMirrorAdmissionFile` may change. Any other change stops with `choices_changed`.
 
 | Setup code | Meaning |
 | --- | --- |
@@ -1536,7 +1537,7 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | `command_failed` | A release command refused. `command` names it and `reason` has its code |
 | `host_setup_recognition_identify_host_mismatch` | The binding is for another provider host |
 | `recognition_credentials_not_private` | The key file must be a regular file with mode `0600`. It was removed, so send it again |
-| `inputs_changed_after_prepare` | The services file changed after the review began |
+| `inputs_changed_after_prepare` | The services file or the ENS name changed after the review began |
 | `host_not_ready` | The units were not accepted. The reasons are listed |
 | `attended_service_stopped`, `attended_stop_failed`, `attended_not_released` | Follow [After an unclean exit](#after-an-unclean-exit) |
 | `attended_output_missing` | The service runs, but its output file is gone. No new code can be written |
@@ -1850,7 +1851,7 @@ Save the drawing terms, the opening and seal transaction hashes from the drawing
 
 This is for the operator of the shared recognition service. [`docs/self-hosting/recognition-recovery.md`](self-hosting/recognition-recovery.md) has the full rules and limits.
 
-The service repeats an unclear lookup by itself at most five times, after 1, 2, 4, 8 and 16 minutes. While an upload has no answer, it looks for the file once a minute. When one song has held the queue for more than ten minutes, it logs `recognition_gate_alert` and saves it in `shared_recognition_gate_events`, then repeats the alert each hour while the hold lasts. Nothing sends that alert to a person, so watch the log or read the table. An alert is not permission to act.
+The service repeats an unclear lookup by itself for about a day, after 1, 2, 4, 8, 16 and 30 minutes and then hourly, and lets other songs pass while one waits. It ends a song by itself when the repeats are used up, when a lookup stays without an answer for ten minutes, or when the provider cannot make a fingerprint from the audio. Nothing is published then, and the creator may submit again. While an upload has no answer, it looks for the file once a minute. When one song has held the queue for more than ten minutes, it logs `recognition_gate_alert` and saves it in `shared_recognition_gate_events`, then repeats the alert each hour while the hold lasts. The status `waiting` means that songs wait for their next lookup and go on by themselves, and `refused` that the service ended one song. Nothing sends that alert to a person, so watch the log or read the table. An alert is not permission to act.
 
 Each action goes through `harness/managed-machine.ts` with the machine login and `MACHINE_ARGS` from [step 9 of the guide](BARE-SERVER-GUIDE.md#initialize-and-seal). It needs its own approval, named `MANAGED_ACCESS_APPROVAL_RECOGNITION_INSPECT` and so on, with the target digest for that exact action. A hyphen in the action becomes an underscore in the name. For the two actions that only read, `recognition-inspect` and `recognition-readback`, make the values with the loop in step 9.
 

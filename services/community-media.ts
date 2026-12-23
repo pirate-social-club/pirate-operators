@@ -18,7 +18,7 @@ import type {
   OwnerVideoPage,
   PublishedMediaSong,
 } from "../packages/community-media/contracts.ts";
-import { verifiedVideo, type VideoHead } from "../packages/community-media/video-post.ts";
+import { verifiedVideo, verifiedVideoAt, type VideoHead } from "../packages/community-media/video-post.ts";
 import {
   MEDIA_VERSION,
   VIDEO_CONSENT,
@@ -52,6 +52,8 @@ export interface ProvedClip {
   readonly title: string;
   /** The published bytes, for a clip that is itself on the chain. */
   readonly published?: Awaited<ReturnType<typeof verifiedVideo>>;
+  /** The block it was proved at. */
+  readonly block?: VideoHead;
 }
 /** Proofs that may stand in for a chain read, each only for the exact rows it
  * was made with. The community's own database is still asked every time. */
@@ -519,8 +521,8 @@ export class CommunityMedia {
     const record = await this.ports.repository.get(id);
     requireMedia(record.purpose === "public-feed", "media_not_found", 404);
     if (record.publicationConsent) {
-      const { song, published } = await this.publishedClip(record);
-      return { record, clip: { title: song.title, published } };
+      const { song, published, block } = await this.publishedClip(record);
+      return { record, clip: { title: song.title, published, block } };
     }
     await this.presentable(record);
     const song = await this.usable(record);
@@ -535,10 +537,11 @@ export class CommunityMedia {
     await this.presentable(record);
     const video = this.ports.video;
     requireMedia(video, "media_publication_unavailable", 503);
-    let refusal: unknown;
+    // More than one, because a post naming another song asks for it again.
+    const refusals = new Set<unknown>();
     const proved: { song?: PublishedMediaSong } = {};
     try {
-      const published = await verifiedVideo(
+      const { video: published, head: block } = await verifiedVideoAt(
         record,
         await video.currentConfiguration(),
         video.reads,
@@ -554,16 +557,18 @@ export class CommunityMedia {
             proved.song = song;
             return song;
           } catch (error) {
-            refusal = error;
+            refusals.add(error);
             throw error;
           }
         },
       );
       requireMedia(proved.song, "media_unavailable", 410);
-      return { song: proved.song, published };
+      return { song: proved.song, published, block };
     } catch (error) {
-      // The reader reports any song failure as its own. Keep the real refusal.
-      throw refusal ?? error;
+      // The song is proved beside the clip. Its refusal is the answer only when
+      // it was the reason, and no other cause is ever unwrapped.
+      const cause = (error as Error)?.cause;
+      throw refusals.has(cause) ? cause : error;
     }
   }
   async playbackRecord(id: string, actor: MediaActor | null) {

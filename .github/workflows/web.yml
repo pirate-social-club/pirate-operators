@@ -93,6 +93,32 @@ jobs:
         run: npm run test:e2e:wallet
       - name: Profile, player and browser storage regressions
         run: npm run test:e2e:owner-ui
+      - name: Resolve ffmpeg dependency cache key
+        id: ffmpeg-cache-key
+        working-directory: .
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      # local.yml saves this cache.
+      - name: Restore ffmpeg apt cache
+        uses: actions/cache/restore@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
+      - name: Install ffmpeg for the listener fixture song
+        working-directory: .
+        timeout-minutes: 12
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
+      # The harness starts this image with --pull=never.
+      - name: Pull the pinned IPFS gateway
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          image=$(grep -oE 'ipfs/kubo@sha256:[0-9a-f]{64}' listener-e2e/harness.ts)
+          docker pull --quiet "$image"
+      - name: Listener page under an owner's ENS name
+        timeout-minutes: 6
+        run: npm run test:e2e:listener
       - name: Reproduce the release from two clean builds
         run: |
           set -euo pipefail
@@ -109,7 +135,7 @@ jobs:
             .local/web-reproducibility.json
           include-hidden-files: true
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
-      - name: Retain failed live browser evidence
+      - name: Retain failed live or listener browser evidence
         uses: actions/upload-artifact@v4
         if: failure()
         with:

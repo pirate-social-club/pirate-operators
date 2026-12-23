@@ -394,6 +394,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     };
     await persist(state);
   }
+  // The signed name wins over a saved one. An old check says nothing about it.
+  if (ensConfig.ens !== undefined && state.ens !== ensConfig.ens)
+    state = { ...state, ens: ensConfig.ens, check: null };
 
   function assertSelectionMatchesReceipt(
     selection: Web2EnsMirrorSelection | null,
@@ -492,7 +495,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   ): Promise<Web2EnsMirrorView> {
     // A projection refresh changes only local readiness. Keep the prior
     // admission observation without a second request to the canonical app.
+    // A site that did not list the page yet is asked again.
     if (outcome.action === "ens-refresh" && cached?.checkedListener &&
+        cached.mirrorAdmission === "admitted" &&
         cached.canonicalOrigin === selection.origin) {
       return { ...cached, storageReady: outcome.storageReady };
     }
@@ -562,6 +567,11 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       if (action === "ens-select") {
         exact(body, ["ens"]);
         const ens = canonicalEnsName(body.ens);
+        insist(
+          ensConfig.ens === undefined || ens === ensConfig.ens,
+          "ens_mirror_name_fixed",
+          409,
+        );
         const changed = state.ens !== ens;
         const next: PersistedEnsMirrorJournal = {
           ...state,

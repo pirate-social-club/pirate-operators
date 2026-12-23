@@ -178,7 +178,14 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
           headers: { "content-type": "application/json" },
           body: heldSafe ? JSON.stringify(calls) : body,
         });
-        const bytes = Buffer.from(await response.arrayBuffer());
+        let bytes = Buffer.from(await response.arrayBuffer());
+        // The same outage for a safe block asked for inside a batch.
+        if (safeUnavailable && Array.isArray(calls)) {
+          const lost = new Set((calls as { id?: unknown; params?: unknown[] }[])
+            .filter((call) => String(call.params?.[0]) === "safe").map((call) => call.id));
+          bytes = Buffer.from(JSON.stringify((JSON.parse(bytes.toString()) as { id: unknown }[]).map((answer) =>
+            lost.has(answer.id) ? { jsonrpc: "2.0", id: answer.id, error: { code: -32000, message: "safe block not found" } } : answer)));
+        }
         // Record genuine acceptance before any simulated reply loss. An
         // unreadable reply accepts nothing and is still passed on unchanged.
         if (broadcast && response.ok)

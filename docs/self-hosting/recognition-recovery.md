@@ -2,7 +2,8 @@
 
 Every community that uses one shared recognition service waits at the same
 gate. The song at the gate is identified, then its recording is added to the
-provider catalog, then the gate opens for the next song. If the song at the
+provider catalog, then the gate opens for the next song. A song that only waits
+to be looked up again does not keep the gate. If the song at the
 gate cannot finish, no community can publish a new song through that service.
 Songs that are already public keep playing and are not affected.
 
@@ -39,16 +40,38 @@ successful response whose body is not JSON. It also repeats the lookup when the
 saved answer was a match or no match but the catalog has changed since, because
 no decision may rest on an outdated answer. Both count towards the same limit.
 
-It makes at most five repeats, waiting at least 1, 2, 4, 8 and 16 minutes. All
-of them keep the original operation identity, authorization, quota charges and
-gate. Each repeat checks the owner window and current authority again, is
-journaled before it is sent, and keeps the earlier answers beside the new one.
+It waits at least 1, 2, 4, 8, 16 and 30 minutes and then an hour before each
+further repeat, 29 repeats in about a day. The song gives up the gate while it
+waits, so other songs go on, and takes it again only to send. All repeats keep
+the original operation identity, authorization and quota charges. Each repeat checks the owner window and current authority again, is
+journaled before it is sent, and keeps the hash of every earlier answer, and the
+text of the first five, beside the new one.
 The provider may still count each repeat as a request.
 
 The service does not repeat a lookup that was sent and never answered, a
 readable answer such as code 2004, any other HTTP status, or an answer whose
 saved bytes no longer match their hash. It never repeats a catalog upload, and
 it never repeats a lookup for a song that already has a recording.
+
+## When the service ends a song by itself
+
+A song without a recording has stored nothing at the provider, so ending it
+leaves nothing uncertain. The service ends such a song when:
+
+- The answer is code 2004. It means the provider could not make a fingerprint
+  from the audio, and the same audio gives the same answer again.
+- A lookup was sent at least ten minutes ago and no answer was saved. The lookup
+  is not sent again.
+- The 29 repeats are used up, or seven days have passed since the first lookup,
+  for example because the community could not be reached.
+
+The song is not published. Its creator sees that the audio could not be checked
+and may submit it again. The service saves the reason with the role `service` in
+`shared_recognition_gate_events` and logs one alert with the status `refused`.
+Without that table it ends nothing, and the song waits for an operator.
+
+Every other readable answer, and any other HTTP status such as 401 or 403, may
+be about the service's own access. Such a song keeps the gate for an operator.
 
 While an upload has no answer, the service looks for the file each minute. If
 exactly one file carries the recording's title and marker, it carries on with
@@ -62,6 +85,16 @@ gives the `reservationId`, the inspection result, the reason and how long it has
 been held. It names no community, answer or credential. A null `reservationId`
 means no song is at the gate but an unsettled recording still closes the catalog.
 
+The same alert has two more statuses, which need no resolution:
+
+- `waiting` with `identification_waiting`: songs wait for their next lookup
+  without the gate, and the oldest was first looked up more than ten minutes
+  ago. There is one such alert an hour for all of them. It usually means that
+  the provider is down or limits requests. Check the provider's status and the
+  account's allowance. The songs go on by themselves.
+- `refused`: the service ended that song, as described above. If many songs are
+  refused, check the provider before their creators submit again.
+
 Each alert is saved in `shared_recognition_gate_events` before it is written to
 the log, so a lost log line or a restart does not lose it. Nothing sends the
 alert to a person yet: watch the log, or read that table. A failure line whose
@@ -73,17 +106,13 @@ An alert is not permission to act. Inspect first. An inspection reads only.
 | --- | --- | --- |
 | `clear` | No song holds the gate. | None. Look elsewhere. |
 | `automatic` | The service can still finish or repeat this step. | Wait, then inspect again. |
-| `resolvable`, `identification_inconclusive` | The provider answered but could not identify the song, for example code 2004. | May be resolved. |
-| `resolvable`, `identification_unavailable` | The repeats are used up, or an hour passed since the last one. | May be resolved. |
-| `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. | May be resolved. |
+| `resolvable`, `identification_inconclusive` | The provider answered but could not identify the song, or refused the lookup, for example with status 401 or 403. | Check the credential and the account first. May be resolved. |
+| `resolvable`, `identification_unavailable` | The repeats are used up, or an hour passed since the last one. The service normally ends or continues such a song by itself. | May be resolved. |
+| `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. The service normally ends such a song by itself. | May be resolved. |
 | `resolvable`, `identification_superseded` | The catalog changed after the saved match or no match, and the repeats are used up or an hour passed. The song has no recording, so nothing was stored for it. | May be resolved. |
 | `resolvable`, `upload_rejected` | The provider refused the upload with status 400, 401, 403, 404, 405, 411, 413, 415 or 422, and every upload in the journal was either refused that way or never sent. | May be resolved. |
 | `blocked`, `catalog_effect_uncertain` | An upload or its verification has no usable answer. | Do not resolve. Run a readback, below. |
 | `blocked`, any other reason | The evidence is ambiguous, incomplete or altered. | Do not resolve. Escalate. |
-
-Code 2004 means the provider could not make a fingerprint from the audio.
-Sending the same audio again gives the same answer, so the service does not
-repeat it.
 
 ## Inspect and resolve
 

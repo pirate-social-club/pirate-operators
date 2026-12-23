@@ -14,6 +14,7 @@ import { postsAbi } from "../packages/community/post-chain.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 import * as replay from "../packages/community-media/video-post.ts";
+import { CommunityMedia, type CommunityMediaPorts } from "../services/community-media.ts";
 
 const id = (byte: string): Hex => `0x${byte.repeat(32)}`;
 const config = {
@@ -762,4 +763,160 @@ test("journal retry, confirmation lag and reorg remain distinct from supersessio
   assert.deepEqual(await verify(), f.clip.video);
   f.receipt.logs.push(await f.add({ ...hidden, postId: f.clip.postId }, 12));
   await assert.rejects(verify(), unavailable("video_post_unavailable"));
+});
+
+// How starting the song early could go wrong:
+// 1. A clip refused for its own reason shows the song's reason instead.
+// 2. The song's own refusal is lost, or the outer code or status changes.
+// 3. A song failing after the clip is an unhandled rejection, or outlives the check.
+// 4. A song for another key or revision than the proved post names is accepted.
+// 5. The song is read at another height, or still waits for the clip.
+async function earlySong() {
+  const f = await journalFixture();
+  const record = { ...f.record, songKey: facts.songKey } as MediaRecord;
+  const verify = (song: Parameters<typeof replay.verifiedVideo>[3], reads: typeof f.reads = f.reads, of = record) =>
+    replay.verifiedVideo(of, config, reads, song).then(
+      () => assert.fail("must refuse"),
+      (error: CommunityError) => error,
+    );
+  return { ...f, record, verify };
+}
+
+test("the song is asked for at the pinned block before the clip is proved, and only once", async () => {
+  const f = await earlySong(), asked: unknown[] = [];
+  let receiptGiven = false;
+  const receipt = f.reads.client.getTransactionReceipt;
+  const client = Object.create(f.reads.client, {
+    getTransactionReceipt: { value: async (args: never) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      receiptGiven = true;
+      return receipt(args);
+    } },
+  }) as PublicClient;
+  assert.deepEqual(await replay.verifiedVideo(f.record, config, { ...f.reads, client }, async (...args) => {
+    asked.push([args, receiptGiven]);
+    return facts;
+  }), f.clip.video);
+  assert.deepEqual(asked, [[[facts.songKey, facts.songRevision, head], false]]);
+});
+
+test("a song that was the reason is the cause, and the outer code and status stay", async () => {
+  const f = await earlySong();
+  for (const [thrown, code] of [
+    [new CommunityError("media_unavailable", 410), "media_unavailable"],
+    [new CommunityError("dance_song_not_found", 404), "video_song_changed"],
+    [new Error("socket closed"), "video_read_unavailable"],
+  ] as const) {
+    const error = await f.verify(async () => { throw thrown; });
+    assert.deepEqual([error.code, error.status], [code, 503]);
+    assert.equal(error.cause, thrown);
+  }
+});
+
+test("a clip that fails keeps its own reason beside a failing song, and nothing is left running", async () => {
+  const unhandled: unknown[] = [];
+  const note = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", note);
+  try {
+    for (const wait of [0, 20]) {
+      const f = await earlySong();
+      f.chain.missing = true;
+      let ended = false;
+      const error = await f.verify(async () => {
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        ended = true;
+        throw new CommunityError("media_unavailable", 410);
+      });
+      assert.deepEqual([error.code, error.status], ["video_read_unavailable", 503]);
+      assert.equal(error.cause, undefined);
+      assert.equal(ended, true);
+    }
+    // The block is replaced while the song fails: still the clip's own reason.
+    const f = await earlySong();
+    const error = await f.verify(async () => {
+      f.chain.hash = id("53");
+      throw new CommunityError("media_unavailable", 410);
+    });
+    assert.equal(error.code, "video_chain_reorganized");
+    assert.equal(error.cause, undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", note);
+  }
+});
+
+test("a clip read with a cause of its own never presents it as the song's", async () => {
+  const f = await earlySong();
+  const client = Object.create(f.reads.client, {
+    getTransactionReceipt: { value: async () => { throw new Error("rpc failed", { cause: new Error("socket closed") }); } },
+  }) as PublicClient;
+  const error = await f.verify(async () => { throw new CommunityError("media_unavailable", 410); }, { ...f.reads, client });
+  assert.equal(error.code, "video_read_unavailable");
+  assert.equal(error.cause, undefined);
+});
+
+test("a song for another key or revision than the proved post names is not accepted", async () => {
+  const f = await earlySong();
+  for (const other of [{ songKey: id("61") }, { songRevision: facts.songRevision + 1 }]) {
+    const record = { ...f.record, ...other } as MediaRecord;
+    const error = await f.verify(
+      async () => ({ ...facts, songKey: record.songKey, songRevision: record.songRevision }), f.reads, record);
+    assert.deepEqual([error.code, error.status], ["video_song_changed", 503]);
+  }
+});
+
+// The same rules as a visitor sees them, through the service both the feed and
+// playback use. Only the parts a public clip needs are given.
+test("playback shows the clip's own reason, or the song's only when the song was the reason", async () => {
+  const f = await earlySong();
+  const record = {
+    ...f.record, id: "clip", accountId: "owner", purpose: "public-feed", publicationConsent: "given",
+    state: "ready", renditionKey: "clip.mp4", expiresAt: 2_000,
+  } as unknown as MediaRecord;
+  let song: () => Promise<typeof facts> = async () => facts, allowed = true, reads: typeof f.reads = f.reads;
+  const service = new CommunityMedia({
+    now: () => 1_000,
+    active: async () => true,
+    repository: { communityId: config.communityId, get: async () => record },
+    song: () => song(),
+    publicPosting: async () => ({ allowed }),
+    video: { currentConfiguration: async () => config, get reads() { return reads; } },
+  } as unknown as CommunityMediaPorts);
+  const refused = () => service.openPlayback("clip", null).then(
+    () => assert.fail("must refuse"),
+    (error: CommunityError) => [error.message, error.status],
+  );
+  assert.deepEqual((await service.openPlayback("clip", null)).published, f.clip.video);
+
+  allowed = false;
+  assert.deepEqual(await refused(), ["media_unavailable", 410], "only the song refuses, and 410 stays 410");
+  f.chain.missing = true;
+  assert.deepEqual(await refused(), ["video_read_unavailable", 503], "both fail: the clip's reason");
+  f.chain.missing = false;
+  allowed = true;
+
+  const changed = new CommunityError("dance_song_revision_changed", 409);
+  song = async () => { throw changed; };
+  assert.deepEqual(await refused(), ["dance_song_revision_changed", 409], "the song's own error, not the reader's");
+
+  // The post names another song than the record: the song is asked for twice,
+  // and the early request is the last to fail.
+  const named = record.songKey;
+  let asked = 0;
+  record.songKey = id("61");
+  song = async () => {
+    if (++asked > 1) throw changed;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    throw new CommunityError("dance_song_not_found", 404);
+  };
+  assert.deepEqual(await refused(), ["dance_song_revision_changed", 409], "the refusal that was the reason, not the last one");
+  assert.equal(asked, 2);
+  record.songKey = named;
+  song = async () => { throw changed; };
+
+  reads = { ...f.reads, client: Object.create(f.reads.client, {
+    getTransactionReceipt: { value: async () => { throw new Error("rpc failed", { cause: new Error("socket closed") }); } },
+  }) as PublicClient };
+  assert.deepEqual(await refused(), ["video_read_unavailable", 503], "a foreign cause is never shown");
 });

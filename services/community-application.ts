@@ -192,7 +192,8 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
-import { createPublicResults, publicSongFeed } from "./public-song-feed.ts";
+import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
+import { saveCheckedState } from "./public-checked-state.ts";
 import { warmDuring, warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
@@ -923,7 +924,7 @@ function dependencies(
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
   const client = megaethReadClient((method, ms) =>
-    timing.record(`rpc_${method}`, ms),deployment.rpcUrl
+    timing.record(`rpc_${method}`, ms),deployment.rpcUrl,true
   );
   const content=communityIpfsTransport(deployment);
   const transport = (request: Request) =>
@@ -934,6 +935,7 @@ function dependencies(
     web2Registration?: {
       profile: ReturnType<typeof parseWeb2ProfileDocument>;
       through: bigint;
+      blockHash: Hex;
       evidence: Awaited<ReturnType<typeof readWeb2Community>>["configurationEvidence"];
     };
   }
@@ -962,6 +964,7 @@ function dependencies(
         web2Registration: {
           profile,
           through: read.blockNumber,
+          blockHash: read.blockHash,
           evidence: read.configurationEvidence,
         },
       };
@@ -1012,6 +1015,10 @@ function dependencies(
       registrationBlock,
       contentCache: publicIpfsCache(env.MEDIA),
       configurationHistory,
+      configurationBlock: async () => {
+        const read = (await loadHistorySnapshot()).web2Registration;
+        return read && { blockNumber: read.through, blockHash: read.blockHash };
+      },
       artwork: {
         posts: () => postsWithArtwork(env.DB),
         read: (communityId, postId) =>
@@ -2528,17 +2535,24 @@ async function communityFetchBusiness(
     let config: CommunityConfig;
     let songs: Awaited<ReturnType<typeof publicSongFeed>> | undefined;
     try {
-      if (web2 && env.PUBLIC_RESULTS && request.method === "GET" && url.pathname === "/api/feed")
-        songs = await publicSongFeed({
-          store: env.PUBLIC_RESULTS,
-          db: env.DB,
-          communityId: context.communityId,
-          configuration,
-          reads: publicReads,
-          renew: env.PUBLIC_RESULTS_RENEW === true,
-          background: env.LIVE_WAIT_UNTIL ?? (() => {}),
-        });
-      config = songs?.config ?? (await configuration());
+      const kept =
+        web2 && env.PUBLIC_RESULTS && request.method === "GET"
+          ? {
+              store: env.PUBLIC_RESULTS,
+              communityId: context.communityId,
+              configuration,
+              reads: publicReads,
+              renew: env.PUBLIC_RESULTS_RENEW === true,
+              background: env.LIVE_WAIT_UNTIL ?? (() => {}),
+            }
+          : undefined;
+      if (kept && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
+        songs = await publicSongFeed({ ...kept, db: env.DB });
+      config =
+        songs?.config ??
+        (await (kept && url.pathname === "/.well-known/pirate-client.json"
+          ? publicConfiguration(kept)
+          : configuration()));
     } catch (error) {
       // While the installation is only included, give the browser a reason
       // to wait. Never expose a pending configuration or grant any capability.
@@ -2760,7 +2774,7 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
       const [posts, livePosts] = await Promise.all([
-        publicSongViews(env.DB, config, publicReads),
+        songs?.posts ?? publicSongViews(env.DB, config, publicReads),
         // The page opens without it, and its next read of the feed has it.
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
       ]);
@@ -3851,8 +3865,8 @@ export async function communityTick(env: CommunityEnv) {
   const deployment = deploymentProfile(env),
     maintenance = () => communityScheduled(env);
   if (!isWeb2Deployment(deployment)) return maintenance();
-  await warmDuring(maintenance, () =>
-    warmPublicResults(
+  await warmDuring(maintenance, async () => {
+    await warmPublicResults(
       (path, waitUntil) =>
         communityFetch(new Request(deployment.origin + path), {
           ...env,
@@ -3861,8 +3875,17 @@ export async function communityTick(env: CommunityEnv) {
           LIVE_WAIT_UNTIL: waitUntil,
         }),
       ["/api/feed", "/api/media/feed"],
-    ),
-  );
+    );
+    // A posting decision of the owner ends by itself, without a trace on the
+    // chain. What was proved under one is not kept beyond this process.
+    if (!env.DANCE_PRODUCTION_INPUTS)
+      await saveCheckedState({
+        store: keptPublicAnswers,
+        db: env.DB,
+        bucket: env.MEDIA,
+        communityId: deployment.directoryProfile.communityId,
+      });
+  });
 }
 
 export default {

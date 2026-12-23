@@ -46,12 +46,10 @@ const unchangedAfter = async (s: StallFixture, work: () => Promise<unknown>, cod
 test("a reviewed code 2004 is refused, reopens the service for every community and leaves its creator free to submit again", { timeout: 300_000 }, async () => {
   const s = await stallFixture({ second: true });
   try {
-    s.identify.push(Response.json({ status: { code: 2004 } }));
-    const song = await s.song(0), other = await s.song(1, "distinct"), op = await operator(s);
-    await s.f.runShared(song.id);
-    // A repeat would be due by now, inside the owner's one-hour window.
+    // Changed: the service now ends such a song by itself, so this one is a row
+    // that an earlier version left at the gate, before any new run has seen it.
+    const song = await s.stored({ status: { code: 2004 } }), other = await s.song(1, "distinct"), op = await operator(s);
     s.clock.offset += minutes(2);
-    await s.f.runShared(song.id);
     await s.f.runShared(other.id);
     assert.equal(s.sent.identifies, 1);
     assert.equal(await s.gate(), song.id);
@@ -146,9 +144,9 @@ test("a late reply after a refusal is harmless on an installation still without 
 test("a worker or another operator that moves first wins", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    s.identify.push(html(503));
-    const song = await s.song();
-    await s.f.runShared(song.id);
+    // Changed: a 503 no longer keeps the gate, so this row is one that an earlier
+    // version left there. Giving back an unsent repeat frees the gate as well.
+    const song = await s.stored({ busy: true }, 503);
     assert.equal((await inspect(s)).reason, "identification_repeating");
     s.clock.offset += minutes(60);
     const seen = await inspect(s);
@@ -166,6 +164,8 @@ test("a worker or another operator that moves first wins", { timeout: 60_000 }, 
     assert.equal(await s.gate(), song.id);
     assert.equal((await s.reservation(song.id)).state, "identification_unknown");
     await repeat.release();
+    assert.equal(await s.gate(), null);
+    await s.f.db.prepare("UPDATE shared_recognition_original_gate SET reservation_id=?").bind(song.id).run();
     assert.deepEqual(await s.call(song.id), call);
     const results = await Promise.all([resolve(s, seen), resolve(s, seen)]);
     assert.equal(results[0]!.dispositionSha256, results[1]!.dispositionSha256);
@@ -222,14 +222,15 @@ for (const [name, answer, alter] of [
   } finally { await s.f.dispose(); }
 });
 
-for (const [name, answer, alter, reason] of [
-  ["an ambiguous match", { status: { code: 0 }, metadata: { music: [{}] } }, null, "match_unresolved"],
-  ["an altered answer", { status: { code: 2004 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
-  ["an answer from another request", { status: { code: 2004 } }, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
+for (const [name, status, answer, alter, reason] of [
+  ["an ambiguous match", 200, { status: { code: 0 }, metadata: { music: [{}] } }, null, "match_unresolved"],
+  // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
+  ["an altered answer", 403, { status: { code: 2004 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
+  ["an answer from another request", 403, { status: { code: 2004 } }, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
 ] as const) test(`${name} stays closed`, { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    s.identify.push(Response.json(answer));
+    s.identify.push(Response.json(answer, { status }));
     const song = await s.song();
     await s.f.runShared(song.id);
     if (alter) await s.f.db.prepare(alter).run();
@@ -243,7 +244,8 @@ for (const [name, answer, alter, reason] of [
 test("a database without the audit table refuses every resolution", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    s.identify.push(Response.json({ status: { code: 2004 } }));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
+    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 403 }));
     const song = await s.song();
     await s.f.runShared(song.id);
     const seen = await inspect(s);

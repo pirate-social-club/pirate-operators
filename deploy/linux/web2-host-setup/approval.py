@@ -17,12 +17,14 @@ class ApprovalSteps(Record):
         attempt, signature or registration. The result holds for one file."""
         pin = self.saved["files"]["provision.json"]
         if self.done.get("recognition", {}).get("checkedSha256") == pin:
+            self.checked = True
             return
         if self.key is None:
             raise Stop("awaiting_recognition_check", 3, **KEY_AGAIN)
         self.done.pop("recognition", None)
         self.step("recognition", self.recognition_check)
         require(self.done["recognition"]["checkedSha256"] == pin, "recognition_checked_another_file")
+        self.checked = True
 
     def recognition_check(self):
         chosen = self.c["recognition"]

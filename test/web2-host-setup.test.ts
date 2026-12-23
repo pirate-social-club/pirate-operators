@@ -535,7 +535,10 @@ class Ends(m.Setup):
     def main(self, *args):
         assert self.key and not os.path.lexists(self.c["recognition"]["credentials"])
         if way == "pause": raise m.Stop("some_pause", 3)
-        if way == "refusal": raise m.Stop("some_refusal")
+        if way == "earlier": self.done = {"recognition": {"checkedSha256": "0" * 64}}
+        if way == "checked": self.checked = True
+        if way == "signed": self.done = {"signed": True}
+        if way in ("refusal", "earlier", "checked", "signed"): raise m.Stop("some_refusal")
         if way == "crash": raise ValueError(self.key)
         if way == "running": print("ready", flush=True); time.sleep(30)
 if way == "reading":
@@ -573,6 +576,9 @@ test("setup removes the provider key file on every exit", async t => {
   const paused = await attempt("pause"), refused = await attempt("refusal");
   assert.deepEqual([paused.code, JSON.parse(paused.output)], [3, { status: "some_pause", ...again }]);
   assert.deepEqual([refused.code, JSON.parse(refused.output)], [1, { error: "some_refusal", ...again }]);
+  // An earlier check can be for another services file. One of this run, or a signature, makes the key unnecessary.
+  assert.deepEqual(JSON.parse((await attempt("earlier")).output), { error: "some_refusal", ...again });
+  for (const way of ["checked", "signed"]) assert.deepEqual(JSON.parse((await attempt(way)).output), { error: "some_refusal" });
   assert.deepEqual(await attempt("crash"), { code: 1, killed: null, output: '{"error": "setup_failed", "type": "ValueError"}\n' });
   if (process.getuid!() !== 0) assert.match((await attempt("root")).output, /root_required/); // The unmodified program.
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) for (const way of ["reading", "running"]) {

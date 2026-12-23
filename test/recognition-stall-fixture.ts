@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import type { RecognitionGateAlert } from "../packages/recognition/gate-watch.ts";
 import type { RecognitionFailureEvent } from "../packages/recognition/failure-diagnostics.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
+import { canonical, hashText } from "../packages/community/common.ts";
 import { reservationId } from "../packages/recognition/intent.ts";
 import { reservationClient } from "../packages/recognition/reservation-client.ts";
 import { otherOwner, reservationFixture } from "./recognition-reservation-fixture.ts";
@@ -14,7 +15,7 @@ import { rows, submit } from "./recognition-reservation-helpers.ts";
 export const minutes = (n: number) => n * 60_000;
 type Answer = Response | Error | ((request: Request) => Response | Promise<Response>);
 
-export async function stallFixture(options: { second?: boolean; providerTimer?: ProviderDeadlineTimer } = {}) {
+export async function stallFixture(options: { second?: boolean; providerTimer?: ProviderDeadlineTimer; windowSeconds?: number } = {}) {
   const clock = { offset: 0 }, now = () => Date.now() + clock.offset;
   const failures: RecognitionFailureEvent[] = [], alerts: RecognitionGateAlert[] = [], identify: Answer[] = [], upload: Answer[] = [];
   const sent = { identifies: 0, uploads: 0, deletes: 0 };
@@ -27,7 +28,7 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
   };
   const f = await reservationFixture({
     ...(options.second ? { secondCommunity: true, secondCreator: otherOwner } : {}),
-    serviceNow: now, clientNow: now, providerTimer: options.providerTimer,
+    serviceNow: now, clientNow: now, providerTimer: options.providerTimer, windowSeconds: options.windowSeconds,
     diagnostics: event => { failures.push(event); }, gateAlerts: alert => { alerts.push(alert); }, timingDiagnostics() {}, reservationTimingDiagnostics() {},
     wrapProvider: inner => ({
       async request(request) {
@@ -73,6 +74,19 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
       const song = await submit(f, index, encoding);
       await song.app.deliver(song.jobId);
       return { ...song, id: reservationId(song.intent) };
+    },
+    /** A song at the gate whose saved answer is this one, as version 977a988d
+     * leaves it. A real run makes every row and charge, also the community's own;
+     * only the answer is replaced. */
+    async stored(answer: unknown, status = 200, index = 0) {
+      const song = await this.song(index), body = JSON.stringify(answer);
+      identify.push(Response.json({ refused: true }, { status: 403 }));
+      await f.runShared(song.id);
+      const call = await this.call(song.id);
+      assert.deepEqual([call?.state, await this.gate()], ["received", song.id]);
+      await f.db.prepare("UPDATE shared_recognition_original_calls SET receipt_json=? WHERE reservation_id=?")
+        .bind(canonical({ ...JSON.parse(String(call!.receipt_json)), status, body, bodySha256: hashText(body) }), song.id).run();
+      return song;
     },
   };
 }

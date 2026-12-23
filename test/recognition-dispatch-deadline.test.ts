@@ -89,7 +89,7 @@ test("a host authorization longer than the deadline still sends the original ide
 });
 
 /** What a failed run left for the next one: no journaled call, the reservation
- * still queued, the namespace fence and both charges kept, and nothing sent. */
+ * still queued, both charges kept, and nothing sent. */
 async function leftBehind(f: ReservationFixture, sends: number) {
   const [reservation] = await rows(f.db, "shared_recognition_reservations"), [gate] = await rows(f.db, "shared_recognition_original_gate");
   return {
@@ -98,7 +98,8 @@ async function leftBehind(f: ReservationFixture, sends: number) {
     charges: (await rows(f.db, "shared_recognition_quota_charges")).length, sends,
   };
 }
-const LEFT_QUEUED = { calls: 0, reservation: "queued", fenceHeld: true, charges: 2, sends: 0 };
+// The fence is free: a song that has sent nothing gives it up while it waits, so it cannot stop the others.
+const LEFT_QUEUED = { calls: 0, reservation: "queued", fenceHeld: false, charges: 2, sends: 0 };
 
 test("a refused host authorization sends nothing, leaves the reservation queued, and the next run sends exactly once", async () => {
   const events: string[] = [], clock = deadlineClock(events), failures: RecognitionFailureEvent[] = [];
@@ -218,6 +219,41 @@ test("a deadline timer that fails to arm sends nothing, leaves the reservation q
     assert.deepEqual((await rows(f.db, "shared_recognition_quota_charges")).filter(c => c.operation_id === calls[0]!.operation_id), charges,
       "recovery keeps the same two charges");
     assert.equal(clock.pending(), 0);
+  } finally { await f.dispose(); }
+});
+
+test("while a song whose deadline timer failed to arm waits, another song takes the fence and sends exactly once", async () => {
+  const events: string[] = [], clock = deadlineClock(events);
+  let sends = 0, broken = true;
+  const timer: ProviderDeadlineTimer = {
+    set(expire, ms) { if (broken) { broken = false; throw Error("simulated timer setup failure"); } return clock.timer.set(expire, ms); },
+    clear: handle => clock.timer.clear(handle),
+  };
+  const f = await reservationFixture({
+    providerTimer: timer,
+    wrapProvider: inner => ({ request(request) { if (identifies(request)) sends++; return inner.request(request); } }),
+  });
+  try {
+    const waiting = await submit(f);
+    await waiting.app.deliver(waiting.jobId);
+    const [first] = await rows(f.db, "shared_recognition_reservations");
+    await f.runShared(String(first!.reservation_id));
+    assert.deepEqual(await leftBehind(f, sends), LEFT_QUEUED);
+
+    const other = await submit(f, 0, "distinct");
+    await other.app.deliver(other.jobId);
+    const second = (await rows(f.db, "shared_recognition_reservations")).find(r => r.reservation_id !== first!.reservation_id);
+    await f.runShared(String(second!.reservation_id));
+    assert.equal(sends, 1, "the other song was sent, once");
+    assert.deepEqual((await rows(f.db, "shared_recognition_original_calls")).map(c => [c.reservation_id, c.state]), [[second!.reservation_id, "received"]]);
+    assert.equal((await rows(f.db, "shared_recognition_reservations")).find(r => r.reservation_id === first!.reservation_id)!.state, "queued");
+
+    // Both end, each with one original identification of its own.
+    assert.equal((await drive(f, other.jobId)).phase, "published");
+    assert.equal((await drive(f, waiting.jobId)).phase, "published");
+    assert.deepEqual((await rows(f.db, "shared_recognition_original_calls")).map(c => [c.reservation_id, c.state]),
+      [[second!.reservation_id, "received"], [first!.reservation_id, "received"]]);
+    assert.equal(sends, 2 + (await rows(f.db, "shared_recognition_recordings")).length, "two original identifications, then catalog verification");
   } finally { await f.dispose(); }
 });
 

@@ -44,7 +44,10 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   enrollmentLeaseMs?:number;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport;
   /** The recognition service's clock in milliseconds; the communities keep real time unless clientNow is set. */
   serviceNow?:()=>number;
-  clientNow?:()=>number}={}) {
+  clientNow?:()=>number;
+  /** How long the grants and the owner's authorization last; one hour unless set. */
+  windowSeconds?:number}={}) {
+  const window=options.windowSeconds===undefined?{}:{grantSeconds:options.windowSeconds,ownerSeconds:options.windowSeconds};
   const hasSecond = options.secondCommunity ?? Boolean(options.secondCreator);
   const mf = new Miniflare({
     modules: true,
@@ -85,6 +88,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   const a = await catalogCommunityFixture(profile, transport, {}, {
     ownerWallet: recognitionOwner.address,
     now: options.clientNow,
+    ...window,
   });
   const communityFixtures = [a];
   if (hasSecond) {
@@ -99,6 +103,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
         origin: "https://second-community.example",
       },
       now: options.clientNow,
+      ...window,
     });
     communityFixtures.push(b);
   }
@@ -193,7 +198,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
     withdrawOnChain:(community:string,postId:string)=>{withdrawn.add(community+":"+postId);},
     fetch:transport,beforeSign:(hook:()=>Promise<void>)=>{nextSign=hook;},async deliverShared(){const message=wakes.shift();if(!message)return;await runtime.queue({messages:[{body:message,ack(){},retry(){wakes.push(message);}} as unknown as Message<RecognitionWake>]});},
     /** One queue run of a reservation through the actual queue entrypoint; a failure is logged and retried later, not thrown. */
-    runShared:(reservationId:string)=>runtime.queue({messages:[{body:{kind:'reservation',reservationId},ack(){},retry(){}} as unknown as Message<RecognitionWake>]}),
+    runShared:(reservationId:string,message:Partial<Message<RecognitionWake>>={})=>runtime.queue({messages:[{body:{kind:'reservation',reservationId},ack(){},retry(){},...message} as unknown as Message<RecognitionWake>]}),
     /** One queue run of a recording through the actual queue entrypoint; a failure is logged, not thrown. */
     runRecording:(recordingId:string)=>runtime.queue({messages:[{body:{kind:'recording',recordingId},ack(){},retry(){}} as unknown as Message<RecognitionWake>]}),
     recoverShared:()=>runtime.scheduled(),restart:()=>{runtime=build();},

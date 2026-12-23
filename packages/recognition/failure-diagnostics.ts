@@ -5,6 +5,7 @@
 import { CommunityError } from "../community/common.ts";
 import { failedStage } from "../moderation/failure-stage.ts";
 import type { RecognitionAction } from "./authorization.ts";
+import type { CanonicalAction } from "./canonical-protocol.ts";
 
 export const recognitionFailureStages = [
   // Either entry point.
@@ -112,6 +113,29 @@ export function withUpstreamStatus<T extends object>(error: T, status: number): 
   if (Number.isInteger(status) && status >= 100 && status <= 599 && !upstreamStatuses.has(error)) upstreamStatuses.set(error, status);
   return error;
 }
+
+/** One question to a community that got no complete answer within its limit. */
+export interface RecognitionHostTimeoutEvent {
+  event: "recognition_host_timeout";
+  action: CanonicalAction;
+  attempt: number;
+  /** The same question is asked again at once, with a new signature. */
+  repeated: boolean;
+  waitedMs: number;
+  limitMs: number;
+}
+/** One JSON line with a fixed vocabulary, so no address or content can be in it. */
+export const logRecognitionHostTimeout = (event: RecognitionHostTimeoutEvent) => {
+  console.error(JSON.stringify(event));
+};
+const hostTimeouts = new WeakSet<object>();
+/** Marks an error as nothing but a community that did not answer in time. */
+export function markHostTimeout(error: unknown) {
+  if (typeof error === "object" && error !== null) hostTimeouts.add(error);
+  return error;
+}
+export const isHostTimeout = (error: unknown) =>
+  typeof error === "object" && error !== null && hostTimeouts.has(error);
 
 /** Bounded code: a CommunityError code, a deadline or cancellation, or "unexpected". */
 export function recognitionFailureCode(error: unknown): string {

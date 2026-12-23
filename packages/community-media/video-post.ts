@@ -1,6 +1,5 @@
 import {
   decodeEventLog,
-  keccak256,
   type Hex,
   type TransactionReceipt,
 } from "viem";
@@ -16,7 +15,12 @@ import {
 import type { CommunityConfig } from "../community/config-manifest.ts";
 import { fetchPublicIpfs } from "../community/ipfs.ts";
 import { ipfsUri } from "../community/manifest-core.ts";
-import { postsAbi, publicationEvent } from "../community/post-chain.ts";
+import {
+  checkPostsDeployment,
+  postsAbi,
+  publicationEvent,
+  together,
+} from "../community/post-chain.ts";
 import {
   quarantined,
   type PublicationEvent,
@@ -306,21 +310,27 @@ async function blockHash({ client }: PublicReadPorts, blockNumber: bigint) {
 
 // Pin the hash before reading deployment state so the final check also
 // covers runtime and Directory verification at this height.
-async function pinHead(
+async function pinHead<T>(
   reads: PublicReadPorts,
   config: CommunityConfig,
-  requested?: VideoHead,
-): Promise<VideoHead | null> {
+  requested: VideoHead | undefined,
+  /** Reads that wait only for the pinned hash. */
+  alongside: (head: VideoHead) => Promise<T>,
+): Promise<{ head: VideoHead; alongside: T } | null> {
   const { client, profile } = reads;
   const pin = requested === undefined ? undefined : { ...requested };
-  insist(
-    (await client.getChainId()) === 6343 &&
-      config.chainId === 6343 &&
-      profile.address === config.postsContract,
-    "wrong_posts_profile",
-    503,
-  );
-  const tip = await client.getBlockNumber({ cacheTime: 0 });
+  const [, tip] = await together([
+    client.getChainId().then((chainId) =>
+      insist(
+        chainId === 6343 &&
+          config.chainId === 6343 &&
+          profile.address === config.postsContract,
+        "wrong_posts_profile",
+        503,
+      ),
+    ),
+    client.getBlockNumber({ cacheTime: 0 }),
+  ]);
   insist(typeof tip === "bigint", "video_block_unavailable", 503);
   const blockNumber = pin ? pin.blockNumber : tip - 1n;
   insist(typeof blockNumber === "bigint", "invalid_block", 503);
@@ -332,26 +342,11 @@ async function pinHead(
   const hash = await blockHash(reads, blockNumber);
   if (pin && hash !== bytes32(pin.blockHash)) return null;
   const head = Object.freeze({ blockNumber, blockHash: hash });
-  const [code, directory] = await Promise.all([
-    client.getCode({ address: profile.address, blockNumber }),
-    client.readContract({
-      address: profile.address,
-      abi: postsAbi,
-      functionName: "directory",
-      blockNumber,
-    }),
+  const [, also] = await together([
+    checkPostsDeployment(client, profile, config, blockNumber),
+    alongside(head),
   ]);
-  insist(
-    code && keccak256(code) === profile.runtimeCodeHash,
-    "posts_code_changed",
-    503,
-  );
-  insist(
-    directory.toLowerCase() === config.directory,
-    "posts_directory_changed",
-    503,
-  );
-  return head;
+  return { head, alongside: also };
 }
 
 // The lease handler can only turn our own definitive publication outcomes
@@ -397,9 +392,17 @@ async function readRevision(
   history: CommunityConfig[],
   head: VideoHead,
   resolveSong: ResolveSong,
-  journalReceipt?: TransactionReceipt,
+  journal?: { receipt: TransactionReceipt; postId: Hex },
 ): Promise<VideoReplayResult> {
   const { client, profile } = reads;
+  const readPost = (communityId: Hex, postId: Hex) =>
+    client.readContract({
+      address: profile.address,
+      abi: postsAbi,
+      functionName: "getPost",
+      args: [communityId, postId],
+      blockNumber: head.blockNumber,
+    });
   let event: PublicationEvent | undefined;
   try {
     insist(typeof log.blockNumber === "bigint", "invalid_block");
@@ -417,13 +420,18 @@ async function readRevision(
   if (log.blockNumber > head.blockNumber)
     return { kind: "retry", reason: "posts_not_confirmed" };
   try {
-    const canonicalHash = await blockHash(reads, log.blockNumber);
+    // Asked together, judged in the same order as before: the block first.
+    const canonicalRead = blockHash(reads, log.blockNumber),
+      receiptRead = journal
+        ? Promise.resolve(journal.receipt)
+        : client.getTransactionReceipt({ hash: log.transactionHash }),
+      postRead = journal && readPost(config.communityId, journal.postId);
+    await Promise.allSettled([canonicalRead, receiptRead, postRead]);
+    const canonicalHash = await canonicalRead;
     if (canonicalHash !== log.blockHash)
       return { kind: "removed", canonicalHash };
     if (log.removed) return { kind: "ignore" };
-    const receipt =
-      journalReceipt ??
-      (await client.getTransactionReceipt({ hash: log.transactionHash }));
+    const receipt = await receiptRead;
     const matches = receipt.logs.filter((x) => x.logIndex === log.logIndex);
     const source = matches[0];
     if (
@@ -461,13 +469,9 @@ async function readRevision(
     );
     if (quarantined(event, log.blockNumber, history, config))
       return { kind: "suppressed", reason: "quarantined", event };
-    const current = await client.readContract({
-      address: profile.address,
-      abi: postsAbi,
-      functionName: "getPost",
-      args: [event.communityId, event.postId],
-      blockNumber: head.blockNumber,
-    });
+    const current = await (event.postId === journal?.postId && postRead
+      ? postRead
+      : readPost(event.communityId, event.postId));
     if (current.revision > BigInt(event.revision))
       return { kind: "suppressed", reason: "superseded", event };
     if (
@@ -520,34 +524,64 @@ function journalLog(
   return log;
 }
 
+/** The song a record names, asked for as soon as the block is pinned. */
+interface ExpectedSong {
+  key: string;
+  revision: number;
+  /** Set only when the song itself was the reason a video was refused. */
+  refusal?: { error: unknown };
+}
+
 async function readBatch(
   inputs: readonly ({ log: IndexedLog } | JournalLocation)[],
   config: CommunityConfig,
   reads: PublicReadPorts,
   resolveSong: ResolveSong,
   pin?: VideoHead,
+  expected?: ExpectedSong,
 ): Promise<{ head: VideoHead | null; results: VideoReplayResult[] }> {
   const reorg = () => ({
     head: null,
     results: inputs.map(() => ({ kind: "reorg" as const })),
   });
+  let early: ReturnType<ResolveSong> | undefined;
+  // The song counts only where the proved post asks for it, so a video that is
+  // refused for its own reason keeps that reason.
+  const songOfPost: ResolveSong = async (key, revision, head) => {
+    const named = key === expected?.key && revision === expected.revision;
+    try {
+      return await (named && early ? early : resolveSong(key, revision, head));
+    } catch (error) {
+      if (expected) expected.refusal = { error };
+      throw error;
+    }
+  };
   try {
-    const head = await pinHead(reads, config, pin);
-    if (!head) return reorg();
+    const pinned = await pinHead(reads, config, pin, (head) => {
+      if (expected) {
+        early = (async () => resolveSong(expected.key, expected.revision, head))();
+        early.catch(() => {});
+      }
+      return together(
+        inputs.map((input) =>
+          "log" in input
+            ? undefined
+            : reads.client.getTransactionReceipt({
+                hash: input.transactionHash,
+              }),
+        ),
+      );
+    });
+    if (!pinned) return reorg();
+    const { head, alongside: receipts } = pinned;
     const history = reads.configurationHistory
       ? [...(await reads.configurationHistory())]
       : [config];
     const results: VideoReplayResult[] = [];
-    for (const input of inputs) {
-      let log: IndexedLog;
-      let receipt: TransactionReceipt | undefined;
-      if ("log" in input) log = input.log;
-      else {
-        receipt = await reads.client.getTransactionReceipt({
-          hash: input.transactionHash,
-        });
-        log = journalLog(receipt, config, input);
-      }
+    for (const [index, input] of inputs.entries()) {
+      const receipt = receipts[index];
+      const log =
+        "log" in input ? input.log : journalLog(receipt!, config, input);
       results.push(
         await readRevision(
           log,
@@ -555,8 +589,8 @@ async function readBatch(
           reads,
           history,
           head,
-          resolveSong,
-          receipt,
+          songOfPost,
+          "log" in input ? undefined : { receipt: receipt!, postId: input.postId },
         ),
       );
     }
@@ -564,7 +598,11 @@ async function readBatch(
       return reorg();
     return { head, results };
   } catch (error) {
+    if (expected) expected.refusal = undefined;
     return { head: null, results: inputs.map(() => retry(error)) };
+  } finally {
+    // No read or index write of this check outlives it.
+    await Promise.allSettled([early]);
   }
 }
 
@@ -614,7 +652,10 @@ export async function goldskyVideo(
   return null;
 }
 
-export async function verifiedVideo(
+/** Proves a record's published video and its song, and names the block this was
+ * proved at. When the song was the reason to refuse, the error carries the
+ * song's own error as its cause. */
+export async function verifiedVideoAt(
   record: MediaRecord,
   config: CommunityConfig,
   reads: PublicReadPorts,
@@ -626,15 +667,26 @@ export async function verifiedVideo(
     "video_post_missing",
     503,
   );
-  const { results } = await readBatch(
+  const expected: ExpectedSong = {
+    key: record.songKey,
+    revision: record.songRevision,
+  };
+  const { head, results } = await readBatch(
     [{ transactionHash: journal.transactionHash, postId: journal.postId }],
     config,
     reads,
     resolveSong,
+    undefined,
+    expected,
   );
   const result = results[0]!;
+  const refused = (reason: string) => {
+    const error = new CommunityError(reason, 503);
+    if (expected.refusal) error.cause = expected.refusal.error;
+    return error;
+  };
   if (result.kind === "retry" || result.kind === "invalid")
-    throw new CommunityError(result.reason, 503);
+    throw refused(result.reason);
   if (result.kind === "reorg" || result.kind === "removed")
     throw new CommunityError("video_chain_reorganized", 503);
   if (result.kind === "ignore")
@@ -644,9 +696,10 @@ export async function verifiedVideo(
     (result.reason === "video_song_changed" ||
       result.reason === "video_manifest_invalid")
   )
-    throw new CommunityError(result.reason, 503);
+    throw refused(result.reason);
   insist(
-    result.kind === "upsert" &&
+    head &&
+      result.kind === "upsert" &&
       canonical(result.video) ===
         canonical(videoManifest(record, config, journal)) &&
       journal.video.byteLength === record.rendition?.bytes &&
@@ -654,5 +707,8 @@ export async function verifiedVideo(
     "video_post_unavailable",
     503,
   );
-  return journal.video;
+  return { video: journal.video, head };
+}
+export async function verifiedVideo(...args: Parameters<typeof verifiedVideoAt>) {
+  return (await verifiedVideoAt(...args)).video;
 }

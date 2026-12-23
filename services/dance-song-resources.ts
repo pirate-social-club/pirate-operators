@@ -16,6 +16,7 @@ import type { IndexedPost } from "../packages/community/post-index.ts";
 import {
   postsAbi,
   publicationEvent,
+  together,
   verifiedPostsHead,
 } from "../packages/community/post-chain.ts";
 import {
@@ -237,59 +238,70 @@ export function createDanceSongResources(input: {
       "dance_publication_index_pending",
       503,
     );
-    const checkpoint = await reads.client.getBlock({
-      blockNumber: BigInt(scan.next_block) - 1n,
-    });
-    insist(
-      checkpoint.hash === scan.checkpoint_hash,
-      "dance_publication_checkpoint_changed",
-      503,
-    );
-    const history = reads.configurationHistory
-      ? [...(await reads.configurationHistory())]
-      : [config];
-    // Snapshot ONCE, then verify these exact bytes/provenance using the same
-    // owned posts ABI/event/schema helpers as indexedPublicPosts. Rereading a
-    // mutable index row after verification must never choose a new fence value.
-    const row = await db
-      .prepare(
-        "SELECT * FROM public_post_revisions WHERE community_id=? AND post_id=? AND revision=?",
-      )
-      .bind(community, s.postId, s.songRevision)
-      .first<IndexedPost>();
-    insist(
-      row && row.quarantined === 0 && BigInt(row.block_number) <= head,
-      "dance_publication_missing",
-      503,
-    );
-    const event = publicationEvent(
-      {
-        communityId: row.community_id,
-        postId: row.post_id,
-        authorId: row.author_id,
-        kind: 0,
-        revision: BigInt(row.revision),
-        configurationRevision: BigInt(row.configuration_revision),
-        manifestURI: row.manifest_uri,
-        manifestSha256: row.manifest_sha256,
-      },
-      reads.profile,
-    );
-    insist(
-      !quarantined(event, BigInt(row.block_number), history, config),
-      "dance_publication_quarantined",
-      503,
-    );
-    const [onchain, block, receipt] = await Promise.all([
-      reads.client.readContract({
-        address: reads.profile.address,
-        abi: postsAbi,
-        functionName: "getPost",
-        args: [community, s.postId as Hex],
-        blockNumber: head,
-      }),
-      reads.client.getBlock({ blockNumber: BigInt(row.block_number) }),
-      reads.client.getTransactionReceipt({ hash: row.transaction_hash }),
+    const { next_block, checkpoint_hash } = scan;
+    const sameCheckpoint = async () => {
+      const checkpoint = await reads.client.getBlock({
+        blockNumber: BigInt(next_block) - 1n,
+      });
+      insist(
+        checkpoint.hash === checkpoint_hash,
+        "dance_publication_checkpoint_changed",
+        503,
+      );
+    };
+    const proofOfRow = async () => {
+      const history = reads.configurationHistory
+        ? [...(await reads.configurationHistory())]
+        : [config];
+      // Snapshot ONCE, then verify these exact bytes/provenance using the same
+      // owned posts ABI/event/schema helpers as indexedPublicPosts. Rereading a
+      // mutable index row after verification must never choose a new fence value.
+      const row = await db
+        .prepare(
+          "SELECT * FROM public_post_revisions WHERE community_id=? AND post_id=? AND revision=?",
+        )
+        .bind(community, s.postId, s.songRevision)
+        .first<IndexedPost>();
+      insist(
+        row && row.quarantined === 0 && BigInt(row.block_number) <= head,
+        "dance_publication_missing",
+        503,
+      );
+      const event = publicationEvent(
+        {
+          communityId: row.community_id,
+          postId: row.post_id,
+          authorId: row.author_id,
+          kind: 0,
+          revision: BigInt(row.revision),
+          configurationRevision: BigInt(row.configuration_revision),
+          manifestURI: row.manifest_uri,
+          manifestSha256: row.manifest_sha256,
+        },
+        reads.profile,
+      );
+      insist(
+        !quarantined(event, BigInt(row.block_number), history, config),
+        "dance_publication_quarantined",
+        503,
+      );
+      const [onchain, block, receipt] = await Promise.all([
+        reads.client.readContract({
+          address: reads.profile.address,
+          abi: postsAbi,
+          functionName: "getPost",
+          args: [community, s.postId as Hex],
+          blockNumber: head,
+        }),
+        reads.client.getBlock({ blockNumber: BigInt(row.block_number) }),
+        reads.client.getTransactionReceipt({ hash: row.transaction_hash }),
+      ]);
+      return { history, row, event, onchain, block, receipt };
+    };
+    // A replaced checkpoint is still the first reason to refuse.
+    const [, { history, row, event, onchain, block, receipt }] = await together([
+      sameCheckpoint(),
+      proofOfRow(),
     ]);
     insist(
       onchain.authorId === row.author_id &&

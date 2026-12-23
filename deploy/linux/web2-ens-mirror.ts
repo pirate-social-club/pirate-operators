@@ -17,6 +17,7 @@ import {
 import { CommunityError, exact, insist, object, text } from "../../packages/community/common.ts";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
 import { hash, privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
+import type { CommunityMediaStorage } from "./community-media-storage.ts";
 import { filebaseIpnsCredential } from "./filebase-ipns-credential.ts";
 import {
   readPrivateBytes,
@@ -279,6 +280,8 @@ export async function openProductionWeb2EnsMirror(input: {
   bindingPolicy: Web2RuntimeBindingPolicy;
   canonicalIngress: { port: number; caFile: string };
   lease: OperationLease;
+  /** The key from "Connect storage". A projected token file outranks it. */
+  mediaStorage?: Pick<CommunityMediaStorage, "status" | "useToken">;
   provider?: EnsListenerProvider;
   fetcher?: typeof fetch;
   clientBootstrapTransport?: (request: Request) => Promise<Response>;
@@ -325,7 +328,7 @@ export async function openProductionWeb2EnsMirror(input: {
   return createWeb2EnsMirrorSetup({
     directory: stateDirectory,
     lease: input.lease,
-    ipnsCredential: filebaseIpnsCredential(stateDirectory, input.lease),
+    ipnsCredential: filebaseIpnsCredential(stateDirectory, input.lease, input.mediaStorage),
     checkedListener: {
       receipt: admission.receipt,
       async loadCar() {
@@ -360,7 +363,8 @@ export async function openProductionWeb2EnsMirror(input: {
           current.ensConfig.rpcUrl === admission.ensConfig.rpcUrl &&
           current.ensConfig.keyLabel === admission.ensConfig.keyLabel &&
           current.ensConfig.expectedIpns === admission.ensConfig.expectedIpns &&
-          current.ensConfig.allowCreate === admission.ensConfig.allowCreate,
+          current.ensConfig.allowCreate === admission.ensConfig.allowCreate &&
+          current.ensConfig.ens === admission.ensConfig.ens,
         "web2_ens_mirror_admission_pin_mismatch",
         409,
       );
@@ -428,6 +432,7 @@ export async function openInstalledCommunityEnsMirror(
   wizardDirectory: string,
   binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
   options: CommunityPackageEnsMirror,
+  mediaStorage?: Pick<CommunityMediaStorage, "status" | "useToken">,
 ) {
   const policy = verifyRecord(binding.policy, binding.trust);
   insist(
@@ -443,6 +448,7 @@ export async function openInstalledCommunityEnsMirror(
     bindingPolicy: policy,
     canonicalIngress: options.canonicalIngress,
     lease: binding.lease,
+    ...(mediaStorage ? { mediaStorage } : {}),
     ...(options.provider ? { provider: options.provider } : {}),
     ...(options.fetcher ? { fetcher: options.fetcher } : {}),
     ...(options.clientBootstrapTransport

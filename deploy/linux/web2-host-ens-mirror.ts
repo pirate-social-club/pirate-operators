@@ -10,7 +10,7 @@ import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mi
 
 /** What the reviewer compares, above all the IPNS key this host may publish to. */
 export interface HostEnsMirror {
-  mirrors: string[]; admissionFile?: string; admissionSha256?: string; rootCid?: string; keyLabel?: string; expectedIpns?: string; allowCreate?: boolean;
+  mirrors: string[]; ens?: string; admissionFile?: string; admissionSha256?: string; rootCid?: string; keyLabel?: string; expectedIpns?: string; allowCreate?: boolean;
 }
 
 /** The same closed list that the site and later upgrades accept. */
@@ -43,6 +43,6 @@ export async function hostEnsMirror(input: {
     throw new Error("host_setup_ens_mirror_archive_" + (error.code === "ENOENT" ? "missing"
       : error.message === "ens_mirror_car_digest_mismatch" ? "digest_mismatch" : "unreadable"), { cause: error });
   });
-  const { keyLabel, expectedIpns, allowCreate } = ensConfig;
-  return { mirrors, admissionFile, admissionSha256, rootCid: receipt.rootCid, keyLabel, ...(expectedIpns ? { expectedIpns } : {}), allowCreate };
+  const { ens, keyLabel, expectedIpns, allowCreate } = ensConfig;
+  return { mirrors, ...(ens ? { ens } : {}), admissionFile, admissionSha256, rootCid: receipt.rootCid, keyLabel, ...(expectedIpns ? { expectedIpns } : {}), allowCreate };
 }

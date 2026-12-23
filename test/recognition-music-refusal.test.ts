@@ -3,11 +3,13 @@ import test from "node:test";
 import { hashJson } from "../packages/community/common.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
+import { supersededAnswers } from "../packages/recognition/original-identification.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { journalFault } from "./recognition-journal-fault.ts";
 import { signReservation, type ReservationReceipt } from "../packages/recognition/reservation-receipt.ts";
 import { otherOwner, reservationFixture, reservationSigner } from "./recognition-reservation-fixture.ts";
 import { drive, rows, submit } from "./recognition-reservation-helpers.ts";
+import { minutes, stallFixture } from "./recognition-stall-fixture.ts";
 
 const music = { status: { code: 0 }, metadata: { music: [{ acrid: "external-track" }] } };
 
@@ -147,7 +149,8 @@ for (const [scenario, answer, prior = 0, sameCreator = false, withdraw = false] 
   ["a blank music identifier", { status: { code: 0 }, metadata: { music: [{ acrid: "   " }] } }],
   ["a duplicate across result lists", { status: { code: 0 }, metadata: { music: [{ acrid: "m" }], custom_files: [{ acrid: "m" }] } }],
   ["a blank second identifier", { status: { code: 0 }, metadata: { music: [{ acrid: "m" }, { acrid: "  " }] } }],
-  ["an inconclusive response", { status: { code: 2004 } }],
+  // Changed: code 2004 now ends its song; every other inconclusive code still waits for an operator.
+  ["an inconclusive response", { status: { code: 3000 } }],
   ["a private match missing from the active catalog", { status: { code: 0 }, metadata: { custom_files: [{ acrid: "missing" }] } }],
   ["a mixed result without a local recording", mixed],
   ["a mixed result with the same creator", mixed, 1, true],
@@ -155,12 +158,9 @@ for (const [scenario, answer, prior = 0, sameCreator = false, withdraw = false] 
   ["two possible same-creator recordings", privatePair, 2, true],
   ["a private match withdrawn before disposition", mixed, 1, false, true],
   ["a video-only result", { status: { code: 0 }, metadata: { music: [{ acrid: "excluded", user_defined: { content_type: "video_audio" } }] } }],
-  ["a changed catalog revision", music],
 ] as const) test(scenario + " keeps the unresolved original fenced", async () => {
   const { f, song, id, calls, receipts, catalog, charges } = await retainedAnswer(answer, prior, sameCreator);
   try {
-    if (answer === music)
-      await f.db.prepare("UPDATE shared_recognition_catalog_revision SET revision=revision+1").run();
     if (withdraw) {
       const [source] = await rows(f.db, "shared_recognition_publications");
       const store = new RecognitionStore(f.db, f.profile.namespace);
@@ -181,6 +181,64 @@ for (const [scenario, answer, prior = 0, sameCreator = false, withdraw = false] 
     const usage = await rows(song.app.f.community.db, "spending_reservations");
     assert.deepEqual(usage.filter(r => r.asset === "recognition_requests").map(r => r.status), ["reserved"]);
   } finally { await f.dispose(); }
+});
+
+// Changed: this was "a changed catalog revision keeps the unresolved original
+// fenced". Such an answer is asked for again, and a song that only waits for
+// that gives the gate up. Everything else it proved is still here.
+test("a match from before a catalog change waits without the gate, and a fresh match still refuses its song", async () => {
+  const s = await stallFixture();
+  try {
+    const { f } = s;
+    // Looked up ahead of time, so its repeat is not due while the other song runs.
+    s.clock.offset = minutes(20);
+    const song = await s.stored(music), db = song.app.f.community.db;
+    s.clock.offset = 0;
+    const call = (await s.call(song.id))!, receipts = await s.read("original_calls");
+    const charged = async () => (await s.read("quota_charges")).filter(c => c.operation_id === call.operation_id);
+    const charges = await charged();
+    assert.equal(charges.length, 2);
+    const operation = hashJson({ purpose: "original-identification/1", reservationId: song.id });
+    const lookup = async () => (await rows(db, "spending_reservations"))
+      .filter(r => r.asset === "recognition_requests" && r.reservation_id === operation).map(r => [r.amount, r.status, r.actual]);
+    await f.db.prepare("UPDATE shared_recognition_catalog_revision SET revision=revision+1").run();
+    await f.runShared(song.id);
+    await song.app.deliver(song.jobId);
+    assert.equal(await s.gate(), null);
+    assert.equal((await s.reservation(song.id)).state, "identification_unknown");
+    assert.deepEqual(await s.read("original_calls"), receipts);
+    assert.deepEqual(await s.read("quota_charges"), charges);
+    assert.deepEqual(await s.read("recordings"), []);
+    assert.deepEqual([s.sent.identifies, s.sent.uploads], [1, 0]);
+    assert.equal(song.app.f.posts.broadcasts(), 0);
+    assert.notEqual((await loadJob(db, song.jobId)).phase, "failed");
+    assert.deepEqual(await lookup(), [["1", "reserved", null]]);
+
+    // Meanwhile another song takes the gate and is published.
+    const other = await s.song(0, "distinct");
+    assert.equal((await drive(f, other.jobId)).phase, "published");
+    assert.equal((await s.reservation(song.id)).state, "identification_unknown");
+    assert.deepEqual(await s.call(song.id), call);
+    assert.deepEqual([s.sent.uploads, song.app.f.posts.broadcasts()], [1, 1]);
+
+    // The repeat asks about the catalog of now, and the match counts again.
+    const asked = s.sent.identifies;
+    s.clock.offset = minutes(22);
+    s.identify.push(Response.json(music));
+    await f.runShared(song.id);
+    assert.equal(s.sent.identifies, asked + 1);
+    assert.equal((await s.reservation(song.id)).state, "held");
+    assert.equal(await s.gate(), null);
+    assert.equal((await s.status(song)).state, "recognition_music_match");
+    assert.equal((await drive(f, song.jobId, 0, 5)).phase, "failed");
+    const again = (await s.call(song.id))!, first = JSON.parse(String(call.receipt_json));
+    assert.equal(again.operation_id, call.operation_id);
+    assert.deepEqual(supersededAnswers(JSON.parse(String(again.receipt_json))).map(a => a.bodySha256), [first.bodySha256]);
+    assert.deepEqual(await charged(), charges, "the repeat is not charged again");
+    assert.deepEqual(await lookup(), [["1", "settled", "1"]]);
+    assert.equal(s.sent.identifies, asked + 1);
+    assert.deepEqual([s.sent.uploads, song.app.f.posts.broadcasts()], [1, 1]);
+  } finally { await s.f.dispose(); }
 });
 
 test("a recorded catalog rejection survives a crash before the host job is parked", async () => {

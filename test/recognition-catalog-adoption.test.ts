@@ -203,7 +203,8 @@ test("a readback is refused unless an uncertain catalog effect holds the gate", 
   try {
     const op = operator(s);
     await unchanged(s, op.read, "recognition_adoption_not_applicable");
-    s.identify.push(Response.json({ status: { code: 2004 } }));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
+    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 403 }));
     const song = await s.song();
     await s.f.runShared(song.id);
     s.clock.offset += minutes(120);

@@ -16,7 +16,8 @@ import {
   syncPublicPosts,
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
-import type { PostsProfile } from "../packages/community/post-chain.ts";
+import { together, type PostsProfile } from "../packages/community/post-chain.ts";
+import type { VideoHead } from "../packages/community-media/video-post.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
@@ -31,6 +32,8 @@ export interface PublicReadPorts {
   transport?: IpfsTransport;
   contentCache?: PublicIpfsCache;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
+  /** The Directory block this request's configuration was read at. */
+  configurationBlock?: () => Promise<VideoHead | undefined>;
   manifestAvailable?: (hash: import("viem").Hex) => Promise<boolean>;
   /** The covers this community keeps for its songs. */
   artwork?: {
@@ -93,7 +96,38 @@ export async function publicSongs(
   config: CommunityConfig,
   ports: PublicReadPorts,
   postId?: string,
-  snapshot?: import("../packages/community-media/video-post.ts").VideoHead,
+  snapshot?: VideoHead,
+) {
+  return (await publicSongsAt(db, config, ports, postId, snapshot)).records;
+}
+/** This height with its hash: the one the song index has just saved, or the
+ * chain's when another check moved the index on. Missing it fails no answer. */
+async function pinnedBlock(
+  db: D1Database,
+  { client, profile }: PublicReadPorts,
+  blockNumber: bigint,
+): Promise<VideoHead | undefined> {
+  try {
+    const row = await db
+        .prepare(
+          "SELECT checkpoint_hash FROM chain_scan_state WHERE chain_id=? AND contract_address=? AND next_block=?",
+        )
+        .bind(6343, profile.address, (blockNumber + 1n).toString())
+        .first<{ checkpoint_hash: VideoHead["blockHash"] | null }>(),
+      blockHash = row?.checkpoint_hash ?? (await client.getBlock({ blockNumber })).hash;
+    return blockHash ? { blockNumber, blockHash } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** The songs, and with `pin` the block they were proved at. */
+async function publicSongsAt(
+  db: D1Database,
+  config: CommunityConfig,
+  ports: PublicReadPorts,
+  postId?: string,
+  snapshot?: VideoHead,
+  pin = false,
 ) {
   // The cursor can be ahead of the video snapshot. Never substitute its
   // newer Song revision for the one visible at the requested height.
@@ -105,18 +139,28 @@ export async function publicSongs(
       "posts_not_confirmed",
       503,
     );
+  }
+  const sameSnapshot = async () => {
+    if (!snapshot) return;
     const block = await ports.client.getBlock({ blockNumber: head });
     insist(block.hash === snapshot.blockHash, "video_head_changed", 503);
-  }
-  const records = await indexedPublicPosts(
-    db,
-    ports.client,
-    ports.profile,
-    history,
-    config,
-    head,
-    postId,
-  );
+  };
+  // Before the songs are read: if the chain reorganizes in between, this hash
+  // is the one that no longer exists, and nothing proved here is used later.
+  const block = pin ? await pinnedBlock(db, ports, head) : undefined;
+  // Asked together. A replaced block is still the first reason to refuse.
+  const [, records] = await together([
+    sameSnapshot(),
+    indexedPublicPosts(
+      db,
+      ports.client,
+      ports.profile,
+      history,
+      config,
+      head,
+      postId,
+    ),
+  ]);
   const visible:typeof records=[];
   for(const record of records) {
     if(record.post.schema==="pirate.community-post/4") {
@@ -130,11 +174,8 @@ export async function publicSongs(
     }
     visible.push(record);
   }
-  if (snapshot) {
-    const block = await ports.client.getBlock({ blockNumber: head });
-    insist(block.hash === snapshot.blockHash, "video_head_changed", 503);
-  }
-  return visible;
+  await sameSnapshot();
+  return { records: visible, block };
 }
 type PublicPost = Awaited<ReturnType<typeof publicSongs>>[number]["post"];
 /** A published post's pinned lyric manifest, bound to that exact post. */
@@ -171,7 +212,16 @@ export async function publicSongViews(
   config: CommunityConfig,
   ports: PublicReadPorts,
 ) {
-  const records = await publicSongs(db, config, ports),
+  return (await publicSongViewsAt(db, config, ports)).views;
+}
+/** The songs as the feed shows them, and with `pin` the block they were proved at. */
+export async function publicSongViewsAt(
+  db: D1Database,
+  config: CommunityConfig,
+  ports: PublicReadPorts,
+  pin = false,
+) {
+  const { records, block } = await publicSongsAt(db, config, ports, undefined, undefined, pin),
     views: PublicSongView[] = [];
   // A feed without pictures is still a feed.
   const artwork = records.length
@@ -207,7 +257,7 @@ export async function publicSongViews(
       ...(lyricsText !== undefined ? { lyricsText } : {}),
     });
   }
-  return views;
+  return { views, block };
 }
 export async function publicSongResource(
   request: Request,

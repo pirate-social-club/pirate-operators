@@ -222,29 +222,92 @@ test("Post waits while a newly chosen picture is still being prepared", async ({
   expect(sent).toEqual([900, 600]);
 });
 
+/** Holds the reading of one chosen file until the test ends it, or for good. */
+async function holdRead(page: Page, name: string) {
+  await page.evaluate((name) => {
+    const held: { finish: () => Promise<unknown>; fail: () => void }[] = [];
+    let holding = true;
+    const slice = File.prototype.slice;
+    File.prototype.slice = function (this: File, start?: number, end?: number, type?: string) {
+      const part = slice.call(this, start, end, type);
+      if (holding && this.name === name) {
+        const read = part.arrayBuffer.bind(part);
+        part.arrayBuffer = () =>
+          new Promise((resolve, reject) => {
+            held.push({
+              finish: () => read().then(resolve, reject),
+              fail: () => reject(new DOMException("gone", "NotReadableError")),
+            });
+          });
+      }
+      return part;
+    };
+    Object.assign(window, {
+      heldRead: {
+        fail: () => held.splice(0).forEach((read) => read.fail()),
+        finish: async () => {
+          holding = false;
+          await Promise.all(held.splice(0).map((read) => read.finish()));
+          // What waited for the read has run by now.
+          await new Promise((done) => setTimeout(done, 100));
+        },
+      },
+    });
+  }, name);
+}
+const endRead = (page: Page, how: "fail" | "finish") =>
+  page.evaluate((how) => (window as unknown as { heldRead: Record<string, () => unknown> }).heldRead[how]!(), how);
+
 test("Post waits while another recording is being read, and returns when that read fails", async ({ page }) => {
   await composer(page);
   const audio = page.getByLabel("Upload audio", { exact: true });
   await audio.setInputFiles(song("first.mp3", await silence()));
   await stems(page);
   await expect(post(page)).toBeEnabled();
-  // Hold the reading of the second recording, then let it fail.
-  await page.evaluate(() => {
-    const held: (() => void)[] = [];
-    const slice = File.prototype.slice;
-    File.prototype.slice = function (this: File, start?: number, end?: number, type?: string) {
-      const part = slice.call(this, start, end, type);
-      if (this.name === "second.mp3")
-        part.arrayBuffer = () =>
-          new Promise((_, reject) => held.push(() => reject(new DOMException("gone", "NotReadableError"))));
-      return part;
-    };
-    (window as unknown as { failRead: () => void }).failRead = () => held.splice(0).forEach((fail) => fail());
-  });
+  await holdRead(page, "second.mp3");
   await audio.setInputFiles(song("second.mp3", await silence()));
   await expect(post(page)).toBeDisabled();
-  await page.evaluate(() => (window as unknown as { failRead: () => void }).failRead());
+  await endRead(page, "fail");
   await expect(page.getByText("Choose the audio file again.")).toBeVisible();
+  await expect(post(page)).toBeEnabled();
+});
+
+// A file kept in the cloud can stall on a phone and never be read.
+for (const [entry, liveHost] of [["Upload audio", false], ["Choose a song file", true]] as const)
+  test(`a recording whose read never ends gives way to another one (${entry})`, async ({ page }) => {
+    // "Choose a song file" is on the New post screen, where a live host starts.
+    await serveCommunity(page, true, false, true, "strict-origin", {
+      loseMasterAck: false,
+      contentSecurityPolicy,
+      liveHost,
+    });
+    await page.goto(origin + "/#/publish");
+    const first = page.getByLabel(entry, { exact: true });
+    await expect(first).toBeAttached();
+    await holdRead(page, "stuck.mp3");
+    await first.setInputFiles(song("stuck.mp3", await silence()));
+    await stems(page);
+    await expect(post(page)).toBeDisabled();
+    // The form still offers a choice.
+    if (!liveHost) await expect(page.getByRole("button", { name: "Add full song", exact: true })).toBeEnabled();
+    await page.getByLabel("Upload audio", { exact: true }).setInputFiles(song("second.mp3", await silence()));
+    await expect(page.getByText("second.mp3", { exact: true })).toBeVisible();
+    await expect(post(page)).toBeEnabled();
+  });
+
+test("removing a recording ends the read of the one replacing it", async ({ page }) => {
+  await composer(page);
+  const audio = page.getByLabel("Upload audio", { exact: true });
+  await audio.setInputFiles(song("first.mp3", await silence()));
+  await stems(page);
+  await holdRead(page, "second.mp3");
+  await audio.setInputFiles(song("second.mp3", await silence()));
+  await expect(post(page)).toBeDisabled();
+  await page.getByRole("button", { name: "Remove audio", exact: true }).click();
+  await endRead(page, "finish");
+  await expect(page.getByText("second.mp3", { exact: true })).toHaveCount(0);
+  await audio.setInputFiles(song("third.mp3", await silence()));
+  await expect(page.getByText("third.mp3", { exact: true })).toBeVisible();
   await expect(post(page)).toBeEnabled();
 });
 

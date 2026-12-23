@@ -2,7 +2,7 @@
 //
 // Ways this can fail:
 // - a lost Dance command keeps its nonce, or is sent to a contract that is not the pinned one;
-// - many old posts crowd out the one that holds the open nonce;
+// - many old posts crowd out the one that holds the open nonce, or keep its receipt from being read;
 // - a fee held by somebody else is settled, or one held before a renewal is not;
 // - after a change of publisher the old address's fee is settled without a receipt.
 import assert from "node:assert/strict";
@@ -30,7 +30,8 @@ async function site(t: TestContext) {
     lines,
     posting: () =>
       firstSongRuntime(env, f.chain.current(), async () => f.chain.current(), deployment).posting,
-    confirm: () => f.chain.rpc("anvil_mine", ["0x40", "0x0"]),
+    // Anvil accepts a transaction before its block, so this waits for the receipt first.
+    confirm: () => f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] }),
   };
 }
 async function lostSong(f: Awaited<ReturnType<typeof site>>["f"]) {
@@ -117,20 +118,45 @@ for (const [name, code, status] of [
     await assert.rejects(freeOutdatedNonce(posting()));
     assert.equal(f.chain.effects.broadcasts, sent, "only the pinned contract");
 
-    await freeOutdatedNonce(posting(), { danceVerifier: verifier });
+    let now = Date.now();
+    const run = () => freeOutdatedNonce(posting(), { danceVerifier: verifier, clock: () => now }),
+      open = () => db.prepare("SELECT count(*) AS n FROM dance_outbox WHERE status='unknown'").first<number>("n");
+    await run();
     assert.equal(f.chain.effects.broadcasts - sent, 1, "the holder of the open nonce comes first");
     await confirm();
-    await freeOutdatedNonce(posting(), { danceVerifier: verifier });
+    // On the chain it no longer holds the open nonce, so it takes its turn with
+    // the others: 20 of 26 in a minute, and the rest in the next one.
+    const runsToEnd = async () => {
+      for (let runs = 1; runs <= 2; runs++) {
+        await run();
+        now += 60_000;
+        if ((await state()) !== "unknown") return runs;
+      }
+      return "not ended after two runs";
+    };
+    assert.notEqual(await runsToEnd(), "not ended after two runs");
     assert.equal(await state(), status);
     const receipt = await client.getTransactionReceipt({ hash: lost.hash as Hex });
     const ended = lines.map((line) => JSON.parse(line)).filter(({ event }) => event === "dance_command_outdated");
     assert.deepEqual(ended.map(({ id, cost }) => [id, cost]), [
       [lost.id, (receipt.gasUsed * receipt.effectiveGasPrice).toString()],
     ]);
-    await freeOutdatedNonce(posting(), { danceVerifier: verifier });
+    await run();
     assert.equal(f.chain.effects.broadcasts - sent, 1);
-    const open = await db.prepare("SELECT count(*) AS n FROM dance_outbox WHERE status='unknown'").first<number>("n");
-    assert.equal(open, 25, "the others hold later nonces and stay as they are");
+    assert.equal(await open(), 25, "the others hold later nonces and stay as they are");
+
+    // The same from every minute a turn can start in. They repeat after 13.
+    const first = now,
+      needed: (number | string)[] = [];
+    for (let minute = 0; minute < 13; minute++) {
+      await db.prepare("UPDATE dance_outbox SET status='unknown' WHERE command_id=?").bind(lost.id).run();
+      now = first + minute * 60_000;
+      needed.push(await runsToEnd());
+      assert.equal(await state(), status);
+      assert.equal(await open(), 25);
+    }
+    assert.deepEqual([...needed].sort(), [...Array(10).fill(1), ...Array(3).fill(2)], "three of them need the second run");
+    assert.equal(f.chain.effects.broadcasts - sent, 1, "and nothing is sent again");
   });
 
 test("a fee is settled only for its own owner, also after a renewal", { timeout: 180_000 }, async (t) => {
