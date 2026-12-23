@@ -2,7 +2,7 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, waitFor, within } from "storybook/test";
 import { TransactionLink } from "./live-storage-payment.tsx";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
-import type { LiveBroadcastView, LiveSetupView } from "../../../../packages/community/live.ts";
+import type { LiveBroadcastView, LivePublicationView, LiveSetupView } from "../../../../packages/community/live.ts";
 
 const createdAt = Date.UTC(2026, 10, 28, 12, 0, 0);
 const setup: LiveSetupView = {
@@ -29,6 +29,7 @@ const broadcast: LiveBroadcastView = {
   startedAtMs: createdAt,
   replayUntilMs: createdAt + 72 * 60 * 60 * 1000,
   playlistPath: "live.m3u8",
+  mediaTransport: "swarm",
   createdAtMs: createdAt,
   updatedAtMs: createdAt,
 };
@@ -44,13 +45,18 @@ function fixtureStream() {
   }
   return canvas.captureStream(1);
 }
+const publication = (saved: boolean): LivePublicationView => ({
+  mode: "swarm", playback: "direct-gateway", pendingFiles: 0, activeUploads: 0, pendingPlaylistUpdates: 0,
+  confirmedFiles: saved ? 12 : 0, confirmedPlaylistUpdates: saved ? 6 : 0, confirmedBytes: saved ? 9_000_000 : 0,
+  failedFiles: 0, ...(saved ? { finalConfirmedAtMs: createdAt + 61_000 } : {}),
+});
 function ports(): LiveBroadcastPorts {
   return {
     openPreview: async () => fixtureStream(),
     createSetup: async ({ title }) => ({ ...setup, title }),
     goLive: async () => ({ setup, broadcast }),
     readBroadcast: async () => broadcast,
-    endBroadcast: async () => ({ ...broadcast, state: "ended", endedAtMs: createdAt + 60_000 }),
+    endBroadcast: async () => ({ ...broadcast, state: "ended", endedAtMs: createdAt + 60_000, publication: publication(true) }),
     uploadFile: async () => undefined,
     startCapture: async () => ({
       error: new Promise<void>(() => undefined),
@@ -65,7 +71,7 @@ function ports(): LiveBroadcastPorts {
   };
 }
 
-type Failure = "encoder" | "takeover" | "expired" | "ended" | "camera" | "start";
+type Failure = "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
 function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
@@ -79,6 +85,9 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
           ...ports(),
           ...(props.failure === "camera" ? { openPreview: () => Promise.reject(new Error("NotAllowedError")) } : {}),
           ...(props.failure === "start" ? { goLive: () => Promise.reject(new Error("unavailable")) } : {}),
+          ...(props.failure === "no-replay" ? {
+            endBroadcast: async () => ({ ...broadcast, state: "ended" as const, publication: publication(false) }),
+          } : {}),
           checkCapture: async () => {
             if (props.failure === "encoder") throw new Error("live_capture_capability_unavailable");
           },
@@ -175,6 +184,21 @@ export const DesktopEnded: Story = {
     const canvas = await goLive(canvasElement);
     await userEvent.click(canvas.getByRole("button", { name: "End live" }));
     await canvas.findByText("Live ended");
+  },
+};
+
+/** Nothing reached viewers, so there is no replay and no post to open. */
+export const NoReplay: Story = {
+  name: "Live ended, no replay", globals: { viewport: { value: "livePhone" } }, args: { failure: "no-replay" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const start = await canvas.findByRole("button", { name: "Go live" });
+    await waitFor(() => expect(start).toBeEnabled());
+    await userEvent.click(start);
+    await userEvent.click(await canvas.findByRole("button", { name: "End live" }));
+    await canvas.findByText("No replay was saved. You can use your storage again.");
+    await expect(canvas.getByRole("button", { name: "Start again" })).toBeEnabled();
+    await expect(canvas.queryByRole("link", { name: "View post" })).toBeNull();
   },
 };
 

@@ -972,6 +972,65 @@ test("ordinary host deliberate End failure followed by clean second stop() and E
   expect(ui.host.textContent).not.toContain("incomplete");
 });
 
+// The server also answers "ended" when nothing was ever published. The post of
+// such a stream does not exist, and its storage was not used.
+const replayUntilMs = Date.UTC(2027, 0, 5, 12);
+const swarmEnd = (publication?: object) => ({
+  ...sampleBroadcast, mediaTransport: "swarm", state: "ended", endedAtMs: 2_000, replayUntilMs, ...(publication ? { publication } : {}),
+}) as LiveBroadcastView;
+const ending = (host: HTMLElement) => ({
+  text: host.querySelector("[data-live-ended]")?.textContent ?? "",
+  success: !!host.querySelector('[data-live-ended] [role="status"]'),
+  post: host.querySelector("[data-live-ended] a")?.getAttribute("href") ?? null,
+});
+
+test("a confirmed replay is the only ending with a success mark, a date and the post", async () => {
+  const ui = await mountMobileLive({ endBroadcast: async () => swarmEnd({ finalConfirmedAtMs: 3_000 }) });
+  ui.endButton().click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: true, post: sampleBroadcast.postPath });
+  expect(ending(ui.host).text).toMatch(/Watch the replay until .*5/);
+});
+
+test("a stream that was never published ends without a replay or a post", async () => {
+  const ui = await mountMobileLive({ endBroadcast: async () => swarmEnd({}) });
+  ui.endButton().click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: false, post: null });
+  expect(ending(ui.host).text).toContain("No replay was saved.");
+  expect(ending(ui.host).text).not.toContain("storage");
+});
+
+test("a paid stream that was never published starts again with the same storage", async () => {
+  const goLive = vi.fn(async () => ({ setup: sampleSetup, broadcast: sampleBroadcast }));
+  const ui = await mountMobileLive({ goLive, endBroadcast: async () => swarmEnd({}) }, sampleSetup);
+  ui.endButton().click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: false, post: null });
+  expect(ending(ui.host).text).toContain("You can use your storage again.");
+  const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  button("Start again")!.click();
+  await advance();
+  expect(ui.openPreview).toHaveBeenCalledTimes(2);
+  button("Go live")!.click();
+  await advance();
+  expect(goLive.mock.calls).toEqual([[sampleSetup.id], [sampleSetup.id]]);
+  expect(ui.host.textContent).toContain("You are live");
+});
+
+test("an End reply that does not say what was published is checked before anything is promised", async () => {
+  const readBroadcast = vi.fn<LiveBroadcastPorts["readBroadcast"]>()
+    .mockRejectedValueOnce(new Error("offline")).mockResolvedValue(swarmEnd({ finalConfirmedAtMs: 3_000 }));
+  const ui = await mountMobileLive({ endBroadcast: async () => swarmEnd(), readBroadcast });
+  ui.endButton().click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: false, post: null });
+  expect(ending(ui.host).text).toContain("Couldn’t check the replay.");
+  [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Check again")!.click();
+  await advance();
+  expect(ending(ui.host)).toMatchObject({ success: true, post: sampleBroadcast.postPath });
+});
+
 test("endBroadcast returning endReason grace_expired closes the camera and says the connection was lost", async () => {
   const ui = await mountMobileLive({
     endBroadcast: vi.fn(async () => ({

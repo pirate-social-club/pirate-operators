@@ -1075,7 +1075,10 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         if (racingEnd) await blocked;
         if (mode === "expiry during End") { await blocked; return unavailable(); }
         // A preparing stream can accept End without ever publishing the post.
-        return acknowledged || first || reserved || resumed ? Response.json({ broadcast: { ...broadcast, state: "ended" } }) : unavailable();
+        return acknowledged || first || reserved || resumed
+          ? Response.json({ broadcast: { ...broadcast, state: "ended", replayUntilMs: 72 * 60 * 60 * 1000,
+            publication: acknowledged ? { finalConfirmedAtMs: 1 } : {} } })
+          : unavailable();
       }
       throw new Error("unexpected route");
     });
