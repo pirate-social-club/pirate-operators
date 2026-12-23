@@ -3,9 +3,9 @@ import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseListenerConfig } from "../../src/listener/model.ts";
 import { PROTOCOL_VERSION, paths } from "../../src/model.ts";
-import { LISTENER_REDIRECTS, listenerDocuments } from "../build-listener.ts";
 import { PACKING, listFiles, packDirectory } from "./car.ts";
-import { sha256Hex } from "./release.ts";
+import { LISTENER_REDIRECTS, listenerDocuments } from "./listener-documents.ts";
+import { sha256Hex, type FileDigest } from "./release.ts";
 
 export async function verifyListenerArchive(
   outDir: string,
@@ -13,6 +13,9 @@ export async function verifyListenerArchive(
     canonicalOrigin: string;
     expectedCommunityId: string;
     sourceCommit: string;
+    /** Facts held outside this directory, so its own release.json cannot
+     * vouch for a changed asset or version. */
+    release?: { version: string; entry: string; assets: readonly FileDigest[] };
   },
 ) {
   const { canonicalOrigin, expectedCommunityId, sourceCommit } = pins;
@@ -35,6 +38,7 @@ export async function verifyListenerArchive(
     !isDeepStrictEqual(release.protocolVersions, [PROTOCOL_VERSION]) ||
     record.schema !== "pirate.web-car/1" ||
     record.release !== release.version ||
+    (pins.release && release.version !== pins.release.version) ||
     [release, record].some(
       (item) =>
         item.mode !== "listener" ||
@@ -86,7 +90,10 @@ export async function verifyListenerArchive(
         asset.bytes > 0 &&
         /^\/app\/assets\/.+\.js$/.test(asset.path),
     ) ||
-    !isDeepStrictEqual(assets, release.assets)
+    !isDeepStrictEqual(assets, release.assets) ||
+    (pins.release &&
+      (release.entry !== pins.release.entry ||
+        !isDeepStrictEqual(assets, pins.release.assets)))
   )
     throw new Error("listener_assets_mismatch");
   const packed = await packDirectory(site);

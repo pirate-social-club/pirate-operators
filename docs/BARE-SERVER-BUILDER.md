@@ -11,7 +11,7 @@ Text under a heading that ends in “for the earlier release” was written for 
 | The six release files | Administrator, operator | `shipmentSha256`, `receiverSha256` and `setupSha256` |
 | `operator-tools.tar.gz` and `operator-tools.json` | Operator | The archive’s SHA-256 |
 | The Worker file | Operator | Its SHA-256, as `WORKERS_SHA256` |
-| For an ENS mirror only, `site.car` and `receipt.json` | Operator | The `rootCid` and `carSha256` of the receipt. Build them from the release commit with [the archive command](BARE-SERVER-GUIDE.md#archive-and-admission-for-an-ens-mirror) and the operator’s hostname and community ID. Keep them outside the shipment folder |
+| Only for an ENS mirror set up [by hand](self-hosting/host-setup.md#ens-mirror-from-the-first-day), `site.car` and `receipt.json` | Operator | The `rootCid` and `carSha256` of the receipt. Build them from the release commit with [the archive command](self-hosting/host-setup.md#build-and-check-the-archive) and the operator’s hostname and community ID. Keep them outside the shipment folder |
 | The settings the release was built with | Owner, operator | None. Say which of Study, Karaoke, Dance, Live, paid Live and Rewards it holds |
 
 `setupSha256` is the SHA-256 of `deploy/linux/web2-host-setup-cli.py`. That program checks its own parts.
@@ -103,6 +103,14 @@ Build with Node 24.18.1 on x86-64 Linux from a clean checkout of the reviewed co
 ```
 
 `BUILD_CONFIG` is a private file, mode `0600`, in a directory with mode `0700`. This one selects Live and all three activities. The example in [`deploy/linux/README-web2-release-build.md`](../deploy/linux/README-web2-release-build.md) selects neither.
+
+`listenerBundle` is the page that opens under an ENS name. Build it first from the same clean commit, into a new folder outside the checkout. The example leaves it out. Setup then refuses `ensName` with `host_setup_ens_page_not_in_release`.
+
+Warning: do NOT set `listenerBundle` for a release that must upgrade an installed site. The upgrade check does not know these files yet and refuses the release. Use the field only for a new server that needs an ENS name. It goes next to `wizardDist` and names the folder below.
+
+```sh
+cd "$CHECKOUT/apps/web" && npm run build:listener-bundle -- --source-commit "$HEAD" --out-dir "$LISTENER_BUNDLE"
+```
 
 ```json
 {

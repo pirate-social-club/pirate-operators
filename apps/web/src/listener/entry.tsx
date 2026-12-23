@@ -1,5 +1,14 @@
 import { render, type JSX } from "@solidjs/web";
-import { For, Show, createMemo, createSignal, onCleanup } from "solid-js";
+import {
+  Errored,
+  For,
+  Loading,
+  Show,
+  createMemo,
+  createSignal,
+  lazy,
+  onCleanup,
+} from "solid-js";
 import type { PublicSongView } from "../api-contract.ts";
 import {
   Avatar,
@@ -14,7 +23,6 @@ import {
   buttonVariants,
 } from "../design-system.ts";
 import { SongContentFrame } from "../shell/player/song-content-frame.tsx";
-import { SongPlayer } from "../shell/reference/song-player.tsx";
 import {
   activeSongPostId,
   canonicalCommunityHref,
@@ -27,6 +35,11 @@ import {
   type ListenerSnapshot,
 } from "./model.ts";
 import "./style.css";
+
+// The player is a file of its own. The page's text fits the first load
+// without it, and a song stays readable if it cannot be loaded.
+const playerFile = () => import("../shell/reference/song-player.tsx");
+const SongPlayer = lazy(playerFile, { export: "SongPlayer" });
 
 function readEmbeddedConfig(): ListenerEntranceConfig | null {
   try {
@@ -83,7 +96,11 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     window.removeEventListener("popstate", syncLocation);
   });
 
-  if (!notFoundPage) load();
+  if (!notFoundPage) {
+    load();
+    // Fetched beside the posts. A failure is shown where the player belongs.
+    void playerFile().catch(() => {});
+  }
 
   const songPostId = createMemo(() => activeSongPostId(hash()));
   const signInHref = createMemo(() =>
@@ -161,14 +178,38 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
           nativeNavigation
           detail={props.detail}
         >
-          <SongPlayer
-            compact
-            postId={manifest().postId}
-            title={manifest().title}
-            cacheAccess={false}
-            crossOrigin="anonymous"
-            readAccess={readPlayback}
-          />
+          {/* As high as the player, so nothing jumps and a tap here cannot
+              reach the title link that covers the row. */}
+          <div class="relative z-10 min-h-11" data-player-slot>
+            <Errored
+              fallback={
+                <div class="flex flex-wrap items-center gap-3">
+                  <Type role="status" variant="caption">
+                    Couldn’t load the player.
+                  </Type>
+                  {/* Browsers may remember a failed file until a reload. */}
+                  <Button
+                    onClick={() => location.reload()}
+                    size="sm"
+                    variant="outline"
+                  >
+                    Try again
+                  </Button>
+                </div>
+              }
+            >
+              <Loading fallback={<div class="h-11" aria-hidden="true" />}>
+                <SongPlayer
+                  compact
+                  postId={manifest().postId}
+                  title={manifest().title}
+                  cacheAccess={false}
+                  crossOrigin="anonymous"
+                  readAccess={readPlayback}
+                />
+              </Loading>
+            </Errored>
+          </div>
         </SongContentFrame>
         <a
           class={`${buttonVariants({ size: props.detail ? "default" : "sm", variant: "secondary" })} relative z-10 max-w-full ${props.detail ? "h-11 w-full" : "w-fit"}`}
