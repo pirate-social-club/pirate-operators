@@ -11,6 +11,7 @@ import { loadManagedWeb2Package, originalReadback, requireSameDeployment, withIn
   validateManagedWeb2Plan, verifyManagedWeb2DeploymentReadback, verifyManagedWeb2ProvisionedReadiness,
   type LoadedManagedWeb2Package, type ManagedHttpTransport, type ManagedWeb2DeploymentReadback,
   type ManagedWeb2PlanSummary, type ServicesInitializedReceipt } from "./managed-web2-operations.ts";
+import { emptyStartAnchor } from "./launch-journal-values.ts";
 import { observeApproval, remember, seal } from "./managed-install-host.ts";
 import type { VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 
@@ -103,6 +104,22 @@ async function custodyProof(config: InstallConfig, loaded: LoadedManagedWeb2Pack
   return true;
 }
 
+/** The signed package says that both journals start from an empty database.
+ * Prove it for every table, not only for those that the preparation fills. */
+async function proveEmpty(pub: D1Database, rec: D1Database, loaded: LoadedManagedWeb2Package) {
+  const prove = async (service: "publishing" | "recognition", db: D1Database) => {
+    const { epoch, restoreAnchorSha256 } = loaded[service].journal, session = db.withSession("first-primary");
+    insist(restoreAnchorSha256 === emptyStartAnchor(service, epoch), "install_restore_anchor_changed", 409);
+    const { results } = await session.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all<{ name: string }>();
+    const tables = results.map(row => row.name).filter(name => !/^(?:sqlite_|_cf_)/.test(name) && name !== "__alchemy_migrations");
+    insist(tables.length > 0 && tables.every(name => /^[A-Za-z_][A-Za-z0-9_]{0,127}(?![\s\S])/.test(name)), "install_tables_changed", 409);
+    const used = await session.prepare("SELECT " + tables.map(name => `(SELECT count(*) FROM "${name}")`).join("+") + " AS n").first<{ n: number }>();
+    insist(used?.n === 0, "install_nonempty_database", 409);
+    return tables;
+  };
+  return { publishing: await prove("publishing", pub), recognition: await prove("recognition", rec) };
+}
+
 // Only the exact prefixes of this fresh initialization can resume. In
 // particular no partial budget set or revoked registration can be healed.
 async function checkInitialState(pub: D1Database, rec: D1Database, loaded: LoadedManagedWeb2Package,
@@ -182,8 +199,10 @@ async function budgets(db: D1Database, loaded: LoadedManagedWeb2Package) {
 export async function runInstallation(action: string, config: InstallConfig, expected: Hex | undefined,
   ports: InstallPorts, signer?: string): Promise<{action: string; commitment: Hex; sealDigest?: Hex; planDigest?: Hex; replayed?: true}> {
   const { packageDir, stateDir, profileHash } = config, commitment = hashJson(config);
-  insist(["intent", "deploy", "recover", "init", "seal", "attach", "health"].includes(action) &&
+  insist(["intent", "deploy", "recover", "init", "seal", "init-seal", "attach", "health"].includes(action) &&
     (action === "intent" || expected === commitment), "install_intent_changed", 409);
+  // "init-seal" does both in one process, with one readback of the deployment.
+  const both = action === "init-seal", sealing = both || action === "seal";
   const path = (key: string) => join(stateDir, key + ".json");
   return withInstallationState(stateDir, async journal => {
     const loaded = await loadManagedWeb2Package(packageDir, managedDigest(profileHash));
@@ -253,9 +272,10 @@ export async function runInstallation(action: string, config: InstallConfig, exp
     }
     if (provisioned) await verifyProvisioning(path("services-initialized"), loaded);
     if (!initialized) {
-      insist(action === "init", "install_initialization_required", 409);
+      insist(action === "init" || both, "install_initialization_required", 409);
       await checkInitialState(publishingDb, recognitionDb, loaded, progress, provisioned);
       if (!progress) {
+        if (both) await remember(path("empty-databases"), { commitment, ...await proveEmpty(publishingDb, recognitionDb, loaded) });
         const { publishing: p, recognition: q } = loaded;
         await proveRollback(publishingDb, binding.rollback[0]!, "origin", [p.origin, p.journal.epoch, p.journal.restoreAnchorSha256]);
         await proveRollback(recognitionDb, binding.rollback[1]!, "namespace",
@@ -271,13 +291,13 @@ export async function runInstallation(action: string, config: InstallConfig, exp
       await remember(path("initialized"), binding);
     }
     if (action === "init") return result;
-    if (action === "seal") requireOwnerGrantTime(r.grant);
+    if (sealing) requireOwnerGrantTime(r.grant);
     const sealDigest = await seal(config, hashJson(binding), {
       schema: "pirate.linux-web2-managed-service-inputs/1", installationId: config.installationId,
       serviceTrust: config.serviceTrust, registration: signed, publisherPolicy: config.publisherPolicy,
       managedProfileHash: profileHash, managedProfileGeneration: 1,
-    }, action === "seal" && !has("sealed") ? signer : undefined);
-    if (action === "seal") return { ...result, sealDigest };
+    }, sealing && !has("sealed") ? signer : undefined);
+    if (sealing) return { ...result, sealDigest };
     const evidence = await observeApproval(config, r, sealDigest);
     const selection = selectionFor(r);
     const observed = await new ManagedPublishingJournal(publishingDb, loaded.publishing).observation(r, selection.selectionDigest);

@@ -279,15 +279,16 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   // Exercise the existing install result contract with synthetic machine custody
   // and the same simulated inspection and Worker transport as the install fixture.
   let sessions = 0;
-  async function existing(operation: "recover" | "init" | "seal" | "attach" | "health",
+  async function existing(operation: "recover" | "init" | "seal" | "init-seal" | "attach" | "health",
     dispatch?: MachinePorts["dispatch"]): ReturnType<typeof launchManagedMachine> {
     const { accountId, cloudTokenId, profileHash, custody: { bindingDigest } } = config;
     const commitment = hashJson(config), projectId = "12345678-1234-1234-1234-123456789012";
-    const targetDigest = hashJson({ accountId, prefix, profileHash, packageDir, bindingDigest, operation });
+    const digestFor = (part: string) => hashJson({ accountId, prefix, profileHash, packageDir, bindingDigest, operation: part });
+    const targetDigest = digestFor(operation), sealing = operation === "seal" || operation === "init-seal";
     const now = Date.now(), validUntilMs = now + 960_000;
-    const grant = { scope: "existing-only", commitment, targetDigest, projectId, cloudTokenId, validUntilMs };
+    const grant = { scope: "existing-only", commitment, projectId, cloudTokenId, validUntilMs };
     const output = await launchManagedMachine({
-      operation, projectId, config: configFile, commitment, signer: operation === "seal" ? signer : undefined,
+      operation, projectId, config: configFile, commitment, signer: sealing ? signer : undefined,
     }, {
       now: () => now,
       async login() {
@@ -295,8 +296,8 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
         return {
           check(end) { assert.equal(end, now + 900_000); },
           async read({ secretName }) {
-            return secretName === "MANAGED_ACCESS_APPROVAL_" + operation.toUpperCase()
-              ? JSON.stringify(grant) : "fixture-" + secretName;
+            const part = /^MANAGED_ACCESS_APPROVAL_(.*)$/.exec(secretName)?.[1];
+            return part ? JSON.stringify({ ...grant, targetDigest: digestFor(part.toLowerCase()) }) : "fixture-" + secretName;
           },
         };
       },
@@ -315,7 +316,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
       },
     });
     const expected = { action: operation, commitment, targetDigest };
-    if (operation === "seal") {
+    if (sealing) {
       const sealDigest = hashJson(await readPrivateJSON(join(stateDir, "sealed.json")));
       assert.deepEqual(output, { ...expected, sealDigest });
     } else assert.deepEqual(output, expected);
@@ -396,8 +397,19 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   const replay = JSON.parse((await cli("--action", "deploy", "--config", configFile, "--commitment", intent.commitment)).stdout);
   assert.equal(replay.replayed, true);
   await assert.rejects(run("seal"));
+  // A row in any table refuses the combined run before it writes anything.
+  await f.db.prepare("CREATE TABLE unexpected (id INTEGER PRIMARY KEY)").run();
+  await f.db.prepare("INSERT INTO unexpected VALUES(1)").run();
+  await assert.rejects(run("init-seal"), /install_nonempty_database/);
+  for (const name of ["empty-databases", "initializing", "sealed"])
+    await assert.rejects(lstat(join(stateDir, name + ".json")), { code: "ENOENT" });
+  await f.db.prepare("DROP TABLE unexpected").run();
   loseReadiness = true;
-  await assert.rejects(run("init"), /interrupted after provisioning/);
+  await assert.rejects(run("init-seal"), /interrupted after provisioning/);
+  const empty_ = JSON.parse(await readFile(join(stateDir, "empty-databases.json"), "utf8"));
+  assert(empty_.publishing.includes("spending_budgets") && empty_.recognition.includes("shared_recognition_reservations"));
+  for (const name of ["initialized", "sealed"])
+    await assert.rejects(lstat(join(stateDir, name + ".json")), { code: "ENOENT" });
   assert.equal((await f.db.prepare("SELECT count(*) n FROM spending_budgets").first())?.n, 5);
   const proof = JSON.parse(await readFile(join(stateDir, "initializing.json"), "utf8"));
   assert.deepEqual(proof.rollback, ["managed_publishing_installation", "shared_recognition_installation"]);
@@ -434,13 +446,25 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
     await assert.rejects(lstat(join(stateDir, "initialized.json")), { code: "ENOENT" });
     assert.deepEqual(await readFile(services), original);
   });
+  // The combined run continues the interrupted preparation, reads the
+  // deployment once and seals. Its result is what the two single runs accept.
+  await f.admitDerivedRegistration(host.record.body.registration);
+  let inspections = 0;
+  const inspect = ports.inspect;
+  ports.inspect = (...args) => { inspections++; return inspect(...args); };
+  const together = await existing("init-seal");
+  assert.equal(inspections, 1);
+  ports.inspect = inspect;
+  assert.deepEqual(await existing("init-seal"), together);
+  assert.equal((await existing("seal")).sealDigest, together.sealDigest);
+  // Go back to the interrupted preparation for the two single runs.
+  await unlink(join(stateDir, "sealed.json"));
+  await unlink(join(stateDir, "initialized.json"));
   await existing("init");
   await run("init");
   assert.deepEqual(await readFile(services), original);
   assert.equal((await lstat(services)).ino, serviceInode);
   assert.equal((await f.db.prepare("SELECT count(*) n FROM spending_budgets").first())?.n, 5);
-  // The deferred fixture starts with an empty Worker registry. Load the exact already initialized original.
-  await f.admitDerivedRegistration(host.record.body.registration);
   await writeFile(services, altered);
   await assert.rejects(existing("seal"), /machine_outcome_unknown/);
   await assert.rejects(lstat(join(stateDir, "sealed.json")), { code: "ENOENT" });

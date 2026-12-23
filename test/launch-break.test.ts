@@ -26,10 +26,12 @@ import { runSetup } from "../harness/launch-setup.ts";
 // a short time or past the limit; the opening may lose its answer or never take
 // effect; the registration may be sent and never settle, or fail; closing may
 // get no answer at first; and the program may stop at any point.
+// Preparing and sealing is one command. It may stop before the preparation is
+// recorded, where it must be repeated, or after it, where it must never be.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
-  extraBinding: "init", bundle: "init", generation: "stage", credential: "stage", profile: "stage",
+  extraBinding: "seal", bundle: "seal", generation: "stage", credential: "stage", profile: "stage",
   foreign: "attach", signature: "recognition", activation: "attach",
   "setup-wallet": "plan", "setup-community": "arm-service", "setup-open": "approved",
   "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
@@ -38,7 +40,7 @@ const forbidden: Record<string, string> = {
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy",
-  "lost-registration", "lost-recognition", "lost-seal", "absent-registration", "absent-recognition", "absent-seal",
+  "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "absent-registration", "absent-recognition", "absent-seal",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
@@ -295,21 +297,24 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           fileSha256: await save(get("output"), { transactionHash: id }) };
       }
       if (name === "launch-key-custody" || name === "launch-managed-login") {
-        const operation = name === "launch-key-custody" ? action : args[2];
+        const called = name === "launch-key-custody" ? action : args[2];
+        const operation = called === "init-seal" ? "seal" : called;
         events.push(operation);
         if (operation === "registration") events.push("sign");
         if (operation === "seal") {
+          assert.equal(called, "init-seal");
+          for (const part of ["INIT", "SEAL"]) assert(grants.has("MANAGED_ACCESS_APPROVAL_" + part));
+          if (scenario === "lost-preparation" && events.filter(x => x === "seal").length === 1) throw Error("lost");
+          await save(join(fixed.stateDir, "initialized.json"), {});
           const packet = { commitment, initialized: hashJson({}), record: { body: {
             schema: "pirate.linux-web2-managed-service-inputs/1", installationId: site, serviceTrust: trust, publisherPolicy: {},
             registration: await read(join(root, "signed-registration.json")), managedProfileHash: scenario === "profile" ? wrong : id, managedProfileGeneration: scenario === "generation" ? 2 : 1 } } };
           if (scenario === "credential") packet.record.body.registration.body.credential.sha256 = wrong;
           seal = hashJson(packet);
           await output(operation, join((await read(get("config"))).stateDir, "sealed.json"), packet);
-          return { ok: true, command: operation, digest: seal, keyRemoved: true, commandProcesses: "stopped" };
+          return { ok: true, command: called, digest: seal, keyRemoved: true, commandProcesses: "stopped" };
         }
         if (name === "launch-managed-login") {
-          if (operation === "init" && !await read(join(fixed.stateDir, "initialized.json")).catch(() => null))
-            await save(join(fixed.stateDir, "initialized.json"), {});
           return { action: operation, commitment, targetDigest: hashJson({ accountId: base.accountId, prefix, profileHash: id,
             packageDir: fixed.packageDir, bindingDigest: hashJson(files.binding), operation }) };
         }
@@ -338,14 +343,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       }
       if (name === "launch-evidence-capture") {
         if (action === "names") return { ok: true, names: { workers: scenario === "occupied" ? [prefix] : [], queues: [], databases: [], buckets: [] } };
-        for (const field of action === "databases" ? ["publishing", "recognition"] : ["output"])
-          await save(get(field), { reads: [{ capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0) }], writer: prefix + "-recognition", otherCatalogs: [] });
+        await save(get("output"), { reads: [{ capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0) }], writer: prefix + "-recognition", otherCatalogs: [] });
         return { ok: true, phase: "before_deploy" };
       }
-      if (name === "launch-journal-values") {
-        events.push(action);
-        return { ok: true, phase: "before_deploy", evidenceDigest: id, otherCatalogs: [], ...files.values };
-      }
+      if (name === "launch-journal-values")
+        return { ok: true, phase: "before_deploy", evidenceDigest: id, otherCatalogs: [] };
       assert.equal(name, "launch-deploy");
       events.push("deploy");
       deployed();
@@ -468,13 +470,14 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   assert.equal(pastes, scenario === "paste-next-day" ? 2 : 0);
   assert.equal(grants.size, lost ? 5 : 4);
   assert(events.indexOf("closed") < events.indexOf("stage"));
+  assert.equal(events.filter(x => x === "seal").length, scenario === "lost-preparation" ? 2 : 1);
   assert.equal(events.filter(x => x === "closed").length,
     scenario === "setup-interrupted" || scenario === "setup-lost-opening" ? 2 : 1);
   if (setup) assert(!armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
   if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
-    "recover", "journal", "init", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
+    "recover", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
     ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
-      "journal", "init", "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
+      "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
 });

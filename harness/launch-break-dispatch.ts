@@ -149,5 +149,5 @@ export async function dispatch(ctx: Context, records: Records) {
     });
   }, evidence(result, claim, cfg, file, inventory, catalog, state("installation"), path("capture-time")));
   const { commitment, planDigest } = await verify();
-  return { commitment, planDigest, capture, recovering: (await read(result)).recovering === true };
+  return { commitment, planDigest, recovering: (await read(result)).recovering === true };
 }

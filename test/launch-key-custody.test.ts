@@ -77,6 +77,7 @@ test("seal uses the site and environment of the approved plan and refuses a logi
   const target = { siteUrl: "https://eu.infisical.com", environment: "production" }, s = await custodyLab(t, "private", target);
   const stated = (site: string, environment: string) => ["--infisical-url", site, "--infisical-environment", environment];
   await s.sealSucceeds();
+  await s.sealSucceeds([], "init-seal");
   await s.sealSucceeds(stated(target.siteUrl, target.environment));
   const { args, log } = await s.sealArgs("success");
   for (const [extra, code] of [

@@ -1,4 +1,4 @@
-// Runs one of three stock signing commands with a temporary key file. The key
+// Runs one of four stock signing commands with a temporary key file. The key
 // exists as a file only in one fixed folder under /dev/shm, and only while that
 // command runs. Output is one fixed receipt or code. Nothing the command prints
 // is passed on.
@@ -37,7 +37,7 @@ const MACHINE_ENV = ["INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"];
 
 const PINS = ["role-plan", "role-plan-digest", "identities", "identities-sha256"] as const;
 const PATHS = ["role-plan", "identities", "input", "trust", "output", "registration", "body", "config"];
-type Command = "registration" | "recognition" | "seal";
+type Command = "registration" | "recognition" | "seal" | "init-seal";
 interface Stock {
   role: "serviceIssuer" | "managedInputs";
   script: string;
@@ -56,7 +56,11 @@ const COMMANDS: Record<Command, Stock> = {
       "binding-digest", "community", "project-id", "bucket-id", "output"], digest: "recordDigest", limitMs: LOCAL_SIGN_MS },
   seal: { role: "managedInputs", script: "managed-machine.ts", first: ["--action", "seal"], key: "--signer",
     options: ["config", "commitment", "project"], digest: "sealDigest", limitMs: SEAL_MS },
+  // Prepares the empty databases first, in the same process and with one login.
+  "init-seal": { role: "managedInputs", script: "managed-machine.ts", first: ["--action", "init-seal"], key: "--signer",
+    options: ["config", "commitment", "project"], digest: "sealDigest", limitMs: SEAL_MS },
 };
+const seals = (command: Command) => COMMANDS[command].script === "managed-machine.ts";
 
 const codes = {
   command: "custody_command_unknown",
@@ -106,12 +110,12 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
   const [name, ...rest] = argv;
   insist(name !== undefined && Object.hasOwn(COMMANDS, name), codes.command);
   const command = name as Command, stock = COMMANDS[command];
-  const stated = command === "seal" ? TARGET_OPTIONS.filter((key) => rest.includes("--" + key)) : [];
+  const stated = seals(command) ? TARGET_OPTIONS.filter((key) => rest.includes("--" + key)) : [];
   const args: Record<string, string> = options(rest, [...PINS, ...stock.options, ...stated]);
   insist(Object.entries(args).every(([key, value]) => !PATHS.includes(key) || value.startsWith("/")), codes.input);
 
   // Proxy, loader and site settings would otherwise apply while a key is read.
-  const machine = command === "seal" ? MACHINE_ENV : [];
+  const machine = seals(command) ? MACHINE_ENV : [];
   insist(Object.keys(env).every((key) => LOGIN_ENV.includes(key) || machine.includes(key)) &&
     machine.every((key) => env[key]), codes.environment);
   const profile = env.INFISICAL_PROFILE;
@@ -138,7 +142,7 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
       command, stock, trust: trust as unknown as TrustAnchor,
       siteUrl, at: { projectId: plan.projectId, environment, secretPath, secretName },
       argv: [script, ...stock.first, ...stock.options.flatMap((key) => ["--" + key, args[key]!]),
-        ...(command === "seal" ? TARGET_OPTIONS.flatMap((key) => ["--" + key, target[key]]) : []), stock.key, folder + "/" + KEY_NAME],
+        ...(seals(command) ? TARGET_OPTIONS.flatMap((key) => ["--" + key, target[key]]) : []), stock.key, folder + "/" + KEY_NAME],
       loginEnv: pick(env, LOGIN_ENV),
       childEnv: { ...pick(env, ["TMPDIR", ...machine]), PATH: "/usr/bin:/bin" },
     };
@@ -149,7 +153,7 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
   // of that config.
   const output = await step(codes.trust, async () => {
     const same = (value: unknown) => insist(canonical(value) === canonical(run.trust), codes.trust);
-    if (command === "seal") {
+    if (seals(command)) {
       const config = object(await readPrivateJSON<unknown>(args.config!));
       insist(hashJson(config) === args.commitment, codes.trust);
       same(config.inputsTrust);

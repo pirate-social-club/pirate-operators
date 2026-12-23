@@ -21,8 +21,7 @@ const sections: Record<string, string> = {
   "recognition-input": "Sign the recognition settings", "sign-recognition": "Sign the recognition settings",
   "package-id": "Build the package", package: "Build the package",
   "inventory-to-dispatch": "Prove that nobody else writes to the catalog, then Deploy once",
-  deployment: "Deploy once", recover: "Deploy once", databases: "Initialize and seal",
-  init: "Initialize and seal", seal: "Initialize and seal", receiver: "Stage the packet", stage: "Stage the packet",
+  deployment: "Deploy once", recover: "Deploy once", seal: "Initialize and seal", receiver: "Stage the packet", stage: "Stage the packet",
   receipt: "Approval 3, Turn on publishing", activation: "Attach and check health",
   attach: "Attach and check health", health: "Attach and check health",
 };
