@@ -49,9 +49,9 @@ test("both units are the ones that the release renders", async () => {
 import { userInfo } from "node:os";
 const { renderSystemdSystemUnit: web } = await import(${JSON.stringify(pathToFileURL(join(linux, "web2-host-provision.ts")).href)});
 const { renderWeb2HostAgentSystemdUnit: agent } = await import(${JSON.stringify(pathToFileURL(join(linux, "web2-host-agent.ts")).href)});
-const [a, b, c] = JSON.parse(process.argv[1]), serviceUser = userInfo().username;
-console.log(JSON.stringify([serviceUser, web({ ...a, serviceUser }), web({ ...b, serviceUser }), agent({ ...c, serviceUser })]));`,
-    JSON.stringify([web, { ...web, dockerSocketGid: 991, runtimeDirectory: "/run/site-run" }, agent])],
+const [a, b, c] = ${JSON.stringify([web, { ...web, dockerSocketGid: 991, runtimeDirectory: "/run/site-run" }, agent])};
+const serviceUser = userInfo().username;
+console.log(JSON.stringify([serviceUser, web({ ...a, serviceUser }), web({ ...b, serviceUser }), agent({ ...c, serviceUser })]));`],
   process.getuid!() === 0 ? checkoutAccount() : {});
   const [user, ...expected] = JSON.parse(rendered.stdout);
   const { stdout } = await run(python, ["-I", "-B", "-c", `
