@@ -15,6 +15,7 @@ Start here. When another document conflicts with these, the release plan wins.
 - [Hosted Wizard contract](web2-onboarding-linux-wizard.md) — current operator onboarding behavior and remaining implementation joins.
 - [Linux Web2 first-song installation](self-hosting/linux-web2-first-song.md) — native Linux installation profile and host evidence.
 - [Set up a new host](self-hosting/host-setup.md) — one command from the six release files to the attended Wizard, and the order of operator work around it.
+- [Upgrade your community](self-hosting/upgrade.md) — one command from a downloaded release to the new version, or back to the old one.
 - [Linux runtime foundation candidate](self-hosting/linux-foundation-v1.md) — foundation Compose/runtime boundary.
 - [First-song acceptance status](self-hosting/checkpoint-1-pilot-delivery-20261114.md#first-song-acceptance-status) — single volatile VM-versus-live-staging status entry.
 - [Managed first-song services](self-hosting/managed-first-song-services.md) — managed publishing, recognition, and admission service composition.

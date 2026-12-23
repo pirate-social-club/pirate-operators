@@ -18,6 +18,7 @@ import {
 } from "../packages/community/post-index.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
+import { songChanges } from "./song-changes.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
@@ -91,7 +92,17 @@ export async function syncPublicSongs(
   insist(scan.caughtUp, "public_index_catching_up", 503);
   return { history, head: scan.head };
 }
+/** The proved songs this site shows. A withdrawn song is not one of them. */
 export async function publicSongs(
+  ...[db, config, ...rest]: Parameters<typeof publishedSongs>
+) {
+  const records = await publishedSongs(db, config, ...rest);
+  if (!records.length) return records;
+  const changes = await songChanges(db, config.communityId);
+  return records.filter(({ post }) => !changes.get(post.postId)?.withdrawnAt);
+}
+/** Every proved song, withdrawn ones too: for work that started before. */
+export async function publishedSongs(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
@@ -221,7 +232,9 @@ export async function publicSongViewsAt(
   ports: PublicReadPorts,
   pin = false,
 ) {
-  const { records, block } = await publicSongsAt(db, config, ports, undefined, undefined, pin),
+  const { records: published, block } = await publicSongsAt(db, config, ports, undefined, undefined, pin),
+    changes = published.length ? await songChanges(db, config.communityId) : undefined,
+    records = published.filter(({ post }) => !changes?.get(post.postId)?.withdrawnAt),
     views: PublicSongView[] = [];
   // A feed without pictures is still a feed.
   const artwork = records.length
@@ -236,7 +249,7 @@ export async function publicSongViewsAt(
         schema: post.schema,
         postId: post.postId,
         authorId: post.authorId,
-        title: post.title,
+        title: changes?.get(post.postId)?.title ?? post.title,
         language: post.language,
         rating: post.rating,
         ...(post.publishedAt ? { publishedAt: post.publishedAt } : {}),
@@ -349,7 +362,8 @@ export async function checkFirstSongPublic(
   ports: PublicReadPorts,
 ): Promise<FirstSongPublicCheck> {
   try {
-    const songs = await publicSongs(db, config, ports);
+    // A withdrawn song still proves that publishing works.
+    const songs = await publishedSongs(db, config, ports);
     if (!songs.length) return "empty";
     for (const { post } of songs)
       await publicLyricManifest(post, ports.transport, ports.contentCache);

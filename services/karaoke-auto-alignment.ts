@@ -18,6 +18,7 @@ import {
   reserveCommunitySpeech,
   type SpeechAdmissionEnv,
 } from "./study-speech-reservation.ts";
+import { songChangeKey } from "./song-changes.ts";
 
 /** How long a song waits after a send the provider refused or never got. */
 export const ALIGNMENT_RETRY_MS = 15 * 60 * 1000;
@@ -121,6 +122,9 @@ async function unalignedSongs(
       WHERE s.upload_state='sealed' AND j.phase='published'
       AND json_extract(j.authority_json,'$.communityId')=?1
       AND m.slot='vocals' AND m.state='sealed'
+      AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+        WHERE c.key=${songChangeKey("?1", "s.post_id")}
+        AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
       AND (a.state IS NULL OR a.state='received'
         OR (a.state='planned' AND COALESCE(a.started_at,0)<=?2))
       ORDER BY s.created_at,s.submission_id`,

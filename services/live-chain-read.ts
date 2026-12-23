@@ -1,6 +1,8 @@
 import {
+  batchCall,
   batchCreatedTopic as created,
   request,
+  storedBatch,
   validate,
   type Observation,
   type Order,
@@ -9,7 +11,7 @@ import {
 // The injected server transport returns the decoded result or rejects on RPC error.
 type Method =
   | "eth_chainId"
-  | "eth_blockNumber"
+  | "eth_call"
   | "eth_getLogs"
   | "eth_getTransactionByHash"
   | "eth_getTransactionReceipt"
@@ -82,7 +84,8 @@ function readLog(log: Row) {
 
 // Only the private order store supplies these arguments. A finalized pin
 // selects the transaction to reread and can never fall back to discovery.
-// Discovery returns null until a matching transaction is mined. A mined
+// Discovery returns null until the contract holds this order's batch, however
+// late it was mined. The batch then names the only block to search. A mined
 // observation may still be pending. Wallet submissions never act as pins.
 export function readLiveChain(
   rpc: ReadRpc,
@@ -105,27 +108,21 @@ export async function readLiveChain(
   const chainId = quantity(await rpc("eth_chainId", []));
   check(chainId === 100);
 
-  async function noPurchase() {
-    check((await rpc("eth_chainId", [])) === buy.chainId);
-    return null;
-  }
   let hit: Row | undefined;
   if (pinnedTx === null) {
-    const head = quantity(await rpc("eth_blockNumber", []));
-    if (head < q.first) return noPurchase();
-    const through = Math.min(q.last, head);
+    const stored = storedBatch(q, await rpc("eth_call", [batchCall(q), "latest"]));
+    if (!stored) {
+      check((await rpc("eth_chainId", [])) === buy.chainId);
+      return null;
+    }
+    const at = "0x" + stored.created.toString(16);
     const hits = await rpc("eth_getLogs", [
-      {
-        address: buy.to,
-        topics: [created, batch],
-        fromBlock: "0x" + q.first.toString(16),
-        toBlock: "0x" + through.toString(16),
-      },
+      { address: buy.to, topics: [created, batch], fromBlock: at, toBlock: at },
     ]);
-    check(Array.isArray(hits) && hits.length <= 1);
-    if (!hits.length) return noPurchase();
+    // The batch exists, so a missing event is a bad reading, never an unpaid order.
+    check(Array.isArray(hits) && hits.length === 1);
     hit = row(hits[0]);
-    check(quantity(hit.blockNumber) <= through);
+    check(hit.blockNumber === at);
     const log = readLog(hit);
     check(
       log.address === buy.to &&
@@ -140,7 +137,7 @@ export async function readLiveChain(
   check(tx.hash === txHash && tx.chainId === buy.chainId && tx.value === "0x0");
   const height = quantity(tx.blockNumber),
     index = quantity(tx.transactionIndex);
-  check(q.first <= height && height <= q.last);
+  check(q.first <= height);
   const blockHash = hash(tx.blockHash);
   const receipt = row(await rpc("eth_getTransactionReceipt", [txHash]));
   checkLocation(receipt, tx);

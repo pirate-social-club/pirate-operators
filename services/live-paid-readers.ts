@@ -1,7 +1,7 @@
 import type { liveOrders, LiveOrderQuote } from "./community-live-evidence.ts";
-import { decodeAbiParameters, parseAbiParameters, toFunctionSelector } from "viem";
+import { toFunctionSelector } from "viem";
 import {
-  conservativeFundingEnd, quotedBlocks, request, validate, verifyCreated, type Observation, type Order,
+  batchCall, conservativeFundingEnd, quotedBlocks, storedBatch, validate, verifyCreated, type Observation, type Order,
 } from "./community-live-receipt.ts";
 import type { ReadRpc } from "./live-chain-read.ts";
 import { liveOrderQuote, LiveQuoteSettling, type QuoteRpc } from "./live-order-quote.ts";
@@ -21,7 +21,7 @@ export interface LivePaidReaderOptions {
 }
 
 const methods = new Set([
-  "eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call",
+  "eth_chainId", "eth_getBlockByNumber", "eth_call",
   "eth_getLogs", "eth_getTransactionByHash", "eth_getTransactionReceipt",
 ]);
 const unavailable = "live_order_unavailable";
@@ -166,25 +166,21 @@ function fresh(start: number, end: number) {
 // contract still answers: a removed or spent batch has no balance above the
 // total paid out so far. Read both providers at the agreed finalized block.
 async function balanceSpent(rpcs: readonly [Rpc, Rpc], q: Order, chain: Observation) {
-  const { batch, normalized } = verifyCreated(q, chain.receipt.logs);
-  const { buy } = request(q);
+  const { normalized } = verifyCreated(q, chain.receipt.logs);
+  const batches = batchCall(q);
   const tag = "0x" + chain.chain.finalized.toString(16);
   const [a, b] = await Promise.all(rpcs.map(async (rpc) => {
-    const call = (data: string) => rpc("eth_call", [{ to: buy.to, data }, tag]);
+    const call = (data: string) => rpc("eth_call", [{ to: batches.to, data }, tag]);
     const [stored, out] = await Promise.all([
-      call(toFunctionSelector("batches(bytes32)") + batch.slice(2)),
+      call(batches.data),
       call(toFunctionSelector("currentTotalOutPayment()")),
     ]);
-    check(typeof stored === "string" && /^0x[0-9a-f]{384}$/.test(stored));
     check(typeof out === "string" && /^0x[0-9a-f]{64}$/.test(out));
-    return { stored: stored as `0x${string}`, out: BigInt(out) };
+    return { stored, out: BigInt(out) };
   }));
   check(a && b && a.stored === b.stored && a.out === b.out);
-  if (BigInt(a.stored) === 0n) return normalized <= a.out;
-  const [owner, depth, bucketDepth, immutable, balance] = decodeAbiParameters(
-    parseAbiParameters("address,uint8,uint8,bool,uint256,uint256"), a.stored);
-  check(owner.toLowerCase() === q.owner && depth === q.depth && bucketDepth === q.bucketDepth && immutable);
-  return balance <= a.out;
+  // Once spent, a batch can be removed. Its original balance still decides.
+  return (storedBatch(q, a.stored)?.balance ?? normalized) <= a.out;
 }
 
 export function livePaidReaders({

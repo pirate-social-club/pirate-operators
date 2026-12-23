@@ -75,6 +75,7 @@ The root check runs TypeScript, root integration tests, Solidity tests, and the 
 
 ## Current documentation
 
+- [From a bare server to a working community site](docs/BARE-SERVER-GUIDE.md): start here to set up a site. You also need a [MOSS account](https://account.megaeth.com/) as the owner’s wallet.
 - [Documentation index](docs/README.md)
 - [Web2 release plan](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md)
 - [Linux Web2 first-song installation](docs/self-hosting/linux-web2-first-song.md)

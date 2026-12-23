@@ -65,7 +65,8 @@ test("the owner can leave after registration, and the page notices when publishi
 
     // The registration is recorded and publishing is not delivered.
     await expect(heading("You can leave now")).toBeVisible({ timeout: 15_000 });
-    await expect(text("We’ll need you for approval 3. Come back in this browser.")).toBeVisible();
+    await expect(text("Your operator will tell you when approval 3 is ready. Come back in this browser.")).toBeVisible();
+    await expect(text("Your first song needs three MP3 files: the full song, the instrumental and the vocals.")).toBeVisible();
     await expect(text("Preparing publishing")).toBeVisible();
     await expect(reviewLimits).toHaveCount(0);
     await expect(page).toHaveTitle(ordinaryTitle);

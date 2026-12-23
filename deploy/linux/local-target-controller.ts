@@ -266,7 +266,9 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       await lease.record("controller-restart-stop-completed",{installationId:config.installationId,stopped});
       return after;
     },
-    async stop(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+    /** With `acceptKilled`, a container that had to be killed also counts as
+     * stopped. Only for a caller that then checks the databases it left. */
+    async stop(signal:AbortSignal,assertCurrent:()=>Promise<void>,options?:{acceptKilled?:boolean}) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
       const maintenance=await createMaintenanceGuard(config.maintenanceDirectory,lease);await maintenance.enterMaintenance();
@@ -283,7 +285,9 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       const scans=[];
       for(let n=0;n<2;n++){
         await maintenance.assertMaintenanceHeld();const state=await inspect(signal);
-        assert(state.resources.every(x=>x.actual && !x.actual.State.Running && x.actual.State.Pid===0 && x.actual.State.ExitCode===0),"writers_not_cleanly_stopped");
+        assert(state.resources.every(x=>x.actual && !x.actual.State.Running && x.actual.State.Pid===0 &&
+          !x.actual.State.Paused && !x.actual.State.Restarting && !x.actual.State.Dead &&
+          (options?.acceptKilled===true || x.actual.State.ExitCode===0)),"writers_not_cleanly_stopped");
         scans.push({resources:state.resources.map(x=>({key:x.spec.key,id:x.actual.Id,state:x.actual.State})),
           lifetimes:await Promise.all([...processes,...config.hostWriters].map(async p=>requireLifetimeAbsent(p,await processIdentity(p.hostPid))))});
       }
@@ -293,6 +297,8 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     async retireStopped(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      // The upgrade has backed up and checked the databases by now, so how the
+      // container ended no longer matters.
       // Maintenance guard MUST be held before retiring stopped containers so no
       // concurrent start can race container removal. Durable state roots are untouched.
       const guardFile=await privateFile(join(config.maintenanceDirectory,"maintenance-guard.json"),65536);
@@ -308,7 +314,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           continue;
         }
         const actual=await owned(spec,rows,signal);
-        assert(actual && !actual.State.Running && actual.State.Pid===0 && actual.State.ExitCode===0 &&
+        assert(actual && !actual.State.Running && actual.State.Pid===0 &&
           !actual.State.Paused && !actual.State.Restarting && !actual.State.Dead,"writers_not_cleanly_stopped");
         await lease.record("container-retire-intent",{resourceKey:spec.key,name:spec.name,id:actual.Id});
         await command(["container","rm",actual.Id],signal,45,assertCurrent);
@@ -324,8 +330,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     /** Restore-only stop barrier: authenticates owned containers via owned(),
      * stops any running container under maintenance-guard.json, and accepts
      * already-exited / OOM / non-zero containers as long as they are neither
-     * running, restarting, nor paused and Pid === 0. Ordinary upgrade stop()
-     * remains strictly ExitCode === 0. */
+     * running, restarting, nor paused and Pid === 0. */
     async stopForRestore(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
       await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");

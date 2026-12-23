@@ -1,0 +1,55 @@
+# Upgrade your community
+
+One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
+
+You need the folder with the six release files on the server, and the release digest from the release page. Give the folder to root, because root uses its files:
+
+```sh
+sudo chown -R root:root /srv/release-folder
+sudo chmod -R go-w /srv/release-folder
+```
+
+Then run:
+
+```sh
+sudo community-upgrade /srv/release-folder RELEASE_DIGEST
+```
+
+Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+
+## The first time
+
+A server has the command after its first upgrade. For that one, take it from the release, after comparing the digest:
+
+```sh
+cd /srv/release-folder
+echo "RELEASE_DIGEST  shipment.json" | sha256sum --check - &&
+python3 -I -c 'import json; print(json.load(open("shipment.json"))["files"]["release-primary.tar"]["sha256"], "", "release-primary.tar")' |
+  sha256sum --check - &&
+tar -xOf release-primary.tar release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
+sudo /usr/bin/python3 -I -B /root/community-upgrade.py /srv/release-folder RELEASE_DIGEST
+```
+
+Whatever copy starts, it takes the program for this upgrade from the release with that digest.
+
+## What happens
+
+The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. That file holds the address of the owner's page. The page shows the version and the release digest. Compare both with the release page before you approve with the owner's wallet.
+
+After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did.
+
+## If it is interrupted
+
+Before the site stops, repeat the same command. It goes on where it was. After the site has stopped, a restart of the server goes on by itself, and you can also repeat the command. It never begins an upgrade that the owner has not approved.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The new version runs, or `--check` passed |
+| 1 | Refused. The site still runs. Read `error` and `next` |
+| 3 | The owner's page was closed. Repeat the command to open it again |
+| 4 | The old version is back. A repeat asks the owner again |
+| 5 | The site may be down. Read the message and repeat the command |
+
+## What it does not do
+
+It changes only the version. A new Docker program, a new bot, a new name or paid Live need their own steps. It refuses a site whose paid Live client came with its release. An approval is good for seven days.

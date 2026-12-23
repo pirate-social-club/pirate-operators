@@ -101,13 +101,17 @@ export function AddressesPage(props: AddressesPageProps) {
 }
 
 export function AddDomainPage(
-  props: FieldPageProps & { error?: "invalid"; onBack?: () => void },
+  props: FieldPageProps & { error?: "invalid" | "other-server"; serverHostname?: string; onBack?: () => void },
 ) {
   return (
     <SetupShell step="addresses">
       <SetupHeading onBack={props.onBack} title="Add a domain" />
       <SetupField
-        error={props.error && "Enter a domain like songs.example.com."}
+        error={
+          props.error === "other-server"
+            ? `This server is set up for ${props.serverHostname}. Enter that domain.`
+            : props.error && "Enter a domain like songs.example.com."
+        }
         inputmode="url"
         label="Domain"
         onInput={props.onInput}
@@ -154,7 +158,7 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
   return (
     <SetupShell step="addresses">
       <SetupHeading
-        line="Add these records where you manage your domain."
+        line="Add these records where you manage your domain. Wait a few minutes, then check."
         onBack={props.onBack}
         title="Connect your domain"
       />
@@ -238,7 +242,7 @@ export function RecordRow(props: RecordRowProps) {
 }
 
 const STORAGE_ERRORS = {
-  rejected: "That key didn’t work. Copy it again.",
+  rejected: "That key didn’t work. Copy the IPFS RPC API key, not an S3 key.",
   unreachable: "Couldn’t reach Filebase. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase. Check again.",
 } as const;
@@ -257,7 +261,7 @@ export function StoragePage(
         busy={props.busy}
         error={props.error === "rejected" ? STORAGE_ERRORS.rejected : undefined}
         label="Filebase key"
-        line="Create a bucket in Filebase, then copy its key from Access Keys."
+        line="Create a bucket in Filebase. Under Access Keys, copy its IPFS RPC API key."
         link={{ label: "Open Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" }}
         note={props.error && props.error !== "rejected" ? STORAGE_ERRORS[props.error] : undefined}
         onAction={props.onContinue}
@@ -306,6 +310,14 @@ export function ConnectWalletPage(props: {
                 fallback={
                   <>
                     <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
+                    <a
+                      class="self-start text-base font-semibold leading-6 text-primary-text underline-offset-4 hover:underline"
+                      href="https://account.megaeth.com/"
+                      rel="noreferrer"
+                      target="_blank"
+                    >
+                      No wallet? Create a MOSS account
+                    </a>
                     <SetupAction label="Connect wallet" loading={props.connecting} onClick={props.onConnect} />
                   </>
                 }
@@ -347,7 +359,7 @@ export const APPROVALS = {
   activate: {
     title: "Turn on Study, Karaoke, and Dance",
     index: 4,
-    effect: "Lets this server save Study, Karaoke and Dance results.",
+    effect: "Lets this server save Study, Karaoke and Dance results. Your wallet becomes the Dance judge.",
   },
 } as const;
 
