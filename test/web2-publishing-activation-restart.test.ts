@@ -9,9 +9,11 @@ import { createPublicClient, createWalletClient, http, keccak256, recoverTypedDa
 import {
   CANONICAL_CREATE2_FACTORY, CANONICAL_CREATE2_FACTORY_RUNTIME, deployCommunityActivation,
 } from "../harness/megaeth/deploy-community-activation.ts";
-import { readWeb2InstallationDirectory } from "../deploy/linux/web2-profile-authority.ts";
+import {
+  approvalAcceptedAt, authenticateWeb2InstallEnrollment, readWeb2InstallationDirectory, type Web2InstallPlan,
+} from "../deploy/linux/web2-profile-authority.ts";
 import { initializeWeb2NativeOriginal } from "../packages/community/web2-native-business-binding.ts";
-import { nativeCanonical } from "../packages/community/native-business-binding.ts";
+import { nativeCanonical, nativeDigest } from "../packages/community/native-business-binding.ts";
 import linuxApplication from "../services/linux-community.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import {
@@ -47,7 +49,7 @@ import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 import { renewalPractice } from "./fixtures/web2-renewal-practice.ts";
 import { web2ActivationProposal } from "../apps/community-wizard/server/web2-activation-setup.ts";
 import { readPracticeEvidence } from "../deploy/linux/web2-renewal-practice.ts";
-import { buildWeb2PrivatePracticeFromPolicy, web2PrivatePracticeActorModules, type Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
+import { buildWeb2PrivatePracticeFromPolicy, web2PrivatePracticeActorModules, web2PrivatePracticeRevisionBinding, type Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
 import { web2PublishingActivationBodyFor } from "../packages/community/web2-publishing-activation.ts";
 import {
   ownerGrantDigest,
@@ -65,6 +67,7 @@ import {
   canonicalDigest,
   evidenceId,
   signRecord,
+  type SignedRecord,
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
 import type { FullRelease } from "../deploy/linux/installed-release.ts";
@@ -90,7 +93,8 @@ import {
   retainWeb2Record,
   web2TargetDigest,
 } from "../deploy/linux/web2-runtime-binding.ts";
-import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
+import { web2ApplicationReleaseBody, type Web2NativeOriginal, type Web2NativeUpgrade } from "../packages/community/web2-native-business-binding.ts";
+
 import {
   availablePorts,
   installationAuthorityFixture,
@@ -1624,6 +1628,7 @@ export async function createInstallationHarness(
   return {
     root,
     planDir,
+    issue,
     probes, runtime, applicationFetch, ingress,
     activationFile,
     installationId,
@@ -1636,6 +1641,55 @@ export async function createInstallationHarness(
     openService,
     writeAdmission,
     writeSignedActivation,
+    /** Leave the records of a completed upgrade to generation 2 behind, as the
+     * upgrade command does, and open the site from them. The signed activations
+     * stay those of generation 1. */
+    async completeUpgrade(change: (plan: Web2InstallPlan) => Web2InstallPlan = plan => plan) {
+      const bound = JSON.parse(await readFile(join(planDir, "web2-bound-runtime.json"), "utf8")) as {
+        release: typeof release; applicationRelease: typeof applicationRelease };
+      const original = JSON.parse(await readFile(join(planDir, "web2-original.json"), "utf8")) as SignedRecord<Web2InstallPlan>;
+      const durableScope = original.body.durableScope;
+      const enrollment = await authenticateWeb2InstallEnrollment({ ...auth.authority,
+        ...(options.practice ? { privatePracticeRevision: web2PrivatePracticeRevisionBinding(options.practice) } : {}),
+      }, original.body.draft, undefined, approvalAcceptedAt(original.body));
+      assert.equal(enrollment.schema, "pirate.linux-web2-enrollment-evidence/1");
+      const originalNative: Web2NativeOriginal = { schema: "pirate.web2-native-application-original/1",
+        record: original, release: bound.applicationRelease, trust, durableScope };
+      const originalNativeDigest = nativeDigest(originalNative);
+      const releaseSha256 = canonicalDigest(bound.release.body);
+      const upgrade: Web2NativeUpgrade = { schema: "pirate.web2-native-application-upgrade/1",
+        originalDigest: originalNativeDigest, previousGeneration: 1,
+        previousPlanDigest: nativeDigest(original.body), previousReleaseSha256: releaseSha256, releaseSha256,
+        record: issue(change({ ...original.body, generation: 2, enrollment })),
+        release: bound.applicationRelease, trust, durableScope };
+      const upgradeDigest = nativeDigest(upgrade);
+      const save = (path: string, value: unknown) => writeFile(path, canonical(value) + "\n", { mode: 0o600 });
+      await save(join(planDir, "web2-original-native.json"), originalNative);
+      await save(join(planDir, "web2-upgrade.json"), upgrade);
+      await save(join(planDir, "web2-upgrade-completed.json"), {
+        schema: "pirate.web2-state-preserving-upgrade-completed/1", installationId, durableScope,
+        originalDigest: originalNativeDigest, upgradeDigest, targetDigest: original.body.targetDigest, generation: 2 });
+      await save(join(planDir, "web2-launch.json"), { schema: "pirate.linux-web2-launch/1",
+        release: bound.release, applicationRelease: bound.applicationRelease, trust,
+        currentAdmissionFile: admissionFile, minimumGeneration: 2, privateRuntimeDirectory: runtimeDir,
+        maintenanceDirectory: target.maintenanceDirectory, upgradeDigest });
+      const { body: admission } = JSON.parse(await readFile(admissionFile, "utf8")) as { body: object };
+      await save(admissionFile, issue({ ...admission, generation: 2 }));
+      return async () => {
+        const controlDir = await mkdtemp(join(root, "lease-"));
+        await privateDirectory(controlDir);
+        return createWeb2Installation({
+          release: bound.release, applicationRelease: bound.applicationRelease, trust,
+          lease: await acquireOperation(controlDir, "web2-act", installationId, {}, holder.pidNamespace),
+          target, ingress, chain: { ...auth.authority },
+          ...(options.practice ? { privatePracticeTemplate: options.practice } : {}),
+          wizardDirectory: join(planDir, "wizard"), currentAdmissionFile: admissionFile, minimumGeneration: 2,
+          planDirectory: planDir, hostFingerprint, nativeRuntimeDirectory: runtimeDir, now: () => currentNowMs,
+          activeUpgrade: { upgrade, upgradeDigest, originalNativeDigest },
+          signProfile: async () => assert.fail("an upgraded site signs no profile"),
+        });
+      };
+    },
     async retainPracticeApproval(restartElapsedMs: number) {
       assert(practiceProposal);
       await writeFile(join(planDir, "wizard", "web2-activation-sidecar.json"),
@@ -2912,6 +2966,105 @@ test(
     assert.equal(resumed.startCount, stopped.startCount + 1);
     await verifyInstalledPair(b);
     assert.equal(offline.providerCalls, 0);
+  },
+);
+
+// Ways an upgraded site with Study can fail to start again:
+// 1. The signed activation of generation 1 is compared with the active plan of
+//    generation 2, so every start refuses it before the public address opens.
+// 2. Only the start is repaired, and the observation or a later restart refuses.
+// 3. The comparison is dropped, and an activation signed for another plan passes.
+// 4. The upgraded plan carries another draft than the one that was activated.
+test(
+  "an upgraded site starts, answers and restarts with the Study activation of its first generation",
+  { timeout: 365_000 },
+  async (t) => {
+    const offline = await renewalInstallation();
+    const practice = renewalPractice(offline.draft, tmpdir());
+    const h = await createInstallationHarness(t, { offline, practice });
+    offline.register();
+    await offline.retainFirst(join(h.planDir, "wizard"));
+    const publishing = await h.writeSignedActivation(1, offline.first);
+    await h.firstService.activatePublishing!(h.selection, publishing);
+    const study = await h.activatePractice();
+    await h.firstService.activatePrivatePractice!(h.selection, study);
+    await h.firstService.shutdownService();
+
+    const open = await h.completeUpgrade();
+    let service = await open();
+    t.after(() => service.shutdownService().catch(() => {}));
+    const reopen = async () => {
+      await service.shutdownService();
+      service = await open();
+    };
+    const file = join(dirname(h.activationFile), "web2-private-practice-activation.json");
+    const signed = await readFile(file);
+    const plan = JSON.parse(await readFile(join(h.planDir, "web2-upgrade.json"), "utf8")).record.body;
+    assert.equal(plan.generation, 2);
+    assert.equal(JSON.parse(signed.toString()).body.generation, 1);
+
+    // The Wizard may still name the plan that its owner reviewed.
+    const active = { planId: plan.planId, planDigest: canonicalDigest(plan) };
+    const failures: string[] = [];
+    const step = async (name: string, action: () => Promise<unknown>) => {
+      try {
+        const seen = await action() as { state?: string; reason?: string } | undefined | void;
+        if (seen && seen.state !== "running") failures.push(`${name}: ${seen.state} ${seen.reason}`);
+      } catch (error) {
+        failures.push(`${name}: ${(error as { code?: string }).code ?? String(error)}`);
+      }
+    };
+    await step("start", () => service.resumeOriginal());
+    await step("observation", () => service.status(active));
+    await step("observation by the first plan", () => service.status(h.selection));
+    await step("publishing check", () => service.checkPublishingActivation!(active));
+    await step("Study check", () => service.checkPrivatePracticeActivation!(active));
+    await step("publishing restart", () => service.activatePublishing!(active, publishing));
+    await step("Study restart", () => service.activatePrivatePractice!(active, study));
+    const stopped = await h.docker.readState();
+    await h.docker.writeState({ ...stopped, running: false, pid: 0 });
+    await reopen();
+    await step("start of a stopped container", () => service.resumeOriginal());
+    // The owner's next publishing grant replaces the first one.
+    const next = offline.second.selection.grant.validFrom + 1;
+    offline.setNow(BigInt(next));
+    h.setNow(next * 1000);
+    const renewed = await h.writeSignedActivation(2, offline.second);
+    await step("publishing renewal", () => service.activatePublishing!(active, renewed));
+    assert.deepEqual(failures, []);
+    assert.equal((await h.docker.readState()).running, true);
+    assert.deepEqual(await readFile(file), signed);
+
+    // An activation for the active generation is not the one the owner signed.
+    const { body } = JSON.parse(signed.toString());
+    await writeFile(file, canonical(h.issue({ ...body, generation: 2 })) + "\n");
+    await reopen();
+    await assert.rejects(service.resumeOriginal(), { code: "web2_private_practice_activation_changed" });
+    await writeFile(file, signed);
+
+    const drifted = await h.completeUpgrade(p => ({ ...p,
+      draft: { ...p.draft, enrollment: { ...p.draft.enrollment, operations: offline.consumed } } }));
+    await service.shutdownService();
+    service = await drifted();
+    await assert.rejects(service.resumeOriginal(), /original_web2_draft_changed/);
+    assert.equal(offline.providerCalls, 0);
+  },
+);
+
+test(
+  "an upgraded site without Study starts and answers",
+  { timeout: 365_000 },
+  async (t) => {
+    const offline = await renewalInstallation();
+    const h = await createInstallationHarness(t, { offline });
+    offline.register();
+    await offline.retainFirst(join(h.planDir, "wizard"));
+    await h.firstService.activatePublishing!(h.selection, await h.writeSignedActivation(1, offline.first));
+    await h.firstService.shutdownService();
+    const service = await (await h.completeUpgrade())();
+    t.after(() => service.shutdownService().catch(() => {}));
+    assert.equal((await service.resumeOriginal())?.state, "running");
+    assert.equal((await service.status(h.selection)).state, "running");
   },
 );
 
