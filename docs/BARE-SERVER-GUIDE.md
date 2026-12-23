@@ -384,7 +384,7 @@ A community with a Handshake or ENS name can add two more fields here. Leave bot
 
 | Optional field | Meaning |
 | --- | --- |
-| `hnsHostname` | One Handshake name of two labels, such as `club.example-name`, that redirects to `hostname`. After the first run has recorded the choices, setup refuses to add or change it, with `choices_changed`. [Open the low ports](#open-the-low-ports-for-a-handshake-name) before that run. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone |
+| `hnsHostname` | One Handshake name of two labels, such as `club.example-name`, that redirects to `hostname`. After the first run has recorded the choices, setup refuses to add or change it, with `choices_changed`. [Open the low ports](#open-the-low-ports-for-a-handshake-name) before that run. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone. The Wizard shows these records and whether the redirect runs. Only the operator check proves the name |
 | `ensMirrorAdmissionFile` | Path of the host-signed admission of an ENS mirror. The file can only be made after setup stops at `awaiting_services`, so add this field in step 6, together with `mirrors` in step 5. See [ENS mirror](self-hosting/host-setup.md#ens-mirror-from-the-first-day) |
 
 ### Open the low ports for a Handshake name
