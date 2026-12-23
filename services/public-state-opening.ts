@@ -39,7 +39,8 @@ interface OpeningInput {
   directory: Web2DirectoryProfile;
   posts: PostsProfile;
   origin: string;
-  /** The same limit the full check puts on the chain's safe block. */
+  /** The limit the full check puts on the chain's safe block. Here it holds for
+   * the newest block, at which everything below is asked. */
   maxSafeBlockAgeSeconds: bigint;
   /** For the age of blocks. */
   now?: () => number;
@@ -183,8 +184,9 @@ async function changesSince(
     young = (block: { timestamp: bigint }) =>
       seconds - block.timestamp <= input.maxSafeBlockAgeSeconds;
   insist(chainId === directory.chainId, "wrong_application_chain", 503);
+  // An older safe block only means a chain that is slow to confirm.
   insist(
-    young(latest) && young(safe) && seconds >= safe.timestamp,
+    young(latest) && seconds >= safe.timestamp,
     "community_authority_unavailable",
     503,
   );

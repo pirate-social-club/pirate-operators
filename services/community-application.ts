@@ -198,6 +198,7 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
+import { publicReading, requireOnlySlow } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
@@ -939,6 +940,9 @@ function dependencies(
   env: CommunityEnv,
   timing = new RequestTiming(),
   opening: "included" | "settled" = "settled",
+  /** Asked only when the safe block is too old: whether this request may go on
+   * while the chain is only slow to confirm. */
+  slowAllowed: () => Promise<boolean> = async () => false,
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -977,9 +981,13 @@ function dependencies(
             cache: configurationBytes,
             checkpoints: directoryCheckpoints,
             origin: deployment.origin,
+            slowAllowed,
           })
         : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
-      insist(read.eligibility.status === "available", "community_authority_unavailable", 503);
+      if (read.eligibility.status !== "available") {
+        insist(await slowAllowed(), "community_authority_unavailable", 503);
+        await requireOnlySlow(client, profile, read, policy);
+      }
       return {
         history: [...read.history],
         web2Registration: {
@@ -1274,7 +1282,8 @@ export async function communityFetch(
     const { pathname } = new URL(request.url);
     const base = provided ?? dependencies(businessEnv, timing,
       /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
-        (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included");
+        (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
+      () => publicReading(request, env.DB, deployment.directoryProfile.communityId));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);

@@ -22,6 +22,8 @@ export async function readAndCacheWeb2Configuration(input: {
   cache?: PublicIpfsCache;
   checkpoints?: Web2HistoryCheckpoints;
   origin: string;
+  /** Whether the caller judges a safe block that is too old by itself. */
+  slowAllowed?: () => Promise<boolean>;
 }) {
   const origin = input.origin;
   const read = await readWeb2Community(
@@ -32,8 +34,9 @@ export async function readAndCacheWeb2Configuration(input: {
     input.cache,
     input.checkpoints,
   );
+  const young = read.eligibility.status === "available";
   insist(
-    read.eligibility.status === "available",
+    young || (await input.slowAllowed?.()),
     "community_authority_unavailable",
     503,
   );
@@ -42,6 +45,8 @@ export async function readAndCacheWeb2Configuration(input: {
     "community_configuration_changed",
     503,
   );
+  // Members' work stands on this row. An old safe block never writes it.
+  if (!young) return read;
   const { document, log } = read.configurationEvidence;
   const row = {
     community_id: read.config.communityId,

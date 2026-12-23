@@ -1,0 +1,75 @@
+import type { PublicClient } from "viem";
+import { insist } from "../packages/community/common.ts";
+import { directoryV3Abi, type Web2DirectoryProfile } from "../packages/community/web2-directory.ts";
+import type {
+  readWeb2Community,
+  Web2EligibilityPolicy,
+} from "../packages/community/web2-directory-reader.ts";
+import { MediaRepository } from "../packages/community-media/repository.ts";
+
+type DirectoryRead = Pick<
+  Awaited<ReturnType<typeof readWeb2Community>>,
+  "config" | "configurationEvidence" | "eligibility"
+>;
+
+/** For public reading only. The whole Directory read has passed and only its
+ * safe block is older than the limit. That is a chain that is slow to confirm,
+ * and no refusal, if its newest block is young and still names the very same
+ * configuration. A stopped chain, another configuration and every other reason
+ * stay the refusal they are. */
+export async function requireOnlySlow(
+  client: PublicClient,
+  profile: Web2DirectoryProfile,
+  { eligibility, config, configurationEvidence }: DirectoryRead,
+  policy: Web2EligibilityPolicy,
+) {
+  if (eligibility.status === "available") return;
+  const refuse = (slow: boolean): asserts slow =>
+    insist(slow, "community_authority_unavailable", 503);
+  refuse(eligibility.reason === "safe_block_stale");
+  const latest = await client.getBlock({ blockTag: "latest" });
+  refuse(policy.now() - latest.timestamp <= policy.maxSafeBlockAgeSeconds);
+  // One block back, as for every read of posts: not every node has the newest.
+  const community = await client.readContract({
+    address: profile.directory,
+    abi: directoryV3Abi,
+    functionName: "getCommunity",
+    args: [profile.communityId],
+    blockNumber: latest.number - 1n,
+  });
+  insist(
+    community.configurationRevision === BigInt(config.configurationRevision) &&
+      community.configuration.sha256Digest === configurationEvidence.log.args.sha256Digest,
+    "community_configuration_changed",
+    503,
+  );
+}
+
+const PUBLIC_PATHS = new Set([
+  "/.well-known/pirate-client.json",
+  "/api/capabilities/opening",
+  "/api/feed",
+  "/api/public/community",
+  "/api/public/community/avatar.jpg",
+  "/api/public/community/cover.jpg",
+  "/api/media/feed",
+  "/api/public/study/results",
+  "/api/public/karaoke/results",
+  "/api/public/dance/verdicts",
+]);
+const PUBLIC_RESOURCES = [
+  /^\/api\/public\/posts\/0x[0-9a-f]{64}\/(?:audio|proof|artwork)$/,
+  /^\/api\/public\/study-reference\/0x[0-9a-f]{64}\/0x[0-9a-f]{64}$/,
+  /^\/api\/public\/authors(?:\/|$)/,
+];
+
+/** Whether this request only reads what everybody may see. Anything that is
+ * not named here needs a young safe block: members' own work, posting, prizes,
+ * payments and everything this server signs. */
+export async function publicReading(request: Request, db: D1Database, communityId: string) {
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  const { pathname } = new URL(request.url);
+  if (PUBLIC_PATHS.has(pathname) || PUBLIC_RESOURCES.some((path) => path.test(pathname))) return true;
+  const clip = /^\/api\/media\/([a-f0-9-]{36})\/playback$/.exec(pathname)?.[1];
+  return clip !== undefined && (await new MediaRepository(db, communityId).isPublicClip(clip));
+}
