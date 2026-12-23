@@ -25,6 +25,18 @@ import { startGuard } from "./launch-registration-guard.ts";
 import { unanswered, unopened } from "./launch-registration-window.ts";
 import type { Ports } from "./launch-break-inputs.ts";
 
+/** Every question to the server uses one connection while it is open. It ends
+ * by itself a minute after the last one. Its socket is in the private memory
+ * folder of this login; without that folder each question connects anew.
+ * `stage` changes the server, so it never relies on a connection that may have
+ * died unnoticed: a lost reply there would leave the result unknown. */
+export function sshOptions(action: string, runtime: string | undefined) {
+  const shared = action !== "stage" && runtime !== undefined && /^\/[A-Za-z0-9_/.-]{1,40}$/.test(runtime);
+  return ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no",
+    "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3",
+    ...(shared ? ["-oControlMaster=auto", "-oControlPersist=60", "-oControlPath=" + join(runtime, "pirate-%C")] : ["-oControlMaster=no", "-oControlPath=none"])];
+}
+
 const folder = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
 const login = ["PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "INFISICAL_PROFILE"];
@@ -174,8 +186,7 @@ export const terminal: Ports = {
   async host(plan, action, data) {
     const env = environment();
     const script = serverScript(plan, action, data);
-    const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-      "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", plan.admin,
+    const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", [...sshOptions(action, env.XDG_RUNTIME_DIR), "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data
         ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "", action !== "stage");
     if ("connectionLost" in result) check(action !== "stage");
