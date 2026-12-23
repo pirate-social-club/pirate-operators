@@ -46,6 +46,7 @@ const refusals: Record<string, string> = {
   reward_cutoff_not_confirmed:
     "Still working. Try again in a few minutes.",
   reward_round_unavailable: "The random result is not public yet.",
+  reward_relay_unavailable: "No public source has given the random value yet.",
   reward_unsafe_round:
     "Still working. Try again in a few minutes.",
 };
@@ -273,7 +274,7 @@ export function RewardGroupPanel(props: {
       return `Sealing the entries. The deadline is ${time(sealBeforeMs)}.`;
     if (phase === "sealed")
       return next === "settle"
-        ? "The random result is ready."
+        ? "The drawing is waiting for the random value. The site keeps trying by itself."
         : "Entries are closed. Waiting for the result.";
     if (phase === "missed")
       return "The seal deadline passed. This drawing pays nobody.";
