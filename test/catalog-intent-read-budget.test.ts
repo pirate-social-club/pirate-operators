@@ -67,8 +67,8 @@ test("a catalog step reads the Directory once, then before each request that can
     if (step.phase === "published") break;
   }
   assert.equal((await loadJob(h.app.f.community.db, song.jobId)).phase, "published");
-  assert.deepEqual(ready?.sent, ["/v1/reservations/status", "/v1/reservations/status"]);
-  assert.equal(ready?.reads, 3, "one for the step and one after each reply");
+  assert.deepEqual(ready?.sent, ["/v1/reservations/status"], "the answer just checked is not asked for again");
+  assert.equal(ready?.reads, 2, "one for the step and one after the reply");
   assert.deepEqual(confirm?.sent, ["/v1/reservations/commit", "/v1/reservations/status"]);
   assert.equal(confirm?.reads, 4, "one for the step, one before the commit and one after each reply");
 });

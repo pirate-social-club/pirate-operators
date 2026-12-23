@@ -25,12 +25,19 @@ export async function verifyOwnerTypedAuthorization(
   insist(verification, "owner_authorization_verification_unavailable", 503);
   const v = verification;
   try {
+    // Asked together, judged in the order they were asked before.
+    const [chain, head] = await Promise.allSettled([
+      v.client.getChainId(),
+      v.client.getBlock({ blockTag: v.setup ? "latest" : "safe" }),
+    ]);
+    if (chain.status === "rejected") throw chain.reason;
     insist(
-      (await v.client.getChainId()) === config.chainId,
+      chain.value === config.chainId,
       "owner_authorization_verification_unavailable",
       503,
     );
-    const safe = await v.client.getBlock({ blockTag: v.setup ? "latest" : "safe" });
+    if (head.status === "rejected") throw head.reason;
+    const safe = head.value;
     function fresh() {
       const now = v.now();
       insist(

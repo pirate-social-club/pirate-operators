@@ -460,8 +460,8 @@ test("catalog_pending wake chains do not multiply across scheduled ticks, duplic
     assert.equal(readyPhase, "pin_audio");
     assert.equal(
       providerPolls,
-      pollsBeforeReady + 2,
-      "ready wake reconciles and validates once with recognition before advancing",
+      pollsBeforeReady + 1,
+      "ready wake asks recognition once before advancing",
     );
     assert.equal(pending.length, 1, "phase advance schedules 1 immediate handoff wake");
     assert.equal(pending[0]!.deliverAt, now, "phase advance handoff delay must be 0s");

@@ -9,7 +9,11 @@ import {
 } from "./canonical-protocol.ts";
 import { sha256 } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
-import { withUpstreamStatus } from "./failure-diagnostics.ts";
+import {
+  logRecognitionHostTimeout,
+  markHostTimeout,
+  withUpstreamStatus,
+} from "./failure-diagnostics.ts";
 import {
   bytes32,
   canonical,
@@ -128,6 +132,13 @@ async function snapshot(
     ownerWindow: { validFrom: owner.validFrom, expiresAt: owner.expiresAt },
   };
 }
+/** Most questions are answered within a few seconds. One that hangs is dropped
+ * and asked once more, with a new signature and the long limit, so a community
+ * that is slow rather than silent still gets through. `ready` waits for further
+ * services and `audio` carries a whole file: one try with the long limit. */
+const QUESTION_LIMIT_MS = 10_000;
+const LONG_QUESTION_LIMIT_MS = 30_000;
+const LONG_QUESTIONS: ReadonlySet<CanonicalAction> = new Set(["ready", "audio"]);
 export interface CanonicalClientInputs {
   source?: "community-pinner";
   signer: Pick<PrivateKeyAccount, "address" | "signTypedData">;
@@ -182,11 +193,41 @@ export function canonicalCommunityClient(
       signal?: AbortSignal,
     ) => {
       const config = await currentConfig(),
-        wire = await signCanonicalRequest(inputs.signer, config, action, body),
-        deadline = AbortSignal.any([
-          AbortSignal.timeout(30000),
-          ...(signal ? [signal] : []),
-        ]);
+        once = LONG_QUESTIONS.has(action);
+      let answer: Awaited<ReturnType<typeof ask>> | undefined;
+      for (let attempt = 1; !answer; attempt++) {
+        const limitMs = once || attempt > 1 ? LONG_QUESTION_LIMIT_MS : QUESTION_LIMIT_MS,
+          limit = AbortSignal.timeout(limitMs), started = Date.now();
+        try {
+          answer = await ask(config, action, body, AbortSignal.any([limit, ...(signal ? [signal] : [])]));
+        } catch (error) {
+          // Only silence is repeated. Any answer, a refusal included, stands,
+          // and so does a caller that has stopped waiting.
+          if (!limit.aborted || signal?.aborted || error instanceof CommunityError) throw error;
+          const repeated = !once && attempt === 1;
+          logRecognitionHostTimeout({ event: "recognition_host_timeout",
+            action, attempt, repeated, waitedMs: Date.now() - started, limitMs });
+          if (!repeated) throw markHostTimeout(error);
+        }
+      }
+      if (!openingConfig) {
+        insist(
+          canonical(await readFreshConfig()) === canonical(config),
+          "canonical_authority_changed",
+          403,
+        );
+      }
+      signal?.throwIfAborted();
+      return answer;
+    };
+    /** One signed question and its complete, verified answer within `deadline`. */
+    const ask = async (
+      config: CommunityConfig,
+      action: CanonicalAction,
+      body: Record<string, unknown>,
+      deadline: AbortSignal,
+    ) => {
+      const wire = await signCanonicalRequest(inputs.signer, config, action, body);
       const hostStarted = Date.now();
       let response: Response;
       let bytes: Uint8Array<ArrayBuffer>;
@@ -228,13 +269,6 @@ export function canonicalCommunityClient(
         config,
         bytes,
       );
-      if (!openingConfig) {
-        insist(
-          canonical(await readFreshConfig()) === canonical(config),
-          "canonical_authority_changed",
-          403,
-        );
-      }
       deadline.throwIfAborted();
       return {
         config,
