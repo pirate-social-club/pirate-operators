@@ -222,7 +222,7 @@ test("a miss has one Continue, returns after unseen lines and keeps its first-pa
   await expect(
     page
       .locator('[data-study-result="incorrect"]')
-      .getByText("Incorrect", { exact: true }),
+      .getByText("Incorrect.", { exact: true }),
   ).toBeVisible();
   await expect(studyPrompt(page, lineTexts[0])).toBeVisible();
   await expect(page.locator("[data-heard-transcript]")).toBeVisible();
