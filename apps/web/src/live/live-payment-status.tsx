@@ -223,7 +223,7 @@ export function LiveOrder(props: {
           <p>Never send tokens directly to this address.</p>
         </div>
         <Show when={view()?.tx} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
-        <Show when={problem() ? "" : view()?.message}>{text => <div class="flex items-center gap-2">
+        <Show when={view()?.message}>{text => <div class="flex items-center gap-2">
           <Show when={waitingForService()}><Spinner class="size-5 shrink-0" decorative /></Show>
           <p role="status">{text()}</p>
         </div>}</Show>

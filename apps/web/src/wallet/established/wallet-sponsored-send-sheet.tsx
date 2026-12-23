@@ -927,6 +927,8 @@ function SponsoredSendSheet(
               <Show when={record()}>
                 {(current) => {
                   const result = () => resultOf(current());
+                  // A send nobody can confirm keeps its own warning.
+                  const reason = () => (result().tone === "uncertain" ? "" : error());
                   const ready = () =>
                     !busy() &&
                     (current().status !== "reserved" ||
@@ -938,12 +940,12 @@ function SponsoredSendSheet(
                         headingLevel="h2"
                         tone={result().tone}
                         title={result().title}
-                        description={error() ? undefined : result().line}
+                        description={reason() ? undefined : result().line}
                       >
-                        <Show when={error()}>
+                        <Show when={reason()}>
                           {(message) => (
                             <Type role="alert" class="text-destructive-text break-words">
-                              {message()}
+                              {format(BigInt(current().amount_atomic))} to {short(current().recipient_address)}. {message()}
                             </Type>
                           )}
                         </Show>

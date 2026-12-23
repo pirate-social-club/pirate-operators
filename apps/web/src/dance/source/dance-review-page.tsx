@@ -255,6 +255,11 @@ export function DanceReviewPage(props: {
       ? ready()?.result.kind === "local_recording"
       : resumable());
   const footerNotice = () => (phase() !== "error" && !sendUnknown() ? notice() : "");
+  /** A take that waits keeps saying what was sent; its notice stays by the buttons. */
+  const waits = () => {
+    const view = shown();
+    return !!view && danceAwaitingReview(view.result);
+  };
   const resultLine = (result: DanceResult) =>
     result.kind === "local_recording" && expired() && !retainedConfirmed()
       ? "This recording was not submitted for review."
@@ -722,7 +727,7 @@ export function DanceReviewPage(props: {
                   </Type>
                   {/* One line: what just happened, else the result, else what was sent. */}
                   <Show
-                    when={footerNotice() || resultLine(view().result)}
+                    when={waits() ? "" : footerNotice() || resultLine(view().result)}
                     fallback={
                       <Show
                         when={(() => {
@@ -837,7 +842,7 @@ export function DanceReviewPage(props: {
               : "relative z-20 mt-auto flex flex-col gap-3 border-t border-border-soft px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-0 md:pb-0 md:pt-5"
           }
         >
-          <Show when={(fullMedia() || !shown()) && footerNotice()}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
+          <Show when={(fullMedia() || !shown() || waits()) && footerNotice()}><p role="status" class="rounded-xl bg-background/95 p-3 text-sm">{notice()}</p></Show>
           <Show when={shown()}>{(view) => <>
             <Show when={!expired() && view().result.state === "uploaded" && postingAllowed() && privatePractice() && publicationAvailable()}>
               <label class="flex items-center justify-between gap-3 rounded-xl bg-background/95 p-3 text-sm text-foreground">
