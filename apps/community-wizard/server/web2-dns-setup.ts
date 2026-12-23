@@ -75,6 +75,8 @@ export interface DnsView {
    * deployment. Null means this installation does not know its public
    * address, and the screen must say so rather than invent one. */
   serverIpv4: string | null;
+  /** The only hostname this installation accepts. Null when it has no signed one. */
+  serverHostname: string | null;
 }
 
 export async function createWeb2DnsSetup(input: {
@@ -82,6 +84,8 @@ export async function createWeb2DnsSetup(input: {
   resolver?: DnsResolver;
   now?: () => number;
   serverIpv4?: string;
+  /** The hostname the server was set up for. Any other one is refused. */
+  hostname?: string;
 }) {
   const resolver = input.resolver ?? defaultResolver;
   const now = input.now ?? (() => Date.now());
@@ -127,6 +131,9 @@ export async function createWeb2DnsSetup(input: {
     };
     await persist(state);
   }
+  // An earlier release could save another name, which installation refuses. Choose again.
+  if (input.hostname && state.selection && state.selection.hostname !== input.hostname)
+    state = { ...state, selection: null, challenge: null, proof: null, controlObservation: null, routingObservation: null };
 
   function txtName(hostname: string) {
     return `_pirate-challenge.${hostname}`;
@@ -174,6 +181,7 @@ export async function createWeb2DnsSetup(input: {
       routing: state.routingObservation?.outcome ?? "unchecked",
       routingAddresses: state.routingObservation?.addresses ?? [],
       serverIpv4: input.serverIpv4 ?? null,
+      serverHostname: input.hostname ?? null,
     };
   }
 
@@ -182,6 +190,7 @@ export async function createWeb2DnsSetup(input: {
     insist(typeof body.hostname === "string", "hostname_required", 400);
     const hostname = normalizeHostname(body.hostname);
     insist(hostname !== null, "hostname_invalid", 400);
+    insist(!input.hostname || hostname === input.hostname, "web2_dns_hostname_not_this_server", 409);
     const changed = state.selection?.hostname !== hostname;
     // The in-memory state is published only after persistence succeeds: a
     // failed write must never leave the running wizard displaying state the

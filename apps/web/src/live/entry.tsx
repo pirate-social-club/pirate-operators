@@ -1693,7 +1693,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return {
         tone: "blocked",
         title: "Not available here",
-        description: "",
+        description:
+          capabilities()?.upload === true && capabilities()?.publication === true
+            ? "Sign in with the owner’s wallet to post songs."
+            : "",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),
         onAction: () => void refresh(),

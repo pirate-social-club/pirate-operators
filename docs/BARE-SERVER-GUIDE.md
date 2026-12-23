@@ -4,6 +4,10 @@ This guide takes one community from an empty Linux server to a public HTTPS site
 
 ## What you receive and from whom
 
+Version 1 has no public download and no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
+
+The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Nobody has finished this route on a server yet.
+
 Collect everything in this table before you rent a server. Each item has a role, because one person can hold several roles. Where nobody is named for an item in version 1, the table says so. An item without a provider stops you at the step shown.
 
 | Item | Provided by | What you get | Needed in | State in version 1 |
@@ -15,11 +19,13 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Signing site | `service_operator` | Its HTTPS address, and by another route its `closureSha256` | Step 5 | No release document names a site or its operator. That operator deploys the site from a source checkout, because the operator tools do not hold that command. Ask who runs it before you rent |
 | Registrar | `service_operator` | Its address and revision, the name of its key in Infisical, a grant with room for one more community, and the public funder address | Step 4 | Shared by all communities. Nobody is named to give room to an outside team |
 | Sponsorship | `service_operator` | Confirmation that the signing site pays the network fee of the owner’s activation | Step 10 | Arranged for each site. Nobody is named for outside teams |
-| Infisical and Cloudflare access | `service_operator` | Two Infisical projects, a signed-in CLI profile, a machine identity that reads one folder, and a Cloudflare account | Step 4 | Your own accounts, or the ones of the operator who helps you |
+| Infisical and Cloudflare access | `service_operator` | Two Infisical projects, a signed-in CLI profile, a machine identity that reads one folder, and a Cloudflare account with the Workers Paid plan, an R2 subscription and a `workers.dev` name | Step 4 | Your own accounts, or the ones of the operator who helps you. Workers Paid costs at least 5 USD a month (at the time of writing) |
+| Two computers | `service_operator` | The server, with Ubuntu 24.04 on x86-64, and a separate Linux x86-64 computer for the operator | Steps 1 and 3 | Your own. [Below](#choose-these-values-first) are the server’s requirements |
 | Song recognition | `service_operator` | An ACRCloud account in which you can create one project and one bucket | Step 4 | See the limit at the end of step 4 |
 | Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the public MegaETH testnet faucet at `https://testnet.megaeth.com` (at the time of writing) |
-| Karaoke test token | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
+| Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
+| First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
 | Swarm writer and gateway, for Live only | `service_operator` | Two HTTPS addresses, and a running writer that accepts your site | Before step 5 | Nobody is named to run one. Without it, leave Live out |
 | Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
@@ -55,7 +61,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | ENS name, optional | One name such as `your-name.eth` that the owner controls. Needs a release with the ENS page, a free IPNS name at Filebase and a small Ethereum fee, once | Owner |
 | `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
 | Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
-| Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. No release document says how to create one, so ask the operator of the signing site, and open it once before the setup day | Owner |
+| Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. Choose “Create account” on `https://account.megaeth.com`, before the setup day. An ordinary Ethereum wallet does not work here | Owner |
 | Registration prefix | `pirate-` and up to 48 lowercase letters, digits or hyphens, not ending in a hyphen | Operator |
 | Publishing prefix | The same rule, and a different name | Operator |
 | Chain endpoint | `https://carrot.megaeth.com/rpc`, or another HTTPS address without a login or query | Operator |
@@ -126,7 +132,7 @@ It must print `owned-committed-lock`. An earlier form of this check accepted onl
 
 The archive has 21 operator commands. The [list near the end](#the-21-operator-commands) shows where each is used and has a check that all are present. Run it now.
 
-Run every later operator command from this folder. In a new shell, repeat the `cd`, `export PATH` and `umask` lines. Some commands refuse any environment variable they do not expect, so define this Bash function in each shell. `OPERATOR_PROFILE` is the signed-in Infisical profile.
+Run every later operator command from this folder. In a new shell, repeat the `cd`, `export PATH` and `umask` lines, and set again every value you use, such as `RPC` and `DIRECTORY` from step 2. Some commands refuse any environment variable they do not expect, so define this Bash function in each shell. `OPERATOR_PROFILE` is the signed-in Infisical profile.
 
 ```sh
 export INFISICAL_PROFILE="$OPERATOR_PROFILE"
@@ -922,7 +928,7 @@ Every site needs these, for step 9. Write them now, as `TERMS`, and have the own
 
 | Field | Meaning |
 | --- | --- |
-| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period |
+| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops, so ten songs in ten years is only an example |
 | `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. The example is 0.01 test ETH for all ten songs together |
 | `requestCap` | Moderation requests, from `1` to `100` |
 | `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
@@ -1008,7 +1014,14 @@ On `attended_wizard_ready` the page is open. Setup prints the path of a private 
 
 The setup service, `pirate-web2-attended.service`, is a transient systemd unit. No SSH session owns it, so a lost connection cannot stop it, and you need no `tmux`. It runs with `KillMode=control-group`, and Caddy is in the same group. If the main process ends unexpectedly, systemd ends the rest, and no old public page stays open. Never start it with `systemd-run --pty` or `--pipe`.
 
-Do not reboot the server from here until the permanent site runs. Turn off automatic reboots for the day. Setup has already enabled the permanent unit, so a reboot starts that unit and not the setup service. The setup page, its code and its pairing are then gone, and the setup program answers `controller_already_running`. If a reboot happens anyway, do this.
+Do not reboot the server from here until the permanent site runs. Turn off automatic reboots with the commands below, and any reboot or maintenance planned at the hosting provider. Setup has already enabled the permanent unit, so a reboot starts that unit and not the setup service. The setup page, its code and its pairing are then gone, and the setup program answers `controller_already_running`. If a reboot happens anyway, follow the two points after the commands.
+
+```sh
+echo 'Unattended-Upgrade::Automatic-Reboot "false";' | sudo tee /etc/apt/apt.conf.d/99-pirate-setup-no-reboot
+apt-config dump Unattended-Upgrade::Automatic-Reboot
+```
+
+The last line must end in `"false";`. When the permanent site runs, remove the file with `sudo rm /etc/apt/apt.conf.d/99-pirate-setup-no-reboot` if you want your earlier setting back.
 
 1. Before approval 2, nothing is installed or registered. If the operator has already armed registration, ask the reviewer first. Otherwise the administrator stops the permanent unit with `sudo systemctl stop "$WEB_UNIT"`, checks that it is `inactive` and runs setup again without `--approve`. The owner pairs again with the new code. If setup answers `attended_not_released`, stop and ask the reviewer.
 2. After approval 2, leave the permanent unit as it is and start nothing. The single session is broken. The operator and the reviewer compare the records first.
@@ -1068,8 +1081,8 @@ Only when setup was started in the foreground of a private terminal: type `pair`
 The owner does this in the browser, except where another role is named.
 
 1. On “Name your community”, enter the public name and choose Continue. An avatar and a cover are optional.
-2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail.
-3. In Addresses, choose “Add domain”, and enter the hostname without a scheme or path. Then choose Continue.
+2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail, and copying one again does not help.
+3. In Addresses, choose “Add domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
 4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
 5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
 
@@ -1096,7 +1109,16 @@ The owner does this in the browser, except where another role is named.
 
 ## Step 8. Approve the installation
 
-There are four approvals. For each one the owner compares the community, address, server, wallet and publisher with the values the operator read to them from the review record. Stop on a difference. Do not reload the tab or send a request twice. From “Connect wallet” the owner has 30 days for approvals 1 and 2, and may stop between them. If less than 15 minutes are left before approval 1, the page shows “Waiting for a new approval” with a time, and continues by itself then.
+There are four approvals. For each one the owner compares what the page shows with the values the operator read to them from the review record. Stop on a difference.
+
+| Approval | The page shows |
+| --- | --- |
+| 1 | Community, address and the full address of the connected wallet |
+| 2 | Community, address and “This server” |
+| 3 | The full address of the owner’s wallet, “This server” as publisher, the dates and the limits |
+| 4 | Community and address |
+
+Do not reload the tab or send a request twice. From “Connect wallet” the owner has 30 days for approvals 1 and 2, and may stop between them. If less than 15 minutes are left before approval 1, the page shows “Waiting for a new approval” with a time, and continues by itself then.
 
 ### Prepare registration
 

@@ -1,5 +1,7 @@
 # Community wizard v1
 
+> This page describes the target. To install the current release, follow the [bare server guide](../../docs/BARE-SERVER-GUIDE.md), which asks for more.
+
 ## Current delivery contract, 2026-11-14
 
 The browser uses Solid, `@solidjs/web` and signals 2.0.5, the compiler 2.0.4,

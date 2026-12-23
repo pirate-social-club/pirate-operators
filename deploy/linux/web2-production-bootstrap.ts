@@ -972,6 +972,7 @@ export async function createProductionWeb2BootstrapInputs(
           await mkdir(dnsDirectory, { recursive: true, mode: 0o700 });
           await privateDirectory(dnsDirectory);
           dns = await createWeb2DnsSetup({ directory: dnsDirectory, serverIpv4: cfg.dns.serverIpv4,
+            hostname: new URL(cfg.bindingPolicy.body.origin).hostname,
             ...(proofSeam.dnsResolver ? { resolver: proofSeam.dnsResolver } : {}) });
         }
         const mediaStorage = input.mediaStorage ?? await openCommunityMediaVault({ stateRoot: input.directory, lease, channel,

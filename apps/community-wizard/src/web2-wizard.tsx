@@ -174,7 +174,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [storageDetour, setStorageDetour] = createSignal(false);
   const [speechDetour, setSpeechDetour] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
-  const [domainError, setDomainError] = createSignal(false);
+  const [domainError, setDomainError] = createSignal<"invalid" | "other-server">();
   const [dnsNotice, setDnsNotice] = createSignal<"not-found" | "check-failed">();
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
@@ -577,7 +577,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   );
   function go(next: Screen) {
     setFailure(null);
-    setDomainError(false);
+    setDomainError(undefined);
     setDnsNotice(undefined);
     if (addressDraft() && !supportedDraft()) {
       setAddressDraft(undefined);
@@ -589,7 +589,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     speechKey.clear();
     setConnectError(undefined);
     setRefusedWallet(undefined);
-    if (next === "add-domain") setDomainDraft(hostname());
+    if (next === "add-domain") setDomainDraft(hostname() || (dns()?.serverHostname ?? ""));
     setScreen(next);
     window.scrollTo(0, 0);
   }
@@ -648,7 +648,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   };
   async function selectDomain() {
     const next = domainDraft().trim().toLowerCase();
-    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(next) || next.endsWith(".eth")) return setDomainError(true);
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(next) || next.endsWith(".eth")) return setDomainError("invalid");
+    const own = dns()?.serverHostname;
+    if (own && next !== own) return setDomainError("other-server");
     if (await perform(() => send("dns-select", { name: communityName(), hostname: next }))) go("records");
   }
   async function checkDomain() {
@@ -2035,12 +2037,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "add-domain"}>
                 <AddDomainPage
                   busy={busy()}
-                  error={domainError() ? "invalid" : undefined}
+                  error={domainError()}
+                  serverHostname={dns()?.serverHostname ?? undefined}
                   onBack={() => go("addresses")}
                   onContinue={() => void selectDomain()}
                   onInput={(value) => {
                     setDomainDraft(value);
-                    setDomainError(false);
+                    setDomainError(undefined);
                   }}
                   value={domainDraft()}
                 />
