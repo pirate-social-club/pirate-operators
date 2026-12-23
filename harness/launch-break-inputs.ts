@@ -34,6 +34,8 @@ export interface Ports {
   packet(record: Row, trust: Row, site: string): Row;
   package(plan: BreakPlan, directory: string, expected: Row, profileHash: string): Promise<Row>;
   approvals(plan: BreakPlan): Promise<RoleStore>;
+  /** Starts the process that closes registration if this program ends. */
+  guard(request: string, review: string, closeAtMs: number, log: string): void;
 }
 
 export function parsePlan(v: Row) {

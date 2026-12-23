@@ -21,16 +21,23 @@ import { runSetup } from "../harness/launch-setup.ts";
 // wallet or community than the settings, the settings may change between two
 // starts, the service may already be open, the owner may not come back for
 // approval 2, and the program may stop between any two of its steps.
+// After opening, the service must close by itself, whatever happens: a wrong
+// manifest or credential must show before opening; the network may be gone for
+// a short time or past the limit; the opening may lose its answer or never take
+// effect; the registration may be sent and never settle, or fail; closing may
+// get no answer at first; and the program may stop at any point.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
   extraBinding: "init", bundle: "init", generation: "stage", credential: "stage", profile: "stage",
   foreign: "attach", signature: "recognition", activation: "attach",
   "setup-wallet": "plan", "setup-community": "arm-service", "setup-open": "approved",
+  "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
   "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign",
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
+  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy",
   "lost-registration", "lost-recognition", "lost-seal", "absent-registration", "absent-recognition", "absent-seal",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
@@ -54,7 +61,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     communityKey: scenario === "setup-community" ? "other" : "key",
     publisher: scenario === "publisher" ? "other" : config.publisher, origin: scenario === "origin" ? "https://other.example" : config.app.origin } };
   const setup = scenario.startsWith("setup"), work = join(dir, "work");
-  const attempt = join(work, scenario === "setup-late" ? "attempt-2" : "attempt-1");
+  const attempt = join(work, scenario === "setup-interrupted" ? "attempt-3" :
+    ["setup-late", "setup-offline", "setup-cut", "setup-lost-opening", "setup-no-opening"].includes(scenario) ? "attempt-2" : "attempt-1");
   const origin = setup ? join(attempt, "journal") : dir;
   if (setup) await mkdir(work, { mode: 0o700 });
   else await save(join(dir, "preview.json"), preview);
@@ -67,12 +75,12 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     planId: "web2-" + id.slice(2), releaseArtifactDigest: release.artifactDigest, releaseSourceDigest: release.sourceDigest,
     draft: { name: site, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
   const files = {
-    tools: scenario === "tested" ? { ...tools, sourceHead: "a".repeat(40) } : tools,
+    tools: scenario === "tested" || scenario === "setup-manifest" ? { ...tools, sourceHead: "a".repeat(40) } : tools,
     release: { schema: "pirate.linux-web2-release-build-manifest/1", profile: "web2-first-song/1", ...release },
     request: { journal: dir, selection: { hostInstallationId: site, trust, preparation: input.plan } },
     policy: {}, rolePlan: { prefix, projectId: "11111111-1111-1111-1111-111111111111",
       automationProjectId: "22222222-2222-2222-2222-222222222222" }, identities: {}, serviceTrust: trust, inputsTrust: trust,
-    credential: { ref: "service-auth", generation: 1, sha256: id },
+    credential: { ref: "service-auth", generation: scenario === "setup-credential" ? 2 : 1, sha256: id },
     services: { recognition: {}, ...(scenario === "songs-only" ? {} : { learning: scenario === "learning" ? {} : { contract: "learning" } }) },
     binding: { catalogOrigin: "https://catalog.example", projectId: "1", bucketId: "2" }, values: { recognition: { epoch: id, restoreAnchorSha256: id },
       publishing: { epoch: id, restoreAnchorSha256: id } },
@@ -119,7 +127,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let deployed!: () => void;
   const deployment = new Promise<void>(resolve => { deployed = resolve; });
   const notices: string[] = [];
-  let armed = scenario === "setup-open", late = scenario === "setup-late", asked = 0;
+  let armed = scenario === "setup-open", late = ["setup-late", "setup-offline", "setup-cut"].includes(scenario), asked = 0;
+  // The registration of the fixture service, and what the server knows of it.
+  let polls = 0, openedAt = 0, longest = 0, busy = scenario === "setup-busy" ? 3 : 0;
+  const timedOut = late || scenario === "setup-sent" || scenario === "setup-unsettled", sent = timedOut && !late;
+  const intents = new Set<string>(), guards: number[] = [];
   const output = async (operation: string, file: string, data: unknown) => {
     if (scenario === "absent-" + operation) {
       restore = () => save(file, data);
@@ -130,7 +142,17 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   };
   const interruptions = new Set<string>();
   const ports: Ports = {
-    wait: async ms => { if (late) t.mock.timers.tick(ms); },
+    wait: async ms => {
+      if (!timedOut) return;
+      t.mock.timers.tick(ms);
+      // Files are still written at real speed.
+      await new Promise(done => setTimeout(done, 1));
+    },
+    guard(request, digest, closeAtMs) {
+      assert(!armed && request.endsWith("/request.json"), "the guard starts before the opening");
+      assert.equal(digest, review);
+      guards.push(closeAtMs - Date.now());
+    },
     notice(line) {
       notices.push(line);
       if (scenario === "setup-interrupted" && /^(Preparing|Prepared|Opening|Registration is open)/.test(line)) {
@@ -188,6 +210,15 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     }),
     host: async (_, action, data) => {
       if (action === "registration" && losses-- > 0) return { connectionLost: true };
+      if (action === "registration" && setup) {
+        polls++;
+        if (scenario === "setup-failed") throw Error("stopped");
+        if (scenario === "setup-outage" && polls < 40) return { connectionLost: true };
+        if ((scenario === "setup-offline" || scenario === "setup-cut") && late && Date.now() - now < 40 * 60_000) return { connectionLost: true };
+        // The owner closes the page after sending and comes back an hour later.
+        if (sent && Date.now() - now < 60 * 60_000)
+          return { state: "waiting", ...(scenario === "setup-sent" ? { sent: true } : {}) };
+      }
       if (action === "approved") {
         if (++asked === 1) return { waiting: true };
         events.push(action);
@@ -217,7 +248,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       if (name === "enrollment-origin-cli") {
         events.push(action);
         if (action === "ready") return { phase: armed ? "armed" : "disarmed" };
-        if (action === "observe") return { phase: "unprepared", review };
+        if (action === "observe") return { phase: sent ? "dispatched" : "unprepared", review };
         if (action === "plan") {
           const request = await read(args[1]!);
           assert.equal(request.deployment, "/service");
@@ -226,10 +257,20 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         }
         if (action === "arm-service") {
           assert.equal(args[2], review);
+          const first = !intents.has(args[1]!);
+          intents.add(args[1]!);
+          if (scenario === "setup-no-opening" && intents.size === 1) return { error: "arm_outcome_unknown_do_not_retry" };
+          if (first) openedAt = Date.now();
           armed = true;
+          if (scenario === "setup-lost-opening" && intents.size === 1) throw Error("no answer");
           return { phase: "armed", review };
         }
         if (action === "disarm") {
+          // The whole connection is gone, not only the one to the server.
+          if (busy-- > 0 || scenario === "setup-cut" && late && Date.now() - now < 40 * 60_000) return { error: "origin_unconfirmed_preserve_journal" };
+          if (setup && !intents.has(args[1]!)) return { error: "missing_arm_intent" };
+          if (setup && !armed) return { error: "arm_outcome_unknown_do_not_retry" };
+          longest = Math.max(longest, Date.now() - openedAt);
           armed = false;
           // A slow close must not hold up the deployment, only the server.
           if (scenario === "close-slow" || scenario === "close-refused-late") await deployment;
@@ -319,7 +360,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     },
   };
   const run = () => setup ? runSetup(settingsFile, look, ports) : runBreak(path, pin, ports, look, lookPin);
-  if (late) t.mock.timers.enable({ apis: ["Date"], now });
+  if (timedOut) t.mock.timers.enable({ apis: ["Date"], now });
   if (scenario === "normal") {
     const checks: string[] = [];
     const probe = (state: string) => runBreak(path, pin, { ...ports, host: async (_, action) => {
@@ -341,6 +382,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       assert.equal(events.includes("deploy"), scenario === "close-refused-late");
       assert(notices.some(line => line.includes("COULD NOT BE CLOSED")));
     }
+    if (setup && scenario !== "setup-open") assert.equal(armed, false);
     // A run that stops while the service is open closes it on the way out.
     if (scenario === "stopped-open") assert.equal(events.at(-1), "closed");
     return;
@@ -370,11 +412,15 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     look = join(dir, "look-2.json");
     lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
   }
-  if (scenario === "setup-late") {
-    // Nobody gives approval 2. The service closes, and only a new plan opens it again.
+  if (late) {
+    // Nobody gives approval 2, or the network is gone for longer than the limit.
+    // The service closes in time, or as soon as anything can reach it, and only
+    // a new plan opens it again.
     await assert.rejects(run(), /setup_window_elapsed/);
     assert.equal(armed, false);
-    assert(Date.now() - now >= 15 * 60_000 && Date.now() - now < 16 * 60_000);
+    const from = scenario === "setup-cut" ? 39 : 10;
+    assert(longest >= from * 60_000 && longest <= (from + 2) * 60_000, "closed after " + longest);
+    assert.deepEqual(guards, [13 * 60_000]);
     assert(!events.includes("sign"));
     late = false;
     await run();
@@ -384,8 +430,16 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     return;
   }
   if (scenario === "setup-interrupted") {
-    for (let i = 0; i < 4; i++) await assert.rejects(run(), /interruption/);
+    for (let i = 0; i < 4; i++) {
+      await assert.rejects(run(), /interruption/);
+      assert.equal(armed, false, "no stop leaves the service open");
+    }
     assert.equal(interruptions.size, 4);
+  }
+  if (scenario === "setup-lost-opening" || scenario === "setup-no-opening") {
+    await assert.rejects(run());
+    assert.equal(armed, false);
+    assert.equal(events.filter(x => x === "arm-service").length, 1);
   }
   if (scenario === "setup-changed") {
     await assert.rejects(runSetup(settingsFile, look, { ...ports, notice() { throw Error("stop"); } }), /stop/);
@@ -400,9 +454,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   }
   if (lost) {
     await assert.rejects(run());
-    assert.equal(events.at(-1), "deploy");
+    // Closing runs beside the deployment and may finish on either side of it.
+    assert.equal(events.filter(x => x !== "closed").at(-1), "deploy");
   }
   await run();
+  // The key left within the limit, although the result came an hour later.
+  if (sent) assert(longest <= 12 * 60_000 && Date.now() - now >= 60 * 60_000 && !armed, "closed after " + longest);
+  if (scenario === "setup-sent") assert(longest < 60_000);
   const before = events.slice();
   await run();
   assert.deepEqual(events, before);
@@ -410,9 +468,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   assert.equal(pastes, scenario === "paste-next-day" ? 2 : 0);
   assert.equal(grants.size, lost ? 5 : 4);
   assert(events.indexOf("closed") < events.indexOf("stage"));
-  assert.equal(events.filter(x => x === "closed").length, 1);
+  assert.equal(events.filter(x => x === "closed").length,
+    scenario === "setup-interrupted" || scenario === "setup-lost-opening" ? 2 : 1);
+  if (setup) assert(!armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
-  if (scenario === "close-slow" || scenario === "close-lost") return;
+  if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "journal", "init", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
     ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),

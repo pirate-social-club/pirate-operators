@@ -41,6 +41,8 @@ async function main(args: string[]) {
     "origin_arguments_invalid");
   const input = object(await readPrivateJSON(request!));
   exact(input, ["deployment", "journal", "target", "selection"]);
+  // An interrupted change is hard to undo. Ctrl-C or a closed terminal must not end it.
+  if (action === "arm-service" || action === "disarm") for (const signal of ["SIGINT", "SIGHUP"]) process.on(signal, () => {});
   const directory = text(input.deployment), journal = text(input.journal);
   await privateDirectory(journal);
   const service = await locked(directory, input.target, action === "plan");

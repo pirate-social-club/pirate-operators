@@ -18,6 +18,8 @@ import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { infisicalRoleStore, postOnce } from "./create-install-roles.ts";
 import { openInfisicalCli } from "./launch-deploy.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
+import { startGuard } from "./launch-registration-guard.ts";
+import { unanswered, unopened } from "./launch-registration-window.ts";
 import type { Ports } from "./launch-break-inputs.ts";
 
 const folder = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
@@ -31,7 +33,7 @@ function environment() {
   return { ...env };
 }
 
-const waits = new Set(["registration_inclusion_unconfirmed", "registration_export_observation_changed",
+const waits = new Set<string>([...unanswered, ...unopened, "registration_inclusion_unconfirmed", "registration_export_observation_changed",
   "install_receipt_unavailable"]);
 export function lostRead(result: { status: number | null; signal: string | null; stdout: string; error?: Error }) {
   return result.status === 255 || (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
@@ -69,7 +71,8 @@ const registration = `sudo -n jq -ce '
   elif ($ops | length) != 1 then error("ambiguous")
   elif $ops[0].state == "consumed" then
     {state:"consumed", enrollmentId:$e.enrollmentId, transactionHash:$ops[0].transactionHash}
-  elif (["planned","signed","dispatched"] | index($ops[0].state)) != null then {state:"waiting", sent:true}
+  elif $ops[0].state == "planned" then {state:"waiting"}
+  elif (["signed","dispatched"] | index($ops[0].state)) != null then {state:"waiting", sent:true}
   else error("stopped") end' "$STATE/wizard/web2-wizard-original.json"`;
 /** Public values only. The signature is reduced to whether it exists. */
 const approved = `w="$STATE/wizard/web2-wizard-original.json"
@@ -165,6 +168,9 @@ export const terminal: Ports = {
         { PATH: "/usr/bin:/bin", [secretName]: value });
     }
     return invoke(process.execPath, [join(folder, "harness/" + name + ".ts"), ...args], env);
+  },
+  guard(request, review, closeAtMs, log) {
+    check(startGuard({ request, review, closeAtMs, log, env: environment() }));
   },
   async approvals(plan) {
     const target = infisicalTarget("https://app.infisical.com", "staging");

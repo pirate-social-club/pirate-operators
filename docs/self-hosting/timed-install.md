@@ -219,7 +219,7 @@ sudo jq -e 'if has("transactionHash") then {schema, transactionHash, requestDige
 The operator copies the file as `BATCH_COPY` and compares it:
 
 ```sh
-BREAK="$DIRECTORY/attempt-1/journal/publishing-break"
+BREAK=$(ls -d "$DIRECTORY"/attempt-*/journal/publishing-break | sort -V | tail -n 1)
 sum() { sha256sum "$1" | cut -d' ' -f1; }
 node harness/launch-approval4.ts before --result "$RESULT" --result-sha256 "$(sum "$RESULT")" --result-format stock \
   --plan "$STOCK_PLAN" --plan-sha256 "$STOCK_PLAN_SHA256" \

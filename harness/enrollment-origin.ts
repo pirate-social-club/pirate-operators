@@ -197,11 +197,13 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   if (action === "disarm") {
     // Containment must remain available even with no RPC, no D1 or an
     // expired installation. Never report registration merely from removal.
-    if (!closing) {
+    // Removing the key again is harmless. If an earlier removal never reached
+    // the service, the same version still serves with the key.
+    if (!closing || canonical(await io.inspect()) === canonical(armed)) {
       await check(armed);
       await io.change(false, armed, async () => {
         await check(armed!);
-        await createJSON(directory, "disarm-intent", { review });
+        if (!closing) await createJSON(directory, "disarm-intent", { review });
       });
     }
     insist((await read<{ review: string }>("disarm-intent"))?.review === review, "missing_disarm_intent");

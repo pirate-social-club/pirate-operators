@@ -9,10 +9,11 @@ import { withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { terminal } from "./launch-break-terminal.ts";
 import { comparisons, learningContract, migrations, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
+import { registrationWindow, type RegistrationWindow } from "./launch-registration-window.ts";
 import { deliver } from "./launch-break-delivery.ts";
 
 const section = "Approval 2, Install on this server";
-const closeRegistration = section + '. To close registration from the operator tools, use ' +
+export const closeRegistration = section + '. To close registration from the operator tools, use ' +
   'node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"';
 const sections: Record<string, string> = {
   registration: section, disarm: section, inclusion: section, export: "Export the registration",
@@ -27,19 +28,23 @@ const sections: Record<string, string> = {
 };
 
 export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string,
-  { checkOnly = false, rightsPin = pin, closeAtMs = Infinity }: { checkOnly?: boolean; rightsPin?: string; closeAtMs?: number } = {}) {
-  let folder: string | undefined;
+  { checkOnly = false, rightsPin = pin, opened }: { checkOnly?: boolean; rightsPin?: string; opened?: RegistrationWindow } = {}) {
+  let folder: string | undefined, window: RegistrationWindow | undefined = opened;
   const io: Ports = { ...ports, command(name, args, capture) {
     const run = () => ports.command(name, args, capture);
     return folder ? timed(folder, name + " " + (args[0]?.startsWith("--") ? args[1] : args[0]), run) : run();
+  }, async wait(ms) {
+    await ports.wait(ms);
+    window?.tick();
   }, async host(p, action, data) {
     for (let retry = 0; ; retry++) {
       const reply = await ports.host(p, action, data);
       if (reply.connectionLost !== true) return reply;
-      check(action !== "stage" && retry < 10);
-      ports.notice(checkOnly ? "Pre-arm SSH read interrupted. Retrying." :
+      // A lost network does not end the wait. The service still closes in time.
+      check(action !== "stage" && (retry < 10 || !checkOnly));
+      if (retry < 10 || retry % 20 === 0) ports.notice(checkOnly ? "Pre-arm SSH read interrupted. Retrying." :
         "Host read interrupted. Retrying. If registration may be open, see " + closeRegistration);
-      await ports.wait(3000);
+      await io.wait(3000);
     }
   } };
   if (!checkOnly) io.notice("Registration may be open. " + closeRegistration);
@@ -65,13 +70,15 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   }
   await mkdir(dir, { mode: 0o700, recursive: true });
   folder = dir;
+  const service: RegistrationWindow = window ??= await registrationWindow({ io, dir, request: pins.request.path, review, help: closeRegistration });
+  const { origin, close } = service;
   const path = (name: string) => join(dir, name + ".json");
   await withBreakJournal(dir, pin, async journal => {
-    let closing: Promise<void> | undefined, closeFailed = false, open = false;
+    let open = false;
     const step: Step = async (name, policy, act, digest, before) => {
       try {
         // Closing runs beside the other steps. If it failed, no other step starts.
-        check(!closeFailed || name === "disarm");
+        check(!service.failed || name === "disarm");
         await journal(name, policy, recovering => timed(dir, name, async () => {
           io.notice("Starting " + name + ". See " + (name === "disarm" ? closeRegistration :
             (sections[name] ?? "Initialize and seal") + "."));
@@ -87,32 +94,15 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       }
     };
     const look = await recordLook(dir, rightsPin, lookFile, lookPin);
-    const origin = async (action: string) => {
-      await source("request");
-      return io.command("enrollment-origin-cli", [action, pins.request.path, review]);
-    };
     const exists = async (name: string) => await lstat(path(name)).catch(e => { if (e.code !== "ENOENT") throw e; }) !== undefined;
-    const close = () => closing ??= (async () => {
-      if (await exists("closed")) return;
-      io.notice("Closing the registration service beside the next steps.");
-      const closed = await timed(dir, "closing", () => origin("disarm"));
-      check(closed.review === review && (closed.phase === "contained" || closed.phase === "closed"));
-      await remember(dir, "closed", { review });
-      io.notice("The registration service is closed.");
-    })().catch(error => {
-      closeFailed = true;
-      io.notice("THE REGISTRATION SERVICE COULD NOT BE CLOSED and may still be open. Nothing was handed to the server. See " +
-        closeRegistration);
-      throw error;
-    });
     const ctx = { plan, io, step, dir, path, source, community, look, close };
     const audit = comparisons(dir);
     io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
     await verifySelection(ctx, binding, selection, audit);
     try {
     await step("registration", "repeat", async () => {
-      for (let n = 0; ; n++) {
-        if (n % 60 === 0) io.notice("Registration may be open. " + closeRegistration);
+      for (let n = 0, answered = false; ; n++) {
+        if (n % 60 === 0 && !answered) io.notice("Registration may be open. " + closeRegistration);
         const current = await io.host(plan, "registration");
         if (current.state === "consumed") {
           check(current.enrollmentId === binding.enrollmentId);
@@ -120,16 +110,13 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           return;
         }
         check(current.state === "waiting");
-        // Once the service has a registration of its own, only its result ends this wait.
-        if (Date.now() >= closeAtMs && current.sent !== true) {
+        // A signed registration needs no key any more, so close now and keep
+        // waiting for its result. The same after the deadline, if one was sent.
+        if (!answered && (current.sent === true || service.due() || await service.closed())) {
           await close();
-          const late = await io.host(plan, "registration");
-          if (late.state === "waiting" && late.sent !== true) {
-            const row = await origin("observe");
-            check(row.review === review && (row.phase === "unprepared" || row.phase === "prepared"));
-            throw new CommunityError("setup_window_elapsed", 409);
-          }
-          continue;
+          if (!await service.sent()) throw new CommunityError("setup_window_elapsed", 409);
+          answered = true;
+          io.notice("The registration was sent. Waiting for its result. The owner keeps the setup page open, or opens it again.");
         }
         await io.wait(3000);
       }
@@ -140,7 +127,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const tx = (await read(path("transaction"))).hash;
     const observe = async () => {
       // The service takes one command at a time.
-      if (closing) await closing;
+      await service.settled();
       for (let n = 0; n <= 90; n++) {
         const row = await origin("observe-inclusion");
         if (row.error === "registration_inclusion_unconfirmed" && n < 90) {
@@ -322,6 +309,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     } finally {
       // Also after an error. A stopped run must not leave the service open.
       if (open) await close().catch(() => {});
+      if (!opened) service.stop();
     }
   });
 }

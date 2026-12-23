@@ -276,6 +276,34 @@ test("after a pause disarmed with nothing sent, only a new journal arms again an
   } finally { await f.close(); }
 });
 
+// The connection can fail after the intent to close is saved and before the
+// provider has it, or after the provider has it. Neither may leave the key.
+test("closing is repeated when the first removal never reached the service", async () => {
+  const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true });
+  try {
+    await f.worker!.restart({ registrar: null, funder: null });
+    for (const reached of [false, true]) {
+      const local = await registrationPorts(f);
+      const { directory, input, ports, selection } = local;
+      const prepared = await f.prepare(selection);
+      const { review } = await runOrigin(directory, input, ports, "plan");
+      await runOrigin(directory, input, ports, "arm-service", review);
+      await assert.rejects(runOrigin(directory, input, { ...ports, async change(armed, before, authorize) {
+        if (reached) await ports.change(armed, before, authorize);
+        else await authorize();
+        throw Error("connection lost");
+      } }, "disarm", review), /connection lost/);
+      assert.equal(local.current.armed, !reached);
+      assert.equal((await runOrigin(directory, input, ports, "disarm", review)).phase, "contained");
+      assert.equal(local.current.armed, false);
+      assert.equal(local.updates, 2);
+      assert.equal((await f.post("/redeem", prepared.registrationAuth)).status, 503);
+      assert.equal((await runOrigin(directory, input, ports, "disarm", review)).phase, "contained");
+      assert.equal(local.updates, 2, "a confirmed removal is not repeated");
+    }
+  } finally { await f.close(); }
+});
+
 test("a disarmed registrar can witness inclusion while settlement remains pending", async () => {
   const f = await hostedFixture({ maxBroadcastAttempts: 1 }, { packaged: true });
   try {

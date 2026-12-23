@@ -6,7 +6,7 @@ The operator starts one program when the setup page is open. It does the operato
 | --- | --- |
 | enters the name, the keys and the DNS record | checks the operator tools, the files in the settings, the login and the registration service |
 | gives approval 1 | compares address, wallets and community with the settings, plans the registration and opens it |
-| gives approval 2 | reads the registration, closes the service, signs, packages, deploys, prepares and seals the databases, and hands the result to the server |
+| gives approval 2 | closes the service, reads the registration, signs, packages, deploys, prepares and seals the databases, and hands the result to the server |
 | reviews the limits and gives approval 3 | attaches publishing and checks its health |
 
 ## Start
@@ -35,8 +35,26 @@ One thing no program can check: whether the song catalog belongs to this site al
 
 Start the same command again with the same files. It continues where it stopped, and never repeats a registration, a signature or a deployment. Changed settings are refused.
 
-Registration is open from the line “Registration is open” until “The registration service is closed.” The program prints the command that closes it by hand. If there is no registration 15 minutes after opening, the program closes the service and stops. The same command then makes a new plan and opens it again when the owner is ready. If other sites use the same registration service, agree on the time with them first.
+If the network is lost, the program waits and goes on when it is back.
+
+## How long registration is open
+
+While registration is open, the service at Cloudflare holds the registrar key. It is open from the line “Opening registration” until “The registration service is closed.” Everything the program can compare is compared before that. Afterwards the service closes in each of these cases.
+
+| What happens | When it closes |
+| --- | --- |
+| The registration is sent or included | At once |
+| Nothing is sent | The program starts to close 11 minutes after opening, so that it is closed after 15 |
+| The program stops with an error | Before it ends |
+| The program is killed, or its terminal is closed | A second process closes it within a few minutes. Its log is `attempt-1/guard.log` |
+| The connection of the operator’s computer is lost | As soon as the connection is back |
+
+One case is not covered. The service cannot close itself, so it stays open while the operator’s computer is off or asleep. Keep the computer on until the program says that the service is closed. If it went off before that, start the same command again: it closes the service first. A limit inside the service needs a new version of the service and a new deployment of it.
+
+If nothing was sent, the same command makes a new plan in the next folder, `attempt-2`, and opens registration again when the owner is ready. If something was sent, it waits for that result and never sends another. If the owner closed the setup page, ask them to open it again. If other sites use the same registration service, agree on the time with them first.
+
+If the line “THE REGISTRATION SERVICE COULD NOT BE CLOSED” appears, run the printed `disarm` command until it answers `contained` or `closed`. It may be repeated. If it keeps refusing, the last change was cut off inside Cloudflare’s tool. Then remove the secret `HOSTED_REGISTRAR_PRIVATE_KEY` from the Worker in the Cloudflare dashboard and get help before the next registration.
 
 After a lost reply from a signature or the deployment, follow [the handoff page](launch-break.md#if-a-reply-is-lost). After the deployment, revoke the creation token at Cloudflare. Nothing waits for that.
 
-`timing.jsonl` in `directory` and in `attempt-1/journal/publishing-break` holds the duration of each part.
+`timing.jsonl` in `directory` and in the last `attempt-…/journal/publishing-break` holds the duration of each part.
