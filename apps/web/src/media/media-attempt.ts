@@ -77,6 +77,16 @@ const UNFIT = new Set([
 const settles = (command: MediaCommand, code: string) =>
   NOT_ALLOWED.has(code) ||
   (command === "reserve" && code === "media_capacity_full");
+/** A reservation the host will not make. No byte is sent before one is answered,
+ * so even if an earlier one was made, nothing was posted and it runs out alone. */
+const neverReserved = (error: unknown): error is MediaHttpError =>
+  error instanceof MediaHttpError &&
+  (settles("reserve", error.code) || definitive(error) || error.status === 409);
+/** The host has no such video. It keeps those it ended, so this one is over. */
+const unknownToHost = (error: unknown) =>
+  error instanceof MediaHttpError &&
+  error.status === 404 &&
+  error.code === "media_not_found";
 const terminal = (status: MediaStatus | null) =>
   status && ["withdrawn", "revoked", "expired"].includes(status.state);
 
@@ -126,6 +136,18 @@ export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
         (record.status?.state === "failed" &&
           (!record.status.canRetry || UNFIT.has(record.status.error ?? ""))) ||
         (record.rejection && !record.pending && !record.authenticationHold && !mediaMaySendAgain(record))),
+  );
+}
+/** Start over is offered beside Try again: the author stopped, or what is left may
+ * never go through. */
+export function mediaMayStartOver(record: MediaAttempt | null): boolean {
+  return Boolean(
+    record &&
+      !mediaNeedsStartOver(record) &&
+      (record.stopped ||
+        mediaMaySendAgain(record) ||
+        (record.status?.state === "failed" && !record.pending) ||
+        record.pending === "reserve"),
   );
 }
 
@@ -470,13 +492,37 @@ export class MediaAttemptController {
           active,
         );
       } catch (error) {
-        await this.refusal(error, "withdraw", true, active);
-        throw error;
+        if (!neverReserved(error)) {
+          await this.refusal(error, "withdraw", true, active);
+          throw error;
+        }
+        // Nothing to withdraw. The copy is left as one that was refused.
+        this.withdrawalRequested = false;
+        await this.update(
+          (current) => ({
+            ...current!,
+            pending: null,
+            commandDispatched: false,
+            authenticationHold: false,
+            rejection: error.code,
+          }),
+          active,
+        );
+        return;
       }
       active.assert();
     }
     if (!terminal(this.require().status))
-      await this.execute("withdraw", active);
+      try {
+        await this.execute("withdraw", active);
+      } catch (error) {
+        if (!unknownToHost(error)) throw error;
+        await this.over(active);
+      }
+  }
+  private async over(active: OperationFence) {
+    const { id, purpose, expiresAt } = this.require().status!;
+    await this.accept({ id, purpose, expiresAt, state: "expired", canRetry: false }, active);
   }
   private async reconcile(active: OperationFence) {
     const record = this.require();
@@ -496,6 +542,7 @@ export class MediaAttemptController {
     try {
       status = await this.ports.client.status(record.status.id);
     } catch (error) {
+      if (unknownToHost(error)) return this.over(active);
       if (
         error instanceof MediaHttpError &&
         [401, 403].includes(error.status)
@@ -543,8 +590,9 @@ export class MediaAttemptController {
   openNew() {
     return this.exclusive(async (active) => {
       let answered = false;
-      // A reconnect hold is not retried here, as in an automatic restore.
-      if (this.record && !this.record.authenticationHold)
+      // A reconnect hold is not retried here, as in an automatic restore. For a
+      // video the host had, asking retries nothing, and the answer ends the hold.
+      if (this.record && (!this.record.authenticationHold || mediaHeldByHost(this.record)))
         try {
           await this.reconcile(active);
           answered = true;

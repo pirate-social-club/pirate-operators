@@ -12,6 +12,7 @@ import {
   MediaAttemptController,
   mediaHeldByHost,
   mediaMaySendAgain,
+  mediaMayStartOver,
   mediaNeedsStartOver,
   type MediaAttemptStorage,
 } from "./media-attempt.ts";
@@ -546,8 +547,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     uploadUnconfirmed: () => Boolean(record()?.pending),
     uploading,
     canStartOver: () =>
-      !busy() && !mediaNeedsStartOver(record()) &&
-      (stopped() || mediaMaySendAgain(record()) || (failed() && !record()?.pending)),
+      !busy() && mediaMayStartOver(record()),
     // The stop is saved before the status read, so a failed read changes nothing.
     stopUpload: () => void controller.stop().catch(() => {}),
     completedUpload,
