@@ -338,13 +338,40 @@ test("an audit across a payment that also approves lists only its transfer, and 
     const cleared = await treasury.audit();
     assert.equal(cleared.complete, true);
     assert.deepEqual(cleared.unmatched, []);
+
+    // A stranger's empty transfers, more than one audit may hold, and one to the
+    // wallet itself are no outflow. Two equal transfers are two separate costs.
+    const transfer = receipt.logs.find((log: Log) => log.logIndex === "0x4e");
+    const extra = (index: number, change: object) => ({
+      ...transfer, logIndex: `0x${index.toString(16)}`, ...change,
+    });
+    const zero = `0x${"00".repeat(32)}`;
+    const noise = Array.from({ length: 51 }, (_, i) =>
+      extra(200 + i, { data: zero, transactionHash: rewardHash(5000 + i) }));
+    logs = [
+      ...receipt.logs,
+      extra(100, {}),
+      extra(101, { data: zero }),
+      extra(102, { topics: [transfer.topics[0], transfer.topics[1], transfer.topics[1]] }),
+      ...noise,
+    ];
+    const outgoing = await chain.outgoing(f.store.profile, String(block), String(block));
+    assert.deepEqual(outgoing.map((e) => e.logIndex), [78, 100]);
+    for (const event of outgoing)
+      await f.store.statement(
+        "INSERT INTO reward_outgoing(program_id,transaction_hash,log_index,receipt_json) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+        f.store.program, event.transactionHash, event.logIndex, JSON.stringify(event),
+      ).run();
+    assert.deepEqual((await treasury.unmatched()).map((row) => row.log_index), [100]);
+    await treasury.cost("cost_0002", hash, 100);
+    assert.deepEqual(await treasury.unmatched(), []);
     assert.equal(
       (
         await f.store
           .statement("SELECT cost_atomic FROM reward_inventory")
           .first<{ cost_atomic: string }>()
       )?.cost_atomic,
-      "500",
+      "1000",
     );
 
     // An approval alone moves nothing, so it is neither a payment nor a deposit.

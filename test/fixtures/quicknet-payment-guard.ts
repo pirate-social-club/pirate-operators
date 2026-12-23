@@ -55,6 +55,6 @@ export async function minedPaymentGuard(
       },
     }, { retryCount: 0 }),
   });
-  return (profile, requested, minimum) => readPaymentGuard(client, profile, requested, minimum,
+  return (profile, requested, minimum, terms) => readPaymentGuard(client, profile, requested, minimum, terms,
     async (_profile, hash) => hash === transfer.transactionHash ? [transfer] : null);
 }
