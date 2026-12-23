@@ -241,14 +241,14 @@ The operator repeats these two about once a minute, until the first says `closed
 
 ```sh
 mark 24-settle start
-ATTEMPT="$DIRECTORY/attempt-1"
+ATTEMPT=$(ls -d "$DIRECTORY"/attempt-* | sort -V | tail -n 1)
 node harness/enrollment-origin-cli.ts observe "$ATTEMPT/request.json" "$(jq -r .review "$ATTEMPT/review.json")"
 clean_env node harness/launch-managed-login.ts --installation "$SITE" health --login-project "$PROJECT_ID" \
   --config "$BREAK/config.json" --commitment "$(jq -r .commitment "$BREAK/state/installation.json")" --project "$AUTOMATION_PROJECT"
 mark 24-settle end
 ```
 
-If the program had closed an unused window, the folder is `attempt-2` or higher. The Infisical administrator then deletes the values that start with `MANAGED_ACCESS_APPROVAL_`. The Cloudflare creation token can be revoked as soon as the program has said “Deployment verified”.
+These commands take the last `attempt-…` folder. An earlier one belongs to an opening that was closed unused. The Infisical administrator then deletes the values that start with `MANAGED_ACCESS_APPROVAL_`. The Cloudflare creation token can be revoked as soon as the program has said “Deployment verified”.
 
 The administrator starts the permanent site. Use `ACTIVE_REVISION=1` for a site with songs only.
 

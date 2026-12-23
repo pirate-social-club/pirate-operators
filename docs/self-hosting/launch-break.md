@@ -105,7 +105,7 @@ The duration of every step and command is in `timing.jsonl` in the same folder. 
 
 ## If a reply is lost
 
-Keep the private journal, numbered attempts, comparisons, original package, dispatch claim and evidence. Never delete a marker. Use the same invocation after review. Read-only SSH queries tolerate ten consecutive connection errors. Local work may repeat with a fresh output. A new inventory attempt is allowed only before an exclusive bootstrap dispatch claim exists. After that, recovery only reads back the deployment. A signature or seal can be verified from its saved output. Missing output requires a person. Check key cleanup separately on a lost reply. A stage retry must use identical bytes. The owner’s page alone sends the attachment. Operator attach and health check the resulting state.
+Keep the private journal, numbered attempts, comparisons, original package, dispatch claim and evidence. Never delete a marker. Use the same invocation after review. Read-only SSH queries wait for a lost connection. Only `--check` stops after ten. Local work may repeat with a fresh output. A new inventory attempt is allowed only before an exclusive bootstrap dispatch claim exists. After that, recovery only reads back the deployment. A signature or seal can be verified from its saved output. Missing output requires a person. Check key cleanup separately on a lost reply. A stage retry must use identical bytes. The owner’s page alone sends the attachment. Operator attach and health check the resulting state.
 
 ### Missing issuer output
 
