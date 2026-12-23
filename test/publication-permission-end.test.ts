@@ -621,6 +621,8 @@ test("the real scheduler wakes a waiting song at once after the renewal and not 
   const f = await reservationFixture();
   try {
     const app = f.apps[0]!, jobId = await songAt(f, "pin_audio");
+    // Both are set and valid in themselves, so only the clock says no.
+    Object.assign(app.env, { OWNER_GRANT_JSON: JSON.stringify(app.f.grant), OWNER_AUTHORIZATION_JSON: JSON.stringify(app.f.ownerAuthorization) });
     endPermission(t, f);
     await round(f, jobId);
     const woken = async () => {
