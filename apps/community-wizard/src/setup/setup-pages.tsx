@@ -366,6 +366,7 @@ export interface ApprovalPageProps {
   total?: number;
   /** What this approval covers, in plain words: Community, Address, Server, Publisher, Wallet. */
   rows: { label: string; value: string; detail?: string }[];
+  selectedFeatures?: { live: boolean; rewards: boolean };
   publishing?: "prepare" | "unavailable" | "expired" | "not-started" | {
     window: ApprovalPageProps["rows"];
     limits: ApprovalPageProps["rows"];
@@ -378,6 +379,14 @@ export interface ApprovalPageProps {
 
 export function ApprovalPage(props: ApprovalPageProps) {
   const approval = () => APPROVALS[props.kind];
+  const summaryRows = () => {
+    const selected = props.selectedFeatures;
+    if (props.kind !== "activate" || !selected) return props.rows;
+    const features = [selected.live && "Live", selected.rewards && "Rewards"].filter(Boolean);
+    return features.length
+      ? [...props.rows, { label: "Not covered by this approval", value: features.join(" and ") }]
+      : props.rows;
+  };
   const total = () => props.total ?? 3;
   const terms = () => typeof props.publishing === "object" && props.publishing;
   // At the button: a long review page leaves the title out of sight there.
@@ -407,7 +416,7 @@ export function ApprovalPage(props: ApprovalPageProps) {
         }
       >
         <Type as="p" variant="body">{approval().effect}</Type>
-        <Show when={terms()} fallback={<ApprovalSummary rows={props.rows} />}>
+        <Show when={terms()} fallback={<ApprovalSummary rows={summaryRows()} />}>
           {(review) => (
             <div class="flex flex-col gap-4">
               <section>

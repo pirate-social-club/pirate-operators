@@ -82,6 +82,8 @@ export interface Web2ActivationSidecar {
 }
 
 export interface Web2ActivationView {
+  /** Host selections for display only, outside the signed batch. */
+  selectedFeatures?: { live: boolean; rewards: boolean };
   required: true;
   prepared: boolean;
   requestDigest: Hex | null;
@@ -96,6 +98,7 @@ export interface Web2ActivationView {
 }
 
 export interface Web2ActivationHostPort {
+  liveSelected?: boolean;
   template: Web2PrivatePracticePolicySelection;
   chain: Web2ChainAuthority;
   /** Only the original setup or the same still-confirming transaction. */
@@ -562,6 +565,10 @@ export async function createWeb2ActivationSetup(
     return {
       required: true,
       prepared: true,
+      selectedFeatures: {
+        live: host.liveSelected === true,
+        rewards: host.template.rewards !== undefined,
+      },
       requestDigest: j.requestDigest,
       batch: structuredClone(j.batch),
       transactionHash: j.transactionHash,

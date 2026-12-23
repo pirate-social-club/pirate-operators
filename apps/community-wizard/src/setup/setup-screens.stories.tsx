@@ -105,13 +105,34 @@ export const PublishApprove: Story = {
 };
 export const ActivateApprove: Story = {
   name: "activate-approve",
-  render: () => <ApprovalPage total={4} kind="activate" rows={registerRows} />,
+  render: () => <ApprovalPage total={4} kind="activate" rows={registerRows} selectedFeatures={{ live: false, rewards: false }} />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByRole("heading", { name: "Turn on Study, Karaoke, and Dance" })).toBeVisible();
     await expect(canvas.getByText("Lets this server save Study, Karaoke and Dance results.")).toBeVisible();
+    await expect(canvas.queryByText("Not covered by this approval")).toBeNull();
+    await expect(canvas.queryByText(/\b(Live|Rewards)\b/)).toBeNull();
   },
 };
+
+function activationWithFeatures(live: boolean, rewards: boolean, expected: string): Story {
+  return {
+    render: () => (
+      <ApprovalPage total={4} kind="activate" rows={registerRows} selectedFeatures={{ live, rewards }} />
+    ),
+    play: async ({ canvasElement }) => {
+      const canvas = within(canvasElement);
+      await expect(canvas.getByText("Not covered by this approval")).toBeVisible();
+      await expect(canvas.getByText(expected)).toBeVisible();
+      await expect(canvas.getByText("Lets this server save Study, Karaoke and Dance results.")).toBeVisible();
+    },
+  };
+}
+
+export const ActivateLive = activationWithFeatures(true, false, "Live");
+export const ActivateRewards = activationWithFeatures(false, true, "Rewards");
+export const ActivateLiveAndRewards = activationWithFeatures(true, true, "Live and Rewards");
+
 export const Activating: Story = {
   name: "activating",
   render: () => <WaitPage kind="activating" />,

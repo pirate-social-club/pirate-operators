@@ -2105,6 +2105,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       publishing={s().kind === "publish" ? review() : undefined}
                       onApprove={approve}
                       rows={approvalRows(s().kind)}
+                      selectedFeatures={s().kind === "activate" ? view()?.activation?.selectedFeatures : undefined}
                       total={total()}
                     />
                   }

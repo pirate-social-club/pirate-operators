@@ -1054,6 +1054,7 @@ export async function createProductionWeb2BootstrapInputs(
             ? {
                 activation: {
                   template: bindingPolicy.privatePracticeTemplate,
+                  liveSelected: bindingPolicy.live?.enabled === true,
                   chain,
                   firstActivation,
                   registrationMayMove,
