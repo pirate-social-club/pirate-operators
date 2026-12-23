@@ -595,6 +595,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         communities,
         grants: recognitionGrants,
         now: clockNow,
+        statusHoldMs: 0,
         quotas: { service: 100, community: 60 },
         journal,
         queue: {

@@ -14,6 +14,14 @@ import type { CanonicalAttemptObserver } from "../packages/recognition/canonical
 
 export const RESERVATION_REQUEST_BUDGET_MS = 24_000;
 export const RESERVATION_HEAVY_WRITE_BUDGET_MS = 20_000;
+/** How long a status question about a song that is still being recognized is
+ * held, so that it is answered when the song is ready rather than at the
+ * community's next question. A community delivers its jobs one after another
+ * and gives up on an answer after 30 seconds, so this stays short. */
+export const STATUS_HOLD_MS = 8_000;
+const STATUS_LOOK_MS = 1_000;
+/** Recognition is still under way: the answer "not yet" permits nothing. */
+const underWay=(r:Pick<ReservationSnapshot,"state">)=>r.state==='queued'||r.state==='identification_unknown'||r.state==='enrollment_pending';
 
 export interface ReservationAttempt {
   readonly authority:RecognitionAuthority;
@@ -46,6 +54,8 @@ export interface SharedReservationPorts {
   now?:()=>number;
   /** Soft request deadline checked before external awaits prior to D1 writes. */
   requestBudgetMs?:number;
+  /** Overrides STATUS_HOLD_MS; zero answers at once. */
+  statusHoldMs?:number;
   /** Allowlisted failure events; defaults to one JSON line on console.error. */
   diagnostics?:RecognitionFailureSink;
   /** Allowlisted per-request timing events; defaults to one JSON line on console.info. */
@@ -208,6 +218,8 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       refreshedBeforeReady=true;
       const enrolled=await s.disposition(p,call,matched);
       if(enrolled.recording_id) await ports.wakeRecording(enrolled.recording_id);
+      // A new recording has its upload still to come, so nothing can be ready.
+      if(enrolled.recording_state!=='ready') return "catalog_pending";
     }
     stage='ready_refresh';
     if(attempt && refreshedBeforeReady) await attempt.verifyFreshAuthority();
@@ -363,7 +375,15 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             if(next?.recording_id) await ports.wakeRecording(next.recording_id);
             return next;
           });
-        } else if(!past) {stage='reservation_read';r=await s.refreshReady(id,a.communityId);}
+        } else if(!past) {
+          stage='reservation_read';
+          r=await s.refreshReady(id,a.communityId);
+          if(action==='intent_status') for(let left=ports.statusHoldMs??STATUS_HOLD_MS;left>0&&r&&underWay(r)&&r.recording_state!=='failed';left-=STATUS_LOOK_MS) {
+            await new Promise(resolve=>setTimeout(resolve,Math.min(left,STATUS_LOOK_MS)));
+            r=await s.snapshot(id,a.communityId);
+            if(r?.state==='enrollment_pending'&&r.recording_state==='ready') r=await s.refreshReady(id,a.communityId);
+          }
+        }
         insist(r,"recognition_reservation_not_found",404);
         const state=await s.receiptState(p,r);
         // An operator refusal names no recording: this song never gained one, and
@@ -384,7 +404,9 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           insist(canonical(publication)===r.publication_json,"recognition_published_facts_changed",409);
         }
         stage='receipt_fence';
-        await measure('fenceMs',async()=>{
+        // "Not yet" lets the community do nothing, so it needs no second proof,
+        // and a song that has moved on meanwhile does not make it an error.
+        if(!((action==='intent_status'||action==='intent_reserve')&&underWay(r))) await measure('fenceMs',async()=>{
           await verifyFreshIntentAndAuthority(p);
           insist(canonical(await s.snapshot(id,a.communityId))===before&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);
         });

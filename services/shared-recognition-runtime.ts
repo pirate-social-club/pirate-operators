@@ -53,6 +53,8 @@ export interface SharedRecognitionRuntimeInputs {
   reservationTimingDiagnostics?:RecognitionReservationTimingSink;
   /** Optional reservation HTTP soft deadline budget override (defaults to 24000ms). */
   reservationRequestBudgetMs?:number;
+  /** Optional override of how long a status question is held (defaults to STATUS_HOLD_MS). */
+  statusHoldMs?:number;
   /** Optional enrollment claim lease override (defaults to ENROLLMENT_CLAIM_LEASE_MS). */
   enrollmentLeaseMs?:number;
   journal:{epoch:string;restoreAnchorSha256:string};
@@ -129,7 +131,9 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     if(effect==='verify') {insist(p&&operationId,'recognition_source_changed',409);
       // Host authorization is reserved under the spending identity, so a
       // retried verification replays it; the window is checked at the send.
-      const ports=getPorts(p.communityId),host=await ports.authorize(p,operationId),own=await ownerAndGrantFrom(ports,p);
+      // Neither question reads the other's answer, and both precede the last
+      // authority check, so they are asked together.
+      const ports=getPorts(p.communityId),[host,own]=await Promise.all([ports.authorize(p,operationId),ownerAndGrantFrom(ports,p)]);
       return inside({validFrom:Math.max(host.validFrom,own.validFrom),expiresAt:Math.min(host.expiresAt,own.expiresAt)});}
   };
   const beginEnrollmentAttempt=async(
@@ -241,7 +245,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
       authorizeEffect:authorizeEffectWith(community)},
     reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,beginAttempt:beginReservationAttempt,diagnostics:inputs.diagnostics,
-      timingDiagnostics:inputs.reservationTimingDiagnostics,gateAlerts:inputs.gateAlerts,requestBudgetMs:inputs.reservationRequestBudgetMs,
+      timingDiagnostics:inputs.reservationTimingDiagnostics,gateAlerts:inputs.gateAlerts,requestBudgetMs:inputs.reservationRequestBudgetMs,statusHoldMs:inputs.statusHoldMs,
       verifyIntent:async(a,jobId)=>{const s=await community(a.communityId).read(jobId);
         // Keyed by the owner record's content hash, so the dates cannot differ between reads.
         ownerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);return s.intent;},

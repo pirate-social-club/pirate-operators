@@ -845,6 +845,7 @@ async function createParkedFirstSongHarness(
         { validFrom: f.ownerGrant.validFrom, expiresAt: f.ownerGrant.expiresAt },
       ],
     ]),
+    statusHoldMs: 0,
     quotas: { service: 100, community: 60 },
     journal,
     queue: {
