@@ -5,6 +5,7 @@ import test from "node:test";
 import { CommunityError } from "../packages/community/common.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { publicClipFeed, type PublicClipInput } from "../services/public-clips.ts";
+import { warmPublicResults } from "../services/public-result-warmup.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -79,6 +80,23 @@ function page(clips: number) {
       await Promise.all(refreshes);
       refreshes = [];
       return { shown: shown.length, proved: seen.proved.length - before };
+    },
+    /** A visitor who comes just after a warm-up has begun, whose check takes this long. */
+    async besideWarmUp(ms: number) {
+      let open!: () => void;
+      gate = new Promise<void>((done) => { open = done; });
+      const warm = warmPublicResults(async (_path, background) => {
+          await publicClipFeed({ ...input, background }, 20);
+          return new Response("{}");
+        }, ["/api/media/feed"]),
+        visitor = publicClipFeed(input, 20);
+      for (let turn = 0; turn < 50; turn++) await settle();
+      now += ms;
+      for (let turn = 0; turn < 50; turn++) await settle();
+      open();
+      await Promise.all([warm, visitor]);
+      await Promise.all(refreshes);
+      refreshes = [];
     },
     /** Whether a visitor is answered while no proof can end. */
     async answersAtOnce() {
@@ -188,4 +206,10 @@ test("asking for every page size at once starts no more than two checks", async 
   assert.equal(answers.length, 50);
   assert.ok(f.seen.mostPages <= 2, `${f.seen.mostPages} pages at once`);
   assert.equal(new Set(f.seen.proved).size, 20);
+});
+
+test("a visitor in the first moment after a restart causes no second check of the page", async () => {
+  const f = page(20);
+  await f.besideWarmUp(10_000);
+  assert.deepEqual([f.seen.proved.length, f.seen.checks, f.seen.mostPages], [20, 2, 1]);
 });

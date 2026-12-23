@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PublicResultStore } from "../services/public-result-store.ts";
+import { warmPublicResults } from "../services/public-result-warmup.ts";
 
 const timeout = new Error("rpc timeout"),
   refused = new Error("proof failed");
@@ -458,4 +459,98 @@ test("remembered refusals are bounded, and the latest stay", () => {
   const f = setup();
   for (const key of ["songs", "a", "b", "songs"]) f.store.refuse(key, 1_000_000);
   assert.deepEqual(["songs", "a", "b"].map((key) => f.store.refused(key)), [true, false, true]);
+});
+
+/** The warm-up as the server starts it, asking for this one answer. */
+const warmUp = (f: ReturnType<typeof setup>) =>
+  warmPublicResults(async (_path, waitUntil) => new Response(await f.store.read("feed", f.verify, waitUntil)), ["/api/feed"]);
+const turns = async () => { for (let n = 0; n < 5; n++) await settle(); };
+
+test("a visitor in the first moment shares the warm-up's check: one full check", async () => {
+  const f = setup(),
+    warm = warmUp(f),
+    visitor = f.read();
+  assert.equal(f.runs.length, 1);
+  f.pass(14_999);
+  await turns();
+  assert.equal(f.runs.length, 1);
+  f.runs[0]!.resolve("one");
+  assert.equal(await visitor, "one");
+  assert.equal(await warm, true);
+  assert.equal(f.runs.length, 1);
+});
+
+test("a warm-up's check that hangs holds a visitor up until it is 15 s old, whenever they came", async () => {
+  for (const later of [0, 10_000]) {
+    const f = setup(),
+      warm = warmUp(f);
+    f.pass(later);
+    const visitor = f.read();
+    await turns();
+    f.pass(14_999 - later);
+    await turns();
+    assert.equal(f.runs.length, 1);
+    f.pass(1);
+    await turns();
+    assert.equal(f.runs.length, 2, "now they check themselves");
+    f.runs[1]!.resolve("own");
+    assert.equal(await visitor, "own");
+    f.runs[0]!.resolve("late");
+    assert.equal(await warm, true);
+    assert.equal(f.store.peek("feed"), "own", "the late one is older");
+  }
+});
+
+test("a warm-up's check that fails lets a visitor check at once", async () => {
+  for (const error of [timeout, refused]) {
+    const f = setup(),
+      warm = warmUp(f),
+      visitor = f.read();
+    f.runs[0]!.reject(error);
+    assert.equal(await warm, false);
+    await turns();
+    assert.equal(f.runs.length, 2, "no time has passed");
+    f.runs[1]!.resolve("own");
+    assert.equal(await visitor, "own");
+  }
+});
+
+test("the wait for an opening and the one for a warm-up's check do not add up", async () => {
+  const f = setup();
+  let opened!: () => void;
+  const opening = f.store.opening(() => new Promise<void>((done) => { opened = done; })),
+    warm = warmUp(f),
+    visitor = f.read();
+  await turns();
+  assert.equal(f.runs.length, 0);
+  f.pass(700);
+  await turns();
+  assert.equal(f.runs.length, 1, "the warm-up's");
+  f.pass(14_299);
+  await turns();
+  assert.equal(f.runs.length, 1);
+  f.pass(1);
+  await turns();
+  assert.equal(f.runs.length, 2, "15 s after they came, not 15.7");
+  f.runs[1]!.resolve("own");
+  assert.equal(await visitor, "own");
+  f.runs[0]!.resolve("late");
+  opened();
+  await Promise.all([opening, warm]);
+});
+
+test("beside another visitor's check a request still waits 3 s, not longer", async () => {
+  const f = setup(),
+    first = f.read(),
+    second = f.read();
+  f.pass(2_999);
+  await turns();
+  assert.equal(f.runs.length, 1);
+  f.pass(1);
+  await turns();
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.resolve("own");
+  assert.equal(await second, "own");
+  f.runs[0]!.resolve("late");
+  await first;
 });
