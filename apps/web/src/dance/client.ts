@@ -524,13 +524,9 @@ export function createDanceClient(options: {
         signal,
       );
       current();
+      // The server has the dance. Its review goes on without this browser, so
+      // it need not hold another dance until a verdict.
       assertDanceReview(review, captureTarget(capture), capture);
-      if (
-        review.localDenied ||
-        !review.canonical?.canonical ||
-        review.canonical.finality !== "safe"
-      )
-        throw Error("dance_original_not_safely_completed");
       await journal.definiteCaptureReset(scope, { commandId, captureId });
       current();
     },

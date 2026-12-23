@@ -208,7 +208,7 @@ export const ClaimWaiting: Story = {
       await canvas.findByRole("button", { name: "Claim" }),
     );
     await expect(
-      await body.findByText("Scan with your phone"),
+      await body.findByText("Scan with the Very app on your phone"),
     ).toBeVisible();
     await expect(
       await body.findByAltText("Scan with Very to verify this claim"),
