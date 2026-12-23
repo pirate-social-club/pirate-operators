@@ -236,6 +236,7 @@ test.describe("Telegram step", () => {
       f.telegram.getMeUnavailable = true;
       await w.save(bot.token);
       await w.expectStillConnecting("Couldn’t reach Telegram.");
+      await expect(page.getByLabel("Bot token")).toHaveValue(bot.token);
       expect((await f.state()).telegram?.state).toBe("disconnected");
       f.telegram.getMeUnavailable = false;
 

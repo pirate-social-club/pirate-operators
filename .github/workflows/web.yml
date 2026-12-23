@@ -12,6 +12,10 @@ on:
         required: false
         type: string
         default: ""
+      root:
+        required: false
+        type: string
+        default: ""
       browser:
         required: false
         type: string
@@ -22,12 +26,13 @@ jobs:
   setup-pages:
     name: Only what the setup pages change touches
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       APP: ${{ inputs.app }}
       STORIES: ${{ inputs.stories }}
       TESTS: ${{ inputs.tests }}
       BROWSER: ${{ inputs.browser }}
+      ROOT: ${{ inputs.root }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -38,7 +43,7 @@ jobs:
             package-lock.json
             apps/*/package-lock.json
       - uses: foundry-rs/foundry-toolchain@v1
-        if: inputs.browser != ''
+        if: inputs.browser != '' || inputs.root != ''
         with:
           version: v1.9.0
       - name: Install
@@ -62,30 +67,18 @@ jobs:
           cat "$RUNNER_TEMP/types.log"; [ -f "$RUNNER_TEMP/tests.log" ] && tail -150 "$RUNNER_TEMP/tests.log"
           exit $bad
       - name: Root types and tests
-        if: ${{ !cancelled() && startsWith(inputs.browser, 'root') }}
+        if: ${{ !cancelled() && inputs.root != '' }}
         run: |
           npx tsc --noEmit > "$RUNNER_TEMP/root-types.log" 2>&1 & types=$!
           forge build > /dev/null
           (cd apps/community-wizard && npm run build > /dev/null)
-          sudo apt-get install -y -q ffmpeg > /dev/null
-          harness/ci/install-caddy.sh > /dev/null
-          set -a; . "$GITHUB_ENV"; set +a
           bad=0
-          export FILES="$(grep -lE 'ens-mirror|ens_mirror|EnsMirror|ens-listener|ens-filebase|filebase' test/*.test.ts | tr '\n' ' ')"
-          echo "$FILES"
-          sudo --preserve-env=PATH,HOME,FILES,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
-            ip link set lo up
-            TMPDIR="$(mktemp -d)"; PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
-            export TMPDIR PIRATE_TEST_RUN_PARENT
-            timeout 1800 node --require="$PWD/harness/ci/miniflare-sync-wait.cjs" --test --test-concurrency=2 $FILES
-          ' > "$RUNNER_TEMP/root-tests.log" 2>&1 || { bad=1; echo ROOT TESTS FAILED; }
-          grep -aE "^\s*✖|^ℹ" "$RUNNER_TEMP/root-tests.log" || true
+          timeout 1500 node --test --test-concurrency=2 $ROOT > "$RUNNER_TEMP/root-tests.log" 2>&1 || { bad=1; echo ROOT TESTS FAILED; }
           tail -150 "$RUNNER_TEMP/root-tests.log"
           wait $types || { bad=1; echo ROOT TYPES FAILED; cat "$RUNNER_TEMP/root-types.log"; }
-          (cd apps/community-wizard && npm run test:browser -- test/web2-ens-mirror.browser.ts test/web2-ens-setup.browser.ts) || { bad=1; echo BROWSER TESTS FAILED; }
           exit $bad
       - name: Browser tests
-        if: ${{ !cancelled() && inputs.browser != '' && !startsWith(inputs.browser, 'root') }}
+        if: ${{ !cancelled() && inputs.browser != '' }}
         run: |
           forge build > /dev/null
           (cd apps/community-wizard && npm run build > /dev/null && npm run test:browser -- $BROWSER)
