@@ -12,6 +12,7 @@
 // 9. Wrong codes from another account end a fresh link.
 // 10. A question that was held up brings an earlier link back.
 // 11. A killed command leaves a request that is accepted later.
+// 12. The page of a refused code names the setup file, which only the first setup has.
 // The real service and the real program run in an own mount namespace, with an own
 // /run and an own folder of units. As root, as in CI, the service is another account
 // in a real control group. An ordinary account gets a folder that looks like one.
@@ -19,6 +20,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { request as httpRequest } from "node:http";
 import { chmod, chown, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -130,6 +132,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, program];
     };
     const page = "/?setup=linux-web2";
 
+    /** What a browser shows, unlike fetch, which gets JSON. */
+    const shown = (method: string, path: string, text = "") => new Promise<string>((resolve, reject) => {
+      httpRequest(origin + path, { method, headers: { "sec-fetch-mode": "navigate", "sec-fetch-dest": "document",
+        "sec-fetch-site": "same-origin", accept: "text/html", ...(text ? { origin } : {}) } }, (reply) => {
+        let html = "";
+        reply.setEncoding("utf8").on("data", (part) => { html += part; }).on("end", () => resolve(html));
+      }).on("error", reject).end(text);
+    });
+    // The first code of a running site is shown nowhere, so only root can replace it.
+    const move = (advance: number) => { service.send({ advance }); return once(service, "message"); };
+    const day = 24 * 60 * 60_000;
+    await move(day);
+    const expired = await shown("GET", "/");
+    assert.match(expired, /<h1>Code expired<\/h1>.*sudo community-open/);
+    assert.doesNotMatch(expired, /setup file/);
+    await move(-day);
+
     // As often as needed, without a restart. The earlier link ends.
     const first = await link(), second = await link("--site", SITE);
     assert.equal(await pair(first), 403);
@@ -142,6 +161,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, program];
     const third = await link();
     assert.equal(await status("/"), 200);
     for (let guess = 0; guess < 25; guess++) assert.equal(await pair("A".repeat(43)), 403);
+    assert.match(await shown("POST", "/pair", "code=" + "A".repeat(43)), /<h1>That code didn’t work<\/h1>/);
     assert.equal(await status("/"), 200, "wrong codes must not end the link");
     assert.equal(await status(page, browser), 200);
     assert.match(await (await fetch(origin + page, { headers: { cookie: browser } })).text(), /^\{\}$/, "its page is the Wizard, not the form");

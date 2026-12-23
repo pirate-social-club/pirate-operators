@@ -35,7 +35,9 @@ type HostPhase =
   | { phase: "preview" | "starting" }
   | { phase: "broadcasting" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
   /** No picture goes out any more, and End live has yet to be confirmed. */
-  | { phase: "interrupted"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean; ending: LiveEndingText }
+  | { phase: "interrupted"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean; ending: LiveEndingText;
+      /** Only a camera or microphone stopped, and no end was chosen. */
+      deviceOnly: boolean }
   | { phase: "ended"; broadcast: LiveBroadcastView; incomplete: boolean; replay: Replay }
   | { phase: "blocked"; ending: LiveEndingText };
 
@@ -300,7 +302,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       const device = [...watchedTracks].find(track => track.readyState === "ended")?.kind;
       const ending = device ? deviceStopped(device === "audio" ? "microphone" : "camera") : uploadStopped;
       stop();
-      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending } : state);
+      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending, deviceOnly: Boolean(device) } : state);
+      if (device && unacknowledged.size === 0) setConfirmEnd(false);
       setError("");
       cameraOff();
       void heartbeat?.(id, true).catch(failure => {
@@ -400,7 +403,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (busy()) return;
       closeTrigger = undefined;
       setConfirmEnd(true);
-    }) : undefined,
+    }, asksFirst) : undefined,
   );
   onCleanup(() => {
     disposed = true;
@@ -414,7 +417,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const postHref = (current: LiveBroadcastView) => current.postPath;
   const close = (trigger: HTMLButtonElement) => {
     if (busy()) return;
-    if (broadcast()?.state === "live" && phase() !== "blocked") {
+    if (broadcast()?.state === "live" && phase() !== "blocked" && asksFirst()) {
       closeTrigger = trigger;
       setConfirmEnd(true);
       return;
@@ -558,6 +561,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // Capture serializes PUTs to each path. A rejected or outstanding PUT
   // stays here until this same session acknowledges it on a later End.
   const unacknowledged = new Set<string>();
+  // After a camera or microphone stopped the way back is Resume, so the host is
+  // free to leave. Files that wait for End live, or an end that was chosen, are not dropped.
+  const asksFirst = () => {
+    const state = host();
+    return state.phase !== "interrupted" || !state.deviceOnly || unacknowledged.size > 0;
+  };
   const goLive = async () => {
     const currentStream = stream();
     const prior = previous();
@@ -750,7 +759,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (disposed || phase() !== "ending") return;
       if (lossOfControl(failure)) return lostCamera(errorCode(failure));
       // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
-      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(drainFailed) });
+      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(drainFailed), deviceOnly: false });
     } finally {
       endRequest = undefined;
     }
@@ -1043,12 +1052,16 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         >
           <ModalHeader class="max-sm:pe-0 max-sm:text-center">
             <ModalTitle>End live?</ModalTitle>
-            <ModalDescription>It stops for everyone.</ModalDescription>
+            <ModalDescription>
+              {phase() !== "interrupted" ? "It stops for everyone."
+                : unacknowledged.size > 0 ? "This sends the rest of the recording."
+                : "The end isn’t confirmed yet."}
+            </ModalDescription>
           </ModalHeader>
           {/* Keep going comes first, so opening this never puts focus on End live. */}
           <div class="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
             <Button class="max-sm:h-12 max-sm:w-full" type="button" variant="outline" onClick={() => setConfirmEnd(false)}>
-              Keep going
+              {phase() === "interrupted" ? "Cancel" : "Keep going"}
             </Button>
             <Button class="max-sm:h-12 max-sm:w-full" type="button" variant="destructive" disabled={busy()} onClick={() => {
               setConfirmEnd(false);

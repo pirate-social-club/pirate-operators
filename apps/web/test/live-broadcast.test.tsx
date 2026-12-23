@@ -1292,12 +1292,66 @@ test("only when neither the second camera nor reopening the first succeeds does 
   expect(ui.host.textContent).toContain("Your camera stopped.");
 });
 
-test("a microphone that stops is named, and not the upload", async () => {
+test("a microphone that stops is named, and the host can leave without a question", async () => {
   const ui = await mountMobileLive();
-  ui.mic.endExternally();
+  const link = document.body.appendChild(document.createElement("a"));
+  link.href = "#/songs";
+  const press = () => link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  const dialog = () => document.querySelector('[role="dialog"]');
+  expect(press()).toBe(false);
   await advance();
+  expect(dialog()?.textContent).toContain("End live?");
+  ui.mic.endExternally();
+  await advance(1_000);
   expect(ui.host.textContent).toContain("Your microphone stopped.");
   expect(ui.host.textContent).not.toContain("upload stopped");
+  // Nothing goes on here any more, so there is nothing to keep going.
+  expect(dialog()).toBeNull();
+  expect(press()).toBe(true);
+});
+
+test("unsent files and an end that was chosen are not dropped by leaving", async () => {
+  const press = () => {
+    const link = document.body.appendChild(document.createElement("a"));
+    link.href = "#/songs";
+    return link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  };
+  const dialog = () => document.querySelector('[role="dialog"]');
+
+  // The upload stopped, or a camera did while a file was still under way.
+  for (const lost of ["upload", "camera"] as const) {
+    const ui = await mountMobileLive({ uploadFile: async () => { throw new Error("offline"); } });
+    const { upload } = ui.startCapture.mock.calls[0]![0];
+    await upload("segment-9.m4s", new ArrayBuffer(1)).catch(() => undefined);
+    if (lost === "upload") ui.failUpload(new Error("live_upload_timeout"));
+    else ui.frontVideo.endExternally();
+    await advance();
+    expect(ui.host.textContent).toContain(lost === "upload" ? "The upload stopped." : "Your camera stopped.");
+    expect(press()).toBe(false);
+    await advance();
+    expect(dialog()?.textContent).toContain("This sends the rest of the recording.");
+    expect(dialog()?.textContent).not.toContain("Keep going");
+    expect(ui.cancelCapture).not.toHaveBeenCalled();
+    endButton(dialog()!)!.click();
+    await advance();
+    expect(ui.stopCapture).toHaveBeenCalledTimes(1);
+    expect(ui.endBroadcast).toHaveBeenCalledTimes(1);
+    unmount();
+  }
+
+  // End live was pressed and its answer got lost.
+  const ui = await mountMobileLive();
+  ui.endBroadcast.mockRejectedValueOnce(new Error("timeout"));
+  await ui.end();
+  await advance();
+  expect(ui.host.textContent).toContain("Couldn’t confirm the end");
+  expect(press()).toBe(false);
+  await advance();
+  expect(dialog()?.textContent).toContain("The end isn’t confirmed yet.");
+  endButton(dialog()!)!.click();
+  await advance(1_000);
+  expect(ui.host.textContent).toContain("Live ended");
+  expect(press()).toBe(true);
 });
 
 test("every way out of a live asks first, and is free again once it has ended", async () => {
