@@ -36,7 +36,8 @@ export type SongSubmissionView =
         | "publication_publisher_balance_low"
         | "publication_permission_ended"
         | "publication_upload_unclear"
-        | "publication_outdated_posted";
+        | "publication_outdated_posted"
+        | "publication_posted";
       readonly progress?: SongPublishProgress;
     }
   | {

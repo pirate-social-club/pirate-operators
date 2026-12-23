@@ -345,3 +345,21 @@ export const SavedNotListed: Story = {
     />
   ),
 };
+
+/** The receipt is confirmed; the community's list does not carry the song yet. */
+export const PostedNotListed: Story = {
+  render: () => (
+    <PostedSongScreen
+      startAgain
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "publish",
+          reasonCode: "publication_posted",
+        },
+      }}
+    />
+  ),
+};

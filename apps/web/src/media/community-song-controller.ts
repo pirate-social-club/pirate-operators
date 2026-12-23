@@ -5,7 +5,7 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
-import { RUNNING_PHASES, songSavedOnServer } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { RUNNING_PHASES, songSavedOnServer, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 export type { SongUploadProgress };
 import {
@@ -875,8 +875,10 @@ export class CommunitySongController {
         !(
           job.resumable === true &&
           job.phase === "uncertain" &&
-          !songSavedOnServer(job) &&
-          !waitsOnPermission(job.errorCode)
+          // A posted song is not offered a resume either way, so nothing
+          // hangs on the flag there.
+          (songSavedReason(job) === "publication_posted" ||
+            (songSavedReason(job) === null && !waitsOnPermission(job.errorCode)))
         ))
     )
       throw new Error("Job reply changed saved publication authority.");
@@ -890,6 +892,14 @@ export class CommunitySongController {
     });
     this.assertActive();
     const progress = publishProgress(job.progress);
+    // Read like a running song, so that it turns published by itself.
+    const reason = songSavedReason(job);
+    const saved = reason && {
+      status: "processing" as const,
+      submissionId: draft.submissionId,
+      phase: "publish" as const,
+      reasonCode: reason,
+    };
     if (job.phase === "published") {
       const feed = await this.http<CommunityFeed>("/api/feed", {}, signal);
       this.assertActive();
@@ -898,14 +908,17 @@ export class CommunitySongController {
           post.manifest.postId === draft.postId &&
           post.manifest.authorId === draft.authorId,
       );
+      // A posted song that the feed does not show yet stays posted.
       if (feed.communityId !== draft.communityId || matches.length !== 1)
-        return {
-          status: "reconciling",
-          submissionId: draft.submissionId,
-          resumable: false,
-          reasonCode: null,
-          ...progress,
-        };
+        return (
+          saved || {
+            status: "reconciling",
+            submissionId: draft.submissionId,
+            resumable: false,
+            reasonCode: null,
+            ...progress,
+          }
+        );
       const proof = await this.http<{
         schema: string;
         post: { communityId: string; postId: string; authorId: string };
@@ -927,14 +940,7 @@ export class CommunitySongController {
         postHref: `/#song-${draft.postId}`,
       };
     }
-    // Read like a running song, so that it turns published by itself.
-    if (songSavedOnServer(job))
-      return {
-        status: "processing",
-        submissionId: draft.submissionId,
-        phase: "publish",
-        reasonCode: "publication_outdated_posted",
-      };
+    if (saved) return saved;
     // The server says these two on any running phase, "uncertain" included.
     // Published has returned above, and held and failed are ends.
     if (

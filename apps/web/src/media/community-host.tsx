@@ -25,6 +25,7 @@ import { readSongFile } from "./community-song-cover.ts";
 import {
   songFailureSentence,
   songSavedOnServer,
+  songSavedReason,
 } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { mediaClient } from "./client.ts";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
@@ -331,6 +332,14 @@ function CommunityHostView(
     const job = r.record()?.job;
     return !!job && songSavedOnServer(job) && capability().allowed;
   };
+  /** Posted and not seen in the list yet: it says so, whatever the job does next. */
+  const awaitingList = () => {
+    const draft = r.record();
+    return (
+      draft?.job?.posted === true &&
+      r.items().find((item) => item.submissionId === draft.submissionId)?.view.status !== "published"
+    );
+  };
   const startAgain = () => {
     void r.closeSaved().catch(() => {});
   };
@@ -338,7 +347,7 @@ function CommunityHostView(
   const saved = (): SavedSong | undefined => {
     const draft = r.record();
     if (!draft) return undefined;
-    if (finished())
+    if (finished() && !awaitingList())
       return {
         kind: "finished",
         published: draft.job!.phase === "published",
@@ -346,7 +355,10 @@ function CommunityHostView(
         reason: songFailureSentence(draft.job!.errorCode),
         startAgain,
       };
-    if (onChain()) return { kind: "saved", startAgain };
+    if (onChain())
+      return songSavedReason(draft.job!) === "publication_posted"
+        ? { kind: "saved", posted: true, startAgain }
+        : { kind: "saved", startAgain };
     // The server has it: the song's own screen says where it is.
     if (draft.jobId) return undefined;
     if (draft.pending === "seal") return { kind: "unconfirmed" };

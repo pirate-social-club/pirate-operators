@@ -35,7 +35,7 @@ import type { SongUploadProgress } from "./reference/src/features/posts/post-com
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
-import { songFailureSentence } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
@@ -245,7 +245,7 @@ export function createCommunityComposerRuntime(
               if (!active()) return;
               void options.refreshFeed().catch(() => {
                 if (active())
-                  setError("Published. Couldn’t refresh the feed.");
+                  setError("Posted. Couldn’t refresh the feed.");
               });
             });
           }
@@ -316,12 +316,14 @@ export function createCommunityComposerRuntime(
     };
     /** The server has the song and one read of it was lost. The observer keeps
      * reading until it answers, so nothing is asked of the author. */
-    const unread = (submissionId: string): SongSubmissionView => ({
-      status: "reconciling",
-      submissionId,
-      resumable: false,
-      reasonCode: null,
-    });
+    const unread = (draft: CommunitySongDraft): SongSubmissionView => {
+      const submissionId = draft.submissionId!;
+      // What this browser already knows is posted does not turn into a wait.
+      const reason = draft.job?.posted === true ? songSavedReason(draft.job) : null;
+      return reason
+        ? { status: "processing", submissionId, phase: "publish", reasonCode: reason }
+        : { status: "reconciling", submissionId, resumable: false, reasonCode: null };
+    };
     let main: Promise<unknown> | null = null;
     /** What a failed step says beside the button that tries it again. */
     const explain = (failure: unknown) => {
@@ -387,7 +389,7 @@ export function createCommunityComposerRuntime(
               owner.assert();
               if (items().some((item) => item.submissionId === draft.submissionId))
                 return;
-              view = unread(draft.submissionId!);
+              view = unread(latest?.requestId === draft.requestId ? latest! : draft);
             }
             if (view) adopt(draft, view);
           }
@@ -518,7 +520,7 @@ export function createCommunityComposerRuntime(
               owner.assert();
               const accepted = c.current;
               if (!accepted?.jobId || !accepted.submissionId) throw failure;
-              view = unread(accepted.submissionId);
+              view = unread(accepted);
             }
             owner.assert();
             return adopt(c.current!, view);
@@ -564,7 +566,8 @@ export function createCommunityComposerRuntime(
             job = latest?.job,
             keep =
               !sent ||
-              (job?.phase !== "published" && songFailureSentence(job?.errorCode) !== null);
+              (job?.posted !== true && job?.phase !== "published" &&
+                songFailureSentence(job?.errorCode) !== null);
           removing = true;
           try {
             if (sent) await c.close();

@@ -20,6 +20,8 @@ import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
+  SONG_POSTED_HEADING,
+  SONG_POSTED_TEXT,
   SONG_SAVED_HEADING,
   SONG_SAVED_TEXT,
 } from "../reference/src/features/posts/song-submission/song-failure.ts";
@@ -35,7 +37,7 @@ export type SavedSong =
   /** The publish request may have arrived and no job is known: it can only be checked. */
   | { readonly kind: "unconfirmed" }
   /** On the chain and not listed yet: it is not posted again. */
-  | { readonly kind: "saved"; readonly startAgain: () => void }
+  | { readonly kind: "saved"; readonly posted?: true; readonly startAgain: () => void }
   /** The job ended and its own screen is not showing. `reason` is the sentence
    * of a listed code; without one the same song is not posted again. */
   | {
@@ -243,9 +245,12 @@ function SongActions(props: {
     const saved = props.saved;
     if (saved?.kind === "unposted") return "Not posted yet.";
     if (saved?.kind === "unconfirmed") return "Couldn’t confirm your song. Your song is saved.";
-    if (saved?.kind === "saved") return `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`;
+    if (saved?.kind === "saved")
+      return saved.posted
+        ? `${SONG_POSTED_HEADING}. ${SONG_POSTED_TEXT}`
+        : `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`;
     if (saved?.kind === "finished") {
-      if (saved.published) return "Published.";
+      if (saved.published) return `${SONG_POSTED_HEADING}.`;
       if (saved.reason) return saved.reason;
       return saved.held ? `${SONG_ON_HOLD_HEADING}. ${SONG_ON_HOLD_TEXT}` : "Couldn’t publish this song.";
     }

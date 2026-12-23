@@ -90,7 +90,7 @@ export function service() {
   const requests: string[] = [];
   const faults = new Map<Step, Fault[]>();
   const holds = new Map<Step, Promise<void>>();
-  const state = { phase: "admission", errorCode: null as string | null, hideJob: false, inFeed: true };
+  const state = { phase: "admission", errorCode: null as string | null, hideJob: false, inFeed: true, posted: false };
   const step = (method: string, path: string): Step | null => {
     if (path === "/api/uploads") return method === "POST" ? "reserve" : "list";
     if (path.endsWith("/audio")) return "audio";
@@ -147,6 +147,8 @@ export function service() {
         // As the server answers: no resume for a saved song or a permission wait.
         resumable: state.phase === "uncertain" &&
           !["publication_outdated_posted", "publication_permission_ended", "publication_upload_unclear"].includes(state.errorCode ?? ""),
+        // Sent once the publication's receipt is confirmed, and then in every phase.
+        ...(state.posted ? { posted: true } : {}),
       });
     }
     // A published song reaches the feed, which is what makes it read as posted.
