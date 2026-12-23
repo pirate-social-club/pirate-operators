@@ -102,7 +102,7 @@ test("a send without an answer is never called unsent, and can be checked", asyn
   const heading = () =>
     [...document.body.querySelectorAll("h2")].map((each) => each.textContent).filter(Boolean).join();
   const offers = () =>
-    ["Check again", "Retry this send", "Try again", "Cancel send", "New send"].filter(button);
+    ["Check again", "Retry this send", "Try again", "Cancel", "New send"].filter(button);
   // Showing the page again asks at once.
   const look = async () => {
     document.dispatchEvent(new Event("visibilitychange"));

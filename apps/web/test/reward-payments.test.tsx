@@ -112,7 +112,7 @@ describe("one payment at a time", () => {
     expect(button("Pay nightowl.pirate")).toBeNull();
     await press("Finish");
     expect(text()).toContain("You declined. Nothing was sent.");
-    await press("Cancel payment");
+    await press("Cancel");
     expect(calls.onCancel).toHaveBeenCalledTimes(1);
     expect(button("Pay wavemaker.pirate")!.disabled).toBe(false);
     expect(button("Pay nightowl.pirate")!.disabled).toBe(false);
@@ -167,7 +167,7 @@ describe("a declined payment", () => {
   const expectDeclined = () => {
     expect(text()).toContain("You declined. Nothing was sent.");
     expect(button("Approve in wallet")).not.toBeNull();
-    expect(button("Cancel payment")).not.toBeNull();
+    expect(button("Cancel")).not.toBeNull();
   };
 
   test("comes back as declined after closing", async () => {
@@ -179,6 +179,19 @@ describe("a declined payment", () => {
     await close();
     await press(/Finish a payment/);
     expectDeclined();
+  });
+
+  test("a cancel that fails says so in place of the line, and can be tried again", async () => {
+    const calls = await mount([winnersTask({ open: { declined: true } })]);
+    calls.onCancel.mockRejectedValueOnce(new Error("offline"));
+    await press(/Finish a payment/);
+    expectDeclined();
+    await press("Cancel");
+    expect(text()).toContain("Couldn’t cancel. Try again.");
+    expect(text()).not.toContain("You declined");
+    await press("Cancel");
+    expect(calls.onCancel).toHaveBeenCalledTimes(2);
+    expect(button(/Finish a payment/)).toBeNull();
   });
 
   test.each<[string, OpenPayment]>([
@@ -196,7 +209,7 @@ describe("a declined payment", () => {
 const checking = () => [winnersTask({ checking: true })];
 describe("a payment that may be out is looked for by itself", () => {
   const noPay = () => {
-    expect(button("Cancel payment")!.disabled).toBe(false);
+    expect(button("Cancel")!.disabled).toBe(false);
     expect(button("Approve in wallet")).toBeNull();
     expect(button(/^Review \$|Send again/)).toBeNull();
   };
@@ -208,7 +221,8 @@ describe("a payment that may be out is looked for by itself", () => {
   };
   const stopped = () => {
     expect(text()).toContain("Couldn’t confirm the payment");
-    expect(text()).toContain("Nothing else can be paid until it clears.");
+    // The reason takes the place of the usual line.
+    expect(text()).not.toContain("Nothing else can be paid until it clears.");
     expect(button("Check again")).not.toBeNull();
     noPay();
   };
@@ -266,7 +280,7 @@ describe("a payment that may be out is looked for by itself", () => {
     await press(/Pay winners.*Checking payment/);
     await calls.look("cancelled");
     expect(text()).toContain("You declined. Nothing was sent.");
-    expect(button("Cancel payment")).not.toBeNull();
+    expect(button("Cancel")).not.toBeNull();
     await close();
     await press(/Finish a payment/);
     expect(text()).toContain("You declined. Nothing was sent.");

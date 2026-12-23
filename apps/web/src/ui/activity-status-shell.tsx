@@ -69,7 +69,7 @@ export function ActivityStatusShell(props: ActivityStatusShellProps) {
           when={props.loading}
           fallback={
             <ErrorState
-              description={props.description}
+              description={props.notice ? undefined : props.description}
               status={props.status}
               title={props.title}
               tone={props.tone}
@@ -85,7 +85,7 @@ export function ActivityStatusShell(props: ActivityStatusShellProps) {
           </div>
         </Show>
         <Show when={props.notice}>
-          {(notice) => <Type role="alert" variant="caption">{notice()}</Type>}
+          {(notice) => <Type role="alert" class="text-center text-destructive-text">{notice()}</Type>}
         </Show>
       </section>
     </LearningActivityFrame>

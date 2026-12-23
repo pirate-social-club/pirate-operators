@@ -206,7 +206,6 @@ async function verifyVisitorVote(page) {
   const up = votes.getByRole("button", { name: "Upvote" });
   const dialog = page.getByRole("dialog");
   await up.click();
-  await dialog.getByRole("button", { name: "Continue" }).click();
   await dialog.getByRole("button", { name: "Scan your palm" }).click();
   await dialog.getByRole("button", { name: "Open Very" }).click();
   const cancel = dialog.getByRole("button", { name: "Cancel" });

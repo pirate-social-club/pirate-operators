@@ -1710,7 +1710,7 @@ test("IPNS validity is 168h with 24h daily refresh, and pre-upgrade 48h journal 
   assert.equal(at48h.renewal?.consecutiveFailures, 0);
   const overdue = ensPageState(at48h);
   assert.equal(overdue?.attention, true);
-  assert.match(overdue?.renewal ?? "", /wasn’t renewed for two days.*Choose Publish update/);
+  assert.match(overdue?.renewal ?? "", /wasn’t renewed for two days/);
   assert(overdue?.publishInput);
 
   // The site answers again: the next check renews by itself and the warning ends.

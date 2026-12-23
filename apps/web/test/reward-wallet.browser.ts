@@ -370,7 +370,7 @@ test("quoted Max reviews exact fee/recipient; a reload follows the same send to 
   await expect(
     page.getByRole("heading", { name: "Sending", exact: true }),
   ).toBeVisible();
-  for (const name of ["Check again", "Retry this send", "Try again", "Cancel send"])
+  for (const name of ["Check again", "Retry this send", "Try again", "Cancel"])
     await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
   const reads = await count(page, "fixture_reconciles");
   await expect
@@ -410,7 +410,7 @@ test("lost prepare response recovers the server intent before any fresh details 
     dialog.getByRole("button", { name: "Max", exact: true }),
   ).toHaveCount(0);
   await dialog
-    .getByRole("button", { name: "Cancel send", exact: true })
+    .getByRole("button", { name: "Cancel", exact: true })
     .click();
   await dialog.getByRole("button", { name: "New send", exact: true }).click();
   await expect(dialog.getByLabel("To", { exact: true })).toHaveValue("");
@@ -441,7 +441,7 @@ test("after a declined send, trying again and cancelling both use the same payme
     `0x76bbf425${BigInt(before).toString(16).padStart(64, "0")}`,
   );
   await dialog
-    .getByRole("button", { name: "Cancel send", exact: true })
+    .getByRole("button", { name: "Cancel", exact: true })
     .click();
   await expect.poll(() => count(page, "fixture_guard_calls")).toBe(3);
   const request = await page.evaluate(() =>

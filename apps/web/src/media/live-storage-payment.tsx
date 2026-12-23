@@ -256,13 +256,15 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
       <span>Payer</span><code class="select-all break-all text-xs sm:text-sm">{calls.payer}</code>
       <span>Storage owner</span><code class="select-all break-all text-xs sm:text-sm">{calls.owner}</code>
     </div>
-    <Show when={props.open}>
-      <p>Approve the exact amount, then buy storage. Approval lasts until spent or revoked.</p>
+    <Show when={props.open && !notice() && !awaiting() && !estimate()?.replaces}>
       <p>Start within about four days.</p>
     </Show>
     <details class="min-w-0 rounded-xl border border-border-soft p-3">
       <summary class="cursor-pointer">Transaction details</summary>
       <div class="mt-3 grid min-w-0 gap-2 break-all">
+        <Show when={props.open}>
+          <p>Approve the exact amount, then buy storage. Approval lasts until spent or revoked.</p>
+        </Show>
         <p>Both requests send 0 xDAI. Network fees are separate.</p>
         <p>1. Approve {calls.total} PLUR on xBZZ {calls.token}</p>
         <p>Spender and purchase contract {calls.postage}</p>
@@ -273,7 +275,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
       </div>
     </details>
     <Show when={approval()} keyed>{hash => <TransactionLink label="Approval" hash={hash} />}</Show>
-    <Show when={notice()}><p role="status">{notice()}</p></Show>
+    <Show when={notice() && (stopped() || !awaiting())}><p role="status">{notice()}</p></Show>
     <Show when={!stopped() && awaiting()}>
       <Show when={quiet()} fallback={
         <div class="flex items-center gap-2">
@@ -296,7 +298,7 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
             {current => <p class="[overflow-wrap:anywhere]">This wallet currently allows {formatUnits(current(), 16)} xBZZ for storage
               purchases. Approving changes it to exactly {props.order.funding.amountDisplay}.</p>}
           </Show>
-          <p>Estimated fee {formatUnits(fee.feeWei, 18)} xDAI. Confirm the fee in your wallet.</p>
+          <dl class="flex justify-between gap-3"><dt>Fee</dt><dd>About {formatUnits(fee.feeWei, 18)} xDAI</dd></dl>
           <Button disabled={busy()} onClick={() => void act(fee.action)}>
             {fee.action === "buy" ? "Buy storage" : fee.replaces ? "Change approval" : "Approve xBZZ"}
           </Button>

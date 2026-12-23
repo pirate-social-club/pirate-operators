@@ -136,6 +136,9 @@ export function PaymentCheck(props: {
       if (result === "cleared") queueMicrotask(() => gone || props.onDone());
     },
   );
+  const problem = () =>
+    props.state.result === "short" ? "Add prize money first."
+      : props.state.failed ? "Couldn’t save. Choose again." : "";
   return (
     <Switch>
       <Match when={props.state.result === "unrecorded"}>
@@ -155,19 +158,17 @@ export function PaymentCheck(props: {
           page
           tone="calm"
           title={`${props.amount} left the payout account`}
-          description="Was this for a winner?"
-          footnote={`To ${props.to}`}
-        />
+          description={props.state.result === "short" ? undefined : `To ${props.to}. Was this for a winner?`}
+        >
+          <Show when={problem()}>
+            {(line) => <p role="alert" class="text-destructive-text">{line()}</p>}
+          </Show>
+        </ErrorState>
         <PageActions>
           <Show
             when={props.state.result === "short"}
             fallback={
               <>
-                <Show when={props.state.failed}>
-                  <p role="alert" class="text-center text-sm text-destructive-text">
-                    Couldn’t save. Choose again.
-                  </p>
-                </Show>
                 <Button variant="secondary" disabled={props.state.busy} onClick={() => props.onAnswer(false)}>
                   No
                 </Button>
@@ -177,7 +178,6 @@ export function PaymentCheck(props: {
               </>
             }
           >
-            <p role="alert" class="text-center text-sm text-destructive-text">Add prize money first.</p>
             <Button onClick={() => props.onAddPrizeMoney()}>Add prize money</Button>
           </Show>
         </PageActions>

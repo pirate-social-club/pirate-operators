@@ -245,14 +245,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [signInSheet, setSignInSheet] = createSignal<SignInSheetState | null>(
     null,
   );
-  const [signInError, setSignInError] = createSignal<string | null>(null);
   const signInGuard = createSignInAttemptGuard();
   function cancelSignIn() {
     if (signInSheet() === "working") return;
     pendingSignInLearning = undefined;
     signInGuard.cancel();
     setSignInSheet(null);
-    setSignInError(null);
     if (settling()) {
       setSettling(false);
       membership.sync();
@@ -1401,7 +1399,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       // A session still loading is not a sign-in failure.
       if (boot() && !sessionReady()) return;
       pendingSignInLearning = undefined;
-      setSignInError(null);
       setSignInSheet("unavailable");
       return;
     }
@@ -1416,7 +1413,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
       if (session()) {
         setSignInSheet(null);
-        setSignInError(null);
         openPendingSignInLearning();
         return;
       }
@@ -1425,7 +1421,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
-    setSignInError(null);
     setSignInSheet(null);
     setSettling(true);
     membership.sync();
@@ -1436,7 +1431,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pendingSignInLearning = undefined;
         return;
       }
-      setSignInError("Couldn’t sign in. Try again.");
       setSignInSheet("failed");
       return;
     } finally {
@@ -1491,7 +1485,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       throw new Error("Couldn’t sign in. Try again.");
     }
     setSignInSheet(null);
-    setSignInError(null);
     toast.success("Signed in. Choose a song to study or sing.");
   }
   // Owner-only publishing has no creator connection step. Preserved creator
@@ -2798,14 +2791,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         )}
       </Show>
       <SignInSheet
-        open={signInSheet() !== null}
-        state={signInSheet() ?? "choose"}
-        errorMessage={signInError()}
-        onContinue={() => void run(signIn)}
-        onCancel={cancelSignIn}
-        onOpenChange={(open) => {
-          if (!open) cancelSignIn();
-        }}
+        state={signInSheet()}
+        onRetry={() => void run(signIn)}
+        onClose={cancelSignIn}
       />
     </CommunityAppShell>
   );

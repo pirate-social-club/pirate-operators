@@ -644,7 +644,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </div>
   );
   const setupAdvisory = () =>
-    phase() === "preview" && props.setupNotice ? props.setupNotice : "";
+    phase() === "preview" && !error() && props.setupNotice ? props.setupNotice : "";
   const closeButton = (light = false) => (
     <Button
       aria-label="Close live setup"

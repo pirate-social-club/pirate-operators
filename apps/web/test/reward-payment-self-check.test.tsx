@@ -229,7 +229,7 @@ test("a payment is followed although the reply to the wallet step was lost", asy
   page.connection(true);
   await pass(10_000);
   expect(page.checking()).toBe(true);
-  expect(page.text()).not.toContain("Cancel prepared payment");
+  expect(page.text()).toContain("Review retry");
   page.now("confirmed");
   await pass(10_000);
   expect(page.text()).toContain("Confirmed transaction:");

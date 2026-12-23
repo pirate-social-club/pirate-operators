@@ -53,6 +53,12 @@ export function RewardPayment(props: RewardPaymentProps) {
     if (step() !== "unconfirmed" || !props.view.reason) return "";
     return props.view.reason === "wrong_account" ? wrongAccount() : "Not enough money.";
   };
+  const canCancel = () => winners() && props.view.open && !!props.onCancel;
+  const cancelFailed = () =>
+    props.view.cancelFailed && canCancel() && step() !== "sending" && step() !== "done";
+  const cancelFailedLine = () => (
+    <p role="alert" class="text-center text-sm text-destructive-text">Couldn’t cancel. Try again.</p>
+  );
 
   // A screen closed while its call is out must not close the one opened since.
   let gone = false;
@@ -107,9 +113,13 @@ export function RewardPayment(props: RewardPaymentProps) {
         tone={mark.tone}
         error={mark.error}
         title={mark.title}
-        description={mark.detail}
+        description={cancelFailed() || stoppedBy() ? undefined : mark.detail}
       >
-        <p role="status" class="text-center text-sm text-warning empty:sr-only">{stoppedBy()}</p>
+        {/* What went wrong takes the place of the line, never a third text. */}
+        <Show when={cancelFailed()}>{cancelFailedLine()}</Show>
+        <p role="status" class="text-center text-sm text-warning empty:sr-only">
+          {cancelFailed() ? "" : stoppedBy()}
+        </p>
       </ErrorState>
     </div>
   );
@@ -157,13 +167,10 @@ export function RewardPayment(props: RewardPaymentProps) {
     </Switch>
   );
   const cancelButton = () => (
-    <Show when={winners() && props.view.open && props.onCancel}>
+    <Show when={canCancel()}>
       <Button class="w-full" variant="ghost" disabled={busy()} onClick={() => void cancel()}>
-        Cancel payment
+        Cancel
       </Button>
-      <Show when={props.view.cancelFailed}>
-        <p role="alert" class="text-center text-sm text-destructive-text">Couldn’t cancel. Try again.</p>
-      </Show>
     </Show>
   );
   /** Nothing to press: tickets and prizes cannot be cancelled. */
@@ -172,19 +179,23 @@ export function RewardPayment(props: RewardPaymentProps) {
     <div class="flex w-full flex-col gap-2">
       <Switch>
         <Match when={step() === "review"}>
-          <Show when={props.view.declined}>
-            <p role="status" class="text-center text-sm text-warning">You declined. Nothing was sent.</p>
+          <Show
+            when={cancelFailed()}
+            fallback={
+              <Show when={props.view.declined}>
+                <p role="status" class="text-center text-sm text-warning">You declined. Nothing was sent.</p>
+              </Show>
+            }
+          >
+            {cancelFailedLine()}
           </Show>
           <Button class="w-full" disabled={busy()} onClick={() => props.onPay()}>{copy().action}</Button>
-          <Show when={winners() && props.view.open && props.onCancel}>
-            {cancelButton()}
-            <p class="text-center text-sm text-muted-foreground">
-              Cancelling also needs approval in your wallet.
-            </p>
-          </Show>
+          {cancelButton()}
         </Match>
         <Match when={step() === "wrong_account"}>
-          <p role="alert" class="text-center text-sm text-destructive-text">{wrongAccount()}</p>
+          <Show when={!cancelFailed()} fallback={cancelFailedLine()}>
+            <p role="alert" class="text-center text-sm text-destructive-text">{wrongAccount()}</p>
+          </Show>
           <CopyValue
             label={winners() ? "Payout account" : "Ticket wallet"}
             value={winners() ? props.accounts.payoutAccount : props.accounts.ticketWallet}

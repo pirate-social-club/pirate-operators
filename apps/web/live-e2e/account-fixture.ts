@@ -541,6 +541,9 @@ export async function home(page: Page) {
   const sidebar = page.getByRole("complementary").filter({
     has: page.getByRole("navigation", { name: "Main navigation", exact: true }),
   });
+  // The sidebar is there before the community's name has been read, and is
+  // called "Navigation" until then.
+  await expect(sidebar).not.toHaveAttribute("aria-label", "Navigation");
   const name = await sidebar.getAttribute("aria-label");
   if (!name?.trim()) throw new Error("Expected a named community sidebar");
   await expect(

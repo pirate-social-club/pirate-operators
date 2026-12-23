@@ -12,17 +12,22 @@ on:
         required: false
         type: string
         default: ""
+      browser:
+        required: false
+        type: string
+        default: ""
 permissions:
   contents: read
 jobs:
   setup-pages:
     name: Only what the setup pages change touches
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       APP: ${{ inputs.app }}
       STORIES: ${{ inputs.stories }}
       TESTS: ${{ inputs.tests }}
+      BROWSER: ${{ inputs.browser }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -32,6 +37,10 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             apps/*/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        if: inputs.browser != ''
+        with:
+          version: v1.9.0
       - name: Install
         run: |
           npm ci --ignore-scripts & a=$!
@@ -52,6 +61,15 @@ jobs:
           wait $tests || { bad=1; echo TESTS FAILED; }
           cat "$RUNNER_TEMP/types.log"; [ -f "$RUNNER_TEMP/tests.log" ] && tail -150 "$RUNNER_TEMP/tests.log"
           exit $bad
+      - name: Browser tests
+        if: ${{ !cancelled() && inputs.browser != '' }}
+        run: |
+          npx tsc --noEmit > "$RUNNER_TEMP/root-types.log" 2>&1 & types=$!
+          forge build > /dev/null
+          (cd apps/community-wizard && npm run build > /dev/null && npm run test:browser -- $BROWSER)
+          ok=$?
+          wait $types || { cat "$RUNNER_TEMP/root-types.log"; exit 1; }
+          exit $ok
       - name: Pictures
         if: ${{ !cancelled() }}
         run: node harness/ci/probe-pictures.mjs "$RUNNER_TEMP/storybook" "$RUNNER_TEMP/pictures" "$STORIES"
