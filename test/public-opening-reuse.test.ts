@@ -157,7 +157,7 @@ test("Home opens on kept answers, and none of them shows what was removed", { ti
 test("a refused configuration is not kept, one that could not be read is", async () => {
   const store = createPublicResults(() => 1_000),
     communityId = "community",
-    config = { communityId } as CommunityConfig,
+    config = { communityId } as unknown as CommunityConfig,
     held = () => store.peek(`configuration:${communityId}`);
   let read = async () => config;
   const input = { store, communityId, configuration: () => read(), background: () => {} },
