@@ -287,12 +287,12 @@ for (const [screen, viewport] of Object.entries(screens)) {
       try {
         await page.goto(site.origin, { waitUntil: "commit" });
         expect(await (await feed).headerValue("cookie")).toBeNull();
-        await expect.poll(() => site.requests.includes("/api/public/community")).toBe(true);
+        await expect.poll(() => site.requests.includes(VIDEOS[0]!.playbackUrl)).toBe(true);
       } finally {
         release();
       }
       await plays(page, 1).toBe(true);
-      for (const path of ["/api/media/feed", "/api/public/community", "/.well-known/pirate-client.json"])
+      for (const path of ["/api/media/feed", "/api/public/community", "/.well-known/pirate-client.json", VIDEOS[0]!.playbackUrl])
         expect(site.requests.filter(request => request === path)).toHaveLength(1);
     });
 
