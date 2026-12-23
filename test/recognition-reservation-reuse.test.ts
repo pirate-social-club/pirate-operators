@@ -1076,3 +1076,19 @@ test("a recording that becomes ready after a status question makes its song read
   assert.equal((await read()).state, "ready");
   assert.deepEqual(await gate(h), []);
 });
+
+test("an attempt opened live never uses a remembered answer, even when it is asked to plan", { timeout: 120000 }, async (t) => {
+  const h = await reservationHttpHarness({ planning: true });
+  t.after(h.f.dispose);
+  const song = await submit(h.f), client = h.f.communityOverrides.get(h.communityId)!;
+  const planned = await client.beginAttempt!(undefined, "plan"), live = await client.beginAttempt!();
+  assert.deepEqual([planned.openedLive, live.openedLive], [false, true]);
+  await planned.community.read(song.jobId, "plan");
+  h.resetCounters();
+  await planned.community.read(song.jobId, "plan");
+  assert.equal(h.signatureValidations, 0, "the second planning look is remembered");
+  await live.community.read(song.jobId, "plan");
+  assert.equal(h.signatureValidations, 1, "the attempt opened live asks for the signature itself");
+  await planned.community.read(song.jobId);
+  assert.equal(h.signatureValidations, 2, "a look without plan is live in every attempt");
+});

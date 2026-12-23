@@ -160,6 +160,8 @@ export function canonicalCommunityClient(
     openingConfig?: CommunityConfig;
     observer?: CanonicalAttemptObserver;
     sourceCache?: Map<string, AcceptedIntent>;
+    /** Only an attempt opened with "plan" may use a remembered answer at all. */
+    planned?: boolean;
   }): CanonicalCommunity & {
     ready(
       intent: import("./intent.ts").AcceptedIntent,
@@ -179,13 +181,14 @@ export function canonicalCommunityClient(
     const currentConfig = openingConfig
       ? async () => openingConfig
       : readFreshConfig;
+    const { planning, ...live } = inputs.chain.ownerVerification ?? {};
     const ownerVerification: OwnerVerification | undefined =
       inputs.chain.ownerVerification
         ? {
-            ...inputs.chain.ownerVerification,
+            ...(live as OwnerVerification),
             currentConfiguration: currentConfig,
-            ...(inputs.chain.ownerVerification.planning
-              ? { planning: { ...inputs.chain.ownerVerification.planning, currentConfiguration: currentConfig } }
+            ...(options?.planned && planning
+              ? { planning: { ...planning, currentConfiguration: currentConfig } }
               : {}),
           }
         : undefined;
@@ -304,6 +307,7 @@ export function canonicalCommunityClient(
           openingConfig: opening,
           observer: nextObserver,
           sourceCache: new Map(),
+          planned: purpose === "plan",
         });
         return {
           config: opening,
