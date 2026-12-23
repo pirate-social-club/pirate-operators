@@ -1,6 +1,6 @@
 // The owner's approval of an upgrade: what the page says at its button when the
 // MOSS window is awaited, closed without a signature, on another account, or
-// never opens.
+// never opens, and what stands there after the approval.
 //
 // Ways this can fail:
 // - the page says nothing while the window is open, or after it was closed at
@@ -8,11 +8,17 @@
 // - a refusal stands under the title, out of sight from the button;
 // - the refusal of another account does not say which account to choose;
 // - the button moves when the line fills, or stays busy afterwards;
-// - a window that signed nothing still sends an approval.
+// - a window that signed nothing still sends an approval;
+// - after the approval the confirmation is out of sight, the button stays, or
+//   the approval is sent twice;
+// - the reply to the approval is lost, and a failure stands beside the
+//   confirmation;
+// - a long value widens the page, or a list loses its bullets, because the
+//   page's own classes are missing from the stylesheet.
 //
 // The built page and its opener code are real. The upgrade service and the
 // signing window are stand-ins, and nothing is signed.
-import { expect, test } from "@playwright/test";
+import { expect, test, type BrowserContext } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { hashJson } from "../../../packages/community/common.ts";
@@ -39,7 +45,10 @@ const view = {
   address: "https://songs.example.com",
   note: ["Uploads resume after a lost connection."],
   kind: "release",
-  changes: [{ label: "Installation", text: "1 → 2" }],
+  // As long as a real upgrade, so that the title is out of sight at the button.
+  changes: ["Version", "Program image", "Files", "Installation", "Database", "Telegram", "Mirrors", "Runs until"].map(
+    (label) => ({ label, text: "1 → 2" }),
+  ),
   unchanged: ["Your community and the account that owns it"],
   during: ["Your community is offline for a few minutes."],
   reviewer: { releaseId: "release-2", keySha256: "a".repeat(64) },
@@ -55,22 +64,25 @@ const speaks = (onRequest: string) => `<!doctype html><title>Stand-in</title><sc
   opener.postMessage({ protocol, kind: "ready" }, "*");
 </script>`;
 const staysOpen = speaks("");
-const onAnotherAccount = speaks(`opener.postMessage({ protocol, kind: "response", channel: r.channel,
-  requestDigest: r.requestDigest, purpose: r.purpose, network: "testnet",
-  status: "error", code: "web2_wallet_account_changed" }, "*");`);
+const answers = (fields: string) => speaks(`opener.postMessage({ protocol, kind: "response", channel: r.channel,
+  requestDigest: r.requestDigest, purpose: r.purpose, network: "testnet", ${fields} }, "*");`);
+const onAnotherAccount = answers(`status: "error", code: "web2_wallet_account_changed"`);
+// Not a signature of anything: the stand-in service checks none.
+const signs = answers(`status: "signed", address: r.expectedController, signature: "0x01"`);
 const closesAtOnce = "<!doctype html><script>window.close()</script>";
 
 test.use({ viewport: { width: 390, height: 844 } });
 
-test("the upgrade page says at its button what became of the MOSS window", async ({ page, context }) => {
-  let signingPage = closesAtOnce,
-    approvals = 0;
+/** The built page, the upgrade service and the signing origin. */
+async function standIns(context: BrowserContext, replyLost = false) {
+  const stand = { signing: closesAtOnce, approvals: [] as unknown[] };
+  const answer = () => ({ csrf: "fixture", view: { ...view, state: stand.approvals.length ? "approved" : "review" } });
   await context.route(origin + "/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (path === "/api/upgrade/state") return route.fulfill({ json: { csrf: "fixture", view } });
+    if (path === "/api/upgrade/state") return route.fulfill({ json: answer() });
     if (path === "/api/upgrade/approve") {
-      approvals++;
-      return route.fulfill({ status: 500, json: { error: "unexpected" } });
+      stand.approvals.push(route.request().postDataJSON());
+      return replyLost ? route.abort() : route.fulfill({ json: answer() });
     }
     const file = path === "/" ? "index.html" : path.slice(1);
     if (!/^(index\.html|assets\/[\w.-]+)$/.test(file)) return route.fulfill({ status: 404 });
@@ -79,8 +91,12 @@ test("the upgrade page says at its button what became of the MOSS window", async
       body: await readFile(dist + file),
     });
   });
-  await context.route(signingOrigin + "/**", (route) => route.fulfill({ contentType: "text/html", body: signingPage }));
+  await context.route(signingOrigin + "/**", (route) => route.fulfill({ contentType: "text/html", body: stand.signing }));
+  return stand;
+}
 
+test("the upgrade page says at its button what became of the MOSS window", async ({ page, context }) => {
+  const stand = await standIns(context);
   await page.goto(origin + "/?setup=web2-upgrade");
   const button = page.getByRole("button", { name: "Approve with MOSS" });
   const waiting = page.getByText("Finish in the MOSS window.", { exact: true });
@@ -97,7 +113,7 @@ test("the upgrade page says at its button what became of the MOSS window", async
   expect(await top()).toBe(idle);
 
   // Open and awaited, then closed by hand.
-  signingPage = staysOpen;
+  stand.signing = staysOpen;
   const opened = page.waitForEvent("popup");
   await button.click();
   const popup = await opened;
@@ -112,7 +128,7 @@ test("the upgrade page says at its button what became of the MOSS window", async
   expect(await top()).toBe(idle);
 
   // Another account: the refusal names the one to choose, once, at the button.
-  signingPage = onAnotherAccount;
+  stand.signing = onAnotherAccount;
   await button.click();
   await expect(alert).toHaveText("Choose the account ending in 4a9f in MOSS, then approve again.");
   await expect(alert).toHaveCount(1);
@@ -134,5 +150,26 @@ test("the upgrade page says at its button what became of the MOSS window", async
   await expect(alert).toHaveText("Your browser blocked the MOSS window. Allow it, then approve again.");
   await expect(alert).toHaveCount(1);
   await expect(alert).toBeInViewport();
-  expect(approvals).toBe(0);
+  expect(stand.approvals).toEqual([]);
+  // The page's own classes are in the stylesheet.
+  await expect(page.locator("details dd").first()).toHaveCSS("word-break", "break-all");
+  await expect(page.locator("ul").first()).toHaveCSS("list-style-type", "disc");
 });
+
+for (const reply of ["arrives", "is lost"])
+  test(`after an approval whose reply ${reply}, the confirmation stands where the button was`, async ({ page, context }) => {
+    const stand = await standIns(context, reply === "is lost");
+    stand.signing = signs;
+    await page.goto(origin + "/?setup=web2-upgrade");
+    const button = page.getByRole("button", { name: "Approve with MOSS" });
+    await button.click();
+    const title = page.getByRole("heading", { level: 1, name: "Upgrade approved", exact: true });
+    await expect(title).toBeAttached();
+    await expect(page.getByText("The server continues by itself. You can close this page.", { exact: true })).toBeInViewport();
+    await expect(title).not.toBeInViewport();
+    await expect(button).toHaveCount(0);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(stand.approvals).toEqual([
+      { planDigest: view.planDigest, requestDigest: view.signing.requestDigest, signature: "0x01" },
+    ]);
+  });

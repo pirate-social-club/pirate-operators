@@ -117,12 +117,6 @@ export function UpgradeApprovalPage(props: {
   return (
     <SetupShell>
       <SetupHeading line={props.view.address} title={title()} />
-      <Show when={props.view.state === "approved"}>
-        <p class="flex items-center gap-2 text-base leading-6" role="status">
-          <IconCheckCircle class="size-5 text-success" />
-          The server continues by itself. You can close this page.
-        </p>
-      </Show>
       <section class="flex flex-col gap-2">
         <Type as="h2" class="text-lg leading-6" variant="h2">
           Release note
@@ -159,15 +153,22 @@ export function UpgradeApprovalPage(props: {
           <Rows mono rows={props.view.details} />
         </div>
       </details>
-      {/* What happened stands at the button: the page is long, and the title is out of sight there. */}
+      {/* What happened stands at the button, or where it was: the page is long, and the title is out of sight there. */}
       <div class="flex flex-col gap-2">
+        <Show when={props.view.state === "approved"}>
+          <p class="flex items-center justify-end gap-2 pt-2 text-base leading-6" role="status">
+            <IconCheckCircle class="size-5 shrink-0 text-success" />
+            The server continues by itself. You can close this page.
+          </p>
+        </Show>
         <Show when={props.view.state === "review"}>
           {/* One line is always kept, so that nothing moves when it fills. */}
           <p class="flex justify-end text-sm leading-6 text-muted-foreground" role="status">
             {props.moss ? MOSS_LINES[props.moss] : "\u00a0"}
           </p>
         </Show>
-        <Show when={props.failure}>
+        {/* The saved state decides: once approved, a refusal or a lost reply no longer counts. */}
+        <Show when={props.view.state !== "approved" && props.failure}>
           {(shown) => (
             <div class="flex flex-col gap-2">
               <SetupAlert>{said(shown())}</SetupAlert>

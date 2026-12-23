@@ -2,8 +2,8 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import type { Web2UpgradeApprovalView } from "../../../../deploy/linux/web2-upgrade-approval-view.ts";
 import { UpgradeApprovalPage } from "../upgrade-approval.tsx";
 
-// What the upgrade page says at its button about the MOSS window. Tagged "part":
-// it is one long document, and a screen story must fit its view.
+// What the upgrade page says at its button, or where the button was. Tagged
+// "part": it is one long document, and a screen story must fit its view.
 const meta = {
   title: "Wizard/Parts/Upgrade approval",
   tags: ["part"],
@@ -45,6 +45,10 @@ export const WaitingForMoss: Story = {
 export const MossWindowClosed: Story = {
   name: "moss-window-closed",
   render: () => <UpgradeApprovalPage moss="closed" view={view} />,
+};
+export const Approved: Story = {
+  name: "approved",
+  render: () => <UpgradeApprovalPage view={{ ...view, state: "approved" }} />,
 };
 export const MossAccountChanged: Story = {
   name: "moss-account-changed",
