@@ -601,6 +601,27 @@ test("a stopped camera removes the live indicator but retains the end action", a
   expect(ui.host.textContent).toContain("may be incomplete");
 });
 
+test("End live turns the camera and the microphone off at the press, also when End fails later", async () => {
+  const ui = await mountMobileLive();
+  const on = () => [!ui.frontVideo.stopped, !ui.mic.stopped];
+  let fail!: (failure: Error) => void, recording: boolean[] = [];
+  ui.stopCapture.mockImplementationOnce(() => {
+    // The recording closes first, so it does not take this for a lost camera.
+    recording = on();
+    return new Promise((_, reject) => { fail = reject; });
+  });
+  await ui.end();
+  expect(recording).toEqual([true, true]);
+  expect(on()).toEqual([false, false]);
+  await advance();
+  expect(ui.host.textContent).toContain("Ending live");
+  fail(new Error("live_upload_timeout"));
+  await advance();
+  expect(ui.host.textContent).toContain("Couldn’t end live");
+  expect(on()).toEqual([false, false]);
+  expect(ui.heartbeat.mock.calls.some(([, failed]) => failed)).toBe(false);
+});
+
 test("a lost End reply does not turn a completed upload into an incomplete recording", async () => {
   const ui = await mountMobileLive();
   ui.endBroadcast.mockRejectedValueOnce(new Error("timeout"));
