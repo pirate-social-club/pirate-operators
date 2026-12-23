@@ -1545,8 +1545,10 @@ test("anonymous first listen loads WOFF2 font and defers non-essential feature c
 
     // WOFF2 font was fetched (never legacy TTF)
     expect(
-      srv.requests.some((p) => /^\/app\/assets\/InterVariable-.*\.woff2$/.test(p)),
+      srv.requests.some((p) => /^\/app\/assets\/InterVariable-core-.*\.woff2$/.test(p)),
     ).toBe(true);
+    // The full file is for characters this page does not show
+    expect(srv.requests.filter((p) => p.endsWith(".woff2") && !p.includes("/InterVariable-core-"))).toEqual([]);
     expect(srv.requests.some((p) => p.endsWith(".ttf"))).toBe(false);
 
     // Deferred feature chunks must not be fetched during anonymous first listen
