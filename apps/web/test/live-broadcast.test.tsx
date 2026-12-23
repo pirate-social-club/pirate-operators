@@ -1292,12 +1292,22 @@ test("only when neither the second camera nor reopening the first succeeds does 
   expect(ui.host.textContent).toContain("Your camera stopped.");
 });
 
-test("a microphone that stops is named, and not the upload", async () => {
+test("a microphone that stops is named, and the host can leave without a question", async () => {
   const ui = await mountMobileLive();
-  ui.mic.endExternally();
+  const link = document.body.appendChild(document.createElement("a"));
+  link.href = "#/songs";
+  const press = () => link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  const dialog = () => document.querySelector('[role="dialog"]');
+  expect(press()).toBe(false);
   await advance();
+  expect(dialog()?.textContent).toContain("End live?");
+  ui.mic.endExternally();
+  await advance(1_000);
   expect(ui.host.textContent).toContain("Your microphone stopped.");
   expect(ui.host.textContent).not.toContain("upload stopped");
+  // Nothing goes on here any more, so there is nothing to keep going.
+  expect(dialog()).toBeNull();
+  expect(press()).toBe(true);
 });
 
 test("every way out of a live asks first, and is free again once it has ended", async () => {

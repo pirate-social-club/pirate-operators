@@ -301,6 +301,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       const ending = device ? deviceStopped(device === "audio" ? "microphone" : "camera") : uploadStopped;
       stop();
       setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending } : state);
+      setConfirmEnd(false);
       setError("");
       cameraOff();
       void heartbeat?.(id, true).catch(failure => {
@@ -393,9 +394,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     },
   );
   // Leaving would cut the live, so every way out asks "End live?" as the close
-  // mark does. While it ends there is nothing to ask, and the page stays.
+  // mark does. While it ends there is nothing to ask, and the page stays. Once
+  // it is interrupted nothing goes on here, and the way back is Resume.
+  const onAir = () => broadcast()?.state === "live" && phase() !== "blocked" && phase() !== "interrupted";
   createEffect(
-    () => broadcast()?.state === "live" && phase() !== "blocked",
+    onAir,
     (live) => live ? holdLive(() => {
       if (busy()) return;
       closeTrigger = undefined;
@@ -414,7 +417,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const postHref = (current: LiveBroadcastView) => current.postPath;
   const close = (trigger: HTMLButtonElement) => {
     if (busy()) return;
-    if (broadcast()?.state === "live" && phase() !== "blocked") {
+    if (onAir()) {
       closeTrigger = trigger;
       setConfirmEnd(true);
       return;
