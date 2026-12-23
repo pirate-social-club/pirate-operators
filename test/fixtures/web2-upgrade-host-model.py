@@ -159,7 +159,8 @@ class Server:
             if self.moving not in (None, moving) or (self.journal == "starting") != (action == "restore-backup"):
                 return False
             self.effect(action + " begins", lambda: setattr(self, "moving", moving))
-            if self.lost_container and not flags:
+            assert action == "rollback" or "--successor-never-opened" in flags, "a job of the new version keeps the site down"
+            if self.lost_container and "--allow-absent-pre-swap-successor" not in flags:
                 return False
             def finish():
                 self.moving = self.journal = None

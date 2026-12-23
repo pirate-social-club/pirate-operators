@@ -15,12 +15,17 @@
  * 6. Power fails while the restored old version is being checked. Nobody starts
  *    its container again, and every repeat waits for it in vain.
  * 7. The tool was killed after its last journal was gone. Its lock stays, and
- *    the old service does not take over a lock of the upgrade tool. */
+ *    the old service does not take over a lock of the upgrade tool.
+ * 8. The minute job of the new version rewrites or cleans up an object, or a
+ *    job is queued, before or during the restore. Every restore then refuses.
+ * 9. A cut comes between Docker and the record of the old container: it is
+ *    removed or created, and its record still says otherwise. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { assertNoInProgressRenewalOrActivationRestart } from "../deploy/linux/web2-renewal-upgrade.ts";
 import { createJSON, hash } from "../deploy/linux/backend-state.ts";
@@ -177,6 +182,95 @@ test("a restore cut by a power loss after every step ends with the old version a
   const { containers } = await f.docker.readState();
   assert.deepEqual(containers.map((row) => [row.Name, row.State.Running]), [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
   await serves(f);
+});
+
+/** What the minute job of a running version leaves: a queued job, a rewritten
+ * object and one that is cleaned up. */
+async function minuteJob(f: Fixture, name: string) {
+  const queue = join(f.dirs.jobs, "queue");
+  await mkdir(queue, { recursive: true, mode: 0o700 });
+  const jobs = new DatabaseSync(join(queue, "a.sqlite"), { timeout: 5_000 });
+  try {
+    jobs.exec("CREATE TABLE IF NOT EXISTS _cf_KV(key TEXT PRIMARY KEY, value BLOB); CREATE TABLE IF NOT EXISTS _cf_ALARM(id INTEGER PRIMARY KEY, time INTEGER)");
+    jobs.prepare("INSERT INTO _cf_KV VALUES(?,?)").run("m:" + name, Buffer.from("job"));
+    jobs.prepare("INSERT OR REPLACE INTO _cf_ALARM VALUES(1,1796600000000)").run();
+  } finally { jobs.close(); }
+  return async () => {
+    for (const file of (await readdir(f.dirs.objects, { recursive: true })).filter((file) => file.endsWith(".sqlite"))) {
+      const db = new DatabaseSync(join(f.dirs.objects, file), { timeout: 5_000 });
+      try {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='_mf_objects'").get()) continue;
+        const row = db.prepare("SELECT blob_id FROM _mf_objects WHERE key='public-checked-state/v1/site.json'").get();
+        if (!row) continue;
+        const blob = (await readdir(f.dirs.objects, { recursive: true })).find((path) => path.endsWith("/" + row.blob_id));
+        assert(blob);
+        await writeFile(join(f.dirs.objects, blob), name);
+        db.prepare("DELETE FROM _mf_objects WHERE key='upload/unfinished'").run();
+        return;
+      } finally { db.close(); }
+    }
+    assert.fail("no stored objects");
+  };
+}
+
+test("what the minute job of an unused new version left does not keep the old one down", async (t) => {
+  const f = await createDisposableInstallationFixture(t, {
+    seedObjects: { "public-checked-state/v1/site.json": "before the upgrade", "upload/unfinished": "due" } }), paths = at(f);
+  await inject(f, { injectLostReply: "start" });
+  await assertInjectedDockerFailureReached({ label: "cut start", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker, injectedField: "injectLostReply", journalPath: paths.journal, expectedJournalPhase: "starting" });
+  const cut = async (at: string, reason: RegExp, then: () => Promise<unknown>, successorNeverOpened: boolean) => {
+    const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      await assert.rejects(restoreWeb2PreMigrationBackup({
+        lease: control.lease, trust: f.trust, priorPolicy: f.priorPolicy, successorPolicy: f.successorPolicy, now: Date.now, successorNeverOpened,
+        onRestorePhasePersisted: async (phase) => { if (phase === at) await then(); },
+      }), reason);
+    } finally { await control.closeControl(); }
+    const guard = await readPrivateJSON<{ holder: { hostPid: number } }>(paths.guard).catch(() => null);
+    if (guard) await writeFile(paths.guard, JSON.stringify({ ...guard, holder: { ...guard.holder, hostPid: 1 } }));
+  };
+  // The job arrives after the restore has begun. Its journal stays.
+  let clean!: () => Promise<void>;
+  await cut("stopping_successor", /web2_restore_queue_state_incompatible/, async () => { clean = await minuteJob(f, "of-the-new"); }, false);
+  await lstat(paths.restoring);
+  await clean();
+  // By hand it still refuses. Only the caller knows that nobody used the new version.
+  const careful = await runOperatorCli(f.cliConfigPath, "restore-backup");
+  assert.match(careful.stderr, /web2_restore_pre_upgrade_object_missing_or_changed/);
+
+  // The old version already runs again when the next cut comes, and works too.
+  await cut("verifying_predecessor", /restore_cut/, async () => { throw new Error("restore_cut"); }, true);
+  await (await minuteJob(f, "of-the-old"))();
+  const restored = await runOperatorCli(f.cliConfigPath, "restore-backup", ["--successor-never-opened", "--allow-absent-pre-swap-successor"]);
+  assert.equal(restored.exitCode, 0, restored.stderr);
+  for (const path of [paths.restoring, paths.journal, paths.guard]) await assert.rejects(lstat(path), { code: "ENOENT" });
+  await serves(f);
+  const { preservedSuccessorDir } = JSON.parse(restored.stdout) as { preservedSuccessorDir: string };
+  const kept = JSON.parse(await readFile(join(preservedSuccessorDir, "web2-preserved-successor.json"), "utf8"));
+  assert.deepEqual(kept.objectStorageAccounting.preUpgradeObjectsChanged, ["r2:public-checked-state/v1/site.json", "r2:upload/unfinished"]);
+  const jobs = new DatabaseSync(join(f.dirs.jobs, "queue/a.sqlite"), { readOnly: true });
+  try { assert.equal(jobs.prepare("SELECT count(*) AS n FROM _cf_KV").get()!.n, 2); } finally { jobs.close(); }
+});
+
+test("a cut between Docker and the record of the old container can be repeated", async (t) => {
+  for (const back of ["rollback", "restore-backup"] as const) {
+    const f = await createDisposableInstallationFixture(t), paths = at(f);
+    const [change, phase] = back === "rollback" ? [{ injectLostReply: "rm" as const }, "retiring_prior"] : [{ injectRefusalNoEffect: "start" as const }, "starting"];
+    await inject(f, change);
+    assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+    assert.equal((await readPrivateJSON<Web2UpgradeJournal>(paths.journal)).phase, phase);
+    await inject(f, { injectLostReply: "create" });
+    assert.notEqual((await runOperatorCli(f.cliConfigPath, back)).exitCode, 0);
+    const state = await f.docker.readState(), name = "/" + f.priorPolicy.body.target.containers[0]!.name;
+    assert.equal(state.injectLostReply, null, "the old container was never created");
+    assert.deepEqual(state.containers.map((row) => [row.Name, row.State.Status]), [[name, "created"]]);
+    const again = await runOperatorCli(f.cliConfigPath, back);
+    assert.equal(again.exitCode, 0, again.stderr);
+    await assert.rejects(lstat(paths.journal), { code: "ENOENT" });
+    assert.deepEqual((await f.docker.readState()).containers.map((row) => [row.Name, row.State.Running]), [[name, true]]);
+    await serves(f);
+  }
 });
 
 test("the lock of a killed upgrade tool is released only when its owner is gone", async (t) => {

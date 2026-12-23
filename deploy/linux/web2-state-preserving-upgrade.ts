@@ -5031,16 +5031,13 @@ async function runStoppedWeb2Rollback(
     lease,
   );
   try {
-    const beforeStart = await priorController.inspect(
-      signal ?? AbortSignal.timeout(45_000),
+    // Creates what is missing. Also saves the record of a container that an
+    // earlier run created just before it was cut.
+    await priorController.reconcileCreatedForUpgrade(
+      signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+      checkCurrent,
+      { allowStopped: true },
     );
-    if (beforeStart.resources.some((r) => r.actual === null)) {
-      await priorController.reconcileCreatedForUpgrade(
-        signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
-        checkCurrent,
-        { allowStopped: true },
-      );
-    }
     await priorController.start(
       signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
       checkCurrent,
@@ -6116,6 +6113,9 @@ export interface Web2RestoreInputs {
    * every successor container is absent (never for foreign/changed IDs),
    * maintenance guard is held, and queue state is compatible. */
   allowAbsentPreSwapSuccessor?: boolean;
+  /** Nobody but its own scheduler has used the successor. What that scheduler
+   * queued, rewrote or cleaned up is then no reason to keep the site down. */
+  successorNeverOpened?: boolean;
   /** Optional programmatic test hooks for interruption testing (never exposed in CLI config). */
   onRestorePhasePersisted?: (
     phase: Web2RestorePhase,
@@ -6181,6 +6181,8 @@ async function runWeb2BackupRestore(
   }
   const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
   const planDirectory = priorPolicy.bindingDirectory;
+  const inspectQueue = () =>
+    inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!, inputs.successorNeverOpened);
   const originalPath = join(planDirectory, "web2-original.json");
   const originalNativePath = join(planDirectory, "web2-original-native.json");
   const launchPath = join(planDirectory, "web2-launch.json");
@@ -6354,6 +6356,7 @@ async function runWeb2BackupRestore(
       priorPolicyDigest,
       objectsRoot: priorPolicy.graph.stateRoots.objects!,
       trialVerifyRoot: join(priorPolicy.target.maintenanceDirectory, "backups"),
+      acceptObjectChanges: inputs.successorNeverOpened,
     });
     await verifyArchiveLineage(verifiedArchive);
     const baseline = validatePredecessorBaseline(
@@ -6443,6 +6446,7 @@ async function runWeb2BackupRestore(
     priorPolicyDigest,
     objectsRoot: priorPolicy.graph.stateRoots.objects!,
     trialVerifyRoot: join(priorPolicy.target.maintenanceDirectory, "backups"),
+    acceptObjectChanges: inputs.successorNeverOpened,
   });
   const baseline = validatePredecessorBaseline(
     verifiedBackup.manifest.predecessorBaseline,
@@ -6648,7 +6652,7 @@ async function runWeb2BackupRestore(
     RESTORE_PHASE_ORDER[restoreJournal.phase] <=
       RESTORE_PHASE_ORDER.starting_predecessor
   ) {
-    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+    await inspectQueue();
   }
   await assertRestoreWriters(
     restoreJournal &&
@@ -6890,7 +6894,7 @@ async function runWeb2BackupRestore(
       await checkLive();
       await ensureRestoreStopFenceHeld();
       if (allowAbsentExit) {
-        await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+        await inspectQueue();
       }
       const stageDir = join(
         dirname(priorPolicy.graph.stateRoots.database!),
@@ -6969,9 +6973,7 @@ async function runWeb2BackupRestore(
               "web2_restore_swap_state_ambiguous",
               409,
             );
-            await inspectQueueStateForRestore(
-              priorPolicy.graph.stateRoots.jobs!,
-            );
+            await inspectQueue();
             const nextBoundIds = Object.fromEntries(
               liveStates.map((row) => [row.spec.key, null]),
             );
@@ -7036,9 +7038,7 @@ async function runWeb2BackupRestore(
       }
     }
     await assertRestoreWriters("before_swap", observedSuccessors);
-    const queueBeforePreserve = await inspectQueueStateForRestore(
-      priorPolicy.graph.stateRoots.jobs!,
-    );
+    const queueBeforePreserve = await inspectQueue();
     const boundSuccessorIds: Record<string, string | null> =
       priorBoundIds ??
       Object.fromEntries(observedSuccessors.map((obs) => [obs.key, obs.id]));
@@ -7060,7 +7060,7 @@ async function runWeb2BackupRestore(
     await checkLive();
     await ensureRestoreStopFenceHeld();
     await assertRestoreWriters("before_swap", restoreJournal.observedSuccessors);
-    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+    await inspectQueue();
     const controlFilesToSnapshot: Array<{ label: string; path: string }> = [
       { label: "host-admission", path: priorPolicy.currentAdmissionFile },
       { label: "web2-launch", path: launchPath },
@@ -7101,6 +7101,7 @@ async function runWeb2BackupRestore(
                 priorPolicy.target.maintenanceDirectory,
                 "backups",
               ),
+              acceptObjectChanges: inputs.successorNeverOpened,
             })
           ).objectDiff
         : verifiedBackup.objectDiff;
@@ -7135,7 +7136,7 @@ async function runWeb2BackupRestore(
     await checkLive();
     await ensureRestoreStopFenceHeld();
     await assertRestoreWriters("before_swap", restoreJournal.observedSuccessors);
-    await inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!);
+    await inspectQueue();
     await swapDatabaseDirectoryAtomically({
       backupDir: verifiedBackup.backupDir,
       manifest: verifiedBackup.manifest,
@@ -7233,9 +7234,7 @@ async function runWeb2BackupRestore(
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.verifying_predecessor) {
     await checkLive();
     await assertRestoreWriters("before_start");
-    const queueBeforeStart = await inspectQueueStateForRestore(
-      priorPolicy.graph.stateRoots.jobs!,
-    );
+    const queueBeforeStart = await inspectQueue();
     if (saved) {
       insist(nativeDigest(await readPrivateJSON<Web2NativeUpgrade>(upgradePath)) === saved.receipt.upgradeDigest &&
         canonicalDigest(await readPrivateJSON<CompletedWeb2UpgradeReceipt>(upgradeCompletedPath)) ===
@@ -7258,16 +7257,13 @@ async function runWeb2BackupRestore(
       lease,
     );
     try {
-      const before = await priorController.inspect(
-        signal ?? AbortSignal.timeout(45_000),
+      // Creates what is missing. Also saves the record of a container that an
+      // earlier run created just before it was cut.
+      await priorController.reconcileCreatedForUpgrade(
+        signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+        checkLive,
+        { allowStopped: true },
       );
-      if (before.resources.some((r) => r.actual === null)) {
-        await priorController.reconcileCreatedForUpgrade(
-          signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
-          checkLive,
-          { allowStopped: true },
-        );
-      }
       await priorController.start(
         signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
         checkLive,

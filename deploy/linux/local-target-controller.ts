@@ -619,6 +619,10 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           continue;
         }
         // Create missing container spec one at a time so partial multi-container creates recover cleanly.
+        // A cut right after `docker rm` leaves the record of the container that is gone.
+        await unlink(join(config.resourceDirectory,evidenceId(spec.key)+".json"))
+          .catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
         assert(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(spec.name) && /^sha256:[a-f0-9]{64}$/.test(spec.imageId));
         assert(/^[0-9]+:[0-9]+$/.test(spec.user) && spec.user.split(":").every(x=>Number(x)>0) && spec.argv.length>0 && spec.roles.length>0);
         assert(/^[a-f0-9]{64}$/.test(spec.network),"explicit_private_bridge_network_id_required");

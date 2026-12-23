@@ -115,6 +115,7 @@ export interface PreservedSuccessorManifest {
   }>;
   objectStorageAccounting: {
     preUpgradeObjectsVerified: number;
+    preUpgradeObjectsChanged?: string[];
     postUpgradeAddedObjects: ObjectInventoryRecord[];
     postUpgradeObjectsRetainedOnDisk: true;
     rewoundDatabaseNote: string;
@@ -962,12 +963,21 @@ export async function readQueueStateSummary(
 /** Inspect stateRoots.jobs BEFORE restore mutates DB or control files and
  * BEFORE starting the predecessor. Preserves inert dead letters (`d:*`), while
  * refusing fail-closed when pending messages, pending alarms, integrity errors,
- * or unrecognized non-empty queue state exist. */
+ * or unrecognized non-empty queue state exist. `acceptPending` leaves pending
+ * messages and alarms to the predecessor: each only wakes work whose state is
+ * in the database, and one that the database does not know becomes a dead letter. */
 export async function inspectQueueStateForRestore(
   jobsRoot: string,
+  acceptPending = false,
 ): Promise<QueueRestoreCompatibilityReport> {
   const report = await readQueueStateSummary(jobsRoot);
-  insist(report.compatible, "web2_restore_queue_state_incompatible", 409);
+  insist(
+    report.compatible ||
+      (acceptPending &&
+        (report.reason === "pending_queue_messages" || report.reason === "pending_queue_alarms")),
+    "web2_restore_queue_state_incompatible",
+    409,
+  );
   return report;
 }
 
@@ -1216,12 +1226,15 @@ export async function verifyPreMigrationBackupArchive(options: {
   priorPolicyDigest: string;
   objectsRoot: string;
   trialVerifyRoot: string;
+  /** Report objects that changed or are gone instead of refusing. */
+  acceptObjectChanges?: boolean;
 }): Promise<{
   backupDir: string;
   manifest: Web2PreMigrationBackupManifest;
   manifestSha256: string;
   objectDiff: {
     preUpgradeObjectsVerified: number;
+    preUpgradeObjectsChanged?: string[];
     postUpgradeAddedObjects: ObjectInventoryRecord[];
   };
 }> {
@@ -1347,16 +1360,20 @@ export async function verifyPreMigrationBackupArchive(options: {
   const currentObjects = await collectObjectStorageInventory(options.objectsRoot);
   const currentByPath = new Map(currentObjects.map((o) => [o.relativePath, o]));
   const priorPaths = new Set<string>();
+  const changed: string[] = [];
   for (const requiredObj of manifest.objectInventory) {
     priorPaths.add(requiredObj.relativePath);
     const liveObj = currentByPath.get(requiredObj.relativePath);
-    insist(
+    const intact =
       liveObj !== undefined &&
-        liveObj.size === requiredObj.size &&
-        liveObj.sha256 === requiredObj.sha256,
+      liveObj.size === requiredObj.size &&
+      liveObj.sha256 === requiredObj.sha256;
+    insist(
+      intact || options.acceptObjectChanges === true,
       "web2_restore_pre_upgrade_object_missing_or_changed",
       409,
     );
+    if (!intact) changed.push(requiredObj.relativePath);
   }
   const postUpgradeAddedObjects = currentObjects.filter(
     (o) => !priorPaths.has(o.relativePath),
@@ -1367,7 +1384,8 @@ export async function verifyPreMigrationBackupArchive(options: {
     manifest,
     manifestSha256: actualManifestSha256,
     objectDiff: {
-      preUpgradeObjectsVerified: manifest.objectInventory.length,
+      preUpgradeObjectsVerified: manifest.objectInventory.length - changed.length,
+      ...(changed.length ? { preUpgradeObjectsChanged: changed } : {}),
       postUpgradeAddedObjects,
     },
   };
@@ -1385,6 +1403,7 @@ export async function preserveSuccessorStateForRestore(options: {
   controlFilesToSnapshot: Array<{ label: string; path: string }>;
   objectDiff: {
     preUpgradeObjectsVerified: number;
+    preUpgradeObjectsChanged?: string[];
     postUpgradeAddedObjects: ObjectInventoryRecord[];
   };
 }): Promise<{
@@ -1498,6 +1517,9 @@ export async function preserveSuccessorStateForRestore(options: {
       controlFiles,
       objectStorageAccounting: {
         preUpgradeObjectsVerified: options.objectDiff.preUpgradeObjectsVerified,
+        ...(options.objectDiff.preUpgradeObjectsChanged
+          ? { preUpgradeObjectsChanged: options.objectDiff.preUpgradeObjectsChanged }
+          : {}),
         postUpgradeAddedObjects: options.objectDiff.postUpgradeAddedObjects,
         postUpgradeObjectsRetainedOnDisk: true,
         rewoundDatabaseNote:

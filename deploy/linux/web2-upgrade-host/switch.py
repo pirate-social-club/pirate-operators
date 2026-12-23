@@ -160,7 +160,9 @@ class Switch:
     def go_back(self):
         """The tool decides whether it can still go back. Never force it. Before the
         new version was started that is a rollback, and after it the backup of this
-        upgrade is restored. `undo` is saved first, so a repeat goes on with it."""
+        upgrade is restored. `undo` is saved first, so a repeat goes on with it.
+        Nobody has reached the new version, so what its minute job left is no
+        reason to stay down."""
         for _attempt in (1, 2):
             found = self.h.status()
             state, phase = found["state"], found.get("journalPhase")
@@ -172,9 +174,9 @@ class Switch:
                 return "back"
             if state == "restoring":
                 # Only a restore that already began may miss the unused new container.
-                self.h.tool("restore-backup", "--allow-absent-pre-swap-successor")
+                self.h.tool("restore-backup", "--successor-never-opened", "--allow-absent-pre-swap-successor")
             else:
-                self.h.tool("restore-backup" if phase == "starting" else "rollback")
+                self.h.tool(*(("restore-backup", "--successor-never-opened") if phase == "starting" else ("rollback",)))
         found = self.h.status()
         if found["state"] == "idle":
             return "back"
