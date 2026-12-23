@@ -210,6 +210,89 @@ test("a file that turns up after its song was posted again is told apart from th
   } finally { await s.f.dispose(); }
 });
 
+test("a song posted again waits while its check hears only its own older file, and is published", { timeout: 300_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    s.identify.push(heard(), heard("custom-of-another-song"));
+    await ended(s, await s.song());
+    await removal(s);
+    const old = await recording(s);
+    // The removed file is still heard, and the new one is not in the index yet.
+    const older = () => own(String(old.provider_match_id), `pirate-${String(old.recording_id).slice(2)}`);
+    s.identify.push(heard(), older(), older());
+    const again = await s.song();
+    assert.equal((await drive(s.f, again.jobId, 0)).phase, "published");
+    assert.notEqual((await recording(s)).provider_match_id, old.provider_match_id);
+    assert.deepEqual([s.identify.length, s.sent.uploads], [0, 2]);
+  } finally { await s.f.dispose(); }
+});
+
+test("a file that the provider still processes after an outage does not end its song", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  try {
+    let file: Row | undefined;
+    s.upload.push(lands(s, [row => { file = row; row.state = 0; }], lost));
+    const song = await s.song();
+    await s.f.runShared(song.id);
+    await s.f.runRecording(String((await recording(s)).recording_id));
+    assert.equal((await recording(s)).state, "upload_unknown");
+    const outage = async () => {
+      s.f.flags.outage = true;
+      s.clock.offset += minutes(90);
+      await drive(s.f, song.jobId, 0, 2);
+      s.f.flags.outage = false;
+      assert.notEqual((await drive(s.f, song.jobId, 0, 4)).phase, "failed");
+      assert.deepEqual([(await recording(s)).state, await resolved(s)], ["processing", []]);
+    };
+    // The first one hides the upload's result, the second one a file seen before.
+    await outage();
+    await outage();
+    file!.state = 1;
+    s.hear("custom-71");
+    assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
+    assert.deepEqual([s.sent.uploads, s.sent.deletes], [1, 0]);
+  } finally { await s.f.dispose(); }
+});
+
+test("a file that the provider does not finish in an hour of looks ends its song, not before", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  try {
+    s.upload.push(lands(s, [row => { row.state = 0; }], lost));
+    const song = await s.song();
+    await drive(s.f, song.jobId, 0, 3);
+    for (let n = 0; n < 11; n++) {
+      s.clock.offset += minutes(5);
+      assert.notEqual((await drive(s.f, song.jobId, 0, 1)).phase, "failed");
+    }
+    assert.deepEqual([(await recording(s)).state, await resolved(s)], ["processing", []]);
+    s.clock.offset += minutes(6);
+    await ended(s, song);
+    assert.deepEqual(await resolved(s), [["catalog_unanswered", "service"]]);
+  } finally { await s.f.dispose(); }
+});
+
+test("a song that takes over the late file of an earlier one is not judged by that one's upload", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ windowSeconds: DAYS });
+  try {
+    let late: Row | undefined;
+    s.upload.push(lands(s, [row => { late = row; row.state = 0; }], () => { s.f.files.clear(); return lost(); }));
+    const song = await s.song();
+    await drive(s.f, song.jobId, 0, 3);
+    s.clock.offset += minutes(61);
+    await ended(s, song);
+    await removal(s);
+    assert.equal((await recording(s)).state, "deleted");
+    s.f.files.set("late", late as never);
+    const again = await s.song();
+    assert.notEqual((await drive(s.f, again.jobId, 0, 4)).phase, "failed");
+    assert.deepEqual([(await recording(s)).state, (await recording(s)).provider_match_id, s.sent.uploads], ["processing", "custom-71", 1]);
+    late!.state = 1;
+    s.hear("custom-71");
+    assert.equal((await drive(s.f, again.jobId, 0)).phase, "published");
+    assert.equal(s.sent.uploads, 1);
+  } finally { await s.f.dispose(); }
+});
+
 test("a check without an answer ends its song after an hour when no file of it is listed", { timeout: 300_000 }, async () => {
   const s = await stallFixture({ windowSeconds: DAYS });
   try {

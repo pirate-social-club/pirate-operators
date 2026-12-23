@@ -108,6 +108,7 @@ export function verificationFromReceipt(
   insist(status.code === 0, "recognition_verification_unusable", 503);
   const metadata = object(providerJson(receipt).metadata),
     retained: { kind: string; id: string }[] = [];
+  let older = false;
   for (const kind of ["music", "custom_files"]) {
     const rows = metadata[kind] ?? [];
     insist(
@@ -128,10 +129,15 @@ export function verificationFromReceipt(
         503,
       );
       // An older file of this same recording, left when an earlier song ended.
-      if (kind === "custom_files" && row.acrid !== r.provider_match_id && markedRecording(row, meta) === r.recording_id) continue;
+      if (kind === "custom_files" && row.acrid !== r.provider_match_id && markedRecording(row, meta) === r.recording_id) {
+        older = true;
+        continue;
+      }
       retained.push({ kind, id: row.acrid });
     }
   }
+  // Only that older file is heard so far: the new one is not in the index yet.
+  if (older && retained.length === 0) return { outcome: "waiting" };
   return retained.length === 1 &&
     retained[0]!.kind === "custom_files" &&
     retained[0]!.id === r.provider_match_id
