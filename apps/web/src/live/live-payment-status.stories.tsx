@@ -86,7 +86,11 @@ function walletFixture(options: WalletFixture = {}) {
               return options.chain ?? "0x64";
             case "eth_getCode":
               return "0x";
+            case "eth_getTransactionCount":
+              return "0x1";
             case "eth_call":
+              // No batch of this order: nothing was bought.
+              if (params?.[0]?.data?.startsWith("0xc81e25ab")) return "0x" + "0".repeat(384);
               return hex(params?.[0]?.data?.startsWith("0xdd62ed3e") ? options.allowance ?? 0n : total);
             case "eth_estimateGas":
               return "0xc350";

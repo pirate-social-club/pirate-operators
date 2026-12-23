@@ -1072,7 +1072,8 @@ export class CommunitySongController {
   close() {
     const held = this.record;
     return this.exclusive(async () => {
-      const draft = this.require();
+      if (!this.record) throw new SavedCopyGone();
+      const draft = this.record;
       // Another tab's newer song stays where it is.
       if (held && held.requestId !== draft.requestId) throw new SavedCopyGone();
       const ended =

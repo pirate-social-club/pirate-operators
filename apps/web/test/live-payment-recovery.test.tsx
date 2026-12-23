@@ -258,6 +258,23 @@ test("only a reverted receipt says the payment failed, and the service still has
   await appears(() => ui.line() === preparing, "a payment the service found");
 });
 
+test("a reverted payment is not called failed while the order may have been bought by another", async () => {
+  localStorage.setItem(await storageSlot(order, payer), "buy:" + purchaseHash);
+  const wallet = stubWallet(() => receiptOf("0x0"));
+  wallet.lost.bought = true;
+  const ui = openPayment();
+  await appears(() => ui.line() === checking, "the sent payment");
+  await advance(30_000);
+  expect(wallet.methods).toContain("eth_getTransactionCount");
+  expect(ui.line()).toBe(checking);
+  expectNothingToPay(ui.button);
+  wallet.lost.bought = false;
+  await advance(20_000);
+  await appears(() => failed.test(ui.line()), "failed once no purchase is found");
+  expectNothingToPay(ui.button);
+  expect(wallet.sends).toEqual([]);
+});
+
 test("a mined receipt on the host's page does not open the camera until the service says ready", async () => {
   localStorage.setItem(await storageSlot(order, payer), "buy:" + purchaseHash);
   const wallet = stubWallet(() => receiptOf("0x1"));

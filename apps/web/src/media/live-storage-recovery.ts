@@ -196,6 +196,12 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
             // Never remove this marker, even for a reverted or missing receipt.
             if (intent !== "check") return { state: "check_required" };
             const result = await receiptBlock(hash, Date.now() + 15_000, action);
+            // Another request for this order may have bought it, which makes this
+            // one revert. It failed only once the chain shows no purchase.
+            if (result?.state === "purchase_failed") {
+              const open = await undecided(action, Date.now() + 15_000);
+              if (open) return open;
+            }
             if (!result || store.getItem(key) !== before) return { state: "unavailable" };
             return result;
           } else approval = hash;

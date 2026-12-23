@@ -892,6 +892,25 @@ describe("what the form says and offers", () => {
     expect(server.jobs()).toBe(2);
   });
 
+  test("Post another song says so when another tab has already cleared the song", async () => {
+    const { server, store, open } = setup();
+    const first = open();
+    await first.fill("Cleared once");
+    server.state.phase = "uncertain";
+    server.state.posted = true;
+    await first.tap("Post");
+    await until(() => first.button("Post another song"), "the posted song");
+    const second = open();
+    await until(() => second.button("Post another song"), "the same song in the other tab");
+    await first.tap("Post another song");
+    await until(() => !store.saved() && first.title() === "", "the empty form");
+    await second.tap("Post another song");
+    await until(() => second.title() === "", "the empty form in the other tab");
+    expect(second.alert()).toBe("This song was finished in another tab.");
+    expect(second.text()).not.toContain("master.mp3");
+    expect(server.jobs()).toBe(1);
+  });
+
   test("a song paused by an ended permission promises nothing and is read until it ends", async () => {
     const { server, store } = setup();
     const page = tab(server, store, { observeIntervalMs: 20 });

@@ -56,7 +56,7 @@ function fixture() {
   const data: string[] = [];
   const receipts: unknown[] = [];
   const state = {
-    allowance: 0n, mined: 0, batch: false, receipt: null as unknown, chain: "0x64", busy: false, fault: "",
+    allowance: 0n, mined: 0, batch: false as boolean | "unreadable", receipt: null as unknown, chain: "0x64", busy: false, fault: "",
     onRead: () => {},
     connect: (): Promise<unknown> | unknown => [payer],
     reply: (to: string): unknown => to === token ? approval : purchase,
@@ -102,6 +102,7 @@ function fixture() {
               const { data } = params![0] as { data: string };
               if (data.startsWith("0xc81e25ab")) {
                 assert.equal(data, "0xc81e25ab" + batch);
+                if (state.batch === "unreadable") return "0x";
                 return "0x" + (state.batch ? word(BigInt(owner)) : word(0n)) + word(0n).repeat(5);
               }
               return "0x" + word(data.startsWith("0xdd62ed3e") ? state.allowance : 2n * total);
@@ -539,6 +540,26 @@ test("a lost request is settled by the chain: declined goes on, on its way or bo
     assert.equal(sends.length, 2);
     assert.deepEqual([...records.values()], [action + ":" + (action === "buy" ? purchase : approval)]);
   }
+});
+
+test("a reverted purchase has failed only once the chain shows no purchase of this order", async () => {
+  const { tab, state, sends, records } = fixture();
+  state.allowance = total;
+  const first = tab();
+  await first.check();
+  await first.buy();
+  state.receipt = { transactionHash: purchase, from: payer, to: postage, status: "0x0" };
+  // Another request is still on its way, then turns out to have bought it.
+  assert.deepEqual(await tab().check(), { state: "unknown", action: "buy" });
+  state.mined = 1;
+  state.batch = true;
+  assert.deepEqual(await tab().check(), { state: "unknown", action: "buy" });
+  state.batch = "unreadable";
+  assert.equal((await tab().check()).state, "unavailable");
+  state.batch = false;
+  assert.deepEqual(await tab().check(), { state: "purchase_failed", hash: purchase });
+  assert.deepEqual([...records.values()], ["buy:" + purchase]);
+  assert.deepEqual(sends, [postage]);
 });
 
 test("an approval confirmed after the page was left is used, not asked for again", async () => {
