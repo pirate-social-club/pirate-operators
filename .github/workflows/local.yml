@@ -27,14 +27,14 @@ jobs:
           npm ci --ignore-scripts --prefix apps/web
           npm ci --ignore-scripts --prefix apps/community-wizard
           forge build
-      - run: npm run typecheck
-      - name: Touched tests
-        if: ${{ !cancelled() }}
-        run: node --test --test-concurrency=2 test/web2-rewards-scope1.test.ts test/web2-rewards-scope1-resilience.test.ts test/quicknet-offchain-authority.test.ts test/quicknet-authority.test.ts test/quicknet-karaoke.test.ts test/web2-scheduled-reward-reconciliation.test.ts test/web2-scheduled-drawing.test.ts
-      - name: The old code must fail the new journey
-        if: ${{ !cancelled() }}
+      - run: npm run build --prefix apps/community-wizard
+      - name: Shipment tests in a folder without a dot
         run: |
-          git fetch -q --depth=1 origin main
-          git checkout FETCH_HEAD -- services
-          if node --test test/web2-rewards-scope1.test.ts > old.txt 2>&1; then echo "COUNTER-CHECK the old code passed too"; exit 1; fi
-          grep -nE "AssertionError|pay_changed|payments |publication_authority" old.txt | head -20
+          sudo --preserve-env=PATH,HOME unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            mkdir -m 700 /tmp/shipment-probe
+            export TMPDIR=/tmp/shipment-probe
+            export PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test test/web2-release-shipment.test.ts
+          '
