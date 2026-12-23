@@ -46,6 +46,10 @@ export const MossWindowClosed: Story = {
   name: "moss-window-closed",
   render: () => <UpgradeApprovalPage moss="closed" view={view} />,
 };
+export const NetworkLate: Story = {
+  name: "network-late",
+  render: () => <UpgradeApprovalPage busy moss="late" view={view} />,
+};
 export const Approved: Story = {
   name: "approved",
   render: () => <UpgradeApprovalPage view={{ ...view, state: "approved" }} />,

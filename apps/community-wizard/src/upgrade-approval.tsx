@@ -35,6 +35,7 @@ const MESSAGES: Record<string, string> = {
 const MOSS_LINES = {
   waiting: "Finish in the MOSS window.",
   closed: "The MOSS window closed. Try again.",
+  late: "Signed. Waiting for the network. This can take some minutes. Keep this page open.",
 } as const;
 
 function failure(error: unknown): Failure {
@@ -233,9 +234,20 @@ export function UpgradeApproval() {
         setMoss(signed.status === "cancelled" ? "closed" : undefined);
         if (signed.status === "cancelled") return;
         if (signed.status === "error") throw Object.assign(new Error(signed.code), { code: signed.code });
-        setSnapshot(
-          await call("approve", current.csrf, { planDigest, requestDigest: signing.requestDigest, signature: signed.signature }),
-        );
+        const body = { planDigest, requestDigest: signing.requestDigest, signature: signed.signature };
+        // The network's safe block is sometimes a little too old. The signature
+        // stays good, so send it again for up to ten minutes.
+        for (let left = 40; ; left--) {
+          try {
+            setSnapshot(await call("approve", current.csrf, body));
+            break;
+          } catch (error) {
+            if (left === 0 || failure(error).code !== "web2_upgrade_approval_chain_late") throw error;
+            setMoss("late");
+            await new Promise((resolve) => setTimeout(resolve, 15_000));
+          }
+        }
+        setMoss(undefined);
       } catch (error) {
         setMoss(undefined);
         setShown(failure(error));

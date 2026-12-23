@@ -10,7 +10,8 @@
 // 8. A unit differs from the one that the release itself renders.
 // 9. A server that cannot reach its own public address counts as down for ever,
 //    or a listener without the community behind it counts as up.
-// 10. The service account's helper follows a planted link or keeps half a file.
+// 10. The SSH line for the owner has gaps, or names an address of nobody.
+// 11. The service account's helper follows a planted link or keeps half a file.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -22,6 +23,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { sshForwardingHint } from "../deploy/linux/operator-forwarding.ts";
 import { renderWeb2HostAgentSystemdUnit } from "../deploy/linux/web2-host-agent.ts";
 import { renderSystemdSystemUnit } from "../deploy/linux/web2-host-provision.ts";
 
@@ -138,6 +140,19 @@ print(json.dumps([h.site_answers(), h.reachable()]))`, parts, `https://${name}:$
   assert.deepEqual(await ask("other.invalid"), [false, false], "the certificate must be for this site");
   health = { status: "ok" };
   assert.deepEqual(await ask("site.invalid"), [false, false]);
+});
+
+test("the owner's SSH line is complete although sudo drops the address", async () => {
+  const program = `import json, sys; sys.path.insert(0, sys.argv[1]); import owner; print(json.dumps(owner.ssh_login()))`;
+  // The outer shell has the SSH session. Its child, as under sudo, has not.
+  const login = async (connection: string) => JSON.parse((await run("/bin/bash", [
+    "-c", `env -u SSH_CONNECTION SUDO_USER=operator ${python} -I -B -c "$1" "$2"; true`, "bash", program, parts,
+  ], { env: { PATH: process.env.PATH, SSH_CONNECTION: connection } })).stdout);
+  const line = ({ destination, port }: { destination: string; port: number }) =>
+    sshForwardingHint(4100, { PIRATE_SSH_DESTINATION: destination, PIRATE_SSH_PORT: String(port) }).command;
+  assert.equal(line(await login("198.51.100.7 50000 203.0.113.9 22")), "ssh -L 4100:127.0.0.1:4100 operator@203.0.113.9");
+  assert.equal(line(await login("2001:db8::7 50000 2001:db8::9 2222")), "ssh -L 4100:127.0.0.1:4100 -p 2222 operator@[2001:db8::9]");
+  assert.equal(await login("198.51.100.7 50000 $(reboot) 22"), null);
 });
 
 test("the service account's helper replaces whole files and follows no link", async t => {

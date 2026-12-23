@@ -86,7 +86,7 @@ def check_release(folder, digest):
         return json.loads(data)
     index = pinned("shipment.json", digest)
     if index.get("schema") != "pirate.web2-release-shipment/1" or set(index["files"]) != FILES:
-        refuse("release_kind_unsupported")
+        refuse("release_kind_unsupported", next="Download the release with six files from the release page.")
     for name, row in index["files"].items():
         if owned(folder / name).stat().st_size != row["size"]:
             refuse("release_file_changed", file=name, next="Download the release again.")

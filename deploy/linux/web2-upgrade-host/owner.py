@@ -1,7 +1,9 @@
 """The owner's approval, the host's signatures and the two new units. The site still
 runs."""
 import json
+import os
 from pathlib import Path
+import pwd
 import re
 import time
 
@@ -9,6 +11,26 @@ from base import KEYS, Stop, canonical_digest, digest, plain_path, require, say
 from host import port_free, spare_ports
 from prepare import Copy, installed
 from units import agent_unit, web_unit
+
+
+def ssh_login():
+    """How the operator reached this server, for a line that the owner can copy.
+    sudo drops the address, so look at the processes that started this one. None
+    if there is no SSH session, and the line then has marked parts to fill in."""
+    process = os.getpid()
+    try:
+        while process > 1:
+            found = dict(row.partition("=")[::2] for row in Path(f"/proc/{process}/environ").read_text(errors="replace").split("\0"))
+            parts = found.get("SSH_CONNECTION", "").split()
+            if len(parts) == 4:
+                user, address = os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name, parts[2]
+                if not (re.fullmatch("[A-Za-z0-9._-]+", user) and re.fullmatch("[0-9A-Fa-f.:]+", address) and re.fullmatch("[0-9]{1,5}", parts[3])):
+                    return None
+                return {"destination": f"{user}@[{address}]" if ":" in address else f"{user}@{address}", "port": int(parts[3])}
+            process = int(re.search(r"^PPid:\s*([0-9]+)$", Path(f"/proc/{process}/status").read_text(), re.M)[1])
+    except (OSError, KeyError):
+        pass
+    return None
 
 
 class Approved(Copy):
@@ -24,14 +46,15 @@ class Approved(Copy):
         folder = self.w / f"owner-{first['requestSha256'][:16]}-{attempt}"
         page, access = folder / "page.json", str(folder / "owner-access.txt")
         front, inner = self.ports()
+        ssh = ssh_login()
         text = json.dumps({
             "schema": "pirate.web2-upgrade-approval-page/1", "prepareFile": first["config"], "planDigest": first["plan"],
             "requestSha256": first["requestSha256"], "reviewSha256": first["reviewSha256"], "directory": str(folder),
             "prepareSha256": first["configSha256"], "shipmentSha256": self.h.release,
-            "frontPort": front, "innerPort": inner})
+            "frontPort": front, "innerPort": inner, **({"ssh": ssh} if ssh else {})})
         pin = self.h.put(page, text)
         if not self.h.present(folder / "owner-approval.json"):
-            say(status="owner_page_opening", readThisFile=access, attempt=attempt, next="The page is being prepared until this file exists. It holds the address for the owner.")
+            say(status="owner_page_opening", readThisFile=access, attempt=attempt, next="The page is being prepared until this file exists. It holds the SSH command, the address and the code for the owner.")
             waiting = Stop("awaiting_owner_approval", 3, readThisFile=access, attempt=attempt)
             try:
                 done = self.h.page_tool("serve", str(page), pin, check=False)

@@ -9,6 +9,8 @@ sudo chown -R root:root /srv/release-folder
 sudo chmod -R go-w /srv/release-folder
 ```
 
+Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it.
+
 Then run:
 
 ```sh
@@ -34,7 +36,11 @@ Whatever copy starts, it takes the program for this upgrade from the release wit
 
 ## What happens
 
-The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. That file holds the address of the owner's page. The page shows the version and the release digest. Compare both with the release page before you approve with the owner's wallet.
+The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. Only root and the service account can read that file, so open it with `sudo cat`. It holds one SSH command, the address of the owner's page and a code. The page listens only on the server itself, so the owner needs an SSH login or help from the operator. Run the SSH command on the computer with the owner's wallet, open the address there and enter the code. If you reach the server through a router or a jump host, use your usual address in the SSH command.
+
+The page shows the version and the release digest. Compare both with the release page before you approve with the owner's wallet.
+
+Sometimes the network has not confirmed a recent state yet. The page and the command then wait up to ten minutes and try again by themselves. If the command still ends with `web2_upgrade_approval_chain_late`, repeat it later. The site keeps running, and the approval stays good.
 
 After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did.
 
@@ -58,4 +64,4 @@ After each start, the server tries at most six times to finish by itself. Then i
 
 ## What it does not do
 
-It changes only the version. A new Docker program, a new bot, a new name or paid Live need their own steps. It refuses a site whose paid Live client came with its release. An approval is good for seven days.
+It changes only the version. A new Docker program, a new bot, a new name or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
