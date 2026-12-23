@@ -78,8 +78,9 @@ export class PublicResultStore {
       return entry.value as T;
     }
     const since = this.now();
+    let checks: number;
     for (;;) {
-      const checks = this.checks(key);
+      checks = this.checks(key);
       const waited = this.now() - since;
       if (
         this.free(key) &&
@@ -94,7 +95,24 @@ export class PublicResultStore {
     const answer = this.check(key, verify);
     // Finish it for the others even if this visitor leaves.
     background(answer.catch(() => {}));
-    return answer;
+    return checks ? this.first(key, answer) : answer;
+  }
+
+  /** This request's own check, or the answer of the one it has watched so far
+   * if that ends before: a second check must never make anybody wait longer. */
+  private first<T>(key: string, own: Promise<T>): Promise<T> {
+    let ended = false;
+    const done = () => { ended = true; },
+      watch = async () => {
+        while (!ended) {
+          await this.wait(POLL_MS);
+          const found = this.held(key, PUBLIC_RESULT_MAX_MS);
+          if (found) return found.value as T;
+        }
+        return own;
+      };
+    own.then(done, done);
+    return Promise.race([own, watch()]);
   }
 
   /** What would be served now, so the caller can compare it with its database.
@@ -105,11 +123,20 @@ export class PublicResultStore {
 
   /** The scheduler's check: also of an answer that is still fresh, and after a
    * running one, which may have left out what it found young enough. One check
-   * per tick: a failed one is not tried again before the next. */
-  async renew<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<T> {
-    const since = this.now();
+   * per tick: a failed one is not tried again before the next. A running check
+   * that `whole` says covers everything there is now stands for the tick's own if it took
+   * under 15 s: the next tick, a minute later, then ends before the 90 s do. */
+  async renew<T>(
+    key: string,
+    verify: (check: PublicCheck) => Promise<T>,
+    whole: (value: T) => Promise<boolean> = async () => false,
+  ): Promise<T> {
+    const since = this.now(),
+      watched = this.checks(key) > 0;
     while ((this.checks(key) || !this.free(key)) && this.now() - since <= RENEW_WAIT_MS)
       await this.wait(POLL_MS);
+    const found = watched ? this.held(key, PUBLIC_RESULT_FRESH_MS - 1) : undefined;
+    if (found && (await whole(found.value as T))) return found.value as T;
     await this.refresh(key, verify);
     const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
     if (!entry) throw new CommunityError("public_result_busy", 503);

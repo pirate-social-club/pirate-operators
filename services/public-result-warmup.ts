@@ -43,3 +43,21 @@ export async function warmPublicResults(
     }),
   );
 }
+
+/** Asks once for what a restart has emptied, in the background of the first
+ * request this process has answered well. On a restart that is the service's
+ * own start check, before the page opens to visitors: the scheduler's next tick
+ * may be a minute away. The answer itself is not held up, and a failure changes
+ * nothing: the next tick or visitor makes a real check, as without it. */
+export function warmAfterFirstAnswer() {
+  let begun = false;
+  return (
+    answer: Response,
+    warm: () => Promise<void>,
+    background: ((work: Promise<unknown>) => void) | undefined,
+  ) => {
+    if (begun || !answer.ok || !background) return;
+    begun = true;
+    background(warm().catch(() => {}));
+  };
+}
