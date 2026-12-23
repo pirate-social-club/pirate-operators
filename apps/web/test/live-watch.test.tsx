@@ -380,6 +380,28 @@ test("unavailable announces an alert and Try again recovers even across an in-fl
 
 // "Gone" is final to a reader, so only the host's own answer may say it, and a
 // live that is still being set up answers the same until it starts.
+test("a replay says how long it is and until when it can be watched, and a live says neither", async () => {
+  const ui = await watch();
+  expect(ui.host.textContent).not.toMatch(/Replay|Available until/);
+  const endedAtMs = Date.now() - 60_000, replayUntilMs = endedAtMs + 72 * 3_600_000;
+  ui.serve({ state: "ended", startedAtMs: endedAtMs - 42 * 60_000, endedAtMs, replayUntilMs });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("Replay · 42 minutes");
+  const line = [...ui.host.querySelectorAll("p")].find((node) => node.textContent?.startsWith("Available until "))!;
+  const day = String(new Date(replayUntilMs).getDate());
+  expect(line.textContent).toContain(day);
+  // A length the server does not know is left out, not guessed.
+  ui.serve({ state: "ended", replayUntilMs });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("Replay");
+  expect(ui.host.textContent).not.toMatch(/Replay ·|minute|NaN/);
+  // Once it is over, neither is promised.
+  ui.serve({ state: "ended", startedAtMs: endedAtMs - 42 * 60_000, endedAtMs, replayUntilMs: Date.now() - 1 });
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("This replay has ended.");
+  expect(ui.host.textContent).not.toContain("Available until");
+});
+
 test("a post the host does not have is gone, and one that starts later opens by itself", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
   vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});

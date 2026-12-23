@@ -11,6 +11,7 @@ import {
   type LiveWatchStatusKey,
 } from "./live-watch-locale.ts";
 import type { LocaleCode } from "../locale.ts";
+import { liveMinutes } from "../shell/live-post-card.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
@@ -445,6 +446,22 @@ export function LiveWatchPage(props: {
     current.state === "live"
       ? t("preparingVideo")
       : t("preparingRecording");
+  const replaying = () => {
+    const current = broadcast();
+    return state() === "ready" && current?.state === "ended" ? current : undefined;
+  };
+  /** "Replay · 42 minutes", or "Replay" while its length is not known. */
+  const replayLine = (current: PublicLiveBroadcastView) => {
+    const minutes = liveMinutes(current);
+    return minutes === undefined ? t("replay") : `${t("replay")} · ${new Intl.NumberFormat(locale, {
+      style: "unit", unit: "minute", unitDisplay: "long",
+    }).format(minutes)}`;
+  };
+  const availableUntil = (current: PublicLiveBroadcastView) => liveWatchStatusMessage(locale, "availableUntil", {
+    time: new Date(current.replayUntilMs).toLocaleString(locale === "ar" ? "ar" : [], {
+      day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+    }),
+  });
   const reconnectingMark = () => (
     <div
       role="status"
@@ -481,6 +498,13 @@ export function LiveWatchPage(props: {
             <Type as="h1" class="truncate text-white" variant="body-strong">
               {broadcast()?.title ?? "Live"}
             </Type>
+          </Show>
+          <Show when={replaying()}>
+            {(current) => (
+              <p class="truncate text-[13px] font-semibold leading-4 text-white/85" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+                {replayLine(current())}
+              </p>
+            )}
           </Show>
         </div>
         <Show when={state() !== "gone" && !reconnecting() && broadcast()?.state === "live"}>
@@ -645,6 +669,13 @@ export function LiveWatchPage(props: {
               </Button>
             </div>
           </section>
+        )}
+      </Show>
+      <Show when={replaying()}>
+        {(current) => (
+          <p class="px-4 py-3 text-sm leading-5 text-white/70" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+            {availableUntil(current())}
+          </p>
         )}
       </Show>
     </main>
