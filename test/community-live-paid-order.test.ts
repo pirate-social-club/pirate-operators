@@ -987,8 +987,10 @@ test("paid lease: partition stops intake, then the waiting request takes over",{
 
 // A client timeout does not cancel an accepted storage operation. Run
 // the same handoff with acceptance on each side of the lost response.
-for (const outcome of ["late acceptance","hidden acceptance","gateway lost response"] as const) {
-  test("paid SOC: unresolved handoff with "+outcome,async t=>{
+for (const extra of [0,0,0,10_000,10_000,10_000]) {
+  const outcome="late acceptance" as "late acceptance"|"hidden acceptance"|"gateway lost response";
+  test("paid SOC: unresolved handoff with "+outcome+", extra wait "+extra,async t=>{
+    let sentAt=0, abortedMs=0, checkedMs=0; const ages:number[]=[];
     const {m,wrap}=leaseMeter(), f=await start(t,undefined,wrap);
     await f.put("init.m4s");
     await f.put(segment(1));
@@ -1007,9 +1009,10 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
       const ordinal=++calls;
       if(ordinal===1) return Response.json({message:"explicit refusal"},{status:503});
       if(ordinal!==2){
-        if(!visible){overlaps++;return Response.json({message:"parallel SOC"},{status:409});}
+        if(!visible){overlaps++;ages.push(performance.now()-sentAt);return Response.json({message:"parallel SOC"},{status:409});}
         return commit();
       }
+      sentAt=performance.now();
       const row=(await snapshots(f)).at(-1)!;
       const lease=await leaseState(f);
       facts.push({ordinal,claim:m.claims-initialClaims,ageMs:Date.now()-startAt,
@@ -1027,7 +1030,7 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
       // Use the actual request's abort signal. The storage operation is
       // independent and can finish after all request work has settled.
       return new Promise<never>((_,reject)=>{
-        const cancel=()=>{aborted=true;reject(signal.reason);};
+        const cancel=()=>{aborted=true;abortedMs=performance.now()-sentAt;reject(signal.reason);};
         if(signal.aborted)cancel();
         else signal.addEventListener("abort",cancel,{once:true});
       });
@@ -1043,12 +1046,14 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
       assert.equal(outstanding.payloadSha256,expected);
       assert.equal(stored,outcome==="late acceptance"?0:1);
       assert.equal((await leaseState(f)).owner,null);
+      await pause(extra);
       const before=bee.control.exactReads;
       const retry=f.installed(), next=f.installed(), tail=f.installed();
       await f.put("live.m3u8",source,retry.writer);
       await f.put(segment(3),segment(3),next.writer);
       await f.put("live.m3u8",closing,tail.writer);
       await Promise.all([...retry.jobs,...next.jobs,...tail.jobs]);
+      checkedMs=performance.now()-sentAt;
       assert.ok(bee.control.exactReads>before,"successor did not check the outstanding slot");
       assert.ok(bee.ack.includes(digest(3)));
       assert.equal(overlaps,0);
@@ -1084,6 +1089,7 @@ for (const outcome of ["late acceptance","hidden acceptance","gateway lost respo
       assert.deepEqual(bee.ack,[sha(bytes("init.m4s")),digest(1),digest(2),digest(3)]);
       t.diagnostic(JSON.stringify({outcome,facts,aborted,overlaps,stored,calls,seal:sha(bee.feeds[2]!)}));
     } finally {
+      console.log("AGE "+JSON.stringify({extra,abortedMs,checkedMs,overlapAges:ages,overlaps,calls}));
       allow.release();
       await Promise.allSettled(storage);
       bee.control.hideChunks=false;
