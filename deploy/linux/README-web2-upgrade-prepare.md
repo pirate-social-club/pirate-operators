@@ -12,6 +12,20 @@ The preparation tool validates an existing installation, verifies an external in
 
 All inputs are supplied through private mode-`0600` JSON files inside mode-`0700` directories. No secrets or raw key material are accepted on the command line, printed to stdout or stderr, or written into diff reports or summaries. The external release approval trust anchor must be stored outside the candidate build paths and must be cryptographically independent from the host installation trust anchor.
 
+## A shipped release under its digest
+
+An upgrade that changes only the version needs no approval for this server and no second build. Replace `approval`, `primaryBuild` and `pairedBuild` with `release`:
+
+```json
+"release": {
+  "directory": "/private/folder/with/the/shipped/files",
+  "shipmentSha256": "<the release digest from the release page>",
+  "restartDeadlineAt": 1767225600000
+}
+```
+
+The digest is that of `shipment.json`, as for a setup, and covers every file. CI has built the release twice and compared both builds before it shipped. The derived release must equal the shipped one. `candidate` may then hold only the release folder, the image, the containers, the window, `signingAdmissionPaths`, `expectedTelegram` and `readback`. Every other change still needs an approval. The issuer takes `--shipment <digest>` in place of `--approval-key`, and the page configuration takes `shipmentSha256` in place of `expectedTrustPublicKeySha256`. The owner's page shows the version and that digest, to compare with the release page.
+
 ## Input Verification Order
 
 Before emitting any artifact, `prepareWeb2UpgradeCandidate` enforces the following checks in order.

@@ -1627,7 +1627,7 @@ The service issuer writes the registration input with the schema `pirate.managed
 }
 ```
 
-Because approval 4 activates a second configuration, `privatePracticeTargets` must pin this community’s Learning contract, from `launch-contracts-result.json`, under the community ID calculated in [Choose the community key and deploy the contracts](BARE-SERVER-GUIDE.md#step-2-community-key-and-contracts).
+A site with songs only has no Learning contract and leaves out `privatePracticeTargets`. On any other site, because approval 4 activates a second configuration, `privatePracticeTargets` must pin this community’s Learning contract, from `launch-contracts-result.json`, under the community ID calculated in [Choose the community key and deploy the contracts](BARE-SERVER-GUIDE.md#step-2-community-key-and-contracts).
 
 `CONFIG` can only be completed after `package` has run. It has exactly these fields.
 
@@ -1904,7 +1904,7 @@ If the connection drops, inspect first. The song may already be adopted. If the 
 
 Skip this if you type the machine login as in [step 9 of the guide](BARE-SERVER-GUIDE.md#initialize-and-seal). `harness/launch-managed-login.ts` reads the login from Infisical and hands it to one command, so that nobody types it. It has not been used live for a new installation.
 
-It works only if the installation ID begins with `pirate-`, has at most 40 characters after that and does not end in `-publish`. The setup program makes the ID from the hostname, so this fits only a hostname such as `pirate-example.org`. The publishing prefix must be the installation ID with `-publish` added.
+Use the installation ID made from the hostname, at most 47 characters, without a final `-publish`. The separate publishing prefix starts with `pirate-` and comes from the one recognition writer in the approved configuration.
 
 `LOGIN_PROJECT` is the operator’s Infisical project. Save `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` there, in `/services/<publishing prefix>/bootstrap`. `--login-project` is required, and it must differ from `--project`, the automation project, so that the login is not kept in the project that it opens. The same project twice is refused with `managed_login_project_reused`.
 
@@ -1913,7 +1913,7 @@ clean_env node harness/launch-managed-login.ts --installation "$SITE" health \
   --login-project "$LOGIN_PROJECT" "${MACHINE_ARGS[@]}"
 ```
 
-The word after the installation is `init`, `attach`, `health` or `seal`. `seal` also takes the values in `CUSTODY_PINS`. There is no route for `recover` or for the song actions. The two login variables must not be set in the shell. For another Infisical site or environment, add `--infisical-url` and `--infisical-environment`. They go to the launched command too.
+The word after the installation is `recover`, `init`, `attach`, `health` or `seal`. `seal` also takes the values in `CUSTODY_PINS`. There is no route for the song actions. The two login variables must not be set in the shell. For another Infisical site or environment, add `--infisical-url` and `--infisical-environment`. They go to the launched command too.
 
 ## Recovery notes
 

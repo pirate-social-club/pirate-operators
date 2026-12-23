@@ -43,6 +43,7 @@ async function makeMovingHeadFixture(options: {
   db.sqlite.exec("CREATE TABLE setup_schema(version INTEGER)");
   for (const name of [
     "0002_first_song.sql",
+    "0008_karaoke.sql",
     "0013_learning_authorization.sql",
     "0018_learning_authority.sql",
   ]) {

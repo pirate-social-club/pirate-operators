@@ -34,8 +34,10 @@ import {
 import {
   publicLyricManifest,
   publicSongs,
+  publishedSongs,
   type PublicReadPorts,
 } from "./community-public.ts";
+import { songChange } from "./song-changes.ts";
 
 /** The operator quote's segment limit; a longer sung line cannot be sold. */
 export const KARAOKE_MAX_SEGMENT_MS = 10000;
@@ -47,8 +49,9 @@ export async function publishedLyrics(
   config: CommunityConfig,
   reads: PublicReadPorts,
   postId: Hex,
+  songs: typeof publicSongs = publicSongs,
 ): Promise<LyricManifest> {
-  const records = await publicSongs(db, config, reads, postId);
+  const records = await songs(db, config, reads, postId);
   insist(records.length === 1, "public_song_not_found", 404);
   const lyrics = await publicLyricManifest(
     records[0]!.post,
@@ -345,14 +348,22 @@ export async function runSongAlignment(
   );
 }
 
-/** The timed Karaoke manifest of a published song once its alignment completed. */
+/** The timed Karaoke manifest of a published song once its alignment completed.
+ * A take that started before the song was withdrawn can still read it. */
 export async function publishedKaraoke(
   db: D1Database,
   config: CommunityConfig,
   reads: PublicReadPorts,
   postId: Hex,
+  started = false,
 ): Promise<KaraokeManifest> {
-  const lyrics = await publishedLyrics(db, config, reads, postId),
+  const lyrics = await publishedLyrics(
+      db,
+      config,
+      reads,
+      postId,
+      started ? publishedSongs : publicSongs,
+    ),
     row = await db
       .prepare(
         "SELECT state,result_json FROM song_alignments WHERE community_id=? AND post_id=? AND lyrics_revision=?",
@@ -381,6 +392,11 @@ export async function instrumentalResponse(
   postId: Hex,
   rangeHeader: string | null = null,
 ) {
+  insist(
+    !(await songChange(db, config.communityId, postId)).withdrawnAt,
+    "public_song_not_found",
+    404,
+  );
   const stem = await publishedStem(
     db,
     config.communityId,

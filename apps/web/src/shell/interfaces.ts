@@ -24,6 +24,11 @@ export interface ShellDanceSongSwitch {
   ): { readonly kind: "ready" | "error"; readonly message: string } | null;
   set(postId: string, enabled: boolean): void;
 }
+/** Rejects with a message to show. Resolves once the change is saved. */
+export interface ShellSongOperator {
+  retitle(postId: string, title: string): Promise<void>;
+  withdraw(postId: string): Promise<void>;
+}
 export interface ShellCommunityMembership {
   /** Only an accepted observational Join readback may set this. */
   readonly joined: boolean;
@@ -54,6 +59,8 @@ export interface ShellIntegrations {
   danceNavigation?: ShellDanceNavigation;
   /** Controller-only switch for POST /api/dance/songs/:postId/switch. */
   danceSongSwitch?: ShellDanceSongSwitch;
+  /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
+  songOperator?: ShellSongOperator;
   publicFeed?: (context: ShellFeatureContext) => JSX.Element;
   publicPosting?: "unresolved" | "unavailable" | "allowed";
   publicComposer?: (context: ShellFeatureContext) => JSX.Element;

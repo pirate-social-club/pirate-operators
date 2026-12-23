@@ -5,6 +5,7 @@ import {
   type RewardMoss,
   type RewardWalletOutcome,
 } from "../live/reward-wallet.ts";
+import { holdWallet } from "./wallet-lock.ts";
 
 export interface SendLock {
   exclusive<T>(key: string, work: () => Promise<T>): Promise<T>;
@@ -58,7 +59,7 @@ export async function sendHostedReward(
     (await import("@megaeth-labs/wallet-sdk")).mega,
   signal?: AbortSignal,
 ): Promise<RewardWalletOutcome> {
-  return lock.exclusive(rewardWalletIdentity(view), async () => {
+  return lock.exclusive(rewardWalletIdentity(view), () => holdWallet("shared", async () => {
     const moss = await connectRewardWallet(view.address, load);
     if (signal?.aborted) throw Error("Send was closed before opening.");
     if (!moss.send)
@@ -80,5 +81,5 @@ export async function sendHostedReward(
           : parsed.outcome,
       ...(parsed.hash ? { hash: parsed.hash } : {}),
     };
-  });
+  }));
 }

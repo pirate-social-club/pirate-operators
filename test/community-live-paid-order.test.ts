@@ -223,8 +223,8 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
   assert.equal(setup.status,201);
   binding.setupId=(await setup.json() as {setup:{id:string}}).setup.id;
   const paidAdmission=await checkedPurchase(receipt,binding,Date.now);
-  const go=()=>communityLiveApi(new Request(context.origin+"/api/live/setup/"+binding.setupId+"/go-live",{
-    method:"POST",headers:{...headers,"x-live-capture":capture},
+  const go=(epoch=capture)=>communityLiveApi(new Request(context.origin+"/api/live/setup/"+binding.setupId+"/go-live",{
+    method:"POST",headers:{...headers,"x-live-capture":epoch},
   }),env,context,reply,authority(worker()),Date.now,receipt);
   const created=await go();
   assert.ok(created);
@@ -312,7 +312,7 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
     const cold=createSwarmLiveTransport(db,media,config,{recoverOnStart:false,releaseRecoveredLease:true});
     try { await cold.recover(); } finally { cold.close(); }
   }
-  return {recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
+  return {go,recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
 }
 const errorCode = (code:string) => (error:unknown) => (error as {code?:string})?.code===code;
 const uri = (content:string) => origin+"/bzz/"+sha(bytes(content))+"/";
@@ -486,6 +486,40 @@ async function crossing(t:TestContext) {
   return f;
 }
 
+for (const failure of ["capture error","upload before the page closed","page closed"] as const) {
+  test("paid failed start: storage starts again after "+failure,async t=>{
+    const f=await start(t);
+    if(failure!=="capture error") {
+      await f.put("init.m4s");
+      await f.drain();
+    }
+    if(failure==="page closed") {
+      // Still preparing. The page is gone and no recovery has run yet.
+      await assert.rejects(f.go(crypto.randomUUID()),errorCode("live_capture_changed"));
+      await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) "+
+        "WHERE community_id=? AND broadcast_id=?").bind(Date.now()-41_000,...f.scope).run();
+    } else assert.equal((await f.route("/end","{}",f.worker(),f.capture)).broadcast?.state,"ended");
+    const captures=[crypto.randomUUID(),crypto.randomUUID()];
+    const results=await Promise.allSettled(captures.map(id=>f.go(id)));
+    const won=results.filter(r=>r.status==="fulfilled");
+    assert.equal(won.length,1,"exactly one new start may use the storage");
+    const response=won[0]!.value!;
+    assert.equal(response.status,201);
+    const {broadcast}=await response.json() as {broadcast:LiveBroadcastView};
+    assert.notEqual(broadcast.id,f.view.id);
+    const rows=(await f.db.prepare("SELECT broadcast_id AS id,admission_state AS state,"+
+      "json_type(broadcast_json,'$.paidAdmission') AS paid FROM live_broadcasts ORDER BY created_at_ms,broadcast_id")
+      .all<{id:string;state:string;paid:string|null}>()).results;
+    assert.equal(rows.length,2);
+    assert.deepEqual({...rows.find(row=>row.id===f.view.id)},{id:f.view.id,state:"unpublished",paid:null});
+    assert.deepEqual({...rows.find(row=>row.id===broadcast.id)},{id:broadcast.id,state:"preparing",paid:"object"});
+    // The first page can no longer add to the storage.
+    const posts=f.bee.started.length;
+    await assert.rejects(f.put(segment(1)),errorCode("live_purchase_required"));
+    assert.equal(f.bee.started.length,posts);
+  });
+}
+
 test("paid interruption: one Resume revision wins, old capture fenced, joined tail is immutable",async t=>{
   const f=await crossing(t);
   const prior=(await snapshots(f))[0]!;
@@ -518,6 +552,32 @@ test("paid interruption: one Resume revision wins, old capture fenced, joined ta
   assert.deepEqual(media.map(r=>r.path),["init.m4s",segment(1),segment(2),segment(3),"init-r"+revision+".m4s",segment(4)]);
   await checkVersion(f,media.at(-1)!,"next-segment");
 });
+
+for (const left of ["playlist without its feed write","segment still uploading","segment out of attempts"] as const) {
+  test("paid interruption: Resume finishes a "+left+" from the page that went away",async t=>{
+    // Still recording: a closed playlist has no more segments to add, so it cannot resume.
+    const {f,commits,source}=await lostHandoff(t,manifest(2));
+    commits();
+    await f.db.prepare("UPDATE live_swarm_publication_events SET error='swarm_paid_soc_unsent' "+
+      "WHERE community_id=? AND broadcast_id=? AND status='uploading' AND kind='playlist'").bind(...f.scope).run();
+    if(left!=="playlist without its feed write") {
+      await f.drain();
+      await f.put(segment(3));
+      await f.drain();
+      await f.db.prepare("UPDATE live_swarm_publication_events SET status=?,attempts=3,reference=NULL "+
+        "WHERE community_id=? AND broadcast_id=? AND path=?")
+        .bind(left==="segment still uploading"?"uploading":"failed",...f.scope,segment(3)).run();
+    }
+    const {revision}=await f.interrupt(11_000);
+    const epoch=crypto.randomUUID();
+    await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+    const {current}=await f.state();
+    assert.equal(current.hostCapture.id,epoch);
+    assert.equal(current.hostCapture.continuation?.offset,left==="playlist without its feed write"?2:3);
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(source)]);
+    assert.ok((await f.journal()).every(row=>row.status==="confirmed"));
+  });
+}
 
 test("paid grace expiry: cold recovery appends both sides of a lagging snapshot once",async t=>{
   const f=await crossing(t);
@@ -1823,6 +1883,69 @@ test("paid grace expiry: a newer playlist whose feed write may have landed still
   assert.equal(f.bee.wire.length,2);
 });
 
+test("paid grace expiry: a segment that never arrived ends the replay there instead of losing it",async t=>{
+  const f=await crossing(t);
+  // Segment 3 reached Bee while segment 2 was still uploading.
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,undefined,"the confirmed recording was not recovered");
+  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(1,true))]);
+  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
+});
+
+for (const saved of ["never sent","sent and dropped","sent with a lost reply"] as const) {
+  test("paid grace expiry: a feed write "+saved+" is settled, then the replay closes",async t=>{
+    // The host vanished while recording, so recovery has to write the closing playlist.
+    const {f,forward,commits,source}=await lostHandoff(t,manifest(2));
+    commits();
+    if(saved==="never sent") await f.db.prepare("UPDATE live_swarm_publication_events SET error='swarm_paid_soc_unsent' "+
+      "WHERE community_id=? AND broadcast_id=? AND status='uploading' AND kind='playlist'").bind(...f.scope).run();
+    if(saved==="sent with a lost reply") {
+      // The resend commits on Bee. Only its reply is lost.
+      f.bee.control.soc=async(_signal,commit)=>{await commit();throw new TypeError("fixture lost reply");};
+      await forward();
+      await f.recoverScheduled();
+      commits();
+      assert.equal(f.bee.feeds.length,2);
+      assert.equal((await snapshots(f)).at(-1)!.status,"uploading");
+    }
+    await f.interrupt(41_000);
+    await f.worker().recover();
+    assert.equal((await f.state()).admission,"ended");
+    if(saved==="sent and dropped") {
+      assert.equal((await f.state()).current.replayPending,true);
+      assert.equal(f.bee.wire.length,2,"sent again before the first request had its quiet period");
+      await forward();
+      await f.worker().recover();
+    }
+    assert.equal((await f.state()).current.replayPending,undefined,"the replay never closed");
+    const closed=render(manifest(2,true));
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(source),closed]);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(closed));
+    assert.deepEqual((await snapshots(f)).map(row=>[row.status,row.feedIndex]),
+      [["confirmed",index(0)],["confirmed",index(1)],["confirmed",index(2)]]);
+    const writes=f.bee.wire.length;
+    await f.worker().recover();
+    assert.equal(f.bee.wire.length,writes);
+  });
+}
+
+test("paid replay deadline: a feed write that never settled is closed with its lost replay",async t=>{
+  const {f,forward}=await lostHandoff(t);
+  await f.interrupt(41_000);
+  await f.worker().recover();
+  assert.equal((await f.state()).current.replayPending,true);
+  await forward(73*3_600_000);
+  await f.worker().recover();
+  const current=(await f.state()).current as LiveBroadcastView & {replayLostAtMs?:number};
+  assert.equal(current.replayPending,undefined);
+  assert.ok(current.replayLostAtMs);
+  assert.deepEqual((await snapshots(f)).map(row=>row.status),["confirmed","skipped"]);
+  await upgradeCheck(t,f);
+});
+
 type ClosingIntent = {index:string;hash:string;reference?:string;sentAtMs?:number;resends?:number;nextAtMs?:number;stoppedAtMs?:number};
 // The process stops after the closing intent commits. With "before upload"
 // nothing reached Bee; with "after upload" Bee has the bytes, the reply is lost.
@@ -2164,6 +2287,10 @@ for (const stuck of ["a newer skipped playlist holds a feed slot","every read fa
       ({f,forward}=await lostHandoff(t));
       await f.interrupt(41_000);
       await f.worker().recover();
+      // Older releases skipped this row when the grace period ended. This one keeps it to settle the write.
+      assert.equal((await snapshots(f)).at(-1)!.status,"uploading");
+      await f.db.prepare("UPDATE live_swarm_publication_events SET status='skipped',error='live_grace_expired' "+
+        "WHERE community_id=? AND broadcast_id=? AND status='uploading' AND kind='playlist'").bind(...f.scope).run();
       const newest=(await snapshots(f)).at(-1)!;
       assert.deepEqual([newest.status,newest.feedIndex],["skipped",index(1)]);
     } else {

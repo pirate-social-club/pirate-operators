@@ -23,6 +23,8 @@ The archive does not hold `operator-signing-helper-cli.ts`. The operator of a si
 
 `managed-install-cli.ts --action prebundle` runs from the archive without a network. It produces the same Worker file as the source that the archive was packed from.
 
+For the attended setup rehearsal, [run the publishing handoff](launch-break.md) from the same operator folder. It also needs the system SSH client and the administrator’s previously verified host key.
+
 ## Pack the archive
 
 Do this once per release, in the clean checkout that built it. Install the root packages there, because the packer itself uses them, and compile the contracts with `forge build`. `OUTPUT` must not exist, and its parent must be a private folder outside the checkout.

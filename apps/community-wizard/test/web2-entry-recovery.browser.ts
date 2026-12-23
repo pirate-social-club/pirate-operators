@@ -193,7 +193,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await page.route("**/api/web2/state", abortHandler);
       await page.goto(f.origin + "/?setup=linux-web2");
       await expect(heading("Lost connection to your server")).toBeVisible();
-      await expect(page.getByText("Reconnect, then reload this page.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Run your ssh command again, then reload this page.", { exact: true })).toBeVisible();
       await expect(reloadButton).toBeVisible();
       await checkMobileAndDesktopLayout(page, "linux-web2-connection-lost");
 
@@ -205,7 +205,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await page.route("**/api/linux/state", abortHandler);
       await page.goto(f.origin + "/");
       await expect(heading("Lost connection to your server")).toBeVisible();
-      await expect(page.getByText("Reconnect, then reload this page.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Run your ssh command again, then reload this page.", { exact: true })).toBeVisible();
       await expect(reloadButton).toBeVisible();
       await expect(page.getByRole("navigation", { name: "Hosting setup" })).toHaveCount(0);
       expect(legacyStateGets).toBe(0);

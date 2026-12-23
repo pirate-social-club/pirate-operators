@@ -49,6 +49,7 @@ import {
   privateDirectory,
   privateFile,
   syncDirectory,
+  writePrivateFileOnce,
   type OperationLease,
 } from "./backend-state.ts";
 import {
@@ -215,16 +216,8 @@ export async function retainWeb2Record(
   const path = join(directory, name + ".json"),
     bytes = Buffer.from(JSON.stringify(value) + "\n");
   insist(bytes.length <= 16 * 1024 ** 2, "web2_control_record_too_large", 409);
-  let file;
   try {
-    file = await open(
-      path,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_EXCL |
-        constants.O_NOFOLLOW,
-      0o600,
-    );
+    await writePrivateFileOnce(path, bytes);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const existing = await privateFile(path, 16 * 1024 ** 2);
@@ -239,15 +232,7 @@ export async function retainWeb2Record(
       await existing.close();
     }
     await syncDirectory(directory);
-    return;
   }
-  try {
-    await file.writeFile(bytes);
-    await file.sync();
-  } finally {
-    await file.close();
-  }
-  await syncDirectory(directory);
 }
 export async function optionalWeb2Record<T>(path: string): Promise<T | null> {
   try {

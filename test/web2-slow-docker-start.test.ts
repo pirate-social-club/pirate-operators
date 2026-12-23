@@ -7,19 +7,24 @@
  * - a Docker that refuses is waited for or asked again;
  * - a service stop has to wait for a slow answer;
  * - one slow check uses up the time the application has to start;
- * - the journal does not say what is being waited for. */
+ * - the journal does not say what is being waited for;
+ * - a command that was stopped is reported as lost because its record is slow;
+ * - the wait for the index or for the capabilities ends because of a slow check. */
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { createServer as createHttpsServer } from "node:https";
 import { createServer } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
 import { createLocalController, type InstalledTarget } from "../deploy/linux/local-target-controller.ts";
-import { waitForCommunityIngress, type PublicIngress } from "../deploy/linux/public-ingress.ts";
+import { waitForCommunityIngress, waitForPrivatePracticeCapabilities, waitForPublishingCapabilities,
+  type PublicIngress } from "../deploy/linux/public-ingress.ts";
+import { sharedLeaf } from "./fixtures/shared-ingress.ts";
 
 async function fixture(t: TestContext, info: { delayMs?: number; exitCode?: number }) {
   const root = await mkdtemp(join(await realpath(tmpdir()), "slow-docker-"));
@@ -159,4 +164,79 @@ test("one slow check does not use up the application's own start time", { timeou
     return attempts;
   };
   assert((await wait(2000)) >= 2, "the application must still be asked after a slow check");
+});
+
+test("a command stopped at its limit is recorded as gone although saving its evidence is slow", { timeout: 40_000 }, async (t) => {
+  const f = await fixture(t, { delayMs: 60_000 });
+  const originalOpen = fs.promises.open;
+  fs.promises.open = (async (...args: Parameters<typeof originalOpen>) => {
+    const file = await originalOpen(...args);
+    if (String(args[0]).endsWith("target-000001.stdout")) {
+      const sync = file.sync.bind(file);
+      // Longer than the ten seconds after which a process that ignores the stop is killed.
+      file.sync = async () => { await new Promise((resolve) => setTimeout(resolve, 11_000)); await sync(); };
+    }
+    return file;
+  }) as typeof originalOpen;
+  syncBuiltinESMExports();
+  t.after(() => { fs.promises.open = originalOpen; syncBuiltinESMExports(); });
+  const controller = await createLocalController(f.target, f.lease, { ...f.limits, answerSeconds: 1 });
+  try {
+    await assert.rejects(controller.inspectHost(never()), /backend_command_failed_or_custody_uncertain/);
+    const facts = await f.exitRecord();
+    assert.deepEqual([facts.timedOut, facts.custodyUncertain, facts.descendants], [true, false, []]);
+  } finally { await controller.dispose(); }
+});
+
+/** A local HTTPS application that answers each request with the next reply. */
+async function application(t: TestContext, reply: (path: string, count: number) => { status: number; body: unknown } | "reset") {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "slow-app-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const leaf = await sharedLeaf(root, "DNS:localhost", "localhost");
+  let count = 0;
+  const server = createHttpsServer({ key: await readFile(leaf.tlsKeyFile), cert: await readFile(leaf.tlsCertFile) }, (req, res) => {
+    const next = reply(req.url!, ++count);
+    if (next === "reset") { res.socket!.destroy(); return; }
+    res.writeHead(next.status, { "content-type": "application/json" }).end(JSON.stringify(next.body));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const { port } = server.address() as { port: number };
+  await mkdir(join(root, "pki/authorities/local"), { recursive: true });
+  await writeFile(join(root, "pki/authorities/local/root.crt"), await readFile(leaf.tlsCertFile));
+  return { requests: () => count, ingress: { upstream: `https://127.0.0.1:${port}`, upstreamServerName: "localhost",
+    upstreamCaFile: leaf.tlsCertFile, origin: `https://localhost:${port}`, httpsPort: port, dataDirectory: root,
+    tls: { kind: "local-fixture-ca" } } as PublicIngress };
+}
+
+test("a slow check after the index wait was interrupted does not end the start", { timeout: 30_000 }, async (t) => {
+  const communityId = "0x" + "55".repeat(32);
+  const app = await application(t, (_path, count) => count === 1
+    ? { status: 503, body: { error: "public_index_catching_up" } }
+    : count === 2 ? "reset" : { status: 200, body: { communityId } });
+  let checks = 0;
+  const seen = await waitForCommunityIngress(app.ingress, communityId, async () => {
+    if (++checks === 3) await new Promise((resolve) => setTimeout(resolve, 2_500));
+  }, undefined, { waitBudget: { startupWaitMs: 1_500, catchUpWaitMs: 4_000, slowCheckMs: 100 } });
+  assert.equal(seen.outcome, "ready");
+  assert.equal(app.requests(), 3);
+});
+
+for (const [name, wait] of [
+  ["publishing", (ingress: PublicIngress, check: () => Promise<void>) =>
+    waitForPublishingCapabilities(ingress, check, 1_000, undefined, undefined, 100)],
+  ["private practice", (ingress: PublicIngress, check: () => Promise<void>) =>
+    waitForPrivatePracticeCapabilities(ingress, check, { study: false, karaoke: false, dance: false }, 1_000, undefined, 100)],
+] as const) test(`one slow check does not use up the time for the ${name} capabilities`, { timeout: 30_000 }, async (t) => {
+  const app = await application(t, (path) => ({ status: 200, body: path === "/health"
+    ? { schema: "pirate.community-application/1" } : { schema: "pirate.community-capabilities/1", upload: true, publication: true } }));
+  let checks = 0;
+  await wait(app.ingress, async () => { if (++checks === 1) await new Promise((resolve) => setTimeout(resolve, 2_000)); });
+  assert(app.requests() >= 1);
+  // Without a slow check the limit still ends the wait.
+  const never = await application(t, () => ({ status: 200, body: { schema: "pirate.community-capabilities/1", upload: false, publication: false } }));
+  const began = performance.now();
+  await assert.rejects(wait(never.ingress, async () => {}), /capabilities_inactive/);
+  assert(performance.now() - began < 5_000);
 });

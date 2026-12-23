@@ -109,7 +109,7 @@ export const ActivateApprove: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByRole("heading", { name: "Turn on Study, Karaoke, and Dance" })).toBeVisible();
-    await expect(canvas.getByText("Lets this server save Study, Karaoke and Dance results.")).toBeVisible();
+    await expect(canvas.getByText("Lets this server save Study, Karaoke and Dance results. Your wallet becomes the Dance judge.")).toBeVisible();
   },
 };
 export const Activating: Story = {

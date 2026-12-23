@@ -1,0 +1,113 @@
+import { createSignal, Show } from "solid-js";
+import {
+  Button,
+  Modal,
+  ModalContent,
+  ModalDescription,
+  ModalFooter,
+  ModalHeader,
+  ModalTitle,
+  TextField,
+  TextFieldInput,
+  TextFieldLabel,
+  Type,
+} from "../design-system.ts";
+import type { ShellSongOperator } from "./interfaces.ts";
+
+export type SongOperatorAction = "title" | "withdraw";
+
+/** Mounted for one action on one song. The server decides who may do it. */
+export function SongOperatorDialog(props: {
+  action: SongOperatorAction;
+  postId: string;
+  title: string;
+  operator: ShellSongOperator;
+  onClose: () => void;
+  onWithdrawn: () => void;
+}) {
+  const { action, postId, title: original } = props;
+  const [title, setTitle] = createSignal(original);
+  const [pending, setPending] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const unchanged = () =>
+    action === "title" && (!title().trim() || title().trim() === original);
+
+  async function save() {
+    if (pending() || unchanged()) return;
+    setPending(true);
+    setError("");
+    try {
+      if (action === "title") await props.operator.retitle(postId, title().trim());
+      else await props.operator.withdraw(postId);
+    } catch (failure) {
+      setError(
+        failure instanceof Error && failure.name !== "TypeError"
+          ? failure.message
+          : "That didn’t work. Try again.",
+      );
+      setPending(false);
+      return;
+    }
+    props.onClose();
+    if (action === "withdraw") props.onWithdrawn();
+  }
+
+  return (
+    <Modal
+      open
+      onOpenChange={(open) => {
+        if (!open && !pending()) props.onClose();
+      }}
+    >
+      <ModalContent closeButtonDisabled={pending()}>
+        <form
+          class="contents"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void save();
+          }}
+        >
+          <ModalHeader>
+            <ModalTitle>
+              {action === "title" ? "Edit title" : "Withdraw song"}
+            </ModalTitle>
+            <ModalDescription>
+              {action === "title"
+                ? "The publication receipt keeps the original title."
+                : `“${original}” leaves this site. Open drawings finish and prizes can still be claimed.`}
+            </ModalDescription>
+          </ModalHeader>
+          <Show when={action === "title"}>
+            <TextField value={title()} onChange={setTitle}>
+              <TextFieldLabel>Title</TextFieldLabel>
+              <TextFieldInput maxlength={200} />
+            </TextField>
+          </Show>
+          <Show when={error()}>
+            <Type role="alert" class="text-destructive-text">
+              {error()}
+            </Type>
+          </Show>
+          <ModalFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={pending()}
+              onClick={() => props.onClose()}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant={action === "title" ? "default" : "destructive"}
+              loading={pending()}
+              disabled={pending() || unchanged()}
+            >
+              {action === "title" ? "Save" : "Withdraw"}
+            </Button>
+          </ModalFooter>
+        </form>
+      </ModalContent>
+    </Modal>
+  );
+}

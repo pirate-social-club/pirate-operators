@@ -109,7 +109,7 @@ sponsorship or wallet authority by itself.
   `/api/feed` and `/api/public/authors`) and `GET` or `HEAD` song resources
   (`/api/public/posts/<postId>/audio` and `/api/public/posts/<postId>/proof`)
   send `Access-Control-Allow-Origin: *`. Routes `/api/session`, `/api/capabilities`,
-  `/api/profile/*` and unsafe methods send no CORS header. Guest Study retains
+  `/api/profile/*`, `/api/notifications` and unsafe methods send no CORS header. Guest Study retains
   its separate exact-origin bearer policy.
 - No credential is kept in browser storage: no session value, token or wallet
   secret goes into localStorage, sessionStorage, IndexedDB or the Cache API.

@@ -103,9 +103,15 @@ async function main() {
     }
   }
 
+  // A file without a hint counts as an average one. At zero seconds every new
+  // file would land on the same shard.
+  const known = Object.values(hints.seconds);
+  const average = known.reduce((sum, seconds) => sum + seconds, 0) / (known.length || 1);
+  const cost = (/** @type {string} */ file) => hints.seconds[file] ?? average;
+
   const ordered = [...inventory].sort(
     (a, b) =>
-      (hints.seconds[b] ?? 0) - (hints.seconds[a] ?? 0) ||
+      cost(b) - cost(a) ||
       (a < b ? -1 : a > b ? 1 : 0),
   );
   const shards = Array.from({ length: total }, () => ({
@@ -124,7 +130,7 @@ async function main() {
       }
     }
     shards[best].files.push(file);
-    shards[best].load += hints.seconds[file] ?? 0;
+    shards[best].load += cost(file);
   }
 
   const assigned = shards.flatMap((shard) => shard.files);

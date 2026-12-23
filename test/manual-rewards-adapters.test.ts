@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { encodeEventTopics, encodeAbiParameters, erc20Abi } from "viem";
 import { rewardChain } from "../packages/rewards/chain.ts";
 import { RewardTreasury } from "../packages/rewards/treasury.ts";
+import { RewardClaims } from "../packages/rewards/claims.ts";
 import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import { boundSubject, queryFor } from "../packages/rewards/very-proof.ts";
 import { encrypt, decrypt } from "../packages/rewards/very-transport.ts";
@@ -75,6 +76,55 @@ test("reward proof binds the program, fresh challenge and current credential exp
     /proof_binding_mismatch/,
   );
   assert.equal(verifies, 2);
+});
+
+test("a cancelled or rejected scan frees a new code at once, but a silent provider keeps the open one", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const [singer] = f.principals;
+    await f.settle("offer_0001", "1");
+    let sessions = 0,
+      answer: () => Response = () => Response.json({ status: "pending" });
+    const claims = new RewardClaims(
+      f.store,
+      rewardVeryProvider(async (input) =>
+        String(input).endsWith("/sessions")
+          ? Response.json({ sessionId: `session_${++sessions}` })
+          : answer(),
+      ),
+      f.now,
+    );
+    let intent = await claims.intent(singer);
+    assert.equal((await claims.readIntent(singer, intent.intent_id)).state, "pending");
+
+    answer = () => new Response("down", { status: 502 });
+    await assert.rejects(claims.readIntent(singer, intent.intent_id), {
+      code: "reward_verification_unavailable",
+      status: 503,
+    });
+    assert.equal((await claims.intent(singer)).intent_id, intent.intent_id);
+
+    for (const ended of [
+      { status: "cancelled" },
+      { status: "failed" },
+      // Finished, but not readable as a proof for this request.
+      { status: "completed", response: encrypt("{}", Buffer.alloc(32, 1)) },
+    ]) {
+      answer = () => Response.json(ended);
+      const view = await claims.readIntent(singer, intent.intent_id);
+      assert.equal(view.state, "expired");
+      assert.equal(view.launch_url, null);
+      const next = await claims.intent(singer);
+      assert.notEqual(next.intent_id, intent.intent_id);
+      assert.equal(next.state, "pending");
+      intent = next;
+    }
+    assert.equal(sessions, 4);
+    const [credit] = await f.store.credits(singer.accountId);
+    assert.equal(credit.claim_state, "unclaimed");
+  } finally {
+    await f.dispose();
+  }
 });
 
 test("RPC reconciliation uses the exact token event despite a relayer sender, and rejects ambiguity, failure and reorg", async () => {
@@ -288,13 +338,40 @@ test("an audit across a payment that also approves lists only its transfer, and 
     const cleared = await treasury.audit();
     assert.equal(cleared.complete, true);
     assert.deepEqual(cleared.unmatched, []);
+
+    // A stranger's empty transfers, more than one audit may hold, and one to the
+    // wallet itself are no outflow. Two equal transfers are two separate costs.
+    const transfer = receipt.logs.find((log: Log) => log.logIndex === "0x4e");
+    const extra = (index: number, change: object) => ({
+      ...transfer, logIndex: `0x${index.toString(16)}`, ...change,
+    });
+    const zero = `0x${"00".repeat(32)}`;
+    const noise = Array.from({ length: 51 }, (_, i) =>
+      extra(200 + i, { data: zero, transactionHash: rewardHash(5000 + i) }));
+    logs = [
+      ...receipt.logs,
+      extra(100, {}),
+      extra(101, { data: zero }),
+      extra(102, { topics: [transfer.topics[0], transfer.topics[1], transfer.topics[1]] }),
+      ...noise,
+    ];
+    const outgoing = await chain.outgoing(f.store.profile, String(block), String(block));
+    assert.deepEqual(outgoing.map((e) => e.logIndex), [78, 100]);
+    for (const event of outgoing)
+      await f.store.statement(
+        "INSERT INTO reward_outgoing(program_id,transaction_hash,log_index,receipt_json) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+        f.store.program, event.transactionHash, event.logIndex, JSON.stringify(event),
+      ).run();
+    assert.deepEqual((await treasury.unmatched()).map((row) => row.log_index), [100]);
+    await treasury.cost("cost_0002", hash, 100);
+    assert.deepEqual(await treasury.unmatched(), []);
     assert.equal(
       (
         await f.store
           .statement("SELECT cost_atomic FROM reward_inventory")
           .first<{ cost_atomic: string }>()
       )?.cost_atomic,
-      "500",
+      "1000",
     );
 
     // An approval alone moves nothing, so it is neither a payment nor a deposit.

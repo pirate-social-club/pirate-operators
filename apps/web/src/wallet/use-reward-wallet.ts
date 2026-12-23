@@ -110,6 +110,16 @@ function isExpiredCodeError(error: unknown): boolean {
   );
 }
 
+/** The address holds a scan that another wallet started. */
+function isUnknownIntentError(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === "object" &&
+    "code" in error &&
+    error.code === "reward_intent_not_found"
+  );
+}
+
 export function useRewardWalletController(props: LiveRewardWalletProps) {
   // Deliberate snapshot: later changes latch loss through the effect below.
   const capturedSession = untrack(() => props.csrf);
@@ -571,6 +581,12 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
             ) {
               closePopup(handoffWindow);
               await handleTerminalClaimUnavailable(serial);
+              return;
+            }
+            if (currentVerification(serial) && isUnknownIntentError(error)) {
+              // Left in the address, it would fail every later claim too.
+              clearClaimVerificationUi();
+              setLocalizedNotice("palmLinkIncomplete");
               return;
             }
             throw error;

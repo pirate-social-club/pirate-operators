@@ -1,0 +1,295 @@
+"""What the switch does to the server."""
+import errno
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import time
+import urllib.request
+
+from base import (
+    DOCKER, KEPT_SOCKETS, LOCK, RUNTIME, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, plain_path, require,
+    require_space, same, say, sha256, sync_dir, write,
+)
+from machine import Machine
+
+PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
+# In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
+AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
+
+
+def spare_ports():
+    with socket.socket() as one, socket.socket() as two:
+        for s in (one, two):
+            s.bind(("127.0.0.1", 0))
+        return [one.getsockname()[1], two.getsockname()[1]]
+
+
+def port_free(port):
+    for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            with socket.socket(family) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s.bind((address, port))
+        except OSError as error:
+            # A machine without IPv6 has no IPv6 listener. Any other doubt counts.
+            if not (family == socket.AF_INET6 and error.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL)):
+                return False
+    return True
+
+
+def site_ok(origin):
+    """The community itself must answer, not only its public listener."""
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(origin + "/health", timeout=15) as reply:
+                body = json.loads(reply.read(65536)) if reply.status == 200 else None
+            if (isinstance(body, dict) and body.get("schema") == "pirate.community-application/1"
+                    and body.get("infrastructure") == "provisioned" and body.get("signIn") == "available"):
+                return True
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        time.sleep(3)
+    return False
+
+
+class Host(Machine):
+    def check_space(self):
+        """What the release's own check wants, and a little more. That check comes
+        after the stop, so a refusal there costs an outage."""
+        f = self.facts
+        try:
+            size = int(self.as_service(["size", f["databaseDirectory"]]))
+            needs = [(f["maintenanceDirectory"], 2 * size), (f["databaseDirectory"], size),
+                     *((p, 0) for p in (f["stateRoot"], f["bindingDirectory"], self.done["place"]["root"], *self.docker_folders()))]
+        except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
+                       next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
+        require_space(needs, SPACE_MARGIN)
+
+    def stage(self):
+        return self.done.get("stage", "ready")
+
+    def save_stage(self, stage):
+        """Going back uses up the owner's approval, in the same write. The page
+        takes an approval in its folder for done, so each attempt has its own."""
+        if stage == "rolled_back":
+            self.drop("candidate")
+        self.save("stage", stage)
+
+    def drop(self, first):
+        """Forget this step and all after it. The caller saves."""
+        for name in AFTER_COPY[AFTER_COPY.index(first):]:
+            self.done.pop(name, None)
+        self.done["attempt"] = self.attempt() + 1
+
+    def attempt(self):
+        return self.done.get("attempt", 1)
+
+    def owner_approved(self):
+        return "owner" in self.done
+
+    def page_tool(self, action, page, pin, **options):
+        """The service account can write the files that the page tool reads, and
+        they choose the approval and the plan. So compare them before and after
+        with what root sent. Those digests are in steps.json."""
+        first = self.done["first"]
+        def check():
+            for path, expected in ((page, pin), (first["config"], first["configSha256"])):
+                self.get(path, expected, "approval_input_changed")
+        check()
+        done = self.release_tool(PAGE, "--action", action, "--config", page, **options)
+        check()
+        return done
+
+    def installed_facts(self, service):
+        """The service account reads its own files for this. Root checks the form of
+        each value that it uses later."""
+        f = self.helper("facts", current=service)
+        def number(value, low, high):
+            return type(value) is int and low <= value <= high
+        def container(row):
+            return (all(isinstance(row[k], str) and re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]*", row[k]) for k in ("key", "network"))
+                    and row["network"] != "host" and re.fullmatch("[1-9][0-9]*:[1-9][0-9]*", row["user"])
+                    and row["argv"] and all(isinstance(a, str) and "\0" not in a for a in row["argv"])
+                    and all(p["ip"] == "127.0.0.1" and number(p["host"], 1, 65535) and number(p["container"], 1, 65535) for p in row["ports"]))
+        try:
+            good = (f["installationId"] == self.id
+                    and all(plain_path(f[k]) for k in ("service", "priorRoot", "bindingDirectory", "resourceDirectory", "stateRoot",
+                                                       "databaseDirectory", "maintenanceDirectory", "socketDirectory", "controlDirectory"))
+                    and number(f["generation"], 1, 2 ** 31) and f["nextGeneration"] == f["generation"] + 1
+                    and number(f["priorExpiresAt"], 1, 2 ** 53) and number(f["priorAdmissionExpiresAt"], 1, 2 ** 53)
+                    and len(f["ports"]) == 2 and all(number(p, 1, 65535) for p in f["ports"])
+                    and re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", f["origin"]) and f["containers"] and all(map(container, f["containers"])))
+        except (KeyError, TypeError):
+            good = False
+        require(good, "installed_facts_unexpected")
+        return f
+
+    def verify_owner(self):
+        """The page tool rebuilds the message, asks the chain about the signature
+        again, and checks the last moment to begin."""
+        # For example, the owner has connected a bot since the approval.
+        require(same(self.installed_facts(self.facts["service"]), self.facts), "installed_site_changed",
+                next="The site was not stopped. A repeat prepares the upgrade again and asks the owner again.")
+        self.operation_file()
+        row = self.done["owner"]
+        record = json.loads(self.page_tool("verify", row["page"], row["pageSha256"]).stdout)["commitment"]
+        require(canonical_digest(record) == row["commitmentSha256"], "owner_approval_changed")
+
+    def systemctl(self, *args):
+        self.run(["/usr/bin/systemctl", *args])
+
+    def show(self, unit, name):
+        return self.run(["/usr/bin/systemctl", "show", "--value", "--property=" + name, unit]).stdout.decode().strip()
+
+    def active(self, unit):
+        return self.show(unit, "ActiveState") in ("active", "activating", "reloading", "deactivating")
+
+    def enabled(self, unit):
+        """Whether a boot could start the unit. An unknown answer counts as yes."""
+        answer = self.run(["/usr/bin/systemctl", "is-enabled", unit], check=False).stdout.decode().strip()
+        if os.path.lexists(WANTS / unit) or answer not in ("disabled", "masked"):
+            return True
+        # A drop-in of another unit can ask for this one without a link. The web
+        # unit asks for the agent, and is checked by itself.
+        pulled = {name for kind in ("WantedBy", "RequiredBy", "UpheldBy", "BoundBy", "TriggeredBy") for name in self.show(unit, kind).split()}
+        return bool(pulled - {f"pirate-web2-{self.id}.service"})
+
+    def reload_needed(self, unit):
+        return self.show(unit, "NeedDaemonReload") != "no" or self.show(unit, "FragmentPath") != str(SYSTEM / unit)
+
+    def sync_enablement(self):
+        sync_dir(WANTS)
+
+    def read_unit(self, unit):
+        path = SYSTEM / unit
+        require(path.is_file() and not path.is_symlink(), "installed_unit_missing", unit=unit)
+        return path.read_text()
+
+    def write_unit(self, unit, data):
+        write(SYSTEM / unit, data, 0o644)
+
+    def terminate(self, unit):
+        """`systemctl stop`, so that Restart=on-failure cannot bring the unit back
+        after an exit with an error. By default that would also signal Caddy at
+        once and kill after 90 seconds, but the service may need 200. A setting
+        in /run changes both for this stop only."""
+        if not self.active(unit):
+            return
+        rule = self.stop_rule(unit)
+        try:
+            rule.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            write(rule, "[Service]\nKillMode=mixed\nTimeoutStopSec=300\n", 0o644)
+            self.systemctl("daemon-reload")
+            self.systemctl("stop", unit)
+            # The units restart after 5 seconds. Watch for longer than that.
+            for _ in range(8):
+                require(self.show(unit, "ActiveState") in ("inactive", "failed"), "unit_did_not_stay_stopped", 5, unit=unit)
+                time.sleep(1)
+        finally:
+            self.drop_stop_rule(unit)
+
+    def stop_rule(self, unit):
+        return RUNTIME / (unit + ".d") / "90-pirate-upgrade-stop.conf"
+
+    def drop_stop_rule(self, unit):
+        """Also called at the start of a run, because a kill can leave the file."""
+        rule = self.stop_rule(unit)
+        if os.path.lexists(rule):
+            rule.unlink()
+            try:
+                rule.parent.rmdir()
+            except OSError as error:
+                if error.errno != errno.ENOTEMPTY:
+                    raise
+            self.systemctl("daemon-reload")
+
+    def leftovers(self):
+        """What a service that stopped cleanly has removed or no longer answers on.
+        Never removed here."""
+        removed, kept = ([Path(self.facts["socketDirectory"]) / f"community-{name}.sock" for name in names] for names in (SOCKETS, KEPT_SOCKETS))
+        found = self.present(Path(self.facts["controlDirectory"]) / LOCK, *removed) + self.present(*kept, how="in_use")
+        return [p.name for p in found] + [
+            f"port-{port}" for port in (80, 443, *self.facts["ports"]) if not port_free(port)]
+
+    def agent_leftovers(self):
+        return [p.name for p in self.present(Path(self.done["agent"]["controlDirectory"]) / LOCK)]
+
+    def check_docker(self):
+        """The signed policy accepts one exact Docker program. Neither the old nor
+        the new release starts with another one."""
+        installed, signed = sha256(DOCKER), self.facts["dockerSha256"]
+        require(self.facts["docker"] == DOCKER and installed == signed, "docker_client_differs", installed=installed, signed=signed,
+                next="Install the Docker packages with the signed digest again. A change of the Docker client needs its own signed "
+                     "maintenance operation and is never part of a release upgrade.")
+
+    def approval_expired(self):
+        return time.time() * 1000 >= self.done["candidate"]["restartDeadlineAt"]
+
+    def operation_file(self):
+        row = self.done["operation"]
+        self.get(row["file"], row["sha256"], "operation_file_changed")
+        return row["file"]
+
+    def tool(self, action, *flags):
+        # If this process is killed while the tool still works, a repeat must wait
+        # and not take that for a failure. So only this program shares the locks.
+        say(step=action)
+        operation = self.done["operation"]
+        done = self.release_tool("web2-upgrade-cli.ts", "--config", operation["file"], "--action", action,
+                                 "--operation-sha256", operation["sha256"], *flags, docker_group=True, check=False, log=action, share_locks=True)
+        return done.returncode == 0
+
+    def status(self):
+        # With the digest, the tool checks the same bytes that it then uses
+        # (web2-upgrade-cli.ts). It does not ask for one by itself.
+        done = self.release_tool("web2-upgrade-cli.ts", "--config", self.operation_file(), "--action", "status",
+                                 "--operation-sha256", self.done["operation"]["sha256"], docker_group=True, check=False)
+        if done.returncode:
+            raise Stop("upgrade_state_unreadable", 5)
+        return json.loads(done.stdout)
+
+    def verify_agent(self):
+        row = json.loads(self.release_tool("web2-host-agent-cli.ts", "--action", "verify-unit", "--config",
+                                           self.done["agent"]["config"]).stdout)
+        require(row["enabled"] is True, "agent_unit_not_enabled")
+
+    # The unit that repeats this command at boot.
+    def boot_unit(self):
+        return f"community-upgrade-{self.id}.service"
+
+    def site_answers(self):
+        return site_ok(self.facts["origin"])
+
+    def arm(self):
+        """Only what the owner has signed goes on, so it never opens a page. Exit 1
+        and 4 mean that the old site runs."""
+        unit = self.boot_unit()
+        write(SYSTEM / unit, "\n".join([
+            "[Unit]", f"Description=Finish the interrupted community upgrade ({self.id})",
+            "Wants=network-online.target", "After=network-online.target docker.service",
+            "StartLimitIntervalSec=2h", "StartLimitBurst=6", "",
+            "[Service]", "Type=simple", f"ExecStart={shlex.join([*self.command, '--continue'])}",
+            "Restart=on-failure", "RestartSec=60", "RestartPreventExitStatus=1", "SuccessExitStatus=4", "",
+            "[Install]", "WantedBy=multi-user.target", ""]), 0o644)
+        self.systemctl("daemon-reload")
+        self.systemctl("enable", unit)
+        self.sync_enablement()
+
+    def disarm(self):
+        """Never stops the unit, because this process can be that unit."""
+        unit = self.boot_unit()
+        if os.path.lexists(SYSTEM / unit) or os.path.lexists(WANTS / unit):
+            self.run(["/usr/bin/systemctl", "disable", unit], check=False)
+            for path in (WANTS / unit, SYSTEM / unit):
+                path.unlink(missing_ok=True)
+            self.sync_enablement()
+            sync_dir(SYSTEM)
+            self.systemctl("daemon-reload")

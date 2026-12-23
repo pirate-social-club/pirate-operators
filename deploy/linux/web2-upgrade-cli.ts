@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createPublicClient, http, type Hex } from "viem";
@@ -79,7 +80,19 @@ export type Web2UpgradeOperationAction =
   | "rollback"
   | "status"
   | "restore-backup"
-  | "abort-restore-pre-swap";
+  | "abort-restore-pre-swap"
+  | "release-control";
+
+/** Who holds the control lock, dead or alive. Its record is always complete. */
+async function controlOwner(directory: string): Promise<string | null> {
+  try {
+    const text = await readFile(join(directory, "active-web2-service.json"), "utf8");
+    return (JSON.parse(text) as { ownerKind?: string }).ownerKind ?? "unknown";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
 
 const configurationBytes = memoryIpfsCache({
   entries: 64,
@@ -128,13 +141,15 @@ export async function runWeb2UpgradeOperation(
   | Web2RestoreOutcome
   | Web2AbortPreSwapRestoreOutcome
   | { rolledBack: true; installationId: string; restoredGeneration: number }
+  | { controlReleased: boolean }
 > {
   assert(
     action === "upgrade" ||
       action === "rollback" ||
       action === "status" ||
       action === "restore-backup" ||
-      action === "abort-restore-pre-swap",
+      action === "abort-restore-pre-swap" ||
+      action === "release-control",
     "web2_upgrade_cli_action_invalid",
   );
   const operation = await readPrivateBytes(configurationFile, 16 * 1024 ** 2);
@@ -209,6 +224,10 @@ export async function runWeb2UpgradeOperation(
       (cfg.successorPolicy && web2TelegramPolicyIsWizardManaged(verifyRecord(cfg.successorPolicy, cfg.trust).telegram))) {
     assert(expectedOperationSha256, "web2_upgrade_operation_pin_required");
   }
+  // The service takes over only a lock of its own kind, so one that a killed
+  // upgrade left would keep it down. A service's own lock is not ours to touch.
+  if (action === "release-control" && await controlOwner(cfg.controlDirectory) !== "web2-upgrade-cli")
+    return { controlReleased: false };
   const control = await acquireWeb2ServiceControl(
     cfg.controlDirectory,
     cfg.installationId,
@@ -250,6 +269,9 @@ export async function runWeb2UpgradeOperation(
         policies,
       });
     }
+
+    // Taking the lock over has proven that its owner is gone. `finally` releases it.
+    if (action === "release-control") return { controlReleased: true };
 
     const openTelegram = () => openUpgradeTelegram({
       usePrior: action === "rollback" || action === "restore-backup",
@@ -362,11 +384,13 @@ export async function runWeb2UpgradeOperation(
             }
           : {}),
         ...(cfg.readback ? { readback: cfg.readback } : {}),
+        ...(openDanceRenderer ? { openDanceRenderer } : {}),
+        openTelegram: async () => { telegram ??= await openTelegram(); },
       },
       signal,
     );
     if (recovered.recovered) return recovered.outcome;
-    telegram = await openTelegram();
+    telegram ??= await openTelegram();
 
     assert(
       typeof cfg.keyAuthenticationFile === "string" &&
@@ -563,8 +587,9 @@ if (
         actionArg === "rollback" ||
         actionArg === "status" ||
         actionArg === "restore-backup" ||
-        actionArg === "abort-restore-pre-swap"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor]",
+        actionArg === "abort-restore-pre-swap" ||
+        actionArg === "release-control"),
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor]",
   );
   const cancellation = new AbortController();
   const abort = () =>

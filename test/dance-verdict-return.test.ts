@@ -25,6 +25,7 @@ import {
   type PublicClient,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import {
   ensureCommunityIdentity,
@@ -70,6 +71,7 @@ import {
   createPrivatePracticeDance,
   type PrivateMediaJob,
 } from "../services/community-private-dance.ts";
+import { communityNotificationsApi } from "../services/community-notifications.ts";
 import { publicSongViews } from "../services/community-public.ts";
 import type { DancePrivatePolicyV2 } from "../services/dance-private-catalogue.ts";
 import { preparePrivateDanceState } from "../services/dance-private-practice-state.ts";
@@ -1228,6 +1230,7 @@ async function setupFixture(
     nowMs: () => clockMs,
     getDance: () => dance,
     apiCall,
+    context,
     recordAndSubmit,
   };
 }
@@ -1285,6 +1288,18 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
     user: f.operator,
   });
   assert.equal(playRes.status, 200);
+
+  // Notifications: nothing while a dance waits, then each dancer's own verdict.
+  const notices = async (user: typeof f.dancerA | null) => {
+    const response = await communityNotificationsApi(
+      new Request(`${f.context.origin}/api/notifications`, {
+        headers: user ? { cookie: user.cookieHeader } : {},
+      }),
+      { db: f.db, context: f.context, rewards: null, dance: true, now: f.nowMs },
+    );
+    return ((await response.json()) as CommunityNotifications).items;
+  };
+  assert.deepEqual(await notices(f.dancerA), []);
 
   // Operator commits Pass; verify blind receipt + idempotent retry + conflict guards.
   const passARes = await f.apiCall(`/api/dance/reviews/${takeA.capture.captureId}/verdict`, {
@@ -1525,6 +1540,25 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
 
   // 5. FULL RUNTIME RESTART -> Signed-out public wallet-linked readback + private result durability
   f.restartRuntime();
+
+  for (const [dancer, take, verdict] of [
+    [f.dancerA, takeA, "pass"],
+    [f.dancerD, takeD, "not_passed"],
+  ] as const) {
+    const review = (await (
+      await f.apiCall(`/api/dance/reviews/${take.capture.captureId}`, { user: dancer })
+    ).json()) as DanceReview<PrivateCaptureV2>;
+    assert.deepEqual(await notices(dancer), [
+      {
+        kind: "dance_reviewed",
+        id: take.capture.captureId,
+        at: Number(review.canonical!.committedAtSeconds) * 1000,
+        verdict,
+      },
+    ]);
+  }
+  assert.deepEqual(await notices(f.operator), []);
+  await assert.rejects(notices(null), { code: "session_required" });
 
   const publicRes = await f.apiCall("/api/public/dance/verdicts", { user: null });
   assert.equal(publicRes.status, 200);

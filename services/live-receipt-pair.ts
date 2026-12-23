@@ -1,4 +1,4 @@
-import { validate, type Observation, type Order } from "./community-live-receipt.ts";
+import { OtherPurchase, validate, type Observation, type Order } from "./community-live-receipt.ts";
 import { readLiveChain, type ReadRpc } from "./live-chain-read.ts";
 
 function agree(ok: unknown): asserts ok {
@@ -43,8 +43,18 @@ export async function readLiveReceiptPair(
 ): Promise<Observation | null> {
   agree(left !== right);
   const q = { ...order };
-  const [a, b] = await Promise.all([read(left, q, pinnedTx), read(right, q, pinnedTx)]);
-  if (a === null || b === null) {
+  const views = await Promise.allSettled([read(left, q, pinnedTx), read(right, q, pinnedTx)]);
+  const [a, b] = views.map((view) => {
+    if (view.status === "fulfilled") return view.value;
+    if (!(view.reason instanceof OtherPurchase)) throw view.reason;
+    return view.reason;
+  });
+  if (a instanceof OtherPurchase || b instanceof OtherPurchase) {
+    // One provider alone cannot say that an order was never paid.
+    agree(pinnedTx === null && a instanceof OtherPurchase && b instanceof OtherPurchase && a.evidence === b.evidence);
+    throw a;
+  }
+  if (!a || !b) {
     agree(pinnedTx === null && a === null && b === null);
     return null;
   }

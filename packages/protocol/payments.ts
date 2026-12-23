@@ -111,6 +111,10 @@ export interface AttemptStart {
   attemptId: Hex;
   startedAt: number;
 }
+/** The operator's word that this take cannot end before the cutoff. */
+export interface AttemptPastCutoff extends AttemptStart {
+  cutoffAt: number;
+}
 
 export interface ManifestWord {
   text: string;
