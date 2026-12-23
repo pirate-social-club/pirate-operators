@@ -166,7 +166,7 @@ For a rehearsal, never use the IPNS key, key label or storage token of a live na
 
 #### Build and check the archive
 
-Build it from a clean checkout of the release commit. That needs Git, Node 24 and the locked dependencies, installed as in the [builder document](../BARE-SERVER-BUILDER.md#build-the-release). `ARCHIVE_DIR` is a new folder and `RECEIPT` a new file, both absolute paths outside the checkout. The archive is `car/site.car` in that folder.
+The release builder normally makes the archive. If they did not, build it from a clean checkout of the release commit. That needs Git, Node 24 and the locked dependencies, installed as in the [builder document](../BARE-SERVER-BUILDER.md#build-the-release). `ARCHIVE_DIR` is a new folder and `RECEIPT` a new file, both absolute paths outside the checkout. The archive is `car/site.car` in that folder.
 
 ```sh
 cd "$CHECKOUT/apps/web" &&
@@ -177,7 +177,7 @@ cd "$CHECKOUT/apps/web" &&
   jq '{sourceCommit, rootCid, carSha256}' "$RECEIPT"
 ```
 
-The archive depends only on the release commit, the hostname and the community ID, which is calculated from `communityKey`. All three are known before the release is built, so the release builder makes it and you need no checkout. You receive `site.car` and `receipt.json` outside the shipment folder, because a seventh file there is refused.
+The archive depends only on the release commit, the hostname and the community ID, which is calculated from `communityKey`. All three are known before the release is built. You receive `site.car` and `receipt.json` outside the shipment folder, because a seventh file there is refused.
 
 Compare them before you sign. `SOURCE_HEAD` is the `sourceHead` of the release, and `SITE_HOSTNAME` and `COMMUNITY_ID` are the values you already use. `ROOT_CID` and `CAR_SHA256` are the values that the release builder sent by another route.
 
