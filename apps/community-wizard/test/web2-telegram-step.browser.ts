@@ -236,6 +236,7 @@ test.describe("Telegram step", () => {
       f.telegram.getMeUnavailable = true;
       await w.save(bot.token);
       await w.expectStillConnecting("Couldn’t reach Telegram.");
+      await expect(page.getByLabel("Bot token")).toHaveValue(bot.token);
       expect((await f.state()).telegram?.state).toBe("disconnected");
       f.telegram.getMeUnavailable = false;
 
@@ -250,7 +251,8 @@ test.describe("Telegram step", () => {
           }),
         { times: 1 },
       );
-      await w.save(bot.token);
+      // The token is still in its field.
+      await button("Try again").click();
       await w.expectStillConnecting("The service refused this address.");
       await expect(page.locator('[data-error-code="origin_not_admitted"]')).toBeVisible();
       await w.checkLayout("telegram-step-refused", (name) => info.outputPath(name));

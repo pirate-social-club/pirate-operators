@@ -317,7 +317,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await initiateWindow("Approve");
     await expect(heading("Setup stopped")).toBeVisible();
     await shot("stopped");
-    await expect(stopped).toHaveAttribute("data-reason", "The managed service has not confirmed this exact grant admission. Reconcile the retained attachment before retrying.");
+    await expect(stopped).toHaveAttribute("data-reason", "The publishing service hasn’t confirmed your approval yet. Try again in a minute.");
     expect((await f.state()).publishing?.authorization.ownerWallet.toLowerCase()).toBe(f.prepareInput.controller.toLowerCase());
     const acceptedBefore=JSON.parse(await readFile(f.signingJournal,"utf8")).accepted;
     expect(acceptedBefore).not.toBeNull();

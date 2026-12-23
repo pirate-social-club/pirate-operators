@@ -49,6 +49,18 @@ const RETURNING_HTML =
 const PAIRING_REQUIRED_HTML =
   '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Already connected in another browser? Continue there. Only one browser can be connected at a time, and a private window counts as another one.</p><p>Your community keeps running.</p>' + RETURNING_HTML +
   '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code.</p><p><a href="/">Open pairing page</a></p></main>';
+const PAIRING_FORM_HTML =
+  '<form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>';
+const refusedCodeHtml = (title: string, rest: string) =>
+  `<!doctype html><meta name="viewport" content="width=device-width"><title>${title}</title><main role="alert"><h1>${title}</h1>${rest}</main>`;
+const OPEN_PAIRING_PAGE = '<p><a href="/">Open pairing page</a></p>';
+const REFUSED_CODE_HTML = {
+  wrong: refusedCodeHtml("That code didn’t work", "<p>Copy it again.</p>" + PAIRING_FORM_HTML),
+  locked: refusedCodeHtml("Too many tries",
+    "<p>A new code is in your private setup file in 30 minutes. If you started setup in a terminal, type <code>pair</code> there.</p>" + OPEN_PAIRING_PAGE),
+  expired: refusedCodeHtml("Code expired",
+    "<p>The latest code is in your private setup file. If you started setup in a terminal, type <code>pair</code> there.</p>" + OPEN_PAIRING_PAGE),
+};
 /** A link can carry the code after #. The code leaves the address first, so a
  * reload never sends a used or wrong one again. */
 const PAIRING_LINK_SCRIPT =
@@ -90,6 +102,7 @@ function writeOperatorDenied(
   res: ServerResponse,
   origin: string,
   hostChecked: boolean,
+  refused: keyof typeof REFUSED_CODE_HTML | null = null,
 ) {
   if (res.headersSent) {
     res.destroy();
@@ -102,7 +115,7 @@ function writeOperatorDenied(
         "Cache-Control": "no-store",
         "Referrer-Policy": "same-origin",
       })
-      .end(PAIRING_REQUIRED_HTML);
+      .end(refused ? REFUSED_CODE_HTML[refused] : PAIRING_REQUIRED_HTML);
     return;
   }
   res
@@ -139,7 +152,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     await input.assertHeld();
   }
   await runtime.listen(input.innerPort);
-  const proxy=createServer((req,res)=>{let hostChecked=false;void(async()=>{
+  const proxy=createServer((req,res)=>{let hostChecked=false,wrongCode=false;void(async()=>{
     await input.assertHeld();
     assert(!sessionState.isClosed() && (req.socket.remoteAddress==="127.0.0.1" || req.socket.remoteAddress==="::ffff:127.0.0.1"));
     assert(req.headers.host==="127.0.0.1:"+input.frontPort && (!req.headers.origin || req.headers.origin===origin));
@@ -154,7 +167,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     res.setHeader("Cache-Control","no-store");res.setHeader("Referrer-Policy","same-origin");
     if(sessionState.canServePairingForm() && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
       res.setHeader("Content-Type","text/html; charset=utf-8");
-      res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title>'+RETURNING_HTML+'<form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>'+PAIRING_LINK_SCRIPT);return;
+      res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title>'+RETURNING_HTML+PAIRING_FORM_HTML+PAIRING_LINK_SCRIPT);return;
     }
     if(req.method==="POST" && req.url==="/pair"){
       assert(req.headers.origin===origin);
@@ -162,7 +175,9 @@ export async function startPairedOperator(value:PairedOperatorInputs){
       let text="";for await(const b of req){text+=b;if(text.length>512)throw new Error("pairing_body_limit");}
       const encoded=new URLSearchParams(text).get("code")??"";text="";
       await input.assertHeld();
+      wrongCode=true;
       const {nonceKey}=sessionState.verifyPairingCandidate(generation,encoded);
+      wrongCode=false;
       await createJSON(input.pairingNonceDirectory,nonceKey,{installationId:input.installationId,pairedAt:clock.now()});
       await input.assertHeld();
       const completed=sessionState.completePairing(generation);
@@ -191,7 +206,11 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     forward.setTimeout(web2RequestTimeoutMs(req.method??"",req.url??""),()=>forward.destroy(new Error("operator_forward_timeout")));
     forward.on("error",()=>res.destroy());
     req.on("error",()=>forward.destroy());req.pipe(forward);
-  })().catch(()=>{writeOperatorDenied(req,res,origin,hostChecked);});});
+  })().catch(()=>{
+    // A code can also have expired, or been the last allowed one, just now.
+    const refused=sessionState.pairingRefusal() ?? (wrongCode && sessionState.canServePairingForm() ? "wrong" : null);
+    writeOperatorDenied(req,res,origin,hostChecked,refused);
+  });});
   activeProxy=proxy;await new Promise<void>((resolve,reject)=>{proxy.once("error",reject);proxy.listen(input.frontPort,"127.0.0.1",resolve);});
   sessionState.activateInitialPairing();
   let closeWork:Promise<void>|undefined,closeRequested=false,proxyClosed=false,runtimeClosed=false,beforeClosed=false;

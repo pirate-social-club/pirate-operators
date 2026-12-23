@@ -11,6 +11,8 @@ export function RegisterApprovalPage(props: {
   error?: ApprovalPageProps["error"];
   busy?: boolean;
   onApprove?: () => void;
+  /** Back to the name and the steps after it. Absent like onUseAnother. */
+  onBack?: () => void;
   /** Absent once the wallet can no longer be changed. */
   onUseAnother?: () => void;
 }) {
@@ -20,6 +22,7 @@ export function RegisterApprovalPage(props: {
         count={`1 of ${props.total}`}
         error={props.error && APPROVAL_ERRORS[props.error]}
         line={APPROVALS.register.effect}
+        onBack={props.busy ? undefined : props.onBack}
         title={APPROVALS.register.title}
       />
       <ApprovalSummary rows={props.rows} />
