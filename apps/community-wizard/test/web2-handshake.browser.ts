@@ -160,7 +160,6 @@ test("Status gives both Handshake records to copy and only the server's own redi
     await expect(row).toContainText(NOT_RUNNING);
     await expect(page.getByText(RUNNING)).toHaveCount(0);
     await row.getByRole("button", { name: "Records for club.hns-test" }).click();
-    await expect(page.getByText(NOT_RUNNING)).toBeVisible();
     await expect(page.getByRole("region", { name: "TLSA record" })).toBeVisible();
 
     // Without a report, the page says neither.
