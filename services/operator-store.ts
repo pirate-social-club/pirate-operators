@@ -87,12 +87,18 @@ export class Store {
   delete(key: string) {
     this.sql.exec("DELETE FROM records WHERE key = ?", key);
   }
+  /** Every row under a prefix, as a key range: Durable Object SQLite refuses a
+   * LIKE pattern over 50 bytes, and a prefix with a lesson id is longer. */
   entries(prefix: string) {
-    return this.sql
-      .exec<{ key: string; value: string }>(
-        "SELECT key, value FROM records WHERE key LIKE ? ORDER BY key",
-        `${prefix}%`,
-      )
+    type Row = { key: string; value: string };
+    const rows = prefix
+      ? this.sql.exec<Row>(
+          "SELECT key, value FROM records WHERE key>=? AND key<? ORDER BY key",
+          prefix,
+          prefix + "\uffff",
+        )
+      : this.sql.exec<Row>("SELECT key, value FROM records ORDER BY key");
+    return rows
       .toArray()
       .map((r) => ({ key: r.key, value: JSON.parse(r.value) as unknown }));
   }
