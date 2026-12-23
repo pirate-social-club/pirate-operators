@@ -27,8 +27,11 @@ export interface Web2UpgradeApprovalView {
   changes: UpgradeRow[];
   unchanged: string[];
   during: string[];
-  reviewer: { releaseId: string; keySha256: string };
-  /** The release approver's signed deadline, exactly as signed. */
+  /** Who approved the release for this server, or the shipped release whose digest
+   * the owner compares with the release page. Exactly one of the two. */
+  reviewer?: { releaseId: string; keySha256: string };
+  release?: { version: string; digest: string };
+  /** The last moment to begin. A release approver's deadline is as signed. */
   approveBeforeMs: number;
   details: UpgradeRow[];
   signing: {

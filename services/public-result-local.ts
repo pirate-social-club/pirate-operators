@@ -1,6 +1,7 @@
 import { canonical } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicResultStore } from "./public-result-store.ts";
+import { songChangeKey } from "./song-changes.ts";
 
 /** Everything the community's own database says about which songs are public.
  * A first publication writes no song row: a proof adds it later. So the songs
@@ -11,9 +12,10 @@ export async function localSongs(db: D1Database, communityId: string) {
     [{ results: rows }, { results: published }] = await Promise.all([
       session
         .prepare(
-          `SELECT post_id,revision,quarantined,manifest_sha256,transaction_hash,block_hash,
-        json_extract(manifest_json,'$.schema') AS schema
-       FROM public_post_revisions WHERE community_id=? ORDER BY post_id,revision`,
+          `SELECT p.post_id,p.revision,p.quarantined,p.manifest_sha256,p.transaction_hash,p.block_hash,
+        json_extract(p.manifest_json,'$.schema') AS schema,k.value AS change
+       FROM public_post_revisions p LEFT JOIN karaoke_state k ON k.key=${songChangeKey("p.community_id", "p.post_id")}
+       WHERE p.community_id=? ORDER BY p.post_id,p.revision`,
         )
         .bind(communityId)
         .all(),

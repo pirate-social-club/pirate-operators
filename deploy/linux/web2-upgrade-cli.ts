@@ -362,11 +362,13 @@ export async function runWeb2UpgradeOperation(
             }
           : {}),
         ...(cfg.readback ? { readback: cfg.readback } : {}),
+        ...(openDanceRenderer ? { openDanceRenderer } : {}),
+        openTelegram: async () => { telegram ??= await openTelegram(); },
       },
       signal,
     );
     if (recovered.recovered) return recovered.outcome;
-    telegram = await openTelegram();
+    telegram ??= await openTelegram();
 
     assert(
       typeof cfg.keyAuthenticationFile === "string" &&

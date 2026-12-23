@@ -187,6 +187,7 @@ const messages: Record<string, string> = {
     "Posting is unavailable right now. Your song is saved. Try again.",
   release_processing_unavailable:
     "Posting is unavailable right now. Your song is saved. Try again.",
+  public_song_not_found: "This song is no longer here.",
   owner_publication_only: "Only the community owner can release songs here.",
   owner_authorization_outside_window:
     "Posting is paused. Your song is saved.",

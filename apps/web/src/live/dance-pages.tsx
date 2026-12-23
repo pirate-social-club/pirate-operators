@@ -3,7 +3,8 @@ import type { AnyDanceReview } from "../dance/capture.ts";
 import { DanceProductionMount } from "../dance/production.tsx";
 import type { DanceSessionProducer } from "../dance/source/production-account.ts";
 import type { DanceRoute } from "../shell/routing.ts";
-import { Button, Type } from "../design-system.ts";
+import { DancePage, DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
+import { ErrorState } from "../ui/error-state.tsx";
 import type { CommunityDanceCapability } from "./api.ts";
 
 /** The default App reaches this real composition. There is no producer override.
@@ -46,17 +47,23 @@ export function DancePageMount(props: {
     };
   });
   return <Show when={props.route.kind !== "none"}>
-    <div class="live-study-overlay" data-dance-normal-entry>
+    <div class="live-study-overlay overflow-y-auto" data-dance-normal-entry>
       <Show when={snapshot()} fallback={
-        <main class="mx-auto flex max-w-2xl flex-col gap-4 px-5 py-8">
-          <Type as="h1" variant="h2">Dance</Type>
-          <p role={props.loading ? "status" : "alert"} aria-busy={props.loading ? "true" : "false"}>
-            {props.loading ? "Loading dances…" : props.route.kind === "invalid"
-              ? "This isn’t here."
-              : "Not available here."}
-          </p>
-          <Button variant="secondary" onClick={props.onBack}>Back to song</Button>
-        </main>
+        <Show
+          when={props.loading}
+          fallback={
+            <DancePage title="Dance" backLabel="Back to song" onBack={props.onBack}>
+              <ErrorState
+                page
+                error
+                tone="calm"
+                title={props.route.kind === "invalid" ? "This isn’t here." : "Not available here."}
+              />
+            </DancePage>
+          }
+        >
+          <DancePageLoading kind={danceLoadingKind(props.route)} onBack={props.onBack} />
+        </Show>
       } keyed>{owner => {
         let alive = true;
         onCleanup(() => { alive = false; });

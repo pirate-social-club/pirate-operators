@@ -32,6 +32,8 @@ export interface PublishedMediaSong {
   publication?: SongPublication;
   /** Catalog derivative-use permission; false blocks derivative video posts. */
   allowsDerivatives?: boolean;
+  /** The operator withdrew the song from this site. */
+  withdrawn?: true;
 }
 export interface CanonicalVideoSongFacts extends PublishedMediaSong {
   version: "pirate.community-video-song-facts/1";

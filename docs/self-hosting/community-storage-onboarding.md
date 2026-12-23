@@ -1,5 +1,7 @@
 # Community onboarding and media storage
 
+> This page describes the target. To install the current release, follow the [bare server guide](../BARE-SERVER-GUIDE.md), which asks for more.
+
 The November 28 owner decision applies to new Linux communities. Each community controls and pays for its public media storage. Filebase is the initial provider. Another provider such as Pinata can use the same publication boundary once it has a qualified adapter. The initial wizard offers one storage integration.
 
 ## What the operator does in the Web2 pilot

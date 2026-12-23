@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { encodeEventTopics, encodeAbiParameters, erc20Abi } from "viem";
 import { rewardChain } from "../packages/rewards/chain.ts";
 import { RewardTreasury } from "../packages/rewards/treasury.ts";
+import { RewardClaims } from "../packages/rewards/claims.ts";
 import { rewardVeryProvider } from "../packages/rewards/very-provider.ts";
 import { boundSubject, queryFor } from "../packages/rewards/very-proof.ts";
 import { encrypt, decrypt } from "../packages/rewards/very-transport.ts";
@@ -75,6 +76,55 @@ test("reward proof binds the program, fresh challenge and current credential exp
     /proof_binding_mismatch/,
   );
   assert.equal(verifies, 2);
+});
+
+test("a cancelled or rejected scan frees a new code at once, but a silent provider keeps the open one", async () => {
+  const f = await manualRewardsFixture();
+  try {
+    const [singer] = f.principals;
+    await f.settle("offer_0001", "1");
+    let sessions = 0,
+      answer: () => Response = () => Response.json({ status: "pending" });
+    const claims = new RewardClaims(
+      f.store,
+      rewardVeryProvider(async (input) =>
+        String(input).endsWith("/sessions")
+          ? Response.json({ sessionId: `session_${++sessions}` })
+          : answer(),
+      ),
+      f.now,
+    );
+    let intent = await claims.intent(singer);
+    assert.equal((await claims.readIntent(singer, intent.intent_id)).state, "pending");
+
+    answer = () => new Response("down", { status: 502 });
+    await assert.rejects(claims.readIntent(singer, intent.intent_id), {
+      code: "reward_verification_unavailable",
+      status: 503,
+    });
+    assert.equal((await claims.intent(singer)).intent_id, intent.intent_id);
+
+    for (const ended of [
+      { status: "cancelled" },
+      { status: "failed" },
+      // Finished, but not readable as a proof for this request.
+      { status: "completed", response: encrypt("{}", Buffer.alloc(32, 1)) },
+    ]) {
+      answer = () => Response.json(ended);
+      const view = await claims.readIntent(singer, intent.intent_id);
+      assert.equal(view.state, "expired");
+      assert.equal(view.launch_url, null);
+      const next = await claims.intent(singer);
+      assert.notEqual(next.intent_id, intent.intent_id);
+      assert.equal(next.state, "pending");
+      intent = next;
+    }
+    assert.equal(sessions, 4);
+    const [credit] = await f.store.credits(singer.accountId);
+    assert.equal(credit.claim_state, "unclaimed");
+  } finally {
+    await f.dispose();
+  }
 });
 
 test("RPC reconciliation uses the exact token event despite a relayer sender, and rejects ambiguity, failure and reorg", async () => {
