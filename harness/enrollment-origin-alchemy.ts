@@ -16,8 +16,12 @@ import { verifyStockPackage, type StockPackage } from "./enrollment-origin-packa
 import type { OriginPorts, WorkerState } from "./enrollment-origin.ts";
 
 export const registrarBinding = "HOSTED_REGISTRAR_PRIVATE_KEY";
+export const untilBinding = "HOSTED_REGISTRAR_UNTIL";
+/** The Worker itself stops using the key after this, also when nobody can reach it. */
+const OPEN_SECONDS = 15 * 60;
 const plain = ["DB", "HOSTED_COMMUNITY_CONFIGURATION_JSON", "HOSTED_COMMUNITY_CONFIGURATION_SHA256",
   "HOSTED_COMMUNITY_PROFILE"];
+const names = (armed: boolean) => armed ? [...plain, registrarBinding, untilBinding].sort() : plain;
 const ids = ["HostedDatabase", "HostedService"];
 const persisted = (value: unknown) => JSON.parse(JSON.stringify(value));
 
@@ -71,7 +75,7 @@ export async function checkStoredService(directory: string, target: OriginPorts[
     service.logicalId === ids[1] && service.resourceType === "Cloudflare.Worker" &&
     attr.accountId === target.accountId && attr.workerId === target.workerId && attr.workerName === target.prefix &&
     attr.url === pkg.configuration.policy.serviceOrigin && attr.versionId === observed.versionId &&
-    same(Object.keys(env).sort(), observed.armed ? [...plain, registrarBinding] : plain) &&
+    same(Object.keys(env).sort(), names(observed.armed)) &&
     env.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" && env.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
     env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) && object(env.DB).databaseId === target.databaseId &&
     same(output, { profile: "hosted-enrollment", database: target.databaseId, origin: attr.url,
@@ -95,6 +99,7 @@ async function environment(change: Change) {
       requireDedicatedManagedSigner(material as `0x${string}`, pkg.configuration.rpcUrl).address.toLowerCase() ===
         pkg.configuration.policy.registrar, "enrollment_registrar_mismatch");
     env[registrarBinding] = material;
+    env[untilBinding] = String(Math.floor(Date.now() / 1000) + OPEN_SECONDS);
   }
   return env;
 }
@@ -163,7 +168,6 @@ export async function changeRegistrar(change: Change) {
           same(db.props, { name: db.attr.databaseName, migrations: "./migrations" }) &&
           same(persisted(native.resources.HostedDatabase.resource.Props), db.props), "database_change_refused");
         const previous = service.props.env;
-        const names = (enabled: boolean) => enabled ? [...plain, registrarBinding] : plain;
         insist(before.armed !== armed && same(Object.keys(previous).sort(), names(before.armed)) &&
           same(previous.DB, db.attr) && previous.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
           previous.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) &&
@@ -172,6 +176,7 @@ export async function changeRegistrar(change: Change) {
         const strip = (value: unknown) => {
           const props = persisted(value);
           delete props.env[registrarBinding];
+          delete props.env[untilBinding];
           return props;
         };
         insist(same(strip(app.props), strip(service.props)) && app.props.main === "./worker/worker.mjs" &&
@@ -186,7 +191,11 @@ export async function changeRegistrar(change: Change) {
             insist(item.action === "create" && R.isRedacted(next) && R.value(next) === env[registrarBinding] &&
               same(persisted(item.data), { bindings: [{ name: registrarBinding, type: "secret_text",
                 text: env[registrarBinding] }] }), "unexpected_registrar_binding");
-          } else insist(item.action === (item.sid === registrarBinding ? "delete" : "noop") &&
+          } else if (item.sid === untilBinding && armed) {
+            insist(item.action === "create" && app.props.env[untilBinding] === env[untilBinding] &&
+              same(persisted(item.data), { bindings: [{ name: untilBinding, type: "plain_text",
+                text: env[untilBinding] }] }), "unexpected_registrar_binding");
+          } else insist(item.action === ([registrarBinding, untilBinding].includes(item.sid) ? "delete" : "noop") &&
             same(persisted(item.data), old.data), "unexpected_binding_update");
         }
       }

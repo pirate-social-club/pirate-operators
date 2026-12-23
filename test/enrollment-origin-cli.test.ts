@@ -30,10 +30,11 @@ test("enrollment readback pins all five runtime fields before and after arming",
   const fixed = [db, text("HOSTED_COMMUNITY_CONFIGURATION_JSON", raw),
     text("HOSTED_COMMUNITY_CONFIGURATION_SHA256", hashText(raw)), text("HOSTED_COMMUNITY_PROFILE", "hosted-enrollment")];
   const signer = { name: "HOSTED_REGISTRAR_PRIVATE_KEY", type: "secret_text" };
+  const until = text("HOSTED_REGISTRAR_UNTIL", "1800000000");
   const read = (rows: unknown[]) => enrollmentBindingState(rows, { accountId, databaseId, prefix, configuration });
   const refuse = (rows: unknown[]) => assert.throws(() => read(rows), { message: "worker_authority_changed" });
   for (const armed of [false, true]) {
-    const app = armed ? [...fixed, signer] : fixed;
+    const app = armed ? [...fixed, signer, until] : fixed;
     const bindings = [...metadata, ...app];
     assert.equal(read(bindings), armed);
     assert.equal(read([...bindings].reverse()), armed);
@@ -50,7 +51,11 @@ test("enrollment readback pins all five runtime fields before and after arming",
     assert.throws(() => read(bindings.map(item => item.name === "HOSTED_COMMUNITY_PROFILE"
       ? text(item.name, "other") : item)), { message: "worker_configuration_changed" });
   }
-  refuse([...metadata, ...fixed, text(signer.name, "unexpected")]);
+  refuse([...metadata, ...fixed, text(signer.name, "unexpected"), until]);
+  // A key without an end time, or an end time that is none, is not a known state.
+  refuse([...metadata, ...fixed, signer]);
+  refuse([...metadata, ...fixed, until]);
+  for (const value of ["", "never", "1800000000\n"]) refuse([...metadata, ...fixed, signer, { ...until, text: value }]);
 });
 
 async function registrationPorts(f: Awaited<ReturnType<typeof hostedFixture>>, lostUpdate = false) {
@@ -336,6 +341,10 @@ test("a disarmed registrar can witness inclusion while settlement remains pendin
     assert.equal(proof.armedVersionId, armedVersion);
     assert.equal(result.inclusionFile, open.inclusionFile, "the closed service confirms the same witness");
     assert.equal(proof.safeBlockHash, undefined);
+    // The network makes no new safe block for a day. The registration was sent,
+    // and asking about it answers so.
+    assert.equal((await runOrigin(directory, input, { ...ports, now: () => ports.now() + 86_400 },
+      "observe", preview.review)).phase, "dispatched");
     assert(!JSON.stringify(proof).includes(before.raw));
     assert(!JSON.stringify(result).includes(before.raw));
     await assert.rejects(readFile(join(directory, "registration.json")), { code: "ENOENT" });

@@ -6,7 +6,7 @@ import { parsePolicyDocument } from "../packages/community/hosted-enrollment.ts"
 import { infisicalTarget, type InfisicalTarget } from "../packages/community/infisical-target.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
 import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
-import { changeRegistrar, checkStoredService, managedCustody, registrarBinding } from "./enrollment-origin-alchemy.ts";
+import { changeRegistrar, checkStoredService, managedCustody, registrarBinding, untilBinding } from "./enrollment-origin-alchemy.ts";
 import { verifyStockPackage } from "./enrollment-origin-package.ts";
 import type { OriginPorts } from "./enrollment-origin.ts";
 
@@ -45,9 +45,10 @@ export function enrollmentBindingState(value: unknown, scope: {
   const map = new Map(value.map(item => [text(object(item).name), object(item)]));
   const armed = map.has(registrarBinding);
   const db = map.get("DB"), raw = canonical(configuration);
-  insist(map.size === value.length && map.size === (armed ? 10 : 9) && db?.type === "d1" &&
+  insist(map.size === value.length && map.size === (armed ? 11 : 9) && db?.type === "d1" &&
     (db.id ?? db.database_id) === databaseId && (!("database_id" in db) || db.database_id === databaseId) &&
-    (!armed || map.get(registrarBinding)?.type === "secret_text"), "worker_authority_changed");
+    (!armed || map.get(registrarBinding)?.type === "secret_text" && map.get(untilBinding)?.type === "plain_text" &&
+      /^[1-9][0-9]{9}(?![\s\S])/.test(String(map.get(untilBinding)!.text))), "worker_authority_changed");
   for (const [name, expected] of Object.entries({
     ALCHEMY_CLOUDFLARE_ACCOUNT_ID: accountId,
     ALCHEMY_PHASE: "runtime",

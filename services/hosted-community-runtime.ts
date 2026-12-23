@@ -19,6 +19,9 @@ export interface HostedCommunityEnv {
   HOSTED_COMMUNITY_CONFIGURATION_JSON: string;
   HOSTED_COMMUNITY_CONFIGURATION_SHA256: string;
   HOSTED_REGISTRAR_PRIVATE_KEY?: string;
+  /** Unix seconds, written beside the key when registration is opened. The key
+   * is not used from this second on, nor without it. */
+  HOSTED_REGISTRAR_UNTIL?: string;
   HOSTED_FUNDER_PRIVATE_KEY?: string;
 }
 export function hostedCommunityConfiguration(input: unknown): Readonly<HostedCommunityConfiguration> {
@@ -54,13 +57,19 @@ export function configuredHostedRuntime(env: HostedCommunityEnv): HostedRuntime 
   insist(env.DB && typeof env.DB.prepare === "function", "hosted_database_unavailable", 503);
   const signer = (role: "registrar" | "funder"): HostedSigner => {
     const selected = () => role === "registrar" ? env.HOSTED_REGISTRAR_PRIVATE_KEY : env.HOSTED_FUNDER_PRIVATE_KEY;
+    const inTime = () => insist(role === "funder" || /^[1-9][0-9]{9}(?![\s\S])/.test(env.HOSTED_REGISTRAR_UNTIL ?? "") &&
+      Date.now() < Number(env.HOSTED_REGISTRAR_UNTIL) * 1000, "hosted_effect_key_unavailable", 503);
     const usable = () => {
       const secret = selected();
+      inTime();
       insist(typeof secret === "string" && /^0x[0-9a-fA-F]{64}(?![\s\S])/.test(secret), "hosted_effect_key_unavailable", 503);
       const account = requireDedicatedManagedSigner(secret.toLowerCase() as Hex, config.rpcUrl);
       insist(account.address.toLowerCase() === policy[role], "hosted_effect_key_mismatch", 503);
-      return { account, assertUnchanged: () => insist(selected() === secret &&
-        env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(canonical(config)), "hosted_effect_binding_changed", 503) };
+      return { account, assertUnchanged: () => {
+        inTime();
+        insist(selected() === secret &&
+          env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(canonical(config)), "hosted_effect_binding_changed", 503);
+      } };
     };
     return Object.freeze<HostedSigner>({
       address: policy[role],

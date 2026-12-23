@@ -108,12 +108,17 @@ test("a packaged redeem without a usable registrar key plans and reserves nothin
   try {
     assert(f.worker);
     const p = await f.prepare(await f.invite());
-    const refusals = [
+    // The key may be missing or wrong. It may also have stayed in the service
+    // because nobody could remove it: over time, or without an end time.
+    const past = Math.floor(Date.now() / 1000) - 1;
+    const refusals: { registrar?: `0x${string}` | null; until?: number | null; error: string }[] = [
+      { until: past, error: "hosted_effect_key_unavailable" },
+      { until: null, error: "hosted_effect_key_unavailable" },
       { registrar: null, error: "hosted_effect_key_unavailable" },
       { registrar: `0x${"01".repeat(32)}`, error: "hosted_effect_key_mismatch" },
-    ] as const;
-    for (const { registrar, error } of refusals) {
-      await f.worker.restart({ registrar, funder: null });
+    ];
+    for (const { error, ...keys } of refusals) {
+      await f.worker.restart({ ...keys, funder: null });
       assert.deepEqual(await f.post("/readiness", { enrollmentId: p.e.id }), { status: 200, body: {
         schema: "pirate.hosted-enrollment-readiness/1", enrollmentId: p.e.id, registration: "closed" } });
       const refused = await f.post("/redeem", p.registrationAuth);
@@ -248,6 +253,7 @@ test("hosted package collects only dedicated D1 and Worker with optional redacte
     assert.deepEqual(noKeys.resources.map(row => row.type).sort(), ["Cloudflare.D1Database", "Cloudflare.Worker"]);
     assert.deepEqual(noKeys.resources.flatMap(row => row.secretNames), []);
     assert.deepEqual(withKeys.resources.flatMap(row => row.secretNames).sort(), ["HOSTED_FUNDER_PRIVATE_KEY", "HOSTED_REGISTRAR_PRIVATE_KEY"]);
+    assert.match(String((await f.worker.collectProfile(true, "no-end-time")).refusal), /registrar_end_time_required/);
     assert(noKeys.resources.every(row => row.crons.length === 0 && !row.assets));
     assert.equal(noKeys.stack, "pirate-hosted-local-fixture");
     assert.equal(noKeys.resources.find(row => row.type === "Cloudflare.D1Database")!.migrations, "./migrations");
@@ -316,7 +322,7 @@ test("public hosted signer ports refuse known local fixture keys before any sign
       schemaContext: { schema: "pirate.hosted-schema-alchemy/1", table: "__alchemy_migrations", migrations: [{ name: "0001_hosted_enrollment.sql", hash: "c78eaa3599c8601ca0170b4b7566a54bb62149db4e9e7a1668014440099b74c7" }] } });
     for (const selected of [key, "0x" + key.slice(2).toUpperCase()]) {
       const r = configuredHostedRuntime({ DB: f.db, HOSTED_COMMUNITY_PROFILE: "hosted-enrollment", HOSTED_COMMUNITY_CONFIGURATION_JSON: configuration,
-        HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(configuration), HOSTED_REGISTRAR_PRIVATE_KEY: selected, HOSTED_FUNDER_PRIVATE_KEY: selected });
+        HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(configuration), HOSTED_REGISTRAR_PRIVATE_KEY: selected, HOSTED_REGISTRAR_UNTIL: "9999999999", HOSTED_FUNDER_PRIVATE_KEY: selected });
       const transaction = { type: "eip1559" as const, chainId: 6343, to: f.directory, data: "0x" as const, value: 0n, nonce: 0, gas: 21000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n };
       await assert.rejects(r.registrar.signTransaction(transaction), /public_fixture_key_forbidden/);
       await assert.rejects(r.funder.signTransaction(transaction), /public_fixture_key_forbidden/);
