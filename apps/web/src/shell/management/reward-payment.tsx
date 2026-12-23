@@ -99,7 +99,7 @@ export function RewardPayment(props: RewardPaymentProps) {
   );
 
   const state = (mark: { tone: ErrorStateTone; title: string; detail: string; error?: boolean }) => (
-    <div class="flex min-h-64 flex-1 flex-col items-center justify-center gap-4 px-6 py-8">
+    <div class="grid min-h-64 flex-1 place-items-center px-6 py-8">
       <ErrorState
         centered
         page={!desktop()}
@@ -108,8 +108,9 @@ export function RewardPayment(props: RewardPaymentProps) {
         error={mark.error}
         title={mark.title}
         description={mark.detail}
-      />
-      <p role="status" class="text-center text-sm text-warning empty:sr-only">{stoppedBy()}</p>
+      >
+        <p role="status" class="text-center text-sm text-warning empty:sr-only">{stoppedBy()}</p>
+      </ErrorState>
     </div>
   );
   const body = () => (
