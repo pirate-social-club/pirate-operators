@@ -1,0 +1,121 @@
+// Whether the authors of a page of clips are active is asked once for the whole
+// page, on every request. Guarded here: a blocked author who stays visible on a
+// warm page, an answer that differs from the one per account, and one query per
+// clip coming back.
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  activeCommunityAccount,
+  activeCommunityAccounts,
+} from "../services/dance-private-catalogue.ts";
+import { chainUnreachable } from "../services/public-chain-watch.ts";
+import { PublicResultStore } from "../services/public-result-store.ts";
+import { publishedClips } from "./fixtures/published-clips.ts";
+
+test("a warm page asks once about its authors and hides a blocked one at once", { timeout: 240_000 }, async (t) => {
+  const { f, ids, owner } = await publishedClips(4);
+  t.after(f.close);
+  const { env, db } = f.application,
+    accountOf = async (role: string) => {
+      const known = (await db.prepare("SELECT account_id FROM community_accounts").all<{ account_id: string }>()).results;
+      await f.login(role);
+      const { results } = await db.prepare("SELECT account_id FROM community_accounts").all<{ account_id: string }>(),
+        added = results.filter((row) => !known.some((old) => old.account_id === row.account_id));
+      assert.equal(added.length, 1, "a new account signed in");
+      return added[0]!.account_id;
+    },
+    other = await accountOf("other"),
+    third = await accountOf("controller"),
+    theirs = [ids[1]!, ids[3]!],
+    ours = [ids[0]!, ids[2]!];
+  for (const id of theirs)
+    await db
+      .prepare("UPDATE community_media SET account_id=?1,body=json_set(body,'$.accountId',?1) WHERE id=?2")
+      .bind(other, id)
+      .run();
+
+  const now = Date.now(),
+    refreshes: Promise<unknown>[] = [];
+  env.PUBLIC_RESULTS = new PublicResultStore({
+    now: () => now,
+    unreachable: chainUnreachable,
+    places: { playback: 8, clips: 2 },
+  });
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  const feed = async () => {
+    const chain = f.chain.rpcMethods.length,
+      response = await f.application.fetch("/api/media/feed"),
+      text = await response.text();
+    assert.equal(response.status, 200, text);
+    return {
+      ids: (JSON.parse(text) as { items: { id: string }[] }).items.map((item) => item.id),
+      chainReads: f.chain.rpcMethods.length - chain,
+    };
+  };
+  await feed(); // Brings the song index up to the chain.
+  assert.deepEqual((await feed()).ids, ids);
+  await Promise.all(refreshes);
+  assert.deepEqual(await feed(), { ids, chainReads: 0 });
+
+  await t.test("with at most 7 queries, one of them about the authors", async () => {
+    const queries: string[] = [];
+    const counted = <T extends object>(target: T): T =>
+      new Proxy(target, {
+        get(from, name) {
+          const value: unknown = Reflect.get(from, name);
+          if (typeof value !== "function") return value;
+          return (...args: unknown[]) => {
+            if (name === "prepare") queries.push(String(args[0]));
+            const result: unknown = Reflect.apply(value, from, args);
+            return name === "withSession" ? counted(result as object) : result;
+          };
+        },
+      });
+    env.DB = counted(db);
+    try {
+      assert.deepEqual(await feed(), { ids, chainReads: 0 });
+    } finally {
+      env.DB = db;
+    }
+    assert.equal(queries.filter((sql) => sql.includes("credential_bindings")).length, 1);
+    assert.ok(queries.length <= 7, queries.join("\n"));
+  });
+
+  await t.test("a blocked author is gone at the very next request, and only that one", async () => {
+    const giveTo = (account: string) =>
+      db.prepare("UPDATE credential_bindings SET account_id=? WHERE binding_id=?").bind(account, binding_id).run();
+    // The author's wallet binding is taken away; the third account has two now.
+    const { binding_id } = (await db
+      .prepare("SELECT binding_id FROM credential_bindings WHERE account_id=?")
+      .bind(other)
+      .first<{ binding_id: string }>())!;
+    await giveTo(third);
+    assert.deepEqual(await feed(), { ids: ours, chainReads: 0 });
+    const clip = await f.application.fetch(`/api/media/${theirs[0]}/playback`, { headers: { cookie: owner.cookie } });
+    assert.deepEqual([clip.status, await clip.json()], [403, { error: "media_account_inactive" }]);
+    await giveTo(other);
+    assert.deepEqual(await feed(), { ids, chainReads: 0 });
+  });
+
+  await t.test("the answer for many accounts is the one each of them gets alone", async () => {
+    // The real table refuses another namespace or network; a copy without its
+    // checks shows that both questions follow the same rule.
+    await db.batch([
+      db.prepare("CREATE TABLE test_accounts(account_id TEXT)"),
+      db.prepare("CREATE TABLE test_bindings(account_id TEXT,namespace TEXT,network INTEGER)"),
+      db.prepare("INSERT INTO test_accounts VALUES('good'),('twice'),('unbound'),('namespace'),('network'),('Case')"),
+      db.prepare(`INSERT INTO test_bindings VALUES('good','moss',6343),('twice','moss',6343),('twice','moss',6343),
+        ('namespace','other',6343),('network','moss',1),('Case','moss',6343),('no-account','moss',6343)`),
+    ]);
+    const copy = {
+      prepare: (sql: string) =>
+        db.prepare(sql.replace("community_accounts", "test_accounts").replace("credential_bindings", "test_bindings")),
+    } as D1Database;
+    const asked = ["good", "good", "twice", "unbound", "namespace", "network", "Case", "case", "no-account", "unknown", ""],
+      active = await activeCommunityAccounts(copy, asked);
+    for (const accountId of asked)
+      assert.equal(active.has(accountId), await activeCommunityAccount(copy, { accountId }), accountId);
+    assert.deepEqual([...active].sort(), ["Case", "good", "twice"]);
+    assert.equal((await activeCommunityAccounts(copy, [])).size, 0);
+  });
+});

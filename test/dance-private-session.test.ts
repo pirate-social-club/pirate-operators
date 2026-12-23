@@ -551,3 +551,45 @@ test("temporary native delivery failure fails closed and permits a same-request 
     await f.close();
   }
 });
+
+test("a session check that cannot read says why in fixed words, and nothing it read or was sent", async (t) => {
+  const f = await fixture();
+  try {
+    let failure: Error | undefined;
+    const db = observed(f.db, () => {
+      if (failure) throw failure;
+    });
+    const session = await DancePrivateRequestSession.open(f.request(), db, {
+      ...context,
+    });
+    const log = t.mock.method(console, "error", () => undefined);
+    const secret = `${f.auth.cookie} ${f.auth.csrf} ${f.auth.row.session_hash} ${f.auth.row.account_id}`;
+    const named = new Error(secret);
+    named.name = secret;
+    for (const [error, name, message] of [
+      [new Error(`D1_ERROR: near "${secret}": SQLITE_BUSY`), "Error", "D1_ERROR, SQLITE_BUSY"],
+      [new TypeError("fetch failed", { cause: new Error(`read ECONNRESET ${secret}`) }), "TypeError", "fetch failed, ECONNRESET"],
+      [Object.assign(new Error(secret), { code: "ETIMEDOUT" }), "Error", "ETIMEDOUT"],
+      [named, "other", "unrecognized"],
+    ] as const) {
+      failure = error;
+      await assert.rejects(
+        session.check(),
+        (e: unknown) =>
+          e instanceof CommunityError &&
+          e.message === "dance_private_session_uncertain" &&
+          e.status === 503,
+      );
+      assert.deepEqual(
+        log.mock.calls.map((call) => call.arguments),
+        [[JSON.stringify({ event: "dance_private_session_uncertain", name, message })]],
+      );
+      log.mock.resetCalls();
+    }
+    failure = undefined;
+    await session.check();
+    assert.equal(log.mock.callCount(), 0);
+  } finally {
+    await f.close();
+  }
+});

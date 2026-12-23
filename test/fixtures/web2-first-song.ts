@@ -95,7 +95,7 @@ import {
   type SignedServiceRequest,
 } from "../../packages/moderation/pairing.ts";
 
-export async function web2FirstSongFixture(options: { localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean } = {}) {
+export async function web2FirstSongFixture(options: { localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
   const community = await communityRuntime(),
     mf = new Miniflare({
@@ -375,6 +375,16 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       insist(row, "owner_account_fence_changed", 403);
     };
     let catalog: ReturnType<typeof sharedRecognitionRuntime>;
+    // What the community pinner sees. The grant check is its last step before
+    // the proof that an add rests on.
+    const pinner: {
+      grantCheck?: () => void;
+      view?: (live: Awaited<ReturnType<typeof current>>) => Awaited<ReturnType<typeof current>>;
+    } = {};
+    const pinnerConfiguration = async () => {
+      const live = await current();
+      return pinner.view ? pinner.view(live) : live;
+    };
     const scope = {schema:"pirate.web2-owner-grant-scope/1" as const,enrollmentId:hashText("actual-local-fixture-enrollment"),
       installationId:c.profile.installationId,hostInstallationId:"web2-first-song-fixture",deploymentDigest:hashJson(deployment),
       communityId:c.profile.communityId,origin:deployment.origin,controller:c.current().controller,ownerWallet:grant.ownerWallet as `0x${string}`,
@@ -693,10 +703,13 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         await local?.close();
         local = await openCommunityPinExecutor({...host, stateRoot:host.root, installationId:scope.hostInstallationId,vault,send});
         listener = await listenCommunityRelease(readbackKeyFile, deployment.origin, communityReleaseService({
-          installationId:scope.hostInstallationId, deployment, currentConfiguration:current,
+          installationId:scope.hostInstallationId, deployment, currentConfiguration:pinnerConfiguration,
           currentAttachment:async () => attachment, pins:local,
-          managedGrant:{reconcile:async digest => ({selectionDigest:digest, grantDigest:grant.sha256,
-            admissionReference:selection.admissionReference, state:managedAdmission.revoked ? "absent" : "attached"})},
+          managedGrant:{reconcile:async digest => {
+            pinner.grantCheck?.();
+            return {selectionDigest:digest, grantDigest:grant.sha256,
+              admissionReference:selection.admissionReference, state:managedAdmission.revoked ? "absent" : "attached"};
+          }},
           source:{signer:web2Publisher,chain:canonicalChain,transport:request=>http!.transport(request)},
         }));
       };
@@ -746,7 +759,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     const call = (path: string, init: RequestInit = {}) =>
       communityFetch(new Request(deployment.origin + path, init), env);
     async function login(role = "owner") {
-      const account = role === "other" ? web2Other : web2Owner,
+      const account = role === "other" ? web2Other : role === "controller" ? web2Controller : web2Owner,
         headers = {
           origin: deployment.origin,
           "content-type": "application/json",
@@ -815,7 +828,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           original: true,
           acceptedPolicy: CATALOG_OWNER_POLICY_VERSION,
           rating: "general",
-          terms: { revision: 1, allowsDerivatives: false },
+          terms: { revision: 1, allowsDerivatives: options.allowsDerivatives ?? false },
           audioSha256: sha256(audio),
           audioBytes: audio.length,
         }),
@@ -834,7 +847,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           .all<ExternalOperation>()
       ).results;
     }
-    async function publish(account: Account, { beforeSeal = undefined as ((submissionId: string, postId: string) => Promise<void>) | undefined, restart = false, stopAfterLostPin=false,stopAfterLostBroadcast=false,stopWhenHeld=false,stopAtPendingRecording=false } = {}) {
+    async function publish(account: Account, { deliver = undefined as ((jobId: string, run: () => Promise<void>) => Promise<void>) | undefined, beforeSeal = undefined as ((submissionId: string, postId: string) => Promise<void>) | undefined, restart = false, stopAfterLostPin=false,stopAfterLostBroadcast=false,stopWhenHeld=false,stopAtPendingRecording=false } = {}) {
       if (restart || stopAfterLostBroadcast) c.loseNextBroadcastAcknowledgement(stopAfterLostBroadcast);
       const reserved = await reserve(account);
       assert.equal(reserved.status, 201, await reserved.clone().text());
@@ -903,7 +916,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           });
         }
         await c.mine();
-        await communityQueue(
+        const run = () => communityQueue(
           {
             messages: [
               { body: { jobId }, ack() {}, retry() {} } as Message<{
@@ -913,6 +926,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           },
           env,
         );
+        await (deliver ? deliver(jobId, run) : run());
         job = await loadJob(community.db, jobId);
         if((stopAfterLostPin && lostPin) || (stopAfterLostBroadcast && c.broadcastAcknowledgementLost()) || (stopWhenHeld && (job.phase === "held" || managedAdmission.revoked))) return {job,jobId,submissionId,audio};
         if (
@@ -999,7 +1013,12 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     return {
       // Actual selected application fixture; callers may join further runtimes
       // without a second server, authority mock or publishing attachment.
-      application: { env, deployment, fetch: call, configuration: c.current, db: community.db },
+      application: { env, deployment, fetch: call, configuration: c.current, db: community.db,
+        /** One complete Directory read through the counted gateway. */
+        liveConfiguration: current },
+      /** Hooks for what the installed community pinner is told. */
+      pinner,
+      operations,
       /** The local chain and gateway behind the application. */
       chain: c,
       close,

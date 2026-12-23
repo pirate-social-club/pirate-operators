@@ -169,6 +169,26 @@ for (const name of ["Study", "Karaoke"] as const) {
   });
 }
 
+test("a direct Study link waits for a slow session read and then opens", async ({ page }) => {
+  const fixture = await serveLearningEntry(page, "web2-private");
+  await page.clock.install();
+  const release = await holdSession(page);
+  try {
+    await page.goto(`${origin}/?study=${fixture.postId}#/songs`);
+    const loading = page.getByText("Loading Study", { exact: true }).filter({ visible: true }).last();
+    await expect(loading).toBeVisible();
+    await page.clock.fastForward(20_000);
+    await expect(loading).toBeVisible();
+    await expect(page.getByRole("button", { name: /^try again$/i })).toHaveCount(0);
+    release();
+    await readyStudy(page);
+    expect(fixture.counts.starts).toBe(1);
+    expect(fixture.signInRequests).toEqual([]);
+  } finally {
+    release();
+  }
+});
+
 test("a pending signed-out click starts one sign-in and preserves the activity", async ({ page }) => {
   const fixture = await serveLearningEntry(page, "web2-private", true);
   const release = await holdSession(page);
@@ -473,17 +493,55 @@ test.describe("practice link resilience", () => {
   test("only the visible Songs screen polls the feed", async ({ page }) => {
     const fixture = await serveLearningEntry(page, "web2-private");
     let reads = 0;
-    page.on("request", request => { if (request.url() === origin + "/api/feed") reads++; });
+    let liveReads = 0;
+    page.on("request", request => {
+      if (request.url() === origin + "/api/feed") reads++;
+      if (request.url() === origin + "/api/live/posts") liveReads++;
+    });
+    await page.clock.install();
     await page.goto(`${origin}/?sing=${fixture.postId}#/songs`);
     await expect(startKaraoke(page)).toBeEnabled();
     const initial = reads;
-    // The fixture needs one initial feed, followed by two poll intervals.
+    // The fixture needs one initial feed. A visible Songs screen would read
+    // again within a second of that one being 15 seconds old.
     expect(initial).toBeGreaterThan(0);
+    await page.clock.fastForward(16_000);
     await page.waitForTimeout(2300);
     expect(reads).toBe(initial);
+    expect(liveReads).toBe(0);
     await page.getByRole("button", { name: /^(back|exit karaoke|close)$/i }).first().click();
     await expect(page).toHaveURL(origin + "/#/songs");
     await expect.poll(() => reads).toBeGreaterThan(initial);
+    await expect.poll(() => liveReads).toBeGreaterThan(0);
+
+    // Nor does a hidden tab, though Songs is what it would show.
+    const show = (state: "hidden" | "visible") => page.evaluate(next => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => next });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+    await show("hidden");
+    await page.waitForTimeout(300);
+    const hidden = [reads, liveReads];
+    await page.clock.fastForward(16_000);
+    await page.waitForTimeout(2300);
+    expect([reads, liveReads]).toEqual(hidden);
+    await show("visible");
+    await expect.poll(() => liveReads).toBeGreaterThan(hidden[1]!);
+  });
+
+  test("a Study lesson reads no broadcasts until Songs is back", async ({ page }) => {
+    const fixture = await serveLearningEntry(page, "web2-private");
+    let liveReads = 0;
+    page.on("request", request => { if (request.url() === origin + "/api/live/posts") liveReads++; });
+    await page.clock.install();
+    await page.goto(`${origin}/?study=${fixture.postId}#/songs`);
+    await readyStudy(page);
+    await page.clock.fastForward(16_000);
+    await page.waitForTimeout(2300);
+    expect(liveReads).toBe(0);
+    await page.getByRole("button", { name: "Exit study" }).click();
+    await expect(page).toHaveURL(origin + "/#/songs");
+    await expect.poll(() => liveReads).toBeGreaterThan(0);
   });
 });
 

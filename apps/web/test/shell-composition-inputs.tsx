@@ -23,6 +23,9 @@ export const shellCompositionCases = [
   "community-long-title",
   "community-publisher",
   "song-detail",
+  "song-detail-rewards",
+  "song-detail-rewards-visitor",
+  "song-detail-rewards-pending",
   "song-detail-web2-long-title",
   "song-detail-unavailable",
   "library-unknown-history",
@@ -115,6 +118,8 @@ export function ShellCompositionPreview(props: {
       "community-long-title",
       "song-detail-web2-long-title",
       "song-detail-unavailable",
+      "song-detail-rewards-visitor",
+      "song-detail-rewards-pending",
     ].includes(props.scenario)
       ? null
       : account;
@@ -211,6 +216,7 @@ export function ShellCompositionPreview(props: {
           communityId={feed.communityId}
           feed={currentFeed()}
           session={session()}
+          sessionPending={props.scenario === "song-detail-rewards-pending"}
           settling={false}
           busy={false}
           error={
@@ -226,8 +232,25 @@ export function ShellCompositionPreview(props: {
           karaoke={!songOnlyWeb2()}
           publisher={props.scenario === "community-publisher"}
           canSignIn
-          rewards={false}
-          offers={null}
+          rewards={props.scenario.startsWith("song-detail-rewards")}
+          offers={
+            props.scenario.startsWith("song-detail-rewards")
+              ? {
+                  practiceOnly: true,
+                  offers: [
+                    {
+                      offerId: "fixture-draw",
+                      postId: "a",
+                      drawingId: "1",
+                      ticketCount: 0,
+                      mode: "quicknet-6343",
+                      opensAt: Date.now() - 60_000,
+                      cutoffAt: Date.now() + 86_400_000,
+                    },
+                  ],
+                }
+              : null
+          }
           integrations={projection()}
           context={context}
           onBack={() => record("back")}

@@ -38,6 +38,7 @@ import {
   type CommunityCapabilities,
   type CommunityClientConfig,
   type CommunityFeed,
+  type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
 import { openingFeed } from "./opening-feed.ts";
@@ -47,7 +48,7 @@ import { DancePublicationAvailable } from "../dance/publication-context.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
-import { practiceReadSignal } from "./practice-read.ts";
+import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -57,6 +58,7 @@ import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
+import { createKeptFeed } from "../media/kept-feed.ts";
 import { OwnerVideos } from "../media/owner-videos.tsx";
 import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
@@ -237,6 +239,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   let sessionRead = 0;
   let bootGeneration = 0;
+  let earlyVideos: { answer: Promise<Response>; at: number } | undefined;
+  /** The first list may be on its way already. It is used once, soon, and
+   * only for the community and the visitor the page opened with. */
+  const videoTransport: typeof fetch = (input, init) => {
+    if (input === "/api/media/feed") {
+      const early = earlyVideos;
+      earlyVideos = undefined;
+      if (early && bootGeneration === 1 && performance.now() - early.at < 30_000)
+        return early.answer;
+    }
+    return fetch(input, init);
+  };
   let committedGen = 0;
   let capabilitiesRead = 0;
   let stagedCapabilities: {
@@ -826,11 +840,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const before = session();
     let next: CommunitySessionView | null = null;
     let confirmedAnonymous = false;
+    // An unanswered first read must not leave the page waiting. A practice link
+    // brings its own signal, and a known session is never dropped for being slow.
+    const limit = !opening() && !before && sessionStatus() !== "ready"
+      ? new AbortController() : undefined;
+    const timer = limit && setTimeout(() => limit.abort(), readBudgetMs);
     try {
-      const result = await get<CommunitySessionView>("/api/session", opening() ? firstRead : undefined);
+      const result = await get<CommunitySessionView>("/api/session",
+        opening() ? firstRead : limit && { signal: limit.signal });
       if (result?.authenticated === true) next = result;
     } catch (failure) {
       confirmedAnonymous = failure instanceof CommunityRequestError && failure.status === 401;
+    } finally {
+      clearTimeout(timer);
     }
     if (request !== sessionRead) return;
     const ready = next !== null || confirmedAnonymous;
@@ -933,17 +955,91 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   // Reads of the feed overlap. One that began before the one on show is the
-  // older, and would bring back what that replaced.
+  // older, and would bring back what that replaced. Songs and broadcasts are
+  // also read apart, so each keeps its own place in the one count of reads.
   let feedReads = 0,
-    feedShown = 0;
+    feedShown = 0,
+    liveShown = 0,
+    liveReadOpen = false,
+    liveDueAt = 0,
+    liveMissingUntil = 0,
+    feedReadsOpen = 0,
+    feedDueAt = 0;
+  // Set while the songs are out of sight, so whoever comes back to them does
+  // not wait for them to be due.
+  let feedLeft = false;
+  /** What is on show is read again once it is this old. */
+  const FEED_FRESH_MS = 15_000;
+  async function readFeed(): Promise<CommunityFeed> {
+    feedReadsOpen++;
+    try {
+      // One that never answers must not stop every later read.
+      return await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+    } finally {
+      feedReadsOpen--;
+      feedDueAt = performance.now() + FEED_FRESH_MS;
+    }
+  }
   function showFeed(read: number, next: CommunityFeed): CommunityFeed {
-    const before = feed();
-    if (before?.communityId === next.communityId && read < feedShown)
-      return before;
-    feedShown = read;
-    const shown = renewFeed(before, next);
+    const found = feed();
+    const before = found?.communityId === next.communityId ? found : null;
+    const songs = !before || read >= feedShown;
+    // An answer without broadcasts could not read them, and says nothing.
+    const live = !before || (!!next.livePosts && read >= liveShown);
+    if (before && !songs && !live) return before;
+    if (songs) {
+      feedShown = read;
+      feedDueAt = performance.now() + FEED_FRESH_MS;
+    }
+    if (live) liveShown = read;
+    const { livePosts, ...rest } = next;
+    const broadcasts = live ? livePosts : before?.livePosts;
+    const shown = renewFeed(found, {
+      ...rest,
+      posts: songs || !before ? next.posts : before.posts,
+      ...(broadcasts ? { livePosts: broadcasts } : {}),
+    });
     setFeed(shown);
     return shown;
+  }
+  /** Broadcasts alone: a small read that waits for no chain. */
+  async function readLive() {
+    const read = ++feedReads;
+    liveReadOpen = true;
+    // A failed read waits as long as the songs do, which bring them as well.
+    let wait = FEED_FRESH_MS;
+    // A server from before this read refuses it, and reads the chain first.
+    let missing = false;
+    try {
+      const response = await fetch("/api/live/posts", {
+        credentials: "same-origin",
+        headers: { accept: "application/json" },
+        cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+      missing = response.status === 404 || response.status === 405;
+      if (!response.ok) return;
+      const answer = (await response.json()) as CommunityLivePosts;
+      // Due on the third tick of the timer below, however early that one is.
+      wait = 2_500;
+      const before = feed();
+      if (
+        !before || read < liveShown ||
+        answer.schema !== "pirate.community-live-posts/1" ||
+        answer.communityId !== before.communityId ||
+        answer.communityId !== boot()?.communityId ||
+        !Array.isArray(answer.livePosts)
+      ) return;
+      liveShown = read;
+      setFeed(renewFeed(before, { ...before, livePosts: answer.livePosts }));
+    } catch {
+      // What is on show stays until the next read.
+    } finally {
+      // Counted from the end, so a slow answer is not followed at once.
+      liveDueAt = performance.now() + (missing ? 60_000 : wait);
+      if (missing) liveMissingUntil = liveDueAt;
+      liveReadOpen = false;
+    }
   }
   function commitCapabilities(
     gen: number,
@@ -952,7 +1048,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (gen !== bootGeneration || committedGen !== gen) return;
     setCapabilities(caps);
     setCapabilitiesReady(true);
-    if (caps?.publicVideo) setVideoFeedVersion((value) => value + 1);
+    // The videos are read without this answer, so it is no reason to read
+    // them again under whoever is watching.
     membership.sync();
     if (session() && caps?.rewards && !walletPage) void loadRewardOffers();
     else {
@@ -1293,25 +1390,44 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   // Owner-only publishing has no creator connection step. Preserved creator
   // connection routes stay on the server for the deferred integration.
+
+  // Home's list and its code are asked for beside the settings, not after
+  // them. Nothing of the list is shown until the settings say it may be.
+  if (
+    !walletPage && !opening() && initialDance.kind === "none" &&
+    location.pathname === "/" && view() === "home"
+  ) {
+    void import("../media/home-feed.tsx").catch(() => undefined);
+    const answer = fetch("/api/media/feed", { credentials: "same-origin" });
+    answer.catch(() => undefined);
+    earlyVideos = { answer, at: performance.now() };
+  }
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   void refresh({ clearStatusOnSuccess: true });
-  let feedRefreshInFlight = false;
   const feedRefreshTimer = setInterval(() => {
+    if (walletPage || !boot() || !feed()) return;
     if (
-      walletPage || opening() || learningRoute() || feedRefreshInFlight || document.visibilityState === "hidden" ||
-      !boot() || !feed() || !["home", "community", "songs"].includes(view())
+      opening() || learningRoute() || document.visibilityState === "hidden" ||
+      !["home", "community", "songs"].includes(view())
+    ) {
+      feedLeft = true;
+      liveDueAt = liveMissingUntil;
+      return;
+    }
+    if (!liveReadOpen && performance.now() >= liveDueAt) void readLive();
+    if (
+      feedReadsOpen > 0 ||
+      (!feedLeft && (bootPending() || performance.now() < feedDueAt))
     ) return;
-    feedRefreshInFlight = true;
+    feedLeft = false;
     const read = ++feedReads;
-    void get<CommunityFeed>("/api/feed").then((posts) => {
+    void readFeed().then((posts) => {
       if (
         posts.schema === "pirate.community-feed/1" &&
         posts.communityId === boot()?.communityId
       )
         showFeed(read, posts);
-    }).catch(() => undefined).finally(() => {
-      feedRefreshInFlight = false;
-    });
+    }).catch(() => undefined);
   }, 1_000);
   onCleanup(() => clearInterval(feedRefreshTimer));
   const profileIntegration = createCommunityProfileIntegration({
@@ -1572,8 +1688,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             refreshFeed: async () => {
               const owner = scope.runtime();
               if (!owner) return;
+              // Never joins a poll: one that is open may predate the post.
               const read = ++feedReads;
-              const posts = await get<CommunityFeed>("/api/feed");
+              const posts = await readFeed();
               if (!owner.active()) return;
               if (
                 posts.schema !== "pirate.community-feed/1" ||
@@ -1604,13 +1721,32 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     viewClosed: () => composerScopeInstance()?.viewClosed(),
     count: () => composerScopeInstance()?.count() ?? 0,
   };
+  const [homeShown, setHomeShown] = createSignal(false, { ownedWrite: true });
+  // It is large. Whoever opens it gets it at once. A member who may post gets
+  // it ahead of that, once Home's first video shows and the page is idle, or
+  // after 15 seconds if it never shows. A visitor never does.
   createEffect(
-    () =>
-      view() === "publish" ||
-      Boolean(session()?.publisher) ||
-      videoPublishing(),
-    (needed) => {
-      if (needed) ensureComposerLoaded();
+    () => {
+      if (view() === "publish") return "now";
+      const mayPost = session() && (session()?.publisher || videoPublishing());
+      const waiting =
+        view() === "home" && boot()?.publicVideo === true && !homeShown();
+      if (!boot() || !mayPost) return "no";
+      return waiting ? "wait" : "idle";
+    },
+    (when) => {
+      if (when === "now") ensureComposerLoaded();
+      if (when === "wait") {
+        const enough = setTimeout(() => setHomeShown(true), 15_000);
+        return () => clearTimeout(enough);
+      }
+      if (when !== "idle") return;
+      if (typeof requestIdleCallback === "function") {
+        const idle = requestIdleCallback(() => ensureComposerLoaded());
+        return () => cancelIdleCallback(idle);
+      }
+      const later = setTimeout(ensureComposerLoaded, 1_000);
+      return () => clearTimeout(later);
     },
   );
   const [memberState, setMemberState] = createSignal<MembershipState>({
@@ -1848,6 +1984,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     (videoHome() || homeWaiting());
   // Home opens on the video it was left on.
   let lastVideo: string | undefined;
+  // Nobody is named until the session has answered, nor while one is changing.
+  const keptVideos = createKeptFeed(() => {
+    const communityId = boot()?.communityId;
+    if (!communityId || settling() || sessionStatus() !== "ready")
+      return undefined;
+    const current = session();
+    return JSON.stringify([
+      communityId,
+      current && [current.authorId, current.mossAddress, current.csrf],
+    ]);
+  });
   const showOwnerVideos = createMemo(() => Boolean(
     (capabilities()?.publicVideo ?? boot()?.publicVideo) &&
     profileIntegration.ownerAccountId(),
@@ -1867,6 +2014,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   const onVideoRemoved = (id: string) => {
     if (lastVideo === id) lastVideo = undefined;
+    keptVideos.drop(id);
     setVideoFeedVersion((value) => value + 1);
   };
   const ownerVideos = () => (
@@ -1929,6 +2077,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             activities={feedActivities}
             navigate={navigateInApp}
             startAt={lastVideo}
+            kept={keptVideos}
+            transport={videoTransport}
+            onShown={() => setHomeShown(true)}
             onVideo={(id) => { lastVideo = id; }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}

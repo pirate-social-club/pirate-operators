@@ -2,6 +2,7 @@
 """Standalone offline receiver. Pin this file before invoking python3 -I -B.
 No engine, checkout, installed interpreter, archive code or issuer is invoked.
 """
+import contextlib
 import ctypes
 import fcntl
 import hashlib
@@ -51,6 +52,27 @@ SAFE_CODES = frozenset("""
     runtime_mount_invalid runtime_mount_missing runtime_path_invalid shipment_incomplete shipment_invalid
     target_image_mismatch target_paths_mismatch target_port_mismatch tree_bytes_mismatch tree_incomplete
 """.split())
+
+
+TIMES = []
+
+
+@contextlib.contextmanager
+def part(name):
+    """Note how long a part took. A part that fails is not noted."""
+    began = time.monotonic()
+    yield
+    TIMES.append((name, round((time.monotonic() - began) * 1000)))
+
+
+def report_times():
+    """After the receipt, and only for setup's own actions. A refusal prints
+    nothing but itself, and a lost report never changes the result."""
+    if TIMES and sys.argv[1:2] in (["import"], ["check"]):
+        try:
+            os.write(2, "".join('{"part":"%s","elapsedMs":%d}\n' % row for row in TIMES).encode())
+        except OSError:
+            pass
 
 
 class Refused(ValueError):
@@ -317,15 +339,16 @@ def verify(inbox, pin):
         with checked(inbox / BEE, 0o400, 96 * MIB) as f:
             require(files[BEE] == {"size": os.fstat(f.fileno()).st_size, "sha256": BEE_PIN}
                     and transfer(f) == BEE_PIN, "bee_digest_mismatch")
-    for name in sorted(NAMES):
-        with checked(inbox / name, limit=TAR_LIMIT if name in (IMAGE, ARCHIVE) else LIMIT) as f:
-            require(files[name] == {"size": os.fstat(f.fileno()).st_size, "sha256": transfer(f)}, "checksum_mismatch")
+    with part("hash_files"):
+        for name in sorted(NAMES):
+            with checked(inbox / name, limit=TAR_LIMIT if name in (IMAGE, ARCHIVE) else LIMIT) as f:
+                require(files[name] == {"size": os.fstat(f.fileno()).st_size, "sha256": transfer(f)}, "checksum_mismatch")
     m = pinned_json(inbox / MANIFEST, files[MANIFEST]["sha256"])
     body = pinned_json(inbox / BOOT, files[BOOT]["sha256"])
     pair = m["reproducibleBuild"]
     require(files[ARCHIVE]["sha256"] == pair["primaryArchiveSha256"] == pair["pairedArchiveSha256"], "pair_mismatch")
     expected = identities(m, body)
-    with checked(inbox / IMAGE, limit=TAR_LIMIT) as f, tarfile.open(fileobj=f, mode="r:") as archive:
+    with part("hash_layers"), checked(inbox / IMAGE, limit=TAR_LIMIT) as f, tarfile.open(fileobj=f, mode="r:") as archive:
         image_meta = image_metadata(archive, expected)
     return m, body, expected, files, image_meta
 
@@ -602,17 +625,20 @@ def publish(root, inputs, layout):
         mark_stage(stage)
         sync_fd = open_sync_target(stage)
         try:
-            require(release_tar(*inputs, stage) == layout)
+            with part("write_tree"):
+                require(release_tar(*inputs, stage) == layout)
             # The marker is not part of the release, so it goes before the last
             # check. A process killed from here to the rename leaves a stage
             # without one, which no later run removes.
             stage.chmod(0o700)
             (stage / MARKER).unlink()
             stage.chmod(0o555)
-            walk(stage, inputs[1], layout)
+            with part("check_stage"):
+                walk(stage, inputs[1], layout)
             # One checked sync covers every staged file, mode and directory.
             # Nothing may write to the stage between this and the rename.
-            sync_filesystem(sync_fd, stage)
+            with part("sync_stage"):
+                sync_filesystem(sync_fd, stage)
         finally:
             os.close(sync_fd)
         # The sealed stage is 0555, so its parent is what keeps it private.
@@ -661,7 +687,8 @@ def install(action, inbox, m, body, expected, image_meta, args, receipt):
     if action == "import":
         require(not os.path.lexists(root), "destination_exists")
     inputs = (inbox / ARCHIVE, body["files"], m["fileModesDigest"])
-    layout = release_tar(*inputs)
+    with part("read_archive"):
+        layout = release_tar(*inputs)
     bee_install(action, inbox, root, receipt, cfg)
     if action == "import":
         lock = lock_imports(root.parent)
@@ -670,7 +697,8 @@ def install(action, inbox, m, body, expected, image_meta, args, receipt):
             publish(root, inputs, layout)
         finally:
             os.close(lock)
-    walk(root, body["files"], layout)
+    with part("check_tree"):
+        walk(root, body["files"], layout)
     if store_mode == "containerd-snapshotter":
         binding_file, binding_sha = persist_or_check_binding(
             action, resource_dir, image_meta["derivedManifest"]["binding"],
@@ -717,6 +745,7 @@ def entry():
         main()
         # Flush here, or a full disk gets an interpreter message at exit.
         sys.stdout.flush()
+        report_times()
         return
     except BaseException as error:
         interrupted = isinstance(error, KeyboardInterrupt)

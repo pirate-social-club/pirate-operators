@@ -63,6 +63,66 @@ const signature = (request: Request) =>
   JSON.stringify([request.url, request.method, [...request.headers]]);
 const lost = () => new CommunityError("dance_private_session_changed", 409);
 
+// A database error can quote SQL or a value, so the log gets these words only.
+const loggedNames = ["Error", "TypeError", "RangeError", "AbortError", "TimeoutError"];
+const loggedMessages = [
+  "D1_ERROR",
+  "D1_EXEC_ERROR",
+  "D1_TYPE_ERROR",
+  "SQLITE_BUSY",
+  "SQLITE_LOCKED",
+  "SQLITE_ERROR",
+  "SQLITE_IOERR",
+  "SQLITE_FULL",
+  "SQLITE_NOMEM",
+  "SQLITE_INTERRUPT",
+  "SQLITE_READONLY",
+  "SQLITE_CANTOPEN",
+  "SQLITE_CORRUPT",
+  "SQLITE_CONSTRAINT",
+  "no such table",
+  "database is locked",
+  "database table is locked",
+  "Network connection lost",
+  "exceeded timeout",
+  "object to be reset",
+  "overloaded",
+  "Too many requests",
+  "transient issue",
+  "internal error",
+  "fetch failed",
+  "other side closed",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "socket hang up",
+  "Service Unavailable",
+];
+function logUncertain(error: unknown) {
+  const causes = [error, error instanceof Error ? error.cause : undefined];
+  // Some errors name their kind only in `code`.
+  const text = causes
+    .flatMap((e) =>
+      e instanceof Error
+        ? [e.message, "code" in e && typeof e.code === "string" ? e.code : ""]
+        : [],
+    )
+    .join("\n")
+    .toLowerCase();
+  const name = error instanceof Error ? error.name : "";
+  console.error(
+    JSON.stringify({
+      event: "dance_private_session_uncertain",
+      name: loggedNames.includes(name) ? name : "other",
+      message:
+        loggedMessages
+          .filter((known) => text.includes(known.toLowerCase()))
+          .join(", ") || "unrecognized",
+    }),
+  );
+}
+
 function stable(e: Envelope) {
   insist(
     signature(e.request) === e.signature &&
@@ -311,6 +371,7 @@ export class DancePrivateRequestSession {
         this.invalid = true;
         throw lost();
       }
+      logUncertain(error);
       throw new CommunityError("dance_private_session_uncertain", 503);
     }
   }

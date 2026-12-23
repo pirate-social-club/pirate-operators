@@ -204,6 +204,11 @@ export async function reserveSubmission(
   return saved;
 }
 
+// An owner may hold five unfinished uploads from the last day. Older ones no
+// longer block a new one. They still resume and seal until they are a week old,
+// when services/unfinished-upload-cleanup.ts may remove them.
+const UNFINISHED_OWNER_UPLOAD_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Owner-only reservation under the unregistered owner policy. The caller has
  * already verified the controller-signed owner authorization for this session
@@ -291,7 +296,7 @@ export async function reserveOwnerSubmission(
   const reservation=db
     .prepare(
       `INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,upload_state,created_at)
-    SELECT ?,?,?,?,?,?,?,?,'null',?,?,?,'reserved',? WHERE (SELECT COUNT(*) FROM media_submissions WHERE account_id=? AND upload_state!='sealed')<5
+    SELECT ?,?,?,?,?,?,?,?,'null',?,?,?,'reserved',? WHERE (SELECT COUNT(*) FROM media_submissions WHERE account_id=? AND upload_state!='sealed' AND created_at>?)<5
     ON CONFLICT(account_id,idempotency_key) DO NOTHING`,
     )
     .bind(
@@ -308,6 +313,7 @@ export async function reserveOwnerSubmission(
       `staging/${submissionId}/${token()}`,
       time,
       session.account_id,
+      time - UNFINISHED_OWNER_UPLOAD_WINDOW_MS,
     );
   await db.batch([reservation,...await captureNativeSubmission(db,submissionId,session.account_id,idempotencyKey,profile)]);
   const saved = await db
