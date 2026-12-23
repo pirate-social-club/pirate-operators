@@ -61,16 +61,21 @@ jobs:
           wait $tests || { bad=1; echo TESTS FAILED; }
           cat "$RUNNER_TEMP/types.log"; [ -f "$RUNNER_TEMP/tests.log" ] && tail -150 "$RUNNER_TEMP/tests.log"
           exit $bad
-      - name: Browser tests
-        if: ${{ !cancelled() && inputs.browser != '' }}
+      - name: Root types and tests
+        if: ${{ !cancelled() && inputs.browser == 'root' }}
         run: |
           npx tsc --noEmit > "$RUNNER_TEMP/root-types.log" 2>&1 & types=$!
           forge build > /dev/null
-          (cd apps/community-wizard && npm run build > /dev/null && npm run test:browser -- $BROWSER) && ok=0 || ok=1
-          timeout 900 node --test --test-concurrency=2 test/wizard-operator-*.test.ts test/web2-production-paired-entry.test.ts > "$RUNNER_TEMP/root-tests.log" 2>&1 || { ok=1; echo ROOT TESTS FAILED; grep -nE "^\s*(not ok|✖)" "$RUNNER_TEMP/root-tests.log" | head -40; }
-          tail -120 "$RUNNER_TEMP/root-tests.log"
-          wait $types || { echo ROOT TYPES FAILED; cat "$RUNNER_TEMP/root-types.log"; exit 1; }
-          exit $ok
+          bad=0
+          timeout 900 node --test --test-concurrency=2 test/wizard-operator-*.test.ts test/web2-production-paired-entry.test.ts > "$RUNNER_TEMP/root-tests.log" 2>&1 || { bad=1; echo ROOT TESTS FAILED; }
+          tail -150 "$RUNNER_TEMP/root-tests.log"
+          wait $types || { bad=1; echo ROOT TYPES FAILED; cat "$RUNNER_TEMP/root-types.log"; }
+          exit $bad
+      - name: Browser tests
+        if: ${{ !cancelled() && inputs.browser != '' && inputs.browser != 'root' }}
+        run: |
+          forge build > /dev/null
+          (cd apps/community-wizard && npm run build > /dev/null && npm run test:browser -- $BROWSER)
       - name: Pictures
         if: ${{ !cancelled() }}
         run: node harness/ci/probe-pictures.mjs "$RUNNER_TEMP/storybook" "$RUNNER_TEMP/pictures" "$STORIES"

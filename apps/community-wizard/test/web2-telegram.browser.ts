@@ -247,10 +247,9 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.getByRole("button", { name: "Check again", exact: true }).click();
 
     await expect(heading("Telegram")).toBeVisible();
-    await expect(page.getByText("@harbornightsbot", { exact: true })).toBeVisible();
     await expect(page.getByText("The previous bot is still connected.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Replace", exact: true })).toHaveCount(0);
     expect((await f.state()).telegram?.username).toBe("@harbornightsbot");
     expect((await f.state()).telegram?.generation).toBe(2);
     expect((await f.state()).telegram?.cleanupPending).toBe(true);
@@ -264,7 +263,7 @@ test("installed setup requires verified speech key, then paired operator connect
     await expect(heading("Telegram")).toBeVisible();
     await expect(page.getByText("The previous bot is still connected.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Replace", exact: true })).toHaveCount(0);
     await expect.poll(() => f.telegram.calls.filter((c) => c.method === "deleteWebhook" && c.botId === "9121969577").length).toBe(
       deleteCallsBeforeReload + 1,
     );
@@ -312,7 +311,7 @@ test("installed setup requires verified speech key, then paired operator connect
     await expect(heading("Telegram")).toBeVisible();
     await expect(page.getByText("Couldn’t disconnect @harbornightsbot.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
-    await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
 
     await expect(heading("Your community is live")).toBeVisible();
     await expect(page.getByRole("button", { name: "Add Telegram", exact: true })).toBeVisible();

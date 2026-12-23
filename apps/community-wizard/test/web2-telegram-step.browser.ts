@@ -476,7 +476,9 @@ test.describe("Telegram step", () => {
       await f.send("telegram-connect", { botToken: otherBot.token, requestId: "d".repeat(32), baseGeneration: 0 });
       await w.save(bot.token);
       await w.expectStillConnecting("The bot was changed in another tab.");
-      await expect(page.locator('[data-error-code="web2_telegram_generation_changed"]')).toBeVisible();
+      // Only a fresh page can show the other bot, so there is nothing to save here.
+      await expect(button("Reload")).toBeVisible();
+      await expect(button("Save")).toHaveCount(0);
       await button("Back").click();
       await expect(heading("Your community is live")).toBeVisible();
       await expect(button("Telegram bot @harbornightsbot")).toBeVisible();
@@ -521,7 +523,7 @@ test.describe("Telegram step", () => {
       // Changing the bot on a later visit needs no signature either.
       await page.reload();
       await button("Telegram bot @harbornightsbot").click();
-      await expect(page.getByText(/Send \/start/)).toBeVisible();
+      await expect(page.getByRole("link", { name: "@harbornightsbot" })).toBeVisible();
       await button("Replace").click();
       f.telegram.setWebhookFailOnce = true;
       await w.save(bot.token);
