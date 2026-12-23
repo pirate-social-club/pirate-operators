@@ -3,7 +3,8 @@
 // sight, or stops for good; two looks run at once; a failed look changes what was
 // known; the found payment is not shown; it goes on asking after the answer; a
 // payment never opened in a wallet, or one the service cannot look for, is asked
-// about. The real page and panel run; only the service and the clock are doubles.
+// about; the reply to the wallet step is lost and the page keeps the old record,
+// from before the payment may have gone out. The real page and panel run; only the service and the clock are doubles.
 import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -56,6 +57,7 @@ async function mount(patch: Partial<RewardPayment>) {
   };
   const calls: string[] = [];
   let answer: "same" | "fails" | "hangs" | "confirmed" = "same";
+  let online = true;
   const sign = vi.fn();
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(
@@ -66,9 +68,15 @@ async function mount(patch: Partial<RewardPayment>) {
         sign={sign}
         data={{
           ...story,
-          operator: async () => ({ ...base, offers: [], payments: [payment] }),
+          async operator() {
+            if (!online) throw new Error("offline");
+            return { ...base, offers: [], payments: [payment] };
+          },
           async operation<T>(path: string): Promise<T> {
             calls.push(path);
+            if (!online) throw new Error("offline");
+            if (path.endsWith("/dispatch"))
+              payment = { ...payment, state: "awaiting_signature", everDispatched: true };
             if (answer === "hangs") return new Promise<T>(() => {});
             if (answer === "fails") throw new Error("offline");
             if (answer === "confirmed")
@@ -88,6 +96,11 @@ async function mount(patch: Partial<RewardPayment>) {
     text: () => host.textContent ?? "",
     checking: () => (host.textContent ?? "").includes("Checking this payment"),
     now: (next: typeof answer) => (answer = next),
+    connection: (next: boolean) => (online = next),
+    async press(name: string) {
+      [...host.querySelectorAll("button")].find((each) => each.textContent?.trim() === name)!.click();
+      await pass(0);
+    },
     checkAgain: () =>
       [...host.querySelectorAll("button")].find((each) => each.textContent?.trim() === "Check again")!.click(),
   };
@@ -196,4 +209,29 @@ test("a payment from before the wallet changed says so instead of checking", asy
   expect(page.calls).toEqual([]);
   expect(page.checking()).toBe(false);
   expect(page.text()).toContain(OLD_PAYMENT_MESSAGE);
+});
+
+test("a payment is followed although the reply to the wallet step was lost", async () => {
+  const page = await mount({ state: "prepared", everDispatched: false, attempts: [] });
+  expect(page.checking()).toBe(false);
+  page.sign.mockImplementation(async (_payment, _action, _attempt, dispatch: () => Promise<unknown>) => {
+    await dispatch();
+    // The wallet sends it, and the connection drops before the page can say so.
+    page.connection(false);
+    return { outcome: "approved", hash: `0x${"ab".repeat(32)}` };
+  });
+  await page.press("Review payment");
+  await page.press("Approve in wallet");
+  expect(page.calls.at(-1)).toMatch(/\/outcome$/);
+  await pass(20_000);
+  expect(page.checking()).toBe(false);
+
+  page.connection(true);
+  await pass(10_000);
+  expect(page.checking()).toBe(true);
+  expect(page.text()).not.toContain("Cancel prepared payment");
+  page.now("confirmed");
+  await pass(10_000);
+  expect(page.text()).toContain("Confirmed transaction:");
+  expect(page.sign).toHaveBeenCalledTimes(1);
 });

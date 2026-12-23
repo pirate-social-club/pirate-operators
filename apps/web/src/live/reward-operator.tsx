@@ -89,6 +89,23 @@ export function LiveRewardOperator(props: {
       clearTimeout(deadline);
     }
   }
+  // The reply to a step can be lost after the step took effect, so the list is
+  // read again until it comes. A payment that may be out is then looked for.
+  const [outdated, setOutdated] = createSignal(false);
+  createEffect(outdated, (active) => {
+    if (!active) return;
+    const reading = checkUntilAnswered({
+      async ask() {
+        if (busy()) return false;
+        await refresh();
+        setOutdated(false);
+        return true;
+      },
+      patienceMs: 15 * 60_000,
+      onQuiet() {},
+    });
+    return () => reading.stop();
+  });
   async function run(action: () => Promise<void>) {
     if (busy()) return;
     const initialLoad = !view();
@@ -98,7 +115,9 @@ export function LiveRewardOperator(props: {
       await action();
       await refresh();
       if (initialLoad) setNotice("");
+      setOutdated(false);
     } catch (error) {
+      if (!initialLoad) setOutdated(true);
       setNotice(
         error instanceof Error
           ? (error as Error & { code?: string }).code ===
