@@ -240,7 +240,7 @@ An installation with paid Live can move to a later release only while it keeps t
 - The successor keeps the same paid owner, host wallet, writer and gateway addresses, both Gnosis endpoints in the same order and the same key and token paths. `graph.allowedOrigins` must be identical, so an upgrade that needs a new origin cannot include paid Live.
 - The maintenance interval stays `60`. The release applies the same ledger through `0031_live_paid_orders.sql`, plus `0032_drawing_sender.sql` when the site has managed drawings.
 - Leave `candidate.live` out of the preparation file. The successor inherits the settings and commits them in `target.livePolicyDigest`.
-- The upgrade copies each database to a private directory under `TMPDIR`. Leave room there for the largest one with its write-ahead log, and 16 MiB more.
+- To look at them, the upgrade copies each database to a private folder in the maintenance directory. Leave room there for the largest one with its write-ahead log, and 16 MiB more.
 - Wait out anything in progress. The upgrade refuses with `web2_live_paid_capture_active` during a broadcast, `web2_live_paid_replay_unsettled` until replays are final, `web2_live_paid_quote_open` while a quote is open, at most ten minutes, and `web2_live_paid_purchase_outstanding` until a bought order is used or released by the server.
 - An upgrade whose new version never passed its check can go back with `--action restore-backup`, only to the backup that this upgrade made. The site stays closed until then, so no order can be newer. After a completed upgrade, recovery is forward only and that action refuses with `web2_restore_paid_live_forward_only`. Before the successor has started, `--action rollback` restarts the installed release.
 

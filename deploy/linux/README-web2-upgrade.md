@@ -44,8 +44,8 @@ upgrade, and it cannot be combined with the staged Bee client.
 
 The upgrade checks the paid state before it stops the writer and again after the
 stop, before the backup. It copies each database and its write-ahead log to a
-private temporary directory and opens only the copy. The directory follows
-`TMPDIR` and needs room for one copy at a time, and 16 MiB more.
+private folder in the maintenance directory and opens only the copy. That needs
+room for one copy at a time, and 16 MiB more.
 
 | Refusal | What to do |
 | --- | --- |

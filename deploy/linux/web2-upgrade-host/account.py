@@ -111,7 +111,8 @@ def files(args):
     elif action == "in_use":
         return json.dumps([p for p in args if in_use(p)]).encode()
     elif action == "clear_copies":
-        clear_copies(path)
+        for folder in map(Path, args):
+            clear_copies(folder)
     elif action == "size":
         return str(folder_bytes(path)).encode()
     elif action == "get":

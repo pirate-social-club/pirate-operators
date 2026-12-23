@@ -26,7 +26,7 @@ function oldPaymentInFlight(db: DatabaseSync): boolean | undefined {
 }
 
 export async function requireNoOldRewardPayment(
-  policy: Pick<Web2RuntimeBindingPolicy, "graph" | "privatePractice" | "privatePracticeTemplate">,
+  policy: Pick<Web2RuntimeBindingPolicy, "graph" | "target" | "privatePractice" | "privatePracticeTemplate">,
 ): Promise<void> {
   if (!policy.privatePractice?.rewards && !policy.privatePracticeTemplate?.rewards) return;
   const { database } = policy.graph.stateRoots;
@@ -34,7 +34,7 @@ export async function requireNoOldRewardPayment(
   try {
     assert(database, UNAVAILABLE);
     for (const path of await listSqliteFiles(database, "reward_payments", "database")) {
-      const open = await paidLiveSnapshot(path, "database", oldPaymentInFlight);
+      const open = await paidLiveSnapshot(path, "database", policy.target.maintenanceDirectory, oldPaymentInFlight);
       if (open !== undefined) found.push(open);
     }
     // The backup needs exactly one application database too.
