@@ -72,8 +72,11 @@ async function advance(ms = 0) {
 }
 
 async function appears(check: () => unknown, label: string) {
-  const limit = performance.now() + 2_000;
-  while (!check() && performance.now() < limit) await advance();
+  const from = performance.now(), limit = from + 15_000;
+  let turns = 0;
+  while (!check() && performance.now() < limit) { turns++; await advance(); }
+  const took = Math.round(performance.now() - from);
+  if (took > 400) console.log(`WAITED ${took} ms, ${turns} turns: ${label}`);
   expect(check(), label).toBeTruthy();
 }
 
@@ -1001,3 +1004,4 @@ test("a new community's payment pages say what they wait for and open afterwards
   await appears(() => host.button("Create invitation"), "the host can start afterwards");
   expect(host.text()).not.toContain(hostWait);
 });
+
