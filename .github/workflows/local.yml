@@ -2,7 +2,7 @@ name: Local acceptance
 # Side branch only, never to be merged: one job instead of nine.
 on:
   push:
-    branches: [check/posting-fewer-steps-20261223]
+    branches: [check/posting-fewer-steps3-20261223]
 permissions:
   contents: read
 jobs:
