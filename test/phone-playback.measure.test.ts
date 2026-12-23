@@ -1,12 +1,13 @@
 // Side branch only, never to be merged. A visitor on a phone opens Home and swipes, over a shaped TLS connection,
 // against the built page and the real routes with a local chain. Says when each part ends and when a picture is on screen.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
 import http2 from "node:http2";
 import { createRequire } from "node:module";
 import { extname, join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
@@ -14,6 +15,8 @@ const { chromium } = createRequire(new URL("../apps/web/package.json", import.me
 const DIST = new URL("../apps/web/dist/live", import.meta.url).pathname, PORT = 8443, HOST = "web2.community.example", CERTS = process.env.CERTS!;
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".json": "application/json" };
 const NETS = [{ net: "good 4G", down: "9mbit", up: "3mbit", rtt: 100 }, { net: "slow 4G", down: "1600kbit", up: "750kbit", rtt: 150 }];
+/** Never blocks: the server under test lives in this process. */
+const run = promisify(execFile);
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const say = (row: object) => console.log("ROW " + JSON.stringify(row));
 const tc = (...args: string[]) => execFileSync("sudo", ["tc", ...args], { stdio: "pipe" });
@@ -85,7 +88,7 @@ for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_
   t.after(() => browser.close());
   for (const net of NETS) {
     shape(net);
-    say({ net: net.net, shape: execFileSync("curl", ["-ksS", "-o", "/dev/null", "--connect-to", `${HOST}:443:127.0.0.1:${PORT}`, "-w", "connect %{time_connect} tls %{time_appconnect} first %{time_starttransfer} total %{time_total} bytes/s %{speed_download}", `https://${HOST}/shape-test`]).toString() });
+    say({ net: net.net, shape: (await run("curl", ["-ksS", "--max-time", "60", "-o", "/dev/null", "--connect-to", `${HOST}:443:127.0.0.1:${PORT}`, "-w", "connect %{time_connect} tls %{time_appconnect} first %{time_starttransfer} total %{time_total} bytes/s %{speed_download}", `https://${HOST}/shape-test`])).stdout });
     for (const [n, mode] of ["calm", "calm", "calm", "hasty", "hasty"].entries()) {
       await tick(); served = [];
       // A new context has an empty cache and opens its own connection.
