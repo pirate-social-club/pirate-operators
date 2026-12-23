@@ -281,7 +281,7 @@ export function StatusPage(props: StatusPageProps) {
           )}
         </Show>
       </section>
-      <div class="setup-rows flex flex-col gap-3 pt-7 empty:hidden has-[>:nth-child(5)]:gap-2 has-[>:nth-child(5)]:pt-2 has-[>:nth-child(5)]:[&_.rounded-2xl]:py-3 max-sm:has-[>:nth-child(5)]:[&_.rounded-2xl]:px-4 max-sm:has-[>:nth-child(5)]:[&_.gap-4]:gap-3">
+      <div class="setup-rows flex flex-col gap-3 pt-7 empty:hidden has-[>:nth-child(5)]:gap-2 has-[>:nth-child(5)]:pt-2 has-[>:nth-child(5)]:[&_.rounded-2xl]:py-3 max-sm:has-[>:nth-child(5)]:[&_.rounded-2xl]:px-4 max-sm:has-[>:nth-child(5)]:[&_.gap-4]:gap-3 max-sm:has-[>:nth-child(5)]:[&_.gap-3]:gap-2">
         {props.children}
       </div>
     </SetupShell>
