@@ -85,7 +85,8 @@ export interface DanceClient {
   retained?(): Promise<DanceJournalEntry | null>;
   observe?(reviewId: string, signal?: AbortSignal): Promise<AnyDanceReview>;
   acknowledgeRecovery(commandId?: string): Promise<void>;
-  /** Lets go of a command without an answer that need not be asked again. */
+  /** Lets another dance go first. A command without an answer is sent again
+   * in the background, now and when Dance is next opened. */
   putAside?(commandId: string): Promise<void>;
   resetDefiniteCapture(captureId?: string, settled?: true): Promise<void>;
   dispose(): void;
@@ -381,6 +382,18 @@ export function createDanceClient(options: {
       recovery = null;
     }));
   }
+  let sendingAside = false;
+  /** The same requests as before: the server takes each one once, and refuses
+   * one that a later choice has overtaken. */
+  async function sendAside() {
+    if (sendingAside || !journal.aside) return;
+    sendingAside = true;
+    try {
+      for (const entry of await journal.aside(scope))
+        await send(entry).catch(() => { /* Unanswered, it waits for the next time. */ });
+    } catch { /* Then the journal could not be read. */ }
+    finally { sendingAside = false; }
+  }
   async function mutate<T>(
     subject: string,
     path: string,
@@ -609,6 +622,7 @@ export function createDanceClient(options: {
     recover,
     retained: async () => {
       current();
+      void sendAside();
       const result =
         (await journal.active(scope)) ?? (await journal.latest(scope));
       current();
@@ -622,8 +636,9 @@ export function createDanceClient(options: {
     },
     putAside: async (commandId) => {
       current();
-      await journal.putAside?.(scope, commandId);
+      await journal.putAside?.(scope, commandId, true);
       current();
+      void sendAside();
     },
     resetDefiniteCapture: async (captureId, settled) => {
       current();
