@@ -95,8 +95,9 @@ export async function syncPublicSongs(
 }
 /** Which songs a caller takes. `posted` adds a song that is on the chain while its
  * catalogue entry is still open: people can see and hear it, and nothing is built
- * on it yet. It leaves again if that entry can no longer be finished, which is
- * when its job was ended or the community's configuration has moved on. */
+ * on it yet. It leaves again when its job was ended or the community's
+ * configuration has moved on. An entry that is refused for good does neither:
+ * docs/deferred/early-listing-limits.md. */
 type SongScope = "published" | "posted";
 /** The proved songs this site shows. A withdrawn song is not one of them. */
 export async function publicSongs(

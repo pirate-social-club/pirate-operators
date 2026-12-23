@@ -19,6 +19,13 @@ export interface EarlyPinAuthority {
   currentConfiguration(): Promise<CommunityConfig>;
 }
 
+/** Whether a removal of this root was sent and is not known to be over. The
+ * record is saved before the send, so it also holds after a restart. */
+export const openRemoval = async (db: D1Database, uri: string) => await db.prepare(
+  `SELECT 1 FROM video_pin_removal_attempts a JOIN video_pin_removals r ON r.operation_id=a.operation_id AND r.completed=0
+   JOIN funded_pins f ON f.operation_id=a.operation_id WHERE json_extract(f.intent_json,'$.uri')=?`,
+).bind(uri).first() !== null;
+
 /** Takes back one file of a song that ended before it could be posted. The
  * site's publisher asks for it by job and role. The caller lets no add run at
  * the same time, so a file that another song stores is never removed. */

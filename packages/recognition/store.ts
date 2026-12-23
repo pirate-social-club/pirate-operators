@@ -36,6 +36,8 @@ export const CHECK_REPEATS_AFTER_MS = 2 * 60_000;
  * check that was sent at the end of its lease is over by then. */
 export const EARLIER_CHECK_OVER_AFTER_MS = 150_000;
 export const CHECK_REPEATED = "verification_repeated";
+/** For one file in all. The provider may count each repeat. */
+export const CHECK_REPEATS = 12;
 /** The service looks each minute. After a longer gap, such as an outage, nobody
  * knows what the provider did meanwhile. */
 const LOOKS_UNBROKEN_MS = 10 * 60_000;
@@ -420,7 +422,7 @@ export class RecognitionStore {
   /** When a check without a usable answer is due again, from the journal alone.
    * The pause doubles with every send since the last answer that counted, up to
    * an hour, and runs from the later of the send and a listing read after it. */
-  async repeatCheck(r: Recording): Promise<{ due: boolean; anHour: boolean }> {
+  async repeatCheck(r: Recording): Promise<{ due: boolean; anHour: boolean; usedUp: boolean }> {
     const row = await this.database.withSession("first-primary")
       .prepare(
         `WITH since AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1 AND event_id>
@@ -428,15 +430,17 @@ export class RecognitionStore {
             AND COALESCE(json_extract(evidence_json,'$.reason'),'')<>'${CHECK_REPEATED}'),0))
         SELECT sum(kind='verification_unknown')-sum(kind='verify_released') AS sends,
           max(CASE WHEN kind='verification_unknown' THEN created_at END) AS sent,
-          max(CASE WHEN kind='receipt:lookup' AND json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299 THEN created_at END) AS looked
+          max(CASE WHEN kind='receipt:lookup' AND json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299 THEN created_at END) AS looked,
+          (SELECT count(*) FROM shared_recognition_events WHERE recording_id=?1 AND kind='processing' AND json_extract(evidence_json,'$.reason')='${CHECK_REPEATED}'
+            AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0)) AS repeats
         FROM since`,
       )
       .bind(r.recording_id)
-      .first<{ sends: number | null; sent: number | null; looked: number | null }>();
-    if (!row?.sent) return { due: false, anHour: false };
+      .first<{ sends: number | null; sent: number | null; looked: number | null; repeats: number }>();
+    if (!row?.sent) return { due: false, anHour: false, usedUp: false };
     const now = this.now(),
       pause = Math.min(UNANSWERED_ENDS_AFTER_MS, Math.max(EARLIER_CHECK_OVER_AFTER_MS, CHECK_REPEATS_AFTER_MS * 2 ** Math.min(10, Math.max(0, (row.sends ?? 1) - 1))));
-    return { due: now - Math.max(row.sent, row.looked ?? 0) >= pause, anHour: now - row.sent >= UNANSWERED_ENDS_AFTER_MS };
+    return { due: now - Math.max(row.sent, row.looked ?? 0) >= pause, anHour: now - row.sent >= UNANSWERED_ENDS_AFTER_MS, usedUp: row.repeats >= CHECK_REPEATS };
   }
   async requireClaim(r: Recording) {
     const live = await this.get(r.recording_id);

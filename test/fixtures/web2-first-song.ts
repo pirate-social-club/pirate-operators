@@ -253,6 +253,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       };
     let losePinAck: "any" | "audio" | undefined,
       lostPin = false,
+      loseRemovalOf: string | undefined,
       restarts = 0;
     const originalBeforeRestart = new Map<string, string>(),
       wakes: RecognitionWake[] = [],
@@ -287,6 +288,10 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       }
       if (url.pathname === "/api/v0/pin/rm") {
         const cid = url.searchParams.get("arg")!;
+        if (loseRemovalOf === cid) {
+          loseRemovalOf = undefined;
+          throw Error("explicit removal without an answer, still under way");
+        }
         assert.ok(c.contents.delete(cid), "only a stored file is removed");
         return Response.json({ Pins: [cid] });
       }
@@ -1214,6 +1219,10 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       sentPins: () => sentPins.map((pin) => ({ ...pin })),
       loseNextPinAcknowledgement(file: "any" | "audio" = "any") {
         losePinAck = file;
+      },
+      /** The next removal of this file gets no answer. The test lets it land. */
+      loseNextRemoval(uri: string) {
+        loseRemovalOf = uri.slice(7);
       },
       assertPublicSong,
       async assertCanonicalBoundaries(song: Song) {

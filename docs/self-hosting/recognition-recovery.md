@@ -88,9 +88,11 @@ failed. A request without an answer is not a failure by itself.
 
 The check of a stored file only listens and changes nothing at the provider. If
 it got no usable answer and our finished file is listed, the service asks it
-again after 2.5, 4, 8, 16 and 32 minutes and then every hour, without an end. A
-check that was never answered goes on under its first charge. An answer about
-the request or our own access, such as a used-up limit, counts as no answer.
+again after 2.5, 4, 8, 16 and 32 minutes and then every hour, twelve times in
+all for one file. An hour after the last repeat the song ends. A check that was
+never answered goes on under its first charge. An answer about the request or
+our own access, such as a used-up limit, counts as no answer, but the next
+repeat is charged anew. The provider may count each repeat.
 
 If exactly one of several files carries the recording's own marker, the service
 uses that one and nothing ends.
@@ -296,7 +298,8 @@ These stay held, and every community waits, until a reviewed repair:
 - A single file with the title but another marker.
 - A match against a recording the service does not know, or no match for audio
   that another creator has public, or had public before.
-- Altered or incomplete saved evidence.
+- Altered or incomplete saved evidence of a lookup. Unclear evidence about the
+  upload of a failed recording does not hold the song: it ends after an hour.
 - A song whose community's authority or connection does not return. It reports
   `automatic`, because the service can finish it as soon as that returns.
 - A recording that needs another lookup after the fixed lookup allowance is used
