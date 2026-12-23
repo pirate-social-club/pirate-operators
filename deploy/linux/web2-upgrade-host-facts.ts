@@ -10,6 +10,7 @@ import { parseInstallationPlanCommitment } from "../../packages/community/web2-i
 import { hash } from "./backend-state.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
+import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
 import type { TelegramExpectation } from "./web2-upgrade-telegram.ts";
@@ -23,6 +24,7 @@ async function installed(service: string) {
   }>(service, MAX);
   const backend = await readPrivateJSON<{
     bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; wizardDirectory: string; controlDirectory: string;
+    dns: { serverIpv4: string }; ensMirrorAdmissionFile?: string;
   }>(join(dirname(service), "service-secrets/backend.json"), MAX);
   const bootstrap = verifyRecord(boot.release, boot.trust);
   const policy = verifyRecord(backend.bindingPolicy, boot.trust);
@@ -55,6 +57,8 @@ const actions = {
     assert((policy as { liveClient?: { shipmentSha256?: string } }).liveClient?.shipmentSha256 === undefined,
       "web2_upgrade_staged_client_unsupported");
     const admission = verifyRecord(await readPrivateJSON<SignedRecord<{ expiresAt: number }>>(policy.currentAdmissionFile), boot.trust);
+    const original = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+      join(policy.bindingDirectory, "web2-original.json"), MAX), boot.trust);
     const { frontPort, innerPort } = await readPrivateJSON<{ frontPort: number; innerPort: number }>(boot.runtimeProfileFile, MAX);
     return {
       service: input.current, installationId: policy.installationId, origin: policy.origin, generation: policy.generation,
@@ -64,6 +68,11 @@ const actions = {
       databaseDirectory: policy.graph.stateRoots.database, maintenanceDirectory: policy.target.maintenanceDirectory,
       socketDirectory: dirname(policy.graph.readbackKeyFile), docker: policy.target.docker, dockerSha256: policy.target.dockerSha256,
       ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: await telegram(policy, backend.wizardDirectory),
+      communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
+      names: {
+        hns: policy.ingress.hnsRedirect !== undefined,
+        ens: policy.ensMirrorAdmissionSha256 !== undefined || backend.ensMirrorAdmissionFile !== undefined,
+      },
       containers: policy.target.containers.map(({ key, name, user, argv, network, ports }) => ({ key, name, user, argv, network, ports })),
     };
   },

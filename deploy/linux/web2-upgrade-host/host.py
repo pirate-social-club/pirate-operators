@@ -30,6 +30,11 @@ def spare_ports():
         return [one.getsockname()[1], two.getsockname()[1]]
 
 
+def low_ports_restricted():
+    """Caddy gets no capability when it serves two names, so it needs a low floor."""
+    return int(Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text()) > 80
+
+
 def port_free(port):
     for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
         try:
@@ -70,6 +75,8 @@ def healthy(origin, address=None):
 
 
 class Host(Machine):
+    low_ports_restricted = staticmethod(low_ports_restricted)
+
     def check_space(self):
         """What the release's own check wants, and a little more. That check comes
         after the stop, so a refusal there costs an outage."""
@@ -135,9 +142,11 @@ class Host(Machine):
                                                        "databaseDirectory", "maintenanceDirectory", "socketDirectory", "controlDirectory"))
                     and number(f["generation"], 1, 2 ** 31) and f["nextGeneration"] == f["generation"] + 1
                     and number(f["priorExpiresAt"], 1, 2 ** 53) and number(f["priorAdmissionExpiresAt"], 1, 2 ** 53)
+                    and re.fullmatch("0x[0-9a-fA-F]{64}", f["communityId"]) and f["names"].keys() == {"hns", "ens"}
+                    and all(type(v) is bool for v in f["names"].values()) and socket.inet_pton(socket.AF_INET, f["serverIpv4"])
                     and len(f["ports"]) == 2 and all(number(p, 1, 65535) for p in f["ports"])
                     and re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", f["origin"]) and f["containers"] and all(map(container, f["containers"])))
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, AttributeError, OSError):
             good = False
         require(good, "installed_facts_unexpected")
         return f

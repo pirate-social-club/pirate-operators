@@ -182,7 +182,7 @@ class Server:
 class Owner:
     """Prepares and signs at once."""
     def __init__(self, h, folder): self.h = h
-    def all(self): assert self.h.active(WEB)
+    def all(self, ask=False): assert self.h.active(WEB)
     def rest(self): self.h.done.update(owner=True, plan=PLAN)
 
 

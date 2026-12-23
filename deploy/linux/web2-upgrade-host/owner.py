@@ -9,6 +9,7 @@ import time
 
 from base import KEYS, Stop, canonical_digest, digest, plain_path, require, say
 from host import port_free, spare_ports
+from names import Names
 from prepare import Copy, installed
 from units import agent_unit, web_unit
 
@@ -33,7 +34,9 @@ def ssh_login():
     return None
 
 
-class Approved(Copy):
+class Approved(Names, Copy):
+    ssh = staticmethod(ssh_login)
+
     def ports(self):
         """The same address on a repeat, unless something else took a port."""
         saved = self.h.done.get("pagePorts")
@@ -46,7 +49,7 @@ class Approved(Copy):
         folder = self.w / f"owner-{first['requestSha256'][:16]}-{attempt}"
         page, access = folder / "page.json", str(folder / "owner-access.txt")
         front, inner = self.ports()
-        ssh = ssh_login()
+        ssh = self.ssh()
         text = json.dumps({
             "schema": "pirate.web2-upgrade-approval-page/1", "prepareFile": first["config"], "planDigest": first["plan"],
             "requestSha256": first["requestSha256"], "reviewSha256": first["reviewSha256"], "directory": str(folder),
@@ -54,7 +57,7 @@ class Approved(Copy):
             "frontPort": front, "innerPort": inner, **({"ssh": ssh} if ssh else {})})
         pin = self.h.put(page, text)
         if not self.h.present(folder / "owner-approval.json"):
-            say(status="owner_page_opening", readThisFile=access, attempt=attempt, next="The page is being prepared until this file exists. It holds the SSH command, the address and the code for the owner.")
+            say(status="owner_page_opening", readThisFile=access, attempt=attempt, next="The page is being prepared until this file exists. It holds the SSH command and the link for the owner.")
             waiting = Stop("awaiting_owner_approval", 3, readThisFile=access, attempt=attempt)
             try:
                 done = self.h.page_tool("serve", str(page), pin, check=False)

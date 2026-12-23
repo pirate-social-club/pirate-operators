@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
+import { CID } from "multiformats/cid";
+import { create as createDigest } from "multiformats/hashes/digest";
 import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
@@ -450,6 +452,8 @@ async function stageUpgradeBee(boot: Web2BootstrapRelease, source: string, archi
 interface SyntheticFixtureOptions {
   /** The installed policy names this redirect. Its folder is outside the fixture. */
   hnsRedirect?: PublicIngress["hnsRedirect"];
+  /** Ports 80 and 443 with a public certificate, as on a real server. */
+  publicPorts?: boolean;
   bee?: { source?: string };
   /** Release notes shipped with the installed and the new release. */
   notes?: { prior?: string; candidate?: string };
@@ -609,9 +613,9 @@ async function createSyntheticFixture(
     executableSha256: "33".repeat(32),
     configurationFile: join(bindingDir, "ingress.caddyfile"),
     dataDirectory: caddyDataDir,
-    httpPort: 18080,
-    httpsPort: opts.hnsRedirect ? 443 : 19443,
-    tls: { kind: "local-fixture-ca" },
+    httpPort: opts.publicPorts ? 80 : 18080,
+    httpsPort: opts.hnsRedirect || opts.publicPorts ? 443 : 19443,
+    tls: opts.publicPorts ? { kind: "public-acme", directory: "https://acme.example.test/directory" } : { kind: "local-fixture-ca" },
     ...(opts.hnsRedirect ? { hnsRedirect: opts.hnsRedirect } : {}),
   };
 
@@ -1129,7 +1133,7 @@ async function createSyntheticFixture(
     ...(Object.hasOwn(opts, "ensMirrorAdmissionFile")
       ? { ensMirrorAdmissionFile: opts.ensMirrorAdmissionFile } : {}),
     dns: { serverIpv4: "1.1.1.1" },
-    canonicalIngress: { port: 19443, caFile: upstreamCaFile },
+    canonicalIngress: { port: opts.publicPorts ? 443 : 19443, caFile: upstreamCaFile },
     wizard: {
       notice: "Test notice",
       deployment: originalPlanBody.draft.deployment,
@@ -3306,6 +3310,97 @@ describe("Web2 owner upgrade approval", () => {
     await assert.rejects(loadUpgradeReview(cfg, () => restartDeadlineAt), /web2_upgrade_approval_expired/);
   });
 
+  // How adding a name could go wrong:
+  // 1. the signed policy, the switch or the owner's page leaves a name out, or names another one;
+  // 2. a page of another release, site or community, or changed bytes, are signed;
+  // 3. a certificate that cannot serve is signed;
+  // 4. an upgrade replaces the name that a site already has;
+  // 5. an upgrade without names changes.
+  it("adds a Handshake name and an ENS name to a running site under one approval", async (t) => {
+    const outside = await mkdtemp(join(tmpdir(), "added-names-"));
+    t.after(() => rm(outside, { recursive: true, force: true }));
+    const hnsRedirect = await sharedLeaf(outside), other = await sharedLeaf(outside);
+    const archive = "an invented archive", carFile = join(outside, "ens/site.car");
+    await writePrivateFile(carFile, archive);
+    const rootCid = CID.createV1(0x70, createDigest(0x12, Buffer.from(sha256(archive), "hex"))).toString();
+
+    const site = async (options: SyntheticFixtureOptions = {}) => {
+      const fx = await createSyntheticFixture({ publicPorts: true, ...options });
+      t.after(() => fx.cleanup());
+      const { approval: _approval, primaryBuild, pairedBuild: _paired, ...rest } = fx.config;
+      const shipped = await shipRelease(join(fx.root, "shipment"), {
+        ...primaryBuild, sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
+        root: fx.candidateReleaseRoot, fileModesDigest: fx.approvalBody.fileModesDigest, lockfiles: fx.approvalBody.lockfiles,
+      });
+      let runs = 0;
+      const configured = (names: object, outputDirectory: string) =>
+        ({ ...rest, candidate: { ...rest.candidate, ...names }, outputs: { outputDirectory }, release: { ...shipped, restartDeadlineAt: BASE_TIME + 60_000 } });
+      const admission = async (change: { receipt?: object; body?: object } = {}) => {
+        const file = join(outside, `ens/admission-${++runs}-${sha256(fx.root).slice(0, 8)}.json`);
+        const text = JSON.stringify(signRecord({
+          schema: "pirate.web2-ens-mirror-admission/1", installationId: INSTALLATION_ID, canonicalOrigin: ORIGIN,
+          receipt: { schema: "pirate.listener-offline-check/1", canonicalOrigin: ORIGIN, expectedCommunityId: COMMUNITY_ID,
+            sourceCommit: GEN2_SOURCE_HEAD, rootCid, carSha256: sha256(archive), releaseManifestSha256: "cd".repeat(32), ...change.receipt },
+          carFile, ensConfig: { rpcUrl: "https://ethereum.example.test", keyLabel: "pirate-test", allowCreate: true, ens: "my-songs.eth" },
+          ...change.body,
+        }, fx.hostIssuer.trust, fx.hostIssuer.privateKey));
+        await writePrivateFile(file, text);
+        return { file, sha256: sha256(text) };
+      };
+      const refused = async (names: object, code: RegExp) => {
+        const file = join(fx.root, `refused-${++runs}.json`), out = join(fx.root, `refused-${runs}`);
+        await writePrivateFile(file, JSON.stringify(configured(names, out)));
+        await assert.rejects(prepareWeb2UpgradeCandidate(file, { now: () => BASE_TIME }), code);
+        await assert.rejects(lstat(out), { code: "ENOENT" });
+      };
+      const prepared = async (names: object) => {
+        await writePrivateFile(fx.configFile, JSON.stringify(configured(names, rest.outputs.outputDirectory)));
+        const { cfg: { expectedTrustPublicKeySha256: _key, ...page }, request, outcome } = await open(fx);
+        const review = await readPrivateJSON<Web2UpgradeReviewDiff>(outcome.outputPaths.reviewDiffFile);
+        const operation = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outcome.outputPaths.operationConfigFile);
+        const { view } = await loadUpgradeReview({ ...page, shipmentSha256: shipped.shipmentSha256 }, () => BASE_TIME);
+        return { request, review, operation, view, text: (label: string) => view.changes.find((row) => row.label === label)?.text };
+      };
+      return { fx, admission, refused, prepared };
+    };
+
+    const s = await site(), ensMirrorAdmission = await s.admission();
+    const both = await s.prepared({ hnsRedirect, ensMirrorAdmission });
+    const next = both.request.successorPolicyBody;
+    assert.deepEqual(next.ingress, { ...s.fx.priorPolicyBody.ingress, hnsRedirect });
+    assert.equal(next.ensMirrorAdmissionSha256, ensMirrorAdmission.sha256);
+    assert.deepEqual(next.graph.applicationBindings.find((row) => row.name === "COMMUNITY_MIRRORS_JSON")?.text, JSON.stringify([rootCid]));
+    assert.equal(both.operation.ensMirrorAdmissionFile, ensMirrorAdmission.file);
+    assert.deepEqual(both.review.addedNames, { hns: hnsRedirect.hnsHostname, ens: "my-songs.eth" });
+    // The owner signs the redirect itself, and reads both names.
+    assert.equal(both.request.targetDigest, web2TargetDigest(next.target, next.ingress, next.nativeRuntimeDirectory));
+    assert.equal(both.text("Handshake name"), `Adds ${hnsRedirect.hnsHostname}. It sends visitors to community.example.test.`);
+    assert.equal(both.text("ENS name"), "Adds my-songs.eth. Publish it from Status after the upgrade.");
+
+    await s.refused({ ensMirrorAdmission: { ...ensMirrorAdmission, sha256: "0".repeat(64) } }, /web2_prepare_ens_admission_invalid/);
+    await s.refused({ ensMirrorAdmission: await s.admission({ receipt: { sourceCommit: GEN1_SOURCE_HEAD } }) }, /web2_prepare_ens_admission_invalid/);
+    await s.refused({ ensMirrorAdmission: await s.admission({ receipt: { expectedCommunityId: "0x" + "9".repeat(64) } }) }, /web2_prepare_ens_admission_invalid/);
+    await s.refused({ ensMirrorAdmission: await s.admission({ body: { installationId: "0x" + "9".repeat(64) } }) }, /web2_prepare_ens_admission_invalid/);
+    await writePrivateFile(carFile, archive + "!");
+    await s.refused({ ensMirrorAdmission }, /web2_prepare_ens_admission_invalid/);
+    await writePrivateFile(carFile, archive);
+    await s.refused({ hnsRedirect: { ...hnsRedirect, tlsCertSha256: other.tlsCertSha256 } }, /./);
+    await s.refused({ hnsRedirect: { ...hnsRedirect, hnsHostname: "other.hns-test" } }, /./);
+
+    // A site that has a name keeps it.
+    const named = await site({ hnsRedirect });
+    await named.refused({ hnsRedirect: other }, /web2_prepare_hns_name_installed/);
+    const listener = { prior: true, candidate: "listed" as const };
+    const published = await site({ listener, ensMirrorAdmissionFile: "/srv/pirate/ens-mirror-admission.json" });
+    await published.refused({ ensMirrorAdmission: await published.admission() }, /web2_prepare_ens_name_installed/);
+
+    const plain = await (await site()).prepared({});
+    assert.equal(plain.request.successorPolicyBody.ingress.hnsRedirect, undefined);
+    assert.equal(plain.request.successorPolicyBody.ensMirrorAdmissionSha256, undefined);
+    assert(!Object.hasOwn(plain.review, "addedNames"));
+    assert.equal(plain.text("ENS name") ?? plain.text("Handshake name"), undefined);
+  });
+
   it("refuses expiry, an unreachable chain, replaced records and an approval made for another upgrade", async (t) => {
     const client = await chain(t);
     const fx = await createSyntheticFixture();
@@ -3530,6 +3625,9 @@ describe("Web2 owner upgrade approval", () => {
     const silent: Array<[string, (next: any) => void]> = [
       ["origin", (n) => { n.origin = "https://other.example.test"; }],
       ["hostFingerprint", (n) => { n.hostFingerprint = "another-host"; }],
+      ["ingress", (n) => { n.ingress.dataDirectory = "/elsewhere"; }],
+      // Nobody said which name this is.
+      ["ensMirrorAdmissionSha256", (n) => { n.ensMirrorAdmissionSha256 = "ab".repeat(32); }],
       ["unknownField", (n) => { n.unknownField = true; }],
       ["live.price", goLive({ ...live, price: "1" })],
       ["privatePractice.learning.unknown", (n) => { n.privatePractice = { learning: { unknown: 1 } }; }],

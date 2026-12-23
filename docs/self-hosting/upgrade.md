@@ -17,7 +17,23 @@ Then run:
 sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 ```
 
-Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+
+## Add a name
+
+A site that runs can get a name only together with a new release. The command refuses the release that is already installed, so without a newer release there is no way to add one.
+
+```sh
+sudo community-upgrade /srv/release-folder RELEASE_DIGEST --names
+```
+
+The command first opens a page for the names and prints `readThisFile`. That file holds the SSH command and the link for the owner. The page offers only the kind of name that the site does not have yet. It shows the records to set for a Handshake name at once. The site keeps running, and the command waits until the owner has pressed Finish. Then it prepares the upgrade and opens the page for the approval, which lists the new names. So the owner opens two links and signs once.
+
+If the page is closed early, the command ends with 3. A repeat opens it again, with or without `--names`. To change the names before the upgrade begins, repeat with `--names`. To leave them out, choose Continue without names there.
+
+A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Status in the Wizard. If the name already shows other IPNS content, clear its Content record in the ENS app first.
+
+An upgrade cannot change or remove a name that the site has.
 
 ## The first time
 
@@ -36,7 +52,7 @@ Whatever copy starts, it takes the program for this upgrade from the release wit
 
 ## What happens
 
-The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. Only root and the service account can read that file, so open it with `sudo cat`. It holds one SSH command, the address of the owner's page and a code. The page listens only on the server itself, so the owner needs an SSH login or help from the operator. Run the SSH command on the computer with the owner's wallet, open the address there and enter the code. If you reach the server through a router or a jump host, use your usual address in the SSH command.
+The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. Only root and the service account can read that file, so open it with `sudo cat`. It holds one SSH command and a link to the owner's page. The page listens only on the server itself, so the owner needs an SSH login or help from the operator. Run the SSH command on the computer with the owner's wallet, then open the link there. If it was sent in a message, copy it into the address bar. If you reach the server through a router or a jump host, use your usual address in the SSH command.
 
 The page shows the version and the release digest. Compare both with the release page before you approve with the owner's wallet.
 
@@ -66,4 +82,4 @@ After each start, the server tries at most six times to finish by itself. Then i
 
 ## What it does not do
 
-It changes only the version. A new Docker program, a new bot, a new name or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It changes only the version, and adds the names that the owner chose with `--names`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
