@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { CommunitySessionView } from "../api-contract.ts";
 import { Button, Input, Spinner } from "../design-system.ts";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
@@ -164,6 +164,7 @@ export function LiveOrder(props: {
           throw failure;
         }
       },
+      justAsked: untrack(() => view()?.answered),
       patienceMs: confirmationWindowMs,
       onQuiet: setQuiet,
     });

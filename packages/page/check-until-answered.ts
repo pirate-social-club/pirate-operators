@@ -29,6 +29,8 @@ export function checkUntilAnswered(options: {
    * with the question, so a late answer can be told apart.
    */
   ask(signal: AbortSignal): Promise<boolean | "quiet">;
+  /** An answer has just come, so the first look waits a moment. */
+  justAsked?: boolean;
   /** How long an answer may normally take. */
   patienceMs: number;
   onQuiet(quiet: boolean): void;
@@ -86,7 +88,8 @@ export function checkUntilAnswered(options: {
   };
   page.addEventListener("visibilitychange", shown);
   // Not in the caller's own turn, which may still be setting things up.
-  queueMicrotask(() => void look());
+  if (options.justAsked) timer = setTimeout(() => void look(), EARLY[asked++]);
+  else queueMicrotask(() => void look());
   return {
     stop,
     again() {

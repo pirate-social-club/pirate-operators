@@ -131,8 +131,10 @@ test("a paid host recovers the same reservation and waits for private readiness 
   await expect(page.getByText(/Preparing storage/)).toBeVisible();
   expect(state.camera).toBe(0);
   await expect(button(page, "Go live")).toHaveCount(0);
+  // Once the service has seen the purchase, the page follows it by itself.
+  await expect(button(page, "Verify purchase")).toHaveCount(0);
   state.ready = true;
-  await button(page, "Verify purchase").click();
+  await expect(page.getByText("Storage is ready.")).toBeVisible({timeout: 15_000});
   await expect(page.getByRole("link", {name: "Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   await expect(button(page, "Open camera")).toBeVisible();
@@ -276,8 +278,14 @@ async function wallet(page: Page, buy = () => Promise.resolve(purchase)) {
 test("the payer sees the exact calls and fees, chooses twice and cannot spend again after reload", async ({page}) => {
   const {state, visit} = checkout();
   const {calls,sends} = await wallet(page);
+  // What the service answers while the page follows the purchase by itself.
+  let service: "down" | "waiting" | "up" = "down";
   await page.setViewportSize({width: 375, height: 812});
   await visit(page, "payer", payment);
+  await page.route(origin + "/api/live/payment-confirmation/" + handle, route =>
+    service === "down" ? route.fulfill({status: 503, json: {}})
+      : service === "waiting" ? route.fulfill({json: {handle, chainId: 100, phase: "waiting"}})
+        : route.fallback());
   await button(page, "Review wallet order").click();
   await expect(page.getByText(payer, { exact: true })).toBeVisible();
   await expect(page.getByText(owner, { exact: true })).toBeVisible();
@@ -296,26 +304,20 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
     .toHaveAttribute("href","https://gnosisscan.io/tx/" + approval);
   const common = {chainId: "0x64", from: payer, value: "0x0"};
   expect(sends()).toEqual([{...common, to: token, data: review.approval}]);
-  await button(page, "Check wallet").click();
+  // The approval confirms without a press. Buying stays a separate choice.
   await expect(button(page, "Buy storage")).toBeVisible();
   expect(sends()).toHaveLength(1);
   await button(page, "Buy storage").click();
   await expect(page.getByRole("link", {name:"Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   expect(sends()).toEqual([{...common, to: token, data: review.approval}, {...common, to: postage, data: review.purchase}]);
-  await page.route(origin + "/api/live/payment-confirmation/" + handle,
-    route => route.fulfill({status: 503, json: {}}), {times: 1});
-  await button(page, "Verify purchase").click();
-  await expect(page.getByRole("alert")).toContainText("couldn’t check the purchase");
-  await expect(page.getByRole("link", {name:"Purchase transaction"})).toBeVisible();
-  await expect(page.getByText("Purchase sent. Check again after it confirms.")).toBeVisible();
+  await expect(page.getByText("Checking your payment. Don’t pay again.")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(button(page, "Verify purchase")).toHaveCount(0);
   for (const action of ["Review wallet order", "Approve xBZZ", "Buy storage"])
     await expect(button(page, action)).toHaveCount(0);
-  await page.route(origin + "/api/live/payment-confirmation/" + handle,
-    route => route.fulfill({json: {handle, chainId: 100, phase: "waiting"}}), {times: 1});
-  await button(page, "Verify purchase").click();
-  await expect(button(page, "Verify purchase")).toBeEnabled();
-  await expect(page.getByText("The purchase hasn’t been found yet. Don’t pay again. Check again shortly.")).toBeVisible();
+  service = "waiting";
+  await expect(page.getByText("Not found yet. Don’t pay again.")).toBeVisible({timeout: 15_000});
   await expect(page.getByText(/no longer visible|No payment found/)).toHaveCount(0);
   await expect(page.getByText(payer, {exact: true})).toBeVisible();
   await expect(page.getByRole("link", {name:"Approval transaction"})).toBeVisible();
@@ -330,14 +332,15 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await expect(page.getByRole("link", {name:"Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   state.expired = true;
-  await button(page, "Verify purchase").click();
-  await expect(button(page, "Verify purchase")).toBeEnabled();
-  await expect(page.getByText("The quote has expired. Check your purchase before paying again.")).toBeVisible();
+  service = "up";
+  await expect(page.getByText("The quote has expired. Check your purchase before paying again.")).toBeVisible({timeout: 15_000});
+  await expect(button(page, "Check again")).toBeEnabled();
   await expect(page.getByText(/no longer visible|No payment found/)).toHaveCount(0);
   await expect(page.getByRole("link", {name:"Purchase transaction"}))
     .toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   await expect(button(page, "Review wallet order")).toHaveCount(0);
   state.expired = false;
+  service = "down";
   await page.reload();
   await button(page, "Review wallet order").click();
   await expect(page.getByText(/already submitted a purchase/)).toBeVisible();
@@ -350,8 +353,8 @@ test("the payer sees the exact calls and fees, chooses twice and cannot spend ag
   await expect(button(page, "Approve xBZZ")).toHaveCount(0);
   await expect(button(page, "Buy storage")).toHaveCount(0);
   state.ready = true;
-  await button(page,"Verify purchase").click();
-  await expect(page.getByText(/Storage is ready/)).toBeVisible();
+  service = "up";
+  await expect(page.getByText(/Storage is ready/)).toBeVisible({timeout: 15_000});
   await expect(button(page, "Go live")).toHaveCount(0);
   expect(sends()).toHaveLength(2);
 });
@@ -373,7 +376,8 @@ test("a failed verification during wallet preflight prevents dispatch until a fr
   };
 
   for (const action of ["Approve xBZZ", "Buy storage"]) {
-    await button(page, "Check wallet").click();
+    // After the approval the next step is offered by itself.
+    if (action === "Approve xBZZ") await button(page, "Check wallet").click();
     await expect(button(page, action)).toBeVisible();
     const before = sends();
     let release!: () => void;
@@ -409,15 +413,17 @@ test("closing a review during a wallet purchase keeps the warning without invent
   const held = new Promise<string>(resolve => { finish = resolve; });
   const {sends} = await wallet(page, () => held);
   await visit(page, "payer", payment);
-  for (const step of ["Review wallet order", "Connect wallet", "Check wallet", "Approve xBZZ", "Check wallet", "Buy storage"])
+  for (const step of ["Review wallet order", "Connect wallet", "Check wallet", "Approve xBZZ", "Buy storage"])
     await button(page, step).click();
   await expect.poll(() => sends().length).toBe(2);
+  await page.route(origin + "/api/live/payment-confirmation/" + handle,
+    route => route.fulfill({status: 503, json: {}}));
   await button(page, "Close review").click();
   try {
     await expect(page.getByText("Check your wallet. Don’t pay again.")).toBeVisible();
     await expect(button(page, "Review wallet order")).toHaveCount(0);
     await expect(page.getByRole("link", {name:"Purchase transaction"})).toHaveCount(0);
-    await expect(button(page, "Verify purchase")).toBeEnabled();
+    await expect(button(page, "Verify purchase")).toHaveCount(0);
   } finally { finish(purchase); }
 });
 
@@ -473,46 +479,53 @@ for (const role of ["payer", "other"] as const) {
   });
 }
 
-test("a pending purchase stays visible across expiry, verification errors and replacement", async ({page}) => {
+test("a pending purchase stays visible across failed checks, a disappearance and replacement", async ({page}) => {
+  test.setTimeout(75_000);
   const {visit} = checkout();
   await visit(page, "payer", payment);
-  const check = button(page, "Verify purchase");
   const pay = button(page, "Review wallet order");
+  const again = button(page, "Check again");
   const link = page.getByRole("link", {name: "Purchase transaction"});
-  const url = origin + "/api/live/payment-confirmation/" + handle;
   const pending = "0x" + "8".repeat(64);
+  let service: number | "timeout" | "malformed" | "seen" | "gone" | "up" = 503;
+  await page.route(origin + "/api/live/payment-confirmation/" + handle, route =>
+    service === "up" ? route.fallback()
+      : service === "timeout" ? route.abort("timedout")
+        : service === "malformed" ? route.fulfill({body: "invalid"})
+          : typeof service === "number" ? route.fulfill({status: service, json: {}})
+            : route.fulfill({json: service === "gone" ? {handle, chainId: 100, phase: "waiting"}
+              : {handle, chainId: 100, phase: "confirming", tx: pending, validUntilMs: Date.now() + 60_000}}));
   await expect(pay).toBeVisible();
-  await page.route(url, route => route.fulfill({status: 503, json: {}}), {times: 1});
-  await check.click();
+  await button(page, "Verify purchase").click();
   await expect(page.getByRole("alert")).toContainText("couldn’t check the purchase");
   await expect(pay).toHaveCount(0);
-  await page.route(url, route => route.fulfill({json: {
-    handle, chainId: 100, phase: "confirming", tx: pending, validUntilMs: Date.now() + 1000,
-  }}), {times: 1});
-  await check.click();
+  service = "seen";
+  await button(page, "Verify purchase").click();
   await expect(page.getByText(/Confirming payment/)).toBeVisible();
-  await expect(page.getByText(/refresh the storage check/)).toBeVisible();
   await expect(pay).toHaveCount(0);
-  await page.route(url, route => route.fulfill({
-    json: {handle, chainId: 100, phase: "waiting"},
-  }), {times: 1});
-  await check.click();
-  await expect(page.getByText(/no longer visible/)).toBeVisible();
+  service = "gone";
+  await expect(page.getByText(/no longer visible/)).toBeVisible({timeout: 15_000});
   await expect(page.getByText(/No payment found/)).toHaveCount(0);
   await expect(pay).toHaveCount(0);
-  for (const failure of [401, 403, 404, 503, "timeout", "malformed"]) {
-    await page.route(url, route => failure === "timeout" ? route.abort("timedout")
-      : failure === "malformed" ? route.fulfill({body: "invalid"})
-      : route.fulfill({status: Number(failure), json: {}}), {times: 1});
-    await check.click();
-    await expect(check).toBeEnabled();
-    await expect(page.getByRole("alert")).toHaveText(failure === 401 || failure === 403
-      ? /Sign in again/ : failure === 404 ? /Couldn’t find this purchase/ : /couldn’t check the purchase/);
+  // A refusal only a person can settle is shown at once.
+  for (const refusal of [401, 403, 404]) {
+    service = refusal;
+    await again.click();
+    await expect(page.getByRole("alert")).toHaveText(refusal === 404 ? /Couldn’t find this purchase/ : /Sign in again/);
     await expect(link).toHaveAttribute("href", "https://gnosisscan.io/tx/" + pending);
     await expect(pay).toHaveCount(0);
   }
-  await check.click();
-  await expect(page.getByText(/Preparing storage/)).toBeVisible();
+  // Any other failed read is no answer: the page keeps what it knew and asks on.
+  await again.click();
+  for (const failure of [503, "timeout", "malformed"] as const) {
+    service = failure;
+    await page.waitForRequest(/payment-confirmation/, {timeout: 15_000});
+    await expect(link).toHaveAttribute("href", "https://gnosisscan.io/tx/" + pending);
+    await expect(pay).toHaveCount(0);
+  }
+  service = "up";
+  if (await again.count()) await again.click();
+  await expect(page.getByText(/Preparing storage/)).toBeVisible({timeout: 15_000});
   await expect(link).toHaveAttribute("href", "https://gnosisscan.io/tx/" + purchase);
   await expect(pay).toHaveCount(0);
 });

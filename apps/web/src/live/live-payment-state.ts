@@ -201,6 +201,7 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     recorded: purchase.kind === "recorded" || purchase.kind === "released" ? purchase.tx : undefined,
     ready: result?.phase === "ready" ? result : undefined,
     checking,
+    answered: result !== undefined,
     sent: purchase.kind !== "none",
     /** Something was sent and only the service can say what became of it. */
     follow: purchase.kind !== "none" && purchase.kind !== "released" &&
