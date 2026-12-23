@@ -2245,7 +2245,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "addresses"}>
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
-                  handshakeName={handshake() === null ? null : handshake()?.hostname}
+                  handshakeName={handshake()?.hostname}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go("add-domain")}
                   onContinue={() => void leaveAddresses()}

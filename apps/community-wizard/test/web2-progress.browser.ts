@@ -132,7 +132,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     const heading = (p: Page, name: string) => p.getByRole("heading", { level: 1, name, exact: true });
     const rows = (p: Page) =>
       p.locator('section[aria-busy="true"] ol > li').evaluateAll((items) =>
-        items.map((li) => `${li.getAttribute("aria-current") ? "now" : li.querySelector(".text-success") ? "done" : "todo"} ${li.textContent!.trim()}`),
+        items.map((li) => `${li.getAttribute("aria-current") ? "now" : li.querySelector(".text-success") ? "done" : "todo"} ${li.querySelector("[data-wait-step]")!.textContent!.trim()}`),
       );
     const shot = (p: Page, name: string) => p.screenshot({ path: info.outputPath(`installed-${name}.png`) });
     const stopped = (p: Page) => p.locator("[data-reason]").count();

@@ -61,9 +61,8 @@ export function NamePage(props: FieldPageProps & { error?: "empty" }) {
 export interface AddressesPageProps {
   /** The connected domain. Omit until one is connected. */
   domain?: string;
-  /** The Handshake name chosen in host setup. Null when there is none. Omit
-   * while it is not known: no line. */
-  handshakeName?: string | null;
+  /** The Handshake name chosen in host setup, if there is one. */
+  handshakeName?: string;
   onAdd?: () => void;
   /** Change a connected domain; the domain name becomes a button. */
   onEdit?: () => void;
@@ -90,9 +89,6 @@ export function AddressesPage(props: AddressesPageProps) {
             <p class="text-sm leading-5 text-muted-foreground">Set on your server.</p>
           </section>
         )}
-      </Show>
-      <Show when={props.handshakeName === null}>
-        <p class="text-sm leading-5 text-muted-foreground">No Handshake TLD.</p>
       </Show>
       <SetupAction disabled={!props.domain} label="Continue" onClick={props.onContinue} />
     </SetupShell>
