@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { inflateSync } from "node:zlib";
 import { createWeb2Setup, type Web2SetupInputs } from "../apps/community-wizard/server/web2-setup.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2Journal, web2Wire } from "../apps/community-wizard/server/web2-journal.ts";
@@ -173,6 +174,16 @@ test("installed Web2 community exposes only the images approved for this draft",
     assert.equal(response.status, 200, JSON.stringify(community));
     assert.equal(community.name, selected.name);
     assert(!JSON.stringify(community).includes(jpeg));
+    const manifest = (await (await call("/api/public/community/app.webmanifest")).json()) as { name: string };
+    assert.equal(manifest.name, selected.name);
+    const icon = Buffer.from(await (await call("/api/public/community/icon-192.png")).arrayBuffer());
+    // Our encoder writes one IDAT chunk after the header, each row behind a zero filter byte.
+    const rows = inflateSync(icon.subarray(41, 41 + icon.readUInt32BE(33)));
+    const colors = new Set<number>();
+    for (let row = 0; row < 192; row++)
+      for (let column = 0; column < 192; column++) colors.add(rows.readUInt32BE(row * 769 + 1 + column * 4));
+    // The fixture picture is one flat colour. The neutral icon is a ring and a dot.
+    assert.equal(colors.size === 1, Boolean(images?.avatar));
     for (const kind of ["avatar", "cover"] as const) {
       const path = "/api/public/community/" + kind + ".jpg";
       const photo = await call(path);

@@ -586,3 +586,36 @@ for (const view of ["feed", "song"] as const) {
     await context.close();
   });
 }
+
+test("a phone can install the community from its own site, and the ENS page offers no install", async ({ browser }) => {
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+  await page.goto(`${harness.canonicalOrigin}/`);
+  // Chromium's own reading of the page: the CSP, the content type and the JSON.
+  const devtools = await context.newCDPSession(page);
+  const app = await devtools.send("Page.getAppManifest");
+  expect(app.url).toBe(`${harness.canonicalOrigin}/api/public/community/app.webmanifest`);
+  expect(app.errors).toEqual([]);
+  const manifest = JSON.parse(app.data!);
+  const community = await page.evaluate(async () => (await fetch("/api/public/community")).json());
+  expect(manifest).toMatchObject({ name: community.name, start_url: "/", scope: "/", display: "standalone" });
+  expect((await devtools.send("Page.getInstallabilityErrors")).installabilityErrors).toEqual([]);
+
+  const apple = await page.locator('link[rel="apple-touch-icon"]').getAttribute("href");
+  const icons = [...manifest.icons, { src: apple, sizes: "180x180", type: "image/png" }];
+  expect(icons.map((icon) => `${icon.sizes} ${icon.purpose}`)).toEqual([
+    "192x192 any", "512x512 any", "512x512 maskable", "180x180 undefined",
+  ]);
+  for (const icon of icons) {
+    const shown = await page.evaluate(async (src) => {
+      const response = await fetch(src);
+      const image = await createImageBitmap(await response.blob());
+      return { status: response.status, type: response.headers.get("content-type"), sizes: `${image.width}x${image.height}` };
+    }, icon.src);
+    expect(shown).toEqual({ status: 200, type: icon.type, sizes: icon.sizes });
+  }
+
+  await page.goto(`${harness.mirrorOrigin}/`);
+  await expect(page.locator('link[rel="manifest"], link[rel="apple-touch-icon"]')).toHaveCount(0);
+  await context.close();
+});
