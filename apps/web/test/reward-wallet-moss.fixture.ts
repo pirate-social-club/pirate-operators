@@ -39,6 +39,11 @@ export const mega = {
     localStorage.setItem("fixture_send_request", JSON.stringify(request));
     externalWalletFocusDouble();
     const status = localStorage.getItem("fixture_sdk_status") ?? "unknown";
+    if (status === "silent") await new Promise(() => {});
+    if (status === "late")
+      await new Promise<void>((resolve) => Object.assign(window, { answerSend: resolve }));
+    if (status === "late" || status === "approved")
+      return { status: "approved", receipt: { chainId: 6343, transactionHash: `0x${"aa".repeat(32)}` } };
     if (status === "unknown") throw Error("simulated lost wallet response");
     return { status };
   },

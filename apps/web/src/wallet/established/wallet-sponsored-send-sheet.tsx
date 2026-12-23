@@ -63,6 +63,15 @@ const FINAL = ["confirmed", "cancelled", "reverted", "abandoned"];
 const short = (address: string) =>
   `${address.slice(0, 6)}…${address.slice(-4)}`;
 
+/** The day only when it was not today. */
+const askedAt = (value: number) => {
+  const at = new Date(value);
+  const time = at.toLocaleTimeString(undefined, { timeStyle: "short" });
+  return at.toDateString() === new Date().toDateString()
+    ? `at ${time}`
+    : `on ${at.toLocaleDateString(undefined, { dateStyle: "medium" })} at ${time}`;
+};
+
 /** Paper Flows/Wallet/Send: what one recorded send looks like now. */
 function sendResult(
   current: WalletSponsoredSendRecord,
@@ -154,6 +163,9 @@ function SponsoredSendSheet(
   const DECIMALS = network.decimals;
   const [quote, setQuote] = createSignal<WalletSendQuoteV1>();
   const [hostedOutcome, setHostedOutcome] = createSignal<RewardWalletOutcome>();
+  /** The wallet has been asked in this sheet, and may send from then on. */
+  const [hostedAsked, setHostedAsked] = createSignal(false);
+  const [earlierSend, setEarlierSend] = createSignal(dependencies.hosted?.asked() ?? null);
   const [step, setStep] = createSignal<Step>("loading");
   const [sender, setSender] = createSignal<Sender>();
   const [balance, setBalance] = createSignal<bigint>();
@@ -564,12 +576,14 @@ function SponsoredSendSheet(
         setSubmitting(true);
         setStep("status");
         try {
-          const result = await dependencies.hosted.open(signInAbort.signal);
-          if (alive) {
-            setHostedOutcome(result);
-            // Whatever the wallet answered, money may have moved there.
-            notification.confirmed?.();
-          }
+          const result = await dependencies.hosted.open(
+            signInAbort.signal,
+            () => setHostedAsked(true),
+          );
+          if (alive) setHostedOutcome(result);
+          // Whatever the wallet answered, money may have moved there, also when
+          // the member closed this sheet before the answer.
+          notification.confirmed?.();
         } finally {
           if (alive) setSubmitting(false);
         }
@@ -744,6 +758,9 @@ function SponsoredSendSheet(
       <ModalContent
         class="flex max-h-[88dvh] min-h-[360px] w-full flex-col gap-4 overflow-y-auto px-5 pb-6 pt-4 md:max-w-[480px] md:px-7 md:pb-7 md:pt-7"
         mobileSide="bottom"
+        // A press in the wallet's own window asks to close as this button does,
+        // so meanwhile only the button below closes.
+        hideCloseButton={!!dependencies.hosted && busy()}
       >
         <ModalHeader class="text-start">
           <ModalTitle class={ownHeading() ? "sr-only" : undefined}>
@@ -755,7 +772,28 @@ function SponsoredSendSheet(
             </Type>
           </Show>
           <Show when={dependencies.hosted && step() !== "status" && !error()}>
-            <ModalDescription>{network.feeDescription}</ModalDescription>
+            <Show
+              when={earlierSend()}
+              fallback={<ModalDescription>{network.feeDescription}</ModalDescription>}
+            >
+              {(at) => (
+                <div class="flex flex-col items-start gap-2">
+                  <ModalDescription>
+                    You asked your wallet to send {askedAt(at())}. Check there first.
+                  </ModalDescription>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      dependencies.hosted!.putAway();
+                      setEarlierSend(null);
+                    }}
+                  >
+                    Dismiss
+                  </Button>
+                </div>
+              )}
+            </Show>
           </Show>
         </ModalHeader>
         {/* A recorded send shows it in place of its own line. */}
@@ -881,13 +919,18 @@ function SponsoredSendSheet(
                 Next
               </Button>
               <Show when={dependencies.hosted}>
-                <Button
-                  variant="outline"
-                  disabled={busy()}
-                  onClick={() => void run(() => dependencies.hosted!.history())}
+                {/* The wallet may never answer. Nothing was asked of it yet. */}
+                <Show
+                  when={!busy()}
+                  fallback={<Button variant="outline" onClick={close}>Cancel</Button>}
                 >
-                  Open wallet history
-                </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => void run(() => dependencies.hosted!.history())}
+                  >
+                    Open wallet history
+                  </Button>
+                </Show>
               </Show>
             </div>
           </Match>
@@ -1071,7 +1114,11 @@ function SponsoredSendSheet(
               </Show>
               <Show when={dependencies.hosted}>
                 <Type role="status">
-                  Check your wallet for sends you approved.
+                  {!submitting()
+                    ? "Check your wallet for sends you approved."
+                    : hostedAsked()
+                      ? "Your wallet may still send after you close this."
+                      : "Opening your wallet."}
                 </Type>
                 <Show when={hostedOutcome()?.hash}>
                   <Type class="break-all text-sm">
@@ -1098,8 +1145,8 @@ function SponsoredSendSheet(
               <Show when={record() === null}>
                 <Button
                   variant="ghost"
-                  disabled={busy() || submitting()}
-                  onClick={requestClose}
+                  disabled={!dependencies.hosted && (busy() || submitting())}
+                  onClick={dependencies.hosted ? close : requestClose}
                 >
                   Close
                 </Button>

@@ -94,7 +94,11 @@ export interface WalletSponsoredSendDependencies {
   verificationRequired?: (error: unknown) => boolean;
   /** Hosted MOSS owns recipient, amount, Max, fees and its own durable transaction history. */
   hosted?: {
-    open(signal: AbortSignal): Promise<RewardWalletOutcome>;
+    /** `asking` is called right before the wallet is asked to send. */
+    open(signal: AbortSignal, asking?: () => void): Promise<RewardWalletOutcome>;
+    /** When this browser asked for a send whose result is not known. */
+    asked(): number | null;
+    putAway(): void;
     history(): Promise<void>;
   };
   continuation?: {

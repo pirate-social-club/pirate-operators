@@ -38,11 +38,11 @@ export function browserSendLock(): SendLock {
           "pirate.wallet-navigation/1:" + key,
           { ifAvailable: true },
           async (lock) => {
-            if (!lock) throw new RewardWalletNotReadyError("Your wallet is already opening in another tab.");
+            if (!lock) throw new RewardWalletNotReadyError("Your wallet is still open for another send.");
             return work();
           },
         );
-      if (inFlight.has(key)) throw new RewardWalletNotReadyError("Your wallet is already opening.");
+      if (inFlight.has(key)) throw new RewardWalletNotReadyError("Your wallet is still open for another send.");
       inFlight.add(key);
       try {
         return await work();
@@ -59,12 +59,15 @@ export async function sendHostedReward(
   load: () => Promise<RewardMoss> = async () =>
     (await import("@megaeth-labs/wallet-sdk")).mega,
   signal?: AbortSignal,
+  /** Called right before the wallet is asked: from here a send may leave. */
+  asking?: () => void,
 ): Promise<RewardWalletOutcome> {
   return lock.exclusive(rewardWalletIdentity(view), () => holdWallet("shared", async () => {
     const moss = await connectRewardWallet(view.address, load);
     if (signal?.aborted) throw Error("Send was closed before opening.");
     if (!moss.send)
       throw Error("Open your wallet to continue.");
+    asking?.();
     let result: unknown;
     try {
       result = await moss.send({ token: view.token as `0x${string}` });

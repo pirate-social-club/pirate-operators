@@ -11,6 +11,7 @@ import {
   rewardWalletIdentity,
   sendHostedReward,
 } from "./hosted-send.ts";
+import { askedSend, rememberAskedSend } from "./asked-send.ts";
 import { holdWallet } from "./wallet-lock.ts";
 import {
   sameSendIntent,
@@ -300,17 +301,29 @@ export function mossSponsoredSendDependencies(options: {
     ...(!adapter
       ? {
           hosted: {
-            async open(signal: AbortSignal) {
+            async open(signal: AbortSignal, asking?: () => void) {
               const view = check();
               if (signal.aborted) throw new Error("wallet_session_closed");
+              const earlier = askedSend(identity);
+              const ask = () => {
+                rememberAskedSend(identity, Date.now());
+                asking?.();
+              };
               if (options.send) {
+                ask();
                 await options.send(view);
                 return { outcome: "unknown" as const };
               }
-              return beforeSending(() =>
-                sendHostedReward(view, browserSendLock(), load, signal),
+              const result = await beforeSending(() =>
+                sendHostedReward(view, browserSendLock(), load, signal, ask),
               );
+              // Only the wallet's yes is a result. An earlier send stays open.
+              if (result.outcome === "approved")
+                rememberAskedSend(identity, earlier);
+              return result;
             },
+            asked: () => askedSend(identity),
+            putAway: () => rememberAskedSend(identity, null),
             async history() {
               const view = check();
               await beforeSending(() => openRewardWallet(view, load));
