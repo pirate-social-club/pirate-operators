@@ -2557,6 +2557,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           signIn={profileSignIn}
           logout={profileLogout}
           canSignIn={signInAvailable()}
+          publicVideo={boot()?.publicVideo === true}
           canSignOut={!!session() && !settling()}
           canGetHandle={canGetHandle(handleState())}
           getHandle={() => void handleStep.open("profile")}

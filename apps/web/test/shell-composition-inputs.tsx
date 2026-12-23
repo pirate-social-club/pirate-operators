@@ -11,7 +11,7 @@ import { CommunityAppShell } from "../src/live/app-shell.tsx";
 import { CommunityPages } from "../src/shell/community-pages.tsx";
 import { projectSongPosts } from "../src/shell/decentralized-adapter.ts";
 import type { ShellIntegrations, ShellPublicVideo } from "../src/shell/interfaces.ts";
-import { PostedVideo } from "../src/media/public-video-feed-section.tsx";
+import { PostedVideo } from "../src/media/posted-video.tsx";
 import type { ProfileActivityDependencies } from "../src/shell/reference/profile-activity.tsx";
 import type { PostComment, SongEarnActivity } from "./song-engagement.tsx";
 import type { AppView } from "../src/shell/routing.ts";

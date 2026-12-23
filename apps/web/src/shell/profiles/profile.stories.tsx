@@ -24,6 +24,14 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Populated: Story = {};
+/** One newest-first list of songs and videos. */
+export const WithPosts: Story = {
+  args: { scenario: "with-posts" },
+  play: async ({ canvasElement }) => {
+    const posts = await within(canvasElement).findAllByRole("article");
+    await expect(posts.map((post) => post.getAttribute("data-community-post"))).toEqual(["video-1", "song-2", "video-5", "song-26"]);
+  },
+};
 export const NoNameYet: Story = { args: { scenario: "empty" } };
 export const Loading: Story = { args: { scenario: "loading" } };
 export const SignedOut: Story = { args: { scenario: "signed-out" } };

@@ -654,9 +654,12 @@ export class CommunityMedia {
           : null,
     };
   }
-  async feed(limit = 20, cursor?: string): Promise<MediaFeedPage> {
+  async feed(limit = 20, cursor?: string, author?: string): Promise<MediaFeedPage> {
     const position = mediaPosition(limit, cursor);
-    const rows = await this.ports.repository.feed(limit, position),
+    requireMedia(author === undefined || /^0x[0-9a-f]{64}$/.test(author), "invalid_media_author");
+    const rows = await (author
+        ? this.ports.repository.authorFeed(author, limit, position)
+        : this.ports.repository.feed(limit, position)),
       activeAuthors = await this.reuse?.activeAuthors?.(rows.map((row) => row.accountId)),
       items: MediaFeedPage["items"] = [];
     for (const record of rows) {

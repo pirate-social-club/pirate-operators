@@ -1326,6 +1326,74 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(posts).toHaveCount(2);
     });
 
+    test("a profile lists a person's songs and videos together, and only then says there are none", async ({
+      page,
+    }) => {
+      const hour = 3_600_000, now = Date.now();
+      const authorId = `0x${"c".repeat(64)}`, quiet = `0x${"9".repeat(64)}`;
+      await using site = await home();
+      const profile = (id: string) => ({
+        schema: "pirate.community-profile/1", communityId: COMMUNITY, authorId: id, revision: 1,
+        displayName: id === authorId ? "Harbor singer" : null, bio: null, avatarRef: null, coverRef: null,
+      });
+      const song = (index: number, at: number) => ({
+        manifest: {
+          schema: "pirate.community-post/4", ...SONGS[index]!, authorId, language: "en", rating: "general",
+          publishedAt: Math.floor(at / 1000),
+        },
+        audioUrl: `/api/public/posts/${SONGS[index]!.postId}/audio`,
+        postUrl: `/#song-${SONGS[index]!.postId}`,
+        transactionHash: `0x${"e".repeat(64)}`,
+      });
+      await page.route(/\/api\/public\/authors\//, (route) => {
+        const [, id, activity] = /authors\/(0x[0-9a-f]{64})(\/activity)?$/.exec(new URL(route.request().url()).pathname)!;
+        return route.fulfill({ json: activity
+          ? {
+              schema: "pirate.community-profile-activity/1", communityId: COMMUNITY, authorId: id,
+              profile: profile(id!), nextCursor: null, window: "current-public-catalogue",
+              items: id === authorId ? [song(0, now - 2 * hour), song(1, now - 5 * hour)] : [],
+            }
+          : profile(id!) });
+      });
+      let down = true;
+      const asked: string[] = [];
+      await page.route(/\/api\/media\/feed\?author=/, (route) => {
+        const query = new URL(route.request().url()).searchParams, id = query.get("author"), cursor = query.get("cursor");
+        asked.push(`${id === authorId ? "singer" : "quiet"}:${cursor ?? "first"}`);
+        if (down) return route.fulfill({ status: 503, json: { error: "down" } });
+        const video = (index: number, at: number) => ({ ...VIDEOS[index]!, readyAt: at, authorId });
+        // Every video of the middle page was held back: it is empty, not the end.
+        const pages = {
+          first: { items: [video(0, now - hour)], cursor: "two" },
+          two: { items: [], cursor: "three" },
+          three: { items: [video(1, now - 3 * hour)], cursor: null },
+        };
+        return route.fulfill({ json: {
+          version: "pirate.community-media/1",
+          ...(id === authorId ? pages[(cursor ?? "first") as keyof typeof pages] : { items: [], cursor: null }),
+        } });
+      });
+
+      await page.goto(`${site.origin}/#profile-${authorId}`);
+      const posts = page.locator("[data-profile-activity]").getByRole("article");
+      // Half an answer is not the person's list.
+      await expect(page.getByRole("heading", { name: "Couldn’t load posts" })).toBeVisible();
+      await expect(posts).toHaveCount(0);
+      down = false;
+      await page.getByRole("button", { name: "Try again", exact: true }).click();
+      await expect(posts.locator("time")).toHaveText(["1h", "2h", "3h", "5h"]);
+      expect(
+        await posts.evaluateAll((all) => all.map((post) => post.getAttribute("data-community-post"))),
+      ).toEqual([VIDEOS[0]!.id, SONGS[0]!.postId, VIDEOS[1]!.id, SONGS[1]!.postId]);
+      await expect(posts.nth(0).getByRole("link", { name: "Harbor singer" })).toBeVisible();
+      await expect(posts.nth(0).getByRole("button", { name: `Play ${VIDEOS[0]!.title}` })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+      expect(asked.slice(-3)).toEqual(["singer:first", "singer:two", "singer:three"]);
+
+      await page.goto(`${site.origin}/#profile-${quiet}`);
+      await expect(page.getByText("No posts yet", { exact: true })).toBeVisible();
+    });
+
     test("controller confirms video revoke in Home feed and sees refreshed feed", async ({
       page,
     }) => {

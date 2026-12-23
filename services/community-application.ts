@@ -1521,8 +1521,8 @@ async function communityFetchBusiness(
           limit = Number(url.searchParams.get("limit") ?? 20);
         try {
           if (clipId !== undefined) reused = await publicClip(clips, clipId, (ports.now ?? Date.now)());
-          // Only the first page is kept: cursors come from the reader.
-          else if (!url.searchParams.has("cursor") && Number.isInteger(limit) && limit >= 1 && limit <= 50)
+          // Only everyone's first page is kept: cursors and authors come from the reader.
+          else if (!url.searchParams.has("cursor") && !url.searchParams.has("author") && Number.isInteger(limit) && limit >= 1 && limit <= 50)
             reused = await publicClipFeed(clips, limit);
         } catch (error) {
           const refusal = clipRefusal(error);
