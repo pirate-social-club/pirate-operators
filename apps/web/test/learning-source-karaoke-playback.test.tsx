@@ -340,6 +340,32 @@ test("centers a direct playback retry and pauses scoring when the browser refuse
   expect(host.textContent).toContain("Meet me by the old harbor");
 });
 
+test("a song file that fails while singing stops the take, and Try again loads it at the same place", async () => {
+  const order: string[] = [];
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => { order.push("play"); });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (this: HTMLMediaElement) {
+    order.push("load");
+    Object.defineProperty(this, "error", { configurable: true, value: null });
+    this.currentTime = 0;
+  });
+  const { host, setStatus, onPause } = mount();
+  mediaReady(host);
+  button(host, "Start")!.click();
+  setStatus("active");
+  await vi.waitFor(() => expect(order).toEqual(["play"]));
+  const audio = host.querySelector("audio")!;
+  audio.currentTime = 12;
+  Object.defineProperty(audio, "error", { configurable: true, value: { code: 2 } });
+  audio.dispatchEvent(new Event("error"));
+  await vi.waitFor(() => expect(button(host, "Try again")).toBeDefined());
+  expect(onPause).toHaveBeenCalled();
+  button(host, "Try again")!.click();
+  expect(order).toEqual(["play", "load", "play"]);
+  mediaReady(host);
+  expect(audio.currentTime).toBe(12);
+});
+
 test("capture waits for playing and suspends on waiting and stalled", () => {
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const { host, onPlay, onPause } = mount();
