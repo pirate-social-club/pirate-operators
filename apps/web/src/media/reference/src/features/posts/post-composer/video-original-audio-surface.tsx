@@ -35,6 +35,8 @@ export interface OriginalVideoCaptureSurfaceProps {
   readonly status?: OriginalVideoCaptureStatus;
   readonly elapsedLabel?: string;
   readonly durationLabel?: string;
+  /** Time left to record; the full length before recording starts. */
+  readonly remainingLabel?: string;
   readonly title?: string;
   readonly recordDisabled?: boolean;
   readonly recordActionLabel?: string;
@@ -220,13 +222,26 @@ export function OriginalVideoCaptureSurface(
                   </span>
                 </div>
               </Show>
+              <Show when={props.remainingLabel}>
+                {(remaining) => (
+                  <p
+                    class={cn(
+                      "mb-4 text-center text-sm font-semibold tabular-nums",
+                      recording() ? "text-destructive-text" : "text-white",
+                    )}
+                    data-video-remaining
+                    role="timer"
+                  >
+                    {remaining()}
+                  </p>
+                )}
+              </Show>
               <div class="grid grid-cols-3 items-center justify-items-center">
                 <Show
-                  when={props.allowUpload !== false}
+                  when={props.allowUpload !== false && !recording()}
                   fallback={<span aria-hidden="true" />}
                 >
                   <CaptureSideAction
-                    disabled={recording()}
                     icon={<IconImage class="size-5" />}
                     label="Upload"
                     onClick={() => props.onUpload?.()}

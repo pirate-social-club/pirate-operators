@@ -188,6 +188,8 @@ export interface OriginalVideoCaptureInput {
   /** A live camera stream already shown as the preview. The recording takes
    * ownership of it and stops its tracks when the take ends. */
   readonly stream?: MediaStream;
+  /** The camera to open when no preview stream is handed over. */
+  readonly facingMode?: CameraFacing;
   /** An already-mounted preview video element bound to `stream`. When present,
    * landscape portrait-cropping reads frames from it directly instead of
    * playing a second detached video element. */
@@ -235,7 +237,12 @@ async function assertRecordingCapability(): Promise<void> {
   }
 }
 
-async function openCameraStream(): Promise<MediaStream> {
+/** Which way the camera looks: at the author, or away from them. */
+export type CameraFacing = "user" | "environment";
+
+async function openCameraStream(
+  facingMode: CameraFacing = "user",
+): Promise<MediaStream> {
   try {
     // Phone cameras size themselves by their landscape sensor. Asking for
     // 1920x1080 made the Pixel 8 front camera deliver native 1080x1920
@@ -244,7 +251,7 @@ async function openCameraStream(): Promise<MediaStream> {
     // the centered portrait crop below.
     return await navigator.mediaDevices.getUserMedia({
       video: {
-        facingMode: "user",
+        facingMode,
         width: { ideal: 1920 },
         height: { ideal: 1080 },
         frameRate: { ideal: 30, max: 30 },
@@ -262,9 +269,11 @@ async function openCameraStream(): Promise<MediaStream> {
 /** Opens the camera for a live preview before recording, so the capture
  * screen shows the camera immediately. The caller stops the tracks when the
  * preview is abandoned; a recording started from it stops them itself. */
-export async function openCameraPreview(): Promise<MediaStream> {
+export async function openCameraPreview(
+  options: { readonly facingMode?: CameraFacing } = {},
+): Promise<MediaStream> {
   await assertRecordingCapability();
-  return openCameraStream();
+  return openCameraStream(options.facingMode);
 }
 
 const PORTRAIT_FRAME_RATE = 30;
@@ -497,7 +506,7 @@ export async function startOriginalVideoCapture(
     for (const track of input.stream?.getTracks() ?? []) track.stop();
     throw captureAborted();
   }
-  const stream = input.stream ?? (await openCameraStream());
+  const stream = input.stream ?? (await openCameraStream(input.facingMode));
   if (input.signal?.aborted) {
     for (const track of stream.getTracks()) track.stop();
     throw captureAborted();

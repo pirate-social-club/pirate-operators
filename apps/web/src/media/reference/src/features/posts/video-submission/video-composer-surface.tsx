@@ -1,4 +1,4 @@
-import { Show } from "solid-js";
+import { createEffect, createSignal, Show } from "solid-js";
 import {
   ActionFooterShell,
   Button,
@@ -14,6 +14,7 @@ import {
   OriginalVideoCaptureSurface,
   OriginalVideoReviewSurface,
 } from "../post-composer/video-original-audio-surface";
+import { excerptLengthMs, formatExcerptTime } from "../post-composer/song-excerpt.ts";
 import { songLengthForClip } from "./clip-duration.ts";
 import { SongReviewPreview } from "./song-review-preview.tsx";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
@@ -76,11 +77,34 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     confirmSound,
     chooseFile,
     toggleCapture,
+    flipCamera,
     publish,
     send,
   } = flow;
   let picker: HTMLInputElement | undefined;
   let viewfinder: HTMLVideoElement | undefined;
+  // Counts the chosen part of the song down. The take itself runs a moment
+  // longer, which is cut again, so the count rests at zero until it stops.
+  const [elapsedMs, setElapsedMs] = createSignal(0);
+  createEffect(
+    () => captureStatus() === "recording",
+    (recording) => {
+      setElapsedMs(0);
+      if (!recording) return;
+      const startedAt = performance.now();
+      const timer = setInterval(
+        () => setElapsedMs(performance.now() - startedAt),
+        200,
+      );
+      return () => clearInterval(timer);
+    },
+  );
+  const remainingLabel = () => {
+    const bounds = selection()?.bounds;
+    if (!bounds) return undefined;
+    const left = Math.max(0, excerptLengthMs(bounds) - elapsedMs());
+    return formatExcerptTime(Math.ceil(left / 1_000) * 1_000);
+  };
   /** The states the author must know about before recording, shown over the
    * capture view. Pending checks are machinery, not information: they say
    * nothing here and surface only on the sound sheet's confirm action. */
@@ -176,6 +200,8 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                 void toggleCapture();
               }}
               onRetake={() => send({ type: "RETAKE" })}
+              onFlipCamera={stream() ? flipCamera : undefined}
+              remainingLabel={remainingLabel()}
               notice={captureNotice()}
               preview={
                 <>

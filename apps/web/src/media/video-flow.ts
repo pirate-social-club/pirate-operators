@@ -271,6 +271,10 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
             context.selection.bounds.startMs ||
           context.selection.bounds.endMs > context.takeSoundtrack.bounds.endMs),
     );
+  const keepPreview = () =>
+    !disposed &&
+    previewEligibility === true &&
+    document.visibilityState !== "hidden";
   const operations: ComposerOperations = {
     async restore(signal) {
       try {
@@ -403,12 +407,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     },
     syncPreview: () => {
       if (mobile && previewEligibility)
-        media.ensurePreview(
-          () =>
-            !disposed &&
-            previewEligibility === true &&
-            document.visibilityState !== "hidden",
-        );
+        media.ensurePreview(keepPreview);
       else media.closePreview();
     },
     closePreview: () => media.closePreview(),
@@ -629,6 +628,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
             ? "STOP"
             : "RECORD",
       }),
+    flipCamera: () => media.flipPreview(keepPreview),
     publish: () => send({ type: "PUBLISH" }),
     send,
   };

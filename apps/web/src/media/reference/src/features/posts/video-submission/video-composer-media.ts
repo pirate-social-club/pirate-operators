@@ -6,6 +6,7 @@ import {
 import type { SoundtrackSelection } from "../post-composer/song-excerpt-composer.tsx";
 import { isServer } from "@solidjs/web";
 import type {
+  CameraFacing,
   OriginalVideoCaptureInput,
   VideoCaptureSession,
 } from "./capture.ts";
@@ -71,7 +72,9 @@ export function excerptBuffered(
 
 export interface ComposerMediaOptions {
   readonly canCapture: () => boolean;
-  readonly openPreview?: () => Promise<MediaStream>;
+  readonly openPreview?: (options: {
+    readonly facingMode: CameraFacing;
+  }) => Promise<MediaStream>;
   readonly startCapture?: (
     input: OriginalVideoCaptureInput,
   ) => Promise<VideoCaptureSession>;
@@ -116,6 +119,7 @@ export class VideoComposerMedia {
   private previewStream: MediaStream | null = null;
   private previewRequest: Promise<void> | null = null;
   private previewOpening = false;
+  private facingMode: CameraFacing = "user";
   private session: VideoCaptureSession | null = null;
   private guideAudio: GuideAudio | null = null;
   private preparedAudio: GuideAudio | null = null;
@@ -197,6 +201,16 @@ export class VideoComposerMedia {
       });
   }
 
+  /** Shows the other camera. Phones refuse two open cameras, so the first one
+   * closes before the second opens. */
+  flipPreview(shouldKeep: () => boolean) {
+    if (this.disposed || !this.previewStream || this.previewOpening || this.session)
+      return;
+    this.facingMode = this.facingMode === "user" ? "environment" : "user";
+    this.closePreview();
+    this.ensurePreview(shouldKeep);
+  }
+
   ensurePreview(shouldKeep: () => boolean) {
     if (
       this.disposed ||
@@ -208,9 +222,11 @@ export class VideoComposerMedia {
     this.previewOpening = true;
     const open =
       this.options.openPreview ??
-      (async () => (await import("./capture.ts")).openCameraPreview());
+      (async (options: { readonly facingMode: CameraFacing }) =>
+        (await import("./capture.ts")).openCameraPreview(options));
+    const facingMode = this.facingMode;
     const request = Promise.resolve()
-      .then(open)
+      .then(() => open({ facingMode }))
       .then(
         (media) => {
           this.previewOpening = false;
@@ -223,6 +239,8 @@ export class VideoComposerMedia {
         },
         (failure) => {
           this.previewOpening = false;
+          // A retry goes back to the camera every phone has.
+          this.facingMode = "user";
           if (this.disposed || !shouldKeep()) return;
           this.options.onFailure(
             failure instanceof VideoCaptureError &&
@@ -431,6 +449,7 @@ export class VideoComposerMedia {
         },
         limitMs: captureStopAfterMs(prepared.guide.bounds),
         stream: handed ?? undefined,
+        facingMode: this.facingMode,
         previewElement: previewElement?.isConnected ? previewElement : undefined,
         signal: startupController.signal,
       };
