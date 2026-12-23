@@ -1,6 +1,6 @@
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
-  communityFetch, communityQueue, communityTick, keptPublicAnswers,
+  communityFetch, communityQueue, communityTick, keptPublicAnswers, openPublicPage,
   TelegramSignupFreeStateImplementation,
   web2PublishingActivationEnvironment,
   type CommunityEnv,
@@ -10,7 +10,7 @@ import { canonical, CommunityError, insist } from "../packages/community/common.
 import { TelegramError } from "../packages/telegram/contracts.ts";
 import type { CommunityQueueJob } from "./community-private-dance.ts";
 import {nativeDigest} from "../packages/community/native-business-binding.ts";
-import { warmAfterFirstAnswer, warmPublicResults } from "./public-result-warmup.ts";
+import { warmAfterFirstAnswer, warmBesideOpening, warmPublicResults } from "./public-result-warmup.ts";
 
 export interface LinuxCommunityEnv extends CommunityEnv {
   COMMUNITY_DEPLOYMENT_PROFILE_JSON: string;
@@ -37,6 +37,7 @@ async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeplo
 }
 
 const warmOnce = warmAfterFirstAnswer();
+const besideOpening = warmBesideOpening();
 
 /** Explicit Linux composition. Missing/invalid server inputs never select First Song. */
 export default {
@@ -56,9 +57,11 @@ export default {
       const answer=await communityFetch(request, requestEnv);
       if(isWeb2Deployment(deployment)){
         const origin=deployment.origin;
-        warmOnce(answer,()=>warmPublicResults((path,waitUntil)=>
+        // Beside each other: a request waits a moment for the opening by itself,
+        // and a slow or failed opening does not hold up the full check.
+        warmOnce(answer,()=>besideOpening(()=>openPublicPage(requestEnv),()=>warmPublicResults((path,waitUntil)=>
           communityFetch(new Request(origin+path),{...requestEnv,LIVE_WAIT_UNTIL:waitUntil}),
-          ["/api/feed","/api/media/feed"]),ctx&&((work)=>ctx.waitUntil(work)));
+          ["/api/feed","/api/media/feed"])),ctx&&((work)=>ctx.waitUntil(work)));
       }
       return answer;
     } catch(error) {

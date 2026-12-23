@@ -144,7 +144,9 @@ export function service() {
         postId: upload.postId,
         phase: state.phase,
         errorCode: state.errorCode,
-        resumable: state.phase === "uncertain" && state.errorCode !== "publication_outdated_posted",
+        // As the server answers: no resume for a saved song or a permission wait.
+        resumable: state.phase === "uncertain" &&
+          !["publication_outdated_posted", "publication_permission_ended", "publication_upload_unclear"].includes(state.errorCode ?? ""),
       });
     }
     // A published song reaches the feed, which is what makes it read as posted.
