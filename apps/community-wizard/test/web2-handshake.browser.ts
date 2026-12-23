@@ -93,12 +93,13 @@ test("Setup shows the community app's typeface from its own server", async ({ pa
     await expect.poll(() => page.evaluate(() =>
       [...document.fonts].filter((face) => face.status === "loaded").map((face) => face.family.replaceAll('"', "")),
     )).toEqual(["Inter"]);
+    // One download: this page needs nothing from the full file.
     expect(fonts).toHaveLength(1);
     expect(new URL(fonts[0]).origin).toBe(origin);
     const response = await fetch(fonts[0]);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("font/woff2");
-    const source = await readFile(new URL("../../web/src/styles/fonts/InterVariable.woff2", import.meta.url));
+    const source = await readFile(new URL("../../web/src/styles/fonts/InterVariable-core.woff2", import.meta.url));
     expect(Buffer.from(await response.arrayBuffer()).equals(source)).toBe(true);
   } finally {
     await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });
