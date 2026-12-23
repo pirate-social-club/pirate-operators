@@ -66,6 +66,7 @@ import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setu
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+  POSTING_WALLET_POLL_MS,
   PUBLISHING_DELIVERY_POLL_MS,
   classifyObserveFailure,
   isActivationPendingError,
@@ -89,6 +90,7 @@ import {
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
+import { PostingWalletRow } from "./setup/posting-wallet-row.tsx";
 import { StorageRow } from "./setup/storage-row.tsx";
 import {
   ConnectTelegramPage,
@@ -1929,6 +1931,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
     if (page?.page === "publishing-gap") return "publishing";
+    if (page?.page === "live" && view()?.postingWallet) return "posting-wallet";
     // Another tab can give these approvals. Approval 3 is prepared anew by its press.
     if (page?.page === "approve" && page.kind !== "publish") return "approval";
     if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
@@ -1962,7 +1965,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     };
     const timer = window.setInterval(() => {
       if (!reading) void read();
-    }, PUBLISHING_DELIVERY_POLL_MS);
+    }, waiting === "posting-wallet" ? POSTING_WALLET_POLL_MS : PUBLISHING_DELIVERY_POLL_MS);
     // A read from before the computer slept may never answer, so do not wait for it.
     const onVisible = () => {
       if (document.visibilityState === "visible") void read();
@@ -2484,6 +2487,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     <Show when={speech()}>
                       <SpeechRow connected={speechKey.accepted()} onReplace={speechKey.replace} />
                     </Show>
+                    <Show when={view()?.postingWallet}>{(wallet) => <PostingWalletRow wallet={wallet()} />}</Show>
                     <Show when={telegram()}>
                       {(tg) => (
                         <TelegramRow
