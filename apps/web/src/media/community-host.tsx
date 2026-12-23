@@ -171,9 +171,13 @@ function CommunityHostView(
   const lease = r.acquireView();
   onCleanup(lease.close);
   // Post also waits while a recording chosen on New post is still being read:
-  // its picture and title are not in the song yet. A count, so that the read
-  // which ends first does not end the wait for another.
-  const [reading, setReading] = createSignal(0, { ownedWrite: true });
+  // its picture and title are not in the song yet. Only while that file is still
+  // the song's recording, so a read that never ends does not trap the form.
+  const [reading, setReading] = createSignal<File | null>(null, {
+    ownedWrite: true,
+  });
+  const readingSong = () =>
+    reading() !== null && reading() === r.song().primaryAudioUpload;
   const capability = () =>
     r.active()
       ? songCapability(owner.current)
@@ -284,7 +288,7 @@ function CommunityHostView(
     get submit() {
       return {
         label: "Post",
-        disabled: r.busy() || !!issue() || reading() > 0,
+        disabled: r.busy() || !!issue() || readingSong(),
         loading: r.busy(),
         error: r.error(),
       };
@@ -380,7 +384,7 @@ function CommunityHostView(
       });
       // Then what the recording says about itself, unless the author already
       // said otherwise.
-      setReading((count) => count + 1);
+      setReading(file);
       void readSongFile(file)
         .then((tags) => {
           const song = r.song();
@@ -403,7 +407,7 @@ function CommunityHostView(
           });
         })
         .catch(() => {})
-        .finally(() => setReading((count) => count - 1));
+        .finally(() => setReading((current) => (current === file ? null : current)));
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: () => r.post(input()),

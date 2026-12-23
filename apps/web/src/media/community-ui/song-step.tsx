@@ -142,6 +142,9 @@ export function SongStep(props: {
   };
 
   const removeAudio = () => {
+    // Also ends a read still running, or its file would come back.
+    fileSelection++;
+    markReading(false);
     controller.song.update((state) => ({
       ...state,
       primaryAudioUpload: null,
@@ -301,7 +304,7 @@ function AudioRow(props: {
 }) {
   let input: HTMLInputElement | undefined;
   return (
-    <div class="flex min-h-16 items-center gap-3 px-4 py-2" data-audio-row={props.name}>
+    <div class="flex min-h-16 items-center gap-3 px-4 py-2" data-audio-row={props.name} aria-busy={props.busy ? "true" : undefined}>
       <IconMusicNote aria-hidden="true" class="size-5 shrink-0 text-muted-foreground" />
       <div class="min-w-0 flex-1">
         <Type as="p" variant="body-strong">{props.name}</Type>
@@ -317,7 +320,6 @@ function AudioRow(props: {
           fallback={
             <Button
               aria-label={`Add ${props.name.toLowerCase()}`}
-              disabled={props.busy}
               onClick={() => input?.click()}
               variant="secondary"
             >
@@ -334,7 +336,7 @@ function AudioRow(props: {
         accept=".mp3,audio/mpeg"
         aria-label={props.inputLabel}
         class="sr-only"
-        disabled={props.locked || props.busy}
+        disabled={props.locked}
         id={props.id}
         onChange={(event) => {
           const file = event.currentTarget.files?.[0];
