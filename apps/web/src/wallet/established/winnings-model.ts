@@ -75,7 +75,7 @@ export function winningViews(
           {
             ...base,
             status: "Paid",
-            detail: "In your wallet.",
+            detail: null,
             canClaim: false,
             canSend:
               credit.chain_id === 6343 &&

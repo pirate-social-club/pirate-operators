@@ -177,6 +177,32 @@ test("Receive stays closed when an answer named another account and the next one
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
+// 9. Receive is open while another tab's account shows up: it closes, and the
+//    member is told why.
+test("an open Receive closes with a reason when an answer names another account", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  await page.goto(origin + "/wallet");
+  const receive = page.getByRole("button", { name: "Receive", exact: true });
+  await expect(receive).toBeEnabled();
+  await receive.click();
+  await expect(page.getByRole("dialog").getByText(address, { exact: true })).toBeAttached();
+  const known = await page.evaluate(async () => (await fetch("/api/session")).json());
+  const answers: ((other: boolean) => Promise<void>)[] = [];
+  await page.route(origin + "/api/session", (route) => {
+    answers.push((other) => other
+      ? route.fulfill({ json: { ...known, authorId: "someone-else", mossAddress: "0x" + "4".repeat(40), csrf: "other-csrf" } })
+      : route.fulfill({ status: 503, json: { error: "unavailable" } }));
+  });
+  for (const count of [1, 2]) {
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => answers.length).toBe(count);
+  }
+  await answers[0]!(true);
+  await expect(page.getByText("Your account may have changed.")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await answers[1]!(false);
+});
+
 test("a community that cannot say whether it has rewards does not hide them", async ({ page }) => {
   await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
   await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));

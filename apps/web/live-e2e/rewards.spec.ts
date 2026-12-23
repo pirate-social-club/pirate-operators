@@ -476,7 +476,7 @@ iphoneTest("claim survives reload, credits stay separate from balance, and the l
     .getByRole("button", { name: "Refresh balances", exact: true })
     .click();
   await expect(
-    page.getByText("In your wallet.", { exact: true }),
+    page.getByText("Paid", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText("$0.18", { exact: true })).toHaveCount(1);
   await expect(

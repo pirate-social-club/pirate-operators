@@ -97,7 +97,9 @@ export function WalletHub(props: WalletHubProps) {
     setSendOpen(false);
   });
   createEffect(() => props.accountInDoubt, (doubt) => {
-    if (doubt) setReceiveOpen(false);
+    if (!doubt || !receiveOpen()) return;
+    setReceiveOpen(false);
+    toast.error("Your account may have changed.");
   });
 
   // Another account replaces this whole hub, and then nothing opens. Without an

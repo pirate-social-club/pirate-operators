@@ -136,7 +136,7 @@ test("confirmed payout is separate from balance, pending zero and no extra claim
   await page.setViewportSize({ width: 390, height: 844 });
   const errors = await fixture(page);
   await expect(
-    page.getByText("In your wallet.", { exact: true }),
+    page.getByText("Paid", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByText("Pending rewards: $0.00", { exact: true }),

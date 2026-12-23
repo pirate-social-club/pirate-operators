@@ -193,7 +193,7 @@ export const ClaimableWinnings: Story = {
     ).toBeEnabled();
     await expect(canvas.getByText(/^Claim within 30 days/)).toBeVisible();
     await expect(canvas.getByText("Claimed")).toBeVisible();
-    await expect(canvas.getByText("In your wallet.")).toBeVisible();
+    await expect(canvas.getByText("Paid")).toBeVisible();
     await expect(canvas.getByText("On hold")).toBeVisible();
   },
 };
