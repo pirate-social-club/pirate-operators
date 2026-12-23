@@ -776,3 +776,44 @@ test(
     assert.equal(f.study.session(actor).view.progress.resolved, 1);
   },
 );
+
+test(
+  "a new speech key while an answer is graded ends the try, tells the member and costs nothing",
+  withLane5,
+  async (t) => {
+    const f = await fixture(t);
+    f.fail("unknown");
+    f.recoverReady(false);
+    await f.bot.tick();
+    assert.equal(f.current()?.state, "uncertain");
+    f.speech.config.keyGeneration = "fixture-key-2";
+    f.restart();
+    f.advance(1000);
+    await f.bot.tick();
+    assert.equal(f.current()?.state, "applied");
+    assert.equal(f.speechCalls(), 1);
+    assert.equal(
+      persisted<number>(
+        f,
+        `trial-quota:${actorKey(actor)}:${f.job.reservedDay}`,
+      ),
+      0,
+    );
+    assert.ok(
+      f.sent.some(
+        ({ message }) =>
+          message.kind === "text" &&
+          message.text.startsWith("I couldn’t confirm that grade."),
+      ),
+    );
+    assert.equal(
+      f.trial.reconcile(
+        persisted<TelegramTrialRecord>(
+          f,
+          `trial:${actorKey(actor)}:${f.job.lessonId}`,
+        ),
+      ).state.currentAttemptId,
+      null,
+    );
+  },
+);

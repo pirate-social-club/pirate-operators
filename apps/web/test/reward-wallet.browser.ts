@@ -1,5 +1,5 @@
 // Queued accepted-composition cases; simulated ports only, no provider/body acceptance.
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { PAY_ONCE } from "../../../packages/rewards/pay-once.ts";
 import {
   walletFixture as fixture,
@@ -90,13 +90,17 @@ for (const [name, width, height] of [
     expect(errors).toEqual([]);
   });
 }
+async function claimWin(page: Page) {
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  const sheet = page.getByRole("dialog");
+  await expect(sheet.getByText(/^Pays to .+’s wallet\.$/)).toBeVisible();
+  await sheet.getByRole("button", { name: "Claim", exact: true }).click();
+}
 test("palm return resumes the same intent and source WalletWinnings claims the credit once", async ({
   page,
 }) => {
   const errors = await fixture(page);
-  await page
-    .getByRole("button", { name: "Claim", exact: true })
-    .click();
+  await claimWin(page);
   await expect(
     page.getByAltText("Scan with Very to verify this claim"),
   ).toBeVisible();
@@ -132,7 +136,7 @@ test("confirmed payout is separate from balance, pending zero and no extra claim
   await page.setViewportSize({ width: 390, height: 844 });
   const errors = await fixture(page);
   await expect(
-    page.getByText("Sent to your wallet", { exact: true }),
+    page.getByText("Paid", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByText("Pending rewards: $0.00", { exact: true }),

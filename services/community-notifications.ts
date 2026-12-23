@@ -1,6 +1,7 @@
 import { accountSession, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { insist } from "../packages/community/common.ts";
+import { MediaRepository } from "../packages/community-media/repository.ts";
 import { reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
@@ -16,6 +17,7 @@ export async function communityNotificationsApi(
     db: D1Database;
     context: AuthContext;
     rewards: RewardsProfile | null;
+    /** Also the host of the community's videos. */
     dance: boolean;
     /** Work in the background that keeps failing. Only the controller sees it. */
     failing?: () => { job: MaintenanceJob; since: number }[];
@@ -29,12 +31,15 @@ export async function communityNotificationsApi(
     session = await accountSession(request, db, context),
     wallet = session.wallet.toLowerCase(),
     now = (ports.now ?? Date.now)();
-  const [prizes, dances] = await Promise.all([
+  const [prizes, dances, videos] = await Promise.all([
     ports.rewards
       ? new RewardStore(db, ports.rewards).claimable(session.account_id, wallet, now, LIMIT)
       : [],
     ports.dance
       ? reviewedDances(db, context.communityId, session.account_id, wallet, LIMIT)
+      : [],
+    ports.dance
+      ? new MediaRepository(db, context.communityId).failedVideos(session.account_id, LIMIT)
       : [],
   ]);
   const failing = ports.failing?.() ?? [],
@@ -54,6 +59,13 @@ export async function communityNotificationsApi(
       id: dance.review_id,
       at: dance.reviewed_at,
       verdict: dance.verdict,
+    })),
+    // When it failed is not kept. A second try keeps the id, so it is told once.
+    ...videos.map((video) => ({
+      kind: "video_failed" as const,
+      id: video.id,
+      at: video.sealedAt ?? video.createdAt,
+      ...(video.error ? { reason: video.error } : {}),
     })),
     ...(operator ? failing : []).map(({ job, since }) => ({
       kind: "site_job_failing" as const,

@@ -1178,7 +1178,8 @@ test(
           await processingPromise;
           const recovered = await repo.get(id);
           assert.equal(recovered.state, "ready", recovered.error);
-          assert.equal(recovered.attempts, 2);
+          // Nothing was wrong with the clip, so the press began a new round.
+          assert.equal(recovered.attempts, 1);
           assert.equal(recovered.sourceKey, failed.sourceKey);
           await ordinary.media.withdraw(id, m1);
         });

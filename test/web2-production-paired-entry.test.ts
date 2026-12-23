@@ -21,6 +21,7 @@ import { communityTelegramSocket } from "../deploy/linux/community-release-path.
 import { openInstalledCommunitySpeech } from "../deploy/linux/community-speech-bootstrap.ts";
 import { openInstalledCommunityTelegram } from "../deploy/linux/community-telegram-bootstrap.ts";
 import { fetchCommunitySpeechSocket } from "../deploy/linux/community-speech-socket.ts";
+import { journalFixture } from "./telegram-fixture.ts";
 import { fetchCommunityTelegramSocket, listenCommunityTelegram } from "../deploy/linux/community-telegram-socket.ts";
 import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import {
@@ -2358,7 +2359,12 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
     return storage;
   };
 
-  const storage404 = makeAlarmStorage();
+  const journal404 = journalFixture();
+  t.after(journal404.close);
+  const storage404 = Object.assign(makeAlarmStorage(), {
+    sql: journal404.storage.sql,
+    transactionSync: journal404.storage.transactionSync,
+  });
   const disconnectedDo = new TelegramSignupFreeStateImplementation(
     { storage: storage404 } as unknown as DurableObjectState,
     {
@@ -2371,6 +2377,12 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
   );
   await disconnectedDo.alarm();
   assert.equal(await storage404.getAlarm(), null, "confirmed 404 disconnect must stay idle with zero new alarms");
+  // While somebody waits for the bot, it looks whether it is connected again.
+  journal404.store.set("lost-reply:waiting-member", {});
+  const from404 = Date.now();
+  await disconnectedDo.alarm();
+  const armed404 = await storage404.getAlarm();
+  assert(armed404 !== null && armed404 >= from404 + 300_000 && armed404 < from404 + 330_000);
 
   const storage503 = makeAlarmStorage();
   const unavailable503Do = new TelegramSignupFreeStateImplementation(

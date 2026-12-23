@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withBreakJournal } from "../harness/launch-break-journal.ts";
@@ -34,6 +34,29 @@ test("only the same run can resume, and an uncertain deployment can only recover
   await appendFile(journal, "{");
   await assert.rejects(run());
   assert.equal(calls.length, 4);
+});
+
+// The computer may stop while the very first line is written. Nothing has begun
+// then. The same file after a step that began is a lost history, and refused.
+test("a first line that is empty or cut off counts as not begun, unless a step began", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "break-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const journal = join(dir, "break.jsonl");
+  let sent = 0;
+  const run = () => withBreakJournal(dir, "e".repeat(64), async step => { await step("send", "once", async () => { sent++; }); });
+  for (const left of ["", '{"name":"break","pha']) {
+    await writeFile(journal, left, { mode: 0o600 });
+    await withBreakJournal(dir, "e".repeat(64), async () => {});
+    assert.equal((await readFile(journal, "utf8")).split("\n").length, 2);
+  }
+  await run();
+  await run();
+  assert.equal(sent, 1);
+  for (const left of ["", '{"name":"break","pha']) {
+    await writeFile(journal, left);
+    await assert.rejects(run(), /break_torn_journal/);
+  }
+  assert.equal(sent, 1);
 });
 
 test("an interrupted disarm can repeat but a lost signature cannot", async t => {

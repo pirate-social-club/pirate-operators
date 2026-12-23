@@ -337,6 +337,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
       ["repeated across pages", "workers", page => workersReply(page === 1 ? hundred : [hundred[0]], { page, total_count: 101 })],
       ["an empty second page", "workers", page => workersReply(page === 1 ? hundred : [], { page, total_count: 205 })],
       ["a list that shrinks", "workers", page => workersReply(many.slice(100 * page - 100, 100 * page), { page, total_count: 206 - page })],
+      ["a Worker deleted between two pages, which hides the next one", "workers", page => page === 1 ? paged(many)(1) : paged(many.slice(1))(page)],
       ["no pages with rows", "workers", () => workersReply(rows, { total_pages: 0 })],
       ["uppercase id", "workers", changed({ id: "A".repeat(32) })],
       ["no name", "workers", changed({ name: undefined })],

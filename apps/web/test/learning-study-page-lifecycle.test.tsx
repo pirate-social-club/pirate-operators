@@ -35,6 +35,26 @@ test("the actual Study page starts loading after component construction", async 
   await vi.waitFor(() => expect(transport).toHaveBeenCalledOnce());
   expect(host.querySelector('[aria-label="Exit study"]')).not.toBeNull();
 });
+// Offline, the browser's own words must never reach the page: neither when the
+// song cannot be read, nor when the song is there and the lesson cannot start.
+test.each(["/api/session", "/api/study/lessons"])(
+  "Study opened offline at %s says so in our words",
+  async (down) => {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), location.href).pathname;
+      if (path.startsWith(down)) throw new TypeError("Failed to fetch");
+      return Response.json(
+        path === "/api/session"
+          ? { mossAddress: "fixture-account", authorId: "0x1", csrf: "fixture-csrf" }
+          : { chainId: 6343, postsContract: "0x1", communityId: "0x2", postId: "fixture-post", lyricRevision: 1 },
+      );
+    });
+    const { host } = mount();
+    await vi.waitFor(() => expect(host.textContent).toContain("Check your connection."));
+    expect(host.textContent).toContain("Couldn’t load this lesson");
+    expect(host.textContent).not.toContain("Failed to fetch");
+  },
+);
 test("disposing Study before its first load never dispatches private HTTP", async () => {
   const transport = vi.fn<typeof fetch>(() => new Promise(() => {}));
   vi.stubGlobal("fetch", transport);

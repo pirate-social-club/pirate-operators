@@ -14,6 +14,7 @@ export function ProfileCompositionInput(props: {
   scenario:
     | "empty"
     | "populated"
+    | "with-posts"
     | "read-error"
     | "logout-error"
     | "activity-error"
@@ -35,7 +36,7 @@ export function ProfileCompositionInput(props: {
       communityId,
       authorId,
       revision: 0,
-      displayName: props.scenario === "populated" ? "Fixture profile" : null,
+      displayName: ["populated", "with-posts"].includes(props.scenario) ? "Fixture profile" : null,
       bio: null,
       avatarRef: null,
       coverRef: null,
@@ -44,6 +45,21 @@ export function ProfileCompositionInput(props: {
   };
   let reads = 0,
     activityReads = 0;
+  const hoursAgo = (hours: number) => Date.now() - hours * 3_600_000;
+  const song = (hours: number) => ({
+    manifest: {
+      schema: "pirate.community-post/4" as const,
+      postId: `song-${hours}`,
+      authorId,
+      title: "Harbor lights",
+      language: "en",
+      rating: "general" as const,
+      publishedAt: Math.floor(hoursAgo(hours) / 1000),
+    },
+    audioUrl: "/storybook/silence.wav",
+    postUrl: `/#song-song-${hours}`,
+    transactionHash: "offline-fixture-receipt",
+  });
   const client: ProfileClient = {
     owner: async (signal) => {
       if (props.scenario === "loading")
@@ -72,11 +88,20 @@ export function ProfileCompositionInput(props: {
         communityId,
         authorId,
         profile: owner.profile,
-        items: [],
+        items: props.scenario === "with-posts" ? [song(2), song(26)] : [],
         nextCursor: null,
         window: "current-public-catalogue",
       };
     },
+    videos: async () => ({
+      items: [1, 5].map((hours) => ({
+        id: `video-${hours}`,
+        title: "Harbor lights",
+        readyAt: hoursAgo(hours),
+        playbackUrl: "/storybook/silence.wav",
+      })),
+      nextCursor: null,
+    }),
     receipt: async () => null,
     save: async () => {
       throw new Error("no fixture content write");
@@ -103,6 +128,7 @@ export function ProfileCompositionInput(props: {
       setAction("logout");
     },
     canSignIn: true,
+    publicVideo: props.scenario === "with-posts",
     canSignOut: props.scenario !== "signed-out",
     canGetHandle: props.canGetHandle,
   };

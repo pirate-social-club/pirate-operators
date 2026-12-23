@@ -372,3 +372,31 @@ test("a reply queued before a token change is neither refused nor doubled when i
   await f.outbox.drain(next, 20, next);
   assert.equal(f.sent.filter((row) => row.effectId === "graded").length, 1);
 });
+
+test("replies lost to a revoked token are owned up to once, under the new token", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  await f.choose();
+  const refused = new TelegramOutbox(f.grants, {
+    async send() {
+      throw new TelegramDeliveryError("telegram_bot_unauthorized", "known_failed");
+    },
+  });
+  for (const id of ["first", "second"])
+    refused.enqueue(actor, id, { kind: "text", text: id });
+  await refused.drain(actor);
+  await refused.drain(actor);
+  await f.bot.tick();
+  const asked = () =>
+    f.sent.filter(({ message }) => message.kind === "text" && message.text === "Send /resume to go on.").length;
+  assert.equal(asked(), 0, "nothing is said while the token is dead");
+
+  const next = { ...actor, generation: actor.generation + 1 };
+  f.grants.configure({ ...next, enabled: true });
+  keepTelegramChats(f.store, next, f.now());
+  const successor = new TelegramBot({ ...f.botOptions, scope: next });
+  await successor.tick();
+  await successor.tick();
+  assert.equal(asked(), 1);
+  assert.deepEqual(f.store.entries("lost-reply:"), []);
+});

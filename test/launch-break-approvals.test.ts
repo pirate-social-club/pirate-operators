@@ -8,7 +8,7 @@ import { withBreakJournal } from "../harness/launch-break-journal.ts";
 import { ensureApprovals, recognizeDenial, machinePolicy, validateLook, freshLook } from "../harness/launch-break-approvals.ts";
 
 for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field", "extra", "existing",
-  "lost", "held", "login", "list", "window", "paste-stop", "partial-paste", "version", "folder", "expired"]) {
+  "lost", "unsent", "held", "login", "writer-login", "list", "window", "paste-stop", "partial-paste", "version", "folder", "expired"]) {
   test("machine approvals / " + scenario, async t => {
     const dir = await mkdtemp(join(tmpdir(), "break-access-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -17,9 +17,9 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
     const policy = machinePolicy(prefix);
     const access = { lookedAtMs: Date.now(), machineReadOnly: true,
       operatorProfile: "operator", separate: true, projectId, canCreate: !["unproven", "paste-stop", "partial-paste"].includes(scenario) };
-    const saved = new Map<string, string>();
+    const saved = new Map<string, string>(), values = new Map<string, string>();
     if (scenario === "existing") saved.set(policy.names[1]!, "exists");
-    let writes = 0, pastes = 0, logins = 0, lists = 0, stopped = false;
+    let writers = 0, writes = 0, pastes = 0, logins = 0, lists = 0, stopped = false;
     const sdk: RoleSdk = {
       auth: () => ({ getAccessToken: () => "synthetic" }),
       secrets: () => ({
@@ -35,9 +35,12 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
     };
     const store = infisicalRoleStore(sdk, projectId, recognizeDenial(async (url, _, body) => {
       const key = url.split("/").at(-1)!;
+      values.set(key.split("_").at(-1)!.toLowerCase(), JSON.parse(body).secretValue);
       writes++;
       if (scenario === "partial" && writes === 2 || ["denied","wrong-field","extra"].includes(scenario)) return { status: 403, body: "" };
       if (scenario === "held") return { status: 200, body: '{"approval":{}}' };
+      // The connection fails, so nothing arrives.
+      if (scenario === "unsent" && writes <= 2) throw Error("unsent");
       assert(!saved.has(key));
       saved.set(key, JSON.parse(body).secretValue);
       if (scenario === "lost" && writes === 1) throw Error("lost");
@@ -63,7 +66,10 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
       dir, step, access, target, projectId, cloudTokenId, commitment: "fixture",
       store: async () => {
         if (scenario === "login" && ++logins === 2) throw Error("login");
-        return { ...store, async replace(at, value) {
+        return { has: store.has, read: store.read, async writer() {
+          if (scenario === "writer-login" && !writers++) throw Error("login");
+          return store;
+        }, async replace(at, value) {
           if (refused) throw Error("refused");
           renewed.add(at.secretName);
           saved.set(at.secretName, value);
@@ -91,19 +97,24 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
       await assert.rejects(run());
       if (scenario === "held") {
         await assert.rejects(run());
-        assert.equal(writes, 1);
+        // Both were sent once at the same time, and neither is sent again.
+        assert.equal(writes, 2);
         assert.equal(pastes, 0);
+        // The administrator of Infisical lets both through, and the same command goes on.
+        for (const operation of ["init", "seal"]) saved.set("MANAGED_ACCESS_APPROVAL_" + operation.toUpperCase(), values.get(operation)!);
+        await assert.rejects(run());
+        assert.equal(writes, 4, "only attach and health were sent");
       }
       return;
     }
-    if (["lost", "login", "list", "window", "paste-stop", "partial-paste"].includes(scenario)) await assert.rejects(run());
+    if (["lost", "unsent", "writer-login", "login", "list", "window", "paste-stop", "partial-paste"].includes(scenario)) await assert.rejects(run());
     const old = scenario === "window" ? await readFile(join(dir, "approval-window-initial.json"), "utf8") : null;
     await run();
     await run();
     if (old) assert.equal(await readFile(join(dir, "approval-window-initial.json"), "utf8"), old);
     assert.equal(saved.size, 4);
     assert(!saved.has(policy.names[0]!));
-    assert.equal(writes, !access.canCreate ? 0 : scenario === "partial" ? 4 : scenario === "denied" ? 2 : 4);
+    assert.equal(writes, !access.canCreate ? 0 : scenario === "unsent" ? 6 : 4);
     if (scenario === "expired") {
       const first = new Map(saved), last = guards.slice(-2), start = Date.now();
       const end = (name: string) => JSON.parse(saved.get(name)!).validUntilMs;

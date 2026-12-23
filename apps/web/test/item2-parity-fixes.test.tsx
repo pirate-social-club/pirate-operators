@@ -71,6 +71,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
             throw new Error("unused");
           },
         }}
+        walletLabel="harbor.pirate"
         chainId={6343}
         currentCredits={[credit]}
         drawings={[
@@ -90,7 +91,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(group!.className).toContain("mx-auto");
   });
 
-  test("styles the Open Very CTA as a primary button link inside the waiting verifier panel on a phone", () => {
+  test("styles the Open Very CTA as a primary button link on a phone while Very is not open", () => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
     );
@@ -102,7 +103,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
           expires_at: Date.now() + 60_000,
           launch_url: "https://verify.example/palm?intent=intent-1",
         }}
-        amountLabel="5.00 test USDm"
+        verifierOpened={false}
         qr=""
         notice=""
         busy={false}
@@ -113,8 +114,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
     ));
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
-    expect(dialog!.querySelector('section[data-route-path="/verify/very"][data-claim-sheet-state="waiting"]')).not.toBeNull();
-    expect(dialog!.querySelector("[data-very-verifier-panel]")).not.toBeNull();
+    expect(dialog!.querySelector('section[data-route-path="/verify/very"][data-claim-sheet-state="ready"]')).not.toBeNull();
     const link = dialog!.querySelector('a[href^="https://verify.example"]');
     expect(link).not.toBeNull();
     expect(link!.textContent).toBe("Open Very");

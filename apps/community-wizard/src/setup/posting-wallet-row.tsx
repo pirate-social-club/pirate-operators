@@ -14,7 +14,7 @@ function about(posts: number): string {
 export function postingWalletDetail(wallet: Web2PostingWalletView): string {
   const balance = wallet.balance;
   if (!balance) return "Couldn’t read the balance.";
-  if (wallet.feesTooHigh) return "Network fees are too high. Songs are waiting.";
+  if (wallet.feesTooHigh) return `Network fees are too high.${balance.waitingSongs ? " Songs are waiting." : ""}`;
   const posts = `${about(balance.posts)} ${balance.posts === 1 ? "post" : "posts"}`;
   if (!balance.low) return `Enough for about ${posts}`;
   const songs = balance.waitingSongs;
@@ -27,7 +27,7 @@ export function PostingWalletRow(props: { wallet: Web2PostingWalletView }) {
   return (
     <section
       aria-label="Posting wallet"
-      class="flex flex-col gap-3 rounded-2xl border border-border px-5 py-4"
+      class="flex flex-col gap-1.5 rounded-2xl border border-border px-5 py-4"
       data-posting-wallet=""
     >
       <div class="flex items-center gap-4">
@@ -44,11 +44,15 @@ export function PostingWalletRow(props: { wallet: Web2PostingWalletView }) {
           <IconWarningCircle aria-hidden="true" class="size-6 shrink-0 text-destructive-text" />
         </Show>
       </div>
-      <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2">
-        <div class="min-w-0">
-          <p class="text-sm leading-5 text-muted-foreground">{props.wallet.network}</p>
-          <p class="font-mono text-sm leading-5 [overflow-wrap:anywhere]">{props.wallet.address}</p>
-        </div>
+      {/* Copy gives the whole address. The button is taller than its line, so it reaches into the space around it. */}
+      <div class="-my-2 -me-1.5 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2">
+        <p class="text-sm leading-5 text-muted-foreground">
+          {props.wallet.network} ·{" "}
+          <span aria-hidden="true" class="font-mono text-foreground" title={props.wallet.address}>
+            {props.wallet.address.slice(0, 6)}…{props.wallet.address.slice(-4)}
+          </span>
+          <span class="sr-only">{props.wallet.address}</span>
+        </p>
         <CopyButton class="contents" label="address" value={props.wallet.address} />
       </div>
     </section>

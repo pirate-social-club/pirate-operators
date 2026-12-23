@@ -9,14 +9,15 @@ import { loadManagedWeb2Package } from "./managed-web2-operations.ts";
 import { loadWorkerBuild } from "./managed-worker-prebundle.ts";
 import { preparedDeliveryModule } from "./managed-configuration-delivery.ts";
 import { recognizeDenial } from "./launch-break-approvals.ts";
-import { check, fresh } from "./launch-break-inputs.ts";
+import { check } from "./launch-break-inputs.ts";
 import { setTimeout } from "node:timers/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bytes32, CommunityError, hashText, hashJson, insist, object } from "../packages/community/common.ts";
+import { bytes32, CommunityError, hashText, insist, object } from "../packages/community/common.ts";
 import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { infisicalRoleStore, postOnce } from "./create-install-roles.ts";
 import { isCode } from "./launch-cli.ts";
+import { quote, serverScript } from "./launch-break-server.ts";
 import { openInfisicalCli } from "./launch-deploy.ts";
 import { clearLeftKey } from "./launch-key-custody.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
@@ -77,48 +78,6 @@ async function invoke(who: string, program: string, args: string[], env: NodeJS.
   throw new CommunityError(codes[0] ?? "break_child_refused");
 }
 
-// All remote programs are fixed. The alias must already have a trusted host
-// key and administrator access. No owner session or forwarding is requested.
-const registration = `sudo -n jq -ce '
-  .enrollment as $e | [$e.operations[]? | select(.kind == "registration")] as $ops |
-  if ($ops | length) == 0 then {state:"waiting"}
-  elif ($ops | length) != 1 then error("ambiguous")
-  elif $ops[0].state == "consumed" then
-    {state:"consumed", enrollmentId:$e.enrollmentId, transactionHash:$ops[0].transactionHash}
-  elif $ops[0].state == "planned" then {state:"waiting"}
-  elif (["signed","dispatched"] | index($ops[0].state)) != null then {state:"waiting", sent:true}
-  else error("stopped") end' "$STATE/wizard/web2-wizard-original.json"`;
-/** Public values only. The signature is reduced to whether it exists. */
-const approved = `w="$STATE/wizard/web2-wizard-original.json"
-if sudo -n test -f "$w"; then
-  sudo -n jq -cen --slurpfile w "$w" --slurpfile policy "$KEYS/signed/binding-policy.json" --slurpfile steps "$SETUP/steps.json" '
-    if ($w|length)!=1 or ($policy|length)!=1 or ($steps|length)!=1 then error("ambiguous")
-    elif $w[0].controllerSignature == null then {waiting:true}
-    else {name:$w[0].request.name, preparation:($w[0].plan | {profile,config,uri}), hostPolicy:$policy[0],
-      hostTrust:$steps[0].issuer.trust, credential:$steps[0].credential} end'
-else
-  sudo -n test ! -e "$w"
-  printf '%s\\n' '{"waiting":true}'
-fi`;
-const records = `sudo -n jq -cen --slurpfile w "$STATE/wizard/web2-wizard-original.json" \
-  --slurpfile original "$STATE/plans/web2-original.json" '
-  if ($w|length) == 1 and ($original|length) == 1 then
-    {input: ($w[0] | {schema:"pirate.public-registration-input/1",plan,deployment,enrollment}),
-     plan: ($w[0].installPlan | {planId, planDigest}), original:$original[0]}
-  else error("ambiguous") end'`;
-const activation = `a="$STATE/admission/web2-publishing-activation.json"
-b="$STATE/plans/web2-publishing-activation-applied.json"
-if sudo -n test -f "$b"; then
-  sudo -n test -f "$STATE/wizard/web2-signing-accepted.json"
-  sudo -n jq -cen --slurpfile a "$a" --slurpfile b "$b" '
-    if ($a|length)==1 and ($b|length)==1 then {activation:$a[0], applied:$b[0]}
-    else error("ambiguous") end'
-else
-  sudo -n test ! -e "$b"
-  printf '%s\\n' '{"waiting":true}'
-fi`;
-
-const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 export const terminal: Ports = {
   notice(message) { process.stderr.write(message + "\n"); },
   async wait(ms) { await setTimeout(ms); },
@@ -208,50 +167,13 @@ export const terminal: Ports = {
     return { has: reader.has, read: reader.read, async replace({ secretPath, secretName }, secretValue) {
       await (await operator()).secrets().updateSecret(secretName, { projectId: plan.automationProject,
         environment: target.environment, secretPath, secretValue });
-    }, async create(at, value) {
-      const writer = infisicalRoleStore(await operator(), plan.automationProject, recognizeDenial(postOnce), target);
-      await writer.create(at, value);
+    }, async writer() {
+      return infisicalRoleStore(await operator(), plan.automationProject, recognizeDenial(postOnce), target);
     } };
   },
   async host(plan, action, data) {
     const env = environment();
-    let command: string;
-    if (action === "registration") command = registration;
-    else if (action === "approved") command = approved;
-    else if (action === "records") command = records;
-    else if (action === "activation") command = activation;
-    else if (action === "before-approval") command = `if sudo -n test -f "$STATE/wizard/web2-signing-accepted.json"; then
-  echo '{"pending":false}'
-else
-  sudo -n test ! -e "$STATE/wizard/web2-signing-accepted.json"
-  echo '{"pending":true}'
-fi`;
-    else {
-      insist(data, "break_packet_required");
-      const handback = hashJson(data.receiver), seal = hashJson(data.packet);
-      command = `dir="$WORK/handoff-${handback}"
-${action === "stage" ? `upload="$dir-${fresh()}"
-as_service mkdir -m 700 "$upload"
-as_service /bin/bash -c 'set -euC; umask 077
-  IFS= read -r receiver
-  IFS= read -r packet
-  printf "%s\\n" "$receiver" > "$1/receiver.json"
-  printf "%s\\n" "$packet" > "$1/sealed.json"' bash "$upload"
-if as_service test -d "$dir"; then
-  as_service cmp -s "$upload/receiver.json" "$dir/receiver.json"
-  as_service cmp -s "$upload/sealed.json" "$dir/sealed.json"
-else
-  as_service mv -T "$upload" "$dir"
-fi` : ""}
-release_run web2-managed-delivery-cli.ts --action ${action === "stage" ? "stage-attended" : "read-attended"} \
-  --config "$dir/receiver.json" --commitment ${handback} --packet "$dir/sealed.json" --seal-digest ${seal}`;
-    }
-    const script = `set -eu -o pipefail
-umask 077
-. "$HOME/server.env"
-test "$SITE" = ${quote(plan.site)}
-test "$STATE" = ${quote(plan.state)}
-${command}`;
+    const script = serverScript(plan, action, data);
     const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
       "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data

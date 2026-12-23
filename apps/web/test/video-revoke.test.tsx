@@ -1,8 +1,11 @@
-import { createSignal } from "solid-js";
+import { createSignal, For } from "solid-js";
 import { render } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { PublicVideoFeedSection } from "../src/media/public-video-feed-section.tsx";
+import { createPostProjector } from "../src/shell/decentralized-adapter.ts";
+import type { ShellPublicVideo } from "../src/shell/interfaces.ts";
+import { CommunityPostCard } from "../src/shell/reference/community-post-card.tsx";
 import type { VideoModerationSession } from "../src/media/video-moderation.tsx";
 
 const communityId = "0x" + "1".repeat(64);
@@ -40,6 +43,9 @@ function pendingResponse() {
   });
   return { promise, resolve };
 }
+
+// The menu scrolls to its trigger, which jsdom cannot.
+Element.prototype.scrollIntoView ??= () => {};
 
 let dispose: () => void;
 afterEach(() => {
@@ -96,14 +102,26 @@ function mountSection(options: {
   };
   const host = document.createElement("div");
   document.body.append(host);
+  const [videos, setVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(
+    undefined,
+    { ownedWrite: true },
+  );
+  const project = createPostProjector();
+  const posts = () => project({ schema: "pirate.community-feed/1", communityId, posts: [] }, undefined, videos());
   dispose = render(
     () => (
-      <PublicVideoFeedSection
-        refreshKey={refreshKey()}
-        moderation={session()}
-        onRevoked={onRevoked}
-        transport={transport}
-      />
+      <>
+        <PublicVideoFeedSection
+          refreshKey={refreshKey()}
+          moderation={session()}
+          onRevoked={onRevoked}
+          onVideos={setVideos}
+          transport={transport}
+        />
+        <For each={posts()}>
+          {(post) => <CommunityPostCard post={post} menuActions={post.menuActions} />}
+        </For>
+      </>
     ),
     host,
   );
@@ -115,7 +133,28 @@ function mountSection(options: {
     await vi.waitFor(() => expect(buttons(label)[index], label).toBeDefined());
     return buttons(label)[index]!;
   };
+  // Removal is in each post's own menu, which only the owner has.
+  const menus = () => [
+    ...host.querySelectorAll<HTMLButtonElement>('button[aria-label="Post options"]'),
+  ];
+  const askToRemove = async (index: number) => {
+    await vi.waitFor(() => expect(menus()[index]).toBeDefined());
+    const key = (target: Element, name: string) => {
+      for (const type of ["keydown", "keyup"])
+        target.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true, cancelable: true }));
+    };
+    menus()[index]!.focus();
+    key(menus()[index]!, "ArrowDown");
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="menuitem"]')?.textContent?.trim()).toBe("Remove video"),
+    );
+    // The menu takes the focus after its next paint.
+    await new Promise((settled) => setTimeout(settled, 100));
+    key(document.activeElement!, "Enter");
+  };
   return {
+    menus,
+    askToRemove,
     host,
     state,
     onRevoked,
@@ -156,12 +195,12 @@ test.each([
 ])(
   "hides revoke controls outside verified controller authority ($label)",
   async (options) => {
-    const { host, state, buttons } = mountSection(options);
+    const { host, state, menus } = mountSection(options);
     await vi.waitFor(() =>
       expect(host.querySelector(`[data-media-post="${video1.id}"]`)).toBeTruthy(),
     );
     await new Promise((r) => setTimeout(r, 20));
-    expect(buttons("Remove video")).toHaveLength(0);
+    expect(menus()).toHaveLength(0);
     expect(state.revokes).toHaveLength(0);
   },
 );
@@ -169,7 +208,7 @@ test.each([
 test("cancel preserves video without posting, and double-clicking confirm sends one 204 revoke and refreshes", async () => {
   const ack = pendingResponse();
   let resolveDone = false;
-  const { host, state, onRevoked, findButton, buttons } = mountSection({
+  const { host, state, onRevoked, findButton, buttons, askToRemove } = mountSection({
     revoke: (id) => {
       if (!resolveDone) {
         resolveDone = true;
@@ -181,7 +220,7 @@ test("cancel preserves video without posting, and double-clicking confirm sends 
       return new Response(null, { status: 204 });
     },
   });
-  (await findButton("Remove video", 0)).click();
+  await askToRemove(0);
   const confirm = await findButton("Confirm removal");
   expect(document.body.textContent).toContain("Harbor Signal");
   expect(document.body.textContent).toMatch(/disappear|no longer/i);
@@ -189,7 +228,7 @@ test("cancel preserves video without posting, and double-clicking confirm sends 
   await vi.waitFor(() => expect(buttons("Confirm removal")).toHaveLength(0));
   expect(state.revokes).toHaveLength(0);
 
-  (await findButton("Remove video", 0)).click();
+  await askToRemove(0);
   const confirm2 = await findButton("Confirm removal");
   confirm2.click();
   confirm2.click();
@@ -211,11 +250,11 @@ test("cancel preserves video without posting, and double-clicking confirm sends 
 });
 
 test("403 while still controller reports safe ownership-boundary error and keeps controls", async () => {
-  const { host, state, onRevoked, findButton, buttons } = mountSection({
+  const { host, state, onRevoked, findButton, menus, askToRemove } = mountSection({
     revoke: () =>
       Response.json({ error: "media_review_forbidden" }, { status: 403 }),
   });
-  (await findButton("Remove video", 0)).click();
+  await askToRemove(0);
   (await findButton("Confirm removal")).click();
   await vi.waitFor(() => {
     const alert = document.querySelector('[role="alert"]');
@@ -225,13 +264,13 @@ test("403 while still controller reports safe ownership-boundary error and keeps
   expect(onRevoked).not.toHaveBeenCalled();
   expect(host.querySelector(`[data-media-post="${video1.id}"]`)).toBeTruthy();
   (await findButton("Cancel")).click();
-  await vi.waitFor(() => expect(buttons("Remove video")).toHaveLength(2));
+  await vi.waitFor(() => expect(menus()).toHaveLength(2));
   expect(state.revokes).toHaveLength(1);
 });
 
 test("403 csrf_required and non-review 403 while still controller avoid ownership-boundary copy", async () => {
   let attempt = 0;
-  const { host, state, onRevoked, findButton } = mountSection({
+  const { host, state, onRevoked, findButton, askToRemove } = mountSection({
     revoke: () => {
       attempt++;
       if (attempt === 1) {
@@ -240,7 +279,7 @@ test("403 csrf_required and non-review 403 while still controller avoid ownershi
       return Response.json({ error: "media_origin_forbidden" }, { status: 403 });
     },
   });
-  (await findButton("Remove video", 0)).click();
+  await askToRemove(0);
   (await findButton("Confirm removal")).click();
   await vi.waitFor(() => {
     const alert = document.querySelector('[role="alert"]');
@@ -263,7 +302,7 @@ test("403 csrf_required and non-review 403 while still controller avoid ownershi
 
 test("403 after controller loss or 401 hides revoke controls and closes confirmation", async () => {
   let controllerActive = true;
-  const { host, onRevoked, findButton, buttons } = mountSection({
+  const { host, onRevoked, findButton, buttons, menus, askToRemove } = mountSection({
     config: () =>
       Response.json({
         ...validConfig,
@@ -274,19 +313,19 @@ test("403 after controller loss or 401 hides revoke controls and closes confirma
     revoke: () =>
       Response.json({ error: "media_review_forbidden" }, { status: 403 }),
   });
-  (await findButton("Remove video", 0)).click();
+  await askToRemove(0);
   await findButton("Confirm removal");
   controllerActive = false;
   (await findButton("Confirm removal")).click();
   await vi.waitFor(() => expect(buttons("Confirm removal")).toHaveLength(0));
-  expect(buttons("Remove video")).toHaveLength(0);
+  expect(menus()).toHaveLength(0);
   expect(onRevoked).not.toHaveBeenCalled();
   expect(host.querySelector(`[data-media-post="${video1.id}"]`)).toBeTruthy();
 });
 
 test("network failure or unexpected 200 status shows safe error without removing the video", async () => {
   let attempt = 0;
-  const { host, onRevoked, findButton } = mountSection({
+  const { host, onRevoked, findButton, askToRemove } = mountSection({
     revoke: () => {
       attempt++;
       if (attempt === 1) throw new Error("sensitive upstream stack detail");
@@ -296,7 +335,7 @@ test("network failure or unexpected 200 status shows safe error without removing
       });
     },
   });
-  (await findButton("Remove video", 0)).click();
+  await askToRemove(0);
   for (let i = 0; i < 2; i++) {
     (await findButton("Confirm removal")).click();
     await vi.waitFor(() => {
@@ -313,10 +352,10 @@ test("network failure or unexpected 200 status shows safe error without removing
 
 test("sign-out discards pending confirmation and aborts an in-flight revoke", async () => {
   const ack = pendingResponse();
-  const { state, onRevoked, setSession, findButton, buttons } = mountSection({
+  const { state, onRevoked, setSession, findButton, buttons, menus, askToRemove } = mountSection({
     revoke: () => ack.promise,
   });
-  (await findButton("Remove video", 0)).click();
+  await askToRemove(0);
   (await findButton("Confirm removal")).click();
   expect(state.revokes).toHaveLength(1);
   setSession(null);
@@ -324,7 +363,7 @@ test("sign-out discards pending confirmation and aborts an in-flight revoke", as
     expect(state.revokes[0]!.init?.signal?.aborted).toBe(true),
   );
   await vi.waitFor(() => expect(buttons("Confirm removal")).toHaveLength(0));
-  expect(buttons("Remove video")).toHaveLength(0);
+  expect(menus()).toHaveLength(0);
   ack.resolve(new Response(null, { status: 204 }));
   await new Promise((r) => setTimeout(r, 20));
   expect(onRevoked).not.toHaveBeenCalled();
