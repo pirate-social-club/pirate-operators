@@ -47,16 +47,14 @@ const supportPaths = [
   // is when its line goes.
   "src/verification/verify-sheet.tsx",
   "src/verification/verify-sheet-locale.ts",
-  // Management is drawn but not mounted: the app has no route to it.
+  // Management is drawn but not mounted, apart from its review queue.
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",
   "src/shell/management/community-management.tsx",
   "src/shell/management/community-settings.ts",
   "src/shell/management/copy-value.tsx",
-  "src/shell/management/dance-queue.tsx",
   "src/shell/management/management-shell.tsx",
   "src/shell/management/payment-holds.ts",
-  "src/shell/management/page-actions.tsx",
   "src/shell/management/reward-payment.tsx",
   "src/shell/management/reward-tasks.ts",
   "src/shell/management/rewards-pages.tsx",

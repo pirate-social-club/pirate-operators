@@ -1,7 +1,7 @@
 /** Offline Linux Web2 upgrade candidate preparation and reproducible-build
- * verification. Verifies the existing installation boot entry, external
- * independent release approval, paired reproducible build archives (without
- * extraction), lockfiles, policy/mount/feature continuity, append-only SQLite
+ * verification. Verifies the existing installation boot entry, either an external
+ * independent release approval with paired reproducible build archives (without
+ * extraction) or one shipped release under its digest, lockfiles, policy/mount/feature continuity, append-only SQLite
  * schema equivalence, and legacy activation vs successor signing admission
  * lineage before emitting reviewable diff, signing request, immutable plan
  * digest, and a private Web2UpgradeOperationConfiguration JSON. */
@@ -91,6 +91,7 @@ import {
 } from "./web2-state-preserving-upgrade.ts";
 import { checkAddedTelegramStorage, validateWeb2TelegramPolicy, type Web2TelegramOptIn } from "./web2-telegram-release.ts";
 import { checkTelegramSelection, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
+import { checkShippedArchive, readShippedRelease, type Web2ShippedRelease } from "./web2-upgrade-release.ts";
 import type { Web2UpgradeOperationConfiguration } from "./web2-upgrade-cli.ts";
 
 const RESERVED_OWNER_BINDING_NAMES = new Set([
@@ -158,9 +159,8 @@ export interface Web2CandidateBuildBundle {
   };
 }
 
-export interface Web2UpgradePrepareConfiguration {
-  schema: "pirate.linux-web2-upgrade-prepare/1";
-  serviceConfigurationFile: string;
+/** A release approved for one server, with both of its builds. */
+export interface Web2ApprovedBuilds {
   approval: {
     recordFile: string;
     trustFile: string;
@@ -168,6 +168,20 @@ export interface Web2UpgradePrepareConfiguration {
   };
   primaryBuild: Web2CandidateBuildBundle;
   pairedBuild: Web2CandidateBuildBundle;
+  release?: undefined;
+}
+
+/** A shipped release under its digest. It changes only the version. */
+export interface Web2ShippedBuild {
+  release: Web2ShippedRelease;
+  approval?: undefined;
+  primaryBuild?: undefined;
+  pairedBuild?: undefined;
+}
+
+export type Web2UpgradePrepareConfiguration = (Web2ApprovedBuilds | Web2ShippedBuild) & {
+  schema: "pirate.linux-web2-upgrade-prepare/1";
+  serviceConfigurationFile: string;
   candidate: {
     installedReleaseRoot: string;
     imageId: string;
@@ -208,7 +222,7 @@ export interface Web2UpgradePrepareConfiguration {
   outputs: {
     outputDirectory: string;
   };
-}
+};
 
 export interface Web2UpgradeReviewDiff {
   maintenanceTransition?: Web2MaintenanceTransition;
@@ -287,12 +301,13 @@ export interface Web2UpgradeReviewDiff {
     successorGeneration: number;
     legacyActivationGeneration: number;
   };
-  approval: {
+  approval?: {
     releaseId: string;
     trustKeyId: string;
     trustPublicKeySha256: string;
     restartDeadlineAt: number;
   };
+  release?: { shipmentSha256: string; restartDeadlineAt: number };
 }
 
 export interface Web2UpgradeSigningRequest {
@@ -303,8 +318,10 @@ export interface Web2UpgradeSigningRequest {
   requiredSigners: {
     hostIssuer: { keyId: string; spkiSha256: string };
     controller: { address: string; chainId: number; verifyingContract: string };
-    releaseApproval: { keyId: string; spkiSha256: string };
+    /** Absent for a shipped release, which its digest names instead. */
+    releaseApproval?: { keyId: string; spkiSha256: string };
   };
+  shipmentSha256?: string;
   successorBootstrapBody: Web2BootstrapRelease;
   successorPolicyBody: Web2RuntimeBindingPolicy;
   unsignedControllerCommitment: Omit<
@@ -1588,6 +1605,130 @@ async function verifyBuildBundle(
   };
 }
 
+/** Verify the external independent release approval record and its trust pin. */
+async function readReleaseApproval(cfg: Web2ApprovedBuilds & Pick<Web2UpgradePrepareConfiguration, "candidate">, trust: TrustAnchor) {
+  const approvalTrustFile = assertNormalizedAbsolutePath(
+    cfg.approval.trustFile,
+    "web2_prepare_approval_trust_path_invalid",
+  );
+  const approvalRecordFile = assertNormalizedAbsolutePath(
+    cfg.approval.recordFile,
+    "web2_prepare_approval_record_path_invalid",
+  );
+  const forbiddenBuildDirs = [
+    dirname(cfg.primaryBuild.archiveFile),
+    dirname(cfg.pairedBuild.archiveFile),
+    cfg.candidate.installedReleaseRoot,
+  ];
+  assertExternalToPaths(
+    await realpath(approvalTrustFile),
+    forbiddenBuildDirs,
+    "web2_prepare_approval_trust_not_external",
+  );
+  assertExternalToPaths(
+    await realpath(approvalRecordFile),
+    forbiddenBuildDirs,
+    "web2_prepare_approval_record_not_external",
+  );
+
+  const approvalTrust = await readPrivateJSON<TrustAnchor>(approvalTrustFile);
+  assertIndependentTrustAnchors(trust, approvalTrust);
+  const approvalTrustPublicKeySha256 = canonicalPublicKeyIdentity(approvalTrust);
+  if (cfg.approval.expectedTrustPublicKeySha256 !== undefined) {
+    insist(
+      approvalTrustPublicKeySha256 === cfg.approval.expectedTrustPublicKeySha256,
+      "web2_prepare_approval_trust_pin_mismatch",
+      409,
+    );
+  }
+  const signedApproval = await readPrivateJSON<SignedRecord<unknown>>(
+    approvalRecordFile,
+    MAX_IN_MEMORY_JSON_BYTES,
+  );
+  const approval = parseApprovedReleaseRecord(
+    verifyRecord(signedApproval, approvalTrust),
+  );
+  return { approval, approvalTrust, approvalTrustPublicKeySha256, signedApproval };
+}
+
+/** What later checks need to know about a release. A shipped release names no
+ * server, so nothing was approved about this one except by its owner. */
+type ReleaseFacts = Omit<Web2ApprovedReleaseRecord, "schema" | "profile" | "targetDigest" | "parametersDigest" | "web2SchemaOverlays"> &
+  Partial<Pick<Web2ApprovedReleaseRecord, "targetDigest" | "parametersDigest" | "web2SchemaOverlays">>;
+
+function shippedFacts(
+  shipped: Awaited<ReturnType<typeof readShippedRelease>>,
+  cfg: Web2UpgradePrepareConfiguration,
+  generation: number,
+  requiredControllerSigner: string,
+): ReleaseFacts {
+  const { manifest, body } = shipped;
+  // Only the version changes. Every other choice needs its own approval.
+  exact(object(cfg.candidate), ["installedReleaseRoot", "imageId", "successorContainers", "issuedAt", "expiresAt",
+    ...["expectedTelegram", "readback", "signingAdmissionPaths"].filter((name) => Object.hasOwn(cfg.candidate, name))]);
+  return {
+    releaseId: `${manifest.sourceHead.slice(0, 12)}-gen-${generation}`,
+    sourceHead: manifest.sourceHead,
+    sourceTree: manifest.sourceTree,
+    imageId: body.imageId,
+    installedReleaseRoot: body.root,
+    requiredControllerSigner,
+    artifactDigest: body.artifactDigest as Hex,
+    sourceDigest: body.sourceDigest as Hex,
+    fileModesDigest: manifest.fileModesDigest,
+    lockfiles: manifest.lockfiles,
+    migrationPlanSha256: manifest.migrationPlanSha256,
+    scope: { allowAppendOnlyMigrations: true },
+    issuedAt: cfg.candidate.issuedAt,
+    restartDeadlineAt: cfg.release!.restartDeadlineAt,
+  };
+}
+
+/** As `verifyBuildBundle`. CI compared the build inputs before it shipped. */
+async function verifyShippedBuild(shipped: Awaited<ReturnType<typeof readShippedRelease>>) {
+  const archive = await inspectTarArchiveWithoutExtraction(shipped.archiveFile);
+  checkShippedArchive(shipped, archive);
+  const { files, sourceHashes, execution } = shipped.body;
+  return {
+    normalizedBuildInputsDigest: shipped.manifest.reproducibleBuild.normalizedBuildInputsDigest,
+    buildInputs: null,
+    builtArtifacts: { files, sourceHashes, execution },
+    archive,
+    lockfiles: shipped.manifest.lockfiles,
+  };
+}
+
+async function verifyPairedBuilds(cfg: Web2ApprovedBuilds, approval: Web2ApprovedReleaseRecord) {
+  const primary = await verifyBuildBundle(cfg.primaryBuild, approval);
+  const paired = await verifyBuildBundle(cfg.pairedBuild, approval);
+
+  insist(
+    primary.canonicalPaths.archiveFile !== paired.canonicalPaths.archiveFile &&
+      primary.canonicalPaths.buildInputsFile !==
+        paired.canonicalPaths.buildInputsFile &&
+      primary.canonicalPaths.builtArtifactsFile !==
+        paired.canonicalPaths.builtArtifactsFile &&
+      primary.builtArtifacts.output !== paired.builtArtifacts.output,
+    "web2_prepare_paired_build_not_distinct",
+    409,
+  );
+  insist(
+    primary.normalizedBuildInputsDigest === paired.normalizedBuildInputsDigest &&
+      canonicalDigest(primary.archive.files) ===
+        canonicalDigest(paired.archive.files) &&
+      canonicalDigest(primary.archive.fileModes) ===
+        canonicalDigest(paired.archive.fileModes) &&
+      canonicalDigest(primary.builtArtifacts.sourceHashes) ===
+        canonicalDigest(paired.builtArtifacts.sourceHashes) &&
+      canonicalDigest(primary.builtArtifacts.execution) ===
+        canonicalDigest(paired.builtArtifacts.execution) &&
+      canonicalDigest(primary.lockfiles) === canonicalDigest(paired.lockfiles),
+    "web2_prepare_paired_build_mismatch",
+    409,
+  );
+  return { primary, paired };
+}
+
 function buildExpectedSigningAdmissions(input: {
   nextGeneration: number;
   originalPlanGeneration: number;
@@ -1805,9 +1946,7 @@ export async function prepareWeb2UpgradeCandidate(
   exact(row, [
     "schema",
     "serviceConfigurationFile",
-    "approval",
-    "primaryBuild",
-    "pairedBuild",
+    ...(Object.hasOwn(row, "release") ? ["release"] : ["approval", "primaryBuild", "pairedBuild"]),
     "candidate",
     ...(Object.hasOwn(row, "signingAdmissionsFile") ? ["signingAdmissionsFile"] : []),
     ...(Object.hasOwn(row, "signedInputs") ? ["signedInputs"] : []),
@@ -2052,48 +2191,11 @@ export async function prepareWeb2UpgradeCandidate(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
-  // 4. Verify external independent release approval record and trust pin.
-  const approvalTrustFile = assertNormalizedAbsolutePath(
-    cfg.approval.trustFile,
-    "web2_prepare_approval_trust_path_invalid",
-  );
-  const approvalRecordFile = assertNormalizedAbsolutePath(
-    cfg.approval.recordFile,
-    "web2_prepare_approval_record_path_invalid",
-  );
-  const forbiddenBuildDirs = [
-    dirname(cfg.primaryBuild.archiveFile),
-    dirname(cfg.pairedBuild.archiveFile),
-    cfg.candidate.installedReleaseRoot,
-  ];
-  assertExternalToPaths(
-    await realpath(approvalTrustFile),
-    forbiddenBuildDirs,
-    "web2_prepare_approval_trust_not_external",
-  );
-  assertExternalToPaths(
-    await realpath(approvalRecordFile),
-    forbiddenBuildDirs,
-    "web2_prepare_approval_record_not_external",
-  );
-
-  const approvalTrust = await readPrivateJSON<TrustAnchor>(approvalTrustFile);
-  assertIndependentTrustAnchors(trust, approvalTrust);
-  const approvalTrustPublicKeySha256 = canonicalPublicKeyIdentity(approvalTrust);
-  if (cfg.approval.expectedTrustPublicKeySha256 !== undefined) {
-    insist(
-      approvalTrustPublicKeySha256 === cfg.approval.expectedTrustPublicKeySha256,
-      "web2_prepare_approval_trust_pin_mismatch",
-      409,
-    );
-  }
-  const signedApproval = await readPrivateJSON<SignedRecord<unknown>>(
-    approvalRecordFile,
-    MAX_IN_MEMORY_JSON_BYTES,
-  );
-  const approval = parseApprovedReleaseRecord(
-    verifyRecord(signedApproval, approvalTrust),
-  );
+  // 4. The release: approved for this server, or shipped under its digest.
+  const shipped = cfg.release ? await readShippedRelease(cfg.release) : null;
+  const approved = cfg.approval ? await readReleaseApproval(cfg, trust) : null;
+  const approval: ReleaseFacts = approved?.approval ??
+    shippedFacts(shipped!, cfg, priorPolicy.generation + 1, requiredControllerSigner);
 
   insist(
     approval.issuedAt <= nowMs,
@@ -2193,33 +2295,12 @@ export async function prepareWeb2UpgradeCandidate(
   );
 
   // 5. Verify primary and paired reproducible builds without extracting archives.
-  const primary = await verifyBuildBundle(cfg.primaryBuild, approval);
-  const paired = await verifyBuildBundle(cfg.pairedBuild, approval);
-
-  insist(
-    primary.canonicalPaths.archiveFile !== paired.canonicalPaths.archiveFile &&
-      primary.canonicalPaths.buildInputsFile !==
-        paired.canonicalPaths.buildInputsFile &&
-      primary.canonicalPaths.builtArtifactsFile !==
-        paired.canonicalPaths.builtArtifactsFile &&
-      primary.builtArtifacts.output !== paired.builtArtifacts.output,
-    "web2_prepare_paired_build_not_distinct",
-    409,
-  );
-  insist(
-    primary.normalizedBuildInputsDigest === paired.normalizedBuildInputsDigest &&
-      canonicalDigest(primary.archive.files) ===
-        canonicalDigest(paired.archive.files) &&
-      canonicalDigest(primary.archive.fileModes) ===
-        canonicalDigest(paired.archive.fileModes) &&
-      canonicalDigest(primary.builtArtifacts.sourceHashes) ===
-        canonicalDigest(paired.builtArtifacts.sourceHashes) &&
-      canonicalDigest(primary.builtArtifacts.execution) ===
-        canonicalDigest(paired.builtArtifacts.execution) &&
-      canonicalDigest(primary.lockfiles) === canonicalDigest(paired.lockfiles),
-    "web2_prepare_paired_build_mismatch",
-    409,
-  );
+  const builds = cfg.release ? null : await verifyPairedBuilds(cfg, approved!.approval);
+  const primary = builds?.primary ?? await verifyShippedBuild(shipped!);
+  const pairedArchiveSha256 = builds?.paired.archive.archiveSha256 ?? primary.archive.archiveSha256;
+  const rawInventorySha256Identical = builds
+    ? builds.primary.rawInventorySha256 === builds.paired.rawInventorySha256
+    : shipped!.manifest.reproducibleBuild.rawInventorySha256Identical;
 
   // Only a planned upgrade is refused. The way back after a failed switch never
   // comes here, so it cannot be stopped by this.
@@ -2269,28 +2350,32 @@ export async function prepareWeb2UpgradeCandidate(
   });
 
   insist(
-    derived.targetDigest === approval.targetDigest,
+    shipped !== null || derived.targetDigest === approval.targetDigest,
     "web2_prepare_approval_target_digest_mismatch",
     409,
   );
+  // The derived release must be the shipped one, also in its image and folder.
+  insist(!shipped || canonicalDigest(derived.successorBootstrapBody) === canonicalDigest(shipped.body),
+    "web2_prepare_shipment_release_mismatch", 409);
+  const pinned = approved !== null && cfg.approval?.expectedTrustPublicKeySha256 === approved.approvalTrustPublicKeySha256;
   const { maintenanceTransition, livePolicyDigest, dockerBinaryTransition } = derived.successorPolicyBody.target;
   if (cfg.candidate.live !== undefined) {
     insist(!Object.hasOwn(cfg.candidate, "extraAllowedOrigins"), "web2_prepare_live_origins_derived", 409);
-    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+    insist(pinned,
       "web2_prepare_live_approval_pin_required", 409);
   }
   if (cfg.candidate.telegram !== undefined) {
-    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+    insist(pinned,
       "web2_prepare_telegram_approval_pin_required", 409);
     // Refuse here, before anyone signs. The runner checks again.
     await checkAddedTelegramStorage(priorPolicy, derived.successorPolicyBody);
   }
   if (maintenanceTransition) {
-    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+    insist(pinned,
       "web2_prepare_maintenance_approval_pin_required", 409);
   }
   if (dockerBinaryTransition) {
-    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+    insist(pinned,
       "web2_prepare_docker_binary_approval_pin_required", 409);
   }
   requireMaintenanceContinuity(priorPolicy, derived.successorPolicyBody);
@@ -2341,7 +2426,7 @@ export async function prepareWeb2UpgradeCandidate(
   const newPin = approval.beeShipmentSha256;
   if (oldPin !== undefined) {
     insist(newPin && newPin !== oldPin, "web2_prepare_bee_restage_required", 409);
-    insist(primary.archive.archiveSha256 === paired.archive.archiveSha256,
+    insist(primary.archive.archiveSha256 === pairedArchiveSha256,
       "web2_prepare_bee_paired_archive_mismatch", 409);
     await verifyBeeShipment(priorBootstrap, oldPin);
     // Derivation cloned the signed prior selection. Never accept a replacement client.
@@ -2447,7 +2532,7 @@ export async function prepareWeb2UpgradeCandidate(
     serviceSpeech: normalizedServiceSpeech ?? null,
   });
   insist(
-    candidateParametersDigest === approval.parametersDigest,
+    shipped !== null || candidateParametersDigest === approval.parametersDigest,
     "web2_prepare_approval_parameters_mismatch",
     409,
   );
@@ -2471,9 +2556,9 @@ export async function prepareWeb2UpgradeCandidate(
     ({ name, sha256: s }) => ({ name, sha256: s }),
   );
   insist(
-    canonical(successorOverlayRefs) === canonical(approval.web2SchemaOverlays) &&
+    !primary.buildInputs || (canonical(successorOverlayRefs) === canonical(approval.web2SchemaOverlays) &&
       canonical(successorOverlayRefs) ===
-        canonical(primary.buildInputs.web2Schema ?? []),
+        canonical(primary.buildInputs.web2Schema ?? [])),
     "web2_prepare_overlay_digest_mismatch",
     409,
   );
@@ -2481,7 +2566,7 @@ export async function prepareWeb2UpgradeCandidate(
     ({ name, sha256: s }) => ({ name, sha256: s }),
   );
   insist(
-    canonical(successorMigrationRefs) ===
+    !primary.buildInputs || canonical(successorMigrationRefs) ===
       canonical(primary.buildInputs.migrations),
     "web2_prepare_build_inputs_migrations_mismatch",
     409,
@@ -2724,8 +2809,12 @@ export async function prepareWeb2UpgradeCandidate(
     priorBootstrapDigest: canonicalDigest(localConfig.release),
     priorAdmissionDigest,
     unsignedOperationDigest: canonicalDigest(unsignedOperationBase),
-    approvalRecordDigest: canonicalDigest(signedApproval),
-    approvalTrustPublicKeySha256,
+    ...(approved
+      ? {
+          approvalRecordDigest: canonicalDigest(approved.signedApproval),
+          approvalTrustPublicKeySha256: approved.approvalTrustPublicKeySha256,
+        }
+      : { release: cfg.release }),
     normalizedBuildInputsDigest: primary.normalizedBuildInputsDigest,
     artifactDigest: approval.artifactDigest,
     sourceDigest: approval.sourceDigest,
@@ -2828,27 +2917,35 @@ export async function prepareWeb2UpgradeCandidate(
       overlayDigests: successorOverlayRefs,
     },
     reproducibleBuild: {
-      rawInventorySha256Identical:
-        primary.rawInventorySha256 === paired.rawInventorySha256,
+      rawInventorySha256Identical,
       normalizedBuildInputsIdentical: true,
       normalizedBuildInputsDigest: primary.normalizedBuildInputsDigest,
       archiveContentsIdentical: true,
       archiveModesIdentical: true,
       fileModesDigest: approval.fileModesDigest,
       primaryArchiveSha256: primary.archive.archiveSha256,
-      pairedArchiveSha256: paired.archive.archiveSha256,
+      pairedArchiveSha256,
     },
     signingAdmissions: {
       verified: signingAdmissionsVerified,
       successorGeneration: nextGeneration,
       legacyActivationGeneration: originalPlan.generation,
     },
-    approval: {
-      releaseId: approval.releaseId,
-      trustKeyId: approvalTrust.keyId,
-      trustPublicKeySha256: approvalTrustPublicKeySha256,
-      restartDeadlineAt: approval.restartDeadlineAt,
-    },
+    ...(approved
+      ? {
+          approval: {
+            releaseId: approval.releaseId,
+            trustKeyId: approved.approvalTrust.keyId,
+            trustPublicKeySha256: approved.approvalTrustPublicKeySha256,
+            restartDeadlineAt: approval.restartDeadlineAt,
+          },
+        }
+      : {
+          release: {
+            shipmentSha256: cfg.release!.shipmentSha256,
+            restartDeadlineAt: approval.restartDeadlineAt,
+          },
+        }),
   };
 
   const signingRequest: Web2UpgradeSigningRequest = {
@@ -2867,11 +2964,16 @@ export async function prepareWeb2UpgradeCandidate(
         verifyingContract:
           derived.controllerCommitmentTypedData.domain.verifyingContract,
       },
-      releaseApproval: {
-        keyId: approvalTrust.keyId,
-        spkiSha256: approvalTrustPublicKeySha256,
-      },
+      ...(approved
+        ? {
+            releaseApproval: {
+              keyId: approved.approvalTrust.keyId,
+              spkiSha256: approved.approvalTrustPublicKeySha256,
+            },
+          }
+        : {}),
     },
+    ...(cfg.release ? { shipmentSha256: cfg.release.shipmentSha256 } : {}),
     successorBootstrapBody: derived.successorBootstrapBody,
     successorPolicyBody: derived.successorPolicyBody,
     unsignedControllerCommitment: derived.unsignedControllerCommitment,
@@ -2934,8 +3036,7 @@ export async function prepareWeb2UpgradeCandidate(
       ? "deferred_to_runner_chain_authority"
       : "not_supplied",
     reproducibleBuild: {
-      rawInventorySha256Identical:
-        primary.rawInventorySha256 === paired.rawInventorySha256,
+      rawInventorySha256Identical,
       normalizedBuildInputsIdentical: true,
       archiveContentsIdentical: true,
       archiveModesIdentical: true,

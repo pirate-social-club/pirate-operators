@@ -174,6 +174,10 @@ export async function serveCommunity(
       body: string | null;
       method: string;
     }) => Promise<{ status: number; body: unknown }> | { status: number; body: unknown };
+    /** Signed in as the controller, who may retitle and withdraw a song. */
+    operator?: boolean;
+    /** What the server's saved changes make of the catalog song; null once withdrawn. */
+    catalogTitle?: () => string | null;
     /** Mounts /api/pirate-names/* with the claim service's response shapes. */
     pirateNames?: boolean;
     /** Initial owner profile displayName; defaults to "Fixture member". Pass null for a fresh account. */
@@ -305,6 +309,13 @@ export async function serveCommunity(
       ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
       replayUntilMs: broadcast.replayUntilMs,
     }));
+  const shownCatalog = (): PublicSongView[] => {
+    if (!options.catalogTitle) return [catalog];
+    const title = options.catalogTitle();
+    return title === null
+      ? []
+      : [{ ...catalog, manifest: { ...catalog.manifest, title } }];
+  };
   const feed = (): CommunityFeed => ({
     schema: "pirate.community-feed/1",
     communityId,
@@ -316,7 +327,7 @@ export async function serveCommunity(
             .map(publicRelease)
         : []),
       ...(options.initialOwnerSong ? [ownerSeedSong] : []),
-      ...(options.songs ? [catalog] : []),
+      ...(options.songs ? shownCatalog() : []),
     ],
   });
   const profile = (authorId: string) =>
@@ -425,6 +436,7 @@ export async function serveCommunity(
             creator: null,
             pendingConnection: null,
             publisher: releasing,
+            ...(options.operator ? { operator: true } : {}),
             liveHost: options.liveHost ?? releasing,
             ...(options.liveInvitation && options.liveHost ? {livePaid: true} : {}),
             danceBootstrap: options.danceBootstrap ?? false,

@@ -90,6 +90,7 @@ import type {
   ShellFeatureContext,
   ShellIntegrations,
 } from "../shell/interfaces.ts";
+import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
@@ -504,6 +505,30 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               : null;
           },
           set: switchDanceSong,
+        }
+      : undefined;
+  async function changeSong(postId: string, change: "title" | "withdraw", body: object) {
+    await post(`/api/operator/songs/${postId}/${change}`, body, session()?.csrf).catch((failure) => {
+      // `post` words every 403 as a failed load.
+      throw failure instanceof CommunityRequestError && failure.status === 403
+        ? new Error("You can’t change this song. Reload and try again.")
+        : failure;
+    });
+    const gen = bootGeneration,
+      read = ++feedReads;
+    try {
+      const next = await readFeed();
+      if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
+        showFeed(read, next);
+    } catch {
+      toast.info("Saved. Reload to see it.");
+    }
+  }
+  const songOperator = () =>
+    boot() && !settling() && session()?.operator === true
+      ? {
+          retitle: (postId: string, title: string) => changeSong(postId, "title", { title }),
+          withdraw: (postId: string) => changeSong(postId, "withdraw", {}),
         }
       : undefined;
   const danceNavigation = () => boot() && danceAvailable() ? {
@@ -1234,6 +1259,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         firstRead = undefined;
         setNotOpen(true);
       } else if (gen === bootGeneration) {
+        const capabilitiesAnswered = stagedCapabilities?.gen === gen && stagedCapabilities.ready;
         setNotOpen(false);
         setOffline(failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError"));
         setIdentityProblem(failure instanceof IdentityValidationError ? failure.message : undefined);
@@ -1242,6 +1268,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           clearScopedState({ clearPublic: true, clearCapabilities: true });
         }
         setError(true);
+        // An answer that came first waited for the community. Release it, as one
+        // that comes after the failure is, or the wallet page loads for ever.
+        if (capabilitiesAnswered) setCapabilitiesReady(true);
         setLoadError(
           failure instanceof IdentityValidationError || failure instanceof CommunityRequestError
             ? failure.message
@@ -1692,7 +1721,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return {
         tone: "blocked",
         title: "Not available here",
-        description: "",
+        description:
+          capabilities()?.upload === true && capabilities()?.publication === true
+            ? "Sign in with the owner’s wallet to post songs."
+            : "",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),
         onAction: () => void refresh(),
@@ -2300,7 +2332,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <DeferredFeatureBoundary
           feature="Dance"
           asMain
-          loadingLabel="Loading Dance…"
+          loadingFallback={
+            <div class="live-study-overlay overflow-y-auto">
+              <DancePageLoading
+                kind={danceLoadingKind(dancing())}
+                onBack={closeDance}
+              />
+            </div>
+          }
           exitLabel="Back to community"
           onExit={closeDance}
         >
@@ -2520,6 +2559,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
                 danceSongSwitch: danceSongSwitch(),
+                songOperator: songOperator(),
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
                 props.integrations?.publicPosting === undefined

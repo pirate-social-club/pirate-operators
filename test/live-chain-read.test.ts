@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { keccak256, type Hex } from "viem";
+import { keccak256, toFunctionSelector, type Hex } from "viem";
 import {
   request,
   validate,
@@ -42,9 +42,15 @@ const created =
   "0x9b088e2c89b322a3c1d81515e1c88db3d386d022926f0e2d0b9b5813b7413d58";
 const hash = hex("a");
 
-function fixture(head = "0x22") {
+const quantity = (n: number) => "0x" + n.toString(16);
+const unpaid = "0x" + "0".repeat(384);
+const stored = (height: number, [owner, depth, bucket, immutable] = [order.owner, "15", "10", "1"]) =>
+  "0x" + [owner!.replace("0x", ""), depth!, bucket!, immutable!, "6be752001", height.toString(16)]
+    .map((s) => s.padStart(64, "0")).join("");
+
+function fixture(height = 20) {
   const location = {
-    blockNumber: "0x14",
+    blockNumber: quantity(height),
     blockHash: hex("b"),
     transactionIndex: "0x1",
   };
@@ -79,13 +85,14 @@ function fixture(head = "0x22") {
     status: "0x1",
     logs: [event],
   };
+  const contract = { batch: stored(height) };
   const block = {
-    number: "0x14",
+    number: quantity(height),
     hash: hex("b"),
     transactions: [hex("c"), hash],
   };
   const finalized = {
-    number: "0x15",
+    number: quantity(height + 1),
     hash: hex("d"),
     transactions: [] as string[],
   };
@@ -96,16 +103,19 @@ function fixture(head = "0x22") {
       case "eth_chainId":
         assert.deepEqual(params, []);
         return "0x64";
-      case "eth_blockNumber":
-        assert.deepEqual(params, []);
-        return head;
+      case "eth_call":
+        assert.deepEqual(params, [
+          { to: buy.to, data: toFunctionSelector("batches(bytes32)") + batch.slice(2) },
+          "latest",
+        ]);
+        return contract.batch;
       case "eth_getLogs":
         assert.deepEqual(params, [
           {
             address: buy.to,
             topics: [created, batch],
-            fromBlock: "0x10",
-            toBlock: Number(head) < 31 ? head : "0x1f",
+            fromBlock: quantity(height),
+            toBlock: quantity(height),
           },
         ]);
         return hits;
@@ -120,51 +130,45 @@ function fixture(head = "0x22") {
           assert.deepEqual(params, ["finalized", false]);
           return finalized;
         }
-        assert.deepEqual(params, ["0x14", false]);
+        assert.deepEqual(params, [quantity(height), false]);
         return block;
       default:
         assert.fail("unexpected RPC method");
     }
   };
-  return { rpc, methods, hits, tx, receipt, event, block, finalized };
+  return { rpc, methods, contract, hits, tx, receipt, event, block, finalized };
 }
 
-test("discovery waits for the opening block and polls only mined blocks until purchase", async () => {
-  for (const tip of ["0xf", "0x10", "0x15", "0x1f", "0x22"]) {
-    const f = fixture(tip);
-    f.hits.length = 0;
-    assert.equal(await readLiveChain(f.rpc, order, null), null);
-    assert.deepEqual(f.methods, [
-      "eth_chainId",
-      "eth_blockNumber",
-      ...(tip === "0xf" ? [] : ["eth_getLogs"]),
-      "eth_chainId",
-    ]);
+test("discovery reads one batch and searches only the block that created it", async () => {
+  const f = fixture();
+  f.contract.batch = unpaid;
+  assert.equal(await readLiveChain(f.rpc, order, null), null);
+  assert.deepEqual(f.methods, ["eth_chainId", "eth_call", "eth_chainId"]);
+  // The last quoted block is 31. A payment mined at any later time still counts.
+  for (const height of [16, 31, 32, 50_000_000]) {
+    const paid = await readLiveChain(fixture(height).rpc, order, null);
+    assert.ok(paid);
+    assert.equal(paid.receipt.blockNumber, height);
+    assert.equal(validate(order, paid).state, "paid_hold");
   }
-  const open = fixture("0x15");
-  const paid = await readLiveChain(open.rpc, order, null);
-  assert.ok(paid);
-  assert.equal(validate(order, paid).state, "paid_hold");
-  await assert.rejects(
-    readLiveChain(fixture("0x13").rpc, order, null),
-    /invalid_chain_read/,
-  );
+  // A batch created before the quote cannot belong to it.
+  await assert.rejects(readLiveChain(fixture(15).rpc, order, null), /invalid_chain_read/);
 });
 
 test("an empty lookup never hides a provider error or chain change", async () => {
   for (const mode of ["error", "malformed", "changed"]) {
-    const f = fixture("0x15");
+    const f = fixture();
     const rpc: ReadRpc = async (method, params) => {
-      if (method === "eth_getLogs") {
+      if (method === "eth_call") {
         if (mode === "error") throw new Error("provider_unavailable");
-        return mode === "changed" ? [] : null;
+        return mode === "changed" ? unpaid : "0x";
       }
       if (method === "eth_chainId" && f.methods.length) return "0x1";
       return f.rpc(method, params);
     };
     await assert.rejects(
       readLiveChain(rpc, order, null),
-      mode === "error" ? /provider_unavailable/ : /invalid_chain_read/,
+      mode === "error" ? /provider_unavailable/ : mode === "changed" ? /invalid_chain_read/ : /batch/,
     );
   }
 });
@@ -199,7 +203,7 @@ test("a durable pin bypasses discovery but rechecks inclusion and finality on ev
   f.finalized.number = "0x15";
   f.block.transactions.reverse();
   await assert.rejects(readLiveChain(f.rpc, order, hash));
-  assert.ok(!f.methods.includes("eth_getLogs"));
+  assert.ok(!f.methods.includes("eth_getLogs") && !f.methods.includes("eth_call"));
 });
 
 test("invalid pins and oversized discovery windows never reach RPC", async () => {
@@ -217,6 +221,19 @@ const failures: Record<string, (f: ReturnType<typeof fixture>) => void> = {
     Object.assign(f.hits[0], { topics: null });
   },
   "duplicate candidate": (f) => f.hits.push(f.hits[0]),
+  "stored batch without its event": (f) => void f.hits.pop(),
+  "stored batch of another owner": (f) => {
+    f.contract.batch = stored(20, [order.payer, "15", "10", "1"]);
+  },
+  "stored batch of another depth": (f) => {
+    f.contract.batch = stored(20, [order.owner, "16", "10", "1"]);
+  },
+  "stored batch of another bucket depth": (f) => {
+    f.contract.batch = stored(20, [order.owner, "15", "11", "1"]);
+  },
+  "mutable stored batch": (f) => {
+    f.contract.batch = stored(20, [order.owner, "15", "10", "0"]);
+  },
   "wrong batch": (f) => {
     f.hits[0].topics[1] = hex("9");
   },
@@ -290,7 +307,7 @@ for (const [reason, change] of Object.entries(failures)) {
     change(f);
     await assert.rejects(
       readLiveChain(f.rpc, order, null),
-      /invalid_chain_read|transaction|status_or_window|event_count|terms/,
+      /invalid_chain_read|transaction|status_or_window|event_count|terms|batch/,
     );
   });
 }

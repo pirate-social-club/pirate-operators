@@ -13,6 +13,7 @@ import {
 } from "./installed-records.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
+import { releaseFolders } from "./web2-upgrade-release.ts";
 import type {
   Web2ApprovedReleaseRecord, Web2UpgradePrepareConfiguration, Web2UpgradeSigningRequest,
 } from "./web2-upgrade-prepare.ts";
@@ -22,7 +23,9 @@ export interface SuccessorReview {
   prepareFile: string;
   planDigest: string;
   requestSha256: string;
-  approvalKeySha256: string;
+  /** Exactly one: the release approver's key, or the digest of a shipped release. */
+  approvalKeySha256?: string;
+  shipmentSha256?: string;
 }
 
 const limit = 16 * 1024 ** 2;
@@ -44,7 +47,8 @@ export async function reviewWeb2Successor(
   trust: TrustAnchor,
   disjoint: (path: string, roots: readonly string[]) => Promise<void>,
 ) {
-  assert(rawDigest(input.planDigest) && rawDigest(input.requestSha256) && rawDigest(input.approvalKeySha256));
+  assert(rawDigest(input.planDigest) && rawDigest(input.requestSha256) &&
+    rawDigest((input.approvalKeySha256 ?? input.shipmentSha256)!) && !(input.approvalKeySha256 && input.shipmentSha256));
   // Snapshot the inputs that establish authority before the long archive and
   // installed-tree reads. Recheck them at key use and before releasing records.
   const pins = new Map<string, string>();
@@ -61,13 +65,20 @@ export async function reviewWeb2Successor(
   const reviewed = await capture<Web2UpgradeSigningRequest>(requestFile);
   assert(pins.get(requestFile) === input.requestSha256 && reviewed.planDigest === input.planDigest);
   assert(reviewed.schema === "pirate.linux-web2-upgrade-signing-request/1");
-  assert(cfg.approval.expectedTrustPublicKeySha256 === undefined ||
-    cfg.approval.expectedTrustPublicKeySha256 === input.approvalKeySha256);
-  const approvalTrust = await capture<TrustAnchor>(cfg.approval.trustFile);
-  assertIndependentTrustAnchors(trust, approvalTrust);
-  assert.equal(canonicalPublicKeyIdentity(approvalTrust), input.approvalKeySha256);
-  const approval = verifyRecord(
-    await capture<SignedRecord<Web2ApprovedReleaseRecord>>(cfg.approval.recordFile), approvalTrust);
+  let window: { from: number; until: number };
+  if (cfg.approval) {
+    assert(cfg.approval.expectedTrustPublicKeySha256 === undefined ||
+      cfg.approval.expectedTrustPublicKeySha256 === input.approvalKeySha256);
+    const approvalTrust = await capture<TrustAnchor>(cfg.approval.trustFile);
+    assertIndependentTrustAnchors(trust, approvalTrust);
+    assert.equal(canonicalPublicKeyIdentity(approvalTrust), input.approvalKeySha256);
+    const approval = verifyRecord(
+      await capture<SignedRecord<Web2ApprovedReleaseRecord>>(cfg.approval.recordFile), approvalTrust);
+    window = { from: approval.issuedAt, until: approval.restartDeadlineAt };
+  } else {
+    assert(input.shipmentSha256 !== undefined && cfg.release.shipmentSha256 === input.shipmentSha256);
+    window = { from: cfg.candidate.issuedAt, until: cfg.release.restartDeadlineAt };
+  }
   const service = await capture<Web2LocalInstallationConfiguration>(cfg.serviceConfigurationFile);
   assert.deepEqual(service.trust, trust);
   await capture(service.runtimeProfileFile);
@@ -102,8 +113,7 @@ export async function reviewWeb2Successor(
   const roots = [
     serviceDir, backend.wizardDirectory, backend.controlDirectory, dirname(backend.keyAuthenticationFile),
     dirname(backend.managedInputsFile), dirname(backend.keyAgent.socket), backend.keyAgent.web2SigningDirectory,
-    dirname(cfg.primaryBuild.archiveFile), dirname(cfg.pairedBuild.archiveFile),
-    dirname(cfg.approval.trustFile), dirname(cfg.approval.recordFile),
+    ...releaseFolders(cfg),
     ...protectedRoots(prior), ...protectedRoots(reviewed.successorPolicyBody),
   ];
 
@@ -122,7 +132,7 @@ export async function reviewWeb2Successor(
   try {
     await createJSON(temp, "prepare", {
       ...cfg,
-      approval: { ...cfg.approval, expectedTrustPublicKeySha256: input.approvalKeySha256 },
+      ...(cfg.approval ? { approval: { ...cfg.approval, expectedTrustPublicKeySha256: input.approvalKeySha256 } } : {}),
       candidate: { ...cfg.candidate, signingAdmissionPaths: { bootstrapFile, bindingPolicyFile } },
       outputs: { outputDirectory: join(temp, "review") },
     });
@@ -135,7 +145,8 @@ export async function reviewWeb2Successor(
     assert(request.successorPolicyBody.generation === result.targetGeneration);
     assert(request.installationId === prior.installationId && request.installationId === result.installationId);
     assert.equal(request.requiredSigners.hostIssuer.spkiSha256, canonicalPublicKeyIdentity(trust));
-    assert.equal(request.requiredSigners.releaseApproval.spkiSha256, input.approvalKeySha256);
+    assert.equal(request.requiredSigners.releaseApproval?.spkiSha256, input.approvalKeySha256);
+    assert.equal(request.shipmentSha256, input.shipmentSha256);
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
@@ -148,14 +159,14 @@ export async function reviewWeb2Successor(
     await assertNoInProgressRenewalOrActivationRestart(binding, backend.wizardDirectory);
     await assertNoInProgressWeb2Upgrade(binding);
     const now = Date.now();
-    assert(approval.issuedAt <= now && now < approval.restartDeadlineAt &&
+    assert(window.from <= now && now < window.until &&
       policy.issuedAt <= now && now < policy.expiresAt);
   }
   return { bootstrap, policy, bootstrapFile, bindingPolicyFile, roots, current };
 }
 
 async function main(args: string[]) {
-  const flags = ["--issuer-dir", "--prepare", "--plan", "--request", "--approval-key"];
+  const flags = ["--issuer-dir", "--prepare", "--plan", "--request", args.includes("--shipment") ? "--shipment" : "--approval-key"];
   assert(args.length === flags.length * 2);
   const values = new Map<string, string>();
   for (let i = 0; i < args.length; i += 2) {
@@ -167,7 +178,7 @@ async function main(args: string[]) {
   const result = await signWeb2HostSuccessor({
     issuerDir: values.get("--issuer-dir")!, prepareFile: values.get("--prepare")!,
     planDigest: values.get("--plan")!, requestSha256: values.get("--request")!,
-    approvalKeySha256: values.get("--approval-key")!,
+    approvalKeySha256: values.get("--approval-key"), shipmentSha256: values.get("--shipment"),
   });
   process.stdout.write(JSON.stringify(result) + "\n");
 }

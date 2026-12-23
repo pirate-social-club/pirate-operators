@@ -8,6 +8,7 @@ import { SongStep } from "../src/media/community-ui/song-step.tsx";
 import { CommunityComposerHost } from "../src/media/community-host.tsx";
 import { createCommunityComposerScope } from "../src/media/community-composer-scope.ts";
 import { CATALOG_RELEASE_POLICY } from "../src/media/community-contracts.ts";
+import type { SongComposerState } from "../src/media/reference/src/features/posts/post-composer/types.ts";
 import type { PostComposerController } from "../src/media/reference/src/features/posts/post-composer/controller.ts";
 
 const disposers: (() => void)[] = [];
@@ -156,6 +157,31 @@ describe("Journey 2 defects (failing-first regressions)", () => {
     expect(buttons.map((b) => b.textContent?.trim())).not.toContain("Continue");
     buttons.find((b) => b.textContent?.trim() === "Post")!.click();
     expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  test("the form says what is missing while Post is disabled", async () => {
+    const file = new File(["mp3"], "midnight-waves.mp3", { type: "audio/mpeg" });
+    // The owner of the form holds its values, as the real host does.
+    const [song, setSong] = createSignal<SongComposerState>({ title: "", primaryAudioUpload: file, vocalAudioUpload: file });
+    const host = mount(() => (
+      <CommunitySongComposer
+        mode="song"
+        availableCapabilities={["song"]}
+        canCreateSongPost
+        presentation="inline"
+        song={song()}
+        onSongChange={(next) => setSong(() => next)}
+        release={{ authorized: () => true, policy: () => CATALOG_RELEASE_POLICY, issue: () => "" }}
+        submit={{ label: "Post", onSubmit: () => {} }}
+      />
+    ));
+    const post = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Post")!;
+    expect(post.disabled).toBe(true);
+    expect(host.textContent).toContain("To post, add a title and the instrumental.");
+    const title = host.querySelector<HTMLTextAreaElement>("#song-track-title")!;
+    title.value = "Midnight Waves";
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(host.textContent).toContain("To post, add the instrumental."));
   });
 
   test("a saved song's files and words are fixed, and Post stays available", () => {

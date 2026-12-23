@@ -190,6 +190,10 @@ test("production paired setup " + mode + " recovers the registrar's original aft
     const unsupported = await f.post("prepare", { ...preparedInput, communityAddress: { kind: "ens", name: "sound.eth" } });
     assert.equal(unsupported.status, 503);
     assert.equal(unsupported.body.code, "web2_origin_issuer_unavailable");
+    const other = await f.post("dns-select", { name: f.communityName, hostname: "other.example" });
+    assert.equal(other.status, 409);
+    assert.equal(other.body.code, "web2_dns_hostname_not_this_server");
+    assert.equal((await f.state()).dns?.control, "unstarted");
     const selected = await f.send("dns-select", { name: f.communityName, hostname });
     challenge = selected.dns?.challenge;
     assert(challenge && challenge.expiresAt > Date.now());

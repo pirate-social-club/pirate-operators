@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, open, realpath, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { link, lstat, open, readdir, realpath, rename, unlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { installationReference } from "../../packages/community/installation-reference.ts";
 
 export { installationReference };
@@ -19,9 +19,42 @@ export async function syncDirectory(path: string) {
   const handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { await handle.sync(); } finally { await handle.close(); }
 }
+/** The names under which `writePrivateFileOnce` prepares a file. They differ from
+ * the `.web2-*.tmp` names that an upgrade takes for an unsettled renewal. */
+const unfinishedPrefix = (path: string) => `.unfinished-${basename(path)}.`;
+/** Create a private file whole or not at all, and never replace one. A full disk
+ * leaves nothing. A power cut can leave the unfinished name, never a part of the
+ * file at its own path. Fails with EEXIST if the path is taken. */
+export async function writePrivateFileOnce(path: string, bytes: Uint8Array) {
+  const temporary = join(dirname(path), unfinishedPrefix(path) + randomUUID());
+  try {
+    const file = await open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+    await link(temporary, path);
+  } finally {
+    await unlink(temporary).catch((error) => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
+  }
+  await syncDirectory(dirname(path));
+}
+/** A cut between the link and the unlink above leaves a finished file with two
+ * names. Remove that one name. Any other second name stays, and is refused. */
+export async function dropUnfinishedName(path: string) {
+  const info = await lstat(path);
+  if (!info.isFile() || info.nlink !== 2 || info.uid !== process.getuid!()) return info;
+  const directory = dirname(path), prefix = unfinishedPrefix(path);
+  for (const name of await readdir(directory)) {
+    if (!name.startsWith(prefix)) continue;
+    const other = join(directory, name), found = await lstat(other).catch(() => null);
+    if (found?.dev !== info.dev || found.ino !== info.ino) continue;
+    // Its writer may be removing it at this moment.
+    await unlink(other).catch((error) => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
+    await syncDirectory(directory);
+  }
+  return lstat(path);
+}
 export async function privateFile(path: string, maxBytes: number) {
   assert.equal(await realpath(path), path, "backend_file_not_canonical");
-  const before = await lstat(path);
+  const before = await dropUnfinishedName(path);
   assert(before.isFile() && before.nlink === 1 && before.uid === process.getuid!() && !(before.mode & 0o077), "backend_private_file_required");
   const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
@@ -34,9 +67,7 @@ export async function privateFile(path: string, maxBytes: number) {
 export async function createJSON(directory: string, name: string, value: unknown) {
   await privateDirectory(directory); assert(safeId(name), "backend_evidence_name_invalid");
   const body = Buffer.from(JSON.stringify(value) + "\n"), path = join(directory, name + ".json");
-  const file = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-  try { await file.writeFile(body); await file.sync(); } finally { await file.close(); }
-  await syncDirectory(directory); return { relativePath: name + ".json", sha256: hash(body) };
+  await writePrivateFileOnce(path, body); return { relativePath: name + ".json", sha256: hash(body) };
 }
 export async function processIdentity(pid: number, mode?: "spawned-child") {
   const prefix = "/proc/" + pid;

@@ -56,7 +56,10 @@ async function assertDesktopNoPosting(root: HTMLElement) {
   }
   const forbidden = ["Do this dance", "Accept and continue", "Record", "Resume upload", "Submit for review"];
   if ([...root.querySelectorAll("button")].some(b => forbidden.includes(b.textContent?.trim() ?? "")) || root.querySelector('video[aria-label="Camera preview"]')) throw new globalThis.Error("Desktop exposed new Dance posting");
-  if (!root.querySelector('[data-dance-selection="ready"]')?.textContent?.includes("Recording is available on mobile.")) throw new globalThis.Error("Desktop mobile availability missing");
+  for (let n = 0; !root.querySelector('[data-dance-selection="ready"] [data-dance-phone-handoff] img'); n++) {
+    if (n === 299) throw new globalThis.Error("A computer must offer the code for a phone");
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  }
   return true;
 }
 async function frame(root: HTMLElement) {
@@ -83,6 +86,10 @@ export const ChooseAndFrame = {
 export const Desktop = {
   render: render("desktop"),
   globals: { viewport: { value: "danceDesktop" } },
+  play: async ({ canvasElement: root }: { canvasElement: HTMLElement }) => {
+    (await button(root, "Open Dance 1 · 8.013 s")).click();
+    await assertDesktopNoPosting(root);
+  },
 };
 // Legacy v1 capture: a v1 take carries no public-video choice, so Review must
 // not offer "Post if it passes". Private v2 takes are covered by

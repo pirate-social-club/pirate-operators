@@ -57,7 +57,15 @@ interface LocatorLike {
   isEnabled(): Promise<boolean>;
   evaluate<T>(fn: (el: Element) => T): Promise<T>;
 }
+interface RequestLike {
+  method(): string;
+  url(): string;
+  allHeaders(): Promise<Record<string, string>>;
+  postData(): string | null;
+}
 interface PageLike {
+  reload(): Promise<unknown>;
+  waitForRequest(matches: (request: RequestLike) => boolean): Promise<RequestLike>;
   goto(url: string, options?: Record<string, unknown>): Promise<unknown>;
   url(): string;
   locator(selector: string): LocatorLike;
@@ -666,7 +674,7 @@ test(
       .locator('[data-dance-owner="queue"]')
       .waitFor({ state: "visible", timeout: 20_000 });
     const reviewRecordingButton = operatorPage
-      .getByRole("button", { name: "Review recording", exact: true })
+      .locator('[data-dance-owner="queue"] li button')
       .first();
     await reviewRecordingButton.waitFor({ state: "visible", timeout: 15_000 });
     const queueDeadlineIso = await operatorPage
@@ -700,13 +708,6 @@ test(
     await operatorPage
       .locator('[data-dance-owner="detail"]')
       .waitFor({ state: "visible", timeout: 20_000 });
-    const previewButton = operatorPage.getByRole("button", {
-      name: "Preview recording",
-      exact: true,
-    });
-    await previewButton.waitFor({ state: "visible", timeout: 15_000 });
-    await previewButton.click();
-
     const operatorVideo = operatorPage.locator("video[data-dance-operator-video]");
     await operatorVideo.waitFor({ state: "visible", timeout: 20_000 });
     const operatorVideoSrc = await operatorVideo.getAttribute("src");
@@ -798,52 +799,67 @@ test(
     });
 
     // Issue Pass in the browser UI. Because local Anvil starts behind wall
-    // clock, Attempt 1 exercises the real 503 dance_chain_time_pending UI
-    // guidance while recording intentAcceptedAtMs in D1; we then advance Anvil
-    // to ceil(intentAcceptedAtMs / 1000) with 5 seconds of wall-clock headroom
-    // so all 4 auto-mined verdict transactions stay <= wall clock, and retry
-    // Pass with the retained commandId.
+    // clock, the press gets the real 503 dance_chain_time_pending, which stores
+    // the decision and shows it as Saved. We then advance Anvil to
+    // ceil(intentAcceptedAtMs / 1000) with 5 seconds of wall-clock headroom so
+    // all 4 auto-mined verdict transactions stay <= wall clock, and repeat the
+    // same command in place of the maintenance pass that publishes it.
     const passButton = operatorPage.getByRole("button", {
       name: "Pass",
       exact: true,
     });
     await passButton.waitFor({ state: "visible", timeout: 10_000 });
 
-    let verdictAttempts = 0;
-    const emptyQueueText = operatorPage.getByText(
-      "No recordings are waiting for review.",
-      { exact: true },
-    );
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      verdictAttempts = attempt;
-      await passButton.click();
-      const settled = await Promise.race([
-        emptyQueueText
-          .waitFor({ state: "visible", timeout: 20_000 })
-          .then(() => "committed" as const),
-        operatorPage
-          .locator('[data-dance-owner="detail"] [role="alert"]')
-          .waitFor({ state: "visible", timeout: 20_000 })
-          .then(() => "alert" as const),
-      ]);
-      if (settled === "committed") break;
-      const alertText = (
-        await operatorPage
-          .locator('[data-dance-owner="detail"] [role="alert"]')
-          .first()
-          .textContent()
-      )?.trim();
-      assert.ok(
-        alertText?.includes("Still working. Try again in a moment."),
-        `unexpected operator verdict UI error on attempt ${attempt}: ${alertText}`,
+    const emptyQueueText = operatorPage.getByText("Nothing to review", { exact: true });
+    const savedRow = operatorPage
+      .locator('[data-dance-owner="queue"] li [role="status"]')
+      .first();
+    const [verdictRequest] = await Promise.all([
+      operatorPage.waitForRequest(
+        (request) =>
+          request.method() === "POST" &&
+          new URL(request.url()).pathname === `/api/dance/reviews/${reviewId}/verdict`,
+      ),
+      passButton.click(),
+    ]);
+    const afterPass = await Promise.race([
+      emptyQueueText.waitFor({ state: "visible", timeout: 20_000 }).then(() => "published" as const),
+      savedRow.waitFor({ state: "visible", timeout: 20_000 }).then(() => "saved" as const),
+    ]);
+    // One press either way: a stored verdict is never shown as an error.
+    assert.equal(await operatorPage.getByRole("alert").count(), 0);
+    assert.equal(await passButton.count(), 0);
+    let publicationAttempts = 1;
+    if (afterPass === "saved") {
+      assert.equal(await savedRow.textContent(), "Saved");
+      const headers = Object.fromEntries(
+        Object.entries(await verdictRequest.allHeaders()).filter(
+          ([name]) => name === "content-type" || name.startsWith("x-"),
+        ),
       );
-      await community.syncAnvilClockAheadOf(Date.now(), 5);
+      const command = {
+        path: new URL(verdictRequest.url()).pathname,
+        headers,
+        body: verdictRequest.postData()!,
+      };
+      let status = 0;
+      while (status !== 200 && publicationAttempts < 4) {
+        publicationAttempts += 1;
+        await community.syncAnvilClockAheadOf(Date.now(), 5);
+        const answer = await operatorPage.evaluate(async ({ path, headers, body }) => {
+          const response = await fetch(path, { method: "POST", headers, body });
+          return { status: response.status, text: await response.text() };
+        }, command);
+        status = answer.status;
+        assert.ok(
+          status === 200 || status === 503,
+          `unexpected answer to the repeated verdict command: ${status} ${answer.text}`,
+        );
+      }
+      assert.equal(status, 200, "the stored verdict was never published");
+      await operatorPage.reload();
+      await emptyQueueText.waitFor({ state: "visible", timeout: 20_000 });
     }
-    assert.equal(
-      await emptyQueueText.count(),
-      1,
-      "operator queue did not clear after Pass verdict",
-    );
 
     // Verify exact on-chain DanceVerdictsV2 record on Anvil.
     const expectedSubId = danceSubmissionId(
@@ -913,8 +929,9 @@ test(
       slug: "operator-verdict-committed",
       observedDom: {
         ownerSurfaceState: "queue",
-        queueEmptyMessage: "No recordings are waiting for review.",
-        verdictAttempts,
+        queueEmptyMessage: "Nothing to review",
+        afterPass,
+        publicationAttempts,
       },
       verifiedFacts: {
         reviewId,

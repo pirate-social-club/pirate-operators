@@ -150,7 +150,7 @@ function summarizeRegistration(
   };
 }
 
-function buildRegistrationFromInput(rawInput: unknown, trust: TrustAnchor): ManagedPublishingRegistration {
+export function buildRegistrationFromInput(rawInput: unknown, trust: TrustAnchor): ManagedPublishingRegistration {
   const row = object(rawInput);
   exact(row, [
     "schema",

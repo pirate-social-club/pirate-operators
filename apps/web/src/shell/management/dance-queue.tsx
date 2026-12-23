@@ -23,6 +23,10 @@ export interface QueuedDance {
   readonly song: string;
   /** The line under the song: when the review is due. Never who danced. */
   readonly detail: string;
+  /** When it is due, for machines. */
+  readonly dueAt?: string;
+  /** What became of a choice already made. A saved one has nothing left to open. */
+  readonly status?: "saving" | "saved" | "failed";
   readonly thumbnailSrc?: string;
   /** What counts, in the words the dancer saw. */
   readonly rules?: string;
@@ -38,6 +42,44 @@ export interface DanceQueueProps {
   readonly onRetry?: () => void;
   readonly onLoadMore?: () => void;
   readonly onOpen: (id: string) => void;
+}
+
+const STATUS_LINE = {
+  saving: "Saving…",
+  saved: "Saved",
+  failed: "Couldn’t save. Choose again.",
+} as const;
+
+function DanceRow(props: { dance: QueuedDance }) {
+  return (
+    <>
+      <span class="size-12 shrink-0 overflow-hidden rounded-lg bg-muted">
+        <Show when={props.dance.thumbnailSrc}>
+          {(src) => <img src={src()} alt="" class="size-full object-cover" />}
+        </Show>
+      </span>
+      <span class="flex min-w-0 flex-1 flex-col">
+        <span class="truncate font-medium">{props.dance.song}</span>
+        <Show
+          when={props.dance.status}
+          fallback={
+            <time datetime={props.dance.dueAt} class="truncate text-sm text-muted-foreground">
+              {props.dance.detail}
+            </time>
+          }
+        >
+          {(status) => (
+            <span
+              role={status() === "failed" ? "alert" : "status"}
+              class={`truncate text-sm ${status() === "failed" ? "text-destructive-text" : "text-muted-foreground"}`}
+            >
+              {STATUS_LINE[status()]}
+            </span>
+          )}
+        </Show>
+      </span>
+    </>
+  );
 }
 
 /** Oldest first; the caller supplies the order. */
@@ -65,22 +107,23 @@ export function DanceQueue(props: DanceQueueProps) {
             <For each={props.dances}>
               {(dance) => (
                 <li>
-                  <button
-                    type="button"
-                    class="flex w-full items-center gap-3 py-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => props.onOpen(dance.id)}
+                  <Show
+                    when={dance.status !== "saved"}
+                    fallback={
+                      <div class="flex w-full items-center gap-3 py-3">
+                        <DanceRow dance={dance} />
+                      </div>
+                    }
                   >
-                    <span class="size-12 shrink-0 overflow-hidden rounded-lg bg-muted">
-                      <Show when={dance.thumbnailSrc}>
-                        {(src) => <img src={src()} alt="" class="size-full object-cover" />}
-                      </Show>
-                    </span>
-                    <span class="flex min-w-0 flex-1 flex-col">
-                      <span class="truncate font-medium">{dance.song}</span>
-                      <span class="truncate text-sm text-muted-foreground">{dance.detail}</span>
-                    </span>
-                    <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
-                  </button>
+                    <button
+                      type="button"
+                      class="flex w-full items-center gap-3 py-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => props.onOpen(dance.id)}
+                    >
+                      <DanceRow dance={dance} />
+                      <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
+                    </button>
+                  </Show>
                 </li>
               )}
             </For>
@@ -134,6 +177,8 @@ function WhatCounts(props: { rules: string; note?: string }) {
 export function DanceVerdict(props: {
   readonly dance: QueuedDance;
   readonly video: JSX.Element;
+  /** Nobody can judge a recording that hasn't loaded. */
+  readonly videoLoaded: boolean;
   readonly reference?: JSX.Element;
   readonly saving?: boolean;
   readonly saveFailed?: boolean;
@@ -153,9 +198,11 @@ export function DanceVerdict(props: {
           <IconArrowLeft class="size-5" />
         </IconButton>
         <Show when={props.reference}>
-          <div class="relative h-40 w-24 overflow-hidden rounded-xl border border-border-soft">
-            {props.reference}
-            <span class="absolute bottom-2 start-2 text-xs font-semibold">The dance</span>
+          <div class="flex w-24 flex-col items-center gap-1">
+            <div class="relative h-40 w-24 overflow-hidden rounded-xl border border-border-soft">
+              {props.reference}
+            </div>
+            <span class="rounded-md bg-background/75 px-1.5 text-xs font-semibold">The dance</span>
           </div>
         </Show>
       </div>
@@ -179,12 +226,12 @@ export function DanceVerdict(props: {
           <Button
             variant="secondary"
             class="text-destructive-text"
-            disabled={props.saving}
+            disabled={props.saving || !props.videoLoaded}
             onClick={() => props.onVerdict("not_passed")}
           >
             Not passed
           </Button>
-          <Button disabled={props.saving} onClick={() => props.onVerdict("pass")}>
+          <Button disabled={props.saving || !props.videoLoaded} onClick={() => props.onVerdict("pass")}>
             Pass
           </Button>
         </div>

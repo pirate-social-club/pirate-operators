@@ -50,6 +50,9 @@ export interface CommunitySessionView {
   liveHost?: boolean;
   /** Only the designated host needs the paid setup controls. */
   livePaid?: true;
+  /** Whether this account is the community controller. Display only: every
+   * operator route reads the controller again. */
+  operator?: true;
   /** Whether this account is the community controller on a community with
    * private-v2 Dance configured. Display only: POST /api/dance/songs/:postId/switch
    * enforces controller authority and runtime policy on every write. */
