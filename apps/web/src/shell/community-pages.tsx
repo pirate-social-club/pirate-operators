@@ -1,6 +1,6 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { danceRoute, fragmentNavigationHref } from "./routing.ts";
-import { createSignal, For, lazy, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, For, lazy, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
@@ -285,12 +285,25 @@ export function CommunityPages(props: CommunityPagesProps) {
           (offer) => offer.postId === cardPost()!.id,
         ) ?? [])
       : [];
+  // Looked at again when the next draw closes, so its gift goes with it.
+  const [now, setNow] = createSignal(Date.now(), { ownedWrite: true });
+  const openDraws = () =>
+    songOffers().filter(
+      (offer) => offer.mode === "quicknet-6343" && offer.cutoffAt > now(),
+    );
+  createEffect(
+    () => [now(), Math.min(...openDraws().map((offer) => offer.cutoffAt))] as const,
+    ([, cutoffAt]) => {
+      if (!Number.isFinite(cutoffAt)) return;
+      const timer = setTimeout(
+        () => setNow(Date.now()),
+        Math.min(Math.max(cutoffAt - Date.now(), 0), 2_147_483_647),
+      );
+      return () => clearTimeout(timer);
+    },
+  );
   const drawRewards = (): SongEarnActivity["rewards"] =>
-    songOffers()
-      .filter(
-        (offer) =>
-          offer.mode === "quicknet-6343" && offer.cutoffAt > Date.now(),
-      )
+    openDraws()
       .slice(0, 1)
       .map((offer) => ({
         label: "Lottery",
