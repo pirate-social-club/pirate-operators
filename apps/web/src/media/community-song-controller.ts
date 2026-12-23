@@ -5,7 +5,7 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
-import { songSavedOnServer } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { RUNNING_PHASES, songSavedOnServer } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 export type { SongUploadProgress };
 import {
@@ -285,20 +285,7 @@ function publishProgress(value: CommunityJobView["progress"]) {
     ? { progress: { completed: value.completed, total: value.total } }
     : {};
 }
-const phases = [
-  "catalog_reserve",
-  "admission",
-  "pin_audio",
-  "pin_lyrics",
-  "registration",
-  "pin_manifest",
-  "publication",
-  "catalog_confirm",
-  "published",
-  "uncertain",
-  "held",
-  "failed",
-];
+const phases = [...RUNNING_PHASES, "published", "held", "failed"];
 
 /** The two codes under which a running job waits on the publishing permission.
  * The server takes no resume for them, so on "uncertain" it answers resumable
