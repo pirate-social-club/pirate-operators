@@ -2218,7 +2218,7 @@ async function upgradeCheck(t:TestContext, f:Fixture) {
   const policy={
     live:{schema:"pirate.web2-live-policy/1",enabled:true,hostWallet,paidOwner:owner,swarmNodeUrl:origin,
       swarmGatewayUrl:origin,feedKeyFile,gnosisRpcUrls:["https://left.invalid","https://right.invalid"]},
-    graph:{stateRoots:{database},durableScope:"scope"},
+    target:{maintenanceDirectory:dir}, graph:{stateRoots:{database},durableScope:"scope"},
   } as unknown as Parameters<typeof requireSettledPaidLive>[0];
   await requireSettledPaidLive(policy,Date.now());
 }

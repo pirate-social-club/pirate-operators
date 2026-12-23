@@ -69,10 +69,10 @@ class Switch:
             require(self.h.owner_approved(), "owner_approval_needed_again")
             require(not self.h.approval_expired(), "last_moment_to_begin_passed")
             self.h.verify_owner()
-            self.h.check_space()  # First, because the next two copy the database to /tmp.
-            self.h.check_live()
+            self.h.check_space()  # First, because the next ones copy the database.
             self.h.check_rewards()
-            self.h.check_space()  # And last, right before the stop, and never after it.
+            self.h.check_space()
+            self.h.check_live()  # Last, because a live can begin at any moment.
         except Stop:
             if not self.h.active(self.web):
                 self.settle("old")  # An earlier run was cut while it stopped the site.
@@ -91,12 +91,21 @@ class Switch:
         left = self.h.leftovers()
         if left:
             # The old service reclaims its own stale lock. The upgrade does not.
-            self.h.systemctl("reset-failed", self.web)
-            self.h.systemctl("start", self.web)
-            require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, found=left)
-            self.down = False
+            self.reopen(found=left)
             raise Stop("old_service_did_not_release", found=left)
+        try:
+            self.h.check_live()  # Nobody can begin one any more. One that just did can still go on.
+        except (Stop, OSError, ValueError, KeyError):  # No answer is a refusal too.
+            self.reopen()
+            raise
         self.disable()
+
+    def reopen(self, **facts):
+        """The old site again. Nothing of it has changed."""
+        self.h.systemctl("reset-failed", self.web)
+        self.h.systemctl("start", self.web)
+        require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, **facts)
+        self.down = False
 
     def disable(self):
         # The web unit wants the agent, so it goes first and returns last.

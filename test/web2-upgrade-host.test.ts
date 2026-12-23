@@ -24,7 +24,7 @@ import { once } from "node:events";
 import { chmod, chown, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -251,7 +251,8 @@ test("the service account's helper replaces whole files and follows no link", as
     await utimes(path, then, then);
   };
   await copy(`${dead}-abc123`);
-  await copy(`${process.pid}-abc123`, 5);
+  await copy(`${process.pid}-abc123`);
+  await copy(`${process.pid}-before`, uptime() / 3600 + 1);  // Of another process, before the restart.
   await copy("abc123", 5);  // As an earlier release named it.
   await copy("def456");
   await symlink(outside, join(home, `pirate-web2-inspect-${dead}-link00`));

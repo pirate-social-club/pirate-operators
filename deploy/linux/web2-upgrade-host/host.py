@@ -37,7 +37,7 @@ UNFINISHED = {
 # The upgrade tool would refuse this too, but only after the stop.
 UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. The site keeps running. "
 WHY = {
-    "full": "It is copied to /tmp to look at it, and there is no room. Free or add space for /tmp, then repeat the command.",
+    "full": "It is copied beside the backups to look at it, and there is no room. Free or add space on that disk, then repeat the command.",
     "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
     None: "Repeat the command. If it says this again, the database may be damaged. Ask for help before you upgrade.",
 }
@@ -107,8 +107,8 @@ class Host(Machine):
         """What the release's own check wants, and a little more. That check comes
         after the stop, so a refusal there costs an outage. Then every other disk
         that is written: without room for the receipts, not even the old site
-        could be started again. In /tmp the release copies the whole database to
-        look at it."""
+        could be started again. The copy of the database to look at it goes to the
+        maintenance folder, before the others are made there."""
         f = self.facts
         try:
             size = int(self.as_service(["size", f["databaseDirectory"]]))
@@ -119,7 +119,7 @@ class Host(Machine):
         except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
                        next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
-        require_space(needs, SPACE_MARGIN, [("/tmp", size), (RUNTIME, 0)])
+        require_space(needs, SPACE_MARGIN, [(RUNTIME, 0)])
 
     def check_live(self):
         """While the site runs, so that it can finish the work and nobody has to
