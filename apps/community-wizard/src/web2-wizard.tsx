@@ -394,13 +394,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       const stopped = stoppedFailureFromError(e);
       const correction = addressCorrection(stopped.code);
       if (correction) stopped.detail = correction;
-      const speechBlocked = stopped.code === "web2_speech_credential_required";
+      const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";
+      const storageBlocked = stopped.code === "web2_storage_check_required";
+      if (stopped.code === "web2_signed_home_required") stopped.detail = stopped.message;
       // Do not offer a retry while the state read can still resolve the failure.
       const nextFailure: Failure | null = e instanceof WalletError
         ? { kind: "approval", error: e.kind }
-        : speechBlocked ? null : { ...stopped, recovery };
+        : speechBlocked || storageBlocked ? null : { ...stopped, recovery };
       try {
         setSnapshot(await api.state());
+        if (storageBlocked) setStorageDetour(true);
+        if (speechBlocked && !continuation()) go("speech");
         if (recovery?.action === "install" && nextFailure?.kind === "stopped" && savedInstallResolved()) {
           resetAttempts();
           setFailure(null);
@@ -687,8 +691,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setToken("");
     setStorageError(undefined);
     setStorageCheckError(undefined);
-    if (continuation()) setStorageDetour(false);
-    else
+    if (continuation()) {
+      resetAttempts();
+      setFailure(null);
+      setStorageDetour(false);
+    } else
       go(
         afterStorage({
           address: Boolean(supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
@@ -1314,6 +1321,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       };
     // Too little time is left to sign. At its end the approval is renewed once,
     // which is safe to ask for again: the registrar returns the same new one.
+    if (v.approvalBlock) return { page: "cant-continue" };
     if (v.enrollmentStep === "approve" && v.approvalRenewal) {
       const { at, due } = v.approvalRenewal;
       const time = new Date(at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -1632,7 +1640,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     continuation() &&
     stage().page !== "live" &&
     !recoveringEffect() &&
-    (!speechKey.accepted() || speechKey.pending() !== null);
+    (view()?.approvalBlock === "web2_speech_check_required" || !speechKey.accepted() || speechKey.pending() !== null);
   // While setup waits for the operator or for a new approval, or offers an
   // approval that can still be withdrawn, only read state: on a timer, and at once when the tab is
   // shown again. One lost read keeps the page and tries again.
@@ -1907,13 +1915,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               );
             })()}
           </Match>
-          <Match when={!continuation() || storageDetour() || speechDetour() || speechNeedsRepair()}>
+          <Match when={view()?.approvalBlock === "web2_signed_home_required"}>
+            <StatusPage kind="stopped" detail="Ask the administrator to check the service home directory against the signed installation." onAction={tryAgain} />
+          </Match>
+          <Match when={!continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || view()?.approvalBlock === "web2_storage_check_required"}>
             <Switch>
-              <Match when={storageDetour() || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
+              <Match when={storageDetour() || view()?.approvalBlock === "web2_storage_check_required" || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
                 <StoragePage
                   busy={busy() || Boolean(view()?.busy)}
                   error={storagePageError()}
-                  onBack={() => {
+                  onBack={view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
                     if (storageDetour()) {
                       setToken("");
                       setStorageError(undefined);

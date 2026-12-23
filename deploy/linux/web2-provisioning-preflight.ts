@@ -8,7 +8,6 @@ import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { SUPPORTED_SIGNING_PURPOSES, verifyOperatorSigningHelperPreflight, type SigningPurpose } from "../../packages/community-setup/operator-signing-preflight.ts";
 import { CommunityError } from "../../packages/community/common.ts";
-import { privateFile } from "./backend-state.ts";
 import { evaluateProvisioningLifetimes, type LifetimeWindowResult, type PreflightStatus, type ProvisioningLifetimeBundle } from "./web2-lifetime-preflight.ts";
 import { WEB2_STALE_SAFE_MAX_WAIT_MS, WEB2_STALE_SAFE_POLL_INTERVAL_MS } from "./web2-profile-authority.ts";
 
@@ -45,6 +44,8 @@ export interface ProvisioningInputsPreflightOptions {
   staleSafePollIntervalMs?: number; staleSafeMaxWaitMs?: number; onWaitStart?: (line: string) => void;
   timeoutMs?: number; fetch?: typeof fetch; resolveDns?: (hostname: string) => Promise<string[]>;
   dnsResolvers?: DnsFamilyResolvers; cookieHeader?: string; wizardCookie?: string;
+  /** Repeat the server checks only. The paired service enforces approval inputs itself. */
+  serverOnly?: boolean;
 }
 
 const mkRow = (section: string, check: string, status: ProvisioningPreflightStatus, detail: string): ProvisioningPreflightRow =>
@@ -207,6 +208,11 @@ async function checkPairedWizard(bundle: ProvisioningInputsBundle, options: Prov
   const providers = (st: ProvisioningPreflightStatus, msg: string) => [mkRow("wizard_providers", "storage_provider", st, msg), mkRow("wizard_providers", "speech_provider", st, msg)];
   // Without a Wizard origin there is no paired service to ask, so there is no row for it.
   const all = (st: ProvisioningPreflightStatus, msg: string) => [...providers(st, msg), ...(rawOrigin ? [mkRow("paired_service", "signed_home", st, msg)] : [])];
+  if (options.serverOnly) {
+    if (Object.hasOwn(bundle, "wizard") || options.cookieHeader || options.wizardCookie)
+      return all("REFUSE_MISMATCH", "server-only check requires a bundle without Wizard inputs");
+    return [];
+  }
   const rawWizard = asObj(bundle.wizard);
   if (rawWizard && (Object.hasOwn(rawWizard, "cookieHeader") || Object.hasOwn(rawWizard, "wizardCookie"))) return all("REFUSE_MISMATCH", "cookie fields forbidden in evidence JSON");
   if (!wizardOrigin) return all("REFUSE_MISSING_EVIDENCE", "wizard origin is missing");
@@ -364,15 +370,15 @@ export async function runWeb2ProvisioningPreflightCli(
   options: ProvisioningInputsPreflightOptions = {},
 ): Promise<{ ok: boolean; exitCode: 0 | 1; report?: ProvisioningInputsPreflightReport; error?: string }> {
   const out = io.stdout ?? ((s: string) => process.stdout.write(s)), err = io.stderr ?? ((s: string) => process.stderr.write(s));
-  let bundleFile: string | undefined, cookieFile: string | undefined, jsonMode = false, nowMs = options.nowMs;
+  let bundleFile: string | undefined, serverOnly = false, jsonMode = false, nowMs = options.nowMs;
   try {
     for (let i = 0; i < args.length; i += 1) {
       const flag = args[i];
       if (flag === "--json") jsonMode = true;
       else if (flag === "--bundle" || flag === "--config") {
         bundleFile = args[++i]; if (!bundleFile || bundleFile.startsWith("--")) throw new Error("web2_provisioning_preflight_cli_args_invalid");
-      } else if (flag === "--wizard-cookie-file") {
-        cookieFile = args[++i]; if (!cookieFile || cookieFile.startsWith("--")) throw new Error("web2_provisioning_preflight_cli_args_invalid");
+      } else if (flag === "--server-only") {
+        serverOnly = true;
       } else if (flag === "--now-ms") {
         const raw = args[++i];
         if (!raw || !/^[1-9][0-9]*$/.test(raw)) throw new Error("web2_provisioning_preflight_cli_args_invalid");
@@ -380,20 +386,12 @@ export async function runWeb2ProvisioningPreflightCli(
       } else throw new Error("web2_provisioning_preflight_cli_args_invalid");
     }
     if (!bundleFile) throw new Error("web2_provisioning_preflight_cli_args_invalid");
-    let wizardCookie = options.wizardCookie;
-    if (cookieFile) {
-      const handle = await privateFile(cookieFile, 8192);
-      try {
-        const raw = (await handle.readFile("utf8")).trim();
-        if (!raw) throw new Error("web2_provisioning_preflight_cookie_empty");
-        wizardCookie = raw;
-      } finally { await handle.close(); }
-    }
     const obj = asObj(JSON.parse(await readFile(bundleFile, "utf8")) as unknown);
     if (!obj) throw new Error("web2_provisioning_preflight_bundle_invalid");
     const report = await evaluateProvisioningInputsPreflight(obj as ProvisioningInputsBundle, {
-      ...options, onWaitStart: options.onWaitStart ?? err, ...(nowMs === undefined ? {} : { nowMs }), ...(wizardCookie ? { wizardCookie } : {}),
+      ...options, onWaitStart: options.onWaitStart ?? err, ...(nowMs === undefined ? {} : { nowMs }), serverOnly,
     });
+    if (serverOnly) err("Server checks only. The paired Wizard checks storage, speech and signed HOME before approval 1.\n");
     out(jsonMode ? JSON.stringify(report, null, 2) + "\n" : formatProvisioningInputsPreflightReport(report));
     return { ok: report.ok, exitCode: report.exitCode, report };
   } catch (e) {
