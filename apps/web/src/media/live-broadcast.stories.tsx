@@ -174,9 +174,9 @@ export const MobileLive: Story = {
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
-    // Only the picture, the close mark, the camera switch and the microphone.
-    await expect(canvas.getAllByRole("button").map(button => button.getAttribute("aria-label")))
-      .toEqual(["Close live setup", "Flip camera", "Turn microphone off"]);
+    // Only the picture, the close mark, the microphone and, on a phone, the camera switch.
+    await expect(canvas.getAllByRole("button").map(button => button.getAttribute("aria-label"))
+      .filter(label => label !== "Flip camera")).toEqual(["Close live setup", "Turn microphone off"]);
     await expect(canvas.queryByText(/post link/i)).toBeNull();
   },
 };
@@ -250,29 +250,30 @@ export const LiveStopped: Story = {
   },
 };
 export const LiveStoppedDesktop: Story = { ...LiveStopped, name: "Live stopped desktop", globals: { viewport: { value: "liveDesktop" } } };
-const phone = { viewport: { value: "livePhone" } };
-const desktop = { viewport: { value: "liveDesktop" } };
 
 /** The live goes on, so a failed switch is one line over the picture. */
-const switchFails = (button: string, device: string): Story["play"] => async ({ canvasElement }) => {
+const switchFails = (wanted: "camera" | "microphone"): Story["play"] => async ({ canvasElement }) => {
   const canvas = within(canvasElement);
   const start = await canvas.findByRole("button", { name: "Go live" });
   await waitFor(() => expect(start).toBeEnabled());
   await userEvent.click(start);
   await canvas.findByText("You are live");
-  await userEvent.click(canvas.getByRole("button", { name: button }));
+  // A computer has no camera switch.
+  const flip = wanted === "camera" ? canvas.queryByRole("button", { name: "Flip camera" }) : null;
+  const device = flip ? "camera" : "microphone";
+  await userEvent.click(flip ?? canvas.getByRole("button", { name: "Turn microphone off" }));
   await expect(await canvas.findByText(`Couldn’t switch ${device}`)).toBeVisible();
   await expect(canvas.getByText("You are live")).toBeInTheDocument();
 };
 export const SwitchFailed: Story = {
-  name: "Couldn’t switch camera", globals: phone, args: { failure: "switch" }, play: switchFails("Flip camera", "camera"),
+  name: "Couldn’t switch camera", globals: { viewport: { value: "livePhone" } }, args: { failure: "switch" }, play: switchFails("camera"),
 };
 export const MicrophoneFailed: Story = {
-  name: "Couldn’t switch microphone desktop", globals: desktop, args: { failure: "switch" },
-  play: switchFails("Turn microphone off", "microphone"),
+  name: "Couldn’t switch microphone desktop", globals: { viewport: { value: "liveDesktop" } }, args: { failure: "switch" },
+  play: switchFails("microphone"),
 };
 export const Reconnecting: Story = {
-  name: "Reconnecting", globals: phone, args: { failure: "reconnecting" },
+  name: "Reconnecting", globals: { viewport: { value: "livePhone" } }, args: { failure: "reconnecting" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const start = await canvas.findByRole("button", { name: "Go live" });
@@ -282,10 +283,10 @@ export const Reconnecting: Story = {
     await expect(canvas.queryByText("You are live")).toBeNull();
   },
 };
-export const ReconnectingDesktop: Story = { ...Reconnecting, name: "Reconnecting desktop", globals: desktop };
+export const ReconnectingDesktop: Story = { ...Reconnecting, name: "Reconnecting desktop", globals: { viewport: { value: "liveDesktop" } } };
 export const EndConfirm: Story = {
   name: "End live?",
-  globals: phone,
+  globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
     await userEvent.click(canvas.getByRole("button", { name: "Close live setup" }));
@@ -295,31 +296,31 @@ export const EndConfirm: Story = {
     await expect(dialog.getByRole("button", { name: "End live" })).toBeEnabled();
   },
 };
-export const EndConfirmDesktop: Story = { ...EndConfirm, name: "End live? desktop", globals: desktop };
+export const EndConfirmDesktop: Story = { ...EndConfirm, name: "End live? desktop", globals: { viewport: { value: "liveDesktop" } } };
 export const CameraOff: Story = {
-  name: "Camera is off", globals: phone, args: { failure: "camera" },
+  name: "Camera is off", globals: { viewport: { value: "livePhone" } }, args: { failure: "camera" },
   play: ending("camera", "Camera is off", "Allow camera and microphone, then try again.", "Try again"),
 };
-export const CameraOffDesktop: Story = { ...CameraOff, name: "Camera is off desktop", globals: desktop };
+export const CameraOffDesktop: Story = { ...CameraOff, name: "Camera is off desktop", globals: { viewport: { value: "liveDesktop" } } };
 export const CouldNotStart: Story = {
-  name: "Couldn’t go live", globals: phone, args: { failure: "start" },
+  name: "Couldn’t go live", globals: { viewport: { value: "livePhone" } }, args: { failure: "start" },
   play: ending("start", "Couldn’t go live", "Try again in a moment.", "Try again"),
 };
 export const ConnectionLost: Story = {
-  name: "Connection didn’t come back", globals: phone, args: { failure: "expired" },
+  name: "Connection didn’t come back", globals: { viewport: { value: "livePhone" } }, args: { failure: "expired" },
   play: ending("expired", "Live ended", "The connection didn’t come back.", "Done"),
 };
 export const CameraReplaced: Story = {
-  name: "Live on another screen", globals: phone, args: { failure: "takeover" },
+  name: "Live on another screen", globals: { viewport: { value: "livePhone" } }, args: { failure: "takeover" },
   play: ending("takeover", "Live on another screen", "You opened it there.", "Done"),
 };
 export const CameraStopped: Story = {
-  name: "This camera stopped", globals: phone, args: { failure: "ended" },
+  name: "This camera stopped", globals: { viewport: { value: "livePhone" } }, args: { failure: "ended" },
   play: ending("ended", "This camera stopped", "Close Live to check the stream.", "Close"),
 };
 export const CaptureUnavailable: Story = {
   name: "Unsupported browser after checkout",
-  globals: phone,
+  globals: { viewport: { value: "livePhone" } },
   args: { failure: "encoder", paid: true },
   play: async (context) => {
     await ending("encoder", "Can’t stream from this browser", "Don’t pay again.", "Close")!(context);

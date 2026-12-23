@@ -290,7 +290,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     };
     const stop = () => {
       stopped = true;
-      setReconnecting(false);
+      if (!disposed) setReconnecting(false);
       clearInterval(timer);
       for (const track of watchedTracks) track.removeEventListener("ended", onTrackEnded);
       watchedTracks.clear();
@@ -346,8 +346,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       const lock = acquireScreenWakeLock();
       return () => {
         lock.release();
-        if (switchToast !== undefined) toast.dismiss(switchToast);
+        const failure = switchToast;
         switchToast = undefined;
+        // Leaving the page also comes through here, where state may not be written.
+        if (failure !== undefined) queueMicrotask(() => toast.dismiss(failure));
       };
     },
   );
