@@ -409,14 +409,15 @@ test(
     assert.equal(recovered?.state, "consumed");
     assert.equal(recovered?.transactionHash, transactionHash);
 
-    // The local application can explain the delay. It must never publish
-    // the community configuration or claim a global name from pending data.
+    // The registration is in a block, and safe has not reached it. The site is
+    // open and offers a sign-in. Prizes and payouts still wait.
     assert.equal((await ingress.call("/")).status, 200);
-    for (const path of ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed"]) {
-      const pending = await readsHeldSafe(path, () => ingress.call(path));
-      assert.equal(pending.status, 503, path);
-      assert.deepEqual(JSON.parse(pending.body), { error: "community_registration_confirming" });
+    for (const path of ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities"]) {
+      const open = await readsHeldSafe(path, () => ingress.call(path));
+      assert.equal(open.status, 200, `${path}: ${open.body}`);
     }
+    assert.equal(JSON.parse((await ingress.call("/.well-known/pirate-client.json")).body).communityId,
+      input.config.communityId);
     hosted.state.heldSafe = undefined;
     assert.equal((await ingress.call("/.well-known/pirate-client.json")).status, 200);
 

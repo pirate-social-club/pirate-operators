@@ -1335,6 +1335,7 @@ export async function createInstallationHarness(
   let practiceProposal: Awaited<ReturnType<typeof web2ActivationProposal>>["sidecar"] | undefined;
   const probes: Array<{ path: string; status: number; body: string }> = [];
   let applicationFetch: ((request: Request) => Promise<Response>) | undefined;
+  let applicationTick: (() => Promise<void>) | undefined;
   upstreamServer.removeAllListeners("request");
   upstreamServer.on("request", (req, res) => {
     void (async () => {
@@ -1510,7 +1511,7 @@ export async function createInstallationHarness(
     if (speech) t.after(() => speech.close());
     // As in web2-launch.ts, practice is bound only once Approval 4 is signed.
     const approved = () => existsSync(join(dirname(admissionFile), "web2-private-practice-activation.json"));
-    applicationFetch = async (request) => linuxApplication.fetch(request, {
+    const applicationEnv = async () => ({
       SPEECH_BUDGET: speech?.env.SPEECH_BUDGET,
       ...Object.fromEntries((approved() ? practice?.applicationBindings ?? [] : []).flatMap(
         b => b.text !== undefined ? [[b.name, b.text]] : [])),
@@ -1528,6 +1529,8 @@ export async function createInstallationHarness(
       WEB2_PUBLISHING_ACTIVATION_JSON: await readFile(activationFile, "utf8"),
       COMMUNITY_PUBLISHER_PRIVATE_KEY: "0x" + "11".repeat(32),
     } as never);
+    applicationFetch = async (request) => linuxApplication.fetch(request, await applicationEnv());
+    applicationTick = async () => linuxApplication.scheduled({} as never, await applicationEnv());
   }
   const planForActivation = {
     installationId,
@@ -1638,7 +1641,7 @@ export async function createInstallationHarness(
     root,
     planDir,
     issue,
-    probes, runtime, applicationFetch, ingress,
+    probes, runtime, applicationFetch, applicationTick, ingress,
     activationFile,
     installationId,
     selection,
@@ -1966,6 +1969,29 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
       assert.equal(JSON.parse(p.body).publication, undefined);
     }
     assert(h.runtime);
+    assert.equal(await h.runtime.db.prepare(
+      "SELECT revision FROM public_configurations WHERE revision>=?").bind(step - 2).first(), null);
+    // Visitors see the site from the included block. A challenge signed by the
+    // wallet of a member is accepted, and nothing was written to durable state.
+    const site = (path: string, init?: RequestInit) => h.applicationFetch!(new Request(h.draft.origin + path, init));
+    for (const path of ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities"]) {
+      const open = await site(path);
+      assert.equal(open.status, 200, `${path}: ${await open.clone().text()}`);
+    }
+    const signIn = async (path: string, body: unknown) => {
+      const answer = await site(path, { method: "POST", body: JSON.stringify(body),
+        headers: { origin: h.draft.origin, "content-type": "application/json" } });
+      const value = await answer.json() as Record<string, any>;
+      assert.equal(answer.status, 200, `${path}: ${JSON.stringify(value)}`);
+      return value;
+    };
+    const challenge = await signIn("/api/auth/challenge", { address: web2Controller.address });
+    const signedIn = await signIn("/api/auth/verify", { id: challenge.id,
+      signature: await web2Controller.signMessage({ message: challenge.message }) });
+    assert.equal(signedIn.authenticated, true);
+    // Work in the background waits for the safe block. It must not act on the
+    // configuration before this one, which would end a new post for good.
+    await assert.rejects(h.applicationTick!(), /community_registration_confirming/);
     assert.equal(await h.runtime.db.prepare(
       "SELECT revision FROM public_configurations WHERE revision>=?").bind(step - 2).first(), null);
     // Remove the registration's canonical block. No cached startup proof
