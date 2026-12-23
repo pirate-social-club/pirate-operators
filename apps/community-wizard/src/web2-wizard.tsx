@@ -1494,6 +1494,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const conflicted = new Map<string, number>();
   /** Most extra wait after a refusal, so two tabs on one step fall out of step. */
   const CONFLICT_SPREAD_MS = 1000;
+  /** How often a step without its own follow-up was asked for again. */
+  const repeated = new Map<string, number>();
   /** Refused steps whose state was read again after that wait. */
   const reread = new Set<string>();
   /** Every expected recipient has a sent top-up. */
@@ -1832,7 +1834,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return {
           page: "wait",
           kind: "activating-activities",
-          auto: ["activation-confirm", () => recordActivation(returned)],
+          auto: [`activation-confirm:${returned.transactionHash}`, () => recordActivation(returned)],
         };
       if (!activationLooked()) {
         return {
@@ -2086,8 +2088,21 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           return later(OBSERVE_MS);
         }
         if (rereadSince.has(key)) return later(OBSERVE_MS);
-        if (then) setFailure({ kind: "stopped", message: then.unsettled, detail: then.unsettled, retry: then.retry, recovery });
-        return;
+        if (then) {
+          setFailure({ kind: "stopped", message: then.unsettled, detail: then.unsettled, retry: then.retry, recovery });
+          return;
+        }
+        // The page still needs this step: ask again a few times, then offer
+        // Try again. While the server works, state is polled instead.
+        if (view()?.busy) return;
+        const times = repeated.get(key) ?? 0;
+        if (times >= OBSERVE_TEMPORARY_LIMIT) {
+          const message = "This step didn’t finish.";
+          setFailure({ kind: "stopped", message, detail: message });
+          return;
+        }
+        repeated.set(key, times + 1);
+        return later(OBSERVE_MS);
       }
       // A bounded observation stops setup once its budget has passed.
       if (then.budget !== undefined) {
@@ -2134,6 +2149,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     rereadSince.clear();
     observedSince.clear();
     conflicted.clear();
+    repeated.clear();
     reread.clear();
   }
   function tryAgain() {
