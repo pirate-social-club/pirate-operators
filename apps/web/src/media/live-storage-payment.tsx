@@ -70,13 +70,13 @@ export const approvalUnknown = unsure("Couldn’t check the approval", "Check yo
 type Spend = "approve" | "buy";
 export type PayStep =
   /** Not known yet whether this wallet can pay. */
-  | { kind: "looking" }
+  | { kind: "looking"; again?: boolean }
   | { kind: "ready" }
   /** Reading the order, or a request is open in the wallet. */
   | { kind: "working"; on?: "payment" | "price" | "connect" | "wallet" }
   | { kind: "offer"; action: Spend; feeWei: bigint; replaces?: bigint }
   | { kind: "approval"; hash: string; stopped: boolean }
-  /** Reserved by another account: its payer pays, not this one. */
+  /** The service offers this account nothing to pay here. */
   | { kind: "elsewhere" }
   | { kind: "problem"; about: PayProblem };
 
@@ -104,6 +104,9 @@ export function createStoragePayer(props: PayProps) {
   const visible = () => document.visibilityState === "visible";
   let reviewed: WalletOrder | undefined;
   let running = false;
+  /** The chain showed that a lost request bought nothing. */
+  let cleared = false;
+  const [hindered, setHindered] = createSignal<PayProblem>();
   let renewal: ReturnType<typeof setTimeout> | undefined;
   let attempt: { wallet: ReturnType<typeof createRecoveryWallet>; end(): void } | undefined;
 
@@ -283,6 +286,8 @@ export function createStoragePayer(props: PayProps) {
     reviewed = order;
     const pending = await pendingStoragePurchase(order.funding.review!.order, props.payer);
     if (lifetime.signal.aborted || !pending) return false;
+    // The wallet reads the chain again before it shows a price.
+    if (cleared && pending.action === "buy" && !pending.hash) return false;
     if (pending.action === "buy") props.submitted(pending.hash);
     else problem(problems.unknown);
     return true;
@@ -301,6 +306,7 @@ export function createStoragePayer(props: PayProps) {
   function show(result: WalletResult, spent?: Spend) {
     // Also after a stop: a request that went out is followed whatever happened here.
     if ((result.state === "pending" || result.state === "unknown") && result.action === "buy") {
+      cleared = false;
       looking();
       props.submitted(result.hash, spent === "buy" && result.state === "pending" && Boolean(result.hash));
       return;
@@ -319,7 +325,7 @@ export function createStoragePayer(props: PayProps) {
         return;
       case "pending": case "unknown":
         if (result.action && result.hash) settled({ kind: "approval", hash: result.hash, stopped: false });
-        else problem(result.action ? problems.unknown : problems.busy);
+        else problem(result.action ? approvalUnknown : problems.busy);
         return;
       case "connected": problem(problems.unavailable); return;
       // The reason for a stop, such as another account, is already on screen.
@@ -360,9 +366,25 @@ export function createStoragePayer(props: PayProps) {
     /** Another account or network is only looked at again. The rest starts Pay over. */
     again() {
       const now = step();
+      if (now.kind === "elsewhere") {
+        reviewed = undefined;
+        settled({ kind: "looking", again: true });
+      }
       if (now.kind !== "problem") return;
       if (now.about === problems.account || now.about === problems.chain) looking();
       else void pay();
+    },
+    /** Why the chain could not be asked about a lost request. */
+    hindered,
+    /** True when the chain shows that a lost request bought nothing. No request is opened. */
+    async settle() {
+      const provider = selectedWallet();
+      if (!reviewed || running || typeof provider?.request !== "function") return false;
+      const { wallet, end } = open(provider, reviewed);
+      const result = await wallet.settle().finally(end);
+      if (lifetime.signal.aborted) return false;
+      setHindered(result.state === "chain" ? problems.chain : undefined);
+      return cleared = result.state === "check_required";
     },
     /** What the chain says of a sent purchase, for display. No request is opened. */
     async readReceipt() {

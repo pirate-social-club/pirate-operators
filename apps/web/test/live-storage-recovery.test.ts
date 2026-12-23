@@ -13,6 +13,8 @@ const slot = "pirate.live-payment.v1." + createHash("sha256").update(order + ":"
 const approval = "0x" + "5".repeat(64);
 const purchase = "0x" + "6".repeat(64);
 const receipt = { transactionHash: approval, from: payer, to: token, status: "0x1" };
+// keccak256 of the padded payer and this order, as the contract computes it.
+const batch = "0c91365114547e117c9d70a0ed49b221936c9ffee39b64fc6d3e2404341ee4c5";
 const word = (value: bigint) => value.toString(16).padStart(64, "0");
 const total = 1n << 21n;
 
@@ -54,7 +56,7 @@ function fixture() {
   const data: string[] = [];
   const receipts: unknown[] = [];
   const state = {
-    allowance: 0n, receipt: null as unknown, chain: "0x64", busy: false, fault: "",
+    allowance: 0n, mined: 0, batch: false, receipt: null as unknown, chain: "0x64", busy: false, fault: "",
     onRead: () => {},
     connect: (): Promise<unknown> | unknown => [payer],
     reply: (to: string): unknown => to === token ? approval : purchase,
@@ -98,11 +100,18 @@ function fixture() {
             case "eth_getCode": return "0x";
             case "eth_call": {
               const { data } = params![0] as { data: string };
+              if (data.startsWith("0xc81e25ab")) {
+                assert.equal(data, "0xc81e25ab" + batch);
+                return "0x" + (state.batch ? word(BigInt(owner)) : word(0n)) + word(0n).repeat(5);
+              }
               return "0x" + word(data.startsWith("0xdd62ed3e") ? state.allowance : 2n * total);
             }
             case "eth_estimateGas":
             case "eth_gasPrice":
             case "eth_getBalance": return "0x1";
+            // Every request counts as on its way until a test says otherwise.
+            case "eth_getTransactionCount":
+              return "0x" + (params![1] === "pending" ? Math.max(sends.length, state.mined) : state.mined).toString(16);
             case "eth_getTransactionReceipt":
               receipts.push(params![0]);
               return state.receipt;
@@ -489,4 +498,60 @@ test("connect for a stored purchase allows 60 s for wallet unlock before and aft
   t.mock.timers.tick(1);
   assert.deepEqual(await stalled, { state: "unavailable" });
   assert.deepEqual(sends, []);
+});
+
+test("a lost request is settled by the chain: declined goes on, on its way or bought never does", async () => {
+  for (const action of ["approve", "buy"] as const) {
+    const { tab, state, sends, records } = fixture();
+    state.allowance = action === "buy" ? total : 0n;
+    state.reply = () => { throw Error("the page was left"); };
+    const first = tab();
+    await first.check();
+    assert.deepEqual(await first[action](), { state: "unknown", action });
+
+    // Still on its way: no tab may ask again.
+    for (const step of ["settle", "check"] as const)
+      assert.deepEqual(await tab()[step](), { state: "unknown", action });
+
+    // It was mined. A batch for this order means bought, whatever was asked.
+    state.mined = 1;
+    state.batch = true;
+    for (const step of ["settle", "check"] as const)
+      assert.deepEqual(await tab()[step](), { state: "unknown", action: "buy" });
+    state.chain = "0x1";
+    assert.equal((await tab().settle()).state, "chain");
+    state.chain = "0x64";
+
+    // Nothing is on its way and nothing was bought: the same order goes on.
+    state.batch = false;
+    state.reply = to => to === token ? approval : purchase;
+    const next = tab();
+    assert.equal((await next.settle()).state, "check_required");
+    assert.deepEqual([...records.values()], [action + ":?"], "the mark stays until the next request");
+    estimate(await next.check(), action);
+    // The first request turns up after all, just before the press.
+    state.batch = true;
+    assert.equal((await next[action]()).state, "unknown");
+    assert.equal(sends.length, 1);
+    state.batch = false;
+    estimate(await next.check(), action);
+    assert.equal((await next[action]()).state, "pending");
+    assert.equal(sends.length, 2);
+    assert.deepEqual([...records.values()], [action + ":" + (action === "buy" ? purchase : approval)]);
+  }
+});
+
+test("an approval confirmed after the page was left is used, not asked for again", async () => {
+  const { tab, state, sends } = fixture();
+  const first = tab();
+  await first.check();
+  state.reply = () => { throw Error("the page was left"); };
+  await first.approve();
+  state.mined = 1;
+  state.allowance = total;
+  state.reply = () => purchase;
+  const next = tab();
+  estimate(await next.check(), "buy");
+  assert.equal((await next.buy()).state, "pending");
+  assert.deepEqual(sends, [token, postage]);
 });

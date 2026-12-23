@@ -143,6 +143,8 @@ const purchaseDetails = ["https://gnosisscan.io/tx/" + purchaseHash];
 /** The payer's wallet. The amount is already allowed, so paying is next. */
 function stubWallet(receipt: () => unknown, connect: () => Promise<string[]> = async () => [payer]) {
   const sends: unknown[] = [], methods: string[] = [];
+  /** What became of a request whose answer was lost. */
+  const lost = { pending: false, bought: false };
   vi.stubGlobal("ethereum", {
     async request({ method, params }: { method: string; params?: unknown[] }) {
       methods.push(method);
@@ -151,7 +153,9 @@ function stubWallet(receipt: () => unknown, connect: () => Promise<string[]> = a
         case "eth_accounts": return [payer];
         case "eth_chainId": return "0x64";
         case "eth_getCode": return "0x";
-        case "eth_call": return "0x" + word(total);
+        case "eth_call": return "0x" + ((params![0] as { data: string }).data.startsWith("0xc81e25ab")
+          ? word(lost.bought ? 1n : 0n).repeat(6) : word(total));
+        case "eth_getTransactionCount": return lost.pending && params![1] === "pending" ? "0x8" : "0x7";
         case "eth_estimateGas": case "eth_gasPrice": return "0x1";
         case "eth_getBalance": return "0x100";
         case "eth_getTransactionReceipt": return receipt();
@@ -163,7 +167,7 @@ function stubWallet(receipt: () => unknown, connect: () => Promise<string[]> = a
   vi.stubGlobal("navigator", Object.assign(Object.create(navigator), {
     locks: { request: (_: string, __: unknown, work: (lock: object) => unknown) => work({}) },
   }));
-  return { sends, methods };
+  return { sends, methods, lost };
 }
 const receiptOf = (status: "0x0" | "0x1") => ({ status, transactionHash: purchaseHash, from: payer, to: postage });
 const reply = (phase: string, tx = true): Reply => [200, { handle, chainId: 100, phase,
@@ -320,6 +324,63 @@ test("a purchase sent here is followed, and nothing offers to pay it again", asy
   expect(localStorage.getItem(slot)).toBe("buy:" + purchaseHash);
 });
 
+test("a lost payment is offered again only once the chain shows it never happened, and is then paid once", async () => {
+  const slot = await storageSlot(order, payer);
+  localStorage.setItem(slot, "buy:?");
+  const wallet = stubWallet(() => null);
+  wallet.lost.bought = true;
+  const ui = openPayment();
+  await appears(() => ui.line() === notFound, "unknown after the reload");
+  await ui.click("Check again");
+  await advance(20_000);
+  expect(ui.line()).toBe(notFound);
+  expectNothingToPay(ui.button);
+
+  // It was declined. Looking alone changes nothing: the person asks.
+  wallet.lost.bought = false;
+  await advance(130_000);
+  expect(ui.line()).toBe(notFound);
+  await ui.click("Check again");
+  await appears(() => ui.button("Pay")?.disabled === false, "the same order again");
+  expect(wallet.sends).toEqual([]);
+  await ui.click("Pay");
+  await ui.click("Pay 6.08 xBZZ");
+  await appears(() => ui.line() === checking, "sent");
+  expect(wallet.sends).toHaveLength(1);
+  expect(localStorage.getItem(slot)).toBe("buy:" + purchaseHash);
+  expectNothingToPay(ui.button);
+});
+
+test("an approval left open in the wallet does not block the order", async () => {
+  localStorage.setItem(await storageSlot(order, payer), "approve:?");
+  const wallet = stubWallet(() => null);
+  wallet.lost.pending = true;
+  const ui = openPayment();
+  await ui.click("Pay");
+  await appears(() => ui.line() === "Couldn’t check the approval / Check your wallet.", "still on its way");
+  expectNothingToPay(ui.button);
+  wallet.lost.pending = false;
+  await ui.click("Check again");
+  await appears(() => ui.button("Pay 6.08 xBZZ"), "goes on");
+  expect(wallet.sends).toEqual([]);
+});
+
+test("the payer is told that the payment was not found, and Check again brings it back", async () => {
+  const wallet = stubWallet(() => null);
+  const script: Record<string, Reply[]> = { [reviewPath]: [[404, {}]] };
+  const ui = openPayment(script);
+  await appears(() => ui.line() === "Couldn’t find this payment / Check the link and your account.", "not found");
+  expectNothingToPay(ui.button);
+  await ui.click("Check again");
+  await appears(() => ui.button("Check again"), "still not found");
+  expectNothingToPay(ui.button);
+  delete script[reviewPath];
+  await ui.click("Check again");
+  await appears(() => ui.button("Pay")?.disabled === false, "found");
+  expect(ui.text()).toMatch(/Start within\s*About four days/);
+  expect(new Set(wallet.methods)).toEqual(new Set(["eth_accounts", "eth_chainId"]));
+});
+
 test("a price that had already expired is only checked", async () => {
   localStorage.setItem(await storageSlot(order, payer), "buy:" + purchaseHash);
   const funding = {
@@ -344,15 +405,20 @@ test("malformed and unhashed stored values block the review and match case-insen
   localStorage.setItem(slot, "buy:" + purchaseHash);
   expect(await pendingStoragePurchase(order, upperPayer)).toEqual({ action: "buy", hash: purchaseHash });
 
-  for (const malformed of ["", "junk", "approve:?", "buy:bad", "approve:0x" + "0".repeat(64), "buy:0x" + "0".repeat(64)]) {
+  // An unanswered approval says nothing about a payment.
+  localStorage.setItem(slot, "approve:?");
+  expect(await pendingStoragePurchase(order, upperPayer)).toBeUndefined();
+
+  for (const malformed of ["", "junk", "buy:bad", "approve:0x" + "0".repeat(64), "buy:0x" + "0".repeat(64)]) {
     localStorage.setItem(slot, malformed);
     expect(await pendingStoragePurchase(order, upperPayer), malformed).toEqual({ action: "unknown" });
   }
 
-  // On the mounted page neither a malformed nor an unhashed record reaches the wallet.
+  // On the mounted page neither a malformed nor an unhashed record opens the wallet.
   for (const stored of ["corrupted-record", "buy:?"]) {
     localStorage.setItem(slot, stored);
     const wallet = stubWallet(() => null);
+    wallet.lost.pending = true;
     const ui = openPayment();
     await appears(() => ui.line() === notFound, stored);
     expectNothingToPay(ui.button);
@@ -361,7 +427,9 @@ test("malformed and unhashed stored values block the review and match case-insen
     await ui.click("Check again");
     expectNothingToPay(ui.button);
     await appears(() => ui.line() === notFound, stored + " after a check");
-    expect(wallet.methods).toEqual([]);
+    // The chain is read for a lost request. The wallet is never opened.
+    expect(wallet.methods).toEqual(stored === "buy:?"
+      ? ["eth_chainId", "eth_getTransactionCount", "eth_getTransactionCount", "eth_call"] : []);
     expect(localStorage.getItem(slot)).toBe(stored);
     unmount();
     vi.useRealTimers();

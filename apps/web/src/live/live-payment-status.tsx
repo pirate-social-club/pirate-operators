@@ -62,7 +62,11 @@ interface Screen {
 }
 
 /** Full screen on a phone, a dialog of one height on a computer. */
-function PayFrame(props: { screen: Screen; tx?: string; extra?: JSX.Element; onClose: () => void }) {
+function PayFrame(props: {
+  screen: Screen; tx?: string; extra?: JSX.Element; onClose: () => void;
+  /** A request is open in the wallet: its answer must find this page. */
+  held?: boolean;
+}) {
   const desktop = createMediaQuery("(min-width: 768px)");
   const screen = createMemo(() => props.screen);
   const extra = children(() => props.extra);
@@ -122,7 +126,7 @@ function PayFrame(props: { screen: Screen; tx?: string; extra?: JSX.Element; onC
       <ActionFooterShell
         fullViewport
         header={<MobilePageHeader class="static border-b-0" density="compact" title="Pay"
-          onCloseClick={() => props.onClose()} trailingAction={transaction()} />}
+          onCloseClick={props.held ? undefined : () => props.onClose()} trailingAction={transaction()} />}
         bodyClass="flex flex-col px-5"
         footer={footer()}
         footerClass={acts() ? "px-5" : "hidden"}
@@ -132,8 +136,8 @@ function PayFrame(props: { screen: Screen; tx?: string; extra?: JSX.Element; onC
       </ActionFooterShell>
     </section>
   }>
-    <Modal open onOpenChange={open => { if (!open) props.onClose(); }}>
-      <ModalContent class="flex min-h-[420px] max-w-[480px] flex-col gap-4">
+    <Modal open onOpenChange={open => { if (!open && !props.held) props.onClose(); }}>
+      <ModalContent closeButtonDisabled={props.held} class="flex min-h-[420px] max-w-[480px] flex-col gap-4">
         <ModalTitle class="sr-only">{title()}</ModalTitle>
         {transaction("absolute end-14 top-4")}
         {body()}
@@ -277,13 +281,14 @@ export function LiveOrder(props: {
   }
   const refused = (failure: unknown): Refusal | undefined => {
     const status = failure instanceof CheckoutUnavailable ? failure.status : 0;
-    return status === 401 || status === 403 ? "sign_in" : status === 404 ? "not_yours" : undefined;
+    return status === 401 || status === 403 ? "sign_in" : status === 404 ? "not_found" : undefined;
   };
 
   // The page looks by itself: for a payment made elsewhere while the price
   // holds, and for the end of one that was sent.
   const [quiet, setQuiet] = createSignal(false);
   let following: Checking | undefined;
+  let pressed = false;
   const follow = createMemo(() => {
     const current = view();
     if (!props.payer || replaced() || !current?.follow) return "";
@@ -308,6 +313,11 @@ export function LiveOrder(props: {
         if (!result) return false;
         if (result.phase === "ready" || result.phase === "released") return true;
         if (!result.tx && previous.receiptOf) await payer()?.readReceipt();
+        // The person asks, the service found nothing, and the chain decides.
+        if (pressed && result.phase === "waiting" && untrack(view)?.lost) {
+          pressed = false;
+          if (await payer()?.settle()) send({ type: "unsent" });
+        }
         flush();
         return untrack(view)?.unclear ? "quiet" : false;
       },
@@ -331,7 +341,7 @@ export function LiveOrder(props: {
     try { await confirm(false, view()?.recorded); }
     catch (failure) { send({ type: "failed", message: refused(failure) ?? "unchecked" }); }
   }
-  const checkAgain = () => { if (follow()) following?.again(); else void recheck(); };
+  const checkAgain = () => { pressed = true; if (follow()) following?.again(); else void recheck(); };
   const again = { label: "Check again", press: checkAgain };
   const done = { label: "Done", press: () => props.leave() };
 
@@ -345,6 +355,8 @@ export function LiveOrder(props: {
         ...(props.share && !step ? [["Live stream", props.share.title] as const] : []),
         ...(step ? [["Step", step] as const] : []),
         ["Fee", fee], ["Price held until", time(value.funding.expiresAtMs, true)],
+        // The storage runs from the payment. Paid too early, it ends too soon.
+        ["Start within", "About four days"],
       ],
       button,
     };
@@ -353,9 +365,9 @@ export function LiveOrder(props: {
   function payScreen(current: StoragePayer, value: Public): Screen {
     const step = current.step(), amount = storagePrice(value.funding.amountDisplay) + " xBZZ";
     switch (step.kind) {
-      case "looking": return price(value, { label: "Pay" });
+      case "looking": return step.again ? { mark: "waiting", title: "Checking your payment", detail: youCanLeave } : price(value, { label: "Pay" });
       case "ready": return price(value, { label: "Pay", press: () => void current.pay() });
-      case "elsewhere": return props.share ? price(value) : notYours;
+      case "elsewhere": return props.share ? price(value) : notFound({ label: "Check again", press: current.again });
       case "working":
         if (step.on === "payment") return { mark: "waiting", title: "Checking your payment", detail: youCanLeave };
         if (step.on === "price") return { mark: "waiting", title: "Getting the price", detail: "Nothing was sent." };
@@ -383,12 +395,13 @@ export function LiveOrder(props: {
       }
     }
   }
-  const notYours: Screen = { mark: "recoverable", title: "Not your payment",
-    detail: "Check which account you’re using.", button: done };
+  // The same answer for another account and for the payer, so it blames neither.
+  const notFound = (button: Screen["button"]): Screen => ({ mark: "uncertain", title: "Couldn’t find this payment",
+    detail: "Check the link and your account.", button });
   const screen = (value: Public): Screen => {
     const now = view()!, current = payer();
     const said: Screen = now.message;
-    if (now.refused === "not_yours") return notYours;
+    if (now.refused === "not_found") return notFound(again);
     if (now.refused === "sign_in") return { mark: "recoverable", title: "Sign in again",
       detail: "Then this payment can be checked.", button: props.signIn ? { label: "Sign in", press: props.signIn } : again };
     if (now.refused === "unchecked")
@@ -411,6 +424,8 @@ export function LiveOrder(props: {
       : { ...said, button: done };
     // Without a session only the public status is known, and nothing looks further.
     if (!props.payer) return { ...said, mark: now.recorded ? "done" : said.mark };
+    const hindered = now.lost && current?.hindered();
+    if (hindered) return { mark: "recoverable", title: hindered.title, detail: hindered.detail, button: again };
     if (now.unclear) return { ...said, button: again };
     if (follow() && !quiet()) return said;
     if (now.recorded) return { mark: "uncertain", title: "Couldn’t check the storage", detail: said.detail, button: again };
@@ -427,12 +442,16 @@ export function LiveOrder(props: {
     return !!props.share && !!view()?.open && step?.kind !== "working" && step?.kind !== "approval" &&
       !(step?.kind === "problem" && step.about.sent);
   };
+  const held = () => {
+    const step = payer()?.step();
+    return step?.kind === "working" && (step.on === "wallet" || step.on === "connect");
+  };
   return <Show when={loaded()?.value} keyed fallback={
     <PayFrame onClose={props.leave} screen={order() === "unconfirmed" ? { ...unconfirmed, button: { label: "Try again", press: retry } } : order() === "failed"
       ? { mark: "recoverable", title: "Couldn’t load this payment", detail: "Check the link.", button: { label: "Try again", press: retry } }
       : { mark: "waiting", title: "Opening this payment" }} />
   }>
-    {value => <PayFrame onClose={props.leave} screen={screen(value)} tx={tx()} extra={
+    {value => <PayFrame onClose={props.leave} held={held()} screen={screen(value)} tx={tx()} extra={
       <Show when={shares()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
         <CopyPaymentLink handle={props.handle} />

@@ -20,8 +20,8 @@ type LastCheck =
   | { kind: "verified"; result: Observation }
   | { kind: "failed"; message: Refusal };
 
-/** Signed out, another account, or no answer to a press. */
-export type Refusal = "sign_in" | "not_yours" | "unchecked";
+/** Signed out, nothing here for this account, or no answer to a press. */
+export type Refusal = "sign_in" | "not_found" | "unchecked";
 
 type InFlight = "manual" | "auto";
 
@@ -34,6 +34,7 @@ export interface PaymentState {
 
 type Event =
   | { type: "submitted"; tx?: string; sent?: boolean }
+  | { type: "unsent" }
   | { type: "receipt"; outcome: ReceiptOutcome; tx: string }
   | { type: "verify"; automatic?: boolean }
   | { type: "verified"; result: Observation }
@@ -79,6 +80,10 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
         };
       }
       return state;
+    case "unsent":
+      // Only a request without a hash can turn out to have bought nothing.
+      return state.purchase.kind === "submitted" && !state.purchase.tx
+        ? { ...state, purchase: { kind: "none" } } : state;
     case "receipt":
       // Receipt status is display only and never replaces service observation,
       // but a newer wallet receipt replaces a prior waiting or expired notice.
@@ -180,9 +185,9 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
   const failed = purchase.kind === "submitted" && purchase.receipt === "reverted";
   /** The service has the payment, whatever the last look said. */
   const kept = purchase.kind === "recorded" || purchase.kind === "released" ? purchase.tx : undefined;
-  const missed = purchase.kind === "missing" ||
-    // Without a hash only the wallet can say whether anything was sent.
-    (purchase.kind === "submitted" && !purchase.tx);
+  // Without a hash only the chain can say whether anything was sent.
+  const lost = purchase.kind === "submitted" && !purchase.tx;
+  const missed = purchase.kind === "missing" || lost;
   const expired = purchase.kind === "submitted" && purchase.display.source === "server" &&
     purchase.display.phase === "expired";
   const message = (): PaymentNotice => {
@@ -203,6 +208,7 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     checking: inFlight !== undefined,
     answered: result !== undefined,
     sent: purchase.kind !== "none",
+    lost,
     /** Looking has gone on without the service finding it. */
     unseen: purchase.kind === "submitted" && purchase.display.source === "server" && purchase.display.phase === "waiting",
     /** The service may still have something new to say. */
