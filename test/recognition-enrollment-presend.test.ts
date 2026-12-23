@@ -136,10 +136,11 @@ for (const effect of ["upload", "verify"] as const) {
       if (effect === "verify") await toVerify(h);
       const reservedBefore = (await h.ownerReservations()).length;
       // The first wake loses the acknowledgement of its (applied) paid charges.
+      // Changed: they are the first charges of a wake, because its lookup is free.
       let charges = 0, lose = true;
       h.batch.hook = async (sql, _values, run) => {
         const result = await run();
-        if (isCharge(sql) && ++charges === 2 && lose) { lose = false; throw new Error("simulated lost charge acknowledgement"); }
+        if (isCharge(sql) && ++charges === 1 && lose) { lose = false; throw new Error("simulated lost charge acknowledgement"); }
         return result;
       };
       await h.run();
@@ -150,7 +151,7 @@ for (const effect of ["upload", "verify"] as const) {
       let failed = false;
       if (effect === "upload") aroundPorts(h, actual => ({
         ownerAuthorization: async () => {
-          if (charges >= 2 && !failed) { failed = true; throw new Error("simulated community read failure"); }
+          if (charges >= 1 && !failed) { failed = true; throw new Error("simulated community read failure"); }
           return actual.ownerAuthorization();
         },
       }));

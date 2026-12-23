@@ -172,7 +172,9 @@ test("an upload without an answer waits while the provider is down and is then s
     assert.deepEqual([(await recording(s)).state, await s.gate(), await resolved(s), s.sent.uploads], ["upload_unknown", song.id, [], 1]);
     s.f.flags.outage = false;
     assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
-    assert.equal(s.sent.uploads, 2);
+    // The other song's upload may have started too, so only this song's count.
+    const { recording_id: id } = await recording(s);
+    assert.equal((await s.read("events")).filter(e => e.recording_id === id && e.kind === "upload_unknown").length, 2);
     // The file of the first upload turns up now, and is heard beside the new one.
     s.f.files.set("late", late as never);
     assert.notEqual((await recording(s)).provider_match_id, "custom-71");
