@@ -26,7 +26,7 @@ import {
   requireShownTerms,
   type PublishingClockAnchor,
 } from "./web2-publishing-review.ts";
-import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
+import { createWeb2WizardClient, type Web2Action, type Web2Snapshot, type Web2WizardView } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
 import { createSpeechKey } from "./web2-speech.tsx";
 import type { Web2SpeechOutcome } from "../server/web2-speech-setup.ts";

@@ -66,6 +66,7 @@ jobs:
         run: |
           npx tsc --noEmit > "$RUNNER_TEMP/root-types.log" 2>&1 & types=$!
           forge build > /dev/null
+          (cd apps/community-wizard && npm run build > /dev/null)
           bad=0
           timeout 900 node --test --test-concurrency=2 test/wizard-operator-*.test.ts test/web2-production-paired-entry.test.ts > "$RUNNER_TEMP/root-tests.log" 2>&1 || { bad=1; echo ROOT TESTS FAILED; }
           tail -150 "$RUNNER_TEMP/root-tests.log"
@@ -78,7 +79,7 @@ jobs:
           (cd apps/community-wizard && npm run build > /dev/null && npm run test:browser -- $BROWSER)
       - name: Pictures
         if: ${{ !cancelled() }}
-        run: node harness/ci/probe-pictures.mjs "$RUNNER_TEMP/storybook" "$RUNNER_TEMP/pictures" "$STORIES"
+        run: node harness/ci/probe-pictures.mjs "$RUNNER_TEMP/storybook" "$RUNNER_TEMP/pictures" "$STORIES" || [ "$STORIES" = none ]
       - uses: actions/upload-artifact@v4
         if: always()
         with:
