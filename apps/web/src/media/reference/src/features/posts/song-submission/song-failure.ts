@@ -1,19 +1,19 @@
 import type { SongSubmissionView } from "../media-submission/projection.ts";
 
-const AUDIO_MATCHED = "The audio matched an existing recording. Nothing was published.";
-const NOT_NOW = "This community can’t publish songs right now. Try again later.";
+const AUDIO_MATCHED = "It matches an existing recording.";
+const NOT_NOW = "Posting wasn’t available for this song.";
 
 /**
  * The reason codes that prove a song was not published and will not be, each
  * with what to tell its author. Only a song that ended with one of these can be
- * started again with what was filled in. Any other code, or none, proves
+ * edited and posted again with what was filled in. Any other code, or none, proves
  * nothing, so that song must not be posted a second time from the form. The
  * song's views and the composer runtime both read this table, so that the
  * button and what happens to the form cannot disagree.
  */
 const LISTED = new Map<string, string>([
-  ["publication_configuration_outdated", "The community’s settings changed. Nothing was published."],
-  ["publication_permission_renewed", "Posting was paused. Nothing was published."],
+  ["publication_configuration_outdated", "The community’s settings changed."],
+  ["publication_permission_renewed", "Posting was paused."],
   ["owner_budget_window_not_current", NOT_NOW],
   ["owner_budget_window_overlap", NOT_NOW],
   ["owner_budget_window_superseded", NOT_NOW],
@@ -21,7 +21,7 @@ const LISTED = new Map<string, string>([
   ["owner_grant_outside_window", NOT_NOW],
   ["recognition_music_match", AUDIO_MATCHED],
   ["reference_audio_identified", AUDIO_MATCHED],
-  ["recognition_original_unresolved", "We couldn’t check this song’s audio. Nothing was published."],
+  ["recognition_original_unresolved", "The audio check didn’t finish."],
 ]);
 
 /** The sentence for a listed code, or null. */
@@ -37,7 +37,7 @@ export function songFailureMessage(view: SongSubmissionView): string | null {
 
 export const SONG_ON_HOLD_HEADING = "This song is on hold";
 /** Nothing at the server restarts a held song, so no word about later. */
-export const SONG_ON_HOLD_TEXT = "It hasn’t been published.";
+export const SONG_ON_HOLD_TEXT = "It hasn’t been posted.";
 
 /** The server holds this song, for a reason that does not let it be posted again. */
 export function songOnHold(view: SongSubmissionView): boolean {
@@ -47,13 +47,15 @@ export function songOnHold(view: SongSubmissionView): boolean {
 // Not a failure: the song is on the chain and the community's list does not
 // carry it yet. It may still become published and is never turned into a
 // failed one, so there is nothing to post again.
-export const SONG_SAVED_HEADING = "Your song is saved";
-export const SONG_SAVED_TEXT = "It doesn’t show here yet. You don’t need to post it again.";
-// Where the server says that the publication's receipt is confirmed, the song
-// is posted, whatever its job still has to do. The link is all that is added
-// later, so the heading is the same before and after.
 export const SONG_POSTED_HEADING = "Posted";
-export const SONG_POSTED_TEXT = "It’ll show here soon.";
+export const SONG_POSTED_TEXT = "It doesn’t show here yet.";
+export const SONG_FAILED_HEADING = "Couldn’t post this song";
+// A song that ended without a listed reason may be on the chain all the same.
+export const SONG_UNCONFIRMED_HEADING = "Couldn’t confirm your song";
+export const SONG_UNKNOWN_END_TEXT = "It may already be posted.";
+// The reply to Post was lost. The same request key and one job for each upload
+// make this true.
+export const SONG_REPLY_LOST_TEXT = "Trying again won’t post it twice.";
 const SAVED_CODE = "publication_outdated_posted";
 const POSTED_CODE = "publication_posted";
 /** The phases this page knows of a job that has not ended. The controller's
@@ -82,14 +84,9 @@ export function songSavedOnServer(job: Parameters<typeof songSavedReason>[0]): b
   return songSavedReason(job) !== null;
 }
 
-/** On the chain and not listed yet, in either words. */
+/** On the chain and not listed yet, under either code. */
 export function songSaved(view: SongSubmissionView): boolean {
   return view.status === "processing" && (view.reasonCode === SAVED_CODE || view.reasonCode === POSTED_CODE);
-}
-
-/** A saved song that the server knows is posted. */
-export function songPosted(view: SongSubmissionView): boolean {
-  return view.status === "processing" && view.reasonCode === POSTED_CODE;
 }
 
 // The community's permission to post ran out while this song was on its way.

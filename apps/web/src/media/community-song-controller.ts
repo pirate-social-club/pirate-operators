@@ -5,7 +5,7 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
-import { RUNNING_PHASES, songSavedOnServer, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { RUNNING_PHASES, songFailureSentence, songSavedOnServer, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 export type { SongUploadProgress };
 import {
@@ -108,6 +108,9 @@ export interface CommunitySongDraft {
   stems: { instrumental: boolean; vocals: boolean };
   pending: SongCommand | null;
   job?: CommunityJobView;
+  /** Edit song was pressed: only what the form held, with nothing sent under
+   * this request key. The form is open, and the next Post saves it anew. */
+  editing?: true;
 }
 type StoredSongCover = Omit<SavedCover, "file"> & {
   file: File | StoredFileBytes | null;
@@ -747,7 +750,7 @@ export class CommunitySongController {
   }
   /** Save the song in this browser, or check the form against the saved copy. */
   private async saveInput(input?: SongReleaseInput) {
-    if (!this.record) {
+    if (!this.record || this.record.editing) {
       if (!input) throw new SongFormError("Add the full song, instrumental and vocals.");
       const captured = await this.capture(input);
       const cover = await savedCover(undefined, input.cover);
@@ -772,7 +775,7 @@ export class CommunitySongController {
         next.hashes.vocals !== this.record.hashes.vocals
       )
         throw new SongFormError(
-          "Finish your saved song, or start again.",
+          "Finish your saved song, or edit it.",
         );
       const cover = await savedCover(this.record.cover, input.cover);
       if (cover !== this.record.cover && !this.record.jobId)
@@ -834,7 +837,7 @@ export class CommunitySongController {
   }
   publish() {
     return this.exclusive(async () => {
-      if (!this.record) throw new Error("Prepare the saved release first.");
+      if (!this.record || this.record.editing) throw new Error("Prepare the saved release first.");
       if (!this.require().jobId) await this.publishSaved();
       return this.observeSaved();
     });
@@ -1030,17 +1033,29 @@ export class CommunitySongController {
       retry: (signal) => this.resume(signal),
     };
   }
-  /** Give up a saved song that was never sent to be published. */
-  discard() {
+  /** Edit song: give up what was sent, and keep what the form holds, so that a
+   * reload finds it. Only for a song that was never sent to be published, or
+   * that ended with a reason proving it was not. */
+  edit(cover: File | null | undefined) {
     return this.exclusive(async () => {
       if (!this.record) return;
+      const { submissionId, postId, jobId, job, cover: before, ...kept } = this.record;
+      const refused =
+        !!job && ["held", "failed"].includes(job.phase) && job.posted !== true &&
+        !kept.pending && songFailureSentence(job.errorCode) !== null;
       // A publish request whose reply was lost may still post the song.
-      if (this.record.jobId || this.record.pending === "seal")
-        throw new SongFormError("This song was already sent. Check it again.");
-      await this.store.remove();
-      this.record = null;
-      if (this.owner.active() && this.operationGeneration === this.generation)
-        this.changed(null);
+      if (jobId ? !refused : kept.pending === "seal")
+        throw new SongFormError("This song was already sent.");
+      const chosen = await savedCover(undefined, cover);
+      await this.save({
+        ...kept,
+        requestId: crypto.randomUUID(),
+        ...(chosen ? { cover: chosen } : {}),
+        master: false,
+        stems: { instrumental: false, vocals: false },
+        pending: null,
+        editing: true,
+      });
     });
   }
   close() {

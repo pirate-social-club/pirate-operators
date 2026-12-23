@@ -11,7 +11,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "After-Post song status screens matching Paper Flows/Posts/Song launch (102F-0, 101Y-0, 101H-0) plus paused, unreachable and post-reload states, which all read as publishing until the server says otherwise.",
+          "After-Post song status screens matching Paper Flows/Posts/Song launch (102F-0, 101Y-0, 101H-0) plus every state after Post from Song states (a21IU-0): waiting, posted but not shown, unconfirmed, refused, on hold and paused.",
       },
     },
   },
@@ -43,7 +43,6 @@ function PostedSongScreen(props: { item: SongSubmissionItem; startAgain?: boolea
           item={props.item}
           onClose={fn()}
           onCheck={fn()}
-          onRetry={fn()}
           onDismiss={fn()}
           onStartAgain={props.startAgain ? fn() : undefined}
         />
@@ -61,7 +60,6 @@ export const Processing: Story = {
           status: "processing",
           submissionId: baseItem.submissionId,
           phase: "analysis",
-          progress: { completed: 1, total: 6 },
         },
       }}
     />
@@ -78,7 +76,6 @@ export const ProcessingSlow: Story = {
           status: "processing",
           submissionId: baseItem.submissionId,
           phase: "publish",
-          progress: { completed: 4, total: 6 },
         },
       }}
     />
@@ -95,7 +92,6 @@ export const PausedOnServer: Story = {
           submissionId: baseItem.submissionId,
           resumable: true,
           reasonCode: "catalog_pending",
-          progress: { completed: 5, total: 6 },
         },
       }}
     />
@@ -105,6 +101,7 @@ export const PausedOnServer: Story = {
 export const PublishedNotInFeedYet: Story = {
   render: () => (
     <PostedSongScreen
+      startAgain
       item={{
         ...baseItem,
         view: {
@@ -112,7 +109,6 @@ export const PublishedNotInFeedYet: Story = {
           submissionId: baseItem.submissionId,
           resumable: false,
           reasonCode: null,
-          progress: { completed: 6, total: 6 },
         },
       }}
     />
@@ -129,38 +125,6 @@ export const Published: Story = {
           submissionId: baseItem.submissionId,
           postId: "0x" + "4".repeat(64),
           postHref: "/#song-" + "0x" + "4".repeat(64),
-        },
-      }}
-    />
-  ),
-};
-
-export const FailedRetryable: Story = {
-  render: () => (
-    <PostedSongScreen
-      item={{
-        ...baseItem,
-        view: {
-          status: "processing_failed",
-          submissionId: baseItem.submissionId,
-          reasonCode: "temporary_failure",
-          retryable: true,
-        },
-      }}
-    />
-  ),
-};
-
-export const FailedDefinitive: Story = {
-  render: () => (
-    <PostedSongScreen
-      item={{
-        ...baseItem,
-        view: {
-          status: "processing_failed",
-          submissionId: baseItem.submissionId,
-          reasonCode: "policy_rejected",
-          retryable: false,
         },
       }}
     />
@@ -277,7 +241,7 @@ export const OnHold: Story = {
   ),
 };
 
-/** Nobody knows whether anything was published, so no claim is made. */
+/** Nobody knows whether anything was posted, so no claim is made. */
 export const FailedWithoutListedReason: Story = {
   render: () => (
     <PostedSongScreen

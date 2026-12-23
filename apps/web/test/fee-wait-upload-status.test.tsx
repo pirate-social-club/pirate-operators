@@ -67,7 +67,6 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
               items={[item()]}
               onCheck={() => {}}
               onDismiss={() => {}}
-              onRetry={() => {}}
             />
           </div>
           <div data-surface="posted">
@@ -76,7 +75,6 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
               onCheck={() => {}}
               onClose={() => {}}
               onDismiss={() => {}}
-              onRetry={() => {}}
             />
           </div>
         </div>
@@ -85,37 +83,16 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
     ),
   );
 
-  await vi.waitFor(() => {
-    const pendingStatus = root.querySelector('[data-surface="pending"] [role="status"]');
-    const pendingBar = root.querySelector('[data-surface="pending"] [role="progressbar"]');
-    const postedHeading = root.querySelector('[data-surface="posted"] h3');
-    expect(pendingStatus?.textContent).toBe("Waiting for lower fees.");
-    expect(pendingBar?.getAttribute("aria-valuetext")).toBe("Waiting for lower fees.");
-    expect(postedHeading?.textContent).toBe("Waiting for lower fees.");
-  });
-
-  setItem(normalProcessingItem);
-
-  await vi.waitFor(() => {
-    const pendingStatusCleared = root.querySelector('[data-surface="pending"] [role="status"]');
-    const pendingBarCleared = root.querySelector('[data-surface="pending"] [role="progressbar"]');
-    const postedHeadingCleared = root.querySelector('[data-surface="posted"] h3');
-    expect(pendingStatusCleared?.textContent).toBe("Publishing your song.");
-    expect(pendingBarCleared?.getAttribute("aria-valuetext")).toBe("Publishing your song");
-    expect(postedHeadingCleared?.textContent).toBe("Publishing your song");
-  });
-
-  const shows = (status: string, ariaValue: string, heading: string) =>
+  const shows = (status: string, line: string) =>
     vi.waitFor(() => {
-      const pending = root.querySelector('[data-surface="pending"]');
       const posted = root.querySelector('[data-surface="posted"]');
-      expect(pending?.querySelector('[role="status"]')?.textContent).toBe(status);
-      expect(
-        pending?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuetext"),
-      ).toBe(ariaValue);
-      expect(posted?.querySelector("h3")?.textContent).toBe(heading);
+      expect(root.querySelector('[data-surface="pending"] [role="status"]')?.textContent).toBe(status);
+      expect(posted?.querySelector("h3")?.textContent).toBe("Posting your song");
+      expect(posted?.querySelector("h3 + *")?.textContent).toBe(line);
     });
-
+  await shows("Waiting for lower fees.", "Waiting for lower fees.");
+  setItem(normalProcessingItem);
+  await shows("Posting your song.", "You can leave this page.");
   setItem({
     ...feeWaitItem,
     view: {
@@ -125,16 +102,14 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
       reasonCode: "publication_publisher_balance_low",
     },
   });
-  const funds = "Waiting for publishing funds.";
-  await shows(funds, funds, funds);
-
+  await shows("Waiting for funds to post.", "Waiting for funds to post.");
   setItem(normalProcessingItem);
-  await shows("Publishing your song.", "Publishing your song", "Publishing your song");
+  await shows("Posting your song.", "You can leave this page.");
 
   // Both audio refusals name their reason on both surfaces and offer no retry.
   for (const [reasonCode, reason] of [
-    ["recognition_music_match", "The audio matched an existing recording. Nothing was published."],
-    ["recognition_original_unresolved", "We couldn’t check this song’s audio. Nothing was published."],
+    ["recognition_music_match", "It matches an existing recording."],
+    ["recognition_original_unresolved", "The audio check didn’t finish."],
   ] as const) {
     setItem({ ...feeWaitItem, view: { status: "processing_failed", submissionId, reasonCode, retryable: false } });
     await vi.waitFor(() => {

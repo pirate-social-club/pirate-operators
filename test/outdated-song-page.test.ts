@@ -5,7 +5,7 @@
 // - the page refuses the server's answer, or waits for ever on a phase it does
 //   not know for a saved song;
 // - a song that is on the chain is called failed, or offered for a second post;
-// - a refused song is not called failed, or its author cannot start again.
+// - a refused song is not called failed, or its author cannot edit it.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { captureCommunityOwner, fileHash, type CommunityHostContext } from "../apps/web/src/media/community-contracts.ts";
@@ -124,10 +124,9 @@ for (const [name, phase] of [
       assert.equal("reasonCode" in view && view.reasonCode, code);
       await assert.rejects(controller.resume(), /cannot be resumed/);
     }
-    // What the buttons and the form go by: Start again, or Post another song.
+    // What the buttons and the form go by: Edit song, or Post another song.
     assert.equal(songFailureMessage(view) !== null, phase === "failed");
     assert.equal(songSaved(view), phase !== "failed");
-    // Both need the saved copy to go.
     await controller.close();
     assert.equal(saved(), null);
     assert.deepEqual(asked.filter((line) => !line.startsWith("GET ")), [], "the page sends nothing for it");
