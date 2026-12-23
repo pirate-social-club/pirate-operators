@@ -271,6 +271,7 @@ import {
   ownerOnly,
 } from "../packages/community/owner-policy.ts";
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
+import { installedPermissionValid } from "../packages/community/publication-permission.ts";
 import { confirmedRewardTimestamp } from "./reward-close-clock.ts";
 import { requireCuratedOwner } from "../packages/community/curated-amendment.ts";
 import {
@@ -3541,7 +3542,8 @@ export async function communityScheduled(
     const results = await Promise.allSettled([
       maintainWeb2Media(env, deployment, ports, config, provided),
       (async () => {
-        await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.());
+        await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
+          env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()));
         await recoverLivePublications(env);
         const [liveCleanup, uploadCleanup, studyWork] = await Promise.allSettled([
           cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now),
@@ -3598,7 +3600,8 @@ export async function communityScheduled(
     failures.push(error);
   }
   try {
-    await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.());
+    await recoverCommunityJobs(env.DB, env.JOBS, provided?.now?.(), installedPermissionValid(
+      env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, provided?.now?.() ?? Date.now()));
   } catch (error) {
     failures.push(error);
   }

@@ -10,7 +10,6 @@
 import assert from "node:assert/strict";
 import { insist } from "../../packages/community/common.ts";
 import { requireOwnerGrantScope } from "../../packages/release/owner-release.ts";
-import { requireAuthorizedOwner } from "../../packages/community/owner-authorization.ts";
 import { readCanonicalIntent } from "../../packages/recognition/canonical-intent.ts";
 import { reservationClient } from "../../packages/recognition/reservation-client.ts";
 import type { RecognitionProfile } from "../../packages/recognition/intent.ts";
@@ -312,13 +311,19 @@ export async function catalogCommunityFixture(
         ownerGrant: grant,
       },
       acrEndpoint: managed.service.acrEndpoint,
-      checkServices: async () => {requireOwnerGrantScope(grant,await current());await requireAuthorizedOwner(ownerAuthorization,await current(),grant.ownerWallet);},
+      // As managedOwnerReleaseConfigured() answers in first-song-runtime.ts: one
+      // code for a wrong time and for another grant, and no proof of the owner.
+      checkServices: async () => {
+        const installed = ports.release.ownerGrant!, at = Math.floor(Date.now() / 1000);
+        insist(ownerService.ownerGrant.sha256 === installed.sha256 &&
+          at >= installed.validFrom && at < installed.expiresAt, "release_service_unavailable", 503);
+      },
       ownerAuthorization,
     };
     const canonicalPorts = {
       db:community.db,media:community.media,currentConfiguration:current,ownerAuthorization:async()=>ownerAuthorization,posting:ports.posting,
-      authorizeRecognition:async(id:string,request:string)=>{requireOwnerGrantScope(grant,await current());await reserveOwnerBudget(community.db,grant,"recognition_requests",id,request,"1");
-        return {validFrom:grant.validFrom,expiresAt:grant.expiresAt};},
+      authorizeRecognition:async(id:string,request:string)=>{const installed=ownerService.ownerGrant;requireOwnerGrantScope(installed,await current());await reserveOwnerBudget(community.db,installed,"recognition_requests",id,request,"1");
+        return {validFrom:installed.validFrom,expiresAt:installed.expiresAt};},
       currentAccount:async(account:string,wallet:string,author:string)=>{
         const row=await community.db.withSession("first-primary").prepare("SELECT a.account_id FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND b.subject=? AND b.network=6343").bind(account,author,wallet).first();
         insist(row,"owner_account_fence_changed",403);
@@ -351,6 +356,8 @@ export async function catalogCommunityFixture(
       );
     return {
       canonicalPorts,current,
+      /** The pin service. Its ownerGrant is the permission it has installed. */
+      ownerService,
       changeConfiguration:(value:typeof configuration)=>{currentConfiguration=value;},
       community,
       managed,

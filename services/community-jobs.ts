@@ -27,6 +27,8 @@ import {
   object,
 } from "../packages/community/common.ts";
 import { POSTED_JOB, isOutdatedPosted } from "../packages/community/outdated-posted.ts";
+import { NOT_WAITING, PERMISSION_ENDED, PERMISSION_UPLOAD_OPEN, permissionWaits } from "../packages/community/publication-permission.ts";
+import { permissionGate, waitForPermission, watchPermission } from "./publication-permission-gate.ts";
 import { reportPostTiming, StageTimes, timingCode } from "./post-timing.ts";
 
 // Each catalog poll also rechecks Directory authority, but is never a paid
@@ -325,6 +327,12 @@ async function runLeasedJob(
   // Only a song that got as far as its publication can have been posted.
   if (["publication", "catalog_confirm", "uncertain"].includes(saved.phase) && await isOutdatedPosted(ports.db, id))
     return saved.phase;
+  // Before a resume or a lease: neither may hide that the song has to wait.
+  const gated = await permissionGate(ports, saved, now);
+  if (gated) {
+    run.code = gated.code;
+    return gated.phase;
+  }
   if (saved.phase === "uncertain") {
     const owner = await ports.db
       .prepare("SELECT account_id FROM media_submissions WHERE submission_id=?")
@@ -352,7 +360,7 @@ async function runLeasedJob(
     const changed = await ports.db
       .prepare(
         `UPDATE publication_jobs SET phase=?,due_at=?,error_code=NULL,updated_at=?
-         WHERE job_id=? AND phase='uncertain' AND revision=? AND EXISTS(
+         WHERE job_id=? AND phase='uncertain' AND revision=? AND ${NOT_WAITING} AND EXISTS(
            SELECT 1 FROM media_submissions WHERE submission_id=publication_jobs.submission_id AND account_id=?)`,
       )
       .bind(
@@ -373,10 +381,17 @@ async function runLeasedJob(
         // Another wake already claimed or superseded this revision.
         return current.phase;
       }
+      // Another worker saw the permission end after this one had asked.
+      const { error_code: code } = current as PublicationJob & { error_code: string | null };
+      if (permissionWaits.has(code ?? "")) {
+        run.code = code;
+        return current.phase;
+      }
       insist(false, "job_not_reconcilable", 409);
     }
   }
-  const original = firstSongDriver(ports, opening);
+  const permission = watchPermission(ports, firstSongDriver(ports, opening));
+  const original = permission.driver;
   const timed = <T>(call: string, step: string, work: () => Promise<T>) =>
     run.times.measure(`${step}.${call}`, work);
   const baseDriver: PublicationDriver = {
@@ -669,7 +684,25 @@ async function runLeasedJob(
     });
     return Effect.runPromise(publicationStep(stepDb, id, driver, ports.clock));
   };
-  let phase = await takeStep(fencedRevision, trackedDriver);
+  const paused = async () => {
+    const job = leasedJob as PublicationJob | null;
+    if (!job || !permission.endedIn(job.phase)) return null;
+    if (!(await waitForPermission(ports, job, ports.clock?.now() ?? Date.now()))) return null;
+    run.code = PERMISSION_ENDED;
+    return job.phase;
+  };
+  let phase: string;
+  try {
+    phase = await takeStep(fencedRevision, trackedDriver);
+  } catch (error) {
+    const waits = await paused();
+    if (waits === null) throw error;
+    return waits;
+  }
+  if (phase === "uncertain") {
+    const waits = await paused();
+    if (waits !== null) return waits;
+  }
   const audioJob = leasedJob as PublicationJob | null;
   const lyrics = validatedLyrics as ValidatedPin | null;
   if (
@@ -840,13 +873,24 @@ export async function recoverCommunityJobs(
   db: D1Database,
   jobs: PublicationWakeQueue,
   now = Date.now(),
+  /** True while the owner's present permission is valid. */
+  permitted = false,
 ) {
   const rows = await db
     .prepare(
-      `SELECT job_id, revision FROM publication_jobs WHERE ((phase IN ('admission','pin_audio','pin_lyrics','registration','pin_manifest','publication','catalog_reserve','catalog_confirm') AND lease_until<=? AND due_at<=?) OR (phase='uncertain' AND due_at<=?)) AND NOT ${POSTED_JOB} ORDER BY updated_at LIMIT 10`,
+      `SELECT job_id, revision FROM publication_jobs WHERE ((phase IN ('admission','pin_audio','pin_lyrics','registration','pin_manifest','publication','catalog_reserve','catalog_confirm') AND lease_until<=? AND due_at<=?) OR (phase='uncertain' AND due_at<=?)) AND ${NOT_WAITING} AND NOT ${POSTED_JOB} ORDER BY updated_at LIMIT 10`,
     )
     .bind(now, now, now)
     .all<{ job_id: string; revision: number }>();
-  for (const row of rows.results)
+  // Songs that wait for the owner's permission take no place from the others,
+  // and are all looked at soon after a renewal.
+  const waiting = await db
+    .prepare(
+      `SELECT job_id, revision FROM publication_jobs WHERE error_code IN ('${PERMISSION_ENDED}','${PERMISSION_UPLOAD_OPEN}') AND phase NOT IN ('published','failed','held')
+        AND lease_until<=? AND ((? AND error_code='${PERMISSION_ENDED}') OR due_at<=?) ORDER BY updated_at LIMIT 50`,
+    )
+    .bind(now, permitted ? 1 : 0, now)
+    .all<{ job_id: string; revision: number }>();
+  for (const row of [...rows.results, ...waiting.results])
     await jobs.send({ jobId: row.job_id, revision: row.revision });
 }
