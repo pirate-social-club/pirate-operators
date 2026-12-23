@@ -33,7 +33,8 @@ export function createWeb2SigningWindow(config: {
 }): Web2Wallet & {
   /** Approval 3. The click reserves the window, then `prepare` returns the exact
    * request. It does not run when the window was blocked. */
-  signPublishing(guard: { prepare(): Promise<PublishingRequest>; checkCurrent(): void }): ReturnType<Web2Wallet["signTypedData"]>;
+  /** `open` tells whether the owner still has the window open. */
+  signPublishing(guard: { prepare(open: () => boolean): Promise<PublishingRequest>; checkCurrent(): void }): ReturnType<Web2Wallet["signTypedData"]>;
 } {
   const signingOrigin = mossSigningOrigin(config.signingOrigin);
   const openerOrigin = loopbackSigningOpener(window.location.origin);
@@ -54,7 +55,7 @@ export function createWeb2SigningWindow(config: {
       | { kind: "typed"; data: TypedDataDefinition; expectedController: Address; requestDigest: Hex }
       | { kind: "activation-batch"; data: Web2ActivationBatchData; expectedController: Address; requestDigest: Hex }
       | { kind: "connect-another"; before?: () => Promise<void> }
-      | { kind: "publishing"; prepare(): Promise<PublishingRequest>; checkCurrent(): void }
+      | { kind: "publishing"; prepare(open: () => boolean): Promise<PublishingRequest>; checkCurrent(): void }
       | null,
   ): Promise<MossWindowResponse> {
     const channel = ("0x" + Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("")) as Hex;
@@ -104,7 +105,7 @@ export function createWeb2SigningWindow(config: {
     const review = publishing
       ? {
           async beforeNavigation() {
-            const signed = structuredClone(await publishing.prepare());
+            const signed = structuredClone(await publishing.prepare(current));
             insist(
               mossSigningPurpose(signingWire(signed.data), signed.expectedController) === purpose,
               "web2_wallet_request_invalid",
