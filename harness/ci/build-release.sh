@@ -2,14 +2,18 @@
 # Build the release of one commit on a clean GitHub runner. No secrets, no signing.
 #   build-release.sh release COMMIT   the paired build, its image and the shipment
 #   build-release.sh tools COMMIT     the operator tools archive
+#   build-release.sh path COMMIT      only print where the release will be installed
 # Run from a full checkout. Needs an ordinary user with sudo, Node 24.18.1 first
 # on PATH, Docker with the classic image store, and for `tools` also forge.
 # The fixed folders /work and /artifacts must not exist: file paths of the source
 # can reach built files, so every build uses the same ones.
 set -euo pipefail
 umask 022
-[[ $# == 2 && $1 =~ ^(release|tools)$ && $2 =~ ^[0-9a-f]{40}$ ]] || { echo "usage: build-release.sh release|tools COMMIT" >&2; exit 64; }
+[[ $# == 2 && $1 =~ ^(release|tools|path)$ && $2 =~ ^[0-9a-f]{40}$ ]] || { echo "usage: build-release.sh release|tools|path COMMIT" >&2; exit 64; }
 mode=$1 commit=$2 short=${2:0:8}
+# `community-upgrade` accepts a release only here: at least two folders below /srv.
+installed=/srv/pirate/releases/$short
+if [[ $mode == path ]]; then echo "$installed"; exit; fi
 [[ $(id -u) != 0 && ! -e /work && ! -e /artifacts ]] || { echo "needs an ordinary user and no /work or /artifacts" >&2; exit 1; }
 say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 digest() { sha256sum "$1" | cut -d' ' -f1; }
@@ -88,7 +92,7 @@ say "$(wc -l </artifacts/clients-first.sha256) page files, the same in both buil
 echo '[]' >/tmp/inputs/actors.json
 jq -n '{rewards:true,ownerPublishing:true,v4:true,rewardClosure:true,media:true,dance:true,privateDance:true,
   liveSwarm:true,quicknet:true,livePaid:true,drawingSender:true}' >/tmp/inputs/migrations.json
-jq -n --arg head "$commit" --arg tree "$tree" --arg short "$short" --arg base "$base" --arg schema "$schema" \
+jq -n --arg head "$commit" --arg tree "$tree" --arg short "$short" --arg base "$base" --arg installed "$installed" --arg schema "$schema" \
   --arg pid "$(readlink /proc/self/ns/pid)" --arg workerd "$(jq -er .nativeWorkerd.sha256 deploy/linux/backend-pins.json)" '{
   schema: "pirate.linux-web2-release-build/1",
   build: {sourceRoot: "/work", head: $head, tree: $tree, installationId: ("stage-" + $short), hostPidNamespace: $pid,
@@ -99,7 +103,7 @@ jq -n --arg head "$commit" --arg tree "$tree" --arg short "$short" --arg base "$
     listenerBundle: "/tmp/listener-bundle"},
   pairedOutputs: {primaryOutputDirectory: "/artifacts/first", pairedOutputDirectory: "/artifacts/second",
     primaryOperationId: ("release-" + $short + "-a"), pairedOperationId: ("release-" + $short + "-b")},
-  oci: {imageBase: $base, uid: 1000, gid: 1000, installedReleasePath: ("/opt/pirate/releases/" + $short),
+  oci: {imageBase: $base, uid: 1000, gid: 1000, installedReleasePath: $installed,
     planDirectory: "/var/lib/pirate-community/plans", mode: "build-and-smoke", imageTag: ("pirate-release:" + $short)},
   outputs: {outputDirectory: "/artifacts/result"}}' >/tmp/inputs/config.json
 say "building the release twice, then its image"
