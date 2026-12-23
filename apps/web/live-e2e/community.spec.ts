@@ -623,7 +623,8 @@ test("saved binary and release intent survive an interrupted upload and reload; 
 test("a song lost to changed settings is started again after a reload and published with the same three files", async ({
   page,
 }) => {
-  const state = await serve(page, true, false, true, "strict-origin", { loseMasterAck: false });
+  // A live host comes back to New post after a reload, so this one is not live.
+  const state = await serve(page, true, false, true, "strict-origin", { loseMasterAck: false, liveHost: false });
   await page.goto(origin + "/#/publish");
   const composer = page.getByRole("main", { name: "Create a post", exact: true });
   const post = composer.getByRole("button", { name: "Post", exact: true });
@@ -674,7 +675,7 @@ test("a saved song whose upload has expired keeps everything, and one press of P
   page,
 }) => {
   // The first Post stores the audio and loses the answer, so an upload is left unfinished.
-  const state = await serve(page, true, false, true, "strict-origin");
+  const state = await serve(page, true, false, true, "strict-origin", { liveHost: false });
   await page.goto(origin + "/#/publish");
   const composer = page.getByRole("main", { name: "Create a post", exact: true });
   const post = composer.getByRole("button", { name: "Post", exact: true });
