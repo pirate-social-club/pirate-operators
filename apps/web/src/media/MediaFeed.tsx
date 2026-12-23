@@ -367,7 +367,9 @@ export function MediaFeed(props: {
     retried = false,
     generation = 0,
     /** The linked video still has to be read. */
-    unlinked = true;
+    unlinked = true,
+    /** It was here, so its viewer is not told that it never was. */
+    linkSeen = false;
   let root: HTMLElement | undefined;
   let mounted = false;
   /** Set while what is on show has not been read again since it was kept. */
@@ -430,6 +432,7 @@ export function MediaFeed(props: {
       linked = (await link)?.[0];
       if (gone || readGen !== generation) return;
       if (link) unlinked = false;
+      if (linked) linkSeen = true;
     } catch {
       if (gone || readGen !== generation) return;
       end = "failed";
@@ -460,7 +463,7 @@ export function MediaFeed(props: {
    * and the others are there. Any other failure is thrown. */
   async function readLinked(id: string) {
     const missing = () => {
-      if (!gone && id === props.linked) toast.info("This video isn’t here.");
+      if (!gone && !linkSeen && id === props.linked) toast.info("This video isn’t here.");
       return [];
     };
     try {
@@ -545,6 +548,7 @@ export function MediaFeed(props: {
     setPicture(undefined);
     generation++;
     cursor = undefined;
+    unlinked = true;
     busy = false;
     setStale(false);
     setItems([]);
@@ -568,7 +572,7 @@ export function MediaFeed(props: {
     (next, prev) => {
       if (!mounted) return void (mounted = true);
       if (next === prev) return;
-      unlinked = true;
+      linkSeen = false;
       setActive(undefined);
       reload();
     },
@@ -591,7 +595,9 @@ export function MediaFeed(props: {
   const index = (id: string | undefined) =>
     items().findIndex((item) => item.id === id);
   const linkedShown = () => (index(props.linked) >= 0 ? props.linked : undefined);
-  const startAt = () => linkedShown() ?? props.startAt;
+  /** The linked video stands in for one that is not among the first. */
+  const startAt = () =>
+    props.linked && index(props.startAt) < 0 ? linkedShown() : props.startAt;
   /** Which video the broadcast comes after; none puts it first. It is chosen
    * once, so nobody further down is moved off the video they are watching. */
   const livePlace = createMemo<{ id: string; after?: string } | undefined>(
