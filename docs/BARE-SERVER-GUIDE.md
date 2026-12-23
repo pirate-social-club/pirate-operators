@@ -424,7 +424,7 @@ Never use one Filebase bucket for a test server and a live name. The key of a bu
 
 #### Add a name later
 
-Both names are part of the policy that the host signs. Until setup shows the review, the owner can change them on [the names page](#choose-the-names). After that, a name can only be added together with a new release, and no command does that yet. Setup then refuses with `names_fixed_after_prepare`, or with `inputs_changed_after_prepare` for a change in `choices.json`. Ask the release builder before you promise a name to anyone.
+Both names are part of the policy that the host signs. Until setup shows the review, the owner can change them on [the names page](#choose-the-names). After that, a name can only be added together with a new release, by `community-upgrade` with `--names`. See [add a name](self-hosting/upgrade.md#add-a-name). The release that is already installed cannot add one. Setup then refuses with `names_fixed_after_prepare`, or with `inputs_changed_after_prepare` for a change in `choices.json`. Ask the release builder when the next release comes before you promise a name to anyone.
 
 ### Open the low ports for a Handshake name
 
