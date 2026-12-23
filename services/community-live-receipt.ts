@@ -273,6 +273,16 @@ export function validate(
   return { state: previous === null ? "claimable" : "resume", claim } as const;
 }
 
+/** The payer used this order's batch id for something else. The reading itself
+ * worked, so this is not an outage, and the order can never be paid. */
+export class OtherPurchase extends Error {
+  readonly evidence: string;
+  constructor(reason: string, evidence: unknown[]) {
+    super(reason);
+    this.evidence = JSON.stringify(evidence);
+  }
+}
+
 // The contract keys a batch by payer and nonce, so one read answers whether this
 // order was ever paid. It records the block that created the batch. A top-up
 // keeps that block, and only the owner could change it, by raising the depth.
@@ -286,8 +296,9 @@ export function storedBatch(q: Order, value: unknown) {
   if (BigInt(value as string) === 0n) return null;
   const [owner, depth, bucketDepth, immutable, balance, created] = decodeAbiParameters(
     parseAbiParameters("address,uint8,uint8,bool,uint256,uint256"), value as `0x${string}`);
-  check(owner.toLowerCase() === q.owner && depth === q.depth && bucketDepth === q.bucketDepth && immutable, "batch");
   height(Number(created));
+  if (owner.toLowerCase() !== q.owner || depth !== q.depth || bucketDepth !== q.bucketDepth || !immutable)
+    throw new OtherPurchase("batch", [owner, depth, bucketDepth, immutable, Number(created)]);
   return { balance, created: Number(created) };
 }
 
