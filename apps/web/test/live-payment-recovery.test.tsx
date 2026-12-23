@@ -222,6 +222,35 @@ test("reload with a stored purchase hash checks a mined receipt without offering
   expect(wallet.sends).toEqual([]);
 });
 
+test("a phone that hides the page behind its wallet does not end the looking", async () => {
+  localStorage.setItem(await storageSlot(order, payer), "buy:" + purchaseHash);
+  const wallet = stubWallet(() => null);
+  const provider = (window as unknown as { ethereum: { request(call: { method: string }): Promise<unknown> } }).ethereum;
+  const answer = provider.request.bind(provider);
+  // The wallet app is open and has not answered.
+  provider.request = call => call.method === "eth_requestAccounts" ? new Promise(() => {}) : answer(call);
+  const script: Record<string, Reply[]> = { [confirmPath]: ["lost"] };
+  location.hash = paymentRoute;
+  const ui = mountView(
+    () => <LivePaymentPage route={paymentRoute} community={community} session={session} signIn={() => {}} leave={() => {}} />,
+    script,
+  );
+  await ui.click("Review wallet order");
+  await ui.click("Connect wallet");
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  try {
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advance(60_000);
+  } finally {
+    Reflect.deleteProperty(document, "visibilityState");
+  }
+  script[confirmPath] = [[200, { handle, chainId: 100, phase: "preparing", tx: purchaseHash }]];
+  document.dispatchEvent(new Event("visibilitychange"));
+  await appears(() => ui.statuses().includes("Preparing storage. Payment confirmed."), "the service's answer");
+  expect(wallet.sends).toEqual([]);
+  expectNoSpendButtons(ui.button);
+});
+
 test("reload with a stored purchase hash shows a reverted receipt and never offers Approve or Buy", async () => {
   const slot = await storageSlot(order, payer);
   localStorage.setItem(slot, "buy:" + purchaseHash);

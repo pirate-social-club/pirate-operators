@@ -189,7 +189,9 @@ function WalletSteps(props: Pick<PayerProps, "open" | "canPay" | "canCheck" | "s
       }
       show(await wallet[action](), action);
     } catch { setNotice(problems.unavailable); }
-    finally { if (!lifetime.signal.aborted) setBusy(false); }
+    // Also after a stop, such as a phone hiding the page behind its wallet: the
+    // page asks the service again only once no wallet step is running.
+    finally { setBusy(false); }
   }
 
   function show(result: WalletResult, action: "connect" | "check" | "approve" | "buy") {
