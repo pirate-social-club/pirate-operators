@@ -60,7 +60,7 @@ The reviewer checks each file against its source, and then gives the plan's SHA-
 
 Everything else follows from these files. The program takes the owner, publisher, origin and configuration from the reviewed request, and the release from its manifest. It works out the nine resources, the Worker bindings, the secret locations, the machine approvals and the receiver, and compares them with what each command wrote. A site with songs only has no `learning` section in `SERVICES`, and its package then names no Learning contract.
 
-Generated records go to `$ORIGIN_JOURNAL/publishing-break`. Before the deployment the program captures the catalog and all Cloudflare writers again. Missing read rights, an incomplete list, a resource name that already exists or evidence older than 15 minutes stop it. The deployment plan is valid for two hours.
+Generated records go to `$ORIGIN_JOURNAL/publishing-break`. The program captures the catalog and all Cloudflare writers again while it exports and signs. If a capture is refused then, or is older than five minutes when it is needed, it is made again just before the deployment. Missing read rights, an incomplete list, a resource name that already exists or evidence older than 15 minutes stop it. The deployment plan is valid for two hours.
 
 ## Administrator statement
 

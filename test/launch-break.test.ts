@@ -31,7 +31,9 @@ import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
 // get no answer at first; and the program may stop at any point.
 // Preparing and sealing is one command. It may stop before the preparation is
 // recorded or before the seal is saved, where it must be repeated, or after it,
-// where it must never be. The next start may come a day later, when the approvals
+// where it must never be. The empty catalog and the Workers are read while the
+// program signs: that must not hold up the signing, a refused read must be made
+// again, and one that has become old must not be used. The next start may come a day later, when the approvals
 // have ended. The killed command may have left the signing key in memory.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
@@ -43,6 +45,7 @@ const forbidden: Record<string, string> = {
   "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign",
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
+  "evidence-beside", "evidence-refused", "evidence-old",
   "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
@@ -60,7 +63,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const id = "0x" + "1".repeat(64), site = "pirate-example", prefix = site + "-publish";
   const now = Date.now(), inputs = setupInputs(prefix, now, { songs: scenario === "tracks" ? 1 : 0 }), trust = inputs.serviceTrust;
   const delayed = scenario.endsWith("next-day"), tomorrow = scenario.endsWith("-tomorrow");
-  if (delayed || tomorrow) t.mock.timers.enable({ apis: ["Date"], now });
+  if (delayed || tomorrow || scenario === "evidence-old") t.mock.timers.enable({ apis: ["Date"], now });
   const config = { app: { origin: "https://community.example" }, controller: "0x" + "3".repeat(40), publisher: "0x" + "4".repeat(40), policies: { admission: "owner" } };
   const input = { plan: { config, uri: "ipfs://fixture" }, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
@@ -137,6 +140,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let restore: (() => Promise<string>) | undefined;
   let deployed!: () => void;
   const deployment = new Promise<void>(resolve => { deployed = resolve; });
+  let signed!: () => void, captures = 0;
+  const signatures = new Promise<void>(resolve => { signed = resolve; });
   const notices: string[] = [];
   let armed = scenario === "setup-open", late = ["setup-late", "setup-offline", "setup-cut"].includes(scenario), asked = 0;
   // The registration of the fixture service, and what the server knows of it.
@@ -352,6 +357,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         const record = { body: await read(get(operation === "registration" ? "input" : "body")) };
         if (scenario === "signature") record.body.admissionReference = "changed";
         await output(operation, get("output"), record);
+        if (operation === "recognition") {
+          signed();
+          if (scenario === "evidence-old") t.mock.timers.setTime(now + 16 * 60_000);
+        }
         return { ok: true, command: operation, digest: hashJson(record), keyRemoved: true, commandProcesses: "stopped" };
       }
       if (name === "managed-registration-cli") return { ok: true, command: "verify", communityId: id,
@@ -374,6 +383,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       }
       if (name === "launch-evidence-capture") {
         if (action === "names") return { ok: true, names: { workers: scenario === "occupied" ? [prefix] : [], queues: [], databases: [], buckets: [] } };
+        if (action === "inventory" && ++captures === 1) {
+          if (scenario === "evidence-beside") await signatures;
+          if (scenario === "evidence-refused") throw Error("refused");
+        }
         await save(get("output"), { reads: [{ capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0) }], writer: prefix + "-recognition", otherCatalogs: [] });
         return { ok: true, phase: "before_deploy" };
       }
@@ -518,6 +531,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   await run();
   assert.deepEqual(events, before);
   assert.equal(exports, scenario === "close-slow" ? 1 : 2);
+  if (scenario === "normal" || scenario.startsWith("evidence-")) assert.equal(captures, /refused|old/.test(scenario) ? 2 : 1);
   assert.equal(pastes, scenario === "paste-next-day" ? 2 : scenario === "paste-tomorrow" ? 3 : 0);
   // A finished seal asks for no new approval. An unfinished one gets both.
   for (const part of ["INIT", "SEAL"]) assert.equal(versions.get("MANAGED_ACCESS_APPROVAL_" + part) ?? 1,
