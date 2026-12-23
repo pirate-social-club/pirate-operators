@@ -196,7 +196,6 @@ describe("one Post", () => {
     await first.tap("Post");
     await until(() => first.alert(), "the refusal");
     const second = open();
-    await until(() => second.title() === "Both tabs", "the saved form");
     const before = server.publishes();
     await until(() => second.button("Try again") && !second.button("Try again")!.disabled, "the second tab");
     first.press("Try again");
@@ -215,23 +214,30 @@ describe("one Post", () => {
     await first.tap("Post");
     await until(() => first.alert(), "the refusal");
     const second = open();
-    await until(() => second.title() === "Finished elsewhere", "the saved form");
     await until(() => second.button("Try again") && !second.button("Try again")!.disabled, "the second tab");
     server.state.phase = "failed";
     server.state.errorCode = "publication_configuration_outdated";
     await first.tap("Try again");
     await until(() => first.posted(), "the posted song");
     await first.tap("Edit song");
-    // The other tab's copy is gone; this form keeps its words and can post anew.
+    // This form keeps its words and can post anew. The other tab still shows the song as sent.
     await until(() => first.title() === "Finished elsewhere", "the form again");
     const before = server.publishes(), writes = server.writes();
     second.press("Try again");
-    await until(() => second.alert().includes("finished in another tab"), "the refusal");
+    await until(() => second.alert() === "This song was changed in another tab.", "the refusal");
     expect(server.publishes()).toBe(before);
     expect(server.writes()).toBe(writes);
     expect(server.uploads).toHaveLength(1);
-    expect(second.title()).toBe("");
-    expect(second.button("Post")!.disabled).toBe(true);
+    // Both now hold the song open. Posting it from both is still one new song.
+    expect(second.title()).toBe("Finished elsewhere");
+    server.state.phase = "admission";
+    server.state.errorCode = null;
+    await second.tap("Post");
+    await until(() => second.posted(), "the song posted anew");
+    await first.tap("Post");
+    await until(() => first.posted(), "the same song in the other tab");
+    expect(server.publishes()).toBe(before + 1);
+    expect(server.uploads).toHaveLength(2);
   });
 
   test("publishes nothing after signing out part way, and posts the saved song after signing in", async () => {
@@ -737,8 +743,11 @@ describe("what the form says and offers", () => {
       server.state.phase = "published";
       server.state.errorCode = null;
       server.state.inFeed = true;
-      window.dispatchEvent(new Event("online"));
-      await until(link, "the link");
+      // The read that is lost may still be out, and coming online then asks nothing.
+      await until(() => {
+        if (!link()) window.dispatchEvent(new Event("online"));
+        return link();
+      }, "the link");
       expect(page.text()).toContain("Posted");
       expect(page.text()).not.toContain("It doesn’t show here yet.");
       expect(server.publishes()).toBe(1);

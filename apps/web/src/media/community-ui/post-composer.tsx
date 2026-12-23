@@ -13,7 +13,6 @@ import {
   IconButton,
   IconWarningCircle,
   IconX,
-  Spinner,
   Type,
 } from "../../design-system.ts";
 import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
@@ -179,76 +178,53 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   };
 
   const content = () => (
-    <Show
-      when={uploading()}
-      fallback={
-        <SongStep
-          controller={controller}
-          runtime={props.songFlowRuntime}
-          release={props.release}
-          onCoverPreparing={setCoverPreparing}
-          onSongReading={setSongReading}
-        />
-      }
-    >
-      <div
-        aria-busy="true"
-        aria-live="polite"
-        class="flex min-h-80 flex-1 flex-col items-center justify-center gap-4 px-6 py-12 text-center"
-        data-composer-uploading
-        role="status"
-      >
-        <Spinner class="size-14 text-primary" decorative size="lg" />
-        <div class="flex flex-col items-center gap-1">
-          <Type as="h2" variant="h3" class="text-center">
-            {publishing() ? SONG_PUBLISHING_TEXT : "Uploading your song"}
-          </Type>
-          <Type
-            as="p"
-            variant="body"
-            class="text-center text-muted-foreground"
-            data-upload-files={progress() ? `${progress()!.done}/${progress()!.total}` : undefined}
-          >
-            <Show when={!publishing()} fallback="You can leave this page.">
-              <Show when={progress()}>
-                {(files) => <>{files().done} of {files().total} files. </>}
-              </Show>
-              Keep this page open.
-            </Show>
-          </Type>
-        </div>
-      </div>
-    </Show>
+    <SongStep
+      controller={controller}
+      runtime={props.songFlowRuntime}
+      release={props.release}
+      onCoverPreparing={setCoverPreparing}
+      onSongReading={setSongReading}
+    />
   );
-
-  const action = (): JSX.Element => (
-    <Show
-      when={!uploading()}
-      fallback={
+  /** From Post until the server has the song. */
+  const sending = () => (
+    <SongStateFrame
+      closeLabel="Close composer"
+      onClose={() => props.onClose?.()}
+      action={
         <Show when={flow()?.onStopUpload}>
-          <Button
-            class={phone() ? "h-12 w-full" : "min-w-40"}
-            onClick={() => flow()?.onStopUpload?.()}
-            size="lg"
-            variant="outline"
-          >
+          <Button class="w-full" onClick={() => flow()?.onStopUpload?.()} size="lg" variant="outline">
             Stop
           </Button>
         </Show>
       }
     >
-      <SongActions
-        phone={phone()}
-        onEdit={props.saved?.kind === "unposted" ? props.saved.startAgain : undefined}
-        issue={props.release.issue()}
-        error={props.submit?.error ?? undefined}
-        label={props.submit?.label ?? "Post"}
-        loading={props.submit?.loading === true}
-        missing={missing()}
-        disabled={missing().length > 0 || coverPreparing() || songReading() || !props.release.authorized() || props.submit?.disabled === true}
-        onPost={() => props.submit?.onSubmit?.()}
-      />
-    </Show>
+      <div data-composer-uploading>
+        <SongState
+          mark="waiting"
+          title={publishing() ? SONG_PUBLISHING_TEXT : "Uploading your song"}
+          detail={
+            publishing()
+              ? "You can leave this page."
+              : `${progress() ? `${progress()!.done} of ${progress()!.total} files. ` : ""}Keep this page open.`
+          }
+        />
+      </div>
+    </SongStateFrame>
+  );
+
+  const action = (): JSX.Element => (
+    <SongActions
+      phone={phone()}
+      onEdit={props.saved?.kind === "unposted" ? props.saved.startAgain : undefined}
+      issue={props.release.issue()}
+      error={props.submit?.error ?? undefined}
+      label={props.submit?.label ?? "Post"}
+      loading={props.submit?.loading === true}
+      missing={missing()}
+      disabled={missing().length > 0 || coverPreparing() || songReading() || !props.release.authorized() || props.submit?.disabled === true}
+      onPost={() => props.submit?.onSubmit?.()}
+    />
   );
 
   const form = () => (
@@ -287,7 +263,7 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     </Show>
   );
   return (
-    <Show when={!uploading() && settled()} fallback={form()}>
+    <Show when={!uploading() && settled()} fallback={<Show when={uploading()} fallback={form()}>{sending()}</Show>}>
       {(state) => (
         <SongStateFrame closeLabel="Close composer" onClose={() => props.onClose?.()} action={state().action}>
           <SongState mark={state().mark} title={state().title} detail={state().detail} />

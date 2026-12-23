@@ -783,11 +783,14 @@ export class CommunitySongController {
     }
   }
   /** Run one step that writes. `held` is whether the caller was looking at a
-   * saved copy: if it has gone since, nothing new is started from that form. */
+   * saved copy: if it has gone since, or another tab has given it up to edit
+   * the song, nothing new is started by that press. */
   private write<T>(work: () => Promise<T>) {
-    const held = this.record !== null;
+    const held = this.record;
     return this.exclusive(async () => {
       if (held && !this.record) throw new SavedCopyGone();
+      if (held && !held.editing && this.record?.editing)
+        throw new SongFormError("This song was changed in another tab.");
       if (this.record) this.reportUploadProgress(this.record);
       else this.progress({ completedFiles: 0, totalFiles: 3 });
       try {
