@@ -179,8 +179,8 @@ async function everyBucket(source: Replies, url: string) {
   }
 }
 
-/** A queue consumer cannot exist without its queue. Return names only,
- * to the caller's private pipe. Never infer absence from a refused read. */
+/** A queue consumer cannot exist without its queue. Return names, and when each
+ * Worker was deployed, to the caller's private pipe. Never infer absence from a refused read. */
 export async function captureNames(account: string, ports = live) {
   insist(/^[0-9a-f]{32}$/.test(account), "launch_arguments_invalid");
   const base = cloudflareAccounts + account;
@@ -194,12 +194,12 @@ export async function captureNames(account: string, ports = live) {
   };
   const [workers, queues, databases, buckets] = await Promise.all([everyPage(source, base + "/workers/workers"),
     everyPage(source, base + "/queues"), everyPage(source, base + "/d1/database"), everyBucket(source, base + "/r2/buckets")]);
-  return { workers: names(workers), queues: names(queues, "queue_name"), databases: names(databases), buckets: names(buckets) };
+  return { deployed: workers.map((row) => fields(row, ["name", "deployed_on"])), names: { workers: names(workers), queues: names(queues, "queue_name"), databases: names(databases), buckets: names(buckets) } };
 }
 
 if (import.meta.main) await report(async () => {
   const [command, ...rest] = process.argv.slice(2);
-  if (command === "names") return { ok: true, names: await captureNames(options(rest, ["account"]).account) };
+  if (command === "names") return { ok: true, ...await captureNames(options(rest, ["account"]).account) };
   if (command === "databases") return { ok: true, ...await captureDatabases(options(rest, ["config", "publishing", "recognition"])) };
   if (command === "catalog") return { ok: true, ...await captureCatalog(options(rest, ["binding", "output"])) };
   insist(command === "inventory", "launch_arguments_invalid");
