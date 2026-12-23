@@ -1,5 +1,6 @@
+import type { DanceJourneyEntry } from "./journey-store.ts";
 import { validateDanceMedia } from "./dance-upload-controller.ts";
-import type { DanceCapture } from "../capture.ts";
+import type { AnyDanceReview, DanceCapture } from "../capture.ts";
 // Adapted from c7 dance-preparation-controller: original prepare/start/reconcile
 // and closeTerminal ownership, with V5's combined reservation/consent boundary.
 
@@ -11,6 +12,8 @@ import {
 import {
   assertCapture,
   assertCurrent,
+  captureTarget,
+  type DanceScope,
   type DanceSourcePorts,
   danceTargetKey,
 } from "./ports.ts";
@@ -59,12 +62,27 @@ export type DancePreparationView =
       readonly kind: "upload_recovery" | "terminal" | "expired";
       readonly session: DanceSession;
       readonly context: null;
+      /** There was a recording and nobody will review it. */
+      readonly unsent?: true;
     };
+
+/** No verdict can come any more: it is final, or the time for one is past, and
+ * then the server refuses it. */
+const reviewOver = (review: AnyDanceReview) =>
+  review.state === "expired" ||
+  (review.canonical?.canonical === true && review.canonical.finality === "safe");
 
 export function createDancePreparationController(
   options: DanceSourcePorts & {
     /** Presentation eligibility; existing original recovery never depends on it. */
     readonly assertFreshPosting?: () => void;
+    /** Takes hold of a camera left on another song. Null while it is open
+     * somewhere, or when a recording was saved there. */
+    readonly claimLeft?: (
+      scope: DanceScope,
+      captureId: string,
+      signal: AbortSignal,
+    ) => Promise<{ release(): Promise<void> } | null>;
   },
 ) {
   let generation = 0;
@@ -116,6 +134,53 @@ export function createDancePreparationController(
       throw Error("dance_account_changed");
     return value;
   }
+  /** The server refused this upload, or never answered, before any of it was
+   * sent, and the take's time is over. It cannot be sent any more. */
+  const neverSent = (entry: DanceJourneyEntry) =>
+    entry.upload?.mediaId === null &&
+    entry.upload.put === "not_started" &&
+    entry.submission === "none" &&
+    !!entry.capture &&
+    now() >= entry.capture.expiresAtMs;
+  /** A camera on another song that nobody holds any more, because its page was
+   * left or its time is over, and that recorded nothing. Put it away so it does
+   * not hold this song. */
+  async function putAwayUnused(guard: () => void, signal: AbortSignal) {
+    const left = await requireCommandPorts(options).acceptedCapture();
+    guard();
+    if (!left?.receiptJson || acceptedCaptureMatches(left, options)) return;
+    const old = JSON.parse(left.receiptJson) as DanceCapture;
+    const scope = { ...options.scope, ...captureTarget(old) };
+    const over = now() >= old.expiresAtMs;
+    const claim = over ? null : await options.claimLeft?.(scope, old.captureId, signal);
+    guard();
+    if (!over && !claim) return;
+    try {
+      const entry = await options.journal.read(scope, guard);
+      guard();
+      if (
+        entry.capture?.captureId !== old.captureId ||
+        entry.captureUnknown ||
+        (entry.upload && !neverSent(entry)) ||
+        entry.submission !== "none"
+      )
+        return;
+      // Both steps check all of this again under that song's own lock.
+      const left = createDancePreparationController({
+        ...options,
+        scope,
+        currentScope: () => {
+          guard();
+          return scope;
+        },
+      });
+      if (!over) await left.cancelBeforeTake(signal);
+      await left.closeTerminal(signal);
+      guard();
+    } finally {
+      await claim?.release();
+    }
+  }
   return {
     async prepare(
       expectedTerms: string,
@@ -138,10 +203,18 @@ export function createDancePreparationController(
             kind: entry.terminal === "expired" ? "expired" : "terminal",
             session: danceSession(entry.capture, options.media.maximumBytes),
             context: null,
+            ...(entry.upload ? { unsent: true as const } : {}),
           };
         }
         if (entry.submission !== "none" || entry.upload) {
           if (!entry.capture) throw Error("dance_original_command_missing");
+          if (neverSent(entry))
+            return {
+              kind: "expired",
+              session: danceSession(entry.capture, options.media.maximumBytes),
+              context: null,
+              unsent: true,
+            };
           if (entry.submission === "accepted" && options.client.observe) {
             const review = await options.client.observe(
               entry.capture.captureId,
@@ -149,10 +222,7 @@ export function createDancePreparationController(
             );
             guard();
             assertDanceReview(review, options.scope, entry.capture);
-            if (
-              review.canonical?.canonical &&
-              review.canonical.finality === "safe"
-            )
+            if (reviewOver(review))
               return {
                 kind: "terminal",
                 session: danceSession(
@@ -214,6 +284,8 @@ export function createDancePreparationController(
         p = options.consent;
       if (p.admission !== "admitted" || acceptedTermsHash !== p.termsHash)
         throw Error("dance_terms_admission_held");
+      // Before this song's lock, so that two songs never wait for each other.
+      await putAwayUnused(guard, signal);
       return options.journal.exclusive(options.scope, guard, async (handle) => {
         let entry = handle.read();
         const original = await retained(guard);
@@ -487,12 +559,13 @@ export function createDancePreparationController(
           );
           guard();
           assertDanceReview(review, options.scope, entry.capture);
-          if (
-            !review.canonical?.canonical ||
-            review.canonical.finality !== "safe"
-          )
+          if (!reviewOver(review))
             throw Error("dance_preparation_resolution_unproven");
-        } else if (entry.upload && entry.terminal !== "expired") {
+        } else if (
+          entry.upload &&
+          entry.terminal !== "expired" &&
+          !neverSent(entry)
+        ) {
           if (!entry.capture || !entry.upload.mediaId)
             throw Error("dance_preparation_resolution_unproven");
           const status = await options.media.status(
@@ -545,9 +618,10 @@ export function createDancePreparationController(
         guard();
       });
     },
-    async cancelBeforeTake(signal: AbortSignal) {
+    /** Whether there was a reservation to cancel. */
+    async cancelBeforeTake(signal: AbortSignal): Promise<boolean> {
       const guard = begin(signal);
-      await options.journal.exclusive(options.scope, guard, async (handle) => {
+      return options.journal.exclusive(options.scope, guard, async (handle) => {
         const entry = handle.read(),
           original = await retained(guard);
         if (
@@ -557,8 +631,10 @@ export function createDancePreparationController(
           (original && !original.receiptJson)
         )
           throw Error("dance_response_unknown");
-        if (entry.capture) await handle.save({ terminal: "canceled" });
+        if (!entry.capture) return false;
+        await handle.save({ terminal: "canceled" });
         guard();
+        return true;
       });
     },
   };

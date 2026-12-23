@@ -24,7 +24,8 @@ import type {
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
-import { endUnfinished, LiveEnding, lossEnding, uploadStopped, type LiveEndingText } from "./live-broadcast-ending.tsx";
+import { deviceStopped, endUnfinished, LiveEnding, lossEnding, uploadStopped, type LiveEndingText } from "./live-broadcast-ending.tsx";
+import { holdLive } from "../live/live-hold.ts";
 import { LiveUploadRejected } from "./live-client.ts";
 import { acquireScreenWakeLock } from "../wake-lock.ts";
 
@@ -58,7 +59,30 @@ const sameHost = (a: ActiveLiveHost | null, b: ActiveLiveHost | null) =>
 const CAMERA_OFF: Stall = {
   title: "Camera is off", line: "Allow camera and microphone, then try again.", retry: "camera",
 };
+/** Why the browser gave no picture. Only a refusal is about permission. */
+function cameraStall(failure?: unknown): Stall {
+  const name = (failure as { name?: unknown } | undefined)?.name;
+  if (errorCode(failure) === "live_no_microphone")
+    return { title: "No microphone found", line: "Connect a microphone, then try again.", retry: "camera" };
+  if (name === "NotFoundError" || name === "OverconstrainedError")
+    return { title: "No camera found", line: "Connect a camera, then try again.", retry: "camera" };
+  if (name === "NotReadableError")
+    return { title: "Your camera is in use by another app", line: "Close it there, then try again.", retry: "camera" };
+  return CAMERA_OFF;
+}
 const errorCode = (failure: unknown) => failure instanceof Error ? failure.message : undefined;
+/** A camera that was lost is known to the server only after 10 seconds of silence. */
+const UNSURE_MS = 12_000;
+/** `answered`: the server had already given the live back to this page. */
+function resumeRefused(failure: unknown, answered: boolean): LiveEndingText {
+  const code = errorCode(failure), title = "Couldn’t resume";
+  if (code === "live_capture_changed") return { title, line: "Check your other page." };
+  if (code === "live_capture_expired" || code === "live_broadcast_ended") return { title, line: "The live has ended." };
+  if (!answered && (failure instanceof TypeError || code === "live_service_unavailable" ||
+      (failure instanceof DOMException && failure.name === "TimeoutError")))
+    return { title, line: "Check your connection, then try again." };
+  return { title, line: "Try again in a moment." };
+}
 
 function lossOfControl(failure: unknown) {
   return failure instanceof Error &&
@@ -198,6 +222,18 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   let video: HTMLVideoElement | undefined;
   let disposed = false;
   const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(props.resumeHost ?? null);
+  /** Another page has the live. Until this is sure, it may be one that was
+   * just closed or reloaded, and Resume opens in a moment. */
+  const [elsewhere, setElsewhere] = createSignal(false);
+  let elsewhereTimer: ReturnType<typeof setTimeout> | undefined;
+  const settleHost = (current: ActiveLiveHost | null, before: ActiveLiveHost | null) => {
+    if (!current || current.interrupted) {
+      clearTimeout(elsewhereTimer);
+      elsewhereTimer = undefined;
+      setElsewhere(false);
+    } else if (before?.id === current.id && before.revision !== current.revision) setElsewhere(true);
+    else elsewhereTimer ??= setTimeout(() => setElsewhere(true), UNSURE_MS);
+  };
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshVersion = 0;
   const stopRefreshing = () => {
@@ -221,6 +257,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       return;
     }
     if (current !== undefined) {
+      settleHost(current, previous());
       setPrevious(current);
       // A start that failed beside another live says nothing about this one.
       setStall(stopped => stopped?.retry === "start" && !sameHost(stopped.host, current) ? null : stopped);
@@ -260,8 +297,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const timer = heartbeat ? setInterval(() => void pulse(), 3_000) : undefined;
     const reportFailure = () => {
       if (stopped || disposed || phase() === "ending") return;
+      const device = [...watchedTracks].find(track => track.readyState === "ended")?.kind;
+      const ending = device ? deviceStopped(device === "audio" ? "microphone" : "camera") : uploadStopped;
       stop();
-      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending: uploadStopped } : state);
+      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending } : state);
       setError("");
       cameraOff();
       void heartbeat?.(id, true).catch(failure => {
@@ -325,8 +364,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       setFacingMode("user");
       setStream(opened);
-    } catch {
-      if (!disposed) setStall(CAMERA_OFF);
+    } catch (failure) {
+      if (!disposed) setStall(cameraStall(failure));
     }
   };
   void openPreview();
@@ -353,8 +392,19 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       };
     },
   );
+  // Leaving would cut the live, so every way out asks "End live?" as the close
+  // mark does. While it ends there is nothing to ask, and the page stays.
+  createEffect(
+    () => broadcast()?.state === "live" && phase() !== "blocked",
+    (live) => live ? holdLive(() => {
+      if (busy()) return;
+      closeTrigger = undefined;
+      setConfirmEnd(true);
+    }) : undefined,
+  );
   onCleanup(() => {
     disposed = true;
+    clearTimeout(elsewhereTimer);
     stopRefreshing();
     stopPulses?.();
     void capture()?.cancel().catch(() => undefined);
@@ -384,6 +434,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       .filter((track) => track.readyState !== "ended");
     const keepAudio = existingAudioTracks.length > 0;
     const next = previousFacing === "user" ? "environment" : "user";
+    let refusal: unknown;
     const flipStillValid = () =>
       !disposed &&
       !busy() &&
@@ -403,7 +454,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       let opened: MediaStream | null;
       try {
         opened = await ports.openPreview({ facingMode: targetFacing, audio: !keepAudio });
-      } catch {
+      } catch (failure) {
+        refusal = failure;
         return flipStillValid() ? null : "aborted";
       }
       if (!opened) return flipStillValid() ? null : "aborted";
@@ -496,7 +548,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         // Nothing holds the kept microphone once the stream is cleared.
         stopTracks(existingAudioTracks);
         setStream(null);
-        setStall(CAMERA_OFF);
+        setStall(cameraStall(refusal));
       }
     } finally {
       for (const track of previousVideoTracks) switchingVideoTracks.delete(track);
@@ -517,6 +569,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     stopRefreshing();
     setHost({ phase: "starting" });
     setError("");
+    let resumed = false;
     try {
       try {
         if (ports.checkCapture) await ports.checkCapture(currentStream);
@@ -547,6 +600,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       let started: LiveBroadcastView;
       if (prior && ports.resume) {
         started = await ports.resume(prior);
+        resumed = true;
       } else {
         const current = setup() ?? await ports.createSetup({ requestId: setupRequestId, title: title().trim() });
         if (disposed) return;
@@ -616,7 +670,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       stallStart(prior, failure instanceof LiveStorageCheckFailed
         ? { title: "Couldn’t check the purchase", line: "Nothing started." }
         : prior
-          ? { title: "Couldn’t resume", line: "Check your other page." }
+          ? resumeRefused(failure, resumed)
           : { title: "Couldn’t go live", line: "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }
@@ -783,7 +837,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       {(live) => (
         <div class="grid gap-2" role="status">
           <span class="break-words font-medium">{live().title}</span>
-          <span>{live().interrupted ? "Live stopped. Resume with this camera." : "Broadcasting on another page."}</span>
+          <span>{live().interrupted ? "Live stopped. Resume with this camera."
+            : elsewhere() ? "Broadcasting on another page." : "Checking your live."}</span>
         </div>
       )}
     </Show>

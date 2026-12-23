@@ -58,7 +58,7 @@ The command first opens a page for the names and prints `readThisFile`. That fil
 
 If the page is closed early, the command ends with 3. A repeat opens it again, with or without `--names`. To change the names before the upgrade begins, repeat with `--names`. To leave them out, choose Continue without names there.
 
-A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Status in the Wizard. If the name already shows other IPNS content, clear its Content record in the ENS app first.
+A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Status in the Wizard. Open it with [`sudo community-open`](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). If the name already shows other IPNS content, clear its Content record in the ENS app first.
 
 An upgrade cannot change or remove a name that the site has.
 
@@ -90,6 +90,8 @@ The upgrade asks the network once more after the site has stopped. If the networ
 On a site with paid Live, the command does not stop the site while a live runs, a paid live has not been broadcast, or a replay is not finished. It ends with 1 and `live_work_unfinished`, and `next` says what to wait for. On a site with prizes it ends the same way with `reward_payment_unfinished` while a prize payment from an earlier version is open in the wallet: settle it on the running site first. An approval that the owner has given stays good. If such work begins in the last moment before the stop, the old version returns and the command names it as `reason`.
 
 After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did.
+
+The restart ends the owner's session in the Wizard. `sudo community-open` gives a new link whenever the owner needs that page, see [the guide](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). The upgrade installs that command.
 
 ## If it is interrupted
 

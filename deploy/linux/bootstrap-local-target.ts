@@ -31,6 +31,8 @@ export interface PairedOperatorInputs {
   /** True only if this service compared the HOME it received with its signed target and they matched. */
   serviceHomeMatched?:boolean;
   clock?:PairedOperatorClock;
+  /** Root's request for a fresh link (web2-owner-link.ts): the SHA-256 of its code. */
+  ownerLink?():string;
   assertHeld():Promise<void>;
   /** Run host recovery after the Wizard validates its state, before either listener opens. */
   beforeListen?():Promise<void>;
@@ -48,7 +50,7 @@ const RETURNING_HTML =
   "<p>If you used this page before, your setup is saved. The setup service restarted or your session ended, so you need a new code. Ask the administrator of this server for it.</p>";
 const PAIRING_REQUIRED_HTML =
   '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Already connected in another browser? Continue there. Only one browser can be connected at a time, and a private window counts as another one.</p><p>Your community keeps running.</p>' + RETURNING_HTML +
-  '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code.</p><p><a href="/">Open pairing page</a></p></main>';
+  '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code. Once the site runs, the administrator runs <code>sudo community-open</code> on the server to get a new link.</p><p><a href="/">Open pairing page</a></p></main>';
 /** A link can carry the code after #. The code leaves the address first, so a
  * reload never sends a used or wrong one again. */
 const PAIRING_LINK_SCRIPT =
@@ -152,7 +154,21 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     // no-referrer Chrome sends Origin:null and the exact-origin guard refuses.
     // same-origin still withholds referrers from every cross-origin destination.
     res.setHeader("Cache-Control","no-store");res.setHeader("Referrer-Policy","same-origin");
-    if(sessionState.canServePairingForm() && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
+    // Only says that root's request is there to read. Anybody on this server may
+    // say so: without a new request from root, nothing changes.
+    if(input.ownerLink && req.method==="POST" && req.url==="/owner-link"){
+      req.resume();
+      let answer:object|undefined;
+      try{
+        await input.assertHeld();
+        // Nothing may wait between reading the request and taking it.
+        const codeSha256=input.ownerLink();
+        answer={codeSha256,...sessionState.acceptOwnerLink(codeSha256)};
+      }catch{}
+      res.writeHead(answer?200:409,{"Content-Type":"application/json"}).end(JSON.stringify(answer??{error:"owner_link_refused"}));return;
+    }
+    // A link opens "/". The page of a browser that is still paired has a query.
+    if(sessionState.canServePairingForm() && (!sessionState.isPaired() || req.url==="/") && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
       res.setHeader("Content-Type","text/html; charset=utf-8");
       res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title>'+RETURNING_HTML+'<form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>'+PAIRING_LINK_SCRIPT);return;
     }

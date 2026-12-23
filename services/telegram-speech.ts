@@ -13,6 +13,7 @@ import {
   telegramCheck,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
+import { TelegramDeliveryError } from "../packages/telegram/messages.ts";
 import type { TelegramVoiceInput } from "../packages/telegram/study-contracts.ts";
 import type { TelegramJournal } from "./telegram-store.ts";
 import {
@@ -26,7 +27,10 @@ import {
   telegramWorkClaim,
 } from "./telegram-work-claim.ts";
 import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
-import { refundUnsentTrialDebit } from "./telegram-trial-quota.ts";
+import {
+  refundTrialDebit,
+  refundUnsentTrialDebit,
+} from "./telegram-trial-quota.ts";
 
 /** Structural lane5 CommunitySpeechAdmission RPC. No legacy global budget
  * fallback is accepted by this adapter. Configure the same key generation as
@@ -91,6 +95,10 @@ export interface TelegramSpeechJob {
     | "cancelled";
   retry: number;
   nextAt: number;
+  /** Failed downloads of this recording, separate from provider retries. */
+  downloads?: number;
+  /** Unanswered calls to the shared speech budget for this recording. */
+  budgetWaits?: number;
   finishedAt: number | null;
   grade: TelegramGrade | null;
   failure: string | null;
@@ -122,6 +130,20 @@ const capacityRefused = (error: unknown) =>
     "speech_budget_exhausted",
     "speech_website_capacity_reserved",
   ].includes(error.message);
+/** Pauses between the tries to fetch one recording from Telegram. */
+const DOWNLOAD_PAUSES_MS = [5_000, 20_000, 60_000, 180_000];
+/** Pauses between the tries to reach the shared speech budget. Together they
+ * outlast a reservation (60 seconds), so one that commits late, after its job
+ * gave up, was never sent and expires by itself. */
+const BUDGET_PAUSES_MS = [0, 0, 5_000, 20_000, 60_000];
+/** Another try cannot help: Telegram refused the file, or it is no voice note. */
+const recordingUnreadable = (error: unknown) =>
+  error instanceof TelegramDeliveryError
+    ? error.message === "telegram_delivery_rejected"
+    : error instanceof Error &&
+      "status" in error &&
+      Number(error.status) >= 400 &&
+      Number(error.status) < 500;
 export class TelegramTrialSpeech {
   readonly store: TelegramJournal;
   readonly config: { communityId: string; keyGeneration: string; sharedAdmission?: boolean };
@@ -169,7 +191,7 @@ export class TelegramTrialSpeech {
   private advance(
     job: TelegramSpeechJob,
     change: Partial<TelegramSpeechJob>,
-    stopUnsent = false,
+    refund?: "if-unsent" | "always",
   ) {
     return this.store.transaction(() => {
       const current = this.get(job.id);
@@ -182,7 +204,8 @@ export class TelegramTrialSpeech {
         current.resolution?.evidenceDigest !== job.resolution?.evidenceDigest
       )
         return current;
-      if (stopUnsent) refundUnsentTrialDebit(this.store, current);
+      if (refund === "always") refundTrialDebit(this.store, current);
+      else if (refund) refundUnsentTrialDebit(this.store, current);
       const next = { ...current, ...change };
       this.store.set("speech-job:" + job.id, next);
       return next;
@@ -286,25 +309,41 @@ export class TelegramTrialSpeech {
       durationMs: job.durationMs,
     };
   }
+  /** The job waiting for its next try, or null once the tries are used up. */
+  private budgetPause(
+    job: TelegramSpeechJob,
+    change: Partial<TelegramSpeechJob> = {},
+  ) {
+    const waits = job.budgetWaits ?? 0,
+      pause = BUDGET_PAUSES_MS[waits];
+    if (pause === undefined) return null;
+    return this.advance(job, {
+      ...change,
+      budgetWaits: waits + 1,
+      nextAt: this.now() + pause,
+    });
+  }
   private async release(job: TelegramSpeechJob) {
     const owner = this.admissionForExisting(job);
     if (!owner) return this.get(job.id);
+    const finish = (resolution?: TelegramSpeechJob["resolution"]) =>
+      this.advance(job, {
+        state: job.releaseTo ?? "cancelled",
+        finishedAt: this.now(),
+        voice: null,
+        resolution,
+      });
+    const later = () => this.budgetPause(job) ?? finish();
     const lookup = await this.readReservation(job);
     if (lookup.state === "unavailable" || lookup.state === "mismatch") {
-      return this.get(job.id);
+      return later();
     }
     if (lookup.state === "absent") {
       // For a remote SPEECH_BUDGET RPC, absence is inconclusive while a reserve
       // RPC may still commit. For the retired synchronous local SQLite ledger
       // in this same DO, a successful get returning null proves no local
       // reservation committed.
-      if (owner.kind !== "legacy") return this.get(job.id);
-      return this.advance(job, {
-        state: job.releaseTo ?? "cancelled",
-        finishedAt: this.now(),
-        voice: null,
-        resolution: undefined,
-      });
+      return owner.kind === "legacy" ? finish() : later();
     }
     const row = lookup.row;
     let evidenceDigest = row.evidenceDigest ?? undefined;
@@ -317,21 +356,16 @@ export class TelegramTrialSpeech {
       try {
         await owner.port.resolve(requestId, "refused", evidenceDigest);
       } catch {
-        return this.get(job.id);
+        return later();
       }
     } else if (row.state !== "refused" && row.state !== "cancelled") {
       // A charged attempted outcome conflicts with unsent evidence. Keep it
       // for reconciliation without issuing a refund or another submission.
-      return this.get(job.id);
+      return later();
     }
-    return this.advance(job, {
-      state: job.releaseTo ?? "cancelled",
-      finishedAt: this.now(),
-      voice: null,
-      resolution: evidenceDigest
-        ? { state: "refused", evidenceDigest }
-        : undefined,
-    });
+    return finish(
+      evidenceDigest ? { state: "refused", evidenceDigest } : undefined,
+    );
   }
   private stopUnsent(
     job: TelegramSpeechJob,
@@ -353,9 +387,24 @@ export class TelegramTrialSpeech {
             failure,
             finishedAt: this.now(),
           },
-      true,
+      "if-unsent",
     );
     return next.state === "releasing" ? this.release(next) : next;
+  }
+  /** Nothing was sent to the speech service, so ending here costs no unit. */
+  private downloadFailed(job: TelegramSpeechJob, error: unknown) {
+    if (recordingUnreadable(error))
+      return this.stopUnsent(job, "refused", "telegram_recording_unreadable");
+    const failed = job.downloads ?? 0,
+      pause = DOWNLOAD_PAUSES_MS[failed];
+    if (pause === undefined)
+      return this.stopUnsent(job, "refused", "telegram_recording_unavailable");
+    const asked =
+      error instanceof TelegramDeliveryError ? error.retryAfterMs : 0;
+    return this.advance(job, {
+      downloads: failed + 1,
+      nextAt: this.now() + Math.max(pause, asked),
+    });
   }
   cancel(id: string) {
     const job = this.get(id);
@@ -384,8 +433,10 @@ export class TelegramTrialSpeech {
         resolution.evidenceDigest,
       );
     } catch {
-      // The receiver may have committed. Replay the same outcome and digest.
-      return this.get(job.id);
+      // The receiver may have committed. Replay the same outcome and digest,
+      // then go on: the member's answer does not depend on this receipt.
+      const waiting = this.budgetPause(job);
+      if (waiting) return waiting;
     }
     try {
       await this.permit(job);
@@ -456,7 +507,7 @@ export class TelegramTrialSpeech {
         : null,
       failure: assessed ? null : receipt.error,
       retryOnRefusal,
-    });
+    }, assessed || retryOnRefusal ? undefined : "always");
     return next.state === "settling" ? this.settle(next) : next;
   }
   private async recover(job: TelegramSpeechJob) {
@@ -617,15 +668,22 @@ export class TelegramTrialSpeech {
         if (job.state !== "queued") return job;
       }
     }
-    const audio = await readStudyAudio(
-      await this.files.read(job.actor, job.voice!),
-    );
-    const audioDigest = sha256(audio.audio);
-    telegramCheck(
-      !job.audioDigest || job.audioDigest === audioDigest,
-      "telegram_audio_changed",
-      409,
-    );
+    let audio: Awaited<ReturnType<typeof readStudyAudio>>;
+    let audioDigest: string;
+    try {
+      audio = await readStudyAudio(
+        await this.files.read(job.actor, job.voice!),
+      );
+      audioDigest = sha256(audio.audio);
+      telegramCheck(
+        !job.audioDigest || job.audioDigest === audioDigest,
+        "telegram_audio_changed",
+        409,
+      );
+    } catch (error) {
+      if (telegramWorkAuthorityLost(error)) throw error;
+      return this.downloadFailed(job, error);
+    }
     const hadReservation = hasTelegramReservationIntent(job);
     const claimed = ownership.claim({
       ...job,
@@ -680,15 +738,17 @@ export class TelegramTrialSpeech {
               finishedAt: this.now(),
               failure: current.failure ?? "speech_capacity_unavailable",
             },
-            true,
+            "if-unsent",
           );
         }
         if (!ownership.owns(job.dispatchToken)) return this.get(id);
         if (!(await this.reservationStatus(job)))
-          return this.advance(job, {
-            state: "uncertain",
-            failure: "speech_pending",
-          });
+          return (
+            this.budgetPause(job, {
+              state: "uncertain",
+              failure: "speech_pending",
+            }) ?? this.stopUnsent(job, "refused", "speech_unavailable")
+          );
       }
       if (!ownership.owns(job.dispatchToken)) return this.get(id);
       await this.permit(job);
@@ -708,7 +768,7 @@ export class TelegramTrialSpeech {
               finishedAt: this.now(),
               failure: "speech_capacity_unavailable",
             },
-            true,
+            "if-unsent",
           );
         if (permit.reservation.state !== "dispatched")
           return this.advance(job, {

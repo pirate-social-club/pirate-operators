@@ -10,12 +10,14 @@ import {
 import { createDanceReviewController } from "../src/dance/source/dance-review-controller.ts";
 import { createDancePreparationController } from "../src/dance/source/dance-preparation-controller.ts";
 import { danceTargetKey } from "../src/dance/source/ports.ts";
+import { createDanceRecorder } from "../src/dance/source/dance-recorder.ts";
 import { decodeJourney } from "../src/dance/source/journey-store.ts";
 import {
   scope,
   consent,
   captureFixture,
   hash,
+  simulatedRecordingStorage,
 } from "./dance-source-fixtures.ts";
 import {
   simulatedTerminalJourney,
@@ -211,7 +213,303 @@ for (const mode of [
     );
   });
 
-test("A complete -> B complete -> return A cleans A only; next deliberate start must freshly verify B", async () => {
+// Ways an unused camera can hold a dancer on one song:
+// 1. Back on the camera screen keeps the reservation, and every other song is
+//    refused until a reviewer decides about a take that does not exist.
+// 2. The page is closed instead, so nothing ever cancels that reservation.
+// 3. A fix goes too far and drops a camera that is open in another tab, or a
+//    take that was uploaded or sent.
+test("closing the camera without a take leaves every song free", async () => {
+  const x = simulatedTerminalJourney(),
+    a = x.select(scope),
+    unused = () => { throw Error("unexpected"); };
+  await createDancePreparationController(a).start(consent.termsHash, signal());
+  await createDanceRecorder({
+    ...a,
+    storage: simulatedRecordingStorage().storage,
+    claimCapture: unused,
+    openCamera: unused,
+    prepareGuide: unused,
+    capture: unused,
+  }).cancelBeforeTake(signal());
+  assert.equal((await createDancePreparationController(a).prepare(consent.termsHash, signal())).kind, "objectives");
+  const b = await createDancePreparationController(x.select(x.scopeB)).start(consent.termsHash, signal());
+  assert.equal(b.session?.session_id, x.cB.captureId);
+});
+
+// 4. The page is left by the phone's Back or a reload: nothing cancels, and the
+//    camera is not open anywhere.
+// 5. That leaves a take that was saved but not uploaded yet: it must stay.
+for (const left of ["left", "still open", "left with a saved take"] as const)
+  test(`a camera ${left} ${left === "left" ? "frees" : "still holds"} other songs`, async () => {
+    const x = simulatedTerminalJourney(),
+      saved = simulatedRecordingStorage(),
+      held = new Set<string>();
+    const recorder = (at: typeof scope) =>
+      createDanceRecorder({
+        ...x.select(at),
+        storage: saved.storage,
+        claimCapture: async (of) => {
+          const key = danceTargetKey(of);
+          if (held.has(key)) throw Error("dance_recording_busy");
+          held.add(key);
+          return { assertCurrent: () => {}, release: async () => { held.delete(key); } };
+        },
+        // SAFETY: a trackless stand-in; nothing reads frames here.
+        openCamera: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+        prepareGuide: async ({ context }) => ({
+          sessionId: context.session.session_id,
+          termsHash: context.session.terms_hash,
+          activate: async () => {},
+          start: () => {},
+          dispose: () => {},
+        }),
+        capture: () => { throw Error("unexpected"); },
+      });
+    const a = recorder(scope);
+    assert.equal((await a.enter(consent.termsHash, signal())).kind, "camera");
+    if (left !== "still open") a.dispose();
+    if (left === "left with a saved take")
+      saved.records.set(x.cA.captureId, {
+        metadataJson: JSON.stringify({ expiresAtMs: x.cA.expiresAtMs }),
+        blob: new Blob(["take"], { type: "video/mp4" }),
+      });
+    const b = recorder(x.scopeB);
+    if (left === "left") {
+      assert.equal((await b.enter(consent.termsHash, signal())).kind, "camera");
+      assert.deepEqual([...held], [danceTargetKey(x.scopeB)]);
+    } else {
+      await assert.rejects(b.enter(consent.termsHash, signal()), /other_original_pending/);
+      assert.equal((await x.f.journey.store.read(scope, () => {})).capture?.captureId, x.cA.captureId);
+      assert.equal(held.has(danceTargetKey(scope)), left === "still open");
+      assert.equal(saved.records.size, left === "still open" ? 0 : 1);
+    }
+    b.dispose();
+  });
+
+// 6. A finished take could not be saved, and the page is hidden to free space:
+//    a dance in a second tab must not put its reservation away.
+// 7. The same for a camera that is only opening, already reserved.
+for (const moment of ["unsaved take", "opening camera"] as const)
+  test(`another tab cannot put away the reservation of an ${moment}`, async () => {
+    const x = simulatedTerminalJourney(),
+      saved = simulatedRecordingStorage(),
+      held = new Set<string>(),
+      add = saved.storage.add;
+    let full = true;
+    saved.storage.add = async (...input) => {
+      if (full) throw new DOMException("full", "QuotaExceededError");
+      return add(...input);
+    };
+    let whileOpening = async () => {};
+    const recorder = (at: typeof scope) => {
+      const ports = x.select(at);
+      return createDanceRecorder({
+        ...ports,
+        // Each tab shows its own song.
+        currentScope: () => at,
+        captureAccess: async (...input) => {
+          await ports.captureAccess(...input);
+          if (at === scope) await whileOpening();
+        },
+        storage: saved.storage,
+        claimCapture: async (of) => {
+          const key = danceTargetKey(of);
+          if (held.has(key)) throw Error("dance_recording_busy");
+          held.add(key);
+          return { assertCurrent: () => {}, release: async () => { held.delete(key); } };
+        },
+        // SAFETY: a trackless stand-in; nothing reads frames here.
+        openCamera: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+        prepareGuide: async ({ context }) => ({
+          sessionId: context.session.session_id,
+          termsHash: context.session.terms_hash,
+          activate: async () => {},
+          start: () => {},
+          dispose: () => {},
+        }),
+        capture: ({ ready }) => ({
+          result: Promise.resolve({
+            sessionId: ready.session.session_id,
+            termsHash: ready.session.terms_hash,
+            durationMs: ready.session.capture.durationSamples / 48,
+            file: new File(["take"], "take.mp4", { type: "video/mp4" }),
+          }),
+          cancel: () => {},
+        }),
+      });
+    };
+    const a = recorder(scope), b = recorder(x.scopeB);
+    const otherTab = async () => {
+      await assert.rejects(b.enter(consent.termsHash, signal()), /other_original_pending/);
+      assert.equal((await x.f.journey.store.read(scope, () => {})).capture?.captureId, x.cA.captureId);
+    };
+    if (moment === "opening camera") whileOpening = otherTab;
+    assert.equal((await a.enter(consent.termsHash, signal())).kind, "camera");
+    if (moment === "unsaved take") {
+      await assert.rejects(a.record(signal(), () => {}, () => {}), /full/);
+      a.pause();
+      await otherTab();
+      full = false;
+      // Save again keeps the take. What its upload answers is not asked here.
+      await a.recover(consent.termsHash, signal(), () => {}).catch(() => {});
+      assert.equal(saved.records.has(x.cA.captureId), true);
+    }
+    a.dispose();
+    b.dispose();
+    assert.equal(held.size, 0);
+  });
+
+// 8. The server refuses to take the upload, and then the take's time is over:
+//    neither this song nor another could be danced again.
+// 9. That frees too much: a take that can still be sent, or one the server has.
+for (const [name, mediaId, over, frees] of [
+  ["refused, time over", null, true, true],
+  ["refused, still in time", null, false, false],
+  ["taken by the server, time over", "media", true, false],
+] as const)
+  for (const next of ["same", "other"] as const)
+    test(`an upload ${name}, ${frees ? "frees" : "still holds"} the ${next} song`, async () => {
+      const x = simulatedTerminalJourney(), a = await x.prepareTake();
+      x.cB.expiresAtMs = a.c.expiresAtMs + 60_000;
+      await x.f.journey.store.exclusive(scope, () => {}, async (h) => {
+        await h.save({ upload: { ...h.read().upload!, mediaId, put: mediaId ? "acknowledged" : "not_started" } });
+      });
+      if (over) x.clock(a.c.expiresAtMs + 1);
+      if (next === "same") {
+        const p = createDancePreparationController(x.select(scope));
+        const view = await p.prepare(consent.termsHash, signal());
+        assert.equal(view.kind, frees ? "expired" : "upload_recovery");
+        if (frees) {
+          assert.equal("unsent" in view && view.unsent, true);
+          await p.closeTerminal(signal());
+        } else await assert.rejects(p.closeTerminal(signal()), /resolution_unproven/);
+      } else {
+        const start = createDancePreparationController(x.select(x.scopeB)).start(consent.termsHash, signal());
+        if (frees) await start;
+        else await assert.rejects(start, /other_original_pending/);
+      }
+      const kept = (await x.f.journey.store.read(scope, () => {})).capture;
+      assert.equal(kept?.captureId ?? null, frees ? null : a.c.captureId);
+    });
+
+// The same as it happens on a phone: nobody refuses anything.
+for (const next of ["same", "other"] as const)
+  test(`a connection lost while the upload is reserved does not block the ${next} song after the take expired`, async () => {
+    const x = simulatedTerminalJourney(), saved = simulatedRecordingStorage();
+    x.cB.expiresAtMs = x.cA.expiresAtMs + 60_000;
+    const recorder = (at: typeof scope) => {
+      const ports = x.select(at);
+      return createDanceRecorder({
+        ...ports,
+        media: { ...ports.media, reserve: async () => { throw new TypeError("Failed to fetch"); } },
+        storage: saved.storage,
+        claimCapture: async () => ({ assertCurrent: () => {}, release: async () => {} }),
+        // SAFETY: a trackless stand-in; nothing reads frames here.
+        openCamera: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+        prepareGuide: async ({ context }) => ({
+          sessionId: context.session.session_id,
+          termsHash: context.session.terms_hash,
+          activate: async () => {},
+          start: () => {},
+          dispose: () => {},
+        }),
+        capture: ({ ready }) => ({
+          result: Promise.resolve({
+            sessionId: ready.session.session_id,
+            termsHash: ready.session.terms_hash,
+            durationMs: ready.session.capture.durationSamples / 48,
+            file: new File(["take"], "take.mp4", { type: "video/mp4" }),
+          }),
+          cancel: () => {},
+        }),
+      });
+    };
+    const left = recorder(scope);
+    await left.enter(consent.termsHash, signal());
+    await assert.rejects(left.record(signal(), () => {}, () => {}), /Failed to fetch/);
+    const entry = (await x.f.journey.store.read(scope, () => {})).upload;
+    assert.deepEqual([entry?.mediaId, entry?.put], [null, "not_started"]);
+    left.dispose();
+    x.clock(x.cA.expiresAtMs + 1);
+    const back = recorder(next === "same" ? scope : x.scopeB);
+    if (next === "same") {
+      assert.equal((await back.prepare(consent.termsHash, signal())).kind, "expired");
+      assert.equal((await back.newAttempt(consent.termsHash, signal())).kind, "objectives");
+      // The server answers the next reservation with a new time.
+      x.cA.expiresAtMs += 600_000;
+    }
+    assert.equal((await back.enter(consent.termsHash, signal())).kind, "camera");
+    back.dispose();
+  });
+
+test("a camera left without a take holds another song only while it can still be used", async () => {
+  const x = simulatedTerminalJourney();
+  await createDancePreparationController(x.select(scope)).start(consent.termsHash, signal());
+  x.cB.expiresAtMs = x.cA.expiresAtMs + 60_000;
+  const b = createDancePreparationController(x.select(x.scopeB));
+  await assert.rejects(b.start(consent.termsHash, signal()), /other_original_pending/);
+  x.clock(x.cA.expiresAtMs);
+  assert.equal((await b.start(consent.termsHash, signal())).session?.session_id, x.cB.captureId);
+});
+
+test("an uploaded take of another song is never put away by a new one", async () => {
+  const x = simulatedTerminalJourney();
+  await x.prepareTake();
+  x.clock(x.cA.expiresAtMs);
+  x.cB.expiresAtMs = x.cA.expiresAtMs + 60_000;
+  await assert.rejects(
+    createDancePreparationController(x.select(x.scopeB)).start(consent.termsHash, signal()),
+    /other_original_pending/,
+  );
+  assert.ok((await x.f.journey.store.read(scope, () => {})).upload);
+});
+
+// Ways a sent dance can still go wrong for the member:
+// 1. While it waits for a reviewer, every other song is refused in this browser.
+// 2. Starting another one loses it: it can no longer be read or withdrawn, or
+//    it is sent a second time.
+// 3. Nobody reviewed it in time, and the same song leads to the old upload.
+// 4. A dance that can still get a verdict is put away and danced again.
+test("a dance in review leaves other songs free and stays the member's own", async () => {
+  const x = simulatedTerminalJourney(),
+    a = await x.prepareTake();
+  await x.submit(a.ports);
+  const sent = await a.ports.client.acceptedCapture!();
+  const b = createDancePreparationController(x.select(x.scopeB));
+  assert.equal((await b.start(consent.termsHash, signal())).session?.session_id, x.cB.captureId);
+
+  const backA = x.select(scope), again = createDancePreparationController(backA);
+  assert.equal((await backA.client.command!(sent!.commandId))?.receiptJson, sent!.receiptJson);
+  assert.equal((await createDanceReviewController(backA).load(signal())).result.state, "awaiting_review");
+  assert.equal((await again.prepare(consent.termsHash, signal())).kind, "upload_recovery");
+  await assert.rejects(again.closeTerminal(signal()), /resolution_unproven/);
+  assert.equal(x.requests.filter((r) => r.body && r.path.endsWith("reviews")).length, 1);
+  assert.equal(
+    JSON.parse((await backA.client.acceptedCapture!())!.receiptJson!).captureId,
+    x.cB.captureId,
+  );
+});
+
+test("a dance nobody reviewed in time can be danced again", async () => {
+  const x = simulatedTerminalJourney(),
+    a = await x.prepareTake();
+  await x.submit(a.ports);
+  x.reviews.set(a.c.captureId, { ...x.reviews.get(a.c.captureId)!, state: "expired" });
+  const p = createDancePreparationController(x.select(scope));
+  const view = await p.prepare(consent.termsHash, signal());
+  assert.equal(view.kind, "terminal");
+  assert.equal("unsent" in view, false);
+  await p.closeTerminal(signal());
+  const next = captureFixture();
+  next.captureId = "fresh_A";
+  next.captureHash = hash(63);
+  next.consent = { ...next.consent!, captureId: next.captureId, captureHash: next.captureHash };
+  x.captures.set(danceTargetKey(scope), next);
+  assert.equal((await p.start(consent.termsHash, signal())).session?.session_id, "fresh_A");
+});
+
+test("A complete -> B complete -> return A cleans A only; next deliberate start must find B on the server", async () => {
   const x = simulatedTerminalJourney(),
     a = await x.prepareTake();
   await x.submit(a.ports);
@@ -258,10 +556,7 @@ test("A complete -> B complete -> return A cleans A only; next deliberate start 
     b.c.captureId,
   );
   const completedB = x.reviews.get(b.c.captureId)!;
-  x.reviews.set(b.c.captureId, {
-    ...completedB,
-    canonical: { ...completedB.canonical!, canonical: false },
-  });
+  x.reviews.delete(b.c.captureId);
   assert.equal(
     (await p.prepare(consent.termsHash, signal())).kind,
     "objectives",

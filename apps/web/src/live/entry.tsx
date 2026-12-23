@@ -1,3 +1,5 @@
+import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
+import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
@@ -422,12 +424,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   // Until /api/session answers, the visitor may already be signed in, and
   // starting sign-in would discard that answer. Capabilities may still load.
-  const signInAvailable = () =>
-    Boolean(
-      boot() &&
-        sessionReady() &&
-        (!capabilitiesReady() || capabilities()?.signIn === true),
-    );
+  // Only the community's own no takes the button away: a failed read of what it
+  // offers is no answer, and without a button there is no way on.
+  const signInPossible = () => sessionReady() && capabilities()?.signIn !== false;
+  const signInAvailable = () => Boolean(boot()) && signInPossible();
   const [danceSwitchPending, setDanceSwitchPending] = createSignal<
     string | null
   >(null);
@@ -766,11 +766,26 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (requested.kind === "study") openStudy(selected, requested.lessonId);
     else openSing(selected);
   }
+  /** Where Back went while a broadcast held this page. */
+  let heldAt: string | undefined;
   const syncLocation = () => {
     clearPendingLearning();
     // A fragment history traversal emits both events. Reconcile it once so a
     // resumed capture never mounts twice for one browser action.
-    if (lastLocation === location.href) return;
+    if (lastLocation === location.href) {
+      heldAt = undefined;
+      return;
+    }
+    // Back while live: return to the broadcast, and let the host decide there.
+    if (liveHolds()) {
+      if (heldAt === location.href) return;
+      heldAt = location.href;
+      const index = readNavState()?.index;
+      history.go(index === undefined ? -1 : navDepth - index || 1);
+      askBeforeLeaving();
+      return;
+    }
+    heldAt = undefined;
     const existingNav = readNavState();
     if (existingNav) {
       navDepth = existingNav.index;
@@ -859,6 +874,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     },
   );
   function navigateInApp(href: string) {
+    if (askBeforeLeaving()) return;
     clearPendingLearning();
     const target = fragmentNavigationHref(href, new URL(location.href));
     const current = new URL(location.href);
@@ -1675,6 +1691,51 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       : { host: next, chosen: prior?.chosen ?? chosen };
   });
   const broadcastHost = () => broadcast()?.host ?? null;
+  /** The host's own broadcast is still on, wherever it was started. */
+  const [ownLive, setOwnLive] = createSignal(false);
+  createEffect(
+    () => {
+      const host = !settling() && (view() === "home" || view() === "community") ? session() : null;
+      if (!host?.liveHost) return "";
+      // One that begins on another device shows in the feed, so it is read again.
+      return host.authorId + (feed()?.livePosts ?? [])
+        .filter((post) => post.state === "live" && post.authorId === host.authorId)
+        .map((post) => post.postId).join();
+    },
+    (watched) => {
+      if (!watched) {
+        setOwnLive(false);
+        return;
+      }
+      const stop = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const read = async () => {
+        let again = true;
+        try {
+          const response = await fetch("/api/live/active", {
+            credentials: "same-origin", cache: "no-store",
+            signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4_000)]),
+          });
+          if (response.ok || [401, 403, 404].includes(response.status)) {
+            again = response.ok && Boolean(((await response.json()) as { active?: unknown }).active);
+            if (!stop.signal.aborted) setOwnLive(again);
+          }
+        } catch {
+          // What is on show stays until a read is answered.
+        }
+        if (again && !stop.signal.aborted) timer = setTimeout(() => void read(), 5_000);
+      };
+      void read();
+      return () => {
+        stop.abort();
+        clearTimeout(timer);
+      };
+    },
+  );
+  const resumeOwnLive = () => {
+    navigateInApp("/#/publish");
+    setLiveChosen(true);
+  };
   const closeBroadcast = () => {
     // Back to New post for a host who came from it and can still post there.
     if (broadcast()?.chosen && canOpenComposer()) setLiveChosen(false);
@@ -1911,8 +1972,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
+  // As with Sign in, only the community's own no takes Join away.
   const membershipSupported = () =>
-    Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false);
+    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -1943,7 +2005,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!membershipSupported() || walletPage || busy() || settling() || practiceOpen() || !boot()) return;
     const community = boot()!.communityId, intent = ++joinIntent;
     if (!session()) {
-      if (capabilities()?.signIn !== true) return;
+      if (!signInPossible()) return;
       await startFreshSignIn();
     }
     if (intent !== joinIntent || boot()?.communityId !== community || !session()) return;
@@ -1952,7 +2014,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const shellMembership = () => {
     // Without a way to sign in there is no Join to press.
-    if (!membershipSupported() || (!session() && capabilities()?.signIn !== true)) return undefined;
+    if (!membershipSupported() || (!session() && !signInPossible())) return undefined;
     const current = memberView(), joined = acceptedJoin(current);
     const blocked = current.join?.state === "blocked" ? current.join : undefined;
     return {
@@ -2223,6 +2285,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       fallback={<HomeWaiting />}
     >
       {(communityId) => (
+        <FeedWithLivestream onResume={ownLive() ? resumeOwnLive : undefined}>
         <DeferredFeatureBoundary
           feature="Videos"
           asMain
@@ -2247,6 +2310,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             refreshKey={videoFeedVersion()}
           />
         </DeferredFeatureBoundary>
+        </FeedWithLivestream>
       )}
     </Show>
   );
@@ -2334,7 +2398,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           ended={sessionEnded()}
           titleInHeader={!walletPage || location.pathname === "/wallet"}
           onRetry={() => void refresh()}
-          onSignIn={signInAvailable() ? () => void startFreshSignIn() : undefined}
+          // Also while the community could not load: the sheet then says so.
+          onSignIn={signInPossible() ? () => void startFreshSignIn() : undefined}
           onSignOut={(gateRoute() === "settings" || gateRoute() === "profile") && viewer()
             ? () => void profileLogout().catch(() => toast.error("That didn’t work. Try again."))
             : undefined}
@@ -2676,6 +2741,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 </Show>
               )}
               pendingSongCount={composerRuntime.count()}
+              hostLive={ownLive() ? resumeOwnLive : undefined}
               composer={() => (
                 <Show
                   when={broadcastHost()}

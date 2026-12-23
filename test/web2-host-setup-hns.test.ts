@@ -106,13 +106,14 @@ class Checked(m.Setup):
     def directory(self, path, *args, **options): path.mkdir(exist_ok=True); return path
     def agent(self, action): calls.append(action)
 class Machine(m.Host):
-    setup = keys = library = tmpfiles = Path(sys.argv[2]); system = Path(sys.argv[2]) / "system"; roots = ()
+    setup = keys = library = tmpfiles = Path(sys.argv[2]); system = Path(sys.argv[2]) / "system"; commands = Path(sys.argv[2]); roots = ()
     def root(self, argv, **options): calls.append(argv[1:])
     def low_ports_restricted(self): return sys.argv[4] == "true"
 calls = []
 s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], "drawingSender": False, "serviceUser": "u",
      "ports": {"front": 1, "inner": 2, "upstream": 3}, "shipment": {"sha256": "1"}, **json.loads(sys.argv[3])})
-s.state = Path("/srv/state")
+s.state, s.release = Path("/srv/state"), Path(sys.argv[2])
+if not (s.release / "source").exists(): (s.release / "source").symlink_to(Path(sys.argv[1]).parents[2])
 import hashlib
 def unit(name):
     path = Path(sys.argv[2]) / name; path.write_text("[Service]\\nUser=u\\n")
@@ -121,6 +122,7 @@ s.done = {"agent_unit": unit(s.units["agent"]), "provisioned": unit(s.units["web
 s.install_units()
 print(json.dumps(calls))`, base, JSON.stringify(chosen), String(low));
     assert.equal(calls.at(-1), "verify-unit");
+    assert.deepEqual(await readFile(join(base, "community-open")), await readFile(join(program, "../web2-upgrade-host/open.py")));
     const [folder] = (await readdir(system)).filter(name => name.endsWith(".d"));
     assert.deepEqual(await readdir(join(system, folder!)), ["site.conf"]);
     assert.equal(await readFile(join(system, folder!.slice(0, -2)), "utf8"), "[Service]\nUser=u\n");

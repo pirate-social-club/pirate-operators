@@ -5,6 +5,7 @@
 //    nothing has read.
 // 3. Signed out on a phone, nothing there signs in; signed in, it asks anyway.
 // 4. It asks the community for rewards that it does not have.
+// 5. A read fails, and the page asks for a sign-in that it has no button for.
 import { expect, test } from "@playwright/test";
 import { origin, serveCommunity } from "./community-fixture.ts";
 import { noHorizontalOverflow } from "./community-controls.ts";
@@ -81,4 +82,61 @@ test("a community that cannot say whether it has rewards does not hide them", as
   await page.goto(origin + "/wallet");
   await expect(page.getByRole("heading", { name: "Wallet unavailable" })).toBeVisible();
   await expect(page.locator("[data-member-wallet]")).toHaveCount(0);
+});
+
+for (const [failed, opens] of [
+  ["/api/capabilities", "sign-in"],
+  ["/api/public/community", "the reason"],
+] as const)
+  test(`a visitor can still press Sign in when ${failed} fails, which opens ${opens}`, async ({ page }) => {
+    await serveCommunity(page, false, false, false, "strict-origin", { songs: true });
+    await page.route(origin + failed, (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
+    const answered = page.waitForResponse(origin + failed);
+    await page.goto(origin + "/wallet");
+    await answered;
+    await expect(page.getByText("Sign in to see your wallet", { exact: true })).toBeVisible();
+    const signIn = page.getByRole("main").getByRole("button", { name: "Sign in", exact: true });
+    await expect(signIn).toBeEnabled();
+    const unavailable = page.locator('[data-sign-in-state="unavailable"]');
+    if (opens === "sign-in") {
+      for (const path of ["/#/account", "/#/settings", "/#/notifications"]) {
+        await page.goto(origin + path);
+        await expect(signIn).toBeEnabled();
+      }
+      await expect(unavailable).toHaveCount(0);
+      return;
+    }
+    await signIn.click();
+    await expect(unavailable).toBeVisible();
+    await expect(page.getByRole("button", { name: "Reload", exact: true })).toBeVisible();
+  });
+
+test("Your songs says so when nobody can tell who is signed in, and Try again asks again", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  let down = true;
+  await page.route(origin + "/api/session", (route) =>
+    down ? route.fulfill({ status: 503, json: { error: "peer_unavailable" } }) : route.fallback());
+  await page.goto(origin + "/#/songs");
+  const main = page.getByRole("main");
+  await expect(main.getByText("Couldn’t load your songs", { exact: true })).toBeVisible();
+  await expect(main.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+  down = false;
+  await main.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(main.getByText("Couldn’t load your songs", { exact: true })).toHaveCount(0);
+  await expect(main.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+});
+
+test("a visitor can still press Join when nobody can say what the community offers", async ({ page }) => {
+  await serveCommunity(page, false, false, false, "strict-origin", { songs: true });
+  await page.route(origin + "/api/capabilities", (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
+  const answered = page.waitForResponse(origin + "/api/capabilities");
+  await page.goto(origin + "/#/community");
+  await answered;
+  const join = page.getByRole("button", { name: "Join", exact: true }).first();
+  await expect(join).toBeEnabled();
+  // Signing in opens the wallet; the page itself shows nothing yet.
+  await page.route("https://account.megaeth.com/**", (route) => route.fulfill({ contentType: "text/html", body: "" }));
+  const wallet = page.waitForRequest((request) => new URL(request.url()).host === "account.megaeth.com");
+  await join.click();
+  await wallet;
 });

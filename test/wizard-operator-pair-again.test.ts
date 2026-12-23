@@ -7,10 +7,10 @@ import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { secondPairing } from "../harness/wizard-operator-pair-again.ts";
+import { allocateDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import { bindOperatorBrowser, type OperatorContext } from "../harness/wizard-operator-pair-browser.ts";
 
 const ORIGIN = "http://127.0.0.1:8000";
@@ -174,18 +174,11 @@ async function temporary(t: TestContext, name: string) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   return directory;
 }
-async function freePort() {
-  const server = createServer();
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((done) => server.close(done));
-  return port;
-}
 
 test("real Chromium pairs again after the real pairing service restarts, in the same tab", headed, async (t) => {
   const { startPairedOperator } = await import("../deploy/linux/bootstrap-local-target.ts");
   const nonces = await temporary(t, "operator-nonces-");
-  const [frontPort, innerPort] = [await freePort(), await freePort()];
+  const [frontPort, innerPort] = await allocateDistinctLoopbackPorts(2) as [number, number];
   const origin = "http://127.0.0.1:" + frontPort;
   const posts: string[] = [];
   const html = `<!doctype html><h1>Turn on publishing</h1><button>Approve</button><script>
