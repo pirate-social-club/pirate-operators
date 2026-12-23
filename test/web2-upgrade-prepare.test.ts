@@ -123,9 +123,10 @@ function sha256(data: Buffer | string): string {
 
 /** An invented page, and the invented IPNS key of a site with an ENS name. */
 const pageCid = (seed: number) => CID.createV1(0x70, createDigest(0x12, new Uint8Array(32).fill(seed))).toString();
-const INSTALLED_PAGE = pageCid(0x11), PUBLISHED_PAGE = pageCid(0x22), OTHER_PAGE = pageCid(0x33);
-const ENS_IPNS = CID.createV1(0x72, createDigest(0x00,
-  Uint8Array.from([0x08, 0x01, 0x12, 0x20, ...new Array<number>(32).fill(0x44)]))).toString(base36);
+const INSTALLED_PAGE = pageCid(0x11), PUBLISHED_PAGE = pageCid(0x22), OTHER_PAGE = pageCid(0x33), NEW_PAGE = pageCid(0x55);
+const ipnsKey = (seed: number) => CID.createV1(0x72, createDigest(0x00,
+  Uint8Array.from([0x08, 0x01, 0x12, 0x20, ...new Array<number>(32).fill(seed)]))).toString(base36);
+const ENS_IPNS = ipnsKey(0x44);
 
 function makeEd25519Anchor(keyId: string): {
   trust: TrustAnchor;
@@ -484,6 +485,15 @@ interface SyntheticFixtureOptions {
   ensName?: { recorded?: string | null; damage?: "record" | "admission" | "digest" };
   /** The operator's own list of mirrors in the upgrade request. */
   mirrors?: string[];
+  /** The upgrade brings NEW_PAGE with its own signed admission. The fields
+   * change that admission, and damage happens after the request was made. */
+  ensPage?: {
+    config?: { ens?: string; keyLabel?: string; expectedIpns?: string };
+    receipt?: { sourceCommit?: string; expectedCommunityId?: string };
+    installationId?: string;
+    damage?: "admission" | "archive";
+    unpinned?: boolean;
+  };
   gzipArchive?: boolean;
   candidateLegacy17Key?: boolean;
   allowAppendOnlyInApproval?: boolean;
@@ -788,6 +798,21 @@ async function createSyntheticFixture(
         ens: "listener-test.eth", check: null, published: recorded
           ? { ipns: ENS_IPNS, rootCid: recorded, carSha256, sourceCommit: GEN1_SOURCE_HEAD, publishedAt: BASE_TIME - 60_000 } : null,
       }));
+  }
+  let ensMirrorAdmission: { file: string; sha256: string } | undefined;
+  if (opts.ensPage) {
+    const { config = {}, receipt = {}, damage } = opts.ensPage, file = join(serviceDir, "ens-new/admission.json");
+    const carFile = join(serviceDir, "ens-new/site.car"), archive = "an invented archive";
+    const bytes = JSON.stringify(signRecord({
+      schema: "pirate.web2-ens-mirror-admission/1", installationId: opts.ensPage.installationId ?? INSTALLATION_ID, canonicalOrigin: ORIGIN,
+      receipt: { schema: "pirate.listener-offline-check/1", canonicalOrigin: ORIGIN, expectedCommunityId: COMMUNITY_ID, sourceCommit: GEN2_SOURCE_HEAD,
+        rootCid: NEW_PAGE, carSha256: sha256(archive), releaseManifestSha256: "cd".repeat(32), ...receipt },
+      carFile,
+      ensConfig: { rpcUrl: "https://ethereum.example.test", keyLabel: "pirate-test", allowCreate: !config.expectedIpns, ens: "listener-test.eth", ...config },
+    }, hostIssuer.trust, hostIssuer.privateKey));
+    ensMirrorAdmission = { file, sha256: sha256(bytes) };
+    await writePrivateFile(file, bytes + (damage === "admission" ? "\n" : ""));
+    await writePrivateFile(carFile, archive + (damage === "archive" ? "!" : ""));
   }
   const signedPriorPolicy = signRecord(
     priorPolicyBody,
@@ -1362,6 +1387,7 @@ async function createSyntheticFixture(
     expiresAt: candidateExpiresAt,
     restartDeadlineAt,
     mirrors: opts.mirrors ?? null,
+    ...(ensMirrorAdmission ? { ensMirrorAdmission } : {}),
     privatePractice: null,
     extraStateRoots: null,
     ...(opts.expectedTelegram ? { expectedTelegram: opts.expectedTelegram } : {}),
@@ -1477,9 +1503,9 @@ async function createSyntheticFixture(
     approval: {
       recordFile: approvalRecordFile,
       trustFile: approvalTrustFile,
-      expectedTrustPublicKeySha256: canonicalPublicKeyIdentity(
-        approvalAuthority.trust,
-      ),
+      ...(opts.ensPage?.unpinned ? {} : {
+        expectedTrustPublicKeySha256: canonicalPublicKeyIdentity(approvalAuthority.trust),
+      }),
     },
     primaryBuild: {
       buildInputsFile: primaryBuild.buildInputsFile,
@@ -1499,6 +1525,7 @@ async function createSyntheticFixture(
       successorContainers,
       ...(opts.expectedTelegram ? { expectedTelegram: opts.expectedTelegram } : {}),
       ...(opts.mirrors ? { mirrors: opts.mirrors } : {}),
+      ...(ensMirrorAdmission ? { ensMirrorAdmission } : {}),
       issuedAt: candidateIssuedAt,
       ...(opts.omitCandidateExpiresAt ? {} : { expiresAt: candidateExpiresAt }),
       signingAdmissionPaths: {
@@ -1531,6 +1558,7 @@ async function createSyntheticFixture(
     priorPolicyBody,
     originalPlanBody,
     approvalParameters,
+    ensMirrorAdmission,
     hostIssuer,
     approvalAuthority,
     approvalBody,
@@ -2800,6 +2828,45 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     assert.equal(failed.code, 1);
     assert.deepEqual(JSON.parse(failed.stderr.trim().split("\n").at(-1)!), { error: missing, next: WEB2_UPGRADE_PREPARE_NEXT[missing] });
     assert.match(WEB2_UPGRADE_PREPARE_NEXT[missing]!, /^[^{}\n]+\.$/);
+  });
+
+  it("takes the new page of the ENS name only for this site, release, name and key", async (t) => {
+    const fixed = { config: { expectedIpns: ENS_IPNS } }, both = [INSTALLED_PAGE, NEW_PAGE];
+    const published = { recorded: INSTALLED_PAGE }, invalid = "web2_prepare_ens_admission_invalid";
+    const site = { ensName: published, mirrors: both, ensPage: fixed };
+    const cases: [name: string, options: SyntheticFixtureOptions, refusal?: string][] = [
+      ["the key that the server made", site],
+      ["nothing published yet", { ...site, ensName: {}, ensPage: {} }],
+      ["a site without an ENS name gets one", { mirrors: [NEW_PAGE], ensPage: {} }],
+      ["another site", { ...site, ensPage: { ...fixed, installationId: "0x" + "45".repeat(32) } }, invalid],
+      ["another release", { ...site, ensPage: { ...fixed, receipt: { sourceCommit: GEN1_SOURCE_HEAD } } }, invalid],
+      ["another community", { ...site, ensPage: { ...fixed, receipt: { expectedCommunityId: "0x" + "77".repeat(32) } } }, invalid],
+      ["other bytes than the digest", { ...site, ensPage: { ...fixed, damage: "admission" } }, invalid],
+      ["another archive", { ...site, ensPage: { ...fixed, damage: "archive" } }, invalid],
+      ["another name", { ...site, ensPage: { config: { ...fixed.config, ens: "other-test.eth" } } }, "web2_prepare_ens_name_changed"],
+      ["another key", { ...site, ensPage: { config: { expectedIpns: ipnsKey(0x66) } } }, "web2_prepare_ens_key_changed"],
+      ["the key left open", { ...site, ensPage: {} }, "web2_prepare_ens_key_changed"],
+      ["a list without the new page", { ...site, mirrors: [INSTALLED_PAGE] }, "web2_prepare_mirrors_page_missing"],
+      ["no own list", { ensName: published, ensPage: fixed }, "web2_prepare_mirrors_page_missing"],
+      ["an approver's key that is not fixed", { ...site, ensPage: { ...fixed, unpinned: true } }, "web2_prepare_ens_approval_pin_required"],
+    ];
+    for (const [name, options, refusal] of cases) {
+      const fx = await createSyntheticFixture({ listener: { prior: options.ensName !== undefined, candidate: "listed" }, ...options });
+      t.after(() => fx.cleanup());
+      const prepared = prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+      if (refusal) {
+        await assert.rejects(prepared, { message: refusal }, name);
+        continue;
+      }
+      const { outputPaths } = await prepared, { file, sha256: admissionSha256 } = fx.ensMirrorAdmission!;
+      const expectedIpns = options.ensPage?.config?.expectedIpns;
+      const diff = await readPrivateJSON<Web2UpgradeReviewDiff>(outputPaths.reviewDiffFile);
+      assert.deepEqual(diff.ensMirror, { ens: "listener-test.eth", rootCid: NEW_PAGE, admissionSha256, ...(expectedIpns ? { expectedIpns } : {}) }, name);
+      const request = await readPrivateJSON<Web2UpgradeSigningRequest>(outputPaths.signingRequestFile);
+      assert.equal(request.successorPolicyBody.ensMirrorAdmissionSha256, admissionSha256, name);
+      const operation = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outputPaths.operationConfigFile);
+      assert.equal(operation.ensMirrorAdmissionFile, file, name);
+    }
   });
 
   it("accepts the ENS mirror key only in the shape the installed service accepts", async (t) => {
