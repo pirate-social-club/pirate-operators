@@ -162,7 +162,7 @@ export function createProductionDanceApi(input: {
     );
     return value as T;
   }
-  async function post<T>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
+  async function post<T>(path: string, body: unknown, signal: AbortSignal, outlivesPage = false): Promise<T> {
     const owner = input.owner.currentOwner();
     if (!owner || lifetime.signal.aborted) throw new DanceClientError("dance_account_changed");
     const check = () => {
@@ -175,10 +175,11 @@ export function createProductionDanceApi(input: {
     check();
     const response = await (input.fetcher ?? fetch)("/api/dance/" + path, {
       method: "POST",
+      keepalive: outlivesPage,
       credentials: "same-origin",
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.any([signal, lifetime.signal]),
+      ...(outlivesPage ? {} : { signal: AbortSignal.any([signal, lifetime.signal]) }),
       headers: {
         "content-type": "application/json",
         "x-csrf-token": owner.csrf,
@@ -310,6 +311,8 @@ export function createProductionDanceApi(input: {
           ...(consentVersion !== undefined ? { consentVersion } : {}),
         },
         signal,
+        // The reviewer is told they can leave, so leaving must not cancel it.
+        true,
       );
       assertBlindReceipt(receipt, id, commandId);
       return receipt;

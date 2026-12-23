@@ -5,7 +5,7 @@
 import { resolve } from "node:path";
 import { CommunityError, hashJson, insist, object } from "../packages/community/common.ts";
 import { artifact, catalogBinding, cloudflareAccounts, competingWorkers, custodyRecord, deployedInstallation, emptyCatalog,
-  emptyDatabase, writerLists, type Replies, type Row } from "./launch-journal-values.ts";
+  emptyDatabase, everyPage, writerLists, type Replies, type Row } from "./launch-journal-values.ts";
 import { destination, options, report } from "./launch-cli.ts";
 
 export interface CapturePorts {
@@ -65,7 +65,16 @@ function cloudflareReply(url: string, reply: Row, sql?: string): Row {
     out.result_info = fields(info, ["total_count", "total_pages", "count", "page", "per_page"]);
   }
   const path = new URL(url).pathname, result = reply.result;
-  if (path.endsWith("/workers/workers")) {
+  if (path.endsWith("/d1/database")) {
+    out.result = list(result, row => fields(row, ["name"]));
+  } else if (path.endsWith("/r2/buckets")) {
+    const page = object(result);
+    insist(!page.cursor && !page.truncated && !object(reply.result_info ?? {}).is_truncated &&
+      !object(reply.result_info ?? {}).truncated, "journal_values_readback_incomplete");
+    out.result = list(page.buckets, row => fields(row, ["name"]));
+    const total = object(reply.result_info ?? {}).total_count;
+    insist(total === undefined || total === (out.result as unknown[]).length, "journal_values_readback_incomplete");
+  } else if (path.endsWith("/workers/workers")) {
     out.result = list(result, (row) => fields(row, ["name", "deployed_on"]));
   } else if (path.endsWith("/settings")) {
     out.result = { bindings: list(object(result).bindings ?? [], (row) => fields(row, ["name", "type"])) };
@@ -154,8 +163,29 @@ export async function captureInventory(files: { config: string; custody: string;
   return { phase, undeployedWorkers, sha256 };
 }
 
+/** A queue consumer cannot exist without its queue. Return names only,
+ * to the caller's private pipe. Never infer absence from a refused read. */
+export async function captureNames(account: string, ports = live) {
+  insist(/^[0-9a-f]{32}$/.test(account), "launch_arguments_invalid");
+  const base = cloudflareAccounts + account;
+  const { source } = recorder(ports, "CLOUDFLARE_API_TOKEN");
+  const names = (items: unknown, key = "name") => {
+    insist(Array.isArray(items), "journal_values_readback_incomplete");
+    const result = items.map(item => object(item)[key]);
+    insist(new Set(result).size === result.length && result.every(v => typeof v === "string" && v),
+      "journal_values_readback_incomplete");
+    return result;
+  };
+  const workers = names(await everyPage(source, base + "/workers/workers"));
+  const queues = names(await everyPage(source, base + "/queues"), "queue_name");
+  const databases = names(await everyPage(source, base + "/d1/database"));
+  const buckets = names((await source.take(base + "/r2/buckets")).result);
+  return { workers, queues, databases, buckets };
+}
+
 if (import.meta.main) await report(async () => {
   const [command, ...rest] = process.argv.slice(2);
+  if (command === "names") return { ok: true, names: await captureNames(options(rest, ["account"]).account) };
   if (command === "databases") return { ok: true, ...await captureDatabases(options(rest, ["config", "publishing", "recognition"])) };
   if (command === "catalog") return { ok: true, ...await captureCatalog(options(rest, ["binding", "output"])) };
   insist(command === "inventory", "launch_arguments_invalid");

@@ -389,6 +389,33 @@ test("a durable unmined seal prevents a different signature even if the reader f
   assert.deepEqual(f.chain.state.sent, []);
 });
 
+test("a replacement repeats the stored call exactly, or is refused", async () => {
+  const f = await fixture();
+  const commitment = await f.close(await f.attach());
+  f.at(cutoffAt + 60000, 8);
+  const seal = f.intent({ kind: "seal", nonce: "8", commitment });
+  const signed = await f.sender.prepare(seal);
+  await f.run(`INSERT INTO reward_drawing_intents(sender, nonce, program_id, offer_id, kind,
+    commitment, terms_json, hash, raw, prepared_at) VALUES(?, '8', ?, ?, 'seal', ?, NULL, ?, ?, ?)`,
+    wallet, f.profile.programId, f.terms.offerId, commitment, signed.hash, signed.raw, cutoffAt + 60000);
+  assert.equal(await f.sender.outpriced!(signed), false);
+  f.chain.state.baseFee = 30_000_001;
+  f.chain.state.pending = 9; // the first may still be waiting in the pool
+  assert.equal(await f.sender.outpriced!(signed), true);
+  for (const change of [{ kind: "miss", commitment: f.marker }, { commitment: hashText("roster") },
+    { replaces: hashText("other") }] as Partial<DrawingIntent>[])
+    await assert.rejects(f.sender.prepare({ ...seal, replaces: signed.hash, ...change }), refusal("drawing_intent_stored"));
+  const next = await f.sender.prepare({ ...seal, replaces: signed.hash });
+  const tx = parseTransaction(next.raw as Hex);
+  assert.deepEqual([tx.nonce, tx.data, tx.gas, tx.maxFeePerGas, tx.maxPriorityFeePerGas],
+    [8, commitment, 150_000n, 300_000_000n, 1n]);
+  f.chain.state.baseFee = 300_000_001;
+  await assert.rejects(f.sender.prepare({ ...seal, replaces: signed.hash }), refusal("drawing_fee_ceiling"));
+  for (const stored of [signed, next])
+    await assert.rejects(f.sender.outpriced!(stored), refusal("drawing_fee_ceiling"));
+  assert.deepEqual(f.chain.state.sent, []);
+});
+
 test("the authority refuses malformed song and time fields even with a matching commitment", async () => {
   const f = await fixture();
   for (const [change, code] of [

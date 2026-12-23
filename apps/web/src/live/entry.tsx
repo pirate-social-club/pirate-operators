@@ -55,6 +55,7 @@ import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
+import { holdWallet } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -90,6 +91,7 @@ import type {
   ShellFeatureContext,
   ShellIntegrations,
 } from "../shell/interfaces.ts";
+import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
@@ -135,7 +137,7 @@ async function moss() {
 }
 /** The learner's consent, signed by their MOSS account. */
 const mossWallet: KaraokeWallet = {
-  async signConsent(request) {
+  signConsent: (request) => holdWallet("shared", async () => {
     const mega = await moss();
     await mega.connect();
     // MOSS validates typed data itself; the SDK README names the payload "value".
@@ -147,7 +149,7 @@ const mossWallet: KaraokeWallet = {
     if (signed.status !== "success" || !signed.signature)
       throw new ShownError("Your score wasn’t signed.");
     return signed.signature;
-  },
+  }),
 };
 
 function karaokeAvailable(caps: CommunityCapabilities | null) {
@@ -504,6 +506,30 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               : null;
           },
           set: switchDanceSong,
+        }
+      : undefined;
+  async function changeSong(postId: string, change: "title" | "withdraw", body: object) {
+    await post(`/api/operator/songs/${postId}/${change}`, body, session()?.csrf).catch((failure) => {
+      // `post` words every 403 as a failed load.
+      throw failure instanceof CommunityRequestError && failure.status === 403
+        ? new Error("You can’t change this song. Reload and try again.")
+        : failure;
+    });
+    const gen = bootGeneration,
+      read = ++feedReads;
+    try {
+      const next = await readFeed();
+      if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
+        showFeed(read, next);
+    } catch {
+      toast.info("Saved. Reload to see it.");
+    }
+  }
+  const songOperator = () =>
+    boot() && !settling() && session()?.operator === true
+      ? {
+          retitle: (postId: string, title: string) => changeSong(postId, "title", { title }),
+          withdraw: (postId: string) => changeSong(postId, "withdraw", {}),
         }
       : undefined;
   const danceNavigation = () => boot() && danceAvailable() ? {
@@ -1234,6 +1260,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         firstRead = undefined;
         setNotOpen(true);
       } else if (gen === bootGeneration) {
+        const capabilitiesAnswered = stagedCapabilities?.gen === gen && stagedCapabilities.ready;
         setNotOpen(false);
         setOffline(failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError"));
         setIdentityProblem(failure instanceof IdentityValidationError ? failure.message : undefined);
@@ -1242,6 +1269,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           clearScopedState({ clearPublic: true, clearCapabilities: true });
         }
         setError(true);
+        // An answer that came first waited for the community. Release it, as one
+        // that comes after the failure is, or the wallet page loads for ever.
+        if (capabilitiesAnswered) setCapabilitiesReady(true);
         setLoadError(
           failure instanceof IdentityValidationError || failure instanceof CommunityRequestError
             ? failure.message
@@ -1387,7 +1417,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function settleSignIn(attempt: number) {
     setSignInSheet(null);
     const mega = await signInGuard.awaitActive(attempt, moss());
-    await signInOnce(mega, attempt);
+    await holdWallet("shared", () => signInOnce(mega, attempt));
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -1409,7 +1439,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (cleared) {
         setSignInSheet(null);
         try {
-          await signInOnce(mega, attempt);
+          await holdWallet("shared", () => signInOnce(mega, attempt));
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
           declined = error instanceof SignInCancelledByUser;
@@ -1692,7 +1722,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return {
         tone: "blocked",
         title: "Not available here",
-        description: "",
+        description:
+          capabilities()?.upload === true && capabilities()?.publication === true
+            ? "Sign in with the owner’s wallet to post songs."
+            : "",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),
         onAction: () => void refresh(),
@@ -2300,7 +2333,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <DeferredFeatureBoundary
           feature="Dance"
           asMain
-          loadingLabel="Loading Dance…"
+          loadingFallback={
+            <div class="live-study-overlay overflow-y-auto">
+              <DancePageLoading
+                kind={danceLoadingKind(dancing())}
+                onBack={closeDance}
+              />
+            </div>
+          }
           exitLabel="Back to community"
           onExit={closeDance}
         >
@@ -2520,6 +2560,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
                 danceSongSwitch: danceSongSwitch(),
+                songOperator: songOperator(),
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
                 props.integrations?.publicPosting === undefined

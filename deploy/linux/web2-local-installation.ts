@@ -560,6 +560,13 @@ export async function createWeb2Installation(
     return parsed as PublishingActivationRestartIntent;
   }
   const controller = await createLocalController(selected.target, lease);
+  // Each Docker command has its own limit. A clock over several of them would
+  // also count the evidence saved in between and fail a start on a slow disk.
+  const serviceStop = signal ?? new AbortController().signal;
+  // Creating or restarting containers has no clock of its own either: each
+  // Docker command in it has a limit. A service stop does not cut it short,
+  // because a half-created container is refused at the next start.
+  const unhurried = new AbortController().signal;
   // A restart changes StartedAt for both features. An unchanged companion
   // must already have been applied on these instances, or be covered by the
   // exact restart intent being resumed. Never certify a staged file on sight.
@@ -813,7 +820,7 @@ export async function createWeb2Installation(
         : undefined,
     );
     const admission = await host();
-    const actual = await controller.inspectHost(AbortSignal.timeout(45000));
+    const actual = await controller.inspectHost(serviceStop);
     assert(
       actual.supported && actual.fingerprint === selected.hostFingerprint,
       "web2_installed_host_changed",
@@ -1072,7 +1079,7 @@ export async function createWeb2Installation(
     const base = { ...selectionFor(selectedBody), installationId: body.installationId };
     try {
       await authorize(body.draft, body.planId, body.generation, false, verificationScope);
-      const state = await controller.inspect(AbortSignal.timeout(45000));
+      const state = await controller.inspect(serviceStop);
       if (!selected.activeUpgrade) {
         const intent = await optionalRecord(
           join(selected.planDirectory, "web2-start-intent.json"),
@@ -1277,7 +1284,7 @@ export async function createWeb2Installation(
           );
           // A completed upgrade must already have its successor container(s) on
           // the host; control-service restart never silently recreates missing resources.
-          const state = await controller.inspect(AbortSignal.timeout(45000));
+          const state = await controller.inspect(serviceStop);
           assert(
             state.resources.every((r) => r.actual !== null),
             "original_start_effect_uncertain",
@@ -1312,7 +1319,7 @@ export async function createWeb2Installation(
               "original_start_intent_changed",
             );
             // A lost create reply does not authorize creating/adopting missing resources.
-            const state = await controller.inspect(AbortSignal.timeout(45000));
+            const state = await controller.inspect(serviceStop);
             assert(
               state.resources.every((r) => r.actual !== null),
               "original_start_effect_uncertain",
@@ -1321,13 +1328,13 @@ export async function createWeb2Installation(
           } else {
             await retain(selected.planDirectory, "web2-start-intent", intent);
             await current();
-            await controller.create(AbortSignal.timeout(180000), current);
+            await controller.create(unhurried, current);
           }
         }
         await retainPublicIngress(ingress, lease);
         await current();
         if (neverStarted) await checkVacancy?.(body, true);
-        await controller.start(AbortSignal.timeout(120000), current);
+        await controller.start(serviceStop, current);
         const probe = await waitForUpstreamReadiness(body, originalBody, current);
         await current();
         await ensurePublicIngress(current);
@@ -1356,9 +1363,7 @@ export async function createWeb2Installation(
           false,
           verificationScope,
         );
-        const before = await controller.inspect(
-          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-        );
+        const before = await controller.inspect(serviceStop);
         for (const row of before.resources) {
           insist(
             row.actual !== null &&
@@ -1436,9 +1441,7 @@ export async function createWeb2Installation(
           await checkCurrent();
         };
         const admission = await checkCurrent();
-        const before = await controller.inspect(
-          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-        );
+        const before = await controller.inspect(serviceStop);
         for (const row of before.resources) {
           insist(
             row.actual !== null &&
@@ -1573,7 +1576,7 @@ export async function createWeb2Installation(
             409,
           );
           await controller.start(
-            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            unhurried,
             assertStartBuffer,
           );
         } else {
@@ -1625,12 +1628,12 @@ export async function createWeb2Installation(
           }
           if (!allStopped) {
             await controller.stopForRestart(
-              AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
+              unhurried,
               assertStopBuffer,
             );
           }
           await controller.start(
-            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            unhurried,
             assertStartBuffer,
           );
         }
@@ -1673,9 +1676,7 @@ export async function createWeb2Installation(
             "web2_activation_companion_changed",
             409,
           );
-        const after = await controller.inspect(
-          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-        );
+        const after = await controller.inspect(serviceStop);
         for (const row of after.resources) {
           insist(
             row.actual !== null &&
@@ -1753,9 +1754,7 @@ export async function createWeb2Installation(
           true,
           verificationScope,
         );
-        const before = await controller.inspect(
-          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-        );
+        const before = await controller.inspect(serviceStop);
         for (const row of before.resources) {
           insist(
             row.actual !== null &&
@@ -1842,9 +1841,7 @@ export async function createWeb2Installation(
           await checkCurrent();
         };
         const admission = await checkCurrent();
-        const before = await controller.inspect(
-          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-        );
+        const before = await controller.inspect(serviceStop);
         for (const row of before.resources) {
           insist(
             row.actual !== null &&
@@ -1974,7 +1971,7 @@ export async function createWeb2Installation(
             409,
           );
           await controller.start(
-            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            unhurried,
             assertStartBuffer,
           );
         } else {
@@ -2029,12 +2026,12 @@ export async function createWeb2Installation(
           }
           if (!allStopped) {
             await controller.stopForRestart(
-              AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * containerCount),
+              unhurried,
               assertStopBuffer,
             );
           }
           await controller.start(
-            AbortSignal.timeout(CONTAINER_START_BUDGET_MS * containerCount),
+            unhurried,
             assertStartBuffer,
           );
         }
@@ -2072,9 +2069,7 @@ export async function createWeb2Installation(
             "web2_activation_companion_changed",
             409,
           );
-        const after = await controller.inspect(
-          AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-        );
+        const after = await controller.inspect(serviceStop);
         for (const row of after.resources) {
           insist(
             row.actual !== null &&
@@ -2203,9 +2198,7 @@ export async function createWeb2Installation(
             );
           };
           await current();
-          const state = await controller.inspect(
-            AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-          );
+          const state = await controller.inspect(serviceStop);
           if (state.resources.every((r) => r.actual?.State.Running)) {
             await ensurePublicIngress(current);
           }
@@ -2248,9 +2241,7 @@ export async function createWeb2Installation(
             );
           };
           await current();
-          const state = await controller.inspect(
-            AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS),
-          );
+          const state = await controller.inspect(serviceStop);
           if (state.resources.every((r) => r.actual?.State.Running)) {
             await ensurePublicIngress(current);
           }

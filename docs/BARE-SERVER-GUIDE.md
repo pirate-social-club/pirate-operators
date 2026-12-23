@@ -4,6 +4,10 @@ This guide takes one community from an empty Linux server to a public HTTPS site
 
 ## What you receive and from whom
 
+Version 1 has no public download and no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
+
+The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Nobody has finished this route on a server yet.
+
 Collect everything in this table before you rent a server. Each item has a role, because one person can hold several roles. Where nobody is named for an item in version 1, the table says so. An item without a provider stops you at the step shown.
 
 | Item | Provided by | What you get | Needed in | State in version 1 |
@@ -15,11 +19,13 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Signing site | `service_operator` | Its HTTPS address, and by another route its `closureSha256` | Step 5 | No release document names a site or its operator. That operator deploys the site from a source checkout, because the operator tools do not hold that command. Ask who runs it before you rent |
 | Registrar | `service_operator` | Its address and revision, the name of its key in Infisical, a grant with room for one more community, and the public funder address | Step 4 | Shared by all communities. Nobody is named to give room to an outside team |
 | Sponsorship | `service_operator` | Confirmation that the signing site pays the network fee of the owner’s activation | Step 10 | Arranged for each site. Nobody is named for outside teams |
-| Infisical and Cloudflare access | `service_operator` | Two Infisical projects, a signed-in CLI profile, a machine identity that reads one folder, and a Cloudflare account | Step 4 | Your own accounts, or the ones of the operator who helps you |
+| Infisical and Cloudflare access | `service_operator` | Two Infisical projects, a signed-in CLI profile, a machine identity that reads one folder, and a Cloudflare account with the Workers Paid plan, an R2 subscription and a `workers.dev` name | Step 4 | Your own accounts, or the ones of the operator who helps you. Workers Paid costs at least 5 USD a month (at the time of writing) |
+| Two computers | `service_operator` | The server, with Ubuntu 24.04 on x86-64, and a separate Linux x86-64 computer for the operator | Steps 1 and 3 | Your own. [Below](#choose-these-values-first) are the server’s requirements |
 | Song recognition | `service_operator` | An ACRCloud account in which you can create one project and one bucket | Step 4 | See the limit at the end of step 4 |
 | Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the public MegaETH testnet faucet at `https://testnet.megaeth.com` (at the time of writing) |
-| Karaoke test token | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
+| Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
+| First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
 | Swarm writer and gateway, for Live only | `service_operator` | Two HTTPS addresses, and a running writer that accepts your site | Before step 5 | Nobody is named to run one. Without it, leave Live out |
 | Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
@@ -55,7 +61,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | ENS name, optional | One name such as `your-name.eth` that the owner controls. Needs a release with the ENS page, a free IPNS name at Filebase and a small Ethereum fee, once | Owner |
 | `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
 | Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
-| Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. No release document says how to create one, so ask the operator of the signing site, and open it once before the setup day | Owner |
+| Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. Choose “Create account” on `https://account.megaeth.com`, before the setup day. An ordinary Ethereum wallet does not work here | Owner |
 | Registration prefix | `pirate-` and up to 48 lowercase letters, digits or hyphens, not ending in a hyphen | Operator |
 | Publishing prefix | The same rule, and a different name | Operator |
 | Chain endpoint | `https://carrot.megaeth.com/rpc`, or another HTTPS address without a login or query | Operator |
@@ -126,7 +132,7 @@ It must print `owned-committed-lock`. An earlier form of this check accepted onl
 
 The archive has 21 operator commands. The [list near the end](#the-21-operator-commands) shows where each is used and has a check that all are present. Run it now.
 
-Run every later operator command from this folder. In a new shell, repeat the `cd`, `export PATH` and `umask` lines. Some commands refuse any environment variable they do not expect, so define this Bash function in each shell. `OPERATOR_PROFILE` is the signed-in Infisical profile.
+Run every later operator command from this folder. In a new shell, repeat the `cd`, `export PATH` and `umask` lines, and set again every value you use, such as `RPC` and `DIRECTORY` from step 2. Some commands refuse any environment variable they do not expect, so define this Bash function in each shell. `OPERATOR_PROFILE` is the signed-in Infisical profile.
 
 ```sh
 export INFISICAL_PROFILE="$OPERATOR_PROFILE"
@@ -159,6 +165,7 @@ Most names in the commands are explained where they first appear. These are not,
 | `SITE`, `SITE_HOSTNAME`, `PUBLISHING_PREFIX`, `SIGNING_ORIGIN` | The values you chose or received, from the tables above |
 | `PUBLISHING_ORIGIN`, `RECOGNITION_ORIGIN` | The two Worker addresses, without a slash at the end |
 | `WORKERS`, `WORKERS_SHA256` | The Worker file and the digest that came by another route |
+| `ACCOUNT_ID` | The 32-character ID of the Cloudflare account |
 | `BOOTSTRAP_TOKEN_ID`, `CLOUD_TOKEN_ID` | The 32-character IDs of the creation token and the automation token |
 | `ADMIN_DESTINATION` | The administrator’s SSH destination, `<user>@<server>` |
 | `COMMITMENT` | The `commitment` that the setup program prints, after the reviewer has approved it |
@@ -325,7 +332,7 @@ Now set `STEP_TERMS` to the Dance terms, `STEP` to `dance`, and run `TERMS_ARGS`
 | `launch_contract_shared_changed`, `launch_contract_fee_oracle_changed` | A shared contract differs from `INPUTS`. Stop and ask the reviewer |
 | Any result of `send` other than `sent` | Final hold. Never send again. Give the output to the reviewer |
 
-Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. It has the Learning address and the whole Dance `source`. A site with Study, Karaoke or Dance needs both contracts, because Study and Karaoke are set up only together with Dance. A site with no activity skips this step.
+Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. It has the Learning address and the whole Dance `source`. A site with Study, Karaoke or Dance needs both contracts, because Study and Karaoke are set up only together with Dance. A site with songs only skips this step, and approval 4 later.
 
 ## Step 3. Prepare the server
 
@@ -455,6 +462,35 @@ To undo it, remove the file and put the old value back. The Handshake name is th
 sudo rm /etc/sysctl.d/60-pirate-hns-ports.conf
 sudo sysctl -w "net.ipv4.ip_unprivileged_port_start=$(cat "$HOME/port-floor-before")"
 ```
+
+### Check for discard before setup
+
+Run `findmnt -no TARGET,OPTIONS --target PATH` for Docker's data directory
+(normally `/var/lib/docker`), the containerd store if used, the site release
+and its data directory. Use the nearest existing parent for a new directory.
+Check `systemctl is-enabled fstrim.timer` and `systemctl is-active fstrim.timer`.
+
+Setup checks the filesystems in its space report. If it finds the mount option
+`discard`, it lists the affected mounts and the timer status and continues.
+On a slow virtual disk, deleting files can stall database writes and take the
+site offline. Setup leaves mount options and the timer alone.
+
+Keep a copy of `/etc/fstab` before editing it. For each listed mount managed
+there, remove only `discard` from its options. If another tool manages a
+mount, check its configuration with the server owner.
+
+After editing, run these commands in order.
+
+```sh
+sudo systemctl daemon-reload
+sudo findmnt --verify
+```
+
+Reboot during maintenance only after the reload succeeds and verification
+reports no new errors. Repeat the checks after reboot.
+
+Weekly `fstrim` sends the same requests in a batch, so check the schedule with `systemctl list-timers --all fstrim.timer`
+and plan for a quiet time. An unknown status means setup could not verify it.
 
 ### Run setup for the first time
 
@@ -893,7 +929,7 @@ Every site needs these, for step 9. Write them now, as `TERMS`, and have the own
 
 | Field | Meaning |
 | --- | --- |
-| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period |
+| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops, so ten songs in ten years is only an example |
 | `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. The example is 0.01 test ETH for all ten songs together |
 | `requestCap` | Moderation requests, from `1` to `100` |
 | `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
@@ -979,7 +1015,14 @@ On `attended_wizard_ready` the page is open. Setup prints the path of a private 
 
 The setup service, `pirate-web2-attended.service`, is a transient systemd unit. No SSH session owns it, so a lost connection cannot stop it, and you need no `tmux`. It runs with `KillMode=control-group`, and Caddy is in the same group. If the main process ends unexpectedly, systemd ends the rest, and no old public page stays open. Never start it with `systemd-run --pty` or `--pipe`.
 
-Do not reboot the server from here until the permanent site runs. Turn off automatic reboots for the day. Setup has already enabled the permanent unit, so a reboot starts that unit and not the setup service. The setup page, its code and its pairing are then gone, and the setup program answers `controller_already_running`. If a reboot happens anyway, do this.
+Do not reboot the server from here until the permanent site runs. Turn off automatic reboots with the commands below, and any reboot or maintenance planned at the hosting provider. Setup has already enabled the permanent unit, so a reboot starts that unit and not the setup service. The setup page, its code and its pairing are then gone, and the setup program answers `controller_already_running`. If a reboot happens anyway, follow the two points after the commands.
+
+```sh
+echo 'Unattended-Upgrade::Automatic-Reboot "false";' | sudo tee /etc/apt/apt.conf.d/99-pirate-setup-no-reboot
+apt-config dump Unattended-Upgrade::Automatic-Reboot
+```
+
+The last line must end in `"false";`. When the permanent site runs, remove the file with `sudo rm /etc/apt/apt.conf.d/99-pirate-setup-no-reboot` if you want your earlier setting back.
 
 1. Before approval 2, nothing is installed or registered. If the operator has already armed registration, ask the reviewer first. Otherwise the administrator stops the permanent unit with `sudo systemctl stop "$WEB_UNIT"`, checks that it is `inactive` and runs setup again without `--approve`. The owner pairs again with the new code. If setup answers `attended_not_released`, stop and ask the reviewer.
 2. After approval 2, leave the permanent unit as it is and start nothing. The single session is broken. The operator and the reviewer compare the records first.
@@ -1039,8 +1082,8 @@ Only when setup was started in the foreground of a private terminal: type `pair`
 The owner does this in the browser, except where another role is named.
 
 1. On “Name your community”, enter the public name and choose Continue. An avatar and a cover are optional.
-2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail.
-3. In Addresses, choose “Add domain”, and enter the hostname without a scheme or path. Then choose Continue.
+2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail, and copying one again does not help.
+3. In Addresses, choose “Add domain”. The page shows the hostname from `choices.json` and refuses any other. Choose Continue.
 4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
 5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
 
@@ -1067,7 +1110,16 @@ The owner does this in the browser, except where another role is named.
 
 ## Step 8. Approve the installation
 
-There are four approvals. For each one the owner compares the community, address, server, wallet and publisher with the values the operator read to them from the review record. Stop on a difference. Do not reload the tab or send a request twice. From “Connect wallet” the owner has 30 days for approvals 1 and 2, and may stop between them. If less than 15 minutes are left before approval 1, the page shows “Waiting for a new approval” with a time, and continues by itself then.
+There are four approvals. For each one the owner compares what the page shows with the values the operator read to them from the review record. Stop on a difference.
+
+| Approval | The page shows |
+| --- | --- |
+| 1 | Community, address and the full address of the connected wallet |
+| 2 | Community, address and “This server” |
+| 3 | The full address of the owner’s wallet, “This server” as publisher, the dates and the limits |
+| 4 | Community and address |
+
+Do not reload the tab or send a request twice. From “Connect wallet” the owner has 30 days for approvals 1 and 2, and may stop between them. If less than 15 minutes are left before approval 1, the page shows “Waiting for a new approval” with a time, and continues by itself then.
 
 ### Prepare registration
 
@@ -1273,10 +1325,10 @@ jq -n --arg directory "$PACKAGE_DIR" --arg prefix "$PUBLISHING_PREFIX" --arg pla
   --slurpfile values "$JOURNAL_VALUES" --slurpfile registration "$SIGNED_REGISTRATION" \
   --slurpfile recognition "$SIGNED_RECOGNITION" --slurpfile trust "$SERVICE_TRUST" \
   '{directory: $directory, inputs: {prefix: $prefix, planId: $plan,
-    publishing: {schema: "pirate.managed-publishing-service/1", origin: $origin,
+    publishing: ({schema: "pirate.managed-publishing-service/1", origin: $origin,
       journal: ($values[0].publishing | {epoch, restoreAnchorSha256}), registrations: [$registration[0]],
-      disabledAdmissionReferences: [],
-      privatePracticeTargets: {($community): $services[0].learning.contract}},
+      disabledAdmissionReferences: []}
+      + (if $services[0] | has("learning") then {privatePracticeTargets: {($community): $services[0].learning.contract}} else {} end)),
     recognition: $recognition[0], trust: $trust[0],
     admissionMigrationName: "0005_managed_publishing_admission.sql",
     admissionWindowRotationMigrationName: "0006_managed_publishing_admission_window_rotation.sql",
@@ -1295,6 +1347,7 @@ Calculate the draft digest, then write `CONFIG`. `STATE_DIR` is a new empty priv
 ```sh
 node harness/launch-digest.ts draft --file "$PLAN_COPY" --sha256 "$PLAN_COPY_SHA256" \
   --plan-id "$(jq -r .planId "$INSTALL_PLAN")" --plan-digest "$(jq -r .planDigest "$INSTALL_PLAN")"
+: "${ACCOUNT_ID:?set it to the Cloudflare account ID}"
 write_config() {
   jq -n --slurpfile report "$PACKAGE_REPORT" --slurpfile service "$SERVICE_TRUST" --slurpfile host "$HOST_TRUST" \
     --slurpfile inputs "$INPUTS_TRUST" --slurpfile policy "$ENROLLMENT_POLICY" --slurpfile plan "$INSTALL_PLAN" \
@@ -1389,6 +1442,8 @@ The recorded deployment took 59 seconds. The command gives up after at most 25 m
 
 ### Initialize and seal
 
+For the [attended handoff](self-hosting/launch-break.md), use its two groups and short lifetimes. Do not mix its commands with the manual path below. Its second health check after approval 4 uses the same health approval. Stop with less than 16 minutes left, including when the owner returns a day later.
+
 These actions go through a launcher that signs in as the machine identity from step 4. Each action needs its own approval, saved in Infisical. The operator and reviewer both print the values. `VALID_HOURS` is 720 here, 30 days, so that one set of approvals serves this step and step 10, also when the owner returns another day. They are deleted at the end of step 10.
 
 ```sh
@@ -1418,7 +1473,7 @@ export INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
 MACHINE_ARGS=(--config "$CONFIG" --commitment "$MANAGED_COMMITMENT" --project "$AUTOMATION_PROJECT")
 ```
 
-Typing the login is the normal way here. `harness/launch-managed-login.ts` can read it from Infisical instead, but only for an installation ID that begins with `pirate-`. [Read the machine login from Infisical](BARE-SERVER-REFERENCE.md#read-the-machine-login-from-infisical) has its rules.
+Typing the login is the normal way here. `harness/launch-managed-login.ts` can read it from Infisical for the installation ID made from the hostname. [Read the machine login from Infisical](BARE-SERVER-REFERENCE.md#read-the-machine-login-from-infisical) has its rules.
 
 Only if the deployment’s reply was lost or unclear, read it back now. This creates nothing.
 
@@ -1487,7 +1542,7 @@ It prints the same seal digest and `"admitted":false`. Allow a few minutes. The 
 
 3. The operator runs `setup`, and confirms that dates, songs, pin additions, bytes, recognition requests and fee equal the accepted terms. The owner chooses Approve.
 
-The page attaches publishing by itself. This took 104 seconds, and the application can restart meanwhile. Then the page shows the fourth approval, and the owner waits again.
+The page attaches publishing by itself. This took 104 seconds, and the application can restart meanwhile. Then the page shows the fourth approval, and the owner waits again. A site with songs only has no fourth approval and goes to its last page.
 
 ### Attach and check health
 
@@ -1510,9 +1565,11 @@ node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT
 )
 ```
 
-Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows the fourth approval, then run `attach` again with a new output name. Both must pass before approval 4. Tell the owner to expect about 10 minutes.
+Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows the fourth approval, or on a site with songs only its last page, then run `attach` again with a new output name. Both must pass before approval 4. Tell the owner to expect about 10 minutes.
 
 ### Approval 4, “Turn on Study, Karaoke, and Dance”
+
+A site with songs only skips this section and continues at [Wait for the network to settle](#wait-for-the-network-to-settle).
 
 This approval sends a transaction, so it is more than a signature. It also names the owner’s wallet as the one that decides Dance results, for ten years.
 
@@ -1591,7 +1648,7 @@ node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT
 
 `observe` must report `closed`. The Wizard reads the settlement every 30 seconds, or up to every 10 minutes if the service was unreachable. `health` must pass again, now against a safe block. Use a new output name for each try. Expect 2 to 10 minutes after the activation, and usually less for the registration because it is older. After 20 minutes without `closed`, call the reviewer.
 
-Once both have passed, the machine approvals have done their work. The Infisical administrator deletes these five values from the automation folder, so that they end with setup and not after 30 days: `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
+Once both have passed, the machine approvals have done their work. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
 
 ```sh
 unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
@@ -1604,7 +1661,9 @@ This is the first time the setup service stops. The administrator does this only
 ```sh
 . "$HOME/server.env"
 release_run web2-host-inspect-cli.ts "$INSTALLATION_FILE" > "$OUT/inspect-before-stop.json"
-jq -e '.installation.configurationRevision.activeRevision == 2' "$OUT/inspect-before-stop.json"
+# 2 after approval 4. Set 1 for a site with songs only.
+ACTIVE_REVISION=2
+jq -e --argjson revision "$ACTIVE_REVISION" '.installation.configurationRevision.activeRevision == $revision' "$OUT/inspect-before-stop.json"
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
 ```
 
@@ -1763,7 +1822,7 @@ The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68
 | 9 and 10, later actions | `managed-machine.ts` |  | Yes | `machine_existing_operation_required` |
 | 10, approval 4 | `launch-approval4.ts` |  | Yes | `launch_arguments_invalid` |
 | Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
-| 9 and 10, optional | `launch-managed-login.ts` | Only for an installation ID that begins with `pirate-` | Yes | `managed_login_arguments_refused` |
+| 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | Yes | `managed_login_arguments_refused` |
 
 `operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
 

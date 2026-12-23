@@ -12,7 +12,7 @@ export async function walletJourney(input: {
   origin: string; signer: Session; learner: Session; peer: Session; offerId: string;
   cutoffAt: number; state: { now: number }; pool: RewardChain; veryUrls: string[];
   checkPending: (chain: RewardChain, nonce: string) => Promise<void>;
-  db: D1Database; send: (request: Request, chain: RewardChain) => Promise<Response>;
+  db: D1Database; send: (request: Request, chain: RewardChain, away: boolean) => Promise<Response>;
 }) {
   const { origin, signer, learner, peer, offerId, cutoffAt, state, veryUrls, db } = input;
   let mined: RewardChain["guard"] | undefined;
@@ -26,13 +26,13 @@ export async function walletJourney(input: {
       return mined && owner === learner.wallet ? "250" : "0";
     },
   };
-  function send(user: Session, path: string, body?: object, owner = user.accountId) {
+  function send(user: Session, path: string, body?: object, owner = user.accountId, away = false) {
     return input.send(new Request(origin + path, {
       method: body ? "POST" : "GET",
       headers: { cookie: user.cookie, origin, "x-csrf-token": user.csrf,
         ...(body ? { "content-type": "application/json" } : { "x-pirate-reward-owner": owner }) },
       body: body ? JSON.stringify(body) : undefined,
-    }), chain);
+    }), chain, away);
   }
   async function call<T>(user: Session, path: string, body?: object, status = 200,
     owner = user.accountId): Promise<T> {
@@ -130,6 +130,30 @@ export async function walletJourney(input: {
   assert.deepEqual(await credit(learner), waiting);
   assert.equal(await reserved(), "500");
 
+  // While the Karaoke operator is away, a sent payment can still be followed,
+  // cancelled and settled. No new payment or claim is taken.
+  async function away<T>(user: Session, route: string, body?: object, status = 200): Promise<T> {
+    const response = await send(user, route, body, user.accountId, true);
+    assert.equal(response.status, status, route + " returned " + response.status);
+    return await response.json() as T;
+  }
+  assert.deepEqual((await away<RewardCreditList>(learner, credits)).items, [waiting]);
+  assert.equal((await away<RewardWalletView>(learner, "/api/rewards/wallet")).address, learner.wallet);
+  const page = await away<{ payments: RewardPayment[] }>(signer, "/api/operator/rewards");
+  assert.deepEqual(page.payments, [submitted]);
+  assert.deepEqual(await away(signer, path + "/outcome", ack), submitted);
+  assert.deepEqual(await away(signer, path + "/reconcile", {}), submitted);
+  for (const [user, route, body] of [
+    [signer, path + "/dispatch", { attemptId: "attempt_group_02", action: "pay" }],
+    [signer, payments, prepare],
+    [peer, claim(omitted.credit_id), {}],
+  ] as const)
+    assert.equal((await away<{ error: string }>(user, route, body, 503)).error,
+      "web2_quicknet_publication_authority_conflict");
+  const cancelling = await away<RewardPayment>(signer, path + "/dispatch",
+    { attemptId: "attempt_group_03", action: "cancel" });
+  assert.equal(cancelling.attempts.length, 2);
+
   // Only a confirmed guard receipt can turn acknowledgement into payment.
   mined = await minedPaymentGuard({
     chainId: 6343, sender: payment.sender, recipient: learner.wallet, token: payment.token,
@@ -137,7 +161,7 @@ export async function walletJourney(input: {
     logIndex: 2, amountAtomic: "250",
   }, payment.guardNonce);
   // The server commits, but the operator loses the response before decoding it.
-  const lost = await send(signer, path + "/outcome", ack);
+  const lost = await send(signer, path + "/outcome", ack, signer.accountId, true);
   await lost.body?.cancel();
   assert.equal((await credit(learner)).claim.payout_status, "confirmed");
   assert.equal(await reserved(), "250");
@@ -145,7 +169,7 @@ export async function walletJourney(input: {
   assert.equal(paid.state, "confirmed");
   assert.equal(paid.transactionHash, hash);
   assert.equal(paid.guardNonce, payment.guardNonce);
-  assert.equal(paid.attempts.length, 1);
+  assert.equal(paid.attempts.length, 2);
   assert.deepEqual(await acknowledge(), paid);
   assert.deepEqual(await call(signer, path + "/reconcile", {}), paid);
   assert.deepEqual(await prepareAgain(), paid);

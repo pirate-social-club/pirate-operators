@@ -10,6 +10,7 @@ import {
   rewardWalletIdentity,
   sendHostedReward,
 } from "./hosted-send.ts";
+import { holdWallet } from "./wallet-lock.ts";
 import {
   sameSendIntent,
   sameSendQuote,
@@ -230,7 +231,9 @@ export function mossSponsoredSendDependencies(options: {
       return {
         async restoreAuthorization() {
           const view = check();
-          await connectRewardWallet(view.address, load);
+          await holdWallet("shared", () =>
+            connectRewardWallet(view.address, load),
+          );
           return !disposed && rewardWalletIdentity(check()) === identity;
         },
         async approveRecorded(record, action = "pay") {
@@ -267,7 +270,9 @@ export function mossSponsoredSendDependencies(options: {
     },
     async reauthorize(signal) {
       if (signal.aborted) return false;
-      await connectRewardWallet(check().address, load);
+      await holdWallet("shared", () =>
+        connectRewardWallet(check().address, load),
+      );
       return !signal.aborted;
     },
     ...(!adapter

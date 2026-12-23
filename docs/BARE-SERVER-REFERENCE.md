@@ -208,7 +208,7 @@ The profile is refused with `reward_quicknet_profile` unless all of these are tr
 - The Karaoke operator and issuer are different addresses with different key files.
 - The publisher in `roles.publisherCustody` of the provisioning file matches the Karaoke issuer address. Otherwise provisioning stops with `web2_quicknet_publication_authority_conflict`.
 - `graph.maintenanceConfiguration.intervalSeconds` is `60`, even without Live. Otherwise the policy is refused with `web2_drawing_requires_60s`.
-- `graph.allowedOrigins` lists `https://bridge.very.org`, `https://verify.very.org`, `https://api.drand.sh` and the origin of `rpcUrl`.
+- `graph.allowedOrigins` lists `https://bridge.very.org`, `https://verify.very.org`, `https://api.drand.sh`, `https://api2.drand.sh`, `https://api3.drand.sh` and the origin of `rpcUrl`. The three drand addresses serve the same public random values, and the site asks them in that order. Only the first is required. Without the others a drawing waits while the first one is down.
 
 Calculate `resultSourceHash` from the operator tools folder. Set `KARAOKE_OPERATOR`, `KARAOKE_ISSUER`, `LEARNING_CONTRACT` and `TOKEN` to the four addresses in the same policy. Compare the output with an independent copy. If the hash is wrong, the site can start but it has no authority to run a drawing.
 
@@ -1627,7 +1627,7 @@ The service issuer writes the registration input with the schema `pirate.managed
 }
 ```
 
-Because approval 4 activates a second configuration, `privatePracticeTargets` must pin this community’s Learning contract, from `launch-contracts-result.json`, under the community ID calculated in [Choose the community key and deploy the contracts](BARE-SERVER-GUIDE.md#step-2-community-key-and-contracts).
+A site with songs only has no Learning contract and leaves out `privatePracticeTargets`. On any other site, because approval 4 activates a second configuration, `privatePracticeTargets` must pin this community’s Learning contract, from `launch-contracts-result.json`, under the community ID calculated in [Choose the community key and deploy the contracts](BARE-SERVER-GUIDE.md#step-2-community-key-and-contracts).
 
 `CONFIG` can only be completed after `package` has run. It has exactly these fields.
 
@@ -1814,7 +1814,7 @@ The site sends the opening transaction from the drawing account, waits for the s
 
 ### Close and seal it
 
-The seal fixes the list of entries before the random result exists. The site does this by itself on its 60-second maintenance clock. After the close, once the chain confirms that time, it closes entries, sends the seal from the drawing account and confirms it. After the random result is public it settles the drawing. A drawing takes at most 500 entries.
+The seal fixes the list of entries before the random result exists. The site does this by itself on its 60-second maintenance clock. After the close, once the chain confirms that time, it closes entries, sends the seal from the drawing account and confirms it. After the random result is public it settles the drawing. If no source gives the random value, the site logs `reward_round_no_source`, tries again on the next tick, and the panel says that the drawing is waiting for the random value. Waiting does not change the result. A drawing takes at most 500 entries.
 
 Nobody needs to be present. Check the panel after the close and again after the result. It shows a button only when a step is two ticks late or blocked: “Continue opening”, “Close entries”, “Continue sealing”, “Settle drawing” or “Record missed drawing”. Choose it once and refresh. If the panel says “The seal deadline passed. This drawing pays nobody.”, the site records the missed drawing itself after the deadline. Never send a transaction from the drawing account by hand.
 
@@ -1904,7 +1904,7 @@ If the connection drops, inspect first. The song may already be adopted. If the 
 
 Skip this if you type the machine login as in [step 9 of the guide](BARE-SERVER-GUIDE.md#initialize-and-seal). `harness/launch-managed-login.ts` reads the login from Infisical and hands it to one command, so that nobody types it. It has not been used live for a new installation.
 
-It works only if the installation ID begins with `pirate-`, has at most 40 characters after that and does not end in `-publish`. The setup program makes the ID from the hostname, so this fits only a hostname such as `pirate-example.org`. The publishing prefix must be the installation ID with `-publish` added.
+Use the installation ID made from the hostname, at most 47 characters, without a final `-publish`. The separate publishing prefix starts with `pirate-` and comes from the one recognition writer in the approved configuration.
 
 `LOGIN_PROJECT` is the operator’s Infisical project. Save `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` there, in `/services/<publishing prefix>/bootstrap`. `--login-project` is required, and it must differ from `--project`, the automation project, so that the login is not kept in the project that it opens. The same project twice is refused with `managed_login_project_reused`.
 
@@ -1913,7 +1913,7 @@ clean_env node harness/launch-managed-login.ts --installation "$SITE" health \
   --login-project "$LOGIN_PROJECT" "${MACHINE_ARGS[@]}"
 ```
 
-The word after the installation is `init`, `attach`, `health` or `seal`. `seal` also takes the values in `CUSTODY_PINS`. There is no route for `recover` or for the song actions. The two login variables must not be set in the shell. For another Infisical site or environment, add `--infisical-url` and `--infisical-environment`. They go to the launched command too.
+The word after the installation is `recover`, `init`, `attach`, `health` or `seal`. `seal` also takes the values in `CUSTODY_PINS`. There is no route for the song actions. The two login variables must not be set in the shell. For another Infisical site or environment, add `--infisical-url` and `--infisical-environment`. They go to the launched command too.
 
 ## Recovery notes
 

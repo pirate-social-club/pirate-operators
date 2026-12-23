@@ -1,5 +1,5 @@
 import { releaseExpired } from "./group-reserve.ts";
-import { insist, token } from "../community/common.ts";
+import { CommunityError, insist, token } from "../community/common.ts";
 import type {
   ClaimOutcome,
   RewardPrincipal,
@@ -344,13 +344,28 @@ export class RewardClaims {
       const { scope, externalNullifier } = rewardProgramScope(
         this.store.program,
       );
-      const subject = await this.provider.subject(
-        row.provider_id,
-        Uint8Array.from(Buffer.from(row.key_hex, "hex")),
-        externalNullifier,
-        row.challenge,
-        row.expires_at,
-      );
+      let subject: string | null;
+      try {
+        subject = await this.provider.subject(
+          row.provider_id,
+          Uint8Array.from(Buffer.from(row.key_hex, "hex")),
+          externalNullifier,
+          row.challenge,
+          row.expires_at,
+        );
+      } catch (error) {
+        if (error instanceof CommunityError) throw error;
+        // No answer from Very says nothing about the scan, so the code stays open.
+        insist(
+          !(error instanceof Error && error.message === "provider_unavailable_or_invalid"),
+          "reward_verification_unavailable",
+          503,
+        );
+        // Very answered: the scan was cancelled, failed or does not prove this
+        // request. The session is finished, so free the winner to start another.
+        await this.expireIntent(id);
+        return this.readIntent(principal, id, false);
+      }
       if (subject !== null) {
         const subjectHash = rewardSubject(scope, subject),
           current = row;

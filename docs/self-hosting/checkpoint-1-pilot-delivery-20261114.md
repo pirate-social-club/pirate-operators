@@ -8,6 +8,8 @@ The current Wizard and registrar implement the Web2 pilot described below. Keep 
 
 Acceptance for each case starts from a fresh paired Wizard. Record the chosen name, the resolver or gateway and browser used, independent installation verification, the community identity, and the actual origin for sign-in and posting. An HNS visitor must reach the community at `club.<tld>`. For ENS, exercise native resolution and try `https://<name>.eth.limo` in an ordinary browser. Verify the community and song served by each path. Then test the wallet, sign-in, Study and posting against the chosen API origin with third-party cookies blocked. Report any unsupported action at the address where it fails. An ENS contenthash that opens a static release proves the read path only. See the [ENS gateway documentation](https://docs.ens.domains/dweb/intro/). The installed song and restart rehearsal can proceed on ordinary HTTPS while the other entry paths are built.
 
+On December 23, 2026 the workspace_owner decided that the community's Handshake and `.eth` names launch with v1. This supersedes every statement below that makes HNS or ENS optional for the release, independent of it or deferred; a Web2-only operator may still run without names.
+
 ## Existing Web2 pilot
 
 The [November 28 onboarding decision](community-storage-onboarding.md) supersedes the original public media custody and invite-gated registration assignments for new communities. The earlier invited-pilot evidence below describes that implementation. Setup is permissionless after domain control, controller authorization and independent verification of the installed site. Optional fee sponsorship has a separate policy.

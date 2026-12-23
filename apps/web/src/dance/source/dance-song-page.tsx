@@ -19,7 +19,11 @@ import {
   IconCaretRight,
   Type,
 } from "../../design-system.ts";
+import { deviceRunsVerifierApp } from "../../lib/verifier-device.ts";
+import { ErrorState } from "../../ui/error-state.tsx";
 import { privateAccessLost } from "../client.ts";
+import { DANCE_PAGE, DanceGridSkeleton, DancePageHeader } from "../dance-page.tsx";
+import { PhoneHandoff } from "../phone-handoff.tsx";
 import type { AnyDanceReview } from "../capture.ts";
 import type { DanceConsentPolicy } from "../../../../../packages/dance/contracts.ts";
 import { DanceRecorderPanel } from "./dance-recorder-panel.tsx";
@@ -409,41 +413,32 @@ export function DanceSongPage(props: DanceSongPageProps) {
   return (
     <div
       role={recording() ? undefined : "main"}
-      class="mx-auto flex min-h-dvh w-full max-w-2xl flex-col gap-3 px-4 pb-4"
+      class={DANCE_PAGE}
       data-dance-song={phase()}
     >
       <Show when={!recording()}>
-        <div class="flex h-14 items-center justify-between">
-          <button
-            class="flex size-11 items-center justify-center"
-            aria-label="Back to song"
-            type="button"
-            onClick={props.onBack}
-          >
-            <IconArrowLeft class="size-5" />
-          </button>
-          <Type as="h1" variant="h3" class="text-lg font-semibold leading-7">
-            Dances
-          </Type>
-          <span aria-hidden="true" class="size-11" />
-        </div>
+        <DancePageHeader title="Dances" backLabel="Back to song" onBack={props.onBack} />
       </Show>
       <Show when={phase() === "loading"}>
-        <p aria-busy="true">Loading dances…</p>
+        <DanceGridSkeleton />
       </Show>
       <Show when={phase() === "anonymous"}>
-        <p>Sign in to do this dance.</p>
-        <Button variant="secondary" onClick={props.onSignIn}>
-          Sign in
-        </Button>
+        <ErrorState
+          page
+          tone="calm"
+          title="Sign in to do this dance"
+          primaryAction={{ label: "Sign in", onClick: props.onSignIn }}
+        />
       </Show>
       <Show when={phase() === "error"}>
-        <p role="alert">Couldn’t load dances.</p>
-        <Button variant="secondary" onClick={() => void load()}>
-          Check again
-        </Button>
+        <ErrorState
+          page
+          error
+          tone="failed"
+          title="Couldn’t load dances"
+          primaryAction={{ label: "Try again", onClick: () => void load() }}
+        />
       </Show>
-      <Show when={!postingAllowed() && !selected()}><p class="text-sm text-muted-foreground">Recording is available on mobile.</p></Show>
       <Show when={value()} keyed>
         {(shown) => (
           <>
@@ -576,7 +571,6 @@ export function DanceSongPage(props: DanceSongPageProps) {
                         <Type as="h2" variant="h3" class="sr-only">
                           Dance
                         </Type>
-                        <Show when={!postingAllowed()}><p class="text-sm">Recording is available on mobile.</p></Show>
                         <Show when={busy()}>
                           <p aria-busy="true">Checking your recording…</p>
                         </Show>
@@ -629,6 +623,18 @@ export function DanceSongPage(props: DanceSongPageProps) {
                                       <p>
                                         Not available here.
                                       </p>
+                                    </Show>
+                                    <Show
+                                      when={
+                                        !postingAllowed() &&
+                                        !deviceRunsVerifierApp() &&
+                                        target.recordingAllowed &&
+                                        shown.consent.admission === "admitted" &&
+                                        (!latest() ||
+                                        !danceReviewPending(latest()!))
+                                      }
+                                    >
+                                      <PhoneHandoff />
                                     </Show>
                                     <Show
                                       when={

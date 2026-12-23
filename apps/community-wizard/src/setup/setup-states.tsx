@@ -129,16 +129,19 @@ export function WaitPage(props: WaitPageProps) {
   );
 }
 
+const FIRST_SONG = "Your first song needs three MP3 files: the full song, the instrumental and the vocals.";
+
 /** The owner's break before approval 3, while the operator delivers publishing. */
 export function PublishingGapPage(props: { reconnecting?: boolean }) {
   return (
     <SetupShell>
       <section aria-live="polite" class="flex flex-col items-center gap-5">
         <IconCheckCircle class="size-14 text-success" />
-        <StateText line="We’ll need you for approval 3. Come back in this browser." title="You can leave now" />
+        <StateText line="Your operator will tell you when approval 3 is ready. Come back in this browser." title="You can leave now" />
         <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
           {props.reconnecting ? "Reconnecting. Your setup is saved." : "Preparing publishing"}
         </Type>
+        <Type as="p" class="text-center" variant="body">{FIRST_SONG}</Type>
       </section>
     </SetupShell>
   );
@@ -153,7 +156,7 @@ const STATUSES: Record<Exclude<StatusKind, "live">, { title: string; line: strin
   "transaction-failed": { title: "Setup can’t continue", line: "A network transaction failed." },
   "connection-lost": {
     title: "Lost connection to your server",
-    line: "Reconnect, then reload this page.",
+    line: "Run your ssh command again, then reload this page.",
     action: "Reload",
   },
   "session-ended": {
@@ -197,6 +200,9 @@ export function StatusPage(props: StatusPageProps) {
             <>
               <IconCheckCircle class="size-14 text-success" />
               <StateText line={props.domain} title="Your community is live" />
+              <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
+                Post when your operator says the site is ready. {FIRST_SONG}
+              </Type>
               <div class="flex justify-center pt-2">
                 <a class={cn(buttonVariants({ size: "lg" }), "px-7")} href={props.href ?? `https://${props.domain}`}>
                   Open community

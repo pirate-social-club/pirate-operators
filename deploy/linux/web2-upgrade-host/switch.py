@@ -1,0 +1,209 @@
+"""The part of an upgrade with downtime."""
+from base import Stop, require, say
+
+
+class Switch:
+    """The part with downtime. Every effect is a call on `h`, so the offline
+    model in test/fixtures/web2-upgrade-host-model.py can cut it at any point.
+
+    Rule: neither unit file changes unless BOTH units are disabled on disk. A
+    reboot then starts neither, whatever the files say and whatever phase the
+    upgrade journal has, including `starting_predecessor`. Both are enabled
+    again only when both files belong to the generation in the boot record.
+
+    A unit of our own repeats the command at boot. It is there from just before
+    the stop until the end, so a power cut needs nobody."""
+
+    def __init__(self, h, plan):
+        self.h, self.p = h, plan
+        self.web, self.agent = plan["web"], plan["agent"]
+        self.down = False
+
+    def run(self):
+        """Exit 1 promises that the old site still runs. Once this or an earlier
+        run has stopped it, every failure is 5 and names the saved stage."""
+        try:
+            return self.advance()
+        except Stop as stop:
+            failure = stop
+        except (OSError, ValueError, KeyError) as error:
+            failure = Stop("unexpected_error", kind=type(error).__name__)
+        stage = self.h.stage()
+        if failure.status == 1 and (self.down or stage not in ("ready", "rolled_back") or not self.h.active(self.web)):
+            failure.status = 5
+        if failure.status == 1:
+            self.h.disarm()  # The old site runs, so the next boot has nothing to do.
+        failure.facts.setdefault("stage", stage)
+        raise failure
+
+    def advance(self):
+        stage = self.h.stage()
+        if stage not in ("done", "rolled_back"):
+            self.h.check_docker()  # Neither release can start with another client.
+        if stage == "ready":
+            self.check_approval()
+            self.h.arm()
+            self.hold()
+            stage = self.mark("held")
+        if stage == "held":
+            stage = self.mark(self.upgrade())
+        if stage == "undo":
+            stage = self.mark(self.go_back())
+        if stage in ("forward", "back"):
+            side = "new" if stage == "forward" else "old"
+            # A killed upgrade tool leaves its lock, and no service starts over it.
+            require(self.h.tool("release-control"), "upgrade_lock_not_released", 5,
+                    next="The upgrade tool may still be running. Repeat the command. Nothing is lost.")
+            self.settle(side)
+            if side == "old":
+                require(self.h.site_answers(), "old_site_does_not_answer", 5,
+                        next="The old version is started but does not answer yet. Repeat the command. Nothing is lost.")
+            stage = self.mark("done" if side == "new" else "rolled_back")
+        self.h.disarm()
+        return stage
+
+    def check_approval(self):
+        """A long time can pass between the preparation and this moment, and the
+        upgrade tool never reads the last moment to begin."""
+        try:
+            require(self.h.owner_approved(), "owner_approval_needed_again")
+            require(not self.h.approval_expired(), "last_moment_to_begin_passed")
+            self.h.verify_owner()
+            self.h.check_space()  # Last, right before the stop, and never after it.
+        except Stop:
+            if not self.h.active(self.web):
+                self.settle("old")  # An earlier run was cut while it stopped the site.
+            raise
+
+    def mark(self, stage):
+        self.h.save_stage(stage)
+        return stage
+
+    def hold(self):
+        for unit in (self.web, self.agent):
+            require(self.h.read_unit(unit) == self.p["old"][unit], "installed_unit_changed", unit=unit)
+        self.down = True
+        if self.h.active(self.web):
+            self.h.terminate(self.web)
+        left = self.h.leftovers()
+        if left:
+            # The old service reclaims its own stale lock. The upgrade does not.
+            self.h.systemctl("reset-failed", self.web)
+            self.h.systemctl("start", self.web)
+            require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, found=left)
+            self.down = False
+            raise Stop("old_service_did_not_release", found=left)
+        self.disable()
+
+    def disable(self):
+        # The web unit wants the agent, so it goes first and returns last.
+        for unit in (self.web, self.agent):
+            self.h.systemctl("disable", unit)
+        self.h.sync_enablement()
+        self.require_disabled()
+
+    def require_disabled(self):
+        require(not any(self.h.enabled(u) for u in (self.web, self.agent)), "units_not_held")
+
+    def replace(self, unit, side):
+        """Only while held and stopped. systemd may still hold the old text, so
+        nothing starts before a reload and a check that none is pending."""
+        data = self.p[side][unit]
+        if self.h.read_unit(unit) != data:
+            self.require_disabled()
+            self.h.terminate(unit)
+            if unit == self.agent:
+                self.agent_released()
+            self.h.write_unit(unit, data)
+
+    def agent_released(self):
+        """An agent that was killed leaves its lock. Its own next start may take
+        over that lock, so let the same agent start and stop cleanly once."""
+        if self.h.agent_leftovers():
+            self.h.systemctl("start", self.agent)
+            self.h.terminate(self.agent)
+            left = self.h.agent_leftovers()
+            require(not left, "agent_did_not_release", 5, found=left)
+
+    def start(self, unit, side):
+        self.h.systemctl("daemon-reload")
+        require(self.h.read_unit(unit) == self.p[side][unit] and not self.h.reload_needed(unit), "unit_not_loaded", unit=unit)
+        self.h.systemctl("start", unit)
+        require(self.h.active(unit), "unit_not_running", 5, unit=unit)
+
+    def upgrade(self):
+        """`forward`, `back` or `undo`. A new version that fails twice goes back.
+        Nobody has reached it, because the site opens only in `settle`."""
+        for _attempt in (1, 2):
+            state = self.h.status()
+            if state["state"] in ("rolling_back", "restoring"):
+                return "undo"
+            if state["state"] == "idle" and self.h.approval_expired():
+                say(status="last_moment_to_begin_passed")
+                return "back"  # Nothing has been upgraded, so the old site can return.
+            self.replace(self.agent, "new")
+            if not self.h.active(self.agent):
+                self.start(self.agent, "new")
+            # The tool asks for a recent safe block once more, and may wait for it.
+            if self.h.tool("upgrade", "--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"])):
+                return "forward"
+            state = self.h.status()
+            if state["state"] == "idle":
+                return "back"  # No journal, so the old container was not touched.
+            if state["state"] != "completed" and state["journalPhase"] != "starting":
+                return "undo"
+            # The reply was lost, or the new version did not answer yet.
+        return "forward" if state["state"] == "completed" else "undo"
+
+    def go_back(self):
+        """The tool decides whether it can still go back. Never force it. Before the
+        new version was started that is a rollback, and after it the backup of this
+        upgrade is restored. `undo` is saved first, so a repeat goes on with it."""
+        for _attempt in (1, 2):
+            found = self.h.status()
+            state, phase = found["state"], found.get("journalPhase")
+            if state == "completed":
+                require(found.get("activeGeneration") == self.h.facts["nextGeneration"] and found.get("forwardOnlyBoundaryCrossed") is True,
+                        "completed_state_unclear", 5)
+                return "forward"  # A person has finished the upgrade with the tool itself.
+            if state == "idle":
+                return "back"
+            if state == "restoring":
+                # Only a restore that already began may miss the unused new container.
+                self.h.tool("restore-backup", "--allow-absent-pre-swap-successor")
+            else:
+                self.h.tool("restore-backup" if phase == "starting" else "rollback")
+        found = self.h.status()
+        if found["state"] == "idle":
+            return "back"
+        if found["state"] == "in_progress" and found.get("journalPhase") == "starting":
+            self.mark("held")  # Nothing was restored, so a repeat may try the new version again.
+        raise Stop("going_back_incomplete", 5, journalPhase=found.get("journalPhase"), next="Repeat the command. Both services stay stopped until then.")
+
+    def settle(self, side):
+        if not self.matches(side):
+            self.disable()
+            self.replace(self.agent, side)
+            self.replace(self.web, side)
+        self.h.systemctl("daemon-reload")
+        # Agent first: alone it serves nobody, and it matches the boot record. The
+        # web unit follows only when the new agent has been accepted.
+        self.enable(self.agent)
+        if side == "new":
+            try:
+                self.h.verify_agent()
+            except Exception:  # An unreadable answer is a refusal too.
+                self.h.systemctl("disable", self.web)
+                self.h.sync_enablement()
+                raise
+        self.enable(self.web)
+        for unit in (self.agent, self.web):
+            if not self.h.active(unit):
+                self.start(unit, side)
+
+    def enable(self, unit):
+        self.h.systemctl("enable", unit)
+        self.h.sync_enablement()
+
+    def matches(self, side):
+        return all(self.h.read_unit(u) == self.p[side][u] for u in (self.web, self.agent))

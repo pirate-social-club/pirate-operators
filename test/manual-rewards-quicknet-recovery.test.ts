@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { paymentGuardNonce } from "../packages/rewards/guard-chain.ts";
 import { manualRewardsFixture, rewardHash } from "./manual-rewards-fixture.ts";
 
 // Resume at the durable two-singer settlement boundary, as in the scheduled
@@ -58,6 +59,71 @@ test("6343 delayed settlement never extends the cutoff window or releases an acc
     assert.equal((await f.claims.claim(a, "credit_000")).outcome, "accepted");
     assert.equal(await f.db.prepare("SELECT reserved_atomic FROM reward_inventory")
       .first<string>("reserved_atomic"), "250");
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("6343 settling a cancelled payment that a third account paid releases only that share", async () => {
+  const { f } = await settledPair();
+  try {
+    const [a] = f.principals, { store } = f, id = "payment_001";
+    const nonce = paymentGuardNonce(store.program, store.profile.payoutWallet, id);
+    await f.db.batch([
+      store.statement("UPDATE reward_credits SET claim_state='accepted' WHERE credit_id='credit_000'"),
+      store.statement(
+        `INSERT INTO reward_payments(payment_id,program_id,account_id,sender,recipient,amount_atomic,
+          state,minimum_block,prepared_at,dispatch_at,guard_nonce)
+         VALUES(?,?,?,?,?,'250','cancelled','101',1,1,?)`,
+        id, store.program, a.accountId, store.profile.payoutWallet, a.wallet, nonce,
+      ),
+      store.statement("INSERT INTO reward_payment_items VALUES(?,'credit_000','250')", id),
+    ]);
+    const third = "0x" + "99".repeat(20), hash = rewardHash(260);
+    const row = { ...f.receipt(hash, a.wallet, "250"), sender: third };
+    f.guards.set(nonce, {
+      ...f.guard(await store.paymentView(await store.payment(id)), hash, [row]), account: third,
+    });
+    // Nothing funds this fixture, so the new payment stops after the settlement.
+    await assert.rejects(f.payments.prepare("payment_002", a.accountId), /reward_reserve_not_funded/);
+    assert.equal((await store.payment(id)).state, "confirmed");
+    assert.equal((await store.credits(a.accountId))[0].paid_atomic, "250");
+    assert.deepEqual(
+      await store.statement("SELECT reserved_atomic,paid_atomic FROM reward_inventory").first(),
+      { reserved_atomic: "250", paid_atomic: "0" },
+    );
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("6343 a share held for a palm conflict returns to the reserve once, 30 days after the cutoff", async () => {
+  const { f, deadline } = await settledPair();
+  try {
+    const [a, b] = f.principals;
+    const reserved = () => f.db.prepare("SELECT reserved_atomic FROM reward_inventory")
+      .first<string>("reserved_atomic");
+    for (const [i, p] of [a, b].entries()) {
+      const intent = await f.claims.intent(p);
+      f.subjects.set("provider_" + (i + 1), "77");
+      assert.equal((await f.claims.readIntent(p, intent.intent_id)).state,
+        i === 0 ? "verified" : "subject_conflict");
+    }
+    assert.equal((await f.claims.claim(a, "credit_000")).outcome, "accepted");
+    const [held] = await f.store.credits(b.accountId);
+    f.setNow(deadline - 1);
+    await f.claims.expire();
+    assert.equal(await reserved(), "500");
+    assert.equal(f.store.creditView(held, f.now()).claim.status, "subject_conflict");
+    assert.equal((await f.claims.claim(b, held.credit_id)).outcome, "subject_conflict");
+    f.setNow(deadline);
+    await f.claims.expire();
+    await f.claims.expire();
+    // Only the accepted share is still owed.
+    assert.equal(await reserved(), "250");
+    assert.equal(f.store.creditView(held, f.now()).claim.status, "expired");
+    await assert.rejects(f.claims.claim(b, held.credit_id), /reward_credit_expired/);
+    assert.equal((await f.claims.claim(a, "credit_000")).outcome, "accepted");
   } finally {
     await f.dispose();
   }

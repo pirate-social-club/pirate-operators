@@ -4,9 +4,8 @@ import { ErrorState } from "../ui/error-state.tsx";
 
 /**
  * Notifications route matching Paper `Screens/Shell/Notifications` (`AMU-0`).
- * Live communities do not expose a notifications read yet, so this renders the
- * screen's empty state without inventing a server read. The app passes no
- * children; stories pass the planned rows and states.
+ * The app passes the member's list as children; without them this is the
+ * screen's empty state.
  */
 export function NotificationsPage(props: ParentProps) {
   return (

@@ -41,6 +41,7 @@ const scenarios = {
   prepared: "an acknowledged ticket without a socket closes empty",
   reservation: "Rewards off recovers a private reservation before owner insertion",
   owner: "Rewards off recovers a private reservation after owner insertion",
+  withdrawn: "a take left on a withdrawn song never blocks another song",
 } as const;
 for (const scenario of Object.keys(scenarios) as (keyof typeof scenarios)[])
   test("39a " + scenarios[scenario], { timeout: 180000 }, t => mounted(t, scenario));
@@ -59,12 +60,13 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
     communityIpfsTransport(app.deployment),
   );
   assert.ok(lyrics);
-  const alignment = alignmentResult(simulatedAlignment(lyrics.sourceText, {
-    mode: "characters", startMs: 1500, charMs: 50, spaceMs: 30, lineGapMs: 300,
-  }), lyrics, 120000);
-  await db.prepare(
-    "INSERT INTO song_alignments(operation_id,community_id,post_id,lyrics_revision,grant_hash,request_hash,request_json,state,result_json) VALUES('fixture',?,?,1,?,?,'{}','complete',?)",
-  ).bind(config.communityId, postId, hashText("grant"), hashText("request"), JSON.stringify(alignment)).run();
+  const align = (song: string, from: NonNullable<typeof lyrics>) => db.prepare(
+    "INSERT INTO song_alignments(operation_id,community_id,post_id,lyrics_revision,grant_hash,request_hash,request_json,state,result_json) VALUES(?,?,?,1,?,?,'{}','complete',?)",
+  ).bind("fixture:" + song, config.communityId, song, hashText("grant"), hashText("request"),
+    JSON.stringify(alignmentResult(simulatedAlignment(from.sourceText, {
+      mode: "characters", startMs: 1500, charMs: 50, spaceMs: 30, lineGapMs: 300,
+    }), from, 120000))).run();
+  await align(postId, lyrics);
 
   const now = Math.floor(Date.now() / 1000);
   const journal = operatorDatabase(":memory:", now);
@@ -139,13 +141,75 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
       const wallet = actor.session.mossAddress.toLowerCase();
       return {
         wallet, held: () => store.get<WalletState>("wallet:" + wallet),
-        create: () => actor.write("/api/karaoke/tickets", "POST", JSON.stringify({ postId }),
+        create: (song: string = postId) => actor.write("/api/karaoke/tickets", "POST", JSON.stringify({ postId: song }),
           { "content-type": "application/json", "x-study-account": wallet }),
         reload: () => app.fetch("/api/karaoke/attempt?postId=" + postId,
           { headers: { cookie: actor.cookie, "x-study-account": wallet } }),
       };
     };
     const first = singer(owner), second = singer(other);
+    if (scenario === "withdrawn") {
+      operator.HISTORY_RETENTION_DAYS = "30"; // The operator needs it to close a take.
+      await f.publish(owner);
+      const feed = await (await app.fetch("/api/feed")).json() as { posts: { manifest: { postId: string } }[] };
+      const next = feed.posts.map(({ manifest }) => manifest.postId).find(id => id !== postId);
+      assert.ok(next);
+      const receipt = await (await app.fetch(`/api/public/posts/${next}/proof`)).json() as
+        { post: Parameters<typeof publicLyricManifest>[0] };
+      const nextLyrics = await publicLyricManifest(receipt.post, communityIpfsTransport(app.deployment));
+      assert.ok(nextLyrics);
+      await align(next, nextLyrics);
+      const operatorAccount = await f.login("controller"), third = singer(operatorAccount);
+      const singers = [first, second, third];
+      for (const person of singers) {
+        const started = await person.create();
+        assert.equal(started.status, 200, await started.clone().text());
+      }
+      const left = await Promise.all(singers.map(async person => (await person.held())!.open!));
+      // An unfinished take on a song that is still here keeps its ticket.
+      const early = await first.create(next);
+      assert.deepEqual([early.status, (await early.json() as { error: string }).error], [409, "open_ticket_exists"]);
+
+      const withdrawn = await operatorAccount.write(`/api/operator/songs/${postId}/withdraw`, "POST", "{}",
+        { "content-type": "application/json" });
+      assert.equal(withdrawn.status, 200, await withdrawn.clone().text());
+      const singsNext = async (person: typeof first) => {
+        const started = await person.create(next);
+        assert.equal(started.status, 200, await started.clone().text());
+        const { ticket } = await started.json() as { ticket: Signed<Ticket> };
+        const held = await person.held();
+        assert.equal(held?.open?.ticketId, ticket.body.ticketId);
+        assert.equal(held.sequence, 2);
+      };
+      // Withdrawn alone is enough, before the ticket expires.
+      await singsNext(second);
+
+      // The third singer's take ended with a result that nobody has read.
+      const { ticketId, issuedAt, manifestSha256 } = left[2]!;
+      const manifest = journal.store.get<KaraokeManifest>("manifest:" + manifestSha256)!;
+      const ms = songEndMs(manifest), lastAudioAt = issuedAt + Math.ceil(ms / 1000);
+      journal.store.set("attempt:" + ticketId, { ticketId, attemptId: digest(ticketId), startedAt: issuedAt,
+        connected: false, disconnectedAt: lastAudioAt, lastAudioAt, failedLineIds: [],
+        ended: null, closing: null, finalized: false, generation: 1 } satisfies Attempt);
+      journal.store.set("words:" + ticketId, sungWords(manifest));
+      journal.store.set("audioRelay:" + ticketId, { resolvedThroughMs: ms, failedLineIds: [] });
+
+      const expiry = Math.max(...left.map(open => open.expiresAt));
+      journal.store.set("clock", expiry);
+      const clock = t.mock.method(Date, "now", () => expiry * 1000);
+      try {
+        await singsNext(first);
+        await singsNext(third);
+      } finally { clock.mock.restore(); }
+      // The first never sang, so has no result. The third's is kept where the
+      // withdrawn song's own page looks.
+      const kept = await store.entries("publicKaraokeResult:");
+      assert.deepEqual(kept.map(({ key }) => key), [`publicKaraokeResult:${third.wallet}:${postId}:${ticketId}`]);
+      const { result } = kept[0]!.value as { result: Signed<KaraokeResultBody> };
+      assert.deepEqual([result.body.ticketId, result.body.status], [ticketId, "completed"]);
+      assert.equal(await store.get(`lastTicket:${third.wallet}:${postId}`), ticketId);
+      return;
+    }
     if (scenario === "reservation" || scenario === "owner") {
       assert.equal(app.env.REWARDS_PROFILE_JSON, undefined);
       // Cut transport to durable storage at the two existing commit boundaries.

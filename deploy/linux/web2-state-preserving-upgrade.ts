@@ -58,8 +58,6 @@ import {
   hash,
   privateDirectory,
   privateFile,
-  processIdentity,
-  sameProcess,
   syncDirectory,
   type OperationLease,
   type ProcessIdentity,
@@ -117,6 +115,7 @@ import {
   type Web2TelegramOptIn,
 } from "./web2-telegram-release.ts";
 import { assertStartAllowed, createMaintenanceGuard } from "./maintenance-guard.ts";
+import { assertProcessAbsent } from "./web2-service-takeover.ts";
 import {
   publicIngressFrom,
   renderPublicIngress,
@@ -151,6 +150,7 @@ import {
   authenticateWeb2InstallEnrollment,
   registrationRecordedOnInclusion,
   ownWeb2ChainAuthority,
+  waitForSafeBlock,
   type Web2ChainAuthority,
   type Web2HostAdmission,
   type Web2InstallPlan,
@@ -170,6 +170,7 @@ import {
   type Web2UpgradeDanceRendererCustody,
   usesHostDanceRenderer,
 } from "./web2-upgrade-dance-renderer.ts";
+import { INITIALIZE_ANSWER_MS } from "./web2-initialize.ts";
 import {
   dockerFolders,
   requireUpgradeSpace,
@@ -178,6 +179,11 @@ import {
 
 /** A started generation may need more than a minute before it serves. */
 const READBACK_TIMEOUT_MS = 120_000;
+/** The new generation opens its database twice before it serves, and each may
+ * take that long on a slow disk. Its predecessor keeps the limits it was built with. */
+const SUCCESSOR_READBACK_TIMEOUT_MS = READBACK_TIMEOUT_MS + 2 * INITIALIZE_ANSWER_MS;
+/** How often a waiting readback checks that the container still runs. */
+const READBACK_CONTAINER_CHECK_MS = 10_000;
 
 export type Web2UpgradePhase =
   /** A Docker update stopped the predecessor, and the upgrade may be starting it. */
@@ -314,6 +320,8 @@ export interface Web2StatePreservingUpgradeInputs {
   trust: TrustAnchor;
   chain: Web2ChainAuthority;
   now: () => number;
+  /** Until when a safe block that is too old is waited for. Absent: not at all. */
+  waitForChainUntil?: number;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -2055,7 +2063,8 @@ async function verifyStartedUpstreamReadback(input: {
     "web2-initialize-receipt.json",
   );
   const deadline = Date.now() + input.timeoutMs;
-  let lastError: unknown;
+  let lastError: unknown,
+    nextContainerCheck = Date.now() + READBACK_CONTAINER_CHECK_MS;
 
   try {
     while (Date.now() <= deadline) {
@@ -2335,6 +2344,12 @@ async function verifyStartedUpstreamReadback(input: {
       } catch (error) {
         lastError = error;
         if (Date.now() >= deadline) break;
+        if (input.containerStates && Date.now() >= nextContainerCheck) {
+          // An ended container is never restarted by Docker. Do not wait for it.
+          const states = await input.containerStates().catch(() => undefined);
+          if (states?.some((row) => !row.running)) break;
+          nextContainerCheck = Date.now() + READBACK_CONTAINER_CHECK_MS;
+        }
         await delay(100);
       }
     }
@@ -2770,11 +2785,7 @@ async function reclaimMaintenanceGuardForRetry(
     return;
   }
   if (prior.holder && prior.holder.hostPid !== process.pid) {
-    const current = await processIdentity(prior.holder.hostPid);
-    assert(
-      !sameProcess(prior.holder, current),
-      "maintenance_original_owner_still_active",
-    );
+    await assertProcessAbsent(prior.holder);
   }
   await writeAtomicPrivateJson(guardPath, {
     schema: "pirate.maintenance-guard/1",
@@ -2787,6 +2798,28 @@ async function reclaimMaintenanceGuardForRetry(
     previousOperationId: prior.operationId ?? null,
     operationId: lease.operationId,
   });
+}
+
+/** The containers of a version that this operation already started once. Docker
+ * never restarts them, so after a power cut they are stopped and only this
+ * operation can start them. It starts the existing ones and never creates one. */
+async function runningStartedContainers(
+  controller: Awaited<ReturnType<typeof createLocalController>>,
+  beforeStart: () => Promise<void>,
+  checkCurrent: () => Promise<void>,
+  signal?: AbortSignal,
+  refusal = "web2_upgrade_completed_container_not_running",
+): Promise<ContainerInstance[]> {
+  let { resources } = await controller.inspect(signal ?? AbortSignal.timeout(45_000));
+  assert(resources.every((row) => row.actual), refusal);
+  if (!resources.every((row) => row.actual.State.Running === true)) {
+    await beforeStart();
+    ({ resources } = await controller.start(
+      signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+      checkCurrent,
+    ));
+  }
+  return extractRunningContainerInstances(resources, refusal);
 }
 
 async function cleanupStagingFiles(
@@ -3339,16 +3372,11 @@ async function runWeb2StatePreservingUpgrade(
       );
       let completedRunning: ContainerInstance[] = [];
       try {
-        const state = await successorController.inspect(
-          signal ?? AbortSignal.timeout(45_000),
-        );
-        assert(
-          state.resources.every((r) => r.actual?.State.Running === true),
-          "web2_upgrade_completed_container_not_running",
-        );
-        completedRunning = extractRunningContainerInstances(
-          state.resources,
-          "web2_upgrade_completed_container_not_running",
+        completedRunning = await runningStartedContainers(
+          successorController,
+          () => danceRenderer.require(captured.successorPolicy, captured.trust),
+          checkLeaseAndSignal,
+          signal,
         );
       } finally {
         await successorController.dispose();
@@ -3398,7 +3426,7 @@ async function runWeb2StatePreservingUpgrade(
         expectedSessionAuthorId: captured.readback?.expectedSessionAuthorId,
         expectedProfileDisplayName:
           captured.readback?.expectedProfileDisplayName,
-        timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
+        timeoutMs: captured.readback?.timeoutMs ?? SUCCESSOR_READBACK_TIMEOUT_MS,
         checkLive: checkLeaseAndSignal,
       });
       if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
@@ -3432,92 +3460,100 @@ async function runWeb2StatePreservingUpgrade(
       ? web2PrivatePracticeRevisionBinding(activePrivatePractice.body.privatePractice)
       : undefined;
   let registrationWitness: Hex | undefined;
-  const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
-    {
-      ...chain,
-      initialSetup: false,
-      registrationMayMove: registrationRecordedOnInclusion(originalPlan),
-      ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
-    },
-    originalPlan.draft,
-    (raw) => {
-      if (needsRegistrationWitness(originalPlan.draft))
-        registrationWitness = raw;
-    },
-  );
-  insist(
-    freshInstallEnrollment.schema === "pirate.linux-web2-enrollment-evidence/1",
-    "web2_upgrade_registration_not_confirmed",
-    409,
-  );
-  const freshEvidence = freshInstallEnrollment;
-  if (activePrivatePractice) {
+  // Both reads belong together: the approval is checked at the block that the
+  // registration was read at, so a late safe block needs both again.
+  const authorize = async () => {
+    const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
+      {
+        ...chain,
+        initialSetup: false,
+        registrationMayMove: registrationRecordedOnInclusion(originalPlan),
+        ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
+      },
+      originalPlan.draft,
+      (raw) => {
+        if (needsRegistrationWitness(originalPlan.draft))
+          registrationWitness = raw;
+      },
+    );
     insist(
-      freshEvidence.configurationRevision ===
-        activePrivatePractice.body.configurationRevision &&
-        /^[a-f0-9]{64}$/.test(freshEvidence.configurationSha256) &&
-        `0x${freshEvidence.configurationSha256}` ===
-          activePrivatePractice.body.configurationSha256,
-      "web2_upgrade_private_practice_activation_changed",
+      freshInstallEnrollment.schema === "pirate.linux-web2-enrollment-evidence/1",
+      "web2_upgrade_registration_not_confirmed",
       409,
     );
-  }
-  if (
-    originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
-  ) {
-    const revMatches = privatePracticeRevision
-      ? freshEvidence.configurationRevision ===
-          originalPlan.enrollment.configurationRevision
-        ? freshEvidence.configurationSha256 ===
-          originalPlan.enrollment.configurationSha256
-        : Number.isSafeInteger(freshEvidence.configurationRevision) &&
-          freshEvidence.configurationRevision >= 2 &&
-          freshEvidence.configurationRevision >
-            originalPlan.enrollment.configurationRevision &&
-          (privatePracticeRevision.configurationRevision === undefined ||
-            freshEvidence.configurationRevision ===
-              privatePracticeRevision.configurationRevision) &&
-          freshEvidence.configurationSha256 !==
+    const freshEvidence = freshInstallEnrollment;
+    if (activePrivatePractice) {
+      insist(
+        freshEvidence.configurationRevision ===
+          activePrivatePractice.body.configurationRevision &&
+          /^[a-f0-9]{64}$/.test(freshEvidence.configurationSha256) &&
+          `0x${freshEvidence.configurationSha256}` ===
+            activePrivatePractice.body.configurationSha256,
+        "web2_upgrade_private_practice_activation_changed",
+        409,
+      );
+    }
+    if (
+      originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
+    ) {
+      const revMatches = privatePracticeRevision
+        ? freshEvidence.configurationRevision ===
+            originalPlan.enrollment.configurationRevision
+          ? freshEvidence.configurationSha256 ===
             originalPlan.enrollment.configurationSha256
-      : freshEvidence.configurationRevision ===
-          originalPlan.enrollment.configurationRevision &&
-        freshEvidence.configurationSha256 ===
-          originalPlan.enrollment.configurationSha256;
-    insist(
-      freshEvidence.transactionHash === originalPlan.enrollment.transactionHash &&
-        freshEvidence.registrationBlock ===
-          originalPlan.enrollment.registrationBlock &&
-        freshEvidence.registrationBlockHash ===
-          originalPlan.enrollment.registrationBlockHash &&
-        revMatches,
-      "web2_upgrade_registration_lineage_changed",
-      409,
-    );
-  }
+          : Number.isSafeInteger(freshEvidence.configurationRevision) &&
+            freshEvidence.configurationRevision >= 2 &&
+            freshEvidence.configurationRevision >
+              originalPlan.enrollment.configurationRevision &&
+            (privatePracticeRevision.configurationRevision === undefined ||
+              freshEvidence.configurationRevision ===
+                privatePracticeRevision.configurationRevision) &&
+            freshEvidence.configurationSha256 !==
+              originalPlan.enrollment.configurationSha256
+        : freshEvidence.configurationRevision ===
+            originalPlan.enrollment.configurationRevision &&
+          freshEvidence.configurationSha256 ===
+            originalPlan.enrollment.configurationSha256;
+      insist(
+        freshEvidence.transactionHash === originalPlan.enrollment.transactionHash &&
+          freshEvidence.registrationBlock ===
+            originalPlan.enrollment.registrationBlock &&
+          freshEvidence.registrationBlockHash ===
+            originalPlan.enrollment.registrationBlockHash &&
+          revMatches,
+        "web2_upgrade_registration_lineage_changed",
+        409,
+      );
+    }
 
-  const successorPlanBody: Web2InstallPlan = {
-    schema: "pirate.linux-web2-install-plan/1",
-    planId: originalPlan.planId,
-    installationId: lease.installationId,
-    durableScope: successorPolicy.graph.durableScope,
-    generation: successorPolicy.generation,
-    draft: originalPlan.draft,
-    releaseArtifactDigest: bootstrap.artifactDigest,
-    releaseSourceDigest: bootstrap.sourceDigest,
-    ...(originalPlan.publishingAttachmentDigest
-      ? { publishingAttachmentDigest: originalPlan.publishingAttachmentDigest }
-      : {}),
-    targetDigest,
-    hostFingerprint: successorPolicy.hostFingerprint,
-    enrollment: freshEvidence,
-    registrationAuthority: originalPlan.registrationAuthority,
+    const successorPlanBody: Web2InstallPlan = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId: originalPlan.planId,
+      installationId: lease.installationId,
+      durableScope: successorPolicy.graph.durableScope,
+      generation: successorPolicy.generation,
+      draft: originalPlan.draft,
+      releaseArtifactDigest: bootstrap.artifactDigest,
+      releaseSourceDigest: bootstrap.sourceDigest,
+      ...(originalPlan.publishingAttachmentDigest
+        ? { publishingAttachmentDigest: originalPlan.publishingAttachmentDigest }
+        : {}),
+      targetDigest,
+      hostFingerprint: successorPolicy.hostFingerprint,
+      enrollment: freshEvidence,
+      registrationAuthority: originalPlan.registrationAuthority,
+    };
+    await checkRegisteredInstallApproval(
+      chain,
+      originalPlan.draft,
+      buildPlanSummary(successorPlanBody),
+      captured.controllerApproval,
+      freshEvidence,
+    );
+    return { freshEvidence, successorPlanBody };
   };
-  await checkRegisteredInstallApproval(
-    chain,
-    originalPlan.draft,
-    buildPlanSummary(successorPlanBody),
-    captured.controllerApproval,
-    freshEvidence,
+  const { freshEvidence, successorPlanBody } = await waitForSafeBlock(
+    authorize, inputs.waitForChainUntil, checkLive,
   );
 
   // Verify previous generation continuity (either gen 1 original or an existing committed upgrade).
@@ -4122,6 +4158,7 @@ async function runWeb2StatePreservingUpgrade(
       await priorController.stop(
         signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
         checkLive,
+        { acceptKilled: true },
       );
     } finally {
       await priorController.dispose();
@@ -4430,17 +4467,12 @@ async function runWeb2StatePreservingUpgrade(
       );
     } else {
       // Tail recovery when journal.phase === "completed" was persisted before
-      // durable receipt/cleanup finished: confirm container is still running.
-      const state = await successorController.inspect(
-        signal ?? AbortSignal.timeout(45_000),
-      );
-      assert(
-        state.resources.every((r) => r.actual?.State.Running === true),
-        "web2_upgrade_completed_container_not_running",
-      );
-      successorRunning = extractRunningContainerInstances(
-        state.resources,
-        "web2_upgrade_completed_container_not_running",
+      // durable receipt/cleanup finished.
+      successorRunning = await runningStartedContainers(
+        successorController,
+        () => danceRenderer.require(captured.successorPolicy, captured.trust),
+        checkLive,
+        signal,
       );
     }
   } finally {
@@ -4471,7 +4503,7 @@ async function runWeb2StatePreservingUpgrade(
     sessionCookieFile: captured.readback?.sessionCookieFile,
     expectedSessionAuthorId: captured.readback?.expectedSessionAuthorId,
     expectedProfileDisplayName: captured.readback?.expectedProfileDisplayName,
-    timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
+    timeoutMs: captured.readback?.timeoutMs ?? SUCCESSOR_READBACK_TIMEOUT_MS,
     checkLive,
   });
 
@@ -5031,26 +5063,46 @@ async function runStoppedWeb2Rollback(
  * Used before opening remote RPC / key-agent channels so lost replies and
  * cleanup-tail retries recover deterministically with zero repeated effects. */
 export async function tryRecoverCompletedWeb2Upgrade(
-  inputs: Pick<
-    Web2StatePreservingUpgradeInputs,
-    | "lease"
-    | "trust"
-    | "priorPolicy"
-    | "successorBootstrap"
-    | "successorPolicy"
-    | "controllerApproval"
-    | "serviceConfigurationFile"
-    | "serviceSpeech"
-    | "allowHeadlessWithoutServiceBoot"
-    | "wizardDirectory"
-    | "readback"
-  >,
+  inputs: CompletedWeb2UpgradeRecoveryInputs,
+  signal?: AbortSignal,
+) {
+  return withDanceRenderer(inputs.openDanceRenderer, (renderer) =>
+    recoverCompletedWeb2Upgrade(inputs, renderer, signal),
+  );
+}
+
+type CompletedWeb2UpgradeRecoveryInputs = Pick<
+  Web2StatePreservingUpgradeInputs,
+  | "lease"
+  | "trust"
+  | "priorPolicy"
+  | "successorBootstrap"
+  | "successorPolicy"
+  | "controllerApproval"
+  | "serviceConfigurationFile"
+  | "serviceSpeech"
+  | "allowHeadlessWithoutServiceBoot"
+  | "wizardDirectory"
+  | "readback"
+  | "openDanceRenderer"
+> & {
+  /** Called before a stopped container starts. Its launcher needs the socket. */
+  openTelegram?: () => Promise<void>;
+};
+
+async function recoverCompletedWeb2Upgrade(
+  inputs: CompletedWeb2UpgradeRecoveryInputs,
+  danceRenderer: Web2UpgradeDanceRendererCustody,
   signal?: AbortSignal,
 ): Promise<
   | { recovered: true; outcome: Web2StatePreservingUpgradeOutcome }
   | { recovered: false }
 > {
   const { lease } = inputs;
+  const checkHeld = async () => {
+    assert(!signal?.aborted, "web2_upgrade_cancelled");
+    await lease.assertHeld();
+  };
   await lease.assertHeld();
   const captured = structuredClone({
     trust: inputs.trust,
@@ -5360,16 +5412,14 @@ export async function tryRecoverCompletedWeb2Upgrade(
   );
   let completedRunning: ContainerInstance[] = [];
   try {
-    const state = await successorController.inspect(
-      signal ?? AbortSignal.timeout(45_000),
-    );
-    assert(
-      state.resources.every((r) => r.actual?.State.Running === true),
-      "web2_upgrade_completed_container_not_running",
-    );
-    completedRunning = extractRunningContainerInstances(
-      state.resources,
-      "web2_upgrade_completed_container_not_running",
+    completedRunning = await runningStartedContainers(
+      successorController,
+      async () => {
+        await inputs.openTelegram?.();
+        await danceRenderer.require(captured.successorPolicy, captured.trust);
+      },
+      checkHeld,
+      signal,
     );
   } finally {
     await successorController.dispose();
@@ -5471,11 +5521,8 @@ export async function tryRecoverCompletedWeb2Upgrade(
     sessionCookieFile: captured.readback?.sessionCookieFile,
     expectedSessionAuthorId: captured.readback?.expectedSessionAuthorId,
     expectedProfileDisplayName: captured.readback?.expectedProfileDisplayName,
-    timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
-    checkLive: async () => {
-      assert(!signal?.aborted, "web2_upgrade_cancelled");
-      await lease.assertHeld();
-    },
+    timeoutMs: captured.readback?.timeoutMs ?? SUCCESSOR_READBACK_TIMEOUT_MS,
+    checkLive: checkHeld,
   });
   if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
   await cleanupStagingFiles(planDirectory, transientPaths);
@@ -6077,9 +6124,6 @@ async function runWeb2BackupRestore(
     "web2_restore_installation_mismatch",
     409,
   );
-  // An archive would rewind order pins and consumed batches that remain spent
-  // on chain. Decide from the installed policy, even without a successor's.
-  insist(!selectsPaidLive(priorPolicy.live), "web2_restore_paid_live_forward_only", 409);
   // The database archive cannot rewind the separate scheduler namespace.
   // Never swap a database beneath a worker expecting a different identity.
   if (successorPolicy) {
@@ -6149,6 +6193,14 @@ async function runWeb2BackupRestore(
     await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
   const existingRestoreCompleted =
     await optionalWeb2Record<Web2RestoreCompletedReceipt>(restoreCompletedPath);
+  // An archive would rewind order pins and consumed batches that remain spent on
+  // chain. Decide from the installed policy, even without a successor's. Only an
+  // upgrade that never passed its check may go back, to the backup it made after
+  // its stop: the service refuses to open the site while the journal exists, so
+  // no order can be newer. A restore that began under this rule may finish.
+  insist(!selectsPaidLive(priorPolicy.live) || (!upgradeCompleted &&
+    (upgradeJournal ? upgradeJournal.phase === "starting" : Boolean(restoreJournal ?? existingRestoreCompleted))),
+    "web2_restore_paid_live_forward_only", 409);
 
   // Never take a path from one operation and a digest from another. An
   // active upgrade without a verified backup cannot borrow an older one.
@@ -7200,6 +7252,20 @@ async function runWeb2BackupRestore(
         pendingAlarms: queueBeforeStart.pendingAlarms,
       },
     });
+  } else {
+    // An earlier run started the predecessor and was cut before it could finish.
+    const priorController = await createLocalController(priorPolicy.target, lease);
+    try {
+      await runningStartedContainers(
+        priorController,
+        () => danceRenderer.require(inputs.priorPolicy, inputs.trust),
+        checkLive,
+        signal,
+        "web2_restore_predecessor_not_running",
+      );
+    } finally {
+      await priorController.dispose();
+    }
   }
 
   // Phase 7: verify the restored predecessor serves the original session,

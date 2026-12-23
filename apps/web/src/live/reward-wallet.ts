@@ -5,6 +5,7 @@ import type {
 
 import { guardedRewardCall } from "../../../../packages/rewards/guard-call.ts";
 import { parseRewardTransactionResult } from "../../../../packages/rewards/transaction-result.ts";
+import { holdWallet } from "../wallet/wallet-lock.ts";
 export interface RewardWalletOutcome {
   outcome: "approved" | "cancelled" | "error" | "unknown";
   hash?: string;
@@ -76,11 +77,15 @@ export async function openRewardWallet(
 ) {
   if (view.chainId !== 6343)
     throw Error("This wallet is available on the test network only.");
-  const moss = await connectRewardWallet(view.address, load);
-  await moss.open();
+  await holdWallet("shared", async () => {
+    const moss = await connectRewardWallet(view.address, load);
+    await moss.open();
+  });
 }
 /** One wallet approval: allow the exact amount and pay it once, or use up the payment ID to cancel. */
-export async function signRewardPayment(
+export const signRewardPayment: typeof signHeldPayment = (...payment) =>
+  holdWallet("exclusive", () => signHeldPayment(...payment));
+async function signHeldPayment(
   payment: RewardPayment,
   action: "pay" | "cancel",
   attemptId: string,
@@ -128,19 +133,21 @@ export async function signRewardPayment(
     dispatched.guardNonce !== payment.guardNonce
   )
     throw Error("The payment changed. Check its status.");
+  const senderConnected = async () => {
+    try {
+      const current = await moss.status();
+      return (
+        current.status === "connected" &&
+        current.network === "testnet" &&
+        current.address?.toLowerCase() === payment.sender.toLowerCase()
+      );
+    } catch {
+      return false;
+    }
+  };
   // The account can change while the server records the attempt. Record a
   // definite error for that attempt if we cannot verify the sender again.
-  try {
-    const current = await moss.status();
-    if (
-      current.status !== "connected" ||
-      current.network !== "testnet" ||
-      current.address?.toLowerCase() !== payment.sender.toLowerCase()
-    )
-      return { outcome: "error" };
-  } catch {
-    return { outcome: "error" };
-  }
+  if (!(await senderConnected())) return { outcome: "error" };
   let result: Awaited<ReturnType<RewardMoss["callContract"]>>;
   try {
     const requests = calls.map((call) => ({
@@ -163,8 +170,13 @@ export async function signRewardPayment(
     network: "testnet",
     expectedAccountVerified: true,
   });
+  // The account can also change while the wallet is open. The transaction may
+  // then have paid from another account, so never call it approved.
   return {
-    outcome: parsed.outcome,
+    outcome:
+      parsed.outcome === "approved" && !(await senderConnected())
+        ? "unknown"
+        : parsed.outcome,
     ...(parsed.hash ? { hash: parsed.hash } : {}),
   };
 }

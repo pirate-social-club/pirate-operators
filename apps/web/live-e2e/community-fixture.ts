@@ -4,7 +4,7 @@ import { expect, type Page } from "@playwright/test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { CommunityFeed, PublicSongView } from "../src/api-contract.ts";
+import type { CommunityFeed, CommunityNotification, PublicSongView } from "../src/api-contract.ts";
 import type { PirateNameClaimView } from "../src/shell/pirate-names.ts";
 import {
   fixtureClaim, fixtureMine, fixtureQuote, fixtureSuggestion,
@@ -159,6 +159,8 @@ export async function serveCommunity(
     liveInvitation?: string;
     /** Controller on a community with private-v2 Dance configured (display only). */
     danceBootstrap?: boolean;
+    /** What GET /api/notifications lists for the signed-in member. */
+    notifications?: readonly CommunityNotification[];
     /** Dynamic Dance capability returned on GET /api/capabilities (null/undefined = pre-bootstrap). */
     getDanceCapability?: () => Record<string, unknown> | null | undefined;
     /** Optional override for GET /api/capabilities HTTP status/body. */
@@ -172,6 +174,10 @@ export async function serveCommunity(
       body: string | null;
       method: string;
     }) => Promise<{ status: number; body: unknown }> | { status: number; body: unknown };
+    /** Signed in as the controller, who may retitle and withdraw a song. */
+    operator?: boolean;
+    /** What the server's saved changes make of the catalog song; null once withdrawn. */
+    catalogTitle?: () => string | null;
     /** Mounts /api/pirate-names/* with the claim service's response shapes. */
     pirateNames?: boolean;
     /** Initial owner profile displayName; defaults to "Fixture member". Pass null for a fresh account. */
@@ -303,6 +309,13 @@ export async function serveCommunity(
       ...(broadcast.endedAtMs ? { endedAtMs: broadcast.endedAtMs } : {}),
       replayUntilMs: broadcast.replayUntilMs,
     }));
+  const shownCatalog = (): PublicSongView[] => {
+    if (!options.catalogTitle) return [catalog];
+    const title = options.catalogTitle();
+    return title === null
+      ? []
+      : [{ ...catalog, manifest: { ...catalog.manifest, title } }];
+  };
   const feed = (): CommunityFeed => ({
     schema: "pirate.community-feed/1",
     communityId,
@@ -314,7 +327,7 @@ export async function serveCommunity(
             .map(publicRelease)
         : []),
       ...(options.initialOwnerSong ? [ownerSeedSong] : []),
-      ...(options.songs ? [catalog] : []),
+      ...(options.songs ? shownCatalog() : []),
     ],
   });
   const profile = (authorId: string) =>
@@ -397,6 +410,10 @@ export async function serveCommunity(
         ? json({ error: "fixture_feed_unavailable" }, 503)
         : json(feed());
     if (path === "/api/rewards/offers") return json({ offers: [] });
+    if (path === "/api/notifications")
+      return authenticated
+        ? json({ schema: "pirate.community-notifications/1", communityId, items: options.notifications ?? [] })
+        : json({ error: "session_required" }, 401);
     // Membership is independent of the Study/publication behavior under test.
     // Only its authenticated read is simulated; no join or name write is accepted.
     if (path === "/api/community/join") {
@@ -419,6 +436,7 @@ export async function serveCommunity(
             creator: null,
             pendingConnection: null,
             publisher: releasing,
+            ...(options.operator ? { operator: true } : {}),
             liveHost: options.liveHost ?? releasing,
             ...(options.liveInvitation && options.liveHost ? {livePaid: true} : {}),
             danceBootstrap: options.danceBootstrap ?? false,

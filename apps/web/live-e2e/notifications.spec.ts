@@ -1,0 +1,85 @@
+// The Notifications page in the actual built App, with GET /api/notifications
+// answered in the server's shape. Ways this can fail:
+//  1. A row is missing, out of order or says the wrong thing.
+//  2. The prize opens somewhere other than the wallet, or claims by itself.
+//  3. The dance opens another page, or Back does not return to the list.
+//  4. A new row is not marked, or stays marked once it has been seen.
+//  5. A failed read says there is nothing, or cannot be tried again.
+import { expect, test } from "@playwright/test";
+import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
+
+const passed = "0x" + "a".repeat(64);
+const hour = 3_600_000;
+const items = () => [
+  { kind: "claim_ready", id: "credit_fixture_01", at: Date.now() - hour, amountAtomic: "12500000", tokenDecimals: 6 },
+  { kind: "dance_reviewed", id: passed, at: Date.now() - 2 * hour, verdict: "pass" },
+  { kind: "dance_reviewed", id: "0x" + "b".repeat(64), at: Date.now() - 26 * hour, verdict: "not_passed" },
+] as const;
+const danceCapability = {
+  version: "pirate.dance-capability/2",
+  communityId,
+  captureProfile: "private-v2",
+  media: {
+    version: "pirate.community-media/1",
+    purpose: "private-review",
+    policyVersion: "pirate.dance-private/1",
+    maximumBytes: 50_000_000,
+  },
+};
+const options = () => ({
+  songs: true,
+  joined: true,
+  rewards: true,
+  notifications: items(),
+  getDanceCapability: () => danceCapability,
+});
+
+for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900]] as const)
+  test(`${name}: new rows are marked until seen, and each opens its own page`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    const state = await serve(page, true, false, true, "strict-origin", options());
+    // Only where a row leads is under test here, not what those pages read.
+    for (const pages of ["dance", "rewards"])
+      await page.route(`${origin}/api/${pages}/**`, (route) =>
+        route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"fixture_outage"}' }));
+    await page.goto(origin + "/#/notifications");
+    const rows = page.getByRole("list", { name: "Activity" }).getByRole("link");
+    await expect(rows).toHaveText([
+      "You won 12.5 test USDm1hNew",
+      "Your dance passed2hNew",
+      "Your dance didn't pass1dNew",
+    ]);
+    await page.screenshot({ path: test.info().outputPath(`notifications-${name}.png`) });
+
+    await rows.nth(1).click();
+    await expect(page).toHaveURL(`${origin}/dance/${communityId}/reviews/${passed}#/notifications`);
+    await expect
+      .poll(() => state.events.some((event) => event.path === `/api/dance/reviews/${passed}`))
+      .toBe(true);
+    await page.goBack();
+    await expect(page).toHaveURL(`${origin}/#/notifications`);
+
+    await page.reload();
+    await expect(rows).toHaveText([
+      "You won 12.5 test USDm1h",
+      "Your dance passed2h",
+      "Your dance didn't pass1d",
+    ]);
+    await rows.first().click();
+    await expect(page).toHaveURL(`${origin}/wallet`);
+    await expect(page.getByRole("heading", { name: "Wallet", exact: true })).toBeVisible();
+    expect(state.events.filter((event) => event.path.endsWith("/claim"))).toEqual([]);
+  });
+
+test("a failed read says so and can be tried again", async ({ page }) => {
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });
+  let down = true;
+  await page.route(`${origin}/api/notifications`, (route) =>
+    down ? route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"fixture_outage"}' }) : route.fallback());
+  await page.goto(origin + "/#/notifications");
+  await expect(page.getByRole("alert")).toHaveText("Couldn’t load notifications");
+  await expect(page.getByText("Nothing yet", { exact: true })).toHaveCount(0);
+  down = false;
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
+});

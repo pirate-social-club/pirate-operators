@@ -25,13 +25,14 @@ export function rewardId(value: unknown): string {
 }
 export const REWARD_CLAIM_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** A prize held for a palm conflict lapses like one that nobody claimed. */
 export function isRewardCreditExpired(
   claimState: string,
   settledAt: number | null | undefined,
   now: number,
 ): boolean {
   return (
-    claimState === "unclaimed" &&
+    (claimState === "unclaimed" || claimState === "subject_conflict") &&
     typeof settledAt === "number" &&
     Number.isSafeInteger(settledAt) &&
     now >= settledAt + REWARD_CLAIM_EXPIRY_MS
@@ -49,7 +50,12 @@ export function rewardTime(value: unknown): number {
 // A profile alone cannot authorize a different verifier implementation.
 export const quicknetRuntimePin = "0x3c6fe6443c7bf40a02dbfa9a57140534799d086df5869fdfd2cfce82beac2bca";
 
+/** Every release that runs a drawing must allow this one. */
 export const quicknetRelayOrigin = "https://api.drand.sh";
+/** Public sources of the same chain, in the order they are asked. Setup allows
+ * all of them. On a site that allows only the first, its own egress policy
+ * refuses the others before any connection. */
+export const quicknetRelayOrigins = [quicknetRelayOrigin, "https://api2.drand.sh", "https://api3.drand.sh"];
 
 export function rewardProfile(raw: string): RewardsProfile {
   return parseProfile(raw, false);

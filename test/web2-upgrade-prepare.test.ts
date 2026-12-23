@@ -65,6 +65,7 @@ import {
 import {
   prepareWeb2UpgradeCandidate,
   type Web2ApprovedReleaseRecord,
+  type Web2ApprovedBuilds,
   type Web2UpgradePrepareConfiguration,
   type Web2UpgradeReviewDiff,
   type Web2UpgradeSigningRequest,
@@ -74,6 +75,7 @@ import {
   createUpgradeApproval,
   OWNER_ACCESS_FILE,
   RELEASE_NOTE,
+  loadUpgradeReview,
   serveUpgradeApproval,
   verifyOwnerUpgradeApproval,
   type Web2UpgradeApprovalConfiguration,
@@ -81,6 +83,7 @@ import {
 import { startHostedAnvil } from "./fixtures/hosted-anvil.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { pairBrowser } from "./fixtures/wizard-pairing.ts";
+import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
 import {
   FIRST_RELEASE_SCHEMA,
   GEN1_SOURCE_HEAD,
@@ -1434,7 +1437,7 @@ async function createSyntheticFixture(
     JSON.stringify(signingAdmissions) + "\n",
   );
 
-  const config: Web2UpgradePrepareConfiguration = {
+  const config: Web2UpgradePrepareConfiguration & Web2ApprovedBuilds = {
     schema: "pirate.linux-web2-upgrade-prepare/1",
     serviceConfigurationFile,
     approval: {
@@ -3260,6 +3263,49 @@ describe("Web2 owner upgrade approval", () => {
     assert(!second.missingSignatures.includes("controllerApproval"));
   });
 
+  it("prepares a shipped release under its digest alone, and shows that digest and the version", async (t) => {
+    const fx = await createSyntheticFixture({ appendMigration: true });
+    t.after(() => fx.cleanup());
+    const { approval: _approval, primaryBuild, pairedBuild: _paired, ...rest } = fx.config;
+    const shipped = await shipRelease(join(fx.root, "shipment"), {
+      ...primaryBuild, sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
+      root: fx.candidateReleaseRoot, fileModesDigest: fx.approvalBody.fileModesDigest, lockfiles: fx.approvalBody.lockfiles,
+    });
+    const restartDeadlineAt = BASE_TIME + 60_000;
+    const configured = (change: object = {}) => ({ ...rest, release: { ...shipped, restartDeadlineAt }, ...change });
+    let runs = 0;
+    const refused = async (change: object, code: RegExp) => {
+      const file = join(fx.root, `refused-${++runs}.json`), outputDirectory = join(fx.root, `refused-${runs}`);
+      await writePrivateFile(file, JSON.stringify(configured({ outputs: { outputDirectory }, ...change })));
+      await assert.rejects(prepareWeb2UpgradeCandidate(file, { now: () => BASE_TIME }), code);
+      await assert.rejects(lstat(outputDirectory), { code: "ENOENT" });
+    };
+    await refused({ release: { ...shipped, restartDeadlineAt, shipmentSha256: "0".repeat(64) } }, /web2_prepare_shipment_digest_mismatch/);
+    await refused({ release: { ...shipped, restartDeadlineAt: BASE_TIME } }, /web2_prepare_approval_restart_deadline_expired/);
+    await refused({ candidate: { ...rest.candidate, imageId: "sha256:" + "0".repeat(64) } }, /web2_prepare_approval_image_mismatch/);
+    // Anything but the version still needs an approval of its own.
+    await refused({ candidate: { ...rest.candidate, maintenanceIntervalSeconds: 60 } }, /./);
+    await refused({ candidate: { ...rest.candidate, dockerSha256: "0".repeat(64) } }, /./);
+    const archive = join(shipped.directory, "release-primary.tar"), whole = await readFile(archive);
+    await writePrivateFile(archive, buildDeterministicTar([{ path: "release/other", content: Buffer.from("x"), mode: 0o444 }], false));
+    await refused({}, /web2_prepare_/);
+    await writePrivateFile(archive, whole);
+
+    await writePrivateFile(fx.configFile, JSON.stringify(configured()));
+    const { cfg: approvedPage, request, outcome } = await open(fx);
+    assert.equal(outcome.targetGeneration, outcome.priorGeneration + 1);
+    assert.equal(request.shipmentSha256, shipped.shipmentSha256);
+    assert.equal(request.requiredSigners.releaseApproval, undefined);
+    const { expectedTrustPublicKeySha256: _key, ...page } = approvedPage;
+    const cfg = { ...page, shipmentSha256: shipped.shipmentSha256 };
+    const { view } = await loadUpgradeReview(cfg, () => BASE_TIME);
+    assert.deepEqual(view.release, { version: GEN2_SOURCE_HEAD.slice(0, 12), digest: shipped.shipmentSha256 });
+    assert.equal(view.reviewer, undefined);
+    assert.equal(view.approveBeforeMs, restartDeadlineAt);
+    await assert.rejects(loadUpgradeReview({ ...cfg, shipmentSha256: "0".repeat(64) }, () => BASE_TIME), /web2_upgrade_approval_release_digest_mismatch/);
+    await assert.rejects(loadUpgradeReview(cfg, () => restartDeadlineAt), /web2_upgrade_approval_expired/);
+  });
+
   it("refuses expiry, an unreachable chain, replaced records and an approval made for another upgrade", async (t) => {
     const client = await chain(t);
     const fx = await createSyntheticFixture();
@@ -3295,6 +3341,16 @@ describe("Web2 owner upgrade approval", () => {
 
     assert.equal((await approval.approve(body)).state, "approved");
     const saved = await verifyOwnerUpgradeApproval(cfg, options);
+    // The command waits by itself while the safe block is too old.
+    let asked = 0;
+    const late = Object.assign(Object.create(client) as typeof client, {
+      getBlock: async (which: Parameters<typeof client.getBlock>[0]) => {
+        const block = await client.getBlock(which);
+        return ++asked <= 4 ? { ...block, timestamp: block.timestamp - 1_000_000n } : block;
+      },
+    });
+    assert.deepEqual(await verifyOwnerUpgradeApproval(cfg, { ...options, client: late, retryMs: 1 }), saved);
+    assert.equal(asked, 6, "two late answers of two reads, then a good one");
     now = fx.approvalBody.restartDeadlineAt;
     await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), /web2_upgrade_approval_expired/);
     now = BASE_TIME;

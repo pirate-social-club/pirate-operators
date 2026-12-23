@@ -6,11 +6,13 @@ import {
   parseAbi,
   type Hex,
 } from "viem";
-import { insist } from "../community/common.ts";
+import { CommunityError, insist } from "../community/common.ts";
+import { classifyLogError } from "../community/directory-log-pages.ts";
 import type {
   RewardsProfile,
   ConfirmedTransfer,
   RewardGuardEvidence,
+  RewardPaymentTerms,
 } from "./contracts.ts";
 import {
   isPayOnceId,
@@ -64,6 +66,51 @@ export function paymentGuardNonce(
   ).toString();
 }
 
+const LOG_WINDOW = 10_000n;
+/**
+ * Every Paid event of one ID and recipient, whoever paid. An answer is complete or
+ * an error: a range that is too large is split, and nothing is ever left out.
+ */
+async function paidEvents(
+  client: ReturnType<typeof createPublicClient>,
+  address: Hex,
+  id: Hex,
+  recipient: string,
+  from: bigint,
+  to: bigint,
+) {
+  const read = (fromBlock: bigint, toBlock: bigint) =>
+    client.getContractEvents({
+      address,
+      abi: payOnceAbi,
+      eventName: "Paid",
+      args: { id, recipient: recipient as Hex },
+      fromBlock,
+      toBlock,
+      strict: true,
+    });
+  const found: Awaited<ReturnType<typeof read>> = [];
+  async function scan(first: bigint, last: bigint) {
+    try {
+      found.push(...(await read(first, last)));
+      return;
+    } catch (error) {
+      const kind = classifyLogError(error),
+        wide = last - first >= LOG_WINDOW;
+      if (
+        first === last ||
+        !(kind === "span" || kind === "results" || (kind === "timeout" && wide))
+      )
+        throw new CommunityError("reward_payment_search_failed", 503);
+      const step = wide ? LOG_WINDOW : (last - first + 1n) / 2n;
+      for (let at = first; at <= last; at += step)
+        await scan(at, at + step - 1n < last ? at + step - 1n : last);
+    }
+  }
+  if (from <= to) await scan(from, to);
+  return found;
+}
+
 /**
  * Read what PayOnce recorded for one payment. Null means that the ID is unused at
  * the safe block. Never infer cancellation from a missing transfer or wallet callback.
@@ -73,6 +120,7 @@ export async function readPaymentGuard(
   p: RewardsProfile,
   raw: string,
   minimumBlock: string,
+  terms: RewardPaymentTerms | null,
   transfers: (
     p: RewardsProfile,
     hash: string,
@@ -82,8 +130,8 @@ export async function readPaymentGuard(
   insist(payOnceReady(pin), "reward_pay_once_not_deployed", 503);
   insist(isPayOnceId(raw), "reward_guard_namespace_invalid", 409);
   const id = payOnceId(raw),
-    contract = pin.address as Hex,
-    payer = p.payoutWallet as Hex;
+    contract = pin.address as Hex;
+  let payer = p.payoutWallet;
   const safe = await client.getBlock({ blockTag: "safe" });
   const code = await client.getCode({
     address: contract,
@@ -99,11 +147,47 @@ export async function readPaymentGuard(
       address: contract,
       abi: payOnceAbi,
       functionName: "records",
-      args: [payer, id],
+      args: [payer as Hex, id],
       blockNumber: safe.number,
     });
   // Zero is unused. Otherwise it is (block number << 8) | status.
-  const record = await readRecord();
+  let record = await readRecord();
+  if (terms && (record & 0xffn) !== 1n) {
+    // PayOnce keeps one record for each account, and the wallet can send from
+    // any of them. Only a real payment can match: PayOnce undoes the event unless
+    // the recipient got this amount of this token. Any other copy is ignored.
+    // Look past the safe block too, and wait for a payment found there.
+    const latest = await client.getBlockNumber({ cacheTime: 0 });
+    const paid = (
+      await paidEvents(
+        client,
+        contract,
+        id,
+        terms.recipient,
+        rewardAmount(minimumBlock),
+        latest > safe.number ? latest : safe.number,
+      )
+    ).filter(
+      (e) =>
+        !e.removed &&
+        e.args.id === id &&
+        e.args.payer.toLowerCase() !== p.payoutWallet &&
+        e.args.recipient.toLowerCase() === terms.recipient &&
+        e.args.token.toLowerCase() === p.token &&
+        e.args.amount.toString() === terms.amountAtomic,
+    );
+    const other = paid.find((e) => e.blockNumber <= safe.number);
+    insist(other || !paid.length, "reward_payment_other_account", 409);
+    if (other) {
+      payer = other.args.payer.toLowerCase();
+      record = await readRecord();
+      insist(
+        record === ((other.blockNumber << 8n) | 1n),
+        "reward_guard_reorged",
+        409,
+      );
+    }
+  }
   if (record === 0n) return null;
   const status = record & 0xffn,
     height = record >> 8n;
@@ -130,7 +214,7 @@ export async function readPaymentGuard(
       !e.removed &&
       e.blockHash === block.hash &&
       e.args.id === id &&
-      e.args.payer.toLowerCase() === p.payoutWallet,
+      e.args.payer.toLowerCase() === payer,
   );
   insist(
     matches.length === 1 && matches[0].logIndex !== null,
@@ -159,7 +243,7 @@ export async function readPaymentGuard(
   insist(
     recorded.eventName === (status === 1n ? "Paid" : "Cancelled") &&
       recorded.args.id === id &&
-      recorded.args.payer.toLowerCase() === p.payoutWallet,
+      recorded.args.payer.toLowerCase() === payer,
     "reward_guard_receipt_changed",
     409,
   );
@@ -184,7 +268,7 @@ export async function readPaymentGuard(
   );
   return {
     chainId: 6343,
-    account: p.payoutWallet,
+    account: payer,
     nonce: raw,
     transactionHash: event.transactionHash,
     blockHash: block.hash,

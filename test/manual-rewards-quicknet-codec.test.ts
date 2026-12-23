@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { Hex } from "viem";
 import { quicknetCodec, quicknetReader } from "../packages/rewards/quicknet.ts";
 import { rewardTestProfile } from "./manual-rewards-fixture.ts";
@@ -89,11 +89,112 @@ test("public relay contributes only an exact round signature to the pinned verif
     assert.equal(init?.credentials, "omit");
     return Response.json(record);
   });
-  assert.equal(await read(chain, "34933571"), vector.signature);
+  assert.equal(await read(chain, "34933571", async () => true), vector.signature);
   for (const response of [
     Response.json({ ...record, round: 34933572 }),
     Response.json({ ...record, signature: "00" }),
     Response.json(record, { status: 302 }),
     Response.json({ ...record, padding: "x".repeat(8192) }),
-  ]) await assert.rejects(relaySignature(async () => response)(chain, "34933571"), /reward_relay/);
+  ]) await assert.rejects(relaySignature(async () => response)(chain, "34933571", async () => true), /reward_relay/);
+});
+
+// Ways several sources could fail, each covered below:
+//  1. A source that hangs keeps the others from being asked.
+//  2. A well-formed wrong value decides a drawing, or stops the search.
+//  3. An empty 200 counts as an answer.
+//  4. Nobody answers and nothing is logged, or one failure logs many lines.
+//  5. A site that allows only the first source connects to another.
+//  6. A silent chain is blamed on the sources.
+const round = "34933571";
+const sources = ["https://api.drand.sh", "https://api2.drand.sh", "https://api3.drand.sh"];
+const right = () => Response.json({ round: Number(round), signature: vector.signature.slice(2) });
+const wrong = () => Response.json({ round: Number(round), signature: "ab".repeat(48) });
+const empty = () => new Response("", { headers: { "content-type": "application/json" } });
+const hangs = () => new Promise<Response>(() => {});
+
+async function reader(t: TestContext, relays: Array<() => Response | Promise<Response>>, options: {
+  wrongValue?: "unverified" | "reverted"; silentChain?: boolean; allowed?: string[];
+} = {}) {
+  const { relaySignature } = await import("../services/quicknet-relay.ts");
+  const asked: string[] = [], lines: string[] = [];
+  t.mock.method(console, "warn", (line: string) => { lines.push(line); });
+  const network = async (url: string) => {
+    const { origin } = new URL(url);
+    asked.push(origin);
+    return relays[sources.indexOf(origin)]!();
+  };
+  let request: typeof fetch = async (url) => network(String(url));
+  if (options.allowed) {
+    // The installed egress policy itself, with only its outgoing side recorded.
+    const policy = (await import(new URL("../deploy/linux/egress-policy.worker.mjs", import.meta.url).href)).default;
+    t.mock.method(globalThis, "fetch", async (outgoing: Request) => network(outgoing.url));
+    request = (url, init) => policy.fetch(new Request(url, init), { ALLOWED_ORIGINS: JSON.stringify(options.allowed) });
+  }
+  const rpc: typeof fetch = async (_url, init) => {
+    const { id, method, params } = JSON.parse(String(init?.body));
+    if (method === "eth_call") {
+      if (options.silentChain) return new Response("", { status: 503 });
+      const good = params[0].data === vector.positive.data;
+      if (!good && options.wrongValue === "reverted")
+        return Response.json({ jsonrpc: "2.0", id, error: { code: 3, message: "execution reverted" } });
+      return Response.json({ jsonrpc: "2.0", id, result: good ? vector.positive.raw : vector.neighbor.raw });
+    }
+    return Response.json({ jsonrpc: "2.0", id, result: method === "eth_chainId" ? "0x18c7"
+      : method === "eth_getCode" ? vector.code : { ...vector.block, transactions: [] } });
+  };
+  // A pending timer keeps this process alive while a source hangs.
+  const alive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(alive));
+  return { read: quicknetReader(profile, relaySignature(request), rpc), asked, lines };
+}
+
+test("a source that hangs, is empty or lies is passed over and never decides", async (t) => {
+  for (const [name, relays, wrongValue, used] of [
+    ["hangs", [hangs, right, right], undefined, 2],
+    ["empty, then unverified", [empty, wrong, right], "unverified", 3],
+    ["reverted", [wrong, right, right], "reverted", 2],
+  ] as const) await t.test(name, async (t) => {
+    const f = await reader(t, [...relays], { wrongValue });
+    const started = Date.now();
+    const proof = await f.read(round);
+    assert.ok(Date.now() - started < 8000);
+    assert.equal(proof.signature, vector.signature);
+    assert.equal(proof.chainOutput, output);
+    assert.deepEqual(f.asked, sources.slice(0, used));
+    assert.deepEqual(f.lines, []);
+    // A replay uses the stored signature and asks nobody.
+    assert.deepEqual(await f.read(round, proof), proof);
+    assert.equal(f.asked.length, used);
+  });
+});
+
+test("one line is logged when no source gives a value the chain accepts", async (t) => {
+  const f = await reader(t, [() => new Response("", { status: 502 }), empty, wrong]);
+  await assert.rejects(f.read(round), { code: "reward_relay_unavailable", status: 503 });
+  assert.equal(f.lines.length, 1);
+  const line = JSON.parse(f.lines[0]!);
+  assert.equal(line.event, "reward_round_no_source");
+  assert.equal(line.round, round);
+  assert.deepEqual(Object.keys(line.failed), sources);
+});
+
+test("a site that allows only the first source keeps to it", async (t) => {
+  await t.test("it answers", async (t) => {
+    const f = await reader(t, [right, right, right], { allowed: [sources[0]!] });
+    assert.equal((await f.read(round)).chainOutput, output);
+    assert.deepEqual(f.asked, [sources[0]]);
+    assert.deepEqual(f.lines, []);
+  });
+  await t.test("it is down", async (t) => {
+    const f = await reader(t, [empty, right, right], { allowed: [sources[0]!] });
+    await assert.rejects(f.read(round), { code: "reward_relay_unavailable" });
+    assert.deepEqual(f.asked, [sources[0]]);
+  });
+});
+
+test("a chain that does not answer is not blamed on the sources", async (t) => {
+  const f = await reader(t, [right, right, right], { silentChain: true });
+  await assert.rejects(f.read(round), (error: Error & { code?: unknown }) => error.code !== "reward_relay_unavailable");
+  assert.deepEqual(f.asked, [sources[0]]);
+  assert.deepEqual(f.lines, []);
 });

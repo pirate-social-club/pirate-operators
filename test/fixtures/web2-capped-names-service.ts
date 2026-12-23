@@ -126,7 +126,7 @@ async function observe() {
     const lock = await readFile(lockFile, "utf8"), operation = await readFile(operationFile, "utf8");
     const service = { ownerKind: "web2-service", reclaimDeadService: { maintenanceDirectory: input.maintenance } };
     seen.serviceStart = await outsider(current.child.pid!, service);
-    // The other takeover path compares whole identities, so it meets the refusal itself.
+    // The other takeover path reads only the start time, as this one does.
     await writeFile(lockFile, JSON.stringify({ ...JSON.parse(lock), ownerKind: "web2-upgrade-cli" }) + "\n");
     seen.upgradeStart = await outsider(current.child.pid!, { ownerKind: "web2-upgrade-cli", reclaimDeadOwnerKind: "web2-upgrade-cli" });
     seen.lockKept = JSON.parse(await readFile(lockFile, "utf8")).operationId === JSON.parse(lock).operationId;

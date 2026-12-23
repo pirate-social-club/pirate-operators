@@ -62,15 +62,29 @@ export async function checkMountedGates(input: {
     assert.equal(response.status, 503);
     assert.match(await response.text(), /web2_quicknet_provider_refused/);
   }
-  async function capability(env: CommunityEnv) {
+  async function capability(env: CommunityEnv, change: Partial<CommunityDependencies> = {}) {
     const response = await communityFetch(new Request(origin + "/api/capabilities"), env, {
-      ...ports, releaseRuntime: () => { throw Error("offline release"); },
+      ...ports, releaseRuntime: () => { throw Error("offline release"); }, ...change,
     });
     assert.equal(response.status, 200);
     return (await response.json() as { rewards?: boolean }).rewards;
   }
   assert.equal(await capability({ ...installed, ...stale }), undefined);
   assert.equal(await capability(installed), true);
+  // The operator is asked while another check is still waiting, not after it.
+  let askedWhileWaiting = false;
+  const asked = operator.probes();
+  assert.equal(await capability(installed, {
+    privateDance: async () => {
+      for (let i = 0; i < 100 && operator.probes() === asked; i++)
+        await new Promise((done) => setTimeout(done, 20));
+      askedWhileWaiting = operator.probes() > asked;
+      throw Error("offline dance");
+    },
+  }), true);
+  assert.equal(askedWhileWaiting, true);
+  // Authority that changed after the first read is refused.
+  assert.equal(await capability(installed, changed), undefined);
   await communityScheduled(installed, ports);
   assert.equal(await programs(), 0);
 
@@ -108,15 +122,15 @@ export async function checkMountedGates(input: {
       ...ports, rewards: { ...ports.rewards, chain: {
         ...chain,
         confirmedPosition: async () => assert.fail("unauthorized treasury audit"),
-        guard: async (profile, requested, minimum) => {
+        guard: async (profile, requested, minimum, terms) => {
           assert.equal(requested, nonce);
           guards++;
-          return chain.guard(profile, requested, minimum);
+          return chain.guard(profile, requested, minimum, terms);
         },
       } },
     });
     assert.equal(operator.probes(), count + 1);
     assert.equal(guards, 1);
   }
-  return { checkSchedule, checkPending };
+  return { checkSchedule, checkPending, stale };
 }

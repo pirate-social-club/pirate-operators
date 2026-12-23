@@ -154,6 +154,12 @@ const messages: Record<string, string> = {
   reward_payout_account_busy:
     "The payout account has an unresolved payment. Check that payment first.",
   reward_payment_old_wallet_check: OLD_PAYMENT_MESSAGE,
+  reward_payment_other_account:
+    "This prize was just paid from another account. Wait a minute, then check the payment.",
+  reward_payment_earlier_paid:
+    "An earlier payment already paid this prize from another account. Cancel this one through your wallet.",
+  reward_payment_search_failed:
+    "Can’t check for earlier payments right now. Nothing was sent. Try again.",
   reward_pay_once_not_deployed: PAY_ONCE_MISSING_MESSAGE,
   reward_reserve_not_funded:
     "The verified payout reserve does not cover this payment yet.",
@@ -181,6 +187,7 @@ const messages: Record<string, string> = {
     "Posting is unavailable right now. Your song is saved. Try again.",
   release_processing_unavailable:
     "Posting is unavailable right now. Your song is saved. Try again.",
+  public_song_not_found: "This song is no longer here.",
   owner_publication_only: "Only the community owner can release songs here.",
   owner_authorization_outside_window:
     "Posting is paused. Your song is saved.",

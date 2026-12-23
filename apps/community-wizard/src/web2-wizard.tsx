@@ -174,7 +174,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [storageDetour, setStorageDetour] = createSignal(false);
   const [speechDetour, setSpeechDetour] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
-  const [domainError, setDomainError] = createSignal(false);
+  const [domainError, setDomainError] = createSignal<"invalid" | "other-server">();
   const [dnsNotice, setDnsNotice] = createSignal<"not-found" | "check-failed">();
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
@@ -577,7 +577,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   );
   function go(next: Screen) {
     setFailure(null);
-    setDomainError(false);
+    setDomainError(undefined);
     setDnsNotice(undefined);
     if (addressDraft() && !supportedDraft()) {
       setAddressDraft(undefined);
@@ -589,7 +589,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     speechKey.clear();
     setConnectError(undefined);
     setRefusedWallet(undefined);
-    if (next === "add-domain") setDomainDraft(hostname());
+    if (next === "add-domain") setDomainDraft(hostname() || (dns()?.serverHostname ?? ""));
     setScreen(next);
     window.scrollTo(0, 0);
   }
@@ -648,7 +648,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   };
   async function selectDomain() {
     const next = domainDraft().trim().toLowerCase();
-    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(next) || next.endsWith(".eth")) return setDomainError(true);
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(next) || next.endsWith(".eth")) return setDomainError("invalid");
+    const own = dns()?.serverHostname;
+    if (own && next !== own) return setDomainError("other-server");
     if (await perform(() => send("dns-select", { name: communityName(), hostname: next }))) go("records");
   }
   async function checkDomain() {
@@ -1228,6 +1230,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const observedSince = new Map<string, number>();
   /** Consecutive revision refusals per step (another client moved first). */
   const conflicted = new Map<string, number>();
+  /** Most extra wait after a refusal, so two tabs on one step fall out of step. */
+  const CONFLICT_SPREAD_MS = 1000;
+  /** Refused steps whose state was read again after that wait. */
+  const reread = new Set<string>();
   /** Every expected recipient has a sent top-up. */
   const fundingSent = (v: Web2Snapshot["view"]) => {
     const topups = v.enrollment?.operations.filter((op) => op.kind === "topup") ?? [];
@@ -1768,6 +1774,25 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           rereadSince.delete(key);
           conflicted.delete(key);
         });
+      // Asks for this step again after the cadence. After a refusal the page
+      // waits a little longer and reads state just before it sends: the other
+      // client's next round would make a revision read before the wait stale.
+      const later = (delay: number) => {
+        if (conflicted.has(key) && reread.has(key)) {
+          // The other client is mid-step. State is polled until it is done.
+          if (view()?.busy) return;
+          reread.delete(key);
+          attempt();
+          return;
+        }
+        const timer = conflicted.has(key)
+          ? window.setTimeout(() => {
+              reread.add(key);
+              void perform(() => api.state(), { readOnly: true, transient: () => true });
+            }, delay + Math.random() * CONFLICT_SPREAD_MS)
+          : window.setTimeout(attempt, delay);
+        return () => window.clearTimeout(timer);
+      };
       // A bounded step's deadline runs from when this page entered it.
       if (then && "every" in then && then.budget !== undefined && !observedSince.has(key))
         observedSince.set(key, Date.now());
@@ -1786,13 +1811,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             setFailure({ kind: "stopped", message, detail: message, recovery });
             return;
           }
-          const timer = window.setTimeout(attempt, OBSERVE_MS);
-          return () => window.clearTimeout(timer);
+          return later(OBSERVE_MS);
         }
-        if (rereadSince.has(key)) {
-          const timer = window.setTimeout(attempt, OBSERVE_MS);
-          return () => window.clearTimeout(timer);
-        }
+        if (rereadSince.has(key)) return later(OBSERVE_MS);
         if (then) setFailure({ kind: "stopped", message: then.unsettled, detail: then.unsettled, retry: then.retry, recovery });
         return;
       }
@@ -1805,8 +1826,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         }
       }
       // Each new snapshot re-arms the observation; leaving the wait cancels it.
-      const timer = window.setTimeout(attempt, then.every);
-      return () => window.clearTimeout(timer);
+      return later(then.every);
     },
   );
   async function retrySavedInstall(): Promise<Web2Snapshot> {
@@ -1842,6 +1862,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     rereadSince.clear();
     observedSince.clear();
     conflicted.clear();
+    reread.clear();
   }
   function tryAgain() {
     const currentFailure = failure();
@@ -2016,12 +2037,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "add-domain"}>
                 <AddDomainPage
                   busy={busy()}
-                  error={domainError() ? "invalid" : undefined}
+                  error={domainError()}
+                  serverHostname={dns()?.serverHostname ?? undefined}
                   onBack={() => go("addresses")}
                   onContinue={() => void selectDomain()}
                   onInput={(value) => {
                     setDomainDraft(value);
-                    setDomainError(false);
+                    setDomainError(undefined);
                   }}
                   value={domainDraft()}
                 />

@@ -97,12 +97,13 @@ export function rewardChain(): RewardChain {
     return result;
   }
   return {
-    async guard(p, nonce, minimumBlock) {
+    async guard(p, nonce, minimumBlock, terms) {
       return readPaymentGuard(
         await checkedClient(p),
         p,
         nonce,
         minimumBlock,
+        terms,
         transfers,
       );
     },
@@ -126,9 +127,18 @@ export function rewardChain(): RewardChain {
         toBlock: to,
         strict: true,
       });
+      // Anyone can emit an empty transfer from this wallet, and one to itself
+      // moves nothing. Neither is money going out, nor counts to the limit.
       const hashes = [
         ...new Set(
-          logs.filter((l) => !l.removed).map((l) => l.transactionHash),
+          logs
+            .filter(
+              (l) =>
+                !l.removed &&
+                l.args.value > 0n &&
+                l.args.to.toLowerCase() !== p.payoutWallet,
+            )
+            .map((l) => l.transactionHash),
         ),
       ];
       insist(hashes.length <= 50, "reward_audit_transaction_limit", 409);
@@ -140,6 +150,8 @@ export function rewardChain(): RewardChain {
           ...rows.filter(
             (r) =>
               r.sender === p.payoutWallet &&
+              r.recipient !== p.payoutWallet &&
+              rewardAmount(r.amountAtomic) > 0n &&
               rewardAmount(r.blockNumber) >= from &&
               rewardAmount(r.blockNumber) <= to,
           ),
@@ -184,7 +196,8 @@ export function rewardChain(): RewardChain {
         (e) =>
           e.sender === expected.sender &&
           e.recipient === expected.recipient &&
-          e.amountAtomic === expected.amountAtomic,
+          e.amountAtomic === expected.amountAtomic &&
+          (expected.logIndex === undefined || e.logIndex === expected.logIndex),
       );
       insist(matches.length === 1, "reward_payment_transfer_not_unique", 409);
       return matches[0];

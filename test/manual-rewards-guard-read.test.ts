@@ -23,7 +23,10 @@ import {
 // Failures listed before the code: an unused ID read as cancelled, a record that
 // disagrees with its event, someone else's event, a lookalike contract, changed
 // code, a missing or doubled event, a failed or moved receipt, a record older
-// than the payment, and a chain that reorganizes during the read.
+// than the payment, and a chain that reorganizes during the read. For a payment
+// from another account: read as unpaid or as cancelled, a copy with another token,
+// amount or recipient read as paid, one above the safe block missed, and a failed
+// or oversized search read as nothing found.
 // Real viem RPC decoding. The chain's answers are explicitly simulated.
 const code = "0x6001600155",
   pin = {
@@ -48,7 +51,11 @@ const log = (logIndex: string, topics: unknown, data: Hex) => ({
   logIndex,
   removed: false,
 });
-const paidLog = (payer: string = p.payoutWallet, logIndex = "0x1") =>
+const paidLog = (
+  payer: string = p.payoutWallet,
+  logIndex = "0x1",
+  { token = p.token, amount = 180000n } = {},
+) =>
   log(
     logIndex,
     encodeEventTopics({
@@ -58,7 +65,7 @@ const paidLog = (payer: string = p.payoutWallet, logIndex = "0x1") =>
     }),
     encodeAbiParameters(
       [{ type: "address" }, { type: "uint256" }],
-      [p.token as Hex, 180000n],
+      [token as Hex, amount],
     ),
   );
 const cancelledLog = () =>
@@ -75,6 +82,11 @@ const cancelledLog = () =>
 function reader() {
   const state = {
     record: (135n << 8n) | 1n,
+    others: {} as Record<string, bigint>,
+    latest: 200n,
+    maxSpan: Infinity,
+    searchError: undefined as string | undefined,
+    searched: [] as [bigint, bigint][],
     code: code as string,
     logs: [paidLog()],
     receiptLogs: undefined as ReturnType<typeof log>[] | undefined,
@@ -112,25 +124,49 @@ function reader() {
             case "eth_call": {
               const call = args[0] as { to: string; data: string };
               assert.equal(call.to.toLowerCase(), pin.address);
-              assert.equal(
-                call.data,
-                encodeFunctionData({
-                  abi: payOnceAbi,
-                  functionName: "records",
-                  args: [p.payoutWallet as Hex, id],
-                }),
+              const records = { [p.payoutWallet]: state.record, ...state.others };
+              const payer = Object.keys(records).find(
+                (account) =>
+                  call.data ===
+                  encodeFunctionData({
+                    abi: payOnceAbi,
+                    functionName: "records",
+                    args: [account as Hex, id],
+                  }),
               );
+              assert.ok(payer);
               // Older state is never needed, so a pruned node is enough.
               assert.equal(BigInt(args[1] as string), 200n);
-              return encodeAbiParameters([{ type: "uint256" }], [state.record]);
+              return encodeAbiParameters([{ type: "uint256" }], [records[payer]!]);
             }
+            case "eth_blockNumber":
+              return `0x${state.latest.toString(16)}`;
             case "eth_getLogs": {
               const filter = args[0] as {
                 address: string;
                 fromBlock: string;
                 toBlock: string;
+                topics?: (string | string[] | null)[];
               };
               assert.equal(filter.address.toLowerCase(), pin.address);
+              // Only the search names one event. The later read of one block lists both.
+              if (typeof filter.topics?.[0] === "string") {
+                const from = BigInt(filter.fromBlock),
+                  to = BigInt(filter.toBlock);
+                if (state.searchError) throw Error(state.searchError);
+                if (Number(to - from) >= state.maxSpan)
+                  throw Error("block range too large");
+                state.searched.push([from, to]);
+                return state.logs.filter(
+                  (entry) =>
+                    BigInt(entry.blockNumber) >= from &&
+                    BigInt(entry.blockNumber) <= to &&
+                    filter.topics!.every(
+                      (topic, i) =>
+                        topic === null || topic === (entry.topics as string[])[i],
+                    ),
+                );
+              }
               assert.equal(filter.fromBlock, "0x87");
               assert.equal(filter.toBlock, "0x87");
               return state.logs;
@@ -154,12 +190,18 @@ function reader() {
   });
   return {
     state,
-    read: (minimum = "101", id = raw, pinned: typeof pin | object = pin) =>
+    read: (
+      minimum = "101",
+      id = raw,
+      pinned: typeof pin | object = pin,
+      terms: { recipient: string; amountAtomic: string } | null = null,
+    ) =>
       readPaymentGuard(
         client,
         p,
         id,
         minimum,
+        terms,
         async () => [],
         pinned as typeof pin,
       ),
@@ -195,6 +237,82 @@ test("one safe-block record finds the payment or cancellation after every wallet
   unused.state.record = 0n;
   assert.equal(await unused.read(), null);
   assert.ok(!unused.state.calls.includes("eth_getLogs"));
+});
+
+const terms = { recipient, amountAtomic: "180000" };
+test("a payment from any other account is found, also after the payout account cancelled", async () => {
+  for (const [record, own] of [
+    [0n, []],
+    [(150n << 8n) | 2n, [cancelledLog()]],
+  ] as const) {
+    const r = reader();
+    r.state.record = record;
+    r.state.others = { [stranger]: (135n << 8n) | 1n };
+    r.state.logs = [...own, paidLog(stranger, "0x3")];
+    const proof = await r.read("101", raw, pin, terms);
+    assert.equal(proof?.account, stranger);
+    assert.equal(proof?.logIndex, 3);
+    assert.deepEqual(proof?.paid, { token: p.token, ...terms });
+    assert.deepEqual(r.state.searched, [[101n, 200n]]);
+  }
+
+  // The payout account's own payment decides without a search.
+  const own = reader();
+  own.state.searchError = "not needed";
+  assert.equal((await own.read("101", raw, pin, terms))?.account, p.payoutWallet);
+});
+
+test("a copy with another token, amount or recipient is not this payment", async () => {
+  for (const [copy, asked] of [
+    [paidLog(stranger, "0x1", { token: stranger }), terms],
+    [paidLog(stranger, "0x1", { amount: 179999n }), terms],
+    [paidLog(stranger), { ...terms, recipient: p.operatorWallet }],
+  ] as const) {
+    const r = reader();
+    r.state.record = 0n;
+    r.state.others = { [stranger]: (135n << 8n) | 1n };
+    r.state.logs = [copy];
+    assert.equal(await r.read("101", raw, pin, asked), null);
+  }
+});
+
+test("a search splits a range that is too large, and refuses instead of finding nothing when it fails", async () => {
+  const split = reader();
+  split.state.record = 0n;
+  split.state.others = { [stranger]: (135n << 8n) | 1n };
+  split.state.logs = [paidLog(stranger)];
+  split.state.maxSpan = 30;
+  assert.equal(
+    (await split.read("101", raw, pin, terms))?.account,
+    stranger,
+  );
+  // Every block is searched once, with no gap.
+  let next = 101n;
+  for (const [from, to] of split.state.searched) {
+    assert.equal(from, next);
+    next = to + 1n;
+  }
+  assert.equal(next, 201n);
+
+  for (const reason of ["block range too large", "unauthorized", "fetch failed"]) {
+    const failed = reader();
+    failed.state.record = 0n;
+    failed.state.searchError = reason;
+    await assert.rejects(
+      failed.read("101", raw, pin, terms),
+      /reward_payment_search_failed/,
+    );
+  }
+
+  // Mined but not yet safe: neither paid nor free to pay again.
+  const pending = reader();
+  pending.state.record = 0n;
+  pending.state.latest = 205n;
+  pending.state.logs = [{ ...paidLog(stranger), blockNumber: "0xca" }];
+  await assert.rejects(
+    pending.read("101", raw, pin, terms),
+    /reward_payment_other_account/,
+  );
 });
 
 test("a payment is refused when the contract, record, event, receipt or chain does not agree", async () => {

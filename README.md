@@ -71,10 +71,11 @@ sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256
 
 Set `TEST_SHARD` to `1/4`, `2/4`, `3/4`, or `4/4`. The shard runner writes `.local/root-tests-<shard>.xml`. The image-runtime container probe is a separate scoped CI job, not part of those root shards.
 
-The root check runs TypeScript, root integration tests, Solidity tests, and the repeatable acceptance harness. Hosted CI additionally runs the Web, Study, Karaoke, Wizard, and Creator suites before `release-ready` can pass. Local acceptance uses real handlers, cryptography, WebSockets, SQLite persistence, and Anvil; external providers and payment services are explicit simulations. Fixture keys are public test material only.
+The root check runs TypeScript, root integration tests, Solidity tests, and the repeatable acceptance harness. Hosted CI additionally runs the Web, Study, Karaoke, Wizard, and Creator suites before `release-ready` can pass; a draft pull request runs only type checks and the tests near its change. Local acceptance uses real handlers, cryptography, WebSockets, SQLite persistence, and Anvil; external providers and payment services are explicit simulations. Fixture keys are public test material only.
 
 ## Current documentation
 
+- [From a bare server to a working community site](docs/BARE-SERVER-GUIDE.md): start here to set up a site. You also need a [MOSS account](https://account.megaeth.com/) as the owner’s wallet.
 - [Documentation index](docs/README.md)
 - [Web2 release plan](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md)
 - [Linux Web2 first-song installation](docs/self-hosting/linux-web2-first-song.md)

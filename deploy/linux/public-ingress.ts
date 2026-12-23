@@ -23,11 +23,13 @@ import {
   reportRedirectDisabled, requireSharedPortAccess, sharedRedirectFrom, verifySharedListeners, withoutCapabilities,
 } from "./shared-ingress.ts";
 import {
+  dropUnfinishedName,
   hash,
   privateDirectory,
   processIdentity,
   sameProcess,
   syncDirectory,
+  writePrivateFileOnce,
   type OperationLease,
 } from "./backend-state.ts";
 import {
@@ -284,26 +286,18 @@ export async function retainPublicIngress(
       hash(await readFile(p.upstreamCaFile)) === p.upstreamCaSha256,
     "ingress_upstream_trust_changed",
   );
-  let file;
   try {
-    file = await open(
-      p.configurationFile,
-      constants.O_CREAT |
-        constants.O_EXCL |
-        constants.O_WRONLY |
-        constants.O_NOFOLLOW,
-      0o600,
-    );
+    await writePrivateFileOnce(p.configurationFile, bytes);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const info = await lstat(p.configurationFile);
+    const info = await dropUnfinishedName(p.configurationFile);
     assert(
       info.isFile() &&
         info.nlink === 1 &&
         !(info.mode & 0o077) &&
         info.uid === process.getuid!(),
     );
-    file = await open(
+    const file = await open(
       p.configurationFile,
       constants.O_RDONLY | constants.O_NOFOLLOW,
     );
@@ -317,16 +311,7 @@ export async function retainPublicIngress(
       await file.close();
     }
     await syncDirectory(dirname(p.configurationFile));
-    await lease.assertHeld();
-    return { configurationFile: p.configurationFile, sha256: hash(bytes) };
   }
-  try {
-    await file.writeFile(bytes);
-    await file.sync();
-  } finally {
-    await file.close();
-  }
-  await syncDirectory(dirname(p.configurationFile));
   await lease.assertHeld();
   return { configurationFile: p.configurationFile, sha256: hash(bytes) };
 }
@@ -627,6 +612,7 @@ export interface CommunityIngressWaitDiagnostic {
     catchUpWaitMs?: number;
     probeTimeoutMs?: number;
     catchUpProbeTimeoutMs?: number;
+    slowCheckMs?: number;
   };
 }
 
@@ -652,6 +638,11 @@ export const REGISTERED_INGRESS_WAIT_MS = 150_000;
 export const REGISTERED_INDEX_CATCHUP_WAIT_MS = 180_000;
 export const REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS = 15_000;
 export const INSTALLATION_INGRESS_WAIT_MS = 210_000;
+/** A host check normally takes a few seconds. On a stalled disk one can take
+ * minutes, and the time beyond this does not count as application start time. */
+const SLOW_HOST_CHECK_MS = 15_000;
+/** Most time that slow checks can add to one wait. */
+const SLOW_HOST_CHECK_MAX_MS = 300_000;
 /** Per-request idle socket limit for /api/capabilities. Exceeds the managed
  * /health call timeout (15s) so a slow successful capability check is never
  * cut short by an overly aggressive client socket timeout. */
@@ -690,12 +681,17 @@ export async function waitForCommunityIngress(
     REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS;
   let seenIndexCatchUp = false;
   let nonCatchUpStartedAt: number | null = null;
+  let nonCatchUpCreditMs = 0;
+  const slowCheckMs = diagnostic.waitBudget?.slowCheckMs ?? SLOW_HOST_CHECK_MS;
+  let slowChecksMs = 0;
+  const creditMs = () => Math.min(slowChecksMs, SLOW_HOST_CHECK_MAX_MS);
   const effectiveDeadline = () => {
-    if (installation || !seenIndexCatchUp) return started + startupWaitMs;
-    const ceiling = started + catchUpWaitMs;
+    const begun = started + creditMs();
+    if (installation || !seenIndexCatchUp) return begun + startupWaitMs;
+    const ceiling = begun + catchUpWaitMs;
     return nonCatchUpStartedAt === null
       ? ceiling
-      : Math.min(ceiling, nonCatchUpStartedAt + startupWaitMs);
+      : Math.min(ceiling, nonCatchUpStartedAt + startupWaitMs + creditMs() - nonCatchUpCreditMs);
   };
   const timeoutError = () =>
     new DOMException("The operation was aborted due to timeout", "TimeoutError");
@@ -735,7 +731,9 @@ export async function waitForCommunityIngress(
     try {
       await assertCurrent();
     } finally {
-      observation.timing.assertCurrentMs += Math.max(0, Date.now() - checkStarted);
+      const checkMs = Math.max(0, Date.now() - checkStarted);
+      observation.timing.assertCurrentMs += checkMs;
+      slowChecksMs += Math.max(0, checkMs - slowCheckMs);
     }
   };
   const recordProbeTiming = (
@@ -846,6 +844,7 @@ export async function waitForCommunityIngress(
       else if (cls === "silent_upstream") observation.retryable.silentUpstream++;
       if (seenIndexCatchUp && cls !== "public_index_catching_up" && nonCatchUpStartedAt === null) {
         nonCatchUpStartedAt = Date.now();
+        nonCatchUpCreditMs = creditMs();
       }
       observation.last = {
         class: cls,
@@ -1318,6 +1317,21 @@ export async function inspectCommunityHealth(
   });
 }
 
+/** The time a capability wait has left. As in waitForCommunityIngress, the slow
+ * part of a host check does not count, up to the same maximum. */
+function capabilityWait(budgetMs: number, assertCurrent: () => Promise<void>, slowCheckMs: number) {
+  const started = Date.now();
+  let slowChecksMs = 0;
+  return {
+    remainingMs: () => started + budgetMs + Math.min(slowChecksMs, SLOW_HOST_CHECK_MAX_MS) - Date.now(),
+    async check() {
+      const began = Date.now();
+      await assertCurrent();
+      slowChecksMs += Math.max(0, Date.now() - began - slowCheckMs);
+    },
+  };
+}
+
 /** Verify /api/capabilities and /health after a private-practice rev-2 restart. */
 export async function waitForPrivatePracticeCapabilities(
   ingress: PublicIngress,
@@ -1331,19 +1345,20 @@ export async function waitForPrivatePracticeCapabilities(
   },
   budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
+  slowCheckMs = SLOW_HOST_CHECK_MS,
 ): Promise<{
   capabilities: CommunityCapabilitiesObservation;
   health: CommunityHealthObservation;
 }> {
-  const deadlineAt = Date.now() + budgetMs;
-  const signal = AbortSignal.timeout(budgetMs);
+  const wait = capabilityWait(budgetMs, assertCurrent, slowCheckMs);
   for (;;) {
-    if (signal.aborted)
+    if (wait.remainingMs() <= 0)
       throw new CommunityError("web2_private_practice_capabilities_inactive", 503);
-    await assertCurrent();
-    if (signal.aborted)
+    await wait.check();
+    const remainingMs = Math.ceil(wait.remainingMs());
+    if (remainingMs <= 0)
       throw new CommunityError("web2_private_practice_capabilities_inactive", 503);
-    const remainingMs = Math.max(1, deadlineAt - Date.now());
+    const signal = AbortSignal.timeout(remainingMs);
     try {
       const capabilities = await inspectCommunityCapabilities(
         ingress,
@@ -1362,7 +1377,7 @@ export async function waitForPrivatePracticeCapabilities(
         const health = await inspectCommunityHealth(
           ingress,
           signal,
-          Math.min(requestTimeoutMs, Math.max(1, deadlineAt - Date.now())),
+          Math.min(requestTimeoutMs, Math.max(1, wait.remainingMs())),
         );
         const healthReady =
           (!expected.dance ||
@@ -1419,16 +1434,17 @@ export async function waitForPublishingCapabilities(
   budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
   activation?: ActivationReadback,
+  slowCheckMs = SLOW_HOST_CHECK_MS,
 ): Promise<CommunityCapabilitiesObservation> {
-  const deadlineAt = Date.now() + budgetMs;
-  const signal = AbortSignal.timeout(budgetMs);
+  const wait = capabilityWait(budgetMs, assertCurrent, slowCheckMs);
   for (;;) {
-    if (signal.aborted)
+    if (wait.remainingMs() <= 0)
       throw new CommunityError("web2_publishing_capabilities_inactive", 503);
-    await assertCurrent();
-    if (signal.aborted)
+    await wait.check();
+    const remainingMs = Math.ceil(wait.remainingMs());
+    if (remainingMs <= 0)
       throw new CommunityError("web2_publishing_capabilities_inactive", 503);
-    const remainingMs = Math.max(1, deadlineAt - Date.now());
+    const signal = AbortSignal.timeout(remainingMs);
     try {
       const capabilities = await inspectCommunityCapabilities(
         ingress,

@@ -1,10 +1,12 @@
 import {
+  BaseError,
   createPublicClient,
   decodeFunctionResult,
   encodeFunctionData,
   http,
   keccak256,
   parseAbi,
+  RpcRequestError,
   type Hex,
 } from "viem";
 import { bytes32, hashJson, insist } from "../community/common.ts";
@@ -87,9 +89,15 @@ export const quicknetCodec: NormalizedCodec = Object.freeze({
   },
 });
 
+/** Finds a signature. `verifies` asks the pinned verifier about one candidate,
+ * so a source with a wrong value can be passed over. The reader checks the
+ * returned value again itself. */
+export type SignatureSource = (chain: string, round: string,
+  verifies: (signature: Hex) => Promise<boolean>) => Promise<Hex>;
+
 export function quicknetReader(
   profile: RewardsProfile,
-  signatureFor: (chain: string, round: string) => Promise<Hex>,
+  signatureFor: SignatureSource,
   fetchFn?: typeof fetch,
 ): GroupSource["verifyRound"] {
   insist(profile.quicknet?.verifierCodeHash === runtimePin, "reward_verifier_changed", 503);
@@ -98,7 +106,7 @@ export function quicknetReader(
 
 export function roundReader(
   profile: RewardsProfile,
-  signatureFor: (chain: string, round: string) => Promise<Hex>,
+  signatureFor: SignatureSource,
   codec: NormalizedCodec,
   fetchFn?: typeof fetch,
 ): GroupSource["verifyRound"] {
@@ -145,7 +153,22 @@ export function roundReader(
     const code = await client.getCode({ address: verifier, blockNumber: number });
     insist(code && code !== "0x" && keccak256(code) === pin,
       "reward_verifier_changed", 503);
-    const signature = prior ? prior.signature : await signatureFor(quicknetHash, round);
+    const verifies = async (candidate: Hex) => {
+      let result: Hex;
+      try {
+        result = await client.request({
+          method: "eth_call",
+          params: [{ to: verifier, data: codec.encode(n, candidate) }, `0x${number.toString(16)}`],
+        });
+      } catch (error) {
+        // The chain answered and refused this value. Without an answer from the
+        // chain no source is at fault, so asking the next one cannot help.
+        if (error instanceof BaseError && error.walk((e) => e instanceof RpcRequestError)) return false;
+        throw error;
+      }
+      try { return codec.decode(result).verified === true; } catch { return false; }
+    };
+    const signature = prior ? prior.signature : await signatureFor(quicknetHash, round, verifies);
     insist(typeof signature === "string" && /^0x[0-9a-f]{96}$/.test(signature),
       "reward_bad_signature", 503);
     const data = codec.encode(n, signature as Hex);
