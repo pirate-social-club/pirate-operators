@@ -120,7 +120,7 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state("delivery")));
   const active = "web2-publishing-activation";
   await step("activation", "repeat", async () => {
-    io.notice("Receipt saved. Waiting for approval 3 and its attachment. Hold approval 4.");
+    io.notice("Receipt saved. Go on with the approvals on the page. Waiting until the site has started with publishing.");
     for (;;) {
       const records = await io.host(p, "activation");
       if (records.waiting === true) {
@@ -134,9 +134,12 @@ export async function deliver(ctx: Context, records: Records) {
     }
   }, evidence(state(active), state(active + "-applied")));
 
+  // The site starts once with publishing: at approval 4, or after approval 3 on a
+  // site with songs only. Its record of that start is what attach needs.
   const finish = await approvals("finish");
-  await step("attach", "repeat", async () => machine("attach"), evidence(path("attach-1")), () => finish("attach"));
-  await step("health", "repeat", async () => machine("health"), evidence(path("health-1")), () => finish("health"));
-  io.notice("Publishing health confirmed. Revoke the creation token. Continue at " +
-    (Object.hasOwn(await source("services"), "learning") ? "Approval 4, Turn on Study, Karaoke, and Dance." : "Hand over to the permanent service."));
+  await step("attach-health", "repeat", async () => machine("attach-health"), evidence(path("attach-health-1")), async () => {
+    await finish("attach");
+    await finish("health");
+  });
+  io.notice("Publishing health confirmed. Revoke the creation token. Continue at Hand over to the permanent service.");
 }

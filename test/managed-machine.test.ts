@@ -200,7 +200,7 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   // operation. One of them, or one approval used for both, starts nothing.
   const partTarget = (part: string) => hashJson({ ...target, operation: part });
   const both = { INIT: partTarget("init"), SEAL: partTarget("seal") };
-  const together = (digests: Record<string, string>) => launchManagedMachine({ ...sealArgs, operation: "init-seal" }, {
+  const together = (digests: Record<string, string>, operation = "init-seal") => launchManagedMachine({ ...(operation === "init-seal" ? sealArgs : args), operation }, {
     ...ports,
     async login() {
       return { check() {}, async read({ secretName }) {
@@ -210,9 +210,9 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
     },
     async dispatch(_, env) {
       attempts++;
-      assert.equal(env.PIRATE_M4_OPERATION, "init-seal");
-      assert.equal(env.PIRATE_M4_TARGET_DIGEST, partTarget("init-seal"));
-      return JSON.stringify({ ...child, action: "init-seal" });
+      assert.equal(env.PIRATE_M4_OPERATION, operation);
+      assert.equal(env.PIRATE_M4_TARGET_DIGEST, partTarget(operation));
+      return JSON.stringify(operation === "init-seal" ? { ...child, action: operation } : { action: operation, commitment });
     },
   });
   attempts = 0;
@@ -222,6 +222,14 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   assert.equal(attempts, 0);
   assert.deepEqual(await together(both), { action: "init-seal", commitment, targetDigest: partTarget("init-seal"), sealDigest });
   await assert.rejects(launchManagedMachine({ ...args, operation: "init-seal" }, ports), sanitized("machine_target_changed"));
+
+  // The same for attach and health.
+  attempts = 0;
+  const finish = { ATTACH: partTarget("attach"), HEALTH: partTarget("health") };
+  for (const wrong of [{ ...finish, ATTACH: finish.HEALTH }, { ...finish, HEALTH: finish.ATTACH }])
+    await assert.rejects(together(wrong, "attach-health"), sanitized("machine_approval_required"));
+  assert.equal(attempts, 0);
+  assert.deepEqual(await together(finish, "attach-health"), { action: "attach-health", commitment, targetDigest: partTarget("attach-health") });
 });
 
 // Ways the song recovery actions could go wrong, written before them:
