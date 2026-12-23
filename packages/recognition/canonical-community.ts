@@ -124,11 +124,8 @@ export function localCanonicalCommunity(
         observer?.onHostCall?.("read", Date.now() - started);
       }
     };
-    const source = async (p: CanonicalSource) => {
-      const key = sourceCache ? canonical(p) : undefined;
-      if (key && sourceCache!.has(key)) return sourceCache!.get(key)!;
+    const liveSource = async (p: CanonicalSource) => {
       const started = Date.now();
-      let accepted: AcceptedIntent;
       try {
         let jobId: string;
         if ("schema" in p) jobId = p.jobId;
@@ -145,10 +142,15 @@ export function localCanonicalCommunity(
           jobId = row.job_id;
         }
         const current = (await readCanonicalIntent(wrappedPorts, jobId)).intent;
-        accepted = requireSameCanonicalSource(current, p);
+        return requireSameCanonicalSource(current, p);
       } finally {
         observer?.onHostCall?.("source", Date.now() - started);
       }
+    };
+    const source = async (p: CanonicalSource) => {
+      const key = sourceCache ? canonical(p) : undefined;
+      if (key && sourceCache!.has(key)) return sourceCache!.get(key)!;
+      const accepted = await liveSource(p);
       if (key) sourceCache!.set(key, accepted);
       return accepted;
     };
@@ -237,11 +239,13 @@ export function localCanonicalCommunity(
       async authorize(p, id) {
         const started = Date.now();
         try {
-          await source(p);
+          // Never from the memory of an attempt, exactly as over HTTP: callers
+          // rely on the authorization to prove the intent itself.
+          await liveSource(p);
           const window = recognitionWindow(
             await ports.authorizeRecognition(id, hashJson(p)),
           );
-          await source(p);
+          await liveSource(p);
           return window;
         } finally {
           observer?.onHostCall?.("authorize", Date.now() - started);

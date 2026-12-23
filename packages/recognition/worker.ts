@@ -59,9 +59,11 @@ export interface EnrollmentDependencies {
   timing?: RecognitionTimingSink;
   /** Optional claim lease override (defaults to ENROLLMENT_CLAIM_LEASE_MS). */
   leaseMs?: number;
-  /** Required for accepted-intent sources; fresh owner/private-media authority. */
+  /** Fresh owner/private-media authority of a published source. An accepted
+   * intent is proved by the owner check of its effect instead. */
   authorizeSource?(source:VerifiedPublication | AcceptedIntent):Promise<void>;
-  /** Authenticate current owner eligibility for this source and return its
+  /** Required for accepted-intent sources, whose intent it proves live.
+   * Authenticate current owner eligibility for this source and return its
    * synchronous final window check (verified owner record and the service's
    * own grant). Reads/status never invoke this NEW-upload capability. */
   authorizeUpload?(source:VerifiedPublication | AcceptedIntent):Promise<() => void>;
@@ -168,8 +170,10 @@ export async function advanceEnrollment(
             const verifyWindow = await scope.authorizeEffect(effect, r!, operation, source);
             signal.throwIfAborted();
             await store.requireClaim(r!);
-            if ("schema" in source) insist(scope.authorizeSource, "recognition_intent_verifier_unconfigured", 503);
-            await scope.authorizeSource?.(source);
+            // For an accepted intent the owner check of either effect is itself a
+            // live question for exactly this intent: above for a verification,
+            // below for an upload.
+            if (!("schema" in source)) await scope.authorizeSource?.(source);
             if (effect === "upload") {
               if ("schema" in source) insist(scope.authorizeUpload, "recognition_upload_authorization_unconfigured", 503);
               inside = await scope.authorizeUpload?.(source);
