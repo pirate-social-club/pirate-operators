@@ -46,6 +46,9 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
   const say = (line: string) => ports.notice(line), origin = originCommands(ports);
   const part = <T>(name: string, run: () => Promise<T>) => timed(directory, name, run);
 
+  /** The process that planned and waits to open. */
+  let held: ReturnType<Ports["opening"]> | undefined;
+
   /** False when an earlier start closed this window before anything was sent. */
   async function run(number: number): Promise<boolean> {
     const attempt = join(directory, "attempt-" + number), journal = join(attempt, "journal");
@@ -62,7 +65,7 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
       await part("inputs", inspect);
       if (!await has("review")) {
         if (!await has("service")) await createJSON(attempt, "service", service);
-        const state = await part("service", () => origin("ready", at("service")));
+        const state = await part("service", () => origin(["ready", at("service")]));
         insist(state.phase === "disarmed", "setup_registration_service_open");
       }
       say("Prepared. Open the setup page now, if it is not open. Waiting for approval 1.");
@@ -88,7 +91,8 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
       audit.compare("approved", "settings", wallets, "wizard",
         { origin: object(config.app).origin, controller: config.controller, publisher: config.publisher });
       if (!await has("review")) {
-        const planned = await part("plan", () => origin("plan", at("request")));
+        // It stays open until the comparison below has passed, and then opens.
+        const planned = await part("plan", () => origin(["plan", at("request")], () => (held = ports.opening(at("request"))).planned));
         const preview = await read(join(journal, "preview.json")), binding = object(preview.binding);
         check(planned.phase === "disarmed" && planned.review === hashJson(preview) && binding.hostInstallationId === early.site);
         audit.compare("registration", "settings", approved, "plan", { origin: binding.origin, controller: binding.controller,
@@ -123,7 +127,7 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
         ports.guard(at("request"), review, openedAtMs + GUARD_AFTER_MS, join(attempt, "guard.log"));
         say("Opening registration. If this program ends, a second process closes it within a few minutes, while this computer " +
           'is on and online. By hand: node harness/enrollment-origin-cli.ts disarm "' + at("request") + '" ' + review);
-        const opened = await part("open", () => window.origin("arm-service"));
+        const opened = await part("open", () => window.origin("arm-service", held && (() => held!.arm(review))));
         check(opened.phase === "armed" && opened.review === review);
         say("Registration is open. The owner can give approval 2.");
       }
@@ -151,7 +155,9 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
     const attempts = (await readdir(directory)).filter(name => /^attempt-[0-9]+$/.test(name)).length;
     // A window that closed without a registration is never opened again.
     const over = attempts > 0 && (await readdir(join(directory, "attempt-" + attempts))).includes("unused.json");
-    for (let number = over || !attempts ? attempts + 1 : attempts; !await run(number); number++);
+    try { for (let number = over || !attempts ? attempts + 1 : attempts; !await run(number); number++); }
+    // After a refused comparison it must end without opening. After an opening this does nothing.
+    finally { held?.drop(); }
   });
 }
 

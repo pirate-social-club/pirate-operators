@@ -52,7 +52,7 @@ const forbidden: Record<string, string> = {
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
   "deploy-unbegun", "deploy-killed", "deploy-running", "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
-  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy",
+  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
@@ -163,6 +163,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   };
   const interruptions = new Set<string>();
   let stateDir = "";
+  let opened = 0, dropped = false;
   const ports: Ports = {
     wait: async ms => {
       if (!timedOut) return;
@@ -224,6 +225,19 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       if (scenario === "foreign") grants.set("MANAGED_ACCESS_APPROVAL_ATTACH", "foreign");
       if (!activated && delayed) t.mock.timers.setTime(now + 25 * 3600000);
       activated = true;
+    },
+    // One process plans, and opens only with the review it gave. In setup-given-up
+    // it has ended by then, and in setup-plan-unanswered the network is gone at first.
+    opening(request) {
+      opened++;
+      dropped = false;
+      return { planned: scenario === "setup-plan-unanswered" ? Promise.resolve({ error: "origin_unconfirmed_preserve_journal" })
+        : ports.command("enrollment-origin-cli", ["plan", request]),
+      async arm(digest) {
+        assert(!dropped);
+        if (scenario === "setup-given-up" || scenario === "setup-plan-unanswered") return { error: "opening_not_confirmed" };
+        return ports.command("enrollment-origin-cli", ["arm-service", request, digest]);
+      }, drop() { dropped = true; } };
     },
     leftKey: () => clearLeftKey(memory),
     approvals: async () => ({
@@ -445,6 +459,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   if (forbidden[scenario]) {
     await assert.rejects(run());
     assert(!events.includes(forbidden[scenario]!));
+    if (scenario === "setup-community") assert(dropped, "a refused plan must not wait to open");
     if (scenario === "activation") assert.equal(grants.size, 2);
     // A deployment that the comparison rejects has no approval that a command would accept.
     if (["extraBinding", "extraRuntimeBinding", "bundle"].includes(scenario)) assert(events.includes("deploy") && grants.size === 0);
@@ -591,7 +606,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   assert.equal(events.filter(x => x === "seal").length, resealed ? 2 : 1);
   assert.equal(events.filter(x => x === "closed").length,
     scenario === "setup-interrupted" || scenario === "setup-lost-opening" ? 2 : 1);
-  if (setup) assert(!armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
+  if (setup) assert(opened > 0 && !armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
   if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",

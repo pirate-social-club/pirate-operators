@@ -61,7 +61,8 @@ const lastReply = (text: string) => {
 // Never relay a child stream, argv, SDK exception or provider message. Only a
 // code of ours passes, under the name of the command that gave it.
 // Not synchronous, because closing the registration runs beside other commands.
-async function invoke(who: string, program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
+async function invoke(who: string, program: string, args: string[], env: NodeJS.ProcessEnv, input: string | Promise<string> = "", readOnly = false,
+  firstRow?: (row: Record<string, unknown>) => void) {
   const result = await new Promise<{ status: number | null; signal: string | null; stdout: string; stderr: string; error?: Error }>(done => {
     const child = execFile(program, args, { encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
       maxBuffer: 16 * 1024 ** 2, cwd: process.cwd() }, (error, stdout, stderr) => {
@@ -72,7 +73,13 @@ async function invoke(who: string, program: string, args: string[], env: NodeJS.
     });
     // A child that ends before it reads its input reports that by its status.
     child.stdin!.on("error", () => {});
-    child.stdin!.end(input);
+    Promise.resolve(input).then(text => child.stdin!.end(text));
+    let seen = "";
+    if (firstRow) child.stdout!.on("data", part => {
+      if (seen.includes("\n")) return;
+      seen += part;
+      if (seen.includes("\n")) firstRow(lastReply(seen.slice(0, seen.indexOf("\n"))));
+    });
   });
   if (readOnly && lostRead(result))
     return { connectionLost: true };
@@ -80,7 +87,7 @@ async function invoke(who: string, program: string, args: string[], env: NodeJS.
     terminal.notice(who + " was stopped before it answered.");
     throw new CommunityError("break_interrupted");
   }
-  if (result.status === 0) try { return object(JSON.parse(result.stdout)); }
+  if (result.status === 0) try { return object(JSON.parse(firstRow ? result.stdout.trim().split("\n").at(-1)! : result.stdout)); }
   catch { throw new CommunityError("break_child_reply_unreadable"); }
   const reply = [result.stderr, result.stdout].map(lastReply).find(row => row.error !== undefined) ?? {};
   if (waits.has(String(reply.error))) return { error: reply.error };
@@ -88,6 +95,16 @@ async function invoke(who: string, program: string, args: string[], env: NodeJS.
   const codes = [reply.error, reply.stockCode].filter(isCode);
   terminal.notice(who + " refused" + (codes.length ? ": " + codes.join(", ") : " and gave no reason that can be shown") + ".");
   throw new CommunityError(codes[0] ?? "break_child_refused");
+}
+
+/** One process that plans, waits for the review and then opens. */
+export function conversation(args: string[], env: NodeJS.ProcessEnv): ReturnType<Ports["opening"]> {
+  let answer!: (text: string) => void, first!: (row: Record<string, unknown>) => void;
+  const input = new Promise<string>(done => { answer = done; }), row = new Promise<Record<string, unknown>>(done => { first = done; });
+  const finished = invoke("enrollment-origin-cli", process.execPath, args, env, input, false, first);
+  // Without an answer nobody waits for its end.
+  finished.catch(() => {});
+  return { planned: Promise.race([row, finished]), arm(review) { answer(review + "\n"); return finished; }, drop: () => answer("") };
 }
 
 export const terminal: Ports = {
@@ -155,6 +172,7 @@ export const terminal: Ports = {
     const action = args[args.indexOf("--action") + 1]!;
     return invoke(name + (/^[a-z-]{1,40}$/.test(action) && !action.startsWith("-") ? " " + action : ""), process.execPath, [join(folder, "harness/" + name + ".ts"), ...args], env);
   },
+  opening: request => conversation([join(folder, "harness/enrollment-origin-cli.ts"), "plan-and-arm", request], environment()),
   leftKey: () => clearLeftKey(),
   guard(request, review, closeAtMs, log) {
     check(startGuard({ request, review, closeAtMs, log, env: environment() }));
