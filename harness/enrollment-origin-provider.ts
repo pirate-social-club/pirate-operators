@@ -6,9 +6,9 @@ import { parsePolicyDocument } from "../packages/community/hosted-enrollment.ts"
 import { infisicalTarget, type InfisicalTarget } from "../packages/community/infisical-target.ts";
 import { readBounded } from "../packages/community/ipfs.ts";
 import { runnerCloudflareToken, type RunnerCloudflareTokenPorts } from "./cloudflare-runner-token.ts";
-import { changeRegistrar, checkStoredService, managedCustody, registrarBinding, untilBinding } from "./enrollment-origin-alchemy.ts";
+import { changeRegistrar, checkStoredService, EMPTIED, managedCustody, registrarBinding, untilBinding } from "./enrollment-origin-alchemy.ts";
 import { verifyStockPackage } from "./enrollment-origin-package.ts";
-import type { OriginPorts } from "./enrollment-origin.ts";
+import type { OriginPorts, WorkerState } from "./enrollment-origin.ts";
 
 function identifier(value: unknown, pattern: RegExp) {
   insist(typeof value === "string" && pattern.test(value), "enrollment_provider_identifier_invalid");
@@ -39,15 +39,17 @@ export async function originProviderCustodyAndToken(
 // Alchemy's stored application bindings, which checkStoredService checks.
 export function enrollmentBindingState(value: unknown, scope: {
   accountId: string; databaseId: string; prefix: string; configuration: unknown;
-}) {
+}, interrupted = false) {
   const { accountId, databaseId, prefix, configuration } = scope;
   insist(Array.isArray(value), "worker_bindings_missing");
   const map = new Map(value.map(item => [text(object(item).name), object(item)]));
   const armed = map.has(registrarBinding);
+  // A removal takes the end time first and the key after it.
+  const until = map.has(untilBinding) || armed && !interrupted;
   const db = map.get("DB"), raw = canonical(configuration);
-  insist(map.size === value.length && map.size === (armed ? 11 : 9) && db?.type === "d1" &&
+  insist(map.size === value.length && map.size === 9 + Number(armed) + Number(until) && db?.type === "d1" &&
     (db.id ?? db.database_id) === databaseId && (!("database_id" in db) || db.database_id === databaseId) &&
-    (!armed || map.get(registrarBinding)?.type === "secret_text" && map.get(untilBinding)?.type === "plain_text" &&
+    (!armed || map.get(registrarBinding)?.type === "secret_text") && (!until || armed && map.get(untilBinding)?.type === "plain_text" &&
       /^[1-9][0-9]{9}(?![\s\S])/.test(String(map.get(untilBinding)!.text))), "worker_authority_changed");
   for (const [name, expected] of Object.entries({
     ALCHEMY_CLOUDFLARE_ACCOUNT_ID: accountId,
@@ -65,6 +67,15 @@ export function enrollmentBindingState(value: unknown, scope: {
     insist(row?.type === "plain_text" && row.text === expected, "worker_configuration_changed");
   }
   return armed;
+}
+
+/** Joins what Alchemy saved with what serves. */
+export function registrationState(broken: boolean, bindings: unknown, scope: Parameters<typeof enrollmentBindingState>[1],
+  observed: { versionId: string; armed: boolean }): WorkerState {
+  if (broken) return { ...observed, interrupted: "broken" };
+  enrollmentBindingState(bindings, scope);
+  return (bindings as Record<string, unknown>[]).some(row => row.name === untilBinding && row.text === EMPTIED)
+    ? { ...observed, interrupted: "emptied" } : observed;
 }
 
 /** The reviewed target. The site and environment are part of the review digest
@@ -136,12 +147,11 @@ export async function originProvider(directory: string, input: unknown, rebuild:
     insist(module.name === version.main_module && module.content_type === "application/javascript+module" &&
       sha256(Buffer.from(text(module.content_base64, 8388608), "base64")) === pkg.bundleSha256, "worker_bytes_changed");
     const scope = { accountId, databaseId, prefix, configuration };
-    const armed = enrollmentBindingState(version.bindings, scope);
-    insist(enrollmentBindingState(settings.bindings, scope) === armed &&
+    const armed = enrollmentBindingState(version.bindings, scope, true);
+    insist(enrollmentBindingState(settings.bindings, scope, true) === armed &&
       canonical(start) === canonical(await head()), "worker_transition_pending");
     const observed = { versionId: start.versionId, armed };
-    await checkStoredService(directory, target, pkg, custody.state, observed);
-    return observed;
+    return registrationState(await checkStoredService(directory, target, pkg, custody.state, observed), version.bindings, scope, observed);
   }
   return { policy, target, inspect, now: () => Math.floor(Date.now() / 1000),
     client: createPublicClient({ cacheTime: 0, transport: http(configuration.rpcUrl, {

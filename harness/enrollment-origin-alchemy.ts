@@ -19,6 +19,8 @@ export const registrarBinding = "HOSTED_REGISTRAR_PRIVATE_KEY";
 export const untilBinding = "HOSTED_REGISTRAR_UNTIL";
 /** The Worker itself stops using the key after this, also when nobody can reach it. */
 const OPEN_SECONDS = 15 * 60;
+/** An end time long ago. It stands beside a worthless value in place of the key. */
+export const EMPTIED = "1000000000";
 const plain = ["DB", "HOSTED_COMMUNITY_CONFIGURATION_JSON", "HOSTED_COMMUNITY_CONFIGURATION_SHA256",
   "HOSTED_COMMUNITY_PROFILE"];
 const names = (armed: boolean) => armed ? [...plain, registrarBinding, untilBinding].sort() : plain;
@@ -56,6 +58,8 @@ export async function managedCustody(projectId: string, clean: Record<string, st
 
 // A matching public version alone cannot prove completion after a lost reply.
 // Join both live resources and the exact encrypted output before advancing.
+// Returns true when the last change of the service broke off. Alchemy then holds
+// the state it wanted, and the last confirmed one as `old`.
 export async function checkStoredService(directory: string, target: OriginPorts["target"],
   pkg: StockPackage, material: string, observed: WorkerState) {
   async function load(name: string) {
@@ -67,19 +71,22 @@ export async function checkStoredService(directory: string, target: OriginPorts[
   const output = await load("__stack_output__");
   const attr = object(service.attr), database = object(db.attr), env = object(object(service.props).env);
   const config = canonical(pkg.configuration);
-  insist([db, service].every(row => row.providerMode === "live" &&
-    ["created", "updated"].includes(String(row.status)) && !row.old && !row.drift) &&
+  const interrupted = service.status === "updating";
+  const confirmed = interrupted ? object(service.old) : service;
+  insist([db, confirmed].every(row => row.providerMode === "live" &&
+    ["created", "updated"].includes(String(row.status)) && !row.old && !row.drift) && !service.drift &&
     db.logicalId === ids[0] && db.resourceType === "Cloudflare.D1Database" &&
     database.accountId === target.accountId && database.databaseId === target.databaseId &&
     database.databaseName === target.prefix + "-hosted-db" &&
     service.logicalId === ids[1] && service.resourceType === "Cloudflare.Worker" &&
     attr.accountId === target.accountId && attr.workerId === target.workerId && attr.workerName === target.prefix &&
-    attr.url === pkg.configuration.policy.serviceOrigin && attr.versionId === observed.versionId &&
-    same(Object.keys(env).sort(), names(observed.armed)) &&
+    attr.url === pkg.configuration.policy.serviceOrigin && (interrupted || attr.versionId === observed.versionId) &&
+    (interrupted ? [true, false] : [observed.armed]).some(armed => same(Object.keys(env).sort(), names(armed))) &&
     env.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" && env.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
     env.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) && object(env.DB).databaseId === target.databaseId &&
     same(output, { profile: "hosted-enrollment", database: target.databaseId, origin: attr.url,
       planId: pkg.identity.planId }), "alchemy_readback_mismatch");
+  return interrupted;
 }
 
 async function environment(change: Change) {
@@ -109,9 +116,19 @@ async function environment(change: Change) {
 export async function changeRegistrar(change: Change) {
   const { directory, target, armed, before, pkg } = change;
   const expected = { stack: target.prefix, stage: "managed" };
+  // Only a removal of the key may go on from a change that broke off. Alchemy
+  // deletes a secret only if it recorded the upload, and that record can be
+  // missing. So the first change puts a worthless value in place of the key.
+  // That one is recorded, and the next change removes it like any other key.
+  const interrupted = before.interrupted === "broken", bound = armed || interrupted;
+  insist(!before.interrupted || !armed, "enrollment_change_interrupted");
   const modules = await realpath(join(directory, "node_modules"));
   const load = (name: string) => import(pathToFileURL(join(modules, name)).href);
   const env = await environment(change);
+  if (interrupted) {
+    env[registrarBinding] = "removed";
+    env[untilBinding] = EMPTIED;
+  }
   const cwd = process.cwd(), outer = process.env;
   const enter = () => { process.chdir(directory); process.env = { ...env }; };
   const restore = () => { process.env = outer; process.chdir(cwd); };
@@ -142,7 +159,7 @@ export async function changeRegistrar(change: Change) {
         database: target.databaseId, origin: pkg.configuration.policy.serviceOrigin }) &&
         db.attr.databaseId === target.databaseId && db.attr.databaseName === target.prefix + "-hosted-db" &&
         service.attr.workerId === target.workerId && service.attr.workerName === target.prefix &&
-        service.attr.versionId === before.versionId && service.attr.url === output.origin &&
+        (interrupted || service.attr.versionId === before.versionId) && service.attr.url === output.origin &&
         service.attr.hash.bundle === hashText(JSON.stringify([{ hash: pkg.bundleSha256.slice(2), path: "worker.mjs" }])).slice(2),
         "enrollment_stack_identity_changed");
       const native = snapshot.native, app = native.resources.HostedService;
@@ -156,23 +173,28 @@ export async function changeRegistrar(change: Change) {
           "unexpected_alchemy_operations");
         for (const [index, row] of [db, service].entries()) {
           const node = native.resources[ids[index]!];
-          insist(row.attr.accountId === target.accountId && ["created", "updated"].includes(row.status) &&
+          const broken = interrupted && index === 1;
+          insist(row.attr.accountId === target.accountId && (broken ? row.status === "updating" && row.old && !row.old.old :
+            ["created", "updated"].includes(row.status) && !row.old) &&
             row.providerMode === "live" && row.fqn === ids[index] && row.logicalId === row.fqn &&
             row.resourceType === (index ? "Cloudflare.Worker" : "Cloudflare.D1Database") &&
             node.resource.FQN === row.fqn && node.resource.Type === row.resourceType && node.resource.Adopt === false &&
             !node.renamedFrom && !node.adoptionBlocked && !node.adopting && !node.deferredAdoption &&
             node.action === (index ? "update" : "noop") && node.mode === "live" && same(node.state, row) &&
-            !row.drift && !row.old && !row.propsIncomplete, "unexpected_alchemy_resource");
+            !row.drift && !row.propsIncomplete, "unexpected_alchemy_resource");
         }
         insist(native.resources.HostedDatabase.bindings.length === 0 &&
           same(db.props, { name: db.attr.databaseName, migrations: "./migrations" }) &&
           same(persisted(native.resources.HostedDatabase.resource.Props), db.props), "database_change_refused");
         const previous = service.props.env;
-        insist(before.armed !== armed && same(Object.keys(previous).sort(), names(before.armed)) &&
+        // What Alchemy last wanted. After a break it can differ from what serves.
+        const wanted = Object.hasOwn(previous, registrarBinding);
+        insist((interrupted || wanted === before.armed && before.armed !== armed) &&
+          same(Object.keys(previous).sort(), names(wanted)) &&
           same(previous.DB, db.attr) && previous.HOSTED_COMMUNITY_CONFIGURATION_JSON === config &&
           previous.HOSTED_COMMUNITY_CONFIGURATION_SHA256 === hashText(config) &&
           previous.HOSTED_COMMUNITY_PROFILE === "hosted-enrollment" &&
-          same(Object.keys(app.props.env).sort(), names(armed)), "unexpected_binding_set");
+          same(Object.keys(app.props.env).sort(), names(bound)), "unexpected_binding_set");
         const strip = (value: unknown) => {
           const props = persisted(value);
           delete props.env[registrarBinding];
@@ -182,17 +204,18 @@ export async function changeRegistrar(change: Change) {
         insist(same(strip(app.props), strip(service.props)) && app.props.main === "./worker/worker.mjs" &&
           app.props.bundle === false && app.props.name === target.prefix, "unexpected_service_change");
         const namesOf = (items: { sid: string }[]) => items.map(item => item.sid).sort();
-        insist(same(namesOf(app.bindings), names(true)) && same(namesOf(service.bindings), names(before.armed)),
+        insist(same(namesOf(app.bindings), names(wanted || bound)) && same(namesOf(service.bindings), names(wanted)),
           "unexpected_binding_delta");
         for (const item of app.bindings) {
           const old = service.bindings.find((b: { sid: string }) => b.sid === item.sid);
-          if (item.sid === registrarBinding && armed) {
+          const written = interrupted && old ? "update" : "create";
+          if (item.sid === registrarBinding && bound) {
             const next = app.props.env[registrarBinding];
-            insist(item.action === "create" && R.isRedacted(next) && R.value(next) === env[registrarBinding] &&
+            insist(item.action === written && R.isRedacted(next) && R.value(next) === env[registrarBinding] &&
               same(persisted(item.data), { bindings: [{ name: registrarBinding, type: "secret_text",
                 text: env[registrarBinding] }] }), "unexpected_registrar_binding");
-          } else if (item.sid === untilBinding && armed) {
-            insist(item.action === "create" && app.props.env[untilBinding] === env[untilBinding] &&
+          } else if (item.sid === untilBinding && bound) {
+            insist(item.action === written && app.props.env[untilBinding] === env[untilBinding] &&
               same(persisted(item.data), { bindings: [{ name: untilBinding, type: "plain_text",
                 text: env[untilBinding] }] }), "unexpected_registrar_binding");
           } else insist(item.action === ([registrarBinding, untilBinding].includes(item.sid) ? "delete" : "noop") &&
@@ -209,7 +232,7 @@ export async function changeRegistrar(change: Change) {
       yield* A.apply(snapshot);
       const [unchanged, next] = yield* rows();
       insist(same(unchanged, db) && next.instanceId === service.instanceId && next.attr.workerId === target.workerId &&
-        next.attr.versionId !== before.versionId && Object.hasOwn(next.props.env, registrarBinding) === armed &&
+        next.attr.versionId !== before.versionId && Object.hasOwn(next.props.env, registrarBinding) === bound &&
         same(output, yield* store.getOutput(expected)), "enrollment_update_unconfirmed");
     });
     await E.runPromise(program.pipe(E.provide(A.layer()), E.scoped));
