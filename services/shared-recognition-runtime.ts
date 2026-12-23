@@ -131,9 +131,9 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     if(effect==='verify') {insist(p&&operationId,'recognition_source_changed',409);
       // Host authorization is reserved under the spending identity, so a
       // retried verification replays it; the window is checked at the send.
-      // Neither question reads the other's answer, and both precede the last
-      // authority check, so they are asked together.
-      const ports=getPorts(p.communityId),[host,own]=await Promise.all([ports.authorize(p,operationId),ownerAndGrantFrom(ports,p)]);
+      // The owner check comes after the host's answer: an intent or owner record
+      // that was replaced meanwhile must still stop the paid request.
+      const ports=getPorts(p.communityId),host=await ports.authorize(p,operationId),own=await ownerAndGrantFrom(ports,p);
       return inside({validFrom:Math.max(host.validFrom,own.validFrom),expiresAt:Math.min(host.expiresAt,own.expiresAt)});}
   };
   const beginEnrollmentAttempt=async(

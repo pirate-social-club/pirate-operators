@@ -5,11 +5,14 @@
 // - the feed waits for the catalogue although the chain has confirmed the post;
 // - the feed lists the song and its audio, cover or proof address refuses it;
 // - Karaoke, Study or Dance can already build on it;
-// - a song shows before the chain has confirmed its own signed post;
 // - it stays in the feed after its job was ended, or after the configuration
 //   moved on so that no worker can finish the entry;
 // - a kept feed answer hides the song, or outlives its removal;
 // - finishing the entry posts it twice or shows it twice.
+//
+// That nothing shows before the receipt is in posted-before-listed.test.ts: this
+// fixture's chain never grows, so a feed read before the post would move the
+// song index past the block that is to hold it.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
@@ -46,13 +49,11 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
 
   // Up to the signed post, which is sent and not mined yet.
   for (let round = 0; round < 40 && !posts.broadcasts(); round++) {
-    assert.deepEqual(await listed(), []);
     await f.recoverShared();
     for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
     await app.deliver(jobId);
   }
   assert.equal(posts.broadcasts(), 1);
-  if ((await loadJob(db, jobId)).phase !== "catalog_confirm") assert.deepEqual(await listed(), []);
   for (let round = 0; round < 6 && (await loadJob(db, jobId)).phase !== "catalog_confirm"; round++) {
     posts.mine();
     await app.deliver(jobId);

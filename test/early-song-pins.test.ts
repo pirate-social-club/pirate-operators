@@ -77,7 +77,7 @@ test("a file whose answer was lost while the catalog works is only looked at aga
   env.COMMUNITY_PIN_SERVICE = { fetch: async (request: Request) => {
     await service.fetch(request);
     throw new Error("connection lost");
-  } } as Fetcher;
+  } } as unknown as Fetcher;
   await deliver(f, jobId);
   env.COMMUNITY_PIN_SERVICE = service;
   assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "uncertain"]));
@@ -92,7 +92,7 @@ test("a song that ends before its catalog entry takes its files back, and leaves
   t.mock.method(console, "warn", () => {});
   const owner = await f.login(), seconds = Math.floor(Date.now() / 1000), end = seconds + 60;
   await f.installOwnerWindow({ validFrom: seconds - 900, expiresAt: end });
-  const { jobId } = await identifiedSong(f, owner);
+  const { jobId, recordingId } = await identifiedSong(f, owner);
   await deliver(f, jobId);
   assert.ok(Date.now() < end * 1000, "SETUP TOO SLOW: the files were stored only after the end. Nothing was tested.");
   assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]));
@@ -104,7 +104,13 @@ test("a song that ends before its catalog entry takes its files back, and leaves
   await communityScheduled(f.application.env).catch(() => {});
   assert.ok(stored().every((pin) => pin.there));
 
-  // The owner's permission runs out and is renewed, which ends this song.
+  // The recording is entered, and the site has not heard of it when the owner's
+  // permission runs out and is renewed. That ends this song.
+  for (let n = 0; n < 6 && (await f.recognitionSnapshot(jobId)).recording.state !== "ready"; n++)
+    await f.deliverPendingRecording(recordingId);
+  await f.recognitionStatus(jobId);
+  assert.equal((await f.recognitionSnapshot(jobId)).reservation.state, "ready");
+  assert.ok(Date.now() < end * 1000, "SETUP TOO SLOW: the recording was entered only after the end. Nothing was tested.");
   await new Promise((done) => setTimeout(done, Math.max(0, end * 1000 + 1000 - Date.now())));
   await deliver(f, jobId);
   await f.installOwnerWindow({ validFrom: end, expiresAt: end + 3600 });
