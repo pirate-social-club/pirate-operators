@@ -43,6 +43,7 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
+        self.live, self.said = False, ""
 
     def effect(self, name, change):
         self.count += 1
@@ -84,6 +85,7 @@ class Server:
     def approval_expired(self): return self.expired
     def owner_approved(self): return "owner" in self.done
     def verify_owner(self): pass
+    def check_live(self): switch.require(not self.live, "live_work_unfinished")
     def check_docker(self): pass
     def check_space(self): pass
     def reachable(self): return False  # As behind some routers.
@@ -187,8 +189,16 @@ class Owner:
 
 
 def command(server, *flags):
+    out = io.StringIO()
+    try:
+        return command_into(out, server, *flags)
+    finally:
+        server.said = out.getvalue()
+
+
+def command_into(out, server, *flags):
     with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
-          mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO())):
+          mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO())):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
 
@@ -274,6 +284,26 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(command(s), 1)
         self.assertNotIn("terminate " + WEB, s.trace)
         self.ends(s, 1)
+
+    def test_unfinished_live_work_costs_no_outage_and_no_approval(self):
+        s = Server()
+        s.live = True
+        self.assertEqual(command(s), 1)
+        self.assertNotIn("terminate " + WEB, s.trace)
+        self.assertTrue(s.owner_approved())
+        self.ends(s, 1)
+        s.live = False
+        self.assertEqual(command(s), 0)
+        self.ends(s, 2)
+
+    def test_the_old_version_returns_with_the_reason(self):
+        s = Server()
+        s.refuse.add("upgrade")  # As when a live began in the last moment.
+        s.done["refused"] = "web2_live_paid_capture_active"
+        self.assertEqual(command(s), 4)
+        self.ends(s, 1)
+        self.assertIn('"reason": "web2_live_paid_capture_active"', s.said)
+        self.assertIn("Repeat the command when it has ended", s.said)
 
     def test_an_old_service_that_keeps_its_lock_starts_again(self):
         s = Server()

@@ -166,7 +166,7 @@ def boot_id():
 def upgrade(folder, digest, flags, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, SYSTEM, Stop, say
-    from host import Host
+    from host import LIVE_WORK, Host
     from owner import Approved
     from switch import Switch
     site = site or only_site(SYSTEM)
@@ -178,8 +178,10 @@ def upgrade(folder, digest, flags, site):
         if ok and not h.reachable():
             say(warning="public_address_not_reached", next="The site answers on this server, but not at its public address from here. "
                 "Some routers never allow that. Open the site from another network.")
-        say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"),
-            **({"next": "The old version is back with its data. A repeat asks the owner for a new approval."} if stage == "rolled_back" else {}))
+        why = h.done.get("refused") if stage == "rolled_back" else None
+        back = "The old version is back with its data. A repeat asks the owner for a new approval."
+        say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
+            **({"next": " ".join(filter(None, [back, LIVE_WORK.get(why)]))} if stage == "rolled_back" else {}))
         return 5 if not ok else 0 if stage == "done" else 4
 
     try:
@@ -200,6 +202,7 @@ def upgrade(folder, digest, flags, site):
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
+                h.done.pop("refused", None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
             prepare.all()
