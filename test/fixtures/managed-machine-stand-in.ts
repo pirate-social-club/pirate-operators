@@ -15,6 +15,8 @@ const { values } = parseArgs({ options: {
 } });
 const { mode, log } = JSON.parse(await readFile(values.config!, "utf8")) as { mode: string; log: string };
 const key = await readFile(values.signer!);
+const dumps = [/^Max core file size +(\S+) +(\S+)/m.exec(await readFile("/proc/self/limits", "utf8"))!.slice(1),
+  (await readFile("/proc/self/coredump_filter", "utf8")).trim()].flat();
 
 const ignore = "for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => {});";
 if (mode === "stubborn") for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
@@ -30,7 +32,7 @@ const escaped = mode !== "escaped" ? undefined : spawn(process.execPath, ["-e", 
 if (mode === "extra") await writeFile(join(dirname(values.signer!), "unexpected"), "synthetic");
 
 await writeFile(log + ".partial", JSON.stringify({
-  pids: [process.pid, child.pid], escaped, action: values.action, commitment: values.commitment, project: values.project,
+  pids: [process.pid, child.pid], escaped, dumps, action: values.action, commitment: values.commitment, project: values.project,
   site: values["infisical-url"], environment: values["infisical-environment"],
   signer: values.signer, env: Object.keys(process.env).sort(), keySha256: createHash("sha256").update(key).digest("hex"),
   fileMode: (await lstat(values.signer!)).mode & 0o777, folderMode: (await lstat(dirname(values.signer!))).mode & 0o777,

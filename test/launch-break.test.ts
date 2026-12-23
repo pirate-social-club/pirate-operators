@@ -10,6 +10,7 @@ import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { SECRET_ROLES } from "../harness/launch-deploy.ts";
 import { resourcesFor, bindings } from "../harness/launch-break-rules.ts";
 import { machinePolicy } from "../harness/launch-break-approvals.ts";
+import { clearLeftKey } from "../harness/launch-key-custody.ts";
 import { runBreak } from "../harness/launch-break.ts";
 import { runSetup } from "../harness/launch-setup.ts";
 
@@ -26,10 +27,14 @@ import { runSetup } from "../harness/launch-setup.ts";
 // a short time or past the limit; the opening may lose its answer or never take
 // effect; the registration may be sent and never settle, or fail; closing may
 // get no answer at first; and the program may stop at any point.
+// Preparing and sealing is one command. It may stop before the preparation is
+// recorded or before the seal is saved, where it must be repeated, or after it,
+// where it must never be. The next start may come a day later, when the approvals
+// have ended. The killed command may have left the signing key in memory.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
-  extraBinding: "init", bundle: "init", generation: "stage", credential: "stage", profile: "stage",
+  extraBinding: "seal", bundle: "seal", generation: "stage", credential: "stage", profile: "stage",
   foreign: "attach", signature: "recognition", activation: "attach",
   "setup-wallet": "plan", "setup-community": "arm-service", "setup-open": "approved",
   "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
@@ -38,7 +43,8 @@ const forbidden: Record<string, string> = {
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy",
-  "lost-registration", "lost-recognition", "lost-seal", "absent-registration", "absent-recognition", "absent-seal",
+  "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
+  "absent-registration", "absent-recognition", "absent-seal",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
@@ -52,14 +58,15 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const id = "0x" + "1".repeat(64), site = "pirate-example", prefix = site + "-publish";
   const trust = { keyId: "issuer", spki: "fixture" };
   const now = Date.now(), seconds = Math.floor(now / 1000);
-  const delayed = scenario.endsWith("next-day");
-  if (delayed) t.mock.timers.enable({ apis: ["Date"], now });
+  const delayed = scenario.endsWith("next-day"), tomorrow = scenario.endsWith("-tomorrow");
+  if (delayed || tomorrow) t.mock.timers.enable({ apis: ["Date"], now });
   const config = { app: { origin: "https://community.example" }, controller: "controller", publisher: "publisher", policies: { admission: "owner" } };
   const input = { plan: { config, uri: "ipfs://fixture" }, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
   const preview = { binding: { hostInstallationId: site, communityId: id, enrollmentId: id, configUri: input.plan.uri, controller: scenario === "owner" ? "other" : config.controller,
     communityKey: scenario === "setup-community" ? "other" : "key",
     publisher: scenario === "publisher" ? "other" : config.publisher, origin: scenario === "origin" ? "https://other.example" : config.app.origin } };
+  const resealed = ["lost-preparation", "absent-seal", "seal-tomorrow", "paste-tomorrow"].includes(scenario);
   const setup = scenario.startsWith("setup"), work = join(dir, "work");
   const attempt = join(work, scenario === "setup-interrupted" ? "attempt-3" :
     ["setup-late", "setup-offline", "setup-cut", "setup-lost-opening", "setup-no-opening"].includes(scenario) ? "attempt-2" : "attempt-1");
@@ -117,10 +124,18 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let look = join(dir, "look.json");
   const first = { schema: "pirate.launch-rights/1", pin: setup ? settingsPin : pin, number: 1,
     previous: null, lookedAtMs: scenario === "old-look" ? now - 22 * 3600000 - 60000 : now, machine: { roles: ["read-this-folder"], groupRoles: [], additionalPrivileges: [],
-      folderGrants: [], temporary: [] }, canCreate: scenario !== "paste-next-day", role: "administrator" };
+      folderGrants: [], temporary: [] }, canCreate: !scenario.startsWith("paste-"), role: "administrator" };
   let lookPin = await save(look, first);
   const events: string[] = [];
-  const grants = new Map<string, string>();
+  const grants = new Map<string, string>(), versions = new Map<string, number>();
+  const memory = join(dir, "memory"), keyFolder = join(memory, "pirate-launch-signing");
+  await mkdir(memory, { mode: 0o700 });
+  // As a killed signing command leaves it.
+  const leaveKey = async () => {
+    await mkdir(keyFolder, { mode: 0o700 });
+    await writeFile(join(keyFolder, "key.der"), "disposable", { mode: 0o600 });
+    if (scenario === "left-key-unknown") await writeFile(join(keyFolder, "other"), "disposable", { mode: 0o600 });
+  };
   let commitment = "", seal = "", handback = "", exports = 0, reads = 0;
   let activated = false, losses = 10, pastes = 0, observations = 0;
   let restore: (() => Promise<string>) | undefined;
@@ -172,12 +187,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       }
     },
     paste(_, values, digest) {
-      assert.equal(scenario, "paste-next-day");
+      assert(scenario.startsWith("paste-"));
       assert.equal(digest, hash(JSON.stringify(values)));
-      assert.equal(activated, pastes++ === 1);
+      assert.equal(activated, pastes++ === (tomorrow ? 2 : 1));
       for (const [key, value] of Object.entries(values)) {
-        assert(!grants.has(key));
+        assert(!grants.has(key) || tomorrow && pastes === 2);
         grants.set(key, value);
+        versions.set(key, (versions.get(key) ?? 0) + 1);
       }
     },
     release: async () => scenario === "folder" ? "c".repeat(64) : tools.listSha256,
@@ -202,9 +218,18 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       if (!activated && delayed) t.mock.timers.setTime(now + 25 * 3600000);
       activated = true;
     },
+    leftKey: () => clearLeftKey(memory),
     approvals: async () => ({
+      replace: async (at, value) => {
+        assert.equal(scenario, "seal-tomorrow");
+        assert(JSON.parse(grants.get(at.secretName)!).validUntilMs < Date.now());
+        grants.set(at.secretName, value);
+        versions.set(at.secretName, 2);
+        // The value is saved, only the answer is lost.
+        throw Error("lost");
+      },
       has: async at => grants.has(at.secretName),
-      read: async at => ({ value: grants.get(at.secretName)!, version: 1 }),
+      read: async at => ({ value: grants.get(at.secretName)!, version: versions.get(at.secretName) ?? 1 }),
       create: async (at, value) => { if (/ATTACH|HEALTH/.test(at.secretName)) assert(activated);
         assert(!grants.has(at.secretName)); grants.set(at.secretName, value); },
     }),
@@ -295,21 +320,32 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           fileSha256: await save(get("output"), { transactionHash: id }) };
       }
       if (name === "launch-key-custody" || name === "launch-managed-login") {
-        const operation = name === "launch-key-custody" ? action : args[2];
+        const called = name === "launch-key-custody" ? action : args[2];
+        const operation = called === "init-seal" ? "seal" : called;
         events.push(operation);
         if (operation === "registration") events.push("sign");
         if (operation === "seal") {
+          assert.equal(called, "init-seal");
+          for (const part of ["INIT", "SEAL"])
+            assert(JSON.parse(grants.get("MANAGED_ACCESS_APPROVAL_" + part)!).validUntilMs > Date.now() + 15 * 60_000);
+          if (["lost-preparation", "seal-tomorrow", "paste-tomorrow"].includes(scenario) && events.filter(x => x === "seal").length === 1) throw Error("lost");
+          if (!await lstat(join(fixed.stateDir, "initialized.json")).catch(() => null)) await save(join(fixed.stateDir, "initialized.json"), {});
+          if (scenario === "absent-seal" && events.filter(x => x === "seal").length === 1) throw Error("absent");
           const packet = { commitment, initialized: hashJson({}), record: { body: {
             schema: "pirate.linux-web2-managed-service-inputs/1", installationId: site, serviceTrust: trust, publisherPolicy: {},
             registration: await read(join(root, "signed-registration.json")), managedProfileHash: scenario === "profile" ? wrong : id, managedProfileGeneration: scenario === "generation" ? 2 : 1 } } };
           if (scenario === "credential") packet.record.body.registration.body.credential.sha256 = wrong;
           seal = hashJson(packet);
-          await output(operation, join((await read(get("config"))).stateDir, "sealed.json"), packet);
-          return { ok: true, command: operation, digest: seal, keyRemoved: true, commandProcesses: "stopped" };
+          await output(scenario === "absent-seal" ? "sealed" : operation, join((await read(get("config"))).stateDir, "sealed.json"), packet);
+          if (scenario === "sealed-tomorrow") throw Error("lost");
+          if (scenario === "left-key" || scenario === "left-key-unknown") {
+            await leaveKey();
+            throw Error("killed");
+          }
+          return { ok: true, command: called, digest: seal, keyRemoved: true, commandProcesses: "stopped" };
         }
         if (name === "launch-managed-login") {
-          if (operation === "init" && !await read(join(fixed.stateDir, "initialized.json")).catch(() => null))
-            await save(join(fixed.stateDir, "initialized.json"), {});
+          if (scenario === "left-key-late" && operation === "health") await leaveKey();
           return { action: operation, commitment, targetDigest: hashJson({ accountId: base.accountId, prefix, profileHash: id,
             packageDir: fixed.packageDir, bindingDigest: hashJson(files.binding), operation }) };
         }
@@ -338,14 +374,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       }
       if (name === "launch-evidence-capture") {
         if (action === "names") return { ok: true, names: { workers: scenario === "occupied" ? [prefix] : [], queues: [], databases: [], buckets: [] } };
-        for (const field of action === "databases" ? ["publishing", "recognition"] : ["output"])
-          await save(get(field), { reads: [{ capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0) }], writer: prefix + "-recognition", otherCatalogs: [] });
+        await save(get("output"), { reads: [{ capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0) }], writer: prefix + "-recognition", otherCatalogs: [] });
         return { ok: true, phase: "before_deploy" };
       }
-      if (name === "launch-journal-values") {
-        events.push(action);
-        return { ok: true, phase: "before_deploy", evidenceDigest: id, otherCatalogs: [], ...files.values };
-      }
+      if (name === "launch-journal-values")
+        return { ok: true, phase: "before_deploy", evidenceDigest: id, otherCatalogs: [] };
       assert.equal(name, "launch-deploy");
       events.push("deploy");
       deployed();
@@ -387,8 +420,21 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     if (scenario === "stopped-open") assert.equal(events.at(-1), "closed");
     return;
   }
-  if (/^(lost|absent)-/.test(scenario)) {
+  if (/^(lost|absent)-|-tomorrow$|^left-key(-unknown)?$/.test(scenario)) {
     await assert.rejects(run());
+    if (scenario === "left-key-unknown") {
+      // Not as the program leaves it, so a person looks first.
+      await assert.rejects(run(), { code: "break_signing_key_left" });
+      assert(notices.some(line => line.includes("THE SIGNING KEY MAY STILL BE IN MEMORY")));
+      assert(!events.includes("stage"));
+      assert.equal((await readFile(join(keyFolder, "other"), "utf8")), "disposable");
+      await rm(join(keyFolder, "other"));
+    }
+    if (tomorrow) {
+      t.mock.timers.setTime(now + 25 * 3600000);
+      look = join(dir, "look-2.json");
+      lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
+    }
     if (restore) {
       await assert.rejects(run());
       await restore();
@@ -461,20 +507,26 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   // The key left within the limit, although the result came an hour later.
   if (sent) assert(longest <= 12 * 60_000 && Date.now() - now >= 60 * 60_000 && !armed, "closed after " + longest);
   if (scenario === "setup-sent") assert(longest < 60_000);
+  await assert.rejects(lstat(keyFolder), { code: "ENOENT" });
+  if (scenario.startsWith("left-key")) assert(notices.some(line => line.includes("It is removed now")));
   const before = events.slice();
   await run();
   assert.deepEqual(events, before);
   assert.equal(exports, scenario === "close-slow" ? 1 : 2);
-  assert.equal(pastes, scenario === "paste-next-day" ? 2 : 0);
+  assert.equal(pastes, scenario === "paste-next-day" ? 2 : scenario === "paste-tomorrow" ? 3 : 0);
+  // A finished seal asks for no new approval. An unfinished one gets both.
+  for (const part of ["INIT", "SEAL"]) assert.equal(versions.get("MANAGED_ACCESS_APPROVAL_" + part) ?? 1,
+    ["seal-tomorrow", "paste-tomorrow"].includes(scenario) ? 2 : 1);
   assert.equal(grants.size, lost ? 5 : 4);
   assert(events.indexOf("closed") < events.indexOf("stage"));
+  assert.equal(events.filter(x => x === "seal").length, resealed ? 2 : 1);
   assert.equal(events.filter(x => x === "closed").length,
     scenario === "setup-interrupted" || scenario === "setup-lost-opening" ? 2 : 1);
   if (setup) assert(!armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
   if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
-    "recover", "journal", "init", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
+    "recover", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
     ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
-      "journal", "init", "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
+      ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
 });

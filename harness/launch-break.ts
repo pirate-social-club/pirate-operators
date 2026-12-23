@@ -21,8 +21,7 @@ const sections: Record<string, string> = {
   "recognition-input": "Sign the recognition settings", "sign-recognition": "Sign the recognition settings",
   "package-id": "Build the package", package: "Build the package",
   "inventory-to-dispatch": "Prove that nobody else writes to the catalog, then Deploy once",
-  deployment: "Deploy once", recover: "Deploy once", databases: "Initialize and seal",
-  init: "Initialize and seal", seal: "Initialize and seal", receiver: "Stage the packet", stage: "Stage the packet",
+  deployment: "Deploy once", recover: "Deploy once", seal: "Initialize and seal", receiver: "Stage the packet", stage: "Stage the packet",
   receipt: "Approval 3, Turn on publishing", activation: "Attach and check health",
   attach: "Attach and check health", health: "Attach and check health",
 };
@@ -93,6 +92,18 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         throw error;
       }
     };
+    // The last signing command may have been killed, also in a step that is done.
+    const leftKey = async () => {
+      const found = await ports.leftKey(), at = "/dev/shm/pirate-launch-signing";
+      if (found === "none") return;
+      io.notice(found === "removed" ? "A start that was killed had left the signing key in memory at " + at + ". It is removed now." :
+        found === "in-use" ? "A signing command of an earlier start still runs and may use the key at " + at +
+          ". Nothing was removed. Wait until it has ended, at most 20 minutes, then start again." :
+        "THE SIGNING KEY MAY STILL BE IN MEMORY at " + at + ". The folder is not as this program leaves it, so nothing was removed. " +
+          "Look at it with the reviewer and remove it, then start again.");
+      if (found !== "removed") throw new CommunityError("break_signing_key_left", 409);
+    };
+    await leftKey().catch(() => {});
     const look = await recordLook(dir, rightsPin, lookFile, lookPin);
     const exists = async (name: string) => await lstat(path(name)).catch(e => { if (e.code !== "ENOENT") throw e; }) !== undefined;
     const ctx = { plan, io, step, dir, path, source, community, look, close };
@@ -182,6 +193,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         return;
       }
     }, evidence(path("records")));
+    await leftKey();
     const records = await read(path("records")), input = object(records.input), install = object(records.plan);
     const used = object(records.observation);
     check(used.transactionHash === tx && used.communityId === community && used.review === review);
@@ -306,6 +318,10 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     }, evidence(path("profile"), path("draft")));
     await privateDirectory(join(dir, "state"));
     await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust) });
+    await leftKey();
+    } catch (error) {
+      await leftKey().catch(() => {});
+      throw error;
     } finally {
       // Also after an error. A stopped run must not leave the service open.
       if (open) await close().catch(() => {});

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { infisicalRoleStore, type RoleSdk } from "../harness/create-install-roles.ts";
 import { withBreakJournal } from "../harness/launch-break-journal.ts";
-import { ensureApprovals, recognizeDenial, checkWindow, machinePolicy, validateLook, freshLook } from "../harness/launch-break-approvals.ts";
+import { ensureApprovals, recognizeDenial, machinePolicy, validateLook, freshLook } from "../harness/launch-break-approvals.ts";
 
 for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field", "extra", "existing",
   "lost", "held", "login", "list", "window", "paste-stop", "partial-paste", "version", "folder", "expired"]) {
@@ -29,7 +29,7 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
         },
         getSecret: async ({ environment, secretName, secretPath }) => ({
           environment, secretKey: secretName, secretPath: scenario === "folder" ? "/" : secretPath,
-          type: "shared", workspaceId: projectId, secretValue: saved.get(secretName), version: scenario === "version" ? 2 : 1,
+          type: "shared", workspaceId: projectId, secretValue: saved.get(secretName), version: scenario === "version" || renewed.has(secretName) ? 2 : 1,
         }),
       }),
     };
@@ -43,7 +43,12 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
       if (scenario === "lost" && writes === 1) throw Error("lost");
       return { status: 200, body: JSON.stringify({ secret: { secretKey: key, version: 1 } }) };
     }));
-    const stamp = Date.now();
+    // An approval that ends must not end the setup. Whoever goes on later gets a
+    // new end time for the same approval, and no action starts without one.
+    let refused = false;
+    const renewed = new Set<string>();
+    const guards: ((operation: string) => Promise<void>)[] = [];
+    if (scenario === "expired") t.mock.timers.enable({ apis: ["Date"], now: access.lookedAtMs });
     const run = () => withBreakJournal(dir, "c".repeat(64), async journal => {
       const step: typeof journal = (key, policy, act, evidence, guard) =>
         journal(key, policy, async recovering => {
@@ -53,18 +58,23 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
             throw Error("interrupted");
           }
         }, evidence, guard);
-      for (const group of ["initial", "finish"] as const) await ensureApprovals({
+      for (const group of ["initial", "finish"] as const) guards.push(await ensureApprovals({
       group,
       dir, step, access, target, projectId, cloudTokenId, commitment: "fixture",
       store: async () => {
         if (scenario === "login" && ++logins === 2) throw Error("login");
-        return store;
+        return { ...store, async replace(at, value) {
+          if (refused) throw Error("refused");
+          renewed.add(at.secretName);
+          saved.set(at.secretName, value);
+        } };
       }, wait: async () => {
         assert(pastes > 0);
         if (scenario === "partial-paste" && pastes === 1) throw Error("pause");
       },
       paste(block) {
         pastes++;
+        if (refused) throw Error("nobody pastes");
         if (scenario === "paste-stop" && pastes === 1) throw Error("pause");
         assert.equal(Object.keys(block).length, scenario === "partial" || scenario === "partial-paste" && pastes === 2 ? 1 : 2);
         for (const [name, value] of Object.entries(block)) {
@@ -76,7 +86,7 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
           if (scenario === "partial-paste" && pastes === 1) break;
         }
       },
-    }); });
+    })); });
     if (["held","version","folder","existing","extra","wrong-field"].includes(scenario)) {
       await assert.rejects(run());
       if (scenario === "held") {
@@ -94,7 +104,31 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
     assert.equal(saved.size, 4);
     assert(!saved.has(policy.names[0]!));
     assert.equal(writes, !access.canCreate ? 0 : scenario === "partial" ? 4 : scenario === "denied" ? 2 : 4);
-    if (scenario === "expired") assert.throws(() => checkWindow(stamp, stamp + policy.lifetimeMs - 900000));
+    if (scenario === "expired") {
+      const first = new Map(saved), last = guards.slice(-2), start = Date.now();
+      const end = (name: string) => JSON.parse(saved.get(name)!).validUntilMs;
+      for (const [guard, operation, lifetime] of [[last[0]!, "init", policy.lifetimeMs], [last[1]!, "health", policy.finishLifetimeMs]] as const) {
+        const name = "MANAGED_ACCESS_APPROVAL_" + operation.toUpperCase();
+        // With enough time left nothing changes.
+        t.mock.timers.setTime(start + lifetime - 17 * 60_000);
+        await guard(operation);
+        assert.equal(saved.get(name), first.get(name));
+        t.mock.timers.setTime(start + lifetime - 15 * 60_000);
+        refused = true;
+        await assert.rejects(guard(operation));
+        assert.equal(saved.get(name), first.get(name));
+        refused = false;
+        await guard(operation);
+        assert.equal(end(name), Date.now() + lifetime);
+        assert.deepEqual({ ...JSON.parse(saved.get(name)!), validUntilMs: 0 }, { ...JSON.parse(first.get(name)!), validUntilMs: 0 });
+      }
+      // A later start knows the new windows, and still refuses a changed approval.
+      await run();
+      await guards.at(-1)!("health");
+      saved.set("MANAGED_ACCESS_APPROVAL_HEALTH", "{}");
+      await assert.rejects(guards.at(-1)!("health"));
+      assert.equal(writes, 4);
+    }
   });
 }
 
@@ -111,17 +145,4 @@ test("only consecutive reviews with read-only machine access are usable", () => 
   for (const change of [{ pin: "other" }, { number: 3 }, { previous: "different" }, { id: "wrong" },
     { machine: { ...row.machine, additionalPrivileges: ["write"] } }])
     assert.throws(() => validateLook({ ...next, ...change }, "pin", 2, "prior", first.lookedAtMs));
-});
-
-test("a late health check holds before the start line", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "break-time-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const stamp = Date.now() - 24 * 3600000 + 900000;
-  for (const time of [Date.now(), Date.now() + 3600000]) {
-    await assert.rejects(withBreakJournal(dir, "d".repeat(64), async step => {
-      await step("health", "repeat", async () => assert.fail(), undefined,
-        async () => checkWindow(stamp, time, 24 * 3600000));
-    }));
-  }
-  assert.doesNotMatch(await readFile(join(dir, "break.jsonl"), "utf8"), /health/);
 });
