@@ -24,8 +24,12 @@ import { rows, submit } from "./recognition-reservation-helpers.ts";
 // outside the delivery that checked it. Real handlers and D1; ACRCloud, IPFS
 // and the chain are simulated.
 
-/** Never answers. Like a real request, it fails at once if it was given up before it was sent. */
+/** Never answers. Like a real request, it fails at once if it was given up before
+ * it was sent, and it is held while it waits: Node may collect a request nobody
+ * holds, and its abort then never arrives. */
+const waiting = new Set<Request>();
 const silent = (request: Request) => new Promise<Response>((_, reject) => {
+  waiting.add(request);
   if (request.signal.aborted) reject(request.signal.reason);
   request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
 });
