@@ -109,6 +109,23 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     assert.deepEqual(history(), before);
   });
 
+  it("goes back to its own backup, with every purchase, when the new version never answered", async t => {
+    const { f, state, history, journal } = await installation(t);
+    state("ended");
+    const before = history();
+    const docker = await f.docker.readState();
+    docker.injectRefusalNoEffect = "start";
+    await f.docker.writeState(docker);
+    assert.notEqual((await runOperatorCli(f.cliConfigPath, "upgrade")).exitCode, 0);
+    assert.equal((await journal())?.phase, "starting");
+    for (const run of ["first", "repeated"]) {
+      const restored = await runOperatorCli(f.cliConfigPath, "restore-backup");
+      assert.equal(restored.exitCode, 0, `${run}: ${restored.stderr}`);
+      assert.deepEqual(history(), before);
+    }
+    assert.equal(await journal(), null);
+  });
+
   it("refuses work that began during the stop and restarts the predecessor", async t => {
     const { f, state, history, journal } = await installation(t);
     state("ended");

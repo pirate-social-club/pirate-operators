@@ -1815,7 +1815,7 @@ test("an inspector without capabilities reads the names of a running service tha
   const always = {
     // The refusal is real, and neither takeover path treats it as a dead owner.
     serviceStart: { identity: "EACCES", takeover: "web2_service_control_owner_still_active" },
-    upgradeStart: { identity: "EACCES", takeover: "EACCES" }, lockKept: true,
+    upgradeStart: { identity: "EACCES", takeover: "web2_service_control_owner_still_active" }, lockKept: true,
     otherBoot: stopped("uncertain"), noLock: stopped(null), killed: stopped("dead"), released: stopped(null),
     otherNamespace: names(["unknown", "service_process_unverified"], ["unknown", "service_process_unverified"], "uncertain", unknown),
     unrecorded: names(["unknown", "ingress_state_not_recorded"], ["unknown", "ens_mirror_state_not_recorded"], "uncertain", unknown),

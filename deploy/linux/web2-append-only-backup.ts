@@ -1632,7 +1632,9 @@ export async function inspectRestoreSwapEvidence(options: {
     state = "mid_swap";
   } else if (matchesBackupExact) {
     state = "swapped";
-  } else if (liveAppDbState === "successor") {
+  } else if (liveAppDbState !== "ambiguous") {
+    // A new version that failed before its migration leaves the predecessor's
+    // database. The backup was written compact, so its bytes differ from it.
     state = "not_started";
   } else {
     state = "ambiguous";
