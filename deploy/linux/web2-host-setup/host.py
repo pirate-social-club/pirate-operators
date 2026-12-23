@@ -17,6 +17,7 @@ from web2_host_setup_base import ID, Stop, require
 
 class Host:
     """Every effect on the machine is here, so a test can stand in for one."""
+    mountinfo = Path("/proc/self/mountinfo")
     system = Path("/etc/systemd/system")
     tmpfiles = Path("/etc/tmpfiles.d")
     runtime = Path("/run")
@@ -65,6 +66,34 @@ class Host:
         while not path.exists():
             path = path.parent
         return path.stat().st_dev, shutil.disk_usage(path).free
+
+    def discard_mounts(self, devices):
+        """Match the kernel's major:minor numbers to the space check's st_dev."""
+        wanted = {f"{os.major(dev)}:{os.minor(dev)}" for dev in devices}
+        mounts = []
+        try:
+            for line in self.mountinfo.read_text(errors="replace").splitlines():
+                left, _, right = line.partition(" - ")
+                fields, fs = left.split(), right.split()
+                if len(fields) < 6 or len(fs) < 3 or fields[2] not in wanted:
+                    continue
+                if "discard" in (fields[5] + "," + fs[2]).split(","):
+                    mounts.append(fields[4])
+                    wanted.remove(fields[2])
+        except OSError:
+            pass
+        return mounts
+
+    def trim_timer(self):
+        try:
+            states = []
+            for query, known in (("is-enabled", ("enabled", "disabled", "masked")),
+                                 ("is-active", ("active", "inactive", "failed"))):
+                _, output = self.run(["/usr/bin/systemctl", query, "fstrim.timer"], allow=(0, 1, 3, 4), seconds=5)
+                states.append(output.strip() if output.strip() in known else "unknown")
+            return ", ".join(states)
+        except (OSError, Stop, subprocess.TimeoutExpired, UnicodeError):
+            return "unknown"
 
     def own(self, path):
         os.chown(path, ID, ID, follow_symlinks=False)
