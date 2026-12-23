@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { isPayOnceId } from "../../packages/rewards/pay-once.ts";
 import { listSqliteFiles } from "./web2-host-inspect.ts";
-import { paidLiveSnapshot } from "./web2-live-paid-release.ts";
+import { paidLiveSnapshot, unreadableReason } from "./web2-live-paid-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const UNAVAILABLE = "web2_upgrade_reward_payment_state_unavailable";
@@ -39,9 +39,9 @@ export async function requireNoOldRewardPayment(
     }
     // The backup needs exactly one application database too.
     assert(found.length === 1, UNAVAILABLE);
-  } catch {
+  } catch (error) {
     // Database errors can quote stored values. Never repeat them.
-    throw new Error(UNAVAILABLE);
+    throw new Error(UNAVAILABLE, { cause: unreadableReason(error) });
   }
   if (found[0]) throw new Error(IN_FLIGHT);
 }

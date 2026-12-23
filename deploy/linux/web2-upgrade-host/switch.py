@@ -69,9 +69,10 @@ class Switch:
             require(self.h.owner_approved(), "owner_approval_needed_again")
             require(not self.h.approval_expired(), "last_moment_to_begin_passed")
             self.h.verify_owner()
+            self.h.check_space()  # First, because the next two copy the database to /tmp.
             self.h.check_live()
             self.h.check_rewards()
-            self.h.check_space()  # Last, right before the stop, and never after it.
+            self.h.check_space()  # And last, right before the stop, and never after it.
         except Stop:
             if not self.h.active(self.web):
                 self.settle("old")  # An earlier run was cut while it stopped the site.

@@ -2,6 +2,10 @@
 
 This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upgrade-cli.ts`), the single operator boot selector (`deploy/linux/web2-service-boot.ts`), and pre-migration backup restore (`--action restore-backup`) for same-schema upgrades and bounded reviewed schema upgrades (`0022_dance_private_practice.sql`, `0023_dance_private_verdict_release.sql`, `0024_reward_claim_expiry.sql`, and `0028_study_grader_v5.sql`, where `0024` adds `reward_offers.settled_at` and stamps existing settled rows with the migration grace timestamp, and `0028` rebuilds `study_attempts` with every saved attempt so that it also accepts Study grader v5).
 
+### Skipping releases
+
+An upgrade may append any unbroken tail of the reviewed migrations in one step, so an installation need not take each release in turn. The list is `REVIEWED_APPEND_ONLY_MIGRATIONS` in `deploy/linux/web2-append-only-migrations.ts`: `0022`, `0023`, `0024` and `0028` to `0032`, each with its digest, the table it changes and what it needs. The installed ledger must be an unchanged beginning of the new one. A migration may be left out only when the release does not have its feature at all, because nothing can be added before an installed migration later. Otherwise the upgrade refuses with `web2_upgrade_unreviewed_migration_append_profile`; build the release with every option, as the public ones are. A new migration needs one more row in that list, also for paid Live. A row can name the columns that it adds to one table; any other change of an existing table needs its own reviewed check in that file and in `web2-initialization.ts`.
+
 ### Enabling Live after Study v5
 
 For an installation whose migration ledger ends at the reviewed `0028_study_grader_v5.sql` and has no earlier Live migrations, a Live-enabled release appends `0029_live.sql`. It adds the Live tables and indexes without rebuilding existing tables. A fresh Web2 release with Study v5 and Live uses the same sequence. The operator must also enable Live in the signed policy and provision the required service settings.
@@ -15,8 +19,9 @@ the empty `reward_anchor_slots` table. Check the ordered pair and schema
 equivalence in the preparation output. Check the inherited Dance selection
 in the offline Live plan under `migrationTransition.requiresPrivateDance`. Scope the
 independent approval to this profile. A database that already has Live
-cannot use this pair to add Quicknet alone. Enabling either service still
-requires its own signed settings and operating checks.
+appends `0030_quicknet.sql` alone, under the profile `append-0030-v1`. Quicknet
+is refused before Live, because Live could then never be added. Enabling either
+service still requires its own signed settings and operating checks.
 
 Keep installations that already applied `0025` through `0027` on their existing migration history. The upgrade rejects a mixed ledger. Never rename migrations or edit the ledger to force a match. For an unchanged scheduler interval, use the verified pre-migration backup and restore procedure below to return to the earlier schema after applying `0029`.
 
@@ -40,7 +45,7 @@ upgrade, and it cannot be combined with the staged Bee client.
 The upgrade checks the paid state before it stops the writer and again after the
 stop, before the backup. It copies each database and its write-ahead log to a
 private temporary directory and opens only the copy. The directory follows
-`TMPDIR` and needs room for one copy at a time, up to 512 MiB for each file.
+`TMPDIR` and needs room for one copy at a time, and 16 MiB more.
 
 | Refusal | What to do |
 | --- | --- |
@@ -272,7 +277,7 @@ Nothing automatically prunes backup or preserved-successor archives. Every upgra
 3. One temporary `.trial-restore-*` copy during `backing_up` verification (removed immediately upon completion; stale `.staging-*` and `.trial-restore-*` directories from an interrupted `backing_up` run are automatically cleaned on retry or rollback).
 4. One preserved successor snapshot under `<maintenance>/restore-preserved/<restoreId>/` if `--action restore-backup` is ever executed (roughly the size of post-upgrade `stateRoots.database`).
 
-Before an upgrade writes its journal or stops anything, it prints the free and required space of each filesystem on standard error: the state, database, maintenance, plan, release and Docker folders. Folders on one filesystem are counted together. It asks for twice the size of `stateRoots.database` for the backup and its trial restore, the same size once more for the migration, and 2 GiB to spare on every filesystem. If one is short, it refuses with `web2_upgrade_disk_space_insufficient` and the running generation is not touched. A retry after the stop is never refused for space. The successor's release and image are installed before this command, so leave room for them separately.
+Before an upgrade writes its journal or stops anything, it prints the free and required space of each filesystem on standard error: the state, database, maintenance, plan, release and Docker folders. Folders on one filesystem are counted together. It asks for room to go back too: three times the size of `stateRoots.database` in the maintenance folder, for the backup, the newer state that a restore keeps and a trial copy; twice that size in the database folder, for the migration and the old database that a restore lays beside the new one; and 2 GiB to spare on every filesystem. If one is short, it refuses with `web2_upgrade_disk_space_insufficient` and the running generation is not touched. A retry after the stop is never refused for space. The successor's release and image are installed before this command, so leave room for them separately.
 
 Each container that the controller creates keeps at most three log files of 50 MB. A container from an earlier release keeps its old setting until an upgrade replaces it.
 

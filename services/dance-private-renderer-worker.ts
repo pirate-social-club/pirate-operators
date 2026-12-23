@@ -168,7 +168,8 @@ export default {
                 );
                 hostCached = head.ok;
               } catch {
-                throw new MediaError("media_renderer_interrupted", 503);
+                // The host is away and nothing has begun.
+                throw new MediaError("media_renderer_unreachable", 503);
               }
               if (!hostCached) {
                 try {

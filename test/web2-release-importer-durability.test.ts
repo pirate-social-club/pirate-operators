@@ -131,6 +131,9 @@ function fixture(t: TestContext, tamper = false) {
     /** An import that starts while another process holds the import lock. */
     whileLocked: () => spawnSync("/usr/bin/flock", ["-n", parent, "/usr/bin/python3", "-I", "-B", join(inbox, receiver), ...args("import")],
       { cwd: base, encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }),
+    /** The copy that `community-upgrade` makes, by a program that calls it. */
+    place: (program: string) => spawn(["-c", program, resolve("deploy/linux/web2-upgrade-host"), inspect,
+      inbox, shipment, pin(join(inbox, receiver))]),
     /** The unwrapped command an operator runs. */
     cli: (action: string) => spawn([join(inbox, receiver), ...args(action)]),
     importWith(fault: string) {
@@ -314,5 +317,36 @@ test("an import that starts during another one is refused and leaves the running
   assert.deepEqual([status, stdout, stderr], [1, "", '{"error":"shipment_refused","code":"import_already_running"}\n']);
   assert.deepEqual(readdirSync(f.parent), before);
   assert.equal(f.cli("import").status, 0);
+  assertComplete(f);
+});
+
+test("community-upgrade leaves no partial release behind when the disk is full or the copy is killed", (t) => {
+  const f = fixture(t);
+  assert.equal(f.importWith("kill-extract").signal, "SIGKILL");
+  assert.equal(readdirSync(f.parent).length, 1);
+  const foreign = plantForeignStages(f.parent, join(f.base, "outside"), ".shipment-", "release-shipment");
+  const place = (full: boolean) => f.place(`
+import errno, io, json, os, sys
+sys.path.insert(0, sys.argv[1])
+import account
+os.umask(0o077)
+real, left = os.fchmod, [3]
+def fchmod(*args):
+    left[0] -= 1
+    if left[0] < 0:
+        raise OSError(errno.ENOSPC, "full")
+    return real(*args)
+if ${full ? "True" : "False"}:
+    os.fchmod = fchmod
+sys.stdin = io.TextIOWrapper(io.BytesIO(open(sys.argv[2], "rb").read()))
+print(json.dumps(account.child("place", *sys.argv[3:])))`);
+  const failed = place(true);
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /full/);
+  assert.deepEqual(readdirSync(f.parent).sort(), [...foreign.names].sort());
+  const { status, stderr } = place(false);
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(readdirSync(f.parent).sort(), [...foreign.names, "gen1"].sort());
+  foreign.assertIntact();
   assertComplete(f);
 });
