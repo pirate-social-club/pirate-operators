@@ -210,9 +210,10 @@ test("Send names the wrong account or network, and sends once it is right", asyn
   expect(await count(page, "fixture_sends")).toBe(0);
   await page.evaluate(() => localStorage.removeItem("fixture_wallet_network"));
   await next.click();
+  const go = dialog.getByRole("button", { name: "Continue in wallet", exact: true });
+  await expect(go).toBeVisible();
   // The account changes again after the review.
   await page.evaluate(() => localStorage.setItem("fixture_wallet_account", "0x" + "44".repeat(20)));
-  const go = dialog.getByRole("button", { name: "Continue in wallet", exact: true });
   await go.click();
   await expect(dialog.getByRole("alert")).toContainText("Open account");
   expect(await count(page, "fixture_sends")).toBe(0);

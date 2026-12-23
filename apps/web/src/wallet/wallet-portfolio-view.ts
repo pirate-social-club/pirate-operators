@@ -59,11 +59,15 @@ export function walletPortfolioView(
       ],
     },
   ];
+  // One that is on its way, or that nobody can confirm, says so in its own row.
+  const waiting = credits.some(
+    ({ claim }) => claim.status === "accepted" && claim.payout_status === "awaiting_payment",
+  );
   const rewards: WalletHubRewardsSummary = {
     amountLabel: dollars(summary.pending, view.decimals),
     assetLabel: "test USDm",
     actionLabel: "Claim",
-    supportingLabel: `Pending rewards: ${dollars(summary.pending, view.decimals)}${summary.claimable !== "0" ? "" : summary.held !== "0" ? ". Your winnings are held." : summary.awaiting !== "0" ? ". Waiting to be paid." : ""}`,
+    supportingLabel: `Pending rewards: ${dollars(summary.pending, view.decimals)}${summary.claimable !== "0" ? "" : summary.held !== "0" ? ". Your winnings are held." : waiting ? ". Waiting to be paid." : ""}`,
   };
   return { wallet, selectedId, sections, balance, rewards, summary };
 }
