@@ -21,26 +21,34 @@ import type { MediaRecord } from "../packages/community-media/contracts.ts";
 // the broadcast nearly always comes too early. Ask for these further looks, then
 // leave the video to the minute sweep.
 const RECEIPT_WAKE_SECONDS = [2, 3, 5, 10] as const;
+// The same for a pin that was requested but is not confirmed yet. Asking again
+// only reconciles the add that was already made.
+const PIN_WAKE_SECONDS = [2, 3, 5, 10] as const;
 
 /** Save the request before sending it, so the count holds across restarts and
  * concurrent deliveries. Returns the delay, or null when the sweep decides. */
-async function pendingPublication(service: CommunityMedia, saved: MediaRecord) {
+async function pendingPublication(
+  service: CommunityMedia,
+  saved: MediaRecord,
+  code: string,
+) {
   const { repository } = service.ports;
   if (saved.state !== "publishing") return null;
-  const wakes = saved.receiptWakes ?? 0;
-  const delay = RECEIPT_WAKE_SECONDS[wakes];
-  // Only a transaction that was sent and is still inside its resend deadline:
-  // looking again then observes it and cannot send anything.
+  const pinning = code === "video_pin_pending" && !saved.videoPost?.operation;
+  const wakes = (pinning ? saved.pinWakes : saved.receiptWakes) ?? 0;
+  const delay = (pinning ? PIN_WAKE_SECONDS : RECEIPT_WAKE_SECONDS)[wakes];
+  // Otherwise only a transaction that was sent and is still inside its resend
+  // deadline: looking again then observes it and cannot send anything.
   const look =
     delay !== undefined &&
-    videoAwaitsReceipt(saved, service.ports.now() + delay * 1000);
+    (pinning || videoAwaitsReceipt(saved, service.ports.now() + delay * 1000));
   // A durable publishing row is retried by the same scheduled sweep as queued
   // renders. Never re-render or replace a prepared transaction.
   if (!look && saved.error) return null;
   try {
     await repository.save(saved, {
       error: saved.error ?? "media_publication_pending",
-      ...(look ? { receiptWakes: wakes + 1 } : {}),
+      ...(look ? { [pinning ? "pinWakes" : "receiptWakes"]: wakes + 1 } : {}),
     });
     if (!look) return null;
     await service.ports.enqueue(saved.id, delay);
@@ -68,6 +76,7 @@ async function publish(
     nextWakeSeconds = await pendingPublication(
       service,
       await repository.get(record.id),
+      code,
     );
   }
   const after = await repository.get(record.id).catch(() => record);

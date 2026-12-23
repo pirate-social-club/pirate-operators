@@ -1,5 +1,5 @@
 // Private v2 Dance takes: the dancer's "Post if it passes" choice on
-// Review, and the three settled results. Every song allows members' videos, so
+// Review, and the four settled results. Every song allows members' videos, so
 // the choice is always offered on phone. Captures and reviews are the real
 // private v2 shapes from test/dance-private-v2-fixtures.ts; ports are
 // simulated and display-only.
@@ -25,7 +25,7 @@ export default {
     docs: {
       description: {
         component:
-          "Actual DanceReviewPage and DanceResultPage on private v2 takes. Review offers \"Post if it passes\"; results are passed and posted, passed and kept private, and not passed. Simulated ports; no provider, chain or upload acceptance.",
+          "Actual DanceReviewPage and DanceResultPage on private v2 takes. Review offers \"Post if it passes\"; results are passed and posted, passed and kept private, not passed, and not reviewed in time. Simulated ports; no provider, chain or upload acceptance.",
       },
     },
   },
@@ -65,7 +65,12 @@ export const ReviewWithSharingChoice = {
   },
 };
 
-function result(outcome: PrivateDanceOutcome, title: string, detail: string) {
+function result(
+  outcome: PrivateDanceOutcome,
+  title: string,
+  detail: string,
+  action: "Done" | "Try again",
+) {
   return {
     render: () => <PrivateDanceResultStory outcome={outcome} />,
     play: async ({ canvasElement: root }: { canvasElement: HTMLElement }) => {
@@ -75,8 +80,11 @@ function result(outcome: PrivateDanceOutcome, title: string, detail: string) {
       );
       if (!root.textContent?.includes(title))
         throw new globalThis.Error(`Expected title "${title}"`);
-      if (root.textContent?.includes("not currently permitted"))
-        throw new globalThis.Error("No result may say posting is not permitted");
+      const actions = [...root.querySelectorAll("footer button")].map((b) =>
+        b.textContent?.trim(),
+      );
+      if (actions.join() !== action)
+        throw new globalThis.Error(`Expected only "${action}", got "${actions.join()}"`);
     },
   };
 }
@@ -84,15 +92,24 @@ function result(outcome: PrivateDanceOutcome, title: string, detail: string) {
 export const PassedPosted = result(
   "passed_posted",
   "Passed",
-  "Your dance passed review. Your video was posted to the community feed.",
+  "Your video is posted.",
+  "Done",
 );
 export const PassedPrivate = result(
   "passed_private",
   "Passed",
-  "Your dance passed review. Your video stays private.",
+  "Your video stays private.",
+  "Done",
 );
 export const NotPassed = result(
   "not_passed",
   "Not passed",
-  "Your dance didn’t pass. The result is public, your video isn’t.",
+  "No reward this time.",
+  "Try again",
+);
+export const NotReviewed = result(
+  "not_reviewed",
+  "Not reviewed",
+  "Nobody checked it in 7 days. This isn’t a fail.",
+  "Done",
 );

@@ -24,12 +24,14 @@ export async function syncDirectory(path: string) {
 const unfinishedPrefix = (path: string) => `.unfinished-${basename(path)}.`;
 /** Create a private file whole or not at all, and never replace one. A full disk
  * leaves nothing. A power cut can leave the unfinished name, never a part of the
- * file at its own path. Fails with EEXIST if the path is taken. */
-export async function writePrivateFileOnce(path: string, bytes: Uint8Array) {
+ * file at its own path. Fails with EEXIST if the path is taken. `proceed` runs
+ * right before the file gets its name, and may still throw to prevent that. */
+export async function writePrivateFileOnce(path: string, bytes: Uint8Array, proceed?: () => void) {
   const temporary = join(dirname(path), unfinishedPrefix(path) + randomUUID());
   try {
     const file = await open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
     try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+    proceed?.();
     await link(temporary, path);
   } finally {
     await unlink(temporary).catch((error) => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });

@@ -63,6 +63,8 @@ export interface CommunityMediaPorts {
   /** Invoked when a public-feed record with danceIntent === "new_choreography" becomes ready. */
   onRoutineReady?(media: MediaRecord): Promise<void>;
   enqueue(id: string, delaySeconds?: number): Promise<void>;
+  /** Waits between looks for the receipt of a post just sent. */
+  receiptPause?: import("./posting-receipt.ts").ReceiptPause;
   /** Per-step timing; defaults to one JSON line on console.info. */
   postTiming?: import("./post-timing.ts").PostTimingSink;
 }

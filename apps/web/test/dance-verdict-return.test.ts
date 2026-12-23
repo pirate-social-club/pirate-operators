@@ -30,7 +30,7 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
     }),
     {
       title: "Passed",
-      detail: "Your dance passed review. Your video stays private.",
+      detail: "Your video stays private.",
     },
   );
 
@@ -52,7 +52,7 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
     {
       title: "Passed",
       detail:
-        "Your dance passed review. Your video was posted to the community feed.",
+        "Your video is posted.",
     },
   );
 
@@ -73,7 +73,7 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
     {
       title: "Not passed",
       detail:
-        "Your dance didn’t pass. The result is public, your video isn’t.",
+        "No reward this time.",
     },
   );
 
@@ -92,7 +92,7 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
     {
       title: "Not passed",
       detail:
-        "Your dance didn’t pass. The result is public, your video isn’t.",
+        "No reward this time.",
     },
   );
 
@@ -118,7 +118,7 @@ test("assertDanceReview validates settled private-v2 verdicts and danceResultPre
   assert.deepEqual(pendingPresentation, {
     title: "Passed",
     detail:
-      "Your dance passed review. Your video is being posted to the community feed.",
+      "Your video is being posted.",
   });
   assert.equal(pendingPresentation.detail.includes("internal_release_queue_token"), false);
   assert.equal(danceReviewPending(pendingPublicResult), false);

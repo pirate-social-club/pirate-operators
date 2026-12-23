@@ -45,6 +45,7 @@ import {
 import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import { StageTimes } from "./post-timing.ts";
+import { executePostingAndLook } from "./posting-receipt.ts";
 
 const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
 
@@ -181,7 +182,7 @@ async function dispatch(
       503,
     );
   }
-  const result = await executePosting(op, {
+  const sending: PostingPorts = {
     ...ports,
     async beforeBroadcast(operation) {
       await ports.beforeBroadcast?.(operation);
@@ -193,7 +194,12 @@ async function dispatch(
         videoPost: { ...journal, [key]: { ...input, retryAt } },
       });
     },
-  });
+  };
+  // Nobody waits on the page for a removal, so the sweep looks for its receipt.
+  const result =
+    ports.videoRevision === 1
+      ? await executePostingAndLook(op, sending, service.ports.receiptPause)
+      : await executePosting(op, sending);
   insist(result.kind === "confirmed", "video_transaction_pending", 503);
   return { record, transactionHash: bytes32(result.providerId) };
 }

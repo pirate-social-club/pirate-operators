@@ -35,6 +35,8 @@ export interface OriginalVideoCaptureSurfaceProps {
   readonly status?: OriginalVideoCaptureStatus;
   readonly elapsedLabel?: string;
   readonly durationLabel?: string;
+  /** Time left to record; the full length before recording starts. */
+  readonly remainingLabel?: string;
   readonly title?: string;
   readonly recordDisabled?: boolean;
   readonly recordActionLabel?: string;
@@ -136,14 +138,19 @@ export function OriginalVideoCaptureSurface(
           </div>
 
           <header class="absolute inset-x-0 top-0 z-10 flex items-center gap-3 px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
-            <IconButton
-              aria-label="Close video capture"
-              class="size-10 bg-black/45 backdrop-blur-sm"
-              onClick={() => props.onClose?.()}
-              variant="secondary"
+            <Show
+              when={!recording()}
+              fallback={<span aria-hidden="true" class="size-10" />}
             >
-              <IconX class="size-5" />
-            </IconButton>
+              <IconButton
+                aria-label="Close video capture"
+                class="size-10 bg-black/45 backdrop-blur-sm"
+                onClick={() => props.onClose?.()}
+                variant="secondary"
+              >
+                <IconX class="size-5" />
+              </IconButton>
+            </Show>
             <div class="flex min-w-0 flex-1 justify-center">
               <Show
                 when={props.songLabel}
@@ -220,13 +227,26 @@ export function OriginalVideoCaptureSurface(
                   </span>
                 </div>
               </Show>
+              <Show when={props.remainingLabel}>
+                {(remaining) => (
+                  <p
+                    class={cn(
+                      "mb-4 text-center text-sm font-semibold tabular-nums",
+                      recording() ? "text-destructive-text" : "text-white",
+                    )}
+                    data-video-remaining
+                    role="timer"
+                  >
+                    {remaining()}
+                  </p>
+                )}
+              </Show>
               <div class="grid grid-cols-3 items-center justify-items-center">
                 <Show
-                  when={props.allowUpload !== false}
+                  when={props.allowUpload !== false && !recording()}
                   fallback={<span aria-hidden="true" />}
                 >
                   <CaptureSideAction
-                    disabled={recording()}
                     icon={<IconImage class="size-5" />}
                     label="Upload"
                     onClick={() => props.onUpload?.()}

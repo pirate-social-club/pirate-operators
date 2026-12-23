@@ -518,6 +518,7 @@ export function DanceRecorderPanel(props: {
               localPreview={preview()}
               journey={journey}
               onBack={options.onBack}
+              onTryAgain={options.onBack}
               onAccessLost={deny}
               onSignIn={options.onSignIn}
             />

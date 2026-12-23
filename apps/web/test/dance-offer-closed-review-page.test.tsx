@@ -289,7 +289,7 @@ test("submit 409 dance_offer_closed durably settles, and Keep private proves fai
     "offer closed notice",
   );
   expect(button("Submit for review")).toBeUndefined();
-  expect(button("Resume submission")).toBeUndefined();
+  expect(button("Continue")).toBeUndefined();
   expect(button("Keep private")).toBeTruthy();
 
   const entry = await ports.journal.read(scope, () => {});
@@ -360,15 +360,15 @@ test("mounted Resume settles 409 dance_offer_closed, passive remount shows closu
   );
   first.button("Submit for review")!.click();
   await waitFor(
-    () => Boolean(first.button("Resume submission")),
+    () => Boolean(first.button("Continue")),
     "Resume submission after 503",
   );
   expect(first.host.textContent).toContain(
-    "Your submission needs confirmation. Resume to continue.",
+    "Couldn’t confirm it was sent",
   );
 
   // Explicit Resume hits 409 dance_offer_closed and settles cleanly.
-  first.button("Resume submission")!.click();
+  first.button("Continue")!.click();
   await waitFor(
     () =>
       Boolean(
@@ -378,7 +378,7 @@ test("mounted Resume settles 409 dance_offer_closed, passive remount shows closu
       ),
     "Resume offer closed notice",
   );
-  expect(first.button("Resume submission")).toBeUndefined();
+  expect(first.button("Continue")).toBeUndefined();
   expect(getReviewPostCount()).toBe(2);
   const accessBeforeRemount = getCaptureAccessCalls();
   first.unmount();
@@ -396,7 +396,7 @@ test("mounted Resume settles 409 dance_offer_closed, passive remount shows closu
   expect(getReviewPostCount()).toBe(2);
   expect(getCaptureAccessCalls()).toBe(accessBeforeRemount);
   expect(remounted.button("Submit for review")).toBeUndefined();
-  expect(remounted.button("Resume submission")).toBeUndefined();
+  expect(remounted.button("Continue")).toBeUndefined();
   expect(remounted.button("Check again")).toBeUndefined();
   expect(remounted.button("Keep private")).toBeTruthy();
 
@@ -487,7 +487,7 @@ test("500 with code dance_offer_closed and 409 dance_fence_changed stay ambiguou
     await waitFor(() => Boolean(button("Submit for review")), "Submit button");
     button("Submit for review")!.click();
     await waitFor(
-      () => Boolean(button("Resume submission")),
+      () => Boolean(button("Continue")),
       "Resume button on ambiguous error",
     );
 
@@ -495,7 +495,7 @@ test("500 with code dance_offer_closed and 409 dance_fence_changed stay ambiguou
     expect(host.textContent).not.toContain("was not submitted");
     expect(host.textContent).not.toContain("wasn’t submitted");
     expect(host.textContent).toContain(
-      "Your submission needs confirmation. Resume to continue.",
+      "Couldn’t confirm it was sent",
     );
     const entry = await ports.journal.read(scope, () => {});
     expect(entry.submission).toBe("unknown");
@@ -633,7 +633,7 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     );
     first.button("Submit for review")!.click();
     await waitFor(
-      () => Boolean(first.button("Resume submission")),
+      () => Boolean(first.button("Continue")),
       "Resume offered after 503",
     );
     first.unmount();
@@ -641,7 +641,6 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     const accessBefore = getCaptureAccessCalls();
     let backCalls = 0;
     const remounted = mountPage(ports, { onBack: () => backCalls++ });
-    // The first read is refused here, so the button reads Continue.
     await waitFor(
       () => Boolean(remounted.button("Continue")),
       "Resume offered on remount without reviewId",
@@ -658,7 +657,7 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     );
     expect(getReviewPostCount()).toBe(2);
     expect(getCaptureAccessCalls()).toBe(accessBefore);
-    expect(remounted.button("Resume submission")).toBeUndefined();
+    expect(remounted.button("Continue")).toBeUndefined();
     expect(remounted.button("Keep private")).toBeTruthy();
 
     remounted.button("Keep private")!.click();
