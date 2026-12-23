@@ -454,10 +454,7 @@ export function DanceRecorderPanel(props: {
                         processing: "interrupted",
                       })}
                     >
-                      <Button
-                        variant="secondary"
-                        onClick={() => journey?.send({ type: "RETRY" })}
-                      >
+                      <Button onClick={() => journey?.send({ type: "RETRY" })}>
                         Try again
                       </Button>
                     </Show>

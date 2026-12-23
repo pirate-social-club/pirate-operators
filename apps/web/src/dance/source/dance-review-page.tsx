@@ -59,7 +59,7 @@ const SEND_UNKNOWN = "Your submission needs confirmation. Resume to continue.";
 
 function danceReviewStatusIcon(result: DanceResult): StatusGlyphKind | "clock" {
   if (result.kind === "review" && result.review.canonical?.canonical) {
-    return result.review.canonical.verdict === "pass" ? "done" : "failed";
+    return result.review.canonical.verdict === "pass" ? "done" : "calm";
   }
   if (
     (result.kind === "review" &&

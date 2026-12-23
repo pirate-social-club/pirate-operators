@@ -142,6 +142,21 @@ export const UnresolvedNetworkCheck: Story = {
   },
 };
 
+/** Stops on the review step, which DetailsAndReview goes back from. */
+export const Review: Story = {
+  args: { scenario: "details-review" },
+  play: async ({ canvasElement }) => {
+    const sheet = within(await openSendDialog(canvasElement));
+    await expect(await sheet.findByText("Balance 12.4 test USDm")).toBeVisible();
+    await userEvent.type(sheet.getByLabelText("To"), walletSendStoryAddresses.recipient);
+    await userEvent.type(sheet.getByLabelText("Amount"), "5");
+    await userEvent.click(sheet.getByRole("button", { name: "Next" }));
+    await expect(
+      await sheet.findByRole("button", { name: "Send 5 test USDm" }),
+    ).toBeEnabled();
+  },
+};
+
 /** A send as the sheet finds it, with exactly the buttons Paper draws for it. */
 const recorded = (
   scenario: WalletSendStoryScenario,
@@ -159,6 +174,7 @@ const recorded = (
   },
 });
 
+export const Sending = recorded("unresolved-reconcile", "Sending", "5 test USDm to 0x9f2c…3a1c", ["Check again"]);
 export const Declined = recorded("declined", "Not sent", "You declined. Nothing was sent.", ["Try again", "Cancel send"]);
 export const Failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Start again"]);
 export const Unconfirmed = recorded(

@@ -168,11 +168,18 @@ export const LeftThePage = failed("take_left", ["Record"]);
 export const UnusableRecording = failed("take_unusable", ["Record"]);
 export const OutOfSpace = failed("storage_full", ["Record"]);
 export const ConnectionLost = failed("offline", ["Record"], "Connection lost");
-export const SubmissionUnconfirmed = failed(
-  "unknown",
-  ["Record", "Submit for review"],
-  "Couldn’t confirm it was sent",
-);
+/** The take stays on screen while the dancer is still here. The drawn screen
+ * replaces it only for a dancer who comes back later. */
+export const SubmissionUnconfirmed = {
+  render: render("unknown"),
+  globals: { viewport: { value: "dancePhone" } },
+  play: async ({ canvasElement: root }: { canvasElement: HTMLElement }) => {
+    if (!(await frame(root))) return;
+    (await button(root, "Record")).click();
+    (await button(root, "Submit for review")).click();
+    await button(root, "Resume submission");
+  },
+};
 export const CheckFailed = {
   render: render("check_failed"),
   globals: { viewport: { value: "dancePhone" } },
