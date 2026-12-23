@@ -814,10 +814,10 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   // Real owner/profile and an explicitly empty current catalogue for this author.
   await expect(page.locator("[data-profile-activity]")).toBeVisible();
   await expect(
-    page.getByText("No songs yet", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(/followers|following/i)).toHaveCount(0);
-  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await page.getByRole("link", { name: "Edit", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Settings", exact: true }),
   ).toBeVisible();

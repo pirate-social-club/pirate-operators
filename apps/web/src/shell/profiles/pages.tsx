@@ -1,7 +1,7 @@
 import { fallbackUserName } from "../fallback-name.ts";
 import { fragmentNavigationHref } from "../routing.ts";
 import { songArtworkSrc } from "../song-artwork.ts";
-import { CommunityAccountSettings } from "./settings.tsx";
+import { CommunityAccountSettings, openEditorNext } from "./settings.tsx";
 export { CommunityAccountSettings } from "./settings.tsx";
 import {
   createEffect,
@@ -221,6 +221,10 @@ export function CommunityProfilePage(
       state.view.owner.profile.authorId === profile()?.authorId
     );
   };
+  const canEdit = () => {
+    const current = props.integration.state().view;
+    return owns() && current.kind === "ready" && current.owner.capabilities.metadata;
+  };
   const moderation = createMemo(() => {
     const session = props.session;
     const member = profile();
@@ -407,8 +411,11 @@ export function CommunityProfilePage(
                         ? undefined
                         : new URL(location.href),
                     )}
+                    onClick={() => {
+                      if (canEdit()) openEditorNext();
+                    }}
                   >
-                    Settings
+                    {canEdit() ? "Edit" : "Settings"}
                   </a>
                 </Show>
               }

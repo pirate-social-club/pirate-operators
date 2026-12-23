@@ -520,7 +520,7 @@ export async function openSettings(page: Page) {
       .first()
       .click();
   }
-  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await page.getByRole("link", { name: "Edit", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Settings", exact: true }),
   ).toBeVisible();

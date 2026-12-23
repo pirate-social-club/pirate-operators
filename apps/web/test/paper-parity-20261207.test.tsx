@@ -233,17 +233,12 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
       expect(host.textContent).not.toContain(
         "This feed is limited to the current public catalogue.",
       );
-      // Zero unbacked Edit button.
+      // One Edit, which opens the settings with the editor.
       const editButtons = Array.from(host.querySelectorAll("button, a")).filter(
         (el) => el.textContent?.trim() === "Edit",
       );
-      expect(editButtons).toHaveLength(0);
-
-      // Existing backed Settings link preserved on own profile.
-      const settingsLinks = Array.from(host.querySelectorAll("a")).filter(
-        (el) => el.textContent?.trim() === "Settings",
-      );
-      expect(settingsLinks.length).toBeGreaterThanOrEqual(1);
+      expect(editButtons).toHaveLength(1);
+      expect(editButtons[0]!.getAttribute("href")).toContain("#/settings");
 
       // Cover overflow menu exposes mobile sheet trigger with Share, Settings, Sign out.
       const sheetTrigger = host.querySelector<HTMLButtonElement>(
