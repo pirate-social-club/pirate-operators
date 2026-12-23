@@ -1854,7 +1854,7 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   // which would offer the approval once more.
   clock = actBlockTs - 1n;
   await assert.rejects(restarted.act("activation-reconcile", {}, draft), {
-    code: "web2_activation_directory_unavailable", status: 503,
+    code: "web2_server_clock_behind", status: 503,
   });
   clock = nowSec;
   await assert.rejects(restarted.act("activation-reconcile", {}, draft), {

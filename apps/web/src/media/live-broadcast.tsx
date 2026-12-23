@@ -36,8 +36,8 @@ type HostPhase =
   | { phase: "broadcasting" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
   /** No picture goes out any more, and End live has yet to be confirmed. */
   | { phase: "interrupted"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean; ending: LiveEndingText;
-      /** Only a camera or microphone stopped, and no end was chosen. */
-      deviceOnly: boolean }
+      /** An unconfirmed End live, a stopped camera or microphone, or a stopped upload. */
+      cause: "end" | "device" | "upload" }
   | { phase: "ended"; broadcast: LiveBroadcastView; incomplete: boolean; replay: Replay }
   | { phase: "blocked"; ending: LiveEndingText };
 
@@ -302,7 +302,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       const device = [...watchedTracks].find(track => track.readyState === "ended")?.kind;
       const ending = device ? deviceStopped(device === "audio" ? "microphone" : "camera") : uploadStopped;
       stop();
-      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending, deviceOnly: Boolean(device) } : state);
+      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending, cause: device ? "device" : "upload" } : state);
       if (device && unacknowledged.size === 0) setConfirmEnd(false);
       setError("");
       cameraOff();
@@ -561,12 +561,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // Capture serializes PUTs to each path. A rejected or outstanding PUT
   // stays here until this same session acknowledges it on a later End.
   const unacknowledged = new Set<string>();
+  const cause = () => {
+    const state = host();
+    return state.phase === "interrupted" ? state.cause : undefined;
+  };
   // After a camera or microphone stopped the way back is Resume, so the host is
   // free to leave. Files that wait for End live, or an end that was chosen, are not dropped.
-  const asksFirst = () => {
-    const state = host();
-    return state.phase !== "interrupted" || !state.deviceOnly || unacknowledged.size > 0;
-  };
+  const asksFirst = () => cause() !== "device" || unacknowledged.size > 0;
   const goLive = async () => {
     const currentStream = stream();
     const prior = previous();
@@ -759,7 +760,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (disposed || phase() !== "ending") return;
       if (lossOfControl(failure)) return lostCamera(errorCode(failure));
       // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
-      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(drainFailed), deviceOnly: false });
+      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(drainFailed), cause: "end" });
     } finally {
       endRequest = undefined;
     }
@@ -1053,9 +1054,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           <ModalHeader class="max-sm:pe-0 max-sm:text-center">
             <ModalTitle>End live?</ModalTitle>
             <ModalDescription>
-              {phase() !== "interrupted" ? "It stops for everyone."
-                : unacknowledged.size > 0 ? "This sends the rest of the recording."
-                : "The end isn’t confirmed yet."}
+              {phase() === "interrupted" && unacknowledged.size > 0 ? "This sends the rest of the recording."
+                : cause() === "end" ? "The end isn’t confirmed yet."
+                : "It stops for everyone."}
             </ModalDescription>
           </ModalHeader>
           {/* Keep going comes first, so opening this never puts focus on End live. */}
