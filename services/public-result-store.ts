@@ -25,6 +25,13 @@ const LOST_MS = 60_000;
 const POLL_MS = 50;
 /** How long a request watches another one's check before it makes its own. */
 const PATIENCE_MS = 3_000;
+/** How long a request with nothing to be served waits while a saved state is
+ * being opened, before it makes its own check beside it. */
+const OPENING_MS = 700;
+/** An opened answer counts as this old. It is then never taken for one this
+ * process has proved itself: the first request for it starts the full check,
+ * no check leaves it out as young, and it is gone after the other half. */
+export const OPENED_AGE_MS = PUBLIC_RESULT_MAX_MS / 2;
 /** How long the scheduler waits for a running check before it leaves its own out. */
 const RENEW_WAIT_MS = 20_000;
 /** Checks of one answer at a time, so a burst cannot flood the chain service. */
@@ -43,7 +50,11 @@ export class PublicResultStore {
   private readonly running = new Map<string, Set<{ readonly startedAt: number }>>();
   /** Nothing proved before this moment may be kept under the key again. */
   private readonly floors = new Map<string, number>();
-  private readonly now: () => number;
+  /** Answers a check has refused, until one proves them again. */
+  private readonly refusals = new Set<string>();
+  /** The opening of a saved state that is running, if any. */
+  private opened: object | undefined;
+  readonly now: () => number;
   readonly unreachable: (error: unknown) => boolean;
   private readonly wait: (ms: number) => Promise<void>;
   private readonly limit: number;
@@ -78,23 +89,61 @@ export class PublicResultStore {
       return entry.value as T;
     }
     const since = this.now();
+    let checks: number,
+      opening = false;
     for (;;) {
-      const checks = this.checks(key);
+      checks = this.checks(key);
       const waited = this.now() - since;
+      opening ||= this.opened !== undefined;
       if (
         this.free(key) &&
+        (this.opened === undefined || waited >= OPENING_MS) &&
         (checks === 0 || (checks < MAX_CHECKS && waited >= PATIENCE_MS))
       )
         break;
       if (waited > LOST_MS) throw new CommunityError("public_result_busy", 503);
       await this.wait(POLL_MS);
       const found = this.held(key, PUBLIC_RESULT_MAX_MS);
-      if (found) return found.value as T;
+      if (!found) continue;
+      // What was opened meanwhile still needs its full check, as above.
+      if (opening && !this.held(key, PUBLIC_RESULT_FRESH_MS - 1))
+        background(this.refresh(key, verify));
+      return found.value as T;
     }
     const answer = this.check(key, verify);
     // Finish it for the others even if this visitor leaves.
     background(answer.catch(() => {}));
-    return answer;
+    return checks || opening ? this.first(key, answer) : answer;
+  }
+
+  /** This request's own check, or the answer of the one it has watched so far
+   * if that ends before: a second check must never make anybody wait longer. */
+  private first<T>(key: string, own: Promise<T>): Promise<T> {
+    let ended = false;
+    const done = () => { ended = true; },
+      watch = async () => {
+        while (!ended) {
+          await this.wait(POLL_MS);
+          const found = this.held(key, PUBLIC_RESULT_MAX_MS);
+          if (found) return found.value as T;
+        }
+        return own;
+      };
+    own.then(done, done);
+    return Promise.race([own, watch()]);
+  }
+
+  /** Runs what fills the store from a saved state. Meanwhile a request that has
+   * nothing to be served watches the memory for a moment, as it does beside
+   * another one's check, and also takes what is opened after that moment. */
+  async opening<T>(work: () => Promise<T>): Promise<T> {
+    const run = {};
+    this.opened = run;
+    try {
+      return await work();
+    } finally {
+      if (this.opened === run) this.opened = undefined;
+    }
   }
 
   /** What would be served now, so the caller can compare it with its database.
@@ -105,11 +154,20 @@ export class PublicResultStore {
 
   /** The scheduler's check: also of an answer that is still fresh, and after a
    * running one, which may have left out what it found young enough. One check
-   * per tick: a failed one is not tried again before the next. */
-  async renew<T>(key: string, verify: (check: PublicCheck) => Promise<T>): Promise<T> {
-    const since = this.now();
+   * per tick: a failed one is not tried again before the next. A running check
+   * that `whole` says covers everything there is now stands for the tick's own if it took
+   * under 15 s: the next tick, a minute later, then ends before the 90 s do. */
+  async renew<T>(
+    key: string,
+    verify: (check: PublicCheck) => Promise<T>,
+    whole: (value: T) => Promise<boolean> = async () => false,
+  ): Promise<T> {
+    const since = this.now(),
+      watched = this.checks(key) > 0;
     while ((this.checks(key) || !this.free(key)) && this.now() - since <= RENEW_WAIT_MS)
       await this.wait(POLL_MS);
+    const found = watched ? this.held(key, PUBLIC_RESULT_FRESH_MS - 1) : undefined;
+    if (found && (await whole(found.value as T))) return found.value as T;
     await this.refresh(key, verify);
     const entry = this.held(key, PUBLIC_RESULT_MAX_MS);
     if (!entry) throw new CommunityError("public_result_busy", 503);
@@ -128,7 +186,7 @@ export class PublicResultStore {
 
   /** Forgets an answer and ignores any check of it still running. */
   drop(key: string) {
-    this.refuse(key, this.now());
+    this.forget(key, this.now());
     this.running.delete(key);
   }
 
@@ -139,13 +197,32 @@ export class PublicResultStore {
 
   /** Forgets an answer that a check begun at `since` has refused. */
   refuse(key: string, since: number) {
+    if (!this.forget(key, since)) return;
+    // The latest refusals last longest. A saved clip needs its own only until
+    // the next save, which leaves the clip out for good.
+    this.refusals.delete(key);
+    this.refusals.add(key);
+    for (const oldest of this.refusals) {
+      if (this.refusals.size <= this.limit) break;
+      this.refusals.delete(oldest);
+    }
+  }
+
+  private forget(key: string, since: number) {
     const entry = this.entries.get(key);
     // A newer check knows better than one that began before it.
-    if (entry && entry.verifiedAt > since) return;
+    if (entry && entry.verifiedAt > since) return false;
     this.entries.delete(key);
     for (const [other, floor] of this.floors)
       if (this.now() - floor > PUBLIC_RESULT_MAX_MS + LOST_MS) this.floors.delete(other);
     this.floors.set(key, Math.max(since, this.floors.get(key) ?? since));
+    return true;
+  }
+
+  /** Whether the last word of the chain on this answer was a refusal. One that
+   * ran out, or was dropped for a change here, was not refused. */
+  refused(key: string) {
+    return this.refusals.has(key);
   }
 
   /** Forgets every answer a check begun at `since` has found out of date. */
@@ -216,6 +293,7 @@ export class PublicResultStore {
     for (const time of [this.entries.get(key)?.verifiedAt, this.floors.get(key)])
       // A time still to come is from before the clock went back.
       if (time !== undefined && time <= now && time > entry.verifiedAt) return;
+    this.refusals.delete(key);
     this.entries.delete(key);
     this.entries.set(key, entry);
     for (const oldest of this.entries.keys()) {

@@ -10,6 +10,7 @@ import {
 import { namehash } from "viem/ens";
 import {
   canonicalizeProviderIpns,
+  decodeIpnsContenthash,
   encodeIpnsContenthash,
   normalizeEthName,
   parseCanonicalIpns,
@@ -788,11 +789,12 @@ function dnsEncodeEnsName(normalized: string): Hex {
   return toHex(wire);
 }
 
-export async function checkEnsContent(
-  input: CheckEnsContentInput,
-): Promise<EnsContentStatus> {
+/** The Content record at a safe Ethereum block, as the resolver returns it.
+ * Null means that the name has no resolver or no record. */
+async function readContenthash(
+  input: Omit<CheckEnsContentInput, "ipns">,
+): Promise<Hex | null> {
   const { normalized, node } = normalizeEthName(input.ens);
-  const expectedContenthash = encodeIpnsContenthash(input.ipns);
   const rpcUrl = validateRpcUrl(input.rpcUrl);
   const fetcher = input.fetcher ?? fetch;
 
@@ -897,7 +899,7 @@ export async function checkEnsContent(
       }
     }
     if (parentResolver.toLowerCase() === zeroAddress) {
-      return "missing";
+      return null;
     }
 
     const supportsData = encodeFunctionData({
@@ -907,7 +909,7 @@ export async function checkEnsContent(
     });
     const supportsRaw = await callPinned(parentResolver, supportsData);
     if (supportsRaw === "0x") {
-      return "missing";
+      return null;
     }
     let supportsExtended: boolean;
     try {
@@ -920,7 +922,7 @@ export async function checkEnsContent(
       throw new Error("ens_resolver_invalid_response");
     }
     if (!supportsExtended) {
-      return "missing";
+      return null;
     }
 
     const resolveData = encodeFunctionData({
@@ -943,7 +945,7 @@ export async function checkEnsContent(
       throw new Error("ens_resolver_invalid_response");
     }
     if (outerBytes === "0x") {
-      return "missing";
+      return null;
     }
     encodedContenthashReply = outerBytes;
   }
@@ -959,11 +961,31 @@ export async function checkEnsContent(
     throw new Error("ens_resolver_invalid_response");
   }
 
-  if (contenthashBytes === "0x") {
-    return "missing";
-  }
-  if (contenthashBytes.toLowerCase() === expectedContenthash) {
-    return "found";
-  }
-  return "elsewhere";
+  return contenthashBytes === "0x"
+    ? null
+    : (contenthashBytes.toLowerCase() as Hex);
+}
+
+export async function checkEnsContent(
+  input: CheckEnsContentInput,
+): Promise<EnsContentStatus> {
+  const expectedContenthash = encodeIpnsContenthash(input.ipns);
+  const actual = await readContenthash(input);
+  if (actual === null) return "missing";
+  return actual === expectedContenthash ? "found" : "elsewhere";
+}
+
+export type EnsContent =
+  | { kind: "none" }
+  | { kind: "ipns"; ipns: string }
+  | { kind: "other" };
+
+/** Where a name points now. Setup asks this before it allows a new key. */
+export async function readEnsContent(
+  input: Omit<CheckEnsContentInput, "ipns">,
+): Promise<EnsContent> {
+  const actual = await readContenthash(input);
+  if (actual === null) return { kind: "none" };
+  const ipns = decodeIpnsContenthash(actual);
+  return ipns === null ? { kind: "other" } : { kind: "ipns", ipns };
 }

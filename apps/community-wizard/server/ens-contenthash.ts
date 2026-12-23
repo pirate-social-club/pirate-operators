@@ -2,7 +2,7 @@ import { CID } from "multiformats/cid";
 import { base36 } from "multiformats/bases/base36";
 import { base58btc } from "multiformats/bases/base58";
 import { decode as decodeDigest } from "multiformats/hashes/digest";
-import { concatHex, sha256, toHex, type Hex } from "viem";
+import { concatHex, hexToBytes, sha256, toHex, type Hex } from "viem";
 import { namehash, normalize } from "viem/ens";
 
 const LIBP2P_KEY_CODEC = 0x72;
@@ -120,6 +120,20 @@ export function canonicalizeProviderIpns(raw: string): string {
 export function encodeIpnsContenthash(ipns: string): Hex {
   const { cid } = parseCanonicalIpns(ipns);
   return concatHex([IPNS_NS_PREFIX, toHex(cid.bytes)]).toLowerCase() as Hex;
+}
+
+/** The key of an ens contenthash in the IPNS namespace, or null for any other
+ * content. A damaged key throws, so it never counts as "no key". */
+export function decodeIpnsContenthash(contenthash: Hex): string | null {
+  const value = contenthash.toLowerCase();
+  if (!value.startsWith(IPNS_NS_PREFIX)) return null;
+  let cid: CID;
+  try {
+    cid = CID.decode(hexToBytes(`0x${value.slice(IPNS_NS_PREFIX.length)}`));
+  } catch {
+    throw new Error("ens_ipns_invalid");
+  }
+  return parseCanonicalIpns(cid.toString(base36)).ipns;
 }
 
 export function parseCanonicalRootCid(raw: string): string {

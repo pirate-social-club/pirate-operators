@@ -48,7 +48,7 @@ function makeEd25519IpnsKey(fillByte: number): string {
   return CID.createV1(0x72, identity.digest(pub)).toString(base36);
 }
 
-test("mounted live StatusPage ENS mirror journey: confirmation invalidation, copyable Content record, read-only check states, Connected gating, restart, and 168h staleness", async ({
+test("Status publishes the ENS name set on the server with one click, shows Content to copy, and says Connected only when all of it holds", async ({
   page,
   context,
 }) => {
@@ -189,7 +189,7 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
         },
       },
       checkedListener: { receipt, loadCar: async () => car },
-      ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true },
+      ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true, ens: "harbor.eth" },
       mirrorAdmission: createOriginMirrorAdmissionVerifier({
         transport: async () =>
           Response.json({
@@ -325,45 +325,32 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     await page.goto(`${origin}/?setup=linux-web2`);
 
-    // 1. Live StatusPage preserves verified Web2 domain and shows unstarted ENS mirror row.
+    const row = page.getByRole("region", { name: "ENS name" });
+    const publishButton = page.getByRole("button", { name: "Publish", exact: true });
+    const back = () => page.getByRole("button", { name: "Back", exact: true }).click();
+    const open = () => row.getByRole("button", { name: "Open harbor.eth" }).click();
+    const sentPublishes = () => received.filter((path) => path.endsWith("/ens-publish")).length;
+
+    // 1. The name comes from the server, and nothing here can change it.
     await expect(page.getByText("songs.example.com")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Add ENS mirror" })).toBeVisible();
-    await expect(page.getByRole("img", { name: "Connected" })).toHaveCount(0);
+    await expect(row).toContainText("harbor.eth");
+    await expect(row).toContainText("Not published");
 
-    // 2. Open ENS mirror page.
-    await page.getByRole("button", { name: "Add ENS mirror" }).click();
-    await expect(
-      page.getByRole("heading", { level: 1, name: "Connect your ENS name" }),
-    ).toBeVisible();
-    await expect(
-      page.getByText(`${CANONICAL_ORIGIN} remains your canonical home address`),
-    ).toBeVisible();
-    await expect(page.getByText(rootCid, { exact: true })).toBeVisible();
-    await expect(page.getByText("COMMUNITY_MIRRORS_JSON")).toBeVisible();
-    await expect(
-      page.getByText("This host keeps IPNS up to date."),
-    ).toBeVisible();
-    await expect(page.getByText("expire after 48 hours")).toHaveCount(0);
+    // 2. The site does not list the page yet, so it cannot be published.
+    await open();
+    await expect(page.getByRole("heading", { level: 1, name: "harbor.eth" })).toBeVisible();
+    await expect(page.getByText("Your community needs an update before you can publish.")).toBeVisible();
+    await expect(page.getByRole("textbox")).toHaveCount(0);
+    await expect(page.getByRole("checkbox")).toHaveCount(0);
+    await expect(publishButton).toHaveCount(0);
 
-    // 3. Save ENS name.
-    await page.getByLabel("ENS name").fill("Harbor.ETH");
-    await page.getByRole("button", { name: "Save ENS name", exact: true }).click();
-    await expect(page.getByLabel("ENS name")).toHaveValue("harbor.eth");
-
-    // 4. Confirmation checkbox invalidates on unsaved ENS edit.
-    const confirmCheckbox = page.getByRole("checkbox");
-    const publishButton = page.getByRole("button", { name: "Publish listener", exact: true });
-    await confirmCheckbox.check();
-    await expect(confirmCheckbox).toBeChecked();
+    // 3. Opening the page reads again. It never publishes.
+    activeMirrors = [priorMirrorCid, rootCid];
+    await back();
+    await open();
     await expect(publishButton).toBeEnabled();
-
-    await page.getByLabel("ENS name").fill("anchor.eth");
-    await expect(confirmCheckbox).not.toBeChecked();
-    await expect(confirmCheckbox).toBeDisabled();
-    await expect(publishButton).toBeDisabled();
-    await expect(
-      page.getByText("Save your ENS name change before confirming publish."),
-    ).toBeVisible();
+    expect(sentPublishes()).toBe(0);
+    expect(providerCalls).toBe(0);
 
     const clickAndRead = async (action: "ens-publish" | "ens-refresh", button: typeof publishButton) => {
       const path = "/api/web2/" + action, before = mounted.length, receivedBefore = received.length;
@@ -385,14 +372,16 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
       return sent[0]!;
     };
 
-    // Metadata alone cannot establish a usable credential. Confirm the
-    // mounted error survives both bad contents and removal after review.
-    await page.getByLabel("ENS name").fill("harbor.eth");
-    for (const removeAfterConfirmation of [false, true]) {
-      if (removeAfterConfirmation) await writeFile(tokenFile, projected);
-      await confirmCheckbox.check();
-      await expect(publishButton).toBeEnabled();
-      if (removeAfterConfirmation) await rm(tokenFile);
+    // 4. Metadata alone cannot establish a usable credential. Bad contents and
+    // a removed file both refuse, before anything reaches Filebase.
+    for (const removed of [false, true]) {
+      if (removed) {
+        await writeFile(tokenFile, projected);
+        await back();
+        await open();
+        await expect(publishButton).toBeEnabled();
+        await rm(tokenFile);
+      }
       const refresh = page.waitForResponse(origin + "/api/web2/state");
       const reply = await clickAndRead("ens-publish", publishButton);
       expect(reply.status).toBe(503);
@@ -400,130 +389,99 @@ test("mounted live StatusPage ENS mirror journey: confirmation invalidation, cop
       expect(body.code).toBe("ens_mirror_credential_unavailable");
       expect(JSON.stringify(body).includes(projected)).toBe(false);
       expect((await refresh).status()).toBe(200);
-      await expect(page.getByText(
-        "Ask the host operator to check the dedicated Filebase IPNS storage key.",
-        { exact: true },
-      )).toBeVisible();
-      await expect(confirmCheckbox).not.toBeChecked();
+      await expect(page.getByText("Storage isn’t connected. Connect it first.", { exact: true })).toBeVisible();
+      await expect(publishButton).toHaveCount(0);
       expect(providerCalls).toBe(0);
       expect(tokenReads).toBe(0);
     }
 
-    // Reopen with an unpublished name but no projection. A subsequent
-    // atomic projection must be discoverable without editing the saved name.
+    // 5. After a restart without a key, a key that arrives later is found when
+    // the page opens, and the saved state does not change.
     await ensMirror.stopRenewal();
     ensMirror = await makeEnsMirror();
     ensMirrorCache = await ensMirror.read(selection);
-    expect(ensMirrorCache.storageReady).toBe(false);
-    expect(ensMirrorCache.published).toBeNull();
+    expect(ensMirrorCache).toMatchObject({ storageReady: false, published: null, ens: "harbor.eth" });
     const journal = join(dir, "web2-ens-mirror-original.json");
     const saved = await readFile(journal, "utf8");
     await page.reload();
-    await page.getByRole("button", { name: "Manage ENS mirror harbor.eth" }).click();
-    await expect(page.getByLabel("ENS name")).toHaveValue("harbor.eth");
-    await expect(page.getByRole("button", { name: "Update ENS name" })).toBeDisabled();
-    await expect(confirmCheckbox).toBeDisabled();
-    await expect(publishButton).toBeDisabled();
+    await open();
+    await expect(page.getByText("Storage isn’t connected. Connect it first.")).toBeVisible();
+    await expect(publishButton).toHaveCount(0);
+    await back();
     await writeFile(tokenFile + ".next", projected, { mode: 0o600 });
     await rename(tokenFile + ".next", tokenFile);
-    const refreshReply = await clickAndRead(
-      "ens-refresh", page.getByRole("button", { name: "Refresh IPNS key", exact: true }),
-    );
+    const refreshReply = await clickAndRead("ens-refresh", row.getByRole("button", { name: "Open harbor.eth" }));
     expect(refreshReply.status).toBe(200);
-    await expect(confirmCheckbox).toBeEnabled();
-    await expect(confirmCheckbox).not.toBeChecked();
-    await expect(publishButton).toBeDisabled();
-    await expect(page.getByLabel("ENS name")).toHaveValue("harbor.eth");
-    await expect(page.getByText(rootCid, { exact: true })).toBeVisible();
+    await expect(publishButton).toBeEnabled();
     expect(await readFile(journal, "utf8")).toBe(saved);
     expect(providerCalls).toBe(0);
     expect(tokenReads).toBe(0);
 
-    // 5. Only a fresh confirmation can start publication.
-    await confirmCheckbox.check();
-    expect(providerCalls).toBe(0);
-    // Publication saves its journal twice and may take longer than the default
-    // page wait. Wait for the server's own reply before checking the page.
+    // 6. One click publishes. Publication saves its journal twice and may take
+    // longer than the default page wait, so wait for the server's own reply.
     const publishReply = await clickAndRead("ens-publish", publishButton);
     expect(publishReply.status).toBe(200);
     expect(JSON.parse(publishReply.text).view.outcome).toMatchObject({
       action: "ens-publish", state: "published", ipns: ipnsKey, rootCid,
     });
-
     const contentCard = page.getByRole("region", { name: "Content record" });
-    await expect(contentCard).toBeVisible();
     await expect(contentCard).toContainText(`ipns://${ipnsKey}`);
     expect(publishedPath).toBe(`/ipfs/${rootCid}`);
-    await expect(confirmCheckbox).not.toBeChecked();
     expect(tokenReads).toBe(1);
-
-    // 6. Copy Content record value.
+    await expect(page.getByRole("button", { name: /^Publish/ })).toHaveCount(0);
     await contentCard.getByRole("button", { name: "Copy value", exact: true }).click();
     await expect(contentCard.getByRole("button", { name: "value copied" })).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`ipns://${ipnsKey}`);
+    await back();
+    await expect(row).toContainText("Published");
 
-    // 7. Back on StatusPage: still NOT Connected while unchecked and mirror pending.
-    await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(page.getByRole("img", { name: "Connected" })).toHaveCount(0);
-    await expect(page.getByText("Mirror pending")).toBeVisible();
-
-    // 8. Check again read-only states: missing -> elsewhere -> outage -> found (mirror still pending).
-    await page.getByRole("button", { name: "Manage ENS mirror harbor.eth" }).click();
-    const checkBtn = page.getByRole("button", { name: "Check again", exact: true });
-
-    await expect(checkBtn).toBeEnabled();
+    // 7. Each check only reads: missing, elsewhere, no answer.
+    await open();
+    const checkBtn = page.getByRole("button", { name: "Check", exact: true });
+    const connected = page.getByText("Connected", { exact: true });
     await checkBtn.click();
-    await expect(page.getByText("Not found yet. It can take a few minutes after updating ENS.")).toBeVisible();
-
+    await expect(page.getByText("Not found yet. It can take a few minutes.")).toBeVisible();
     ensContenthash = elsewhereContenthash;
     await expect(checkBtn).toBeEnabled();
     await checkBtn.click();
-    await expect(page.getByText("harbor.eth points elsewhere.")).toBeVisible();
-
+    await expect(page.getByText("Content points to another page now.")).toBeVisible();
     failEnsRpc = true;
     await expect(checkBtn).toBeEnabled();
     await checkBtn.click();
-    await expect(page.getByText("Couldn’t check ENS right now. Try again.")).toBeVisible();
+    await expect(page.getByText("Couldn’t check right now. Try again.")).toBeVisible();
+    await expect(connected).toHaveCount(0);
 
+    // 8. A right record is not enough while the site does not list the page.
     failEnsRpc = false;
     ensContenthash = expectedContenthash;
+    activeMirrors = [priorMirrorCid];
     await expect(checkBtn).toBeEnabled();
     await checkBtn.click();
-    await expect(
-      page.getByText("Found on Ethereum. Finish the pending site update above before visitors use this ENS mirror."),
-    ).toBeVisible();
-    await expect(page.getByText("Ethereum takes a few minutes")).toHaveCount(0);
-    expect(tokenReads).toBe(1);
-
-    // Back on StatusPage: still NOT Connected because mirrorAdmission is pending.
-    await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(page.getByRole("img", { name: "Connected" })).toHaveCount(0);
-
-    // 9. Admit rootCid in /.well-known/pirate-client.json -> Check again -> Connected!
+    await expect(page.getByText("Your community needs an update before you can publish.")).toBeVisible();
+    await expect(connected).toHaveCount(0);
+    await back();
+    await expect(row).not.toContainText("Connected");
     activeMirrors = [priorMirrorCid, rootCid];
-    await page.getByRole("button", { name: "Manage ENS mirror harbor.eth" }).click();
-    await checkBtn.click();
-    await expect(
-      page.getByText("Found. Your ENS name points to this published listener archive."),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
+    await open();
+    await expect(connected).toBeVisible();
+    await back();
+    await expect(row).toContainText("Connected");
+    expect(tokenReads).toBe(1);
+    expect(sentPublishes()).toBe(3);
 
-    // 10. Restart server state on same directory and reload page -> Connected persists.
+    // 9. A restart keeps it. An expired publication does not.
     ensMirror = await makeEnsMirror();
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
-    await expect(page.getByRole("img", { name: "Connected" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Manage ENS mirror harbor.eth" })).toBeVisible();
-
-    // 11. Advance clock >168h -> stale publication evidence must NOT show green Connected.
+    await expect(row).toContainText("Connected");
     nowSec += IPNS_PUBLISH_TTL_SECONDS + 1;
     ensMirrorCache = await ensMirror.read(selection);
     await page.reload();
-    await expect(page.getByRole("img", { name: "Connected" })).toHaveCount(0);
-    await expect(page.getByText("Refresh overdue")).toBeVisible();
-    await page.getByRole("button", { name: "Manage ENS mirror harbor.eth" }).click();
-    await expect(page.getByText(/IPNS refresh is overdue/)).toBeVisible();
+    await expect(row).toContainText("Published");
+    await expect(row).not.toContainText("Connected");
+    await open();
+    await expect(page.getByText("This name may no longer open your page.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Publish update", exact: true })).toBeEnabled();
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });

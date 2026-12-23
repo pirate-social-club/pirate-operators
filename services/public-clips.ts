@@ -8,7 +8,7 @@ import { activeCommunityAccounts } from "./dance-private-catalogue.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { reported, watched } from "./public-chain-watch.ts";
 import { localSongs, retireOtherConfigurations, settledSongs } from "./public-result-local.ts";
-import type { PublicCheck, PublicResultStore } from "./public-result-store.ts";
+import { OPENED_AGE_MS, type PublicCheck, type PublicResultStore } from "./public-result-store.ts";
 
 /** Clips proved at a time, so a full page is ready well before its 90 s end. */
 const CLIPS_AT_A_TIME = 5;
@@ -23,10 +23,14 @@ interface Proof extends ProvedClip {
   /** The clip's own row and the song rows it was proved with. */
   readonly record: string;
   readonly songs: string;
+  /** From a saved state the chain says is unchanged, not from a check here. */
+  readonly opened?: true;
 }
 type Refused = Omit<Proof, "title" | "published">;
 interface Page {
   readonly config: CommunityConfig;
+  /** No clip was left out of its check as young enough. */
+  readonly whole: boolean;
 }
 /** The part of the installed Dance runtime a public clip needs. */
 interface ClipRuntime {
@@ -59,6 +63,47 @@ const keys = (communityId: string) => ({
 const same = (known: Refused | undefined, record: MediaRecord, songs: string) =>
   known !== undefined && known.songs === songs && known.record === canonical(record);
 
+/** Of these rows, the ones the chain has proved exactly as they are now, with
+ * the proofs that may still be served. */
+export function heldClips(
+  store: PublicResultStore,
+  communityId: string,
+  rows: readonly MediaRecord[],
+  songs: string,
+) {
+  const key = keys(communityId);
+  return rows.flatMap((record) => {
+    const proof = store.peek<Proof>(key.clip(record.id));
+    return proof && same(proof, record, songs) ? [{ record, proof }] : [];
+  });
+}
+
+/** Fills the first page from a saved state, as of `at`. A listed clip without a
+ * proof is left out of it until the full check behind it has ended. */
+export function openClips(
+  store: PublicResultStore,
+  config: CommunityConfig,
+  songs: string,
+  limit: number,
+  clips: readonly { readonly record: MediaRecord; readonly proof?: ProvedClip }[],
+  at: number,
+) {
+  const key = keys(config.communityId),
+    verifiedAt = at - OPENED_AGE_MS;
+  for (const { record, proof } of clips) {
+    const known: Refused = { config, record: canonical(record), songs, opened: true };
+    if (proof) store.put(key.clip(record.id), { ...known, ...proof }, verifiedAt);
+    else store.put(key.refused(record.id), known, verifiedAt);
+  }
+  const page: Page = { config, whole: false };
+  // An empty page would say that there are no videos. That needs a real check.
+  if (clips.some(({ proof }) => proof)) store.put(key.page(limit), page, verifiedAt);
+}
+
+/** Whether the chain has refused this clip and not proved it again since. */
+export const clipRefused = (store: PublicResultStore, communityId: string, id: string) =>
+  store.refused(keys(communityId).clip(id));
+
 /** The first page of the public clip feed. Which clips it lists is read from
  * the community's database on every call; the store only says which of them the
  * chain has proved, each up to 90 s after its own proof. */
@@ -67,27 +112,25 @@ export async function publicClipFeed(
   limit: number,
 ): Promise<ReusedClips> {
   const { store, db, communityId } = input,
-    key = keys(communityId),
-    rows = await new MediaRepository(db, communityId).feed(limit);
-  // Every listed clip needs an answer for exactly the rows there are now.
-  if (store.peek<Page>(key.page(limit))) {
-    const songs = await localSongs(db, communityId);
-    if (
-      !rows.every(
-        (row) =>
-          same(store.peek<Proof>(key.clip(row.id)), row, songs) ||
-          same(store.peek<Refused>(key.refused(row.id)), row, songs),
-      )
-    )
-      store.drop(key.page(limit));
-  }
+    key = keys(communityId);
+  /** Every listed clip needs an answer for exactly the rows there are now. */
+  const covered = async () => {
+    const rows = await new MediaRepository(db, communityId).feed(limit),
+      songs = await localSongs(db, communityId);
+    return rows.every(
+      (row) =>
+        same(store.peek<Proof>(key.clip(row.id)), row, songs) ||
+        same(store.peek<Refused>(key.refused(row.id)), row, songs),
+    );
+  };
+  if (store.peek<Page>(key.page(limit)) && !(await covered())) store.drop(key.page(limit));
   // What this request proved itself, in case it may not be kept. A clip it left
   // out as young enough is not in here: that one ends with its own 90 s, also
   // when the others took so long that it has run out meanwhile.
   const own = new Map<string, Proof>(),
     prove = (check: PublicCheck) => provePage(input, limit, check, own);
   const page = await (input.renew
-    ? store.renew<Page>(key.page(limit), prove)
+    ? store.renew<Page>(key.page(limit), prove, async (page) => page.whole && (await covered()))
     : store.read<Page>(key.page(limit), prove, input.background)
   ).catch((error: unknown) => {
     throw reported(error);
@@ -171,7 +214,7 @@ async function provePage(
           if (settled) store.put(key.refused(record.id), known, check.startedAt);
         }
       }
-      return { config };
+      return { config, whole: !answers.some((answer) => answer.young) };
     };
   });
 }

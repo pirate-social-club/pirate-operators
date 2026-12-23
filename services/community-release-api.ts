@@ -6,7 +6,7 @@ import {
   authenticatedWrite,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { exact, insist, jsonBody, text } from "../packages/community/common.ts";
+import { CommunityError, exact, insist, jsonBody, text } from "../packages/community/common.ts";
 import {
   type Submission,
   reserveSubmission,
@@ -28,7 +28,9 @@ import {
 } from "../packages/community/stems.ts";
 import { publicationExecutionProfile } from "../packages/community/publication-profile.ts";
 import { OUTDATED_POSTED, isOutdatedPosted } from "../packages/community/outdated-posted.ts";
-import { jobProgress, resumeUncertainJob } from "../packages/community/publication-store.ts";
+import { CONFIGURATION_OUTDATED, PERMISSION_RENEWED, permissionWaits } from "../packages/community/publication-permission.ts";
+import { resumeUnlessWaiting } from "./publication-permission-gate.ts";
+import { jobProgress } from "../packages/community/publication-store.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type {
   CommunityUploadView,
@@ -176,6 +178,8 @@ export async function communityReleaseApi(
         "job_not_reconcilable",
         409,
       );
+      // Refused before anything is asked. The write below checks it again.
+      if (permissionWaits.has(owned.error_code ?? "")) throw new CommunityError(owned.error_code!, 409);
       exact(await jsonBody(request), []);
       const runtime = await recoverOriginal();
       if (ownerOnly(runtime.config.policies.admission)) {
@@ -187,13 +191,13 @@ export async function communityReleaseApi(
         await requireOwnerIdentity(runtime.ports.ownerAuthorization,runtime.config,session.wallet,runtime.ports.ownerVerification);
       } else await requireCuratedOwner(env.DB, runtime.config, session.wallet);
       await resumeFirstSongAdmission(runtime.ports, id);
-      await resumeUncertainJob(env.DB, id, session.account_id);
+      await resumeUnlessWaiting(env.DB, id, session.account_id);
       await env.JOBS.send({ jobId: id });
       return reply({ resuming: true });
     }
     insist(read, "method_not_allowed", 405);
     // Preserve the obligation for audit without advertising another wake for a terminal refusal.
-    const refused=owned.phase==="failed" && owned.error_code!==null && originalRefusals.includes(owned.error_code);
+    const refused=owned.phase==="failed" && owned.error_code!==null && [CONFIGURATION_OUTDATED,PERMISSION_RENEWED,...originalRefusals].includes(owned.error_code);
     const obligation=!refused && JSON.parse(owned.metadata_json).acceptedPolicy===CATALOG_OWNER_POLICY_VERSION ? await catalogObligation(env.DB,id) : null;
     const progress = jobProgress(owned);
     // Posted under an earlier configuration, with its catalogue entry still
@@ -208,7 +212,7 @@ export async function communityReleaseApi(
       errorCode: posted ? OUTDATED_POSTED : owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
       ...(obligation ? {catalog:{state:obligation.state==="complete" ? "complete" as const : "pending" as const,stage:obligation.state}} : {}),
       ...(progress ? { progress } : {}),
-      resumable: owned.phase === "uncertain" && !posted,
+      resumable: owned.phase === "uncertain" && !posted && !permissionWaits.has(owned.error_code ?? ""),
     };
     return reply(view);
   }

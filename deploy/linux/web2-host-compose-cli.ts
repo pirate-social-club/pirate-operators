@@ -16,6 +16,7 @@ import {
   createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
 import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
+import { prepareHostEns, type HostEnsRequest } from "./web2-host-ens-setup.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
@@ -137,6 +138,10 @@ export async function runHostCompose(action: string, requestFile: string): Promi
       ...(redirect && tls ? { redirect: { tls, records: redirectRecords(tls, redirect.serverIpv4) } } : {}) };
   }
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
+  if (action === "ens") {
+    const { identities, ...request } = await readPrivateJSON<Omit<HostEnsRequest, "communityId"> & { identities: string }>(requestFile);
+    return prepareHostEns({ ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId });
+  }
   if (action === "recognition") return hostRecognitionCheck(await readPrivateJSON<RecognitionRequest>(requestFile));
   if (action === "funding") return fundingStatus(await readPrivateJSON<Funding>(requestFile));
   if (action === "layout") {

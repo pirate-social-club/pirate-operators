@@ -37,6 +37,10 @@ class Record:
         self.checked = False  # Whether this run knows that the recognition key fits the composed file.
         self.session = None  # Never recorded, so a continued setup checks the release again.
 
+    def ens_choice(self):
+        """Joins the fixed choices only when the policy is prepared."""
+        return {k: self.c[k] for k in ("ensName", "ensKey", "ensRpcUrl") if k in self.c} or None
+
     def directory(self, path, private=True, mode=None):
         """Private folders belong to the service account, all others to root."""
         path, mode = Path(path), mode or (0o700 if private else 0o755)

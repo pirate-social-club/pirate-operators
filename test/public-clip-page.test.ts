@@ -15,7 +15,8 @@ function page(clips: number) {
     pages = 0,
     gate = Promise.resolve(),
     refreshes: Promise<unknown>[] = [];
-  const rows = Array.from({ length: clips }, (_, at) => ({ id: `clip-${at}`, purpose: "public-feed" })),
+  let listed = clips;
+  const rows = Array.from({ length: clips + 1 }, (_, at) => ({ id: `clip-${at}`, purpose: "public-feed" })),
     seen = { proved: [] as string[], most: 0, mostPages: 0, checks: 0 },
     failing = new Map<string, Error>(),
     slow = new Map<string, number>(),
@@ -23,7 +24,7 @@ function page(clips: number) {
     db = {
       prepare: () => ({
         bind: (...values: unknown[]) =>
-          all(rows.slice(0, values.at(-1) as number).map((row) => ({ body: JSON.stringify(row) }))),
+          all(rows.slice(0, Math.min(listed, values.at(-1) as number)).map((row) => ({ body: JSON.stringify(row) }))),
       }),
       withSession: () => ({ prepare: () => ({ bind: () => all([]) }) }),
     } as unknown as D1Database;
@@ -66,12 +67,14 @@ function page(clips: number) {
     failing,
     slow,
     pass: (ms: number) => { now += ms; },
+    /** One more clip becomes ready. */
+    add: () => { listed++; },
     /** How many clips are shown, and how many were proved for it. */
     async ask(options: { limit?: number; renew?: boolean } = {}) {
       const before = seen.proved.length,
         { reuse } = await publicClipFeed({ ...input, renew: options.renew }, options.limit ?? 20),
         shown: string[] = [];
-      for (const row of rows.slice(0, options.limit ?? 20))
+      for (const row of rows.slice(0, Math.min(listed, options.limit ?? 20)))
         if (await reuse.proof(row as never)) shown.push(row.id);
       await Promise.all(refreshes);
       refreshes = [];
@@ -133,6 +136,27 @@ test("a clip left out as young is not shown past its 90 s when another one took 
   assert.deepEqual(await f.ask(), { shown: 1, proved: 1 });
   f.slow.clear();
   assert.equal((await f.ask()).shown, 2);
+});
+
+test("a tick during the first check of a page proves no clip twice", async () => {
+  const f = page(20);
+  await Promise.all([f.ask(), f.ask({ renew: true })]);
+  assert.deepEqual([f.seen.proved.length, f.seen.checks], [20, 2]);
+  assert.equal(await f.answersAtOnce(), true);
+  // A visitor's refresh that left clips out does not stand for the tick's check.
+  f.pass(20_000);
+  await Promise.all([f.ask(), f.ask({ renew: true })]);
+  assert.equal(f.seen.proved.length, 40);
+});
+
+test("a clip that becomes ready during the first check is proved by the tick that waited", async () => {
+  const f = page(3),
+    first = f.ask();
+  while (!f.seen.proved.length) await settle(); // The first check has read its list.
+  f.add();
+  await Promise.all([first, f.ask({ renew: true })]);
+  assert.ok(f.seen.proved.includes("clip-3"));
+  assert.deepEqual(await f.ask(), { shown: 4, proved: 0 });
 });
 
 test("a tick checks once, also when that check fails", async () => {

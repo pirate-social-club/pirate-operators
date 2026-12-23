@@ -29,12 +29,12 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "choices": "ad729696628af1f247b4a5c286591818f05d97988ded32d18da88748b476df28",
+    "choices": "ec6109daba6d30248ffd1676c535107b2557afe18a4fd3145257d693cbf674b2",
     "host": "0ec3e422fd38eafe14f2ecfcefe1335e6a636a8b816475bf812366158f8fcc9c",
-    "record": "e62af5672137710904c94c385ae1a4c4e9498378e6e705dd7a3efcc2da80a607",
+    "record": "3cbc9502f90443d33743b050b91e8fa50388472a1eddaf6c3fd371e1eaabd2e9",
     "space": "cff3945380a5f263b9c055ab09224b318b17eba7de4663dc9a79814e7a062c9d",
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
-    "compose": "9ee1b0455fe330596be9411a7b74d3ec1d989f38fcaf14b395a7d9b46948a3c3",
+    "compose": "30b7598ed0ba3a74f5360e65d96b47c83e0148fb459efa764d2d7b93d457f1d5",
     "approval": "c8fd7bb028dbbe3ecfc0ad4e3f3bf5ad99f3c734c6478cdaf7091fa2dd2862cd",
     "units": "ec965a0874dc8e43c92b762034712a58b37ea3470706dc46b3c805eca0750d2f",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
@@ -134,6 +134,7 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
         public = self.step("identities", self.identities)
         self.step("measure", self.measure)
         self.step("install", self.layout)
+        self.ens()  # Before the pause, so a name with a key stops here early.
         if "services" not in self.c:
             shown = {**public["identities"], "issuer": self.done["issuer"]}
             if "drawing" in public:

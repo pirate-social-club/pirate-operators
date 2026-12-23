@@ -791,6 +791,7 @@ export async function launchWeb2LocalInstallation(
         runtime.wizardDirectory,
         inputs.binding,
         inputs.communityEnsMirror,
+        storage?.vault,
       );
     }
     const paired = await startPairedOperator({

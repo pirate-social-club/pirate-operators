@@ -267,6 +267,38 @@ test("a first check that was slow, not lost, still answers those who watch it", 
   assert.deepEqual(await Promise.all(all), Array(5).fill("one"));
 });
 
+test("a visitor during a slow first check is answered when it ends, not by their own later one", async () => {
+  const f = setup();
+  const warming = f.read(); // Takes 9 s.
+  f.pass(1_000);
+  let answered: string | undefined;
+  const visitor = f.read().then((value) => { answered = value; });
+  f.pass(3_000);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 2, "their own check began at second 4");
+  f.pass(5_000);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(answered, undefined);
+  f.runs[0]!.resolve("one");
+  await warming;
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(answered, "one", "at second 9, while their own check still runs");
+  f.runs[1]!.resolve("two");
+  await visitor;
+  assert.equal(await f.read(), "two", "the later check is kept all the same");
+});
+
+test("a visitor's own check that fails while another runs says so, and nothing is left over", async () => {
+  const f = setup();
+  void f.read();
+  const visitor = f.read();
+  f.pass(3_000);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.reject(timeout);
+  await assert.rejects(visitor, timeout);
+});
+
 test("at most eight clips are checked at once; the ninth waits for a place", async () => {
   const f = setup();
   const eight = Array.from({ length: 8 }, (_, i) => f.read(`clip:${i}`)),
@@ -344,4 +376,86 @@ test("an incomplete answer is returned once and never stored", async () => {
   f.pass(20_000);
   await f.store.refresh<string>("feed", partial);
   assert.equal(f.store.peek("feed"), "one");
+});
+
+test("while a saved state is opened a request waits a moment for it, not longer, and takes it also afterwards", async () => {
+  const f = setup();
+  let opened!: () => void;
+  const opening = f.store.opening(() => new Promise<void>((done) => { opened = done; })),
+    early = f.read();
+  await settle();
+  f.pass(699);
+  await settle();
+  assert.equal(f.runs.length, 0, "it still waits");
+  f.pass(1);
+  await settle();
+  await settle();
+  assert.equal(f.runs.length, 1, "now it checks itself");
+  f.store.put("feed", "saved", 1_000_000);
+  assert.equal(await early, "saved", "before its own check has ended");
+  opened();
+  await opening;
+  f.runs[0]!.resolve("proved");
+  await settle();
+  assert.equal(await f.read(), "proved");
+});
+
+test("a request served by the opening it waited for starts the full check behind it", async () => {
+  const f = setup();
+  let opened!: () => void;
+  const opening = f.store.opening(() => new Promise<void>((done) => { opened = done; })),
+    request = f.read();
+  await settle();
+  assert.equal(f.runs.length, 0);
+  f.store.put("feed", "saved", 1_000_000 - 45_000);
+  f.pass(50);
+  await settle();
+  assert.equal(await request, "saved");
+  assert.equal(f.runs.length, 1, "nobody else may come to start it");
+  opened();
+  await opening;
+  f.runs[0]!.resolve("proved");
+  await settle();
+  assert.equal(await f.read(), "proved");
+});
+
+test("an opening that finds nothing holds nobody up", async () => {
+  const f = setup();
+  const failed = f.store.opening(async () => { throw new Error("no saved state"); }),
+    request = f.read();
+  await assert.rejects(failed, /no saved state/);
+  await settle();
+  await settle();
+  assert.equal(f.runs.length, 1);
+  f.runs[0]!.resolve("proved");
+  assert.equal(await request, "proved");
+});
+
+test("an opened answer never replaces a check or a refusal of this process", async () => {
+  const f = setup();
+  await f.hold("proved");
+  f.store.put("feed", "saved", 1_000_000 - 45_000);
+  assert.equal(f.store.peek("feed"), "proved");
+  f.store.refuse("feed", 1_000_000);
+  f.store.put("feed", "saved", 1_000_000 - 45_000);
+  assert.equal(f.store.peek("feed"), undefined);
+  assert.ok(f.store.refused("feed"));
+});
+
+test("a refusal by an older check than the last change here still counts, until a new proof", async () => {
+  const f = setup();
+  await f.hold("proved");
+  f.pass(10);
+  f.store.drop("feed");
+  f.store.refuse("feed", 1_000_005);
+  assert.ok(f.store.refused("feed"));
+  f.pass(1);
+  await f.hold("proved again");
+  assert.ok(!f.store.refused("feed"));
+});
+
+test("remembered refusals are bounded, and the latest stay", () => {
+  const f = setup();
+  for (const key of ["songs", "a", "b", "songs"]) f.store.refuse(key, 1_000_000);
+  assert.deepEqual(["songs", "a", "b"].map((key) => f.store.refused(key)), [true, false, true]);
 });

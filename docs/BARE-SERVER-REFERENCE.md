@@ -1518,11 +1518,12 @@ The guide builds these files with commands. The tables say what each field means
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |
 | `caddy`, `ports` | A local copy of Caddy, and `front`, `inner` and `upstream` |
 | `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
+| `ensName`, `ensKey`, `ensRpcUrl` | The ENS name of the site. Setup makes and signs its page. Not together with `ensMirrorAdmissionFile`. See [ENS name](BARE-SERVER-GUIDE.md#ens-name) |
 | `ensMirrorAdmissionFile` | Path of the host-signed ENS mirror admission, a private file of the service account. Needs `mirrors` in `services.json`, 1 to 16 CIDs with the `rootCid` of the admission |
 
 The commitment covers the exact bytes of the admission. A fault in the redirect or in the admission at a later start switches off only that name. The journal says `hns_redirect_disabled` or `ens_mirror_disabled` with a reason, the host inspection shows the same under `names`, and the site itself still starts. `ingress_port_in_use` in the journal means that another program holds port 80 or 443.
 
-After the first run, only `services`, `recognition`, `caddy` and, until the review, `ensMirrorAdmissionFile` may change. Any other change stops with `choices_changed`.
+After the first run, only `services`, `recognition`, `caddy` and, until the review, `ensName`, `ensKey`, `ensRpcUrl` and `ensMirrorAdmissionFile` may change. Any other change stops with `choices_changed`.
 
 | Setup code | Meaning |
 | --- | --- |
@@ -1536,7 +1537,7 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | `command_failed` | A release command refused. `command` names it and `reason` has its code |
 | `host_setup_recognition_identify_host_mismatch` | The binding is for another provider host |
 | `recognition_credentials_not_private` | The key file must be a regular file with mode `0600`. It was removed, so send it again |
-| `inputs_changed_after_prepare` | The services file changed after the review began |
+| `inputs_changed_after_prepare` | The services file or the ENS name changed after the review began |
 | `host_not_ready` | The units were not accepted. The reasons are listed |
 | `attended_service_stopped`, `attended_stop_failed`, `attended_not_released` | Follow [After an unclean exit](#after-an-unclean-exit) |
 | `attended_output_missing` | The service runs, but its output file is gone. No new code can be written |
