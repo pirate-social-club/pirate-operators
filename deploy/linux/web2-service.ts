@@ -17,8 +17,6 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import {
-  acceptVerifiedArtifacts,
-  handOverVerifiedArtifacts,
   verifyWeb2BootstrapRelease,
   installedExecutionPaths,
   type Web2BootstrapRelease,
@@ -299,20 +297,11 @@ export async function createWeb2BootstrapInstallation(
       finish();
     }
   }
-  // One setup runs several operations within minutes. Each needs the release
-  // checked. What the last one read is handed on: the next one reads the state
-  // of every path again, and all bytes if any of it moved.
-  let lastScope: InstalledArtifactVerificationScope | undefined,
-    lastVerified = "[]";
-  const operationScope = () => {
-    if (lastScope) {
-      const verified = handOverVerifiedArtifacts(lastScope);
-      if (verified !== "[]") lastVerified = verified;
-    }
-    lastScope = createInstalledArtifactVerificationScope();
-    acceptVerifiedArtifacts(lastScope, lastVerified);
-    return lastScope;
-  };
+  // Reads that only observe rest on the release check of the service start. The
+  // page repeats them every few seconds while it waits. Everything that writes,
+  // starts or activates reads all release files itself, as does a service whose
+  // start handed no check over.
+  const observingScope = () => verificationScope ?? createInstalledArtifactVerificationScope();
   const port: LinuxWeb2Installation = {
     handshakeRedirectServed: () => installation?.handshakeRedirectServed?.(),
     stateWriterConflicts: () => exclusive(() => binder.stateWriterConflicts()),
@@ -323,7 +312,7 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = operationScope();
+        const scope = observingScope();
         insist(
           await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
@@ -338,7 +327,7 @@ export async function createWeb2BootstrapInstallation(
       }),
     prepare: (value, reselection) =>
       exclusive(async () => {
-        const scope = operationScope();
+        const scope = createInstalledArtifactVerificationScope();
         const draft = linuxWeb2DraftFrom(value);
         const host = await binder.bind(draft, reselection, scope);
         installation ??= await createWeb2Installation(host, signal, scope);
@@ -349,7 +338,7 @@ export async function createWeb2BootstrapInstallation(
     apply: (selection) =>
       exclusive(async () => {
         insist(installation, "original_web2_runtime_unavailable", 503);
-        const scope = operationScope();
+        const scope = createInstalledArtifactVerificationScope();
         insist(
           await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
@@ -364,7 +353,7 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = operationScope();
+        const scope = createInstalledArtifactVerificationScope();
         insist(
           await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
@@ -382,7 +371,7 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = operationScope();
+        const scope = createInstalledArtifactVerificationScope();
         insist(
           await binder.retained(undefined, undefined, scope),
           "original_web2_runtime_unavailable",
@@ -406,7 +395,7 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = operationScope();
+        const scope = createInstalledArtifactVerificationScope();
         insist(
           await binder.retained(
             undefined,
@@ -433,7 +422,7 @@ export async function createWeb2BootstrapInstallation(
           "original_web2_runtime_unavailable",
           503,
         );
-        const scope = operationScope();
+        const scope = createInstalledArtifactVerificationScope();
         insist(
           await binder.retained(
             undefined,
@@ -458,7 +447,7 @@ export async function createWeb2BootstrapInstallation(
     status: (selection) =>
       exclusive(async () => {
         insist(installation, "original_web2_runtime_unavailable", 503);
-        const scope = operationScope();
+        const scope = observingScope();
         insist(
           await binder.retained(
             undefined,
