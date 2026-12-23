@@ -29,6 +29,7 @@ import {
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { defaultPairedOperatorClock, type PairedOperatorClock } from "./paired-operator-session.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
+import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { replacePrivateFile, servePairedPage } from "./web2-paired-page.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -303,10 +304,15 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
       canonicalDigest(data) === canonicalDigest(request.controllerCommitmentTypedData),
     changed, 409);
 
+  // Only a new name brings an admission. The policy signs the digest of its bytes.
+  const page = prepared.candidate.ensMirrorAdmission && await readSignedWeb2EnsMirrorAdmission({
+    admissionFile: prepared.candidate.ensMirrorAdmission.file, optional: false, expectedSha256: next.ensMirrorAdmissionSha256,
+    trust: boot.trust, installationId: prior.installationId, canonicalOrigin: prior.origin });
   const plan = (from: Web2BootstrapRelease) => releaseFile(from, "migration-plan.json", MAX, "web2_upgrade_approval_database_plan_mismatch");
   const { details, ...description } = describeUpgrade({
     prior, next, priorRelease, nextRelease: release,
     priorMigrationPlan: await plan(priorRelease), nextMigrationPlan: await plan(release),
+    ensName: page?.ensConfig.ens,
   });
   const view: Omit<Web2UpgradeApprovalView, "state"> = {
     schema: "pirate.web2-upgrade-approval-view/1",

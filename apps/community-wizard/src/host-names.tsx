@@ -1,4 +1,4 @@
-// The names page of host setup. The owner enters a Handshake name, an ENS name,
+// The names page of host setup and of an upgrade. The owner enters a Handshake name, an ENS name,
 // both or none, before the server prepares anything to sign.
 import { createSignal, For, onSettled, Show } from "solid-js";
 import type { HostNamesView } from "../../../packages/community-setup/host-names.ts";
@@ -24,6 +24,7 @@ const MESSAGES: Record<string, HostNamesFailure> = {
   host_names_ens_invalid: { kind: "ens", text: "Enter a name like example.eth." },
   host_names_ens_unread: { kind: "ens", text: "Couldn’t read this name. Try again." },
   host_names_ens_key_in_use: { kind: "ens", text: "This name already uses an IPNS key. Ask the administrator of this server to keep it." },
+  host_names_ens_content_in_use: { kind: "ens", text: "This name already shows other content. Clear its Content record in the ENS app, or use another name." },
   host_names_changed: { text: "The names changed in another tab. Reload this page." },
 };
 
@@ -63,7 +64,7 @@ export function ChooseNamesPage(props: {
   const wrong = (kind: "hns" | "ens") => (props.failure?.kind === kind ? props.failure.text : undefined);
   return (
     <SetupShell>
-      <SetupHeading line="Optional. After setup, a name can only be added with a new release." title="Add names" />
+      <SetupHeading line={props.view.upgrade ? "Optional. The upgrade adds them." : "Optional. After setup, a name can only be added with a new release."} title="Add names" />
       <Show when={props.view.offer.includes("hns")}>
         <div class="flex flex-col gap-2">
           <SetupField
@@ -133,7 +134,7 @@ export function SavedNamesPage(props: {
               )}
             </For>
             <Show when={props.view.portsClosed}>
-              <SetupAlert>Ask the administrator of this server to open the low ports. Setup stops until then.</SetupAlert>
+              <SetupAlert>Ask the administrator of this server to open the low ports. {props.view.upgrade ? "The upgrade" : "Setup"} stops until then.</SetupAlert>
             </Show>
           </section>
         )}
@@ -143,7 +144,7 @@ export function SavedNamesPage(props: {
           <section aria-label="ENS name" class="flex flex-col gap-3">
             <Type as="h2" class="text-lg leading-6 [overflow-wrap:anywhere]" variant="h2">{name()}</Type>
             <p class="text-base leading-6">
-              Once your community is online, publish this name from Status. You then get the Content value to set in the ENS app.
+              {props.view.upgrade ? "After the upgrade" : "Once your community is online"}, publish this name from Status. You then get the Content value to set in the ENS app.
             </p>
           </section>
         )}

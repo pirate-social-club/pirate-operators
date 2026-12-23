@@ -77,7 +77,6 @@ async function mount(list: readonly RewardTask[], accounts?: readonly AccountTas
   const answering = waiting<PaymentAnswer>();
   const onPay = vi.fn((item: RewardTask) => pay.call(item.id));
   const onCheck = vi.fn((item: RewardTask) => check.call(item.id));
-  const onResend = vi.fn((item: RewardTask) => check.call(item.id));
   const onCancel = vi.fn((item: RewardTask) => cancelling.call(item.id));
   const [tasks, setTasks] = createSignal(list);
   let leave = () => {};
@@ -88,7 +87,7 @@ async function mount(list: readonly RewardTask[], accounts?: readonly AccountTas
       },
       songs: [],
       rewards: { drawing: "Closes 18:00", past: [] },
-      payments: { accounts: ACCOUNTS, onPay, onCheck, onResend, onCancel },
+      payments: { accounts: ACCOUNTS, onPay, onCheck, onCancel },
       money: accounts && { tasks: accounts, onAnswer: (id) => answering.call(id) },
     });
     leave = pages.leave;
@@ -109,7 +108,6 @@ async function mount(list: readonly RewardTask[], accounts?: readonly AccountTas
     answering,
     onPay,
     onCheck,
-    onResend,
     onCancel,
     async refresh(next: readonly RewardTask[]) {
       setTasks(next);
@@ -201,18 +199,19 @@ test("Approve pressed during a cancel does nothing", async () => {
   expect(wallet.pay.most()).toBe(1);
 });
 
-test("while it checks, Check again, Send again and Cancel all wait, even reopened", async () => {
+test("looking for a payment holds nothing back, and a late look does not undo a cancel", async () => {
   const wallet = await mount([winners({ checking: true })]);
   await press(/Pay winners.*Checking payment/);
-  await press("Check again");
-  expect(disabled("Checking", "Send again", "Cancel payment")).toEqual([true, true, true]);
-  await close();
-  await press(/Pay winners.*Checking payment/);
-  expect(disabled("Checking", "Send again", "Cancel payment")).toEqual([true, true, true]);
-  await wallet.check.answer("uncertain");
-  expect(text()).toContain("Still checking.");
-  expect(disabled("Check again", "Send again", "Cancel payment")).toEqual([false, false, false]);
   expect(wallet.onCheck).toHaveBeenCalledTimes(1);
+  await press("Cancel payment");
+  expect(disabled("Cancel payment")).toEqual([true]);
+  await wallet.check.answer("done");
+  expect(text()).toContain("Checking this payment");
+  await wallet.cancelling.answer();
+  expect(button(/Checking payment|Finish a payment/)).toBeNull();
+  await press(/Pay winners/);
+  expect(button("Review $60")).not.toBeNull();
+  expect(wallet.check.most()).toBe(1);
   expect(wallet.onPay).not.toHaveBeenCalled();
 });
 
@@ -246,13 +245,11 @@ test("the holds refuse a second call before any screen has updated", async () =>
   const first = holds.send(item, pay);
   // No flush between these: the hold has to be there already.
   const again = holds.send(item, pay);
-  const looked = holds.check(item, pay);
-  const resent = holds.resend(item, pay);
   const withdrawn = holds.cancel(item, async () => {
     throw new Error("must not be called");
   });
   expect(work.call).toHaveBeenCalledTimes(1);
-  expect(await Promise.all([again, looked, resent, withdrawn])).toEqual([false, false, false, false]);
+  expect(await Promise.all([again, withdrawn])).toEqual([false, false]);
   await work.answer("uncertain");
   await first;
   expect(work.most()).toBe(1);

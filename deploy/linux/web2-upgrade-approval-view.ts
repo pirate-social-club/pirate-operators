@@ -276,6 +276,8 @@ export function describeUpgrade(input: {
   /** Exact bytes of migration-plan.json from each release. */
   priorMigrationPlan: Uint8Array;
   nextMigrationPlan: Uint8Array;
+  /** The ENS name in the admission whose digest the new policy names. */
+  ensName?: string;
 }): UpgradeDescription {
   const { prior, next, priorRelease, nextRelease } = input;
   if (next.generation !== prior.generation + 1) refuse("generation_invalid");
@@ -323,6 +325,15 @@ export function describeUpgrade(input: {
       // Only this exact addition. The owner connects a bot later, in the Wizard.
       add("Telegram", "Turns on the Telegram bot");
       details.push({ label: "Telegram data folder", text: words(next.target.stateRoot + "/data/telegram", "telegram.stateRoot") });
+    } else if (key === "ingress" && !prior.ingress.hnsRedirect && next.ingress.hnsRedirect &&
+      changedKeys(prior.ingress, next.ingress).every((field) => field === "hnsRedirect")) {
+      const { hnsHostname, tlsCertSha256 } = next.ingress.hnsRedirect;
+      add("Handshake name", `Adds ${words(hnsHostname, "ingress.hnsRedirect")}. It sends visitors to ${new URL(prior.origin).host}.`);
+      details.push({ label: "Handshake certificate", text: words(tlsCertSha256, "ingress.hnsRedirect") });
+    } else if (key === "ensMirrorAdmissionSha256" && prior.ensMirrorAdmissionSha256 === undefined && input.ensName !== undefined) {
+      // The policy names only the digest, so the caller reads the name from that file.
+      add("ENS name", `Adds ${words(input.ensName, key)}. Publish it from Status after the upgrade.`);
+      details.push({ label: "ENS page record", text: words(next.ensMirrorAdmissionSha256, key) });
     } else unexplained(key);
   }
 

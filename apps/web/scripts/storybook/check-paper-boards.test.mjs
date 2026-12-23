@@ -72,6 +72,8 @@ test("a missing feature is named, and never on a board that matches", () => {
   fails(board({ ...lacks, missing: "comments" }), /not a list of features/);
   fails(board({ ...lacks, missing: [" "] }), /not a list of features/);
   fails(board({ missing: ["comments"] }), /does not match/);
+  assert.deepEqual(checkBoards([board({ later: ["comments"] })], known), []);
+  fails(board({ later: [] }), /later is not a list of features/);
 });
 
 test("a story file that cannot be read fails", (t) => {

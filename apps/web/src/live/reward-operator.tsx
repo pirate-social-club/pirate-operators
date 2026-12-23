@@ -1,4 +1,5 @@
 import {
+  createEffect,
   createMemo,
   createSignal,
   For,
@@ -20,6 +21,8 @@ import {
 } from "./reward-payment-panel.tsx";
 import { RewardOfferPanel } from "./reward-offer-panel.tsx";
 import { RewardGroupPanel } from "./reward-group-panel.tsx";
+import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
+import { isOldPaymentId } from "../../../../packages/rewards/pay-once.ts";
 import type { RewardPayment } from "../../../../packages/rewards/contracts.ts";
 
 const field =
@@ -86,6 +89,23 @@ export function LiveRewardOperator(props: {
       clearTimeout(deadline);
     }
   }
+  // A payment went to the wallet and the service's reply was lost. The list is
+  // read again until it comes, and the payment is then looked for.
+  const [outdated, setOutdated] = createSignal(false);
+  createEffect(outdated, (active) => {
+    if (!active) return;
+    const reading = checkUntilAnswered({
+      async ask() {
+        if (busy()) return false;
+        await refresh();
+        setOutdated(false);
+        return true;
+      },
+      patienceMs: 15 * 60_000,
+      onQuiet() {},
+    });
+    return () => reading.stop();
+  });
   async function run(action: () => Promise<void>) {
     if (busy()) return;
     const initialLoad = !view();
@@ -95,6 +115,7 @@ export function LiveRewardOperator(props: {
       await action();
       await refresh();
       if (initialLoad) setNotice("");
+      setOutdated(false);
     } catch (error) {
       setNotice(
         error instanceof Error
@@ -113,6 +134,44 @@ export function LiveRewardOperator(props: {
   }
   onSettled(() => {
     void Promise.resolve().then(() => run(async () => {}));
+  });
+  // A payment once opened in a wallet may be out. The service looks for it on
+  // the chain and records what it finds; it never sends. The service has at most
+  // one open payment, and cannot look for one from before the wallet changed.
+  const [unconfirmed, setUnconfirmed] = createSignal(false);
+  let looking: Checking | undefined;
+  const unclear = createMemo(
+    () =>
+      view()?.payments.find(
+        (payment) =>
+          payment.everDispatched &&
+          !isOldPaymentId(payment.guardNonce) &&
+          !["confirmed", "cancelled"].includes(payment.state),
+      )?.paymentId,
+  );
+  createEffect(unclear, (id) => {
+    if (!id) return;
+    const checking = checkUntilAnswered({
+      async ask() {
+        // The wallet may be asking about it now.
+        if (busy()) return false;
+        const { state } = await data.operation<RewardPayment>(
+          `/payments/${id}/reconcile`,
+          {},
+        );
+        if (state !== "confirmed" && state !== "cancelled") return false;
+        await refresh();
+        return true;
+      },
+      // A payment normally clears in 2 to 10 minutes.
+      patienceMs: 15 * 60_000,
+      onQuiet: setUnconfirmed,
+    });
+    looking = checking;
+    return () => {
+      checking.stop();
+      setUnconfirmed(false);
+    };
   });
   const ready = createMemo(() => {
     const rows = new Map<
@@ -322,6 +381,9 @@ export function LiveRewardOperator(props: {
               onSelect={setSelected}
               payments={current().payments}
               busy={busy()}
+              unconfirmed={unconfirmed()}
+              onCheckAgain={() => looking?.again()}
+              onReplyLost={() => setOutdated(true)}
               data={data}
               run={run}
               sign={props.sign}
