@@ -90,6 +90,9 @@ export interface PublicationDriver {
   /** Later steps of the same job whose inputs are already sealed, so they may
    * run beside `step` under its lease. Each keeps its own durable operation. */
   companions?(step: PublicationStep): readonly PublicationStep[];
+  /** Later steps already sent once, whose answer may be asked for beside
+   * `step`. They are only looked at: never prepared, and never sent again. */
+  looks?(step: PublicationStep): readonly PublicationStep[];
 }
 export interface PublicationClock {
   now(): number;
@@ -272,6 +275,19 @@ async function accept(
   return settled(result);
 }
 
+function confirmedResult(operation: ExternalOperation) {
+  insist(
+    operation.result_json && operation.provider_id,
+    "missing_operation_receipt",
+    503,
+  );
+  return {
+    kind: "confirmed" as const,
+    providerId: operation.provider_id,
+    value: object(JSON.parse(operation.result_json)),
+  };
+}
+
 interface StepRun {
   db: D1Database;
   /** The leased job. Every durable write below is bound to its lease. */
@@ -307,16 +323,7 @@ async function performStep(
     return settled(result);
   }
   if (operation.status === "confirmed") {
-    insist(
-      operation.result_json && operation.provider_id,
-      "missing_operation_receipt",
-      503,
-    );
-    const result = {
-      kind: "confirmed" as const,
-      providerId: operation.provider_id,
-      value: object(JSON.parse(operation.result_json)),
-    };
+    const result = confirmedResult(operation);
     await driver.validate(operation, result, job);
     return { kind: "confirmed", value: result.value };
   }
@@ -417,6 +424,23 @@ async function performStep(
   return end;
 }
 
+/** Takes the answer of a later step that was sent before. Any other outcome is
+ * left as it is for that step's own run. */
+async function lookAgain({ db, job, step, driver, clock }: StepRun) {
+  const operation = await db
+    .withSession("first-primary")
+    .prepare("SELECT * FROM external_operations WHERE job_id=? AND step=?")
+    .bind(job.job_id, step)
+    .first<ExternalOperation>();
+  if (operation?.status === "confirmed") {
+    await driver.validate(operation, confirmedResult(operation), job);
+  } else if (operation?.status === "running" || operation?.status === "uncertain") {
+    const answer = await driver.reconcile(operation, job);
+    if (answer.kind === "confirmed")
+      await accept(db, job, operation, driver, answer, clock);
+  }
+}
+
 /** One bounded step. Queue deliveries are wakeups, never new operation identities. */
 export function publicationStep(
   db: D1Database,
@@ -432,17 +456,24 @@ export function publicationStep(
       const { phase } = job;
       insist(isPublicationStep(phase), "invalid_job_phase", 503);
       // A companion only ever fills its own operation. It is started at most
-      // once, is never resumed here, and cannot move the job: whatever becomes
+      // once, is never sent again here, and cannot move the job: whatever becomes
       // of it, its own phase reads that operation and decides.
       const companions: Promise<unknown>[] = [];
       const startCompanions = () => {
-        for (const step of driver.companions?.(phase) ?? [])
+        const starts = driver.companions?.(phase) ?? [],
+          looks = driver.looks?.(phase) ?? [];
+        for (const step of new Set([...starts, ...looks])) {
+          const run: StepRun = { db, job, step, driver, clock, hooks: {} };
           companions.push(
-            performStep(
-              { db, job, step, driver, clock, hooks: {} },
-              (operation) => operation.status === "planned" || operation.status === "prepared",
-            ).catch(() => undefined),
+            (async () => {
+              const started = starts.includes(step) && await performStep(
+                run,
+                (operation) => operation.status === "planned" || operation.status === "prepared",
+              );
+              if (!started && looks.includes(step)) await lookAgain(run);
+            })().catch(() => undefined),
           );
+        }
         return true;
       };
       let end: StepEnd | null;
