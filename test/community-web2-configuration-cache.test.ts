@@ -85,8 +85,16 @@ test("authenticated Web2 configuration caches its original event provenance and 
       2,
     );
     await app.native
-      .prepare("UPDATE public_configurations SET revision=1,transaction_hash=?")
+      .prepare("UPDATE public_configurations SET revision=1,manifest_sha256=?")
       .bind(h("9"))
+      .run();
+    await assert.rejects(
+      readAndCacheWeb2Configuration(slow),
+      /web2_configuration_cache_changed/,
+    );
+    await app.native
+      .prepare("UPDATE public_configurations SET manifest_sha256=?,transaction_hash=?")
+      .bind(row!.manifest_sha256 as string, h("9"))
       .run();
     await assert.rejects(
       readAndCacheWeb2Configuration(input),
