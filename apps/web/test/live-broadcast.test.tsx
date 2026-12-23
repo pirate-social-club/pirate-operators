@@ -211,7 +211,8 @@ function stubPhoneViewport() {
   }));
 }
 
-async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, initialSetup?: LiveSetupView) {
+async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, initialSetup?: LiveSetupView,
+  beforeStart?: (host: HTMLElement) => Promise<void>) {
   stubPhoneViewport();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const frontVideo = new FakeTrack("video", "front");
@@ -257,6 +258,7 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
   title.value = "Mobile live";
   title.dispatchEvent(new Event("input", { bubbles: true }));
   await advance();
+  await beforeStart?.(host);
   const goLiveButton = [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Go live")!;
   goLiveButton.click();
   await advance();
@@ -310,14 +312,17 @@ test("a recorder load failure is retryable and the check follows the selected ca
   const checkCapture = vi.fn<NonNullable<LiveBroadcastPorts["checkCapture"]>>()
     .mockRejectedValueOnce(new TypeError("fetch")).mockResolvedValue(undefined);
   const goLive = vi.fn(async () => ({ setup: sampleSetup, broadcast: sampleBroadcast }));
-  const ui = await mountMobileLive({ checkCapture, goLive });
-  expect(goLive).not.toHaveBeenCalled();
-  expect(ui.host.textContent).toContain("load the recorder");
   const rear = new FakeTrack("video", "rear");
-  ui.openPreview.mockResolvedValueOnce(fakeStream([rear]));
-  ui.flipButton().click();
-  await advance();
-  ui.goLiveButton.click();
+  const openPreview = vi.fn<LiveBroadcastPorts["openPreview"]>()
+    .mockResolvedValueOnce(fakeStream([new FakeTrack("video", "front"), new FakeTrack("audio", "mic")]))
+    .mockResolvedValue(fakeStream([rear]));
+  const ui = await mountMobileLive({ checkCapture, goLive, openPreview }, undefined, async (host) => {
+    host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!.click();
+    await advance();
+  });
+  expect(goLive).not.toHaveBeenCalled();
+  expect(ui.host.textContent).toContain("Couldn’t go live");
+  [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Try again")!.click();
   await advance();
   expect(checkCapture.mock.calls[1]![0]!.getVideoTracks()[0]).toBe(rear);
   expect(goLive).toHaveBeenCalledTimes(1);
