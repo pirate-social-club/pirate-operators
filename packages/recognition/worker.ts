@@ -17,6 +17,7 @@ import {
   type VerifiedPublication,
 } from "./model.ts";
 import { isOfCommunity, markCommunity, ofCommunity, uploadOutcome, type FileFault } from "./provider-answers.ts";
+import { OPERATOR_RELEASED } from "./operator-recovery.ts";
 import { CHECK_REPEATED, RecognitionStore, SERVICE_FAILING, UPLOAD_REPEATED } from "./store.ts";
 import {
   endedRecording,
@@ -309,7 +310,7 @@ export async function advanceEnrollment(
         if (ended && found.outcome === "none") {
           // Not listed an hour after an unclear or unanswered upload: a file may
           // still turn up. After several files were removed, there is none.
-          if (found.unproven || ended.reason === "catalog_unclear" || (ended.reason === "catalog_unanswered" && await store.lastUpload(r))) return await leave();
+          if (found.unproven || ended.reason === "catalog_unclear" || (["catalog_unanswered", OPERATOR_RELEASED].includes(ended.reason) && await store.lastUpload(r))) return await leave();
           r = await store.transition(r, "deleted", { reason: "catalog_files_removed" });
           return "deleted";
         }

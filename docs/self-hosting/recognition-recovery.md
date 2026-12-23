@@ -132,6 +132,12 @@ unknown is settled first. An older service refuses the request, and the song
 then stays there as before. The site logs each refusal as
 `community_ended_song_cancel`.
 
+A community that goes away after its song's first lookup was answered, or whose
+permission is over then, keeps the gate for an hour. After that the next songs
+go on. Nothing was stored for that song, so it stays, and is looked up again when
+its community is back. It ends after a week. A song whose recording is ready
+gives up the gate at once in that case.
+
 Any other readable answer to the first lookup, and any other HTTP status, keeps
 the gate for an operator.
 
@@ -172,14 +178,14 @@ An alert is not permission to act. Inspect first. An inspection reads only.
 | Inspection result | Meaning | Action |
 | --- | --- | --- |
 | `clear` | No song holds the gate. | None. Look elsewhere. |
-| `automatic` | The service can still finish or repeat this step. | Wait, then inspect again. |
+| `automatic` | The service can still finish or repeat this step. | Wait, then inspect again. If it lasts, the song can be released, below. |
 | `resolvable`, `identification_inconclusive` | The provider answered but could not identify the song, or refused the lookup, for example with status 400. | Check the account first. May be resolved. |
 | `resolvable`, `identification_unavailable` | The repeats are used up, or an hour passed since the last one. The service normally ends or continues such a song by itself. | May be resolved. |
 | `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. The service normally ends such a song by itself. | May be resolved. |
 | `resolvable`, `identification_superseded` | The catalog changed after the saved match or no match, and the repeats are used up or an hour passed. The song has no recording, so nothing was stored for it. | May be resolved. |
 | `resolvable`, `upload_rejected` | The provider refused the upload with status 400, 411, 413, 415 or 422, and no upload in the journal can have been stored. | May be resolved. |
 | `blocked`, `catalog_effect_uncertain` | An upload or its verification has no usable answer. | Do not resolve. Run a readback, below. |
-| `blocked`, any other reason | The evidence is ambiguous, incomplete or altered. | Do not resolve. Escalate. |
+| `blocked`, any other reason | The evidence is ambiguous, incomplete or altered. | Escalate, or release the song, below. |
 
 ## Inspect and resolve
 
@@ -241,6 +247,22 @@ reviewed evidence hash in `shared_recognition_gate_events`. Rows there cannot be
 changed or deleted. If that table is missing, the command refuses to run. If the
 provider's reply arrives after the song was refused, the service notes its hash
 once and changes nothing else.
+
+## Release a song that the service keeps
+
+An `automatic` or `blocked` inspection also gives a `releaseSha256` once the song
+was looked up more than ten minutes ago. Pass it as `--evidence` to
+`recognition-resolve` to end that song and open the gate. It stays the same
+while the service goes on trying, so there is time to review it. Use it when one
+song holds up all others and waiting does not help, for example when the
+provider answers with a server error for this one file only. During an outage of
+the provider it helps nobody: the next song would wait as well.
+
+Nothing becomes public by it. The author is told and can post the song again. The
+history records `operator_released`. If the song has a recording, the service
+then removes its file, or notes it with `file_left`. If the command answers
+`recognition_recovery_evidence_changed`, a worker has the recording just then:
+try again after two minutes.
 
 ## Read back and adopt an uncertain upload
 
@@ -306,18 +328,16 @@ pending, and nothing is published in either case.
 | `recognition_recovery_catalog_token_required` | The credential session has no catalog token. Start one for this operation. |
 | `recognition_recovery_audit_unavailable` | The recognition database has no history table. Apply the package's recognition migrations first. |
 | `recognition_recovery_evidence_changed` | Something moved since the inspection. Inspect and review again. |
-| `recognition_recovery_not_resolvable` | The state is `automatic` or `blocked`. Follow the table above. |
+| `recognition_recovery_not_resolvable` | The state is `automatic` or `blocked`. Follow the table above. Only its `releaseSha256` ends such a song. |
 | `recognition_recovery_installation_changed` | The database does not match the reviewed package. Stop and check the config. |
 | Any `install_` code | The live service, credentials or config differ from the reviewed installation. Stop, as for any managed command. |
 
 ## What still needs escalation
 
-These stay held, and every community waits, until a reviewed repair:
+These hold the gate, and every community waits, until an operator releases the
+song or a reviewed repair:
 
 - A match against a recording the service does not know, or no match for audio
   that another creator has public, or had public before.
 - Altered or incomplete saved evidence of a lookup. Unclear evidence about the
   upload of a failed recording does not hold the song: it ends after an hour.
-- A song whose community's authority or connection does not return after its
-  first lookup was answered and before it has a recording. It reports
-  `automatic`, because the service can finish it as soon as that returns.

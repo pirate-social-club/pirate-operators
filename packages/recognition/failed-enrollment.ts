@@ -6,7 +6,7 @@
 // transaction. The provider's file is removed afterwards, by the worker.
 import { canonical, hashJson, hashText, object } from "../community/common.ts";
 import { gateEvent, hasGateHistory, logGateAlert, type RecognitionGateAlertSink } from "./gate-watch.ts";
-import { ENDED_EVENT, endedDisposition, observe, originalCall, rejectedUpload, type EndedEnrollment, type Observation } from "./operator-recovery.ts";
+import { ENDED_EVENT, endedDisposition, observe, OPERATOR_RELEASED, originalCall, rejectedUpload, type EndedEnrollment, type Observation } from "./operator-recovery.ts";
 
 /** A failure that proves nothing about the stored file leaves an operator this
  * long to adopt one before the song ends. */
@@ -27,7 +27,7 @@ function failure(o: Observation, now: number): EndedEnrollment | null {
   if (reason === "catalog_verification_rejected") return { ...about, reason: "verification_rejected" };
   // The provider's own word about its file, on a look or in its upload answer.
   if (reason === "catalog_processing_failed" || (reason === undefined && file !== undefined)) return { ...about, reason: "processing_failed" };
-  if (reason === "catalog_unanswered") return { ...about, reason };
+  if (reason === "catalog_unanswered" || reason === OPERATOR_RELEASED) return { ...about, reason };
   if (now - last.created_at < UNCLEAR_FAILURE_ENDS_AFTER_MS) return null;
   return { ...about, reason: reason === "ambiguous_catalog_record" ? "catalog_ambiguous" : "catalog_unclear" };
 }
@@ -55,7 +55,7 @@ export async function endFailedEnrollment(db: D1Database, namespace: string, id:
       AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations o WHERE o.recording_id=? AND o.reservation_id<>? AND o.state NOT IN ('held','cancelled'))`)
       .bind(disposition, id, namespace, s.intent_json, r.recording_id, namespace, id, id, call.operation_id, call.request_sha256, call.receipt_json,
         r.recording_id, r.attempt, now, r.recording_id, ended.failedEventId, r.recording_id, r.recording_id, id),
-    gateEvent(db, { namespace, holder: id, kind: "resolved", reason: ended.reason, actorRole: "service", evidenceSha256: disposition, at: now }, done, [id, disposition]),
+    gateEvent(db, { namespace, holder: id, kind: "resolved", reason: ended.reason, actorRole: ended.reason === OPERATOR_RELEASED ? "operator" : "service", evidenceSha256: disposition, at: now }, done, [id, disposition]),
     event(ENDED_EVENT, ended),
     // A refused upload stored nothing, so there is no file to remove.
     ...(ended.reason === "upload_rejected" ? [
@@ -67,6 +67,25 @@ export async function endFailedEnrollment(db: D1Database, namespace: string, id:
       .bind(namespace, id, id, disposition),
   ]);
   return results[0]!.meta.changes === 1 ? { reason: ended.reason, ageMs: Math.max(0, now - o.events[0]!.created_at) } : null;
+}
+
+/** Ends the song at the gate for an operator, whatever its recording waits for.
+ * The recording fails first, and then the song ends as any failed one does: its
+ * file is removed, or noted if it may be left. A stop in between is finished by
+ * the service. Nothing changes while a worker has the recording. */
+export async function releaseEnrollment(db: D1Database, namespace: string, o: Observation, now: number): Promise<boolean> {
+  const s = o.reservation!, r = o.recording!;
+  const held = `recording_id=? AND namespace=? AND state=? AND attempt=? AND lease_until<=?
+      AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
+      AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND recording_id=? AND state='enrollment_pending' AND posting_json IS NULL AND publication_json IS NULL)
+      AND NOT EXISTS(SELECT 1 FROM shared_recognition_publications WHERE recording_id=?)`,
+    binds = [r.recording_id, namespace, r.state, r.attempt, now, namespace, s.reservation_id, s.reservation_id, r.recording_id, r.recording_id];
+  const results = await db.batch([
+    db.prepare(`INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at)
+      SELECT recording_id,'failed',?,? FROM shared_recognition_recordings WHERE ${held}`).bind(canonical({ reason: OPERATOR_RELEASED }), now, ...binds),
+    db.prepare(`UPDATE shared_recognition_recordings SET state='failed',claim_token=NULL,lease_until=0 WHERE ${held}`).bind(...binds),
+  ]);
+  return results[0]!.meta.changes === 1 && await endFailedEnrollment(db, namespace, s.reservation_id, now) !== null;
 }
 
 export interface EndedRecording { reservationId: string; reason: EndedEnrollment["reason"]; at: number }

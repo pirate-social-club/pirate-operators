@@ -8,6 +8,7 @@
 //  7. nothing records which role refused the song, when, why and on what evidence
 //  8. a late reply is reported as a failure and retried after the song was refused
 //  9. the same late reply fails on an installation still without the history table
+// 10. a song that the service keeps at the gate can be ended by nobody
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hashText } from "../packages/community/common.ts";
@@ -245,6 +246,48 @@ for (const [name, status, answer, alter, reason] of [
     const seen = await inspect(s);
     assert.deepEqual([seen.status, seen.reason], ["blocked", reason]);
     await unchangedAfter(s, () => resolve(s, seen), "recognition_recovery_not_resolvable");
+  } finally { await s.f.dispose(); }
+});
+
+const elsewhere = `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`;
+for (const [name, upload, answer, alter] of [
+  ["whose upload always gets a server error", true, null, null],
+  ["with a match nobody can read", false, { status: { code: 0 }, metadata: { music: [{}] } }, null],
+  ["whose saved answer was altered", false, { status: { code: 1001 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')"],
+  ["whose saved lookup belongs to another request", false, { status: { code: 1001 } }, elsewhere],
+] as const) test(`an operator can release a song ${name}, and nothing of it becomes public`, { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true, windowSeconds: 86_400 });
+  try {
+    if (upload) for (let n = 0; n < 50; n++) s.upload.push(html(502));
+    else s.identify.push(() => { if (alter) s.f.communities.delete(community); return Response.json(answer); });
+    const song = await s.song(), community = song.intent.communityId, ports = s.f.communities.get(community)!, op = await operator(s);
+    await s.f.runShared(song.id).catch(() => {});
+    if (alter) await s.f.db.prepare(alter).run();
+    s.f.communities.set(community, ports);
+    const look = async () => { await s.f.recoverShared(); for (let n = 0; n < 6 && s.f.wakes.length; n++) await s.f.deliverShared(); };
+    if (upload) await look();
+    assert.equal((await op.inspect()).releaseSha256, undefined, "not in its first ten minutes");
+    s.clock.offset += minutes(11);
+    const seen = await op.inspect(), reviewed = { reservation: song.id, evidence: String(seen.releaseSha256) };
+    assert.notEqual(seen.status, "resolvable");
+    await unchangedAfter(s, () => op.run("recognition-resolve", { ...reviewed, evidence: String(seen.evidenceSha256) }), "recognition_recovery_not_resolvable");
+    // The service goes on in the meantime, and the reviewed value still holds.
+    if (upload) for (let n = 0; n < 3; n++) { s.clock.offset += minutes(11); await look(); }
+    assert.equal(await s.gate(), song.id);
+    const sent = { ...s.sent };
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, false);
+    assert.equal((await op.run("recognition-resolve", reviewed)).alreadyResolved, true);
+    assert.deepEqual(s.sent, sent, "it sends nothing to the provider");
+    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["held", null]);
+    assert.deepEqual((await s.read("gate_events")).filter(e => e.kind === "resolved").map(e => [e.actor_role, e.reason]), [["operator", "operator_released"]]);
+    assert.equal((await s.status(song)).state, "recognition_original_unresolved");
+    s.upload.length = 0;
+    const other = await s.song(1, "distinct");
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    assert.equal((await drive(s.f, song.jobId, 0, 5)).phase, "failed");
+    assert.equal((await s.read("publications")).length, 1, "only the other song is public");
+    assert.equal(s.alerts.some(a => a.status === "file_left"), upload, "a file that may be there is noted");
+    assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published", "its author can post it again");
   } finally { await s.f.dispose(); }
 });
 

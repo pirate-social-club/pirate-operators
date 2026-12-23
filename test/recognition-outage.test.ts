@@ -17,6 +17,8 @@
 // 15. a song that an earlier version left at the gate stays there after the update
 // 16. a song whose queue message was dropped is not woken when its lookup is due
 // 17. a late answer revives an ended song, or its creator cannot start again
+// 18. a community that goes away after its song's lookup was answered, or after
+//     its recording is ready, keeps the gate for ever, or its song is lost
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
@@ -188,6 +190,35 @@ test("only one lookup is at the provider at a time", { timeout: 120_000 }, async
     reply(html(503));
     await workers;
     assert.equal(await s.gate(), null);
+  } finally { await s.f.dispose(); }
+});
+
+for (const ready of [false, true]) test(`a community that goes away ${ready ? "once its recording is ready" : "after the answer to its lookup"} stops nobody, and its song goes on when it is back`, { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true, windowSeconds: DAYS });
+  try {
+    const song = await s.song(), other = await s.song(1, "distinct"), community = song.intent.communityId, ports = s.f.communities.get(community)!;
+    const leave = () => { s.f.communities.delete(community); };
+    if (!ready) s.identify.push(() => { leave(); return Response.json({ status: { code: 1001 } }); });
+    await s.f.runShared(song.id).catch(() => {});
+    if (ready) {
+      const id = String((await s.read("recordings"))[0]!.recording_id);
+      for (let n = 0; n < 4 && (await s.read("recordings"))[0]!.state !== "ready"; n++) await s.f.runRecording(id);
+      assert.deepEqual([(await s.read("recordings"))[0]!.state, await s.gate()], ["ready", song.id]);
+      leave();
+    } else {
+      assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["identification_unknown", song.id]);
+      s.clock.offset += minutes(59);
+      await s.f.runShared(song.id).catch(() => {});
+      assert.equal(await s.gate(), song.id, "it may come back within the hour");
+      s.clock.offset += minutes(1);
+    }
+    await s.f.runShared(song.id).catch(() => {});
+    assert.equal(await s.gate(), null);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    assert.notEqual((await s.reservation(song.id)).state, "held", "the song itself has not ended");
+    s.f.communities.set(community, ports);
+    assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
+    assert.equal(s.sent.uploads, 2, "one for each song");
   } finally { await s.f.dispose(); }
 });
 

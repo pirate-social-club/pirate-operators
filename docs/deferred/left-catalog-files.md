@@ -19,4 +19,5 @@ are not treated specially. No community has any: the first real one is a fresh
 installation.
 
 An upload that fails with a server error for one file only looks like a failure
-of the service, so it waits and raises the alert, and nobody else goes on.
+of the service, so it waits and raises the alert, and nobody else goes on until
+an operator releases it.
