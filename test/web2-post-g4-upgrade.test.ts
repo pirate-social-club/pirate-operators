@@ -1322,71 +1322,14 @@ test("upgraded generation-2 host with both activations passes normal installed r
   });
 
   await t.test("installed renewal follows the second upgrade to gen-3 and restore to gen-2", async (t) => {
-    const root = gen2ReleaseRoot + "-gen3";
-    await mkdir(root, { mode: 0o700 });
-    t.after(async () => {
-      await restoreWritable(root);
-      await rm(root, { recursive: true, force: true });
-    });
-    const imageId = "sha256:" + hash("image:gen3");
-    const releaseSha256 = hash("release-tree:gen3");
-    const tree = await createImmutableReleaseTree(
-      root, "3".repeat(40), "4".repeat(40), imageId,
-      {
-        schema: "pirate.linux-migration-plan/1", qualificationOnly: true, releaseSha256,
-        migrations: [], web2Schema: { schema: "pirate.linux-web2-schema/1", overlays: [] },
-      },
-      "gen3", disposableTrust, disposableKey,
-    );
-    const bootstrap = f.host.sign(tree.body);
-    const body = structuredClone(gen2PolicyBody);
-    body.generation = 3;
-    body.bootstrapArtifactDigest = tree.body.artifactDigest;
-    body.bootstrapSourceDigest = tree.body.sourceDigest;
-    body.graph.releaseRoot = root;
-    body.graph.schemaPath = join(root, "workerd.capnp");
-    body.graph.migrationPlanFile = join(root, "migration-plan.json");
-    body.target.containers = body.target.containers.map((spec) => ({
-      ...spec, name: spec.name.replace(/-gen2$/, "-gen3"), imageId,
-    }));
-    const policy = f.host.sign(body);
-    const targetDigest = web2TargetDigest(body.target, body.ingress, body.nativeRuntimeDirectory);
-    const release = f.host.sign({
-      ...tree.body, schema: "pirate.complete-linux-web2-release/1" as const,
-      graph: {
-        ...body.graph,
-        directoryRuntimeBinding: gen2ReleaseBody.graph.directoryRuntimeBinding,
-        applicationBindings: gen2ReleaseBody.graph.applicationBindings,
-      },
-      requiredRoles: body.graph.requiredRoles,
-    });
-    const applicationRelease = f.host.sign(web2ApplicationReleaseBody(release.body));
-    const plan = {
-      ...gen2PlanBody, generation: 3, targetDigest,
-      releaseArtifactDigest: tree.body.artifactDigest, releaseSourceDigest: tree.body.sourceDigest,
-    };
-    const upgrade: Web2NativeUpgrade = {
-      ...gen2Upgrade, record: f.host.sign(plan), release: applicationRelease, releaseSha256,
-      previousGeneration: 2, previousPlanDigest: nativeDigest(gen2PlanBody),
-      previousReleaseSha256: gen2Upgrade.releaseSha256, previousUpgradeDigest: upgradeDigest,
-    };
-    const digest = nativeDigest(upgrade);
     const path = (name: string) => join(dir, "web2-" + name + ".json");
     const gen2Launch = await readFile(path("launch"), "utf8");
-
     const pinFor = async (priorContainers: typeof restartedGen2Instances) => ({
       priorContainers, publishingActivationDigest: activationDigest,
       privatePracticeActivationDigest: ppDigest, restartElapsedMs: confirmedSidecar.restartElapsedMs,
       priorPublishingReceiptSha256: hash(await readFile(pubAppliedPath)),
       priorPrivatePracticeReceiptSha256: hash(await readFile(ppAppliedPath)),
     });
-    const predecessor = {
-      ...archived, successorPolicyDigest: canonicalDigest(policy),
-      wizardDirectory: inputs.wizardDirectory, activationPin: await pinFor(restartedGen2Instances),
-    };
-    await writeCanonicalPrivate(archivePath(predecessor), predecessor);
-    const predecessorDigest = canonicalDigest(predecessor);
-
     const observe = (p: Web2RuntimeBindingPolicy, stage: string, startedAt: string) => {
       const state = structuredClone(gen2AfterSecondRestart);
       const instances = state.resources.map((resource, i) => {
@@ -1402,30 +1345,147 @@ test("upgraded generation-2 host with both activations passes normal installed r
     const transition = {
       planDirectory: dir, originalPlan: original.body, activePrivatePractice: { digest: ppDigest, body: pp },
     };
-    const gen3 = observe(body, "gen3", "2026-12-10T12:15:00.000000001Z");
-    const receipt: CompletedWeb2UpgradeReceipt = {
-      ...completedReceipt, generation: 3, previousGeneration: 2, predecessorDigest,
-      previousReleaseSha256: gen2Upgrade.releaseSha256, releaseSha256, targetDigest,
-      priorPolicyDigest: canonicalDigest(gen2Policy), successorPolicyDigest: canonicalDigest(policy),
-      successorBootstrapDigest: canonicalDigest(bootstrap), controllerApprovalDigest: hash("approval:gen3"),
-      upgradeDigest: digest,
-      activationPin: await reattestAppliedActivationReceipts({
-        ...transition, pin: predecessor.activationPin, successorRunning: gen3.instances,
-      }),
+    // Leave the host as one more completed upgrade leaves it, with its predecessor archived.
+    const upgradeTo = async (
+      generation: 3 | 4,
+      prior: {
+        policy: typeof gen2Policy; planBody: typeof gen2PlanBody; upgrade: Web2NativeUpgrade;
+        receipt: CompletedWeb2UpgradeReceipt; instances: typeof restartedGen2Instances;
+      },
+      startedAt: string,
+    ) => {
+      const name = "gen" + generation;
+      const root = gen2ReleaseRoot + "-" + name;
+      await mkdir(root, { mode: 0o700 });
+      t.after(async () => {
+        await restoreWritable(root);
+        await rm(root, { recursive: true, force: true });
+      });
+      const imageId = "sha256:" + hash("image:" + name);
+      const releaseSha256 = hash("release-tree:" + name);
+      const tree = await createImmutableReleaseTree(
+        root, String(generation).repeat(40), String(generation + 1).repeat(40), imageId,
+        {
+          schema: "pirate.linux-migration-plan/1", qualificationOnly: true, releaseSha256,
+          migrations: [], web2Schema: { schema: "pirate.linux-web2-schema/1", overlays: [] },
+        },
+        name, disposableTrust, disposableKey,
+      );
+      const bootstrap = f.host.sign(tree.body);
+      const body = structuredClone(gen2PolicyBody);
+      body.generation = generation;
+      body.bootstrapArtifactDigest = tree.body.artifactDigest;
+      body.bootstrapSourceDigest = tree.body.sourceDigest;
+      body.graph.releaseRoot = root;
+      body.graph.schemaPath = join(root, "workerd.capnp");
+      body.graph.migrationPlanFile = join(root, "migration-plan.json");
+      body.target.containers = body.target.containers.map((spec) => ({
+        ...spec, name: spec.name.replace(/-gen2$/, "-" + name), imageId,
+      }));
+      const policy = f.host.sign(body);
+      const targetDigest = web2TargetDigest(body.target, body.ingress, body.nativeRuntimeDirectory);
+      const release = f.host.sign({
+        ...tree.body, schema: "pirate.complete-linux-web2-release/1" as const,
+        graph: {
+          ...body.graph,
+          directoryRuntimeBinding: gen2ReleaseBody.graph.directoryRuntimeBinding,
+          applicationBindings: gen2ReleaseBody.graph.applicationBindings,
+        },
+        requiredRoles: body.graph.requiredRoles,
+      });
+      const applicationRelease = f.host.sign(web2ApplicationReleaseBody(release.body));
+      const planBody = {
+        ...gen2PlanBody, generation, targetDigest,
+        releaseArtifactDigest: tree.body.artifactDigest, releaseSourceDigest: tree.body.sourceDigest,
+      };
+      const upgrade: Web2NativeUpgrade = {
+        ...gen2Upgrade, record: f.host.sign(planBody), release: applicationRelease, releaseSha256,
+        previousGeneration: generation - 1, previousPlanDigest: nativeDigest(prior.planBody),
+        previousReleaseSha256: prior.upgrade.releaseSha256, previousUpgradeDigest: nativeDigest(prior.upgrade),
+      };
+      const digest = nativeDigest(upgrade);
+      const predecessor = {
+        upgrade: prior.upgrade, receipt: prior.receipt,
+        launchDigest: canonicalDigest(await readPrivateJSON(path("launch"), 16 * 1024 ** 2)),
+        successorPolicyDigest: canonicalDigest(policy),
+        wizardDirectory: inputs.wizardDirectory, activationPin: await pinFor(prior.instances),
+      };
+      await writeCanonicalPrivate(archivePath(predecessor), predecessor);
+      const observed = observe(body, name, startedAt);
+      const receipt: CompletedWeb2UpgradeReceipt = {
+        ...completedReceipt, generation, previousGeneration: generation - 1,
+        predecessorDigest: canonicalDigest(predecessor),
+        previousReleaseSha256: prior.upgrade.releaseSha256, releaseSha256, targetDigest,
+        priorPolicyDigest: canonicalDigest(prior.policy), successorPolicyDigest: canonicalDigest(policy),
+        successorBootstrapDigest: canonicalDigest(bootstrap), controllerApprovalDigest: hash("approval:" + name),
+        upgradeDigest: digest,
+        activationPin: await reattestAppliedActivationReceipts({
+          ...transition, pin: predecessor.activationPin, successorRunning: observed.instances,
+        }),
+      };
+      await writeFile(path("upgrade"), nativeCanonical(upgrade) + "\n");
+      await writeCanonicalPrivate(path("upgrade-completed"), receipt);
+      await writeCanonicalPrivate(body.currentAdmissionFile, f.host.sign({
+        ...gen2Admission.body, generation, targetDigest, releaseArtifactDigest: tree.body.artifactDigest,
+      }));
+      await writeCanonicalPrivate(path("launch"), {
+        ...gen1Launch, release, applicationRelease, minimumGeneration: generation, upgradeDigest: digest,
+      });
+      return {
+        policy, planBody, upgrade, receipt, predecessor, instances: observed.instances,
+        inspect: () => inspectInstalledWeb2RenewalHost(
+          { ...inputs, bootstrap, policy, runningRelease: release }, draft, observed.controller,
+        ),
+        settled: { ...gen2Settled, activePlanDigest: canonicalDigest(planBody), upgradeDigest: digest },
+      };
     };
-    await writeFile(path("upgrade"), nativeCanonical(upgrade) + "\n");
-    await writeCanonicalPrivate(path("upgrade-completed"), receipt);
-    await writeCanonicalPrivate(body.currentAdmissionFile, f.host.sign({
-      ...gen2Admission.body, generation: 3, targetDigest, releaseArtifactDigest: tree.body.artifactDigest,
-    }));
-    await writeCanonicalPrivate(path("launch"), {
-      ...gen1Launch, release, applicationRelease, minimumGeneration: 3, upgradeDigest: digest,
-    });
-    const settled = await inspectInstalledWeb2RenewalHost(
-      { ...inputs, bootstrap, policy, runningRelease: release }, draft, gen3.controller,
-    );
-    assert.deepEqual(settled, {
-      ...gen2Settled, activePlanDigest: canonicalDigest(plan), upgradeDigest: digest,
+
+    const gen3 = await upgradeTo(3, {
+      policy: gen2Policy, planBody: gen2PlanBody, upgrade: gen2Upgrade,
+      receipt: completedReceipt, instances: restartedGen2Instances,
+    }, "2026-12-10T12:15:00.000000001Z");
+    const { receipt, predecessor, policy: { body } } = gen3;
+    const digest = receipt.upgradeDigest;
+    const predecessorDigest = canonicalDigest(predecessor);
+    assert.deepEqual(await gen3.inspect(), gen3.settled);
+
+    await t.test("a third upgrade to gen-4 keeps both earlier receipts linked", async () => {
+      const files = [
+        path("upgrade"), path("upgrade-completed"), path("launch"),
+        body.currentAdmissionFile, pubAppliedPath, ppAppliedPath,
+      ];
+      const saved = await Promise.all(files.map((file) => readFile(file)));
+      const gen4 = await upgradeTo(4, gen3, "2026-12-10T12:16:00.000000001Z");
+      const refused = () => assert.rejects(gen4.inspect(), { code: "web2_renewal_host_unsettled" });
+      assert.deepEqual(await gen4.inspect(), gen4.settled);
+
+      // The oldest link is gone.
+      await rm(archivePath(predecessor));
+      await refused();
+
+      // The oldest link names another successor, and every later digest follows it.
+      const oldest = { ...predecessor, successorPolicyDigest: hash("another gen3 policy") };
+      const newest = {
+        ...gen4.predecessor, receipt: { ...receipt, predecessorDigest: canonicalDigest(oldest) },
+      };
+      await rm(archivePath(gen4.predecessor));
+      await writeCanonicalPrivate(archivePath(oldest), oldest);
+      await writeCanonicalPrivate(archivePath(newest), newest);
+      await writeCanonicalPrivate(path("upgrade-completed"), {
+        ...gen4.receipt, predecessorDigest: canonicalDigest(newest),
+      });
+      await refused();
+
+      await rm(archivePath(oldest));
+      await rm(archivePath(newest));
+      await writeCanonicalPrivate(archivePath(predecessor), predecessor);
+      await writeCanonicalPrivate(archivePath(gen4.predecessor), gen4.predecessor);
+      await writeCanonicalPrivate(path("upgrade-completed"), gen4.receipt);
+      assert.deepEqual(await gen4.inspect(), gen4.settled);
+
+      await rm(archivePath(gen4.predecessor));
+      await Promise.all(files.map((file, i) => writeFile(file, saved[i]!)));
+      assert.deepEqual(await gen3.inspect(), gen3.settled);
     });
 
     // Model the completed restore with the archived upgrade and recreated containers.
