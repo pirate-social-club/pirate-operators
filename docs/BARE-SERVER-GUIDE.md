@@ -940,7 +940,7 @@ Every site needs these, for step 9. Write them now, as `TERMS`, and have the own
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
     "songs": 100000, "pinAdds": 1000000, "pinBytes": "109951162777600",
-    "recognitionRequests": 100000, "postFeeWei": "10000000000000000000"
+    "recognitionRequests": 1000000, "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,

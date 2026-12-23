@@ -69,7 +69,7 @@ export const OWNER_GRANT_MAXIMA = {
   songs: 100_000,
   pinAdds: 1_000_000,
   pinBytes: 100n * 1024n ** 4n,
-  recognitionRequests: 100_000,
+  recognitionRequests: 1_000_000,
   postFeeWei: 10n * 10n ** 18n,
 } as const;
 /** The most one post may reserve. What it did not cost is given back. */

@@ -6,16 +6,16 @@ They do not protect the money. The publisher wallet does: it can spend only its 
 
 | Limit | Largest | What one song uses | Enough for | What happens at the end |
 | --- | --- | --- | --- | --- |
-| `songs` | 100000 | 1 | 100000 songs | The song is put on hold with `funding_cap_exhausted`, before anything is spent |
+| `songs` | 100000 | 1 | 100000 songs | The song is put on hold with `funding_cap_exhausted`, before anything is spent. The page says that the community has reached its posting limit |
 | `pinAdds` | 1000000 | 3: audio, lyrics and the post | 333333 songs | The same. Videos use it too |
 | `pinBytes` | 109951162777600 (100 TiB) | The size of its three files, each at most 25 MiB | 1.4 million songs at the largest size | The same. Videos use it too |
-| `recognitionRequests` | 100000 | 2: its identification, and the check of its own catalog entry | 50000 songs | The song waits and is asked again. The page shows it as still being processed |
+| `recognitionRequests` | 1000000 | 2: its identification, and the check of its own catalog entry | 500000 songs | The song waits and is asked again. The page shows it as still being processed |
 | `postFeeWei` | 10000000000000000000 (10 ETH) | At most 0.00003 ETH is reserved. What the post did not cost is given back | 333333 songs | The song is put on hold with `funding_cap_exhausted`. Videos, and hiding a video, use it too |
 | `quotas.service`, `quotas.community`, recognition effects | 1000000 | 4: look, upload, look, check. Each repeated look is one more | 250000 songs | The song waits and is asked again. A recording that stops here also holds up the songs after it |
 | `quotas.service`, `quotas.community`, identifications | 1000000 | 1. It is counted apart from the effects, with the same number | 1000000 songs | The song waits and is asked again |
 
 `requestCap` limits moderation requests, at most 100. Publishing on a new site does not use it.
 
-A larger number cannot be put into signed terms. The limits are fixed for their period, and a new period can begin only after the old one has ended. The recognition quotas are fixed in the database of the recognition service. [Raising signed publishing limits](../deferred/raising-publishing-limits.md) says what exists for this and what is missing.
+A larger number cannot be put into signed terms. The limits are fixed for their period, and a new period can begin only after the old one has ended. The recognition quotas are fixed in the database of the recognition service. [What happens when a quota is used up](../deferred/recognition-quota-end.md) describes that case. [Raising signed publishing limits](../deferred/raising-publishing-limits.md) says what exists for this and what is missing.
 
 Terms that were signed with smaller numbers stay valid as they are.

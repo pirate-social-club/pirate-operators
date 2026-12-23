@@ -715,6 +715,7 @@ describe("what the form says and offers", () => {
   // a second time. The only way on empties the form.
   for (const [phase, code] of [
     ["held", "moderation_held"],
+    ["held", "funding_cap_exhausted"],
     ["held", null],
     ["failed", "a_code_nobody_listed"],
     ["failed", null],
@@ -734,7 +735,9 @@ describe("what the form says and offers", () => {
         expect(page.button("Post")).toBeUndefined();
       };
       await quiet();
-      expect(page.text()).toContain(phase === "held" ? "It hasn’t been posted." : "It may already be posted.");
+      expect(page.text()).toContain(code === "funding_cap_exhausted"
+        ? "This community has reached its posting limit. The song hasn’t been posted."
+        : phase === "held" ? "It hasn’t been posted." : "It may already be posted.");
       await page.reopen();
       await quiet();
       shut(page);

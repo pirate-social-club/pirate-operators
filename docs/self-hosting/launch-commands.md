@@ -172,7 +172,7 @@ Write one private terms record when the owner and reviewer have accepted the val
     "songs": 100000,
     "pinAdds": 1000000,
     "pinBytes": "109951162777600",
-    "recognitionRequests": 100000,
+    "recognitionRequests": 1000000,
     "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,

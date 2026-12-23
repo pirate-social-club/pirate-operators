@@ -185,7 +185,7 @@ function makeBaseInput(overrides?: {
         songs: overrides?.songs ?? 100_000,
         pinAdds: 1_000_000,
         pinBytes: overrides?.pinBytes ?? "109951162777600",
-        recognitionRequests: 100_000,
+        recognitionRequests: 1_000_000,
         postFeeWei: overrides?.postFeeWei ?? "10000000000000000000",
       },
     },
