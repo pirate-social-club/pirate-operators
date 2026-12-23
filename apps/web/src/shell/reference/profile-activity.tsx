@@ -27,12 +27,23 @@ export interface ProfileActivityItem {
   readonly menuActions?: readonly ContentAction[];
 }
 type Item = ProfileActivityItem;
+interface ActivityPage {
+  readonly items: readonly Item[];
+  readonly next_cursor: string | null;
+}
 export interface ProfileActivityDependencies {
   readonly loadPage: (input: {
     profileId: string;
     cursor: string | null;
     signal: AbortSignal;
-  }) => Promise<{ items: readonly Item[]; next_cursor: string | null }>;
+  }) => Promise<
+    ActivityPage & {
+      /** The items are the whole list so far, not only what is new. */
+      readonly whole?: true;
+      /** The same list again, once something slower has joined it. */
+      readonly later?: Promise<ActivityPage>;
+    }
+  >;
   readonly subscribeSession?: (reload: () => void) => () => void;
 }
 /** Same shared PostCard as the community feed; engagement is an authorized port,
@@ -95,7 +106,7 @@ export function ProfileActivity(props: {
       if (page.next_cursor !== null && page.next_cursor === previousCursor)
         throw new Error("non_advancing_activity_cursor");
       setItems((prior) => {
-        const base = more ? prior : [];
+        const base = more && !page.whole ? prior : [];
         const seen = new Set(
           base.map((item) => `${item.kind}:${item.activity_id}`),
         );
@@ -111,6 +122,11 @@ export function ProfileActivity(props: {
       });
       setCursor(page.next_cursor);
       setState("ready");
+      void page.later?.then((joined) => {
+        if (disposed || request !== generation) return;
+        setItems(joined.items);
+        setCursor(joined.next_cursor);
+      });
     } catch {
       if (!disposed && request === generation) setState("error");
     } finally {

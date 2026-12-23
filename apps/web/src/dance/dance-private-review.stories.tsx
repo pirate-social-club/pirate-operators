@@ -53,8 +53,8 @@ export const ReviewWithSharingChoice = {
         ),
       "the Post if it passes switch",
     );
-    if (toggle.getAttribute("aria-checked") !== "false")
-      throw new globalThis.Error("Sharing should default to off");
+    if (toggle.getAttribute("aria-checked") !== "true")
+      throw new globalThis.Error("Sharing should default to on");
     await waitFor(
       () =>
         [...root.querySelectorAll("button")].find(

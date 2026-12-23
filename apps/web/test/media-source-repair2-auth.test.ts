@@ -1,4 +1,5 @@
 // Prepared only. No source-actor execution; unchanged default strip-only Node.
+import { UnreadableCopy } from "../src/media/community-browser-storage.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -252,6 +253,7 @@ async function flowHarness(
     fitClipToExcerpt,
     PUBLIC_POSTING_UNDECIDED,
     MEDIA_VERSION,
+    UnreadableCopy,
     useOwnedActor,
   };
   const factory = new Function(

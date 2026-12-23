@@ -1,10 +1,11 @@
 # Setup with one start
 
-The operator starts one program when the setup page is open. It does the operator’s part of steps 8 and 9 of the [bare server guide](../BARE-SERVER-GUIDE.md) and ends when publishing is healthy. No second person has to compare digests: the program compares every record itself, and the owner sees the address, the wallet and the limits in the approvals. This path has not run on a real server yet. [Timed install](timed-install.md) has every command from an empty server to the open site.
+The operator starts one program before the setup page is opened. It does the operator’s part of steps 8 and 9 of the [bare server guide](../BARE-SERVER-GUIDE.md) and ends when publishing is healthy. No second person has to compare digests: the program compares every record itself, and the owner sees the address, the wallet and the limits in the approvals. This path has not run on a real server yet. [Timed install](timed-install.md) has every command from an empty server to the open site.
 
 | While the owner | The program |
 | --- | --- |
-| enters the name, the keys and the DNS record | checks the operator tools, the files in the settings, the login and the registration service |
+| is not there yet | checks the operator tools, the files in the settings, the login and the registration service, and says when the page can be opened |
+| enters the name, the keys and the DNS record | waits |
 | gives approval 1 | compares address, wallets and community with the settings, plans the registration and opens it |
 | gives approval 2 | closes the service, reads the registration, signs, packages, deploys, prepares and seals the databases, and hands the result to the server |
 | reviews the limits and gives approval 3, then approval 4 unless the site has songs only | waits for the restart of the last approval, attaches publishing and checks its health |

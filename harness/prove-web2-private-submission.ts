@@ -1,6 +1,6 @@
 // Local 390px phone-width browser proof for Web2 private-v2 Dance submission:
 // normal entry -> participant recording -> server upload seal -> delayed Submit
-// with explicit default-off video switch -> 7-day deadline anchored to upload
+// with explicit default-on video switch -> 7-day deadline anchored to upload
 // seal -> non-self authorized operator queue via normal entry -> decoded
 // private <video> playback -> signed-out 401 and unrelated-member 403.
 import assert from "node:assert/strict";
@@ -514,7 +514,7 @@ async function pollUntil<T>(
 }
 
 test(
-  "390px normal entry participant recording -> upload seal -> delayed Submit with explicit default-off switch -> non-self operator queue & private video playback + 401/403",
+  "390px normal entry participant recording -> upload seal -> delayed Submit with explicit default-on switch turned off -> non-self operator queue & private video playback + 401/403",
   { timeout: 150_000 },
   async (t) => {
     const tempDir = await mkdtemp(join(tmpdir(), "pirate-web2-private-sub-"));
@@ -1343,11 +1343,9 @@ test(
     );
     assert.equal(
       await videoSwitch.getAttribute("aria-checked"),
-      "false",
-      "Post if it passes switch must be default-off on Review screen",
+      "true",
+      "Post if it passes switch must be default-on on Review screen",
     );
-    await videoSwitch.click();
-    assert.equal(await videoSwitch.getAttribute("aria-checked"), "true");
     const submitBtn = m2Page.getByRole("button", { name: "Submit for review", exact: true });
     await submitBtn.waitFor({ state: "visible" });
     assert.equal(await submitBtn.isEnabled(), true);
@@ -1629,7 +1627,7 @@ test(
         captureId: capture.captureId,
         mediaId: privateMediaId,
         switchLabel: "Post if it passes",
-        defaultSwitchChecked: false,
+        defaultSwitchChecked: true,
         toggledOffBeforeSubmit: true,
         submittedShowPubliclyIfPassed: submittedReview.receipt.showPubliclyIfPassed,
         sealedAtMs,

@@ -297,6 +297,8 @@ test("a render that the machine ends never blames the recording", async (t) => {
   const killed = await tool("killed", "kill -KILL $$"),
     stopped = await tool("stopped", 'ffmpeg -v error -re -f lavfi -i testsrc=d=9 -f null - & sleep 0.5; kill -TERM $!; wait $!'),
     full = await tool("full", 'exec ffmpeg "${@:1:$#-1}" -f mp4 /dev/full'),
+    noLibraries = await tool("no-libraries", "exit 127"),
+    noMemory = await tool("no-memory", 'echo "x264 [error]: malloc of size 4194304 failed" >&2; exit 1'),
     missing = join(dir, "missing");
   const { id } = await f.reserve();
   await f.service.upload(id, actor, f.source);
@@ -315,6 +317,8 @@ test("a render that the machine ends never blames the recording", async (t) => {
     ["ffprobe killed", render({ ffprobe: killed }), "media_renderer_interrupted"],
     ["ffmpeg stopped", render({ ffmpeg: stopped }), "media_renderer_interrupted"],
     ["disk full", render({ ffmpeg: full }), "media_processing_failed"],
+    ["ffmpeg without its libraries", render({ ffmpeg: noLibraries }), "media_processing_failed"],
+    ["ffmpeg without memory", render({ ffmpeg: noMemory }), "media_processing_failed"],
     ["ffmpeg missing", render({ ffmpeg: missing }), "media_processing_failed"],
     ["ffprobe missing", render({ ffprobe: missing }), "media_processing_failed"],
     ["song unreadable", render({}, good, noise), "media_song_audio_unavailable"],
