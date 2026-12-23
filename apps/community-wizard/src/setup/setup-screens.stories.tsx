@@ -41,10 +41,6 @@ export const AddressesHandshakeName: Story = {
   name: "addresses-handshake-name",
   render: () => <AddressesPage domain={domain} handshakeName="club.example-name" />,
 };
-export const AddressesNoHandshakeName: Story = {
-  name: "addresses-no-handshake-name",
-  render: () => <AddressesPage domain={domain} handshakeName={null} />,
-};
 export const Storage: Story = {
   name: "storage",
   render: () => <StoragePage onBack={back} value="FBK3X9M2QW7RT5LP" />,

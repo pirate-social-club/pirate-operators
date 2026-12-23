@@ -488,8 +488,8 @@ test("a payment holds the wallet alone: other wallet uses are refused until it e
   const open = () => openRewardWallet(view, async () => moss);
   const paying = pay();
   await calling.promise;
-  await assert.rejects(open(), /wallet is already open/);
-  await assert.rejects(pay(), /wallet is already open/);
+  await assert.rejects(open(), /Reload this page to use your wallet again/);
+  await assert.rejects(pay(), /Reload this page to use your wallet again/);
   assert.deepEqual([connects, dispatches], [1, 1]);
   gate.resolve();
   assert.equal((await paying).outcome, "cancelled");
@@ -501,7 +501,7 @@ test("a payment holds the wallet alone: other wallet uses are refused until it e
   } };
   const visiting = openRewardWallet(view, async () => other);
   await opening.promise;
-  await assert.rejects(pay(), /wallet is already open/);
+  await assert.rejects(pay(), /Reload this page to use your wallet again/);
   assert.equal(dispatches, 1);
   shut.resolve();
   await visiting;

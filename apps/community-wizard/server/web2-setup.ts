@@ -43,6 +43,7 @@ import {
   type Web2ActivationHostPort,
   type Web2ActivationView,
 } from "./web2-activation-setup.ts";
+import { createPostingWallet, type Web2PostingWalletView } from "./web2-posting-wallet.ts";
 import {
   createWeb2StorageSetup,
   type Web2MediaStorageView,
@@ -235,6 +236,8 @@ export interface Web2WizardView {
   /** Secret-free community Telegram bot state. Null when no Telegram setup
    * adapter is configured on this host. */
   telegram: Web2TelegramBotView | null;
+  /** Who pays the network fees of posts. Present once publishing is live. */
+  postingWallet?: Web2PostingWalletView;
   /** Community-owned DNS verification state. Control proof and routing
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
@@ -321,6 +324,8 @@ export interface Web2SetupInputs {
   speechCredential?: CommunitySpeechCredential;
   /** Community-owned Telegram bot connection and 0600 secret custody. */
   telegram?: Web2TelegramSetup;
+  /** Songs of this community that wait for funds, from the site's own tables. */
+  waitingSongs?(communityId: Hex): Promise<number>;
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
   ensMirrorDown?: boolean;
@@ -865,6 +870,19 @@ export async function createWeb2Setup(
   async function refreshRegistrationService() {
     if (!busy && needsRegistrar()) await registrarOpen();
   }
+  const postingWallet = input.publishing
+    ? createPostingWallet({
+        chain: input.publishing.chain.client,
+        chainId: policy.deployment.chainId,
+        waitingSongs: input.waitingSongs,
+      })
+    : null;
+  /** Read with the state while publishing is live. */
+  async function refreshPostingWallet() {
+    const config = journal.plan?.config;
+    if (postingWallet && config && publishing.snapshot()?.live)
+      await postingWallet.refresh(config.publisher, config.communityId);
+  }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
@@ -892,6 +910,7 @@ export async function createWeb2Setup(
       mediaStorage: storageCache,
       speechCredential: speechCache,
       telegram: telegramCache,
+      ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
       dns: input.dns?.snapshot() ?? null,
       ensMirror:
         input.ensMirror && ensMirrorCache
@@ -2028,6 +2047,7 @@ export async function createWeb2Setup(
     snapshot,
     refreshPublishingDelivery,
     refreshRegistrationService,
+    refreshPostingWallet,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };

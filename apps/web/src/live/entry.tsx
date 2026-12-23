@@ -58,7 +58,7 @@ import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
-import { holdWallet } from "../wallet/wallet-lock.ts";
+import { holdWallet, WalletBusyError } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -68,6 +68,7 @@ import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
+import { authorJoinResolver, feedAuthorIds } from "../shell/decentralized-adapter.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
 import { OwnerVideos } from "../media/owner-videos.tsx";
 import { HomeWaiting } from "../media/home-waiting.tsx";
@@ -912,8 +913,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     navigateInApp("/#/");
   }
-  /** `keep: false` is for a sign-in that has just replaced the old session. */
-  async function refreshSession({ keep = true } = {}) {
+  let newestRead: Promise<void> | undefined;
+  /** A later read takes the place of this one, so whoever waits, waits for it.
+   * `keep: false` is for a sign-in that has just replaced the old session. */
+  async function refreshSession(options?: { keep?: boolean }) {
+    let read = (newestRead = readSession(options));
+    await read;
+    while (read !== newestRead) await (read = newestRead);
+  }
+  async function readSession({ keep = true } = {}) {
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
@@ -1447,7 +1455,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pendingSignInLearning = undefined;
         return;
       }
-      setSignInSheet("failed");
+      setSignInSheet(
+        !(failure instanceof WalletBusyError) ? "failed" : failure.here ? "held" : "busy",
+      );
       return;
     } finally {
       if (signInGuard.isActive(attempt)) {
@@ -1972,8 +1982,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     ownerKey: null, join: null, joining: false, joinUncertain: false, error: null,
   }, { ownedWrite: true });
   let joinIntent = 0;
+  // As with Sign in, only the community's own no takes Join away.
   const membershipSupported = () =>
-    Boolean(boot() && capabilities() !== null && capabilities()?.membership !== false);
+    Boolean(boot() && capabilitiesReady() && capabilities()?.membership !== false);
   const memberIdentity = () => {
     const config = boot(), current = settling() ? null : session();
     return membershipSupported() && !walletPage && config && current ? {
@@ -2004,7 +2015,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!membershipSupported() || walletPage || busy() || settling() || practiceOpen() || !boot()) return;
     const community = boot()!.communityId, intent = ++joinIntent;
     if (!session()) {
-      if (capabilities()?.signIn !== true) return;
+      if (!signInPossible()) return;
       await startFreshSignIn();
     }
     if (intent !== joinIntent || boot()?.communityId !== community || !session()) return;
@@ -2013,7 +2024,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   const shellMembership = () => {
     // Without a way to sign in there is no Join to press.
-    if (!membershipSupported() || (!session() && capabilities()?.signIn !== true)) return undefined;
+    if (!membershipSupported() || (!session() && !signInPossible())) return undefined;
     const current = memberView(), joined = acceptedJoin(current);
     const blocked = current.join?.state === "blocked" ? current.join : undefined;
     return {
@@ -2142,6 +2153,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!walletPage && dancing().kind !== "none" && boot() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
   };
+  const recheckWalletSession = async () => {
+    if (walletPage && session() && !busy() && !settling() &&
+      document.visibilityState !== "hidden") await refreshSession();
+  };
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
@@ -2149,11 +2164,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   window.addEventListener("focus", recheckDanceSession);
   window.addEventListener("pageshow", recheckDanceSession);
   document.addEventListener("visibilitychange", recheckDanceSession);
+  window.addEventListener("focus", recheckWalletSession);
+  window.addEventListener("pageshow", recheckWalletSession);
+  document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
     window.removeEventListener("pageshow", recheckDanceSession);
     document.removeEventListener("visibilitychange", recheckDanceSession);
+    window.removeEventListener("focus", recheckWalletSession);
+    window.removeEventListener("pageshow", recheckWalletSession);
+    document.removeEventListener("visibilitychange", recheckWalletSession);
   });
   const [chooseHandleLoaded, setChooseHandleLoaded] = createSignal(false);
   let handleReturnFocus: HTMLElement | undefined;
@@ -2277,7 +2298,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         : []),
     ];
   };
-  const homePage = () => (
+  const homePage = (authors?: ShellIntegrations["postAuthors"]) => (
     <Show
       when={videoHome() ? boot()?.communityId : undefined}
       keyed
@@ -2296,6 +2317,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             communityId={communityId}
             songs={feed()?.posts ?? []}
             livePosts={feed()?.livePosts}
+            nameOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId).handle}
+            communityName={name()}
             activities={feedActivities}
             navigate={navigateInApp}
             startAt={lastVideo}
@@ -2416,6 +2439,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           canSignIn={signInAvailable()}
           busy={busy() || settling()}
           onSignIn={() => void startFreshSignIn()}
+          checkSession={recheckWalletSession}
         />
       </Show>
       <Show when={dancing().kind !== "none" && !boot() && error()}>
@@ -2607,7 +2631,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
               : (session()?.csrf ?? "anonymous")
           }
-          authorIds={feed()?.posts.map((song) => song.manifest.authorId) ?? []}
+          authorIds={feedAuthorIds(feed())}
           navigate={(href) =>
             location.assign(
               fragmentNavigationHref(href, new URL(location.href)),
@@ -2631,7 +2655,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           {(authors) => (
             <CommunityPages
               view={view()}
-              home={fullScreenHome() ? homePage : undefined}
+              home={fullScreenHome() ? () => homePage(authors) : undefined}
               hash={fragment()}
               name={name()}
               avatarSrc={communityAvatar()}

@@ -148,11 +148,16 @@ test("every generation that names a drawing wallet needs the exact 0032 in its r
       await assert.rejects(check(generation, [...without, bad], full, wallet, template), refused);
     await assert.rejects(check(generation, [...full, row], full, wallet, template), refused);
   }
-  // Without a drawing wallet nothing new is asked, and 0030 stays a fresh-install check.
+  // Without a drawing wallet nothing is asked about 0032. Every generation needs 0030.
   const legacy = selection();
-  for (const [generation, plan] of [[1, without], [2, without], [2, pick(study)]] as const) {
-    const r = release([...plan]);
-    await validateWeb2PolicyFeatures(policy(generation, legacy), { files: r.files } as never, r.bytes);
+  for (const generation of [1, 2, 5]) for (const template of [false, true]) {
+    const ask = (plan: Row[], inventory = plan) => {
+      const r = release(plan, inventory);
+      return validateWeb2PolicyFeatures(policy(generation, legacy, template), { files: r.files } as never, r.bytes);
+    };
+    await ask(without);
+    const old = pick(study), missing: [Row[], Row[]][] = [[old, old], [old, without], [without, old]];
+    for (const [plan, inventory] of missing) await assert.rejects(ask(plan, inventory), /web2_quicknet_migration_required/);
   }
 });
 

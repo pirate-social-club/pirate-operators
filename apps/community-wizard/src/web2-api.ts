@@ -156,12 +156,12 @@ export function createWeb2WizardClient(
       });
     } catch {
       throw new Web2TransportError(
-        "The reply is unknown. Reload and reconcile the original request before retrying.",
+        "The server’s answer got lost. Reload the page.",
       );
     }
     if (!response.body)
       throw Object.assign(
-        Error("The runner returned an incomplete response. Retain the original request."),
+        Error("The server’s answer was incomplete. Try again."),
         { status: response.status },
       );
     const reader = response.body.getReader(),
@@ -174,7 +174,7 @@ export function createWeb2WizardClient(
           part = await reader.read();
         } catch {
           throw new Web2TransportError(
-            "The reply is unknown. Reload and reconcile the original request before retrying.",
+            "The server’s answer got lost. Reload the page.",
             response.ok ? undefined : response.status,
           );
         }
@@ -209,7 +209,7 @@ export function createWeb2WizardClient(
         Error(
           record(value) && typeof value.error === "string"
             ? value.error
-            : "The step is unavailable. Retain the original request.",
+            : "This step didn’t finish. Try again.",
         ),
         {
           status: response.status,

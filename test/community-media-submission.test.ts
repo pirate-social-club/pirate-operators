@@ -185,6 +185,29 @@ test("withdrawal or unsubmitted expiry wins against stale submission retention p
   assert.equal((await f.repository.get(unsubmitted.id)).state, "expired");
 });
 
+const remove = {
+  method: "DELETE",
+  headers: { origin: "https://community.example" },
+};
+test("a member cannot withdraw the private recording of a dance that was submitted", async (t) => {
+  const f = await submissionFixture(t);
+  await f.commit();
+  const answer = await f.http(`/api/media/${f.record.id}`, actor, remove);
+  assert.equal(answer?.status, 409);
+  assert.equal(((await answer!.json()) as { error: string }).error, "media_submitted");
+  assert.equal((await f.repository.get(f.record.id)).state, "ready");
+  assert.equal(
+    (await f.http(`/api/media/${f.record.id}/playback`, actor))?.status,
+    200,
+  );
+  const unsent = await f.ready({ requestId: "unsent_take_0003" });
+  assert.equal(
+    (await f.http(`/api/media/${unsent.id}`, actor, remove))?.status,
+    200,
+  );
+  assert.equal((await f.repository.get(unsent.id)).state, "withdrawn");
+});
+
 test("lost submission response reconciles original receipt without retargeting or extending retention", async (t) => {
   const f = await submissionFixture(t);
   await assert.rejects(

@@ -64,6 +64,19 @@ import { resendActivationTransaction, retainActivationTransaction } from "./web2
 /** How long one request waits for the read to catch up with its own receipt. */
 const INCLUDED_READ_WAIT_MS = 5_000;
 
+/** Why a read of the community cannot be used now. A clock that stays behind
+ * the chain never clears by waiting, so it has its own name. */
+export function unusableRead(eligibility: { readonly reason?: string }, otherwise: string) {
+  const error = new CommunityError(
+    eligibility.reason === "safe_block_stale" ? "web2_safe_block_stale"
+      : eligibility.reason === "query_clock_behind_snapshot" ? "web2_server_clock_behind"
+      : otherwise,
+    503,
+  );
+  error.cause = eligibility;
+  return error;
+}
+
 export interface Web2ActivationSidecar {
   schema: "pirate.web2-activation-sidecar/1";
   communityId: Hex;
@@ -104,6 +117,9 @@ export interface Web2ActivationHostPort {
   chain: Web2ChainAuthority;
   /** Only the original setup or the same still-confirming transaction. */
   firstActivation?(transactionHash?: Hex): Promise<boolean>;
+  /** Whether the host already keeps a signed activation record. It names one
+   * transaction for good, so only without one can a failed approval be repeated. */
+  activationRecorded?(): Promise<boolean>;
   /** Whether setup recorded the registration before its block was safe. */
   registrationMayMove?(): Promise<boolean>;
   /** Signs and atomically persists web2-private-practice-activation.json and
@@ -811,7 +827,10 @@ export async function createWeb2ActivationSetup(
         stable.config.configurationRevision === 1 &&
         canonical(stable.config) === canonical(draft.configuration)) {
       const current = await readAt("latest", true);
-      if (current.eligibility.status === "available" && current.config.configurationRevision === 2 &&
+      // A block ahead of this server's clock is no answer. It is asked again.
+      if (current.eligibility.status !== "available")
+        throw unusableRead(current.eligibility, "web2_activation_directory_unavailable");
+      if (current.config.configurationRevision === 2 &&
           assertDirectoryRevision2(current, options.discover, draft, targets).blockNumber > stable.blockNumber)
         throw new CommunityError("web2_activation_safe_block_pending", 503);
     }
@@ -822,19 +841,15 @@ export async function createWeb2ActivationSetup(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
     targets: ReturnType<typeof resolveTargets>,
+    from = 0n,
   ): Promise<Hex> {
     insist(host && chain, "web2_activation_unavailable", 503);
     const read = await activationDirectory(draft, targets, { discover: saved });
     if (read.eligibility.status !== "available") {
-      const error = new CommunityError(
-        read.eligibility.reason === "safe_block_stale"
-          ? "web2_safe_block_stale"
-          : "web2_activation_directory_unavailable",
-        503,
-      );
-      error.cause = read.eligibility;
-      throw error;
+      throw unusableRead(read.eligibility, "web2_activation_directory_unavailable");
     }
+    // An older view does not have the block that is asked about.
+    insist(read.blockNumber >= from, "web2_activation_safe_block_pending", 503);
     if (read.config.configurationRevision === 1) {
       insist(
         read.history.length === 1 &&
@@ -890,14 +905,7 @@ export async function createWeb2ActivationSetup(
     const read = await activationDirectory(draft, targets,
       { hash: normalizedTxHash, includedAt: receipt.blockNumber });
     if (read.eligibility.status !== "available") {
-      const error = new CommunityError(
-        read.eligibility.reason === "safe_block_stale"
-          ? "web2_safe_block_stale"
-          : "web2_activation_directory_unavailable",
-        503,
-      );
-      error.cause = read.eligibility;
-      throw error;
+      throw unusableRead(read.eligibility, "web2_activation_directory_unavailable");
     }
     insist(
       read.blockNumber >= receipt.blockNumber,
@@ -1225,22 +1233,95 @@ export async function createWeb2ActivationSetup(
     "web2_activation_safe_block_pending",
   ]);
 
-  async function tryVerifyConfirmedOnChain(
+  /** The transaction that turned the activities on, or null while the network
+   * is still confirming. An earlier approval can have done it, for one in a
+   * wallet window that closed early or in a second tab. The recorded one then
+   * fails or never lands, so the chain decides which of them counts. */
+  async function settledActivation(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
     targets: ReturnType<typeof resolveTargets>,
     txHash: Hex,
-  ): Promise<boolean> {
+  ): Promise<Hex | null> {
     try {
       await verifyConfirmedOnChain(saved, draft, targets, txHash);
-      return true;
+      return txHash;
     } catch (error) {
-      if (
-        error instanceof CommunityError &&
-        UNSETTLED_ACTIVATION_CODES.has(error.code)
-      ) {
-        return false;
+      if (!(error instanceof CommunityError)) throw error;
+      const reverted = error.code === "web2_activation_transaction_reverted";
+      if (!reverted && !UNSETTLED_ACTIVATION_CODES.has(error.code)) throw error;
+      // A signed record on the host names its transaction, and only that one counts.
+      if ((await host?.activationRecorded?.()) !== false) {
+        if (reverted) throw error;
+        return null;
       }
+      if (reverted) {
+        const failedAt = await finalFailure(txHash);
+        if (failedAt === null) return null;
+        const settled = await completedActivation(saved, draft, targets, failedAt);
+        if (settled === "none") {
+          // The same prepared approval, free for a new transaction.
+          await journal.save({
+            ...saved,
+            transactionHash: null,
+            confirmedOnChain: false,
+            activationPending: false,
+          });
+          throw new CommunityError("web2_activation_approval_failed", 409);
+        }
+        // The network gives two answers about one transaction.
+        if (settled === txHash) throw error;
+        return settled;
+      }
+      if (error.code !== "web2_activation_transaction_pending") return null;
+      try {
+        const settled = await completedActivation(saved, draft, targets);
+        return settled === "none" || settled === txHash ? null : settled;
+      } catch (other) {
+        // This transaction can still land. Only other settings end the wait.
+        if (other instanceof CommunityError && other.status === 409 && other.code.startsWith("web2_activation_"))
+          throw other;
+        return null;
+      }
+    }
+  }
+
+  /** The block in which this transaction failed, once it is safe and still
+   * there. A block that is not safe can be replaced, and the transaction then
+   * succeed. */
+  async function finalFailure(txHash: Hex): Promise<bigint | null> {
+    insist(chain, "web2_activation_unavailable", 503);
+    try {
+      const safe = await chain.client.getBlock({ blockTag: "safe" });
+      const receipt = await chain.client.getTransactionReceipt({ hash: txHash });
+      if (receipt.status !== "reverted" || receipt.transactionHash.toLowerCase() !== txHash ||
+          typeof safe.number !== "bigint" || receipt.blockNumber > safe.number) return null;
+      const block = await chain.client.getBlock({ blockNumber: receipt.blockNumber });
+      return block.hash?.toLowerCase() === receipt.blockHash.toLowerCase() ? receipt.blockNumber : null;
+    } catch {
+      throw new CommunityError("web2_activation_directory_unavailable", 503);
+    }
+  }
+
+  /** The transaction that put exactly the approved settings in place, "none"
+   * while the community has its first settings, or null until the network has
+   * confirmed it. Any other settings are refused. */
+  async function completedActivation(
+    saved: Web2ActivationSidecar,
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+    from?: bigint,
+  ): Promise<Hex | "none" | null> {
+    try {
+      const hash = await discoverCompletedActivationHash(saved, draft, targets, from);
+      if (hash !== saved.transactionHash)
+        await verifyConfirmedOnChain(saved, draft, targets, hash, { requireAtomicDualActivation: true });
+      return hash;
+    } catch (error) {
+      if (!(error instanceof CommunityError))
+        throw new CommunityError("web2_activation_directory_unavailable", 503);
+      if (error.code === "web2_activation_transaction_required") return "none";
+      if (UNSETTLED_ACTIVATION_CODES.has(error.code)) return null;
       throw error;
     }
   }
@@ -1308,14 +1389,7 @@ export async function createWeb2ActivationSetup(
       }
       const read = await activationDirectory(draft, targets);
       if (read.eligibility.status !== "available") {
-        const error = new CommunityError(
-          read.eligibility.reason === "safe_block_stale"
-            ? "web2_safe_block_stale"
-            : "web2_activation_directory_unavailable",
-          503,
-        );
-        error.cause = read.eligibility;
-        throw error;
+        throw unusableRead(read.eligibility, "web2_activation_directory_unavailable");
       }
       insist(
         read.config.configurationRevision === 1 &&
@@ -1446,10 +1520,8 @@ export async function createWeb2ActivationSetup(
         };
         await journal.save(current);
       }
-      if (!(await tryVerifyConfirmedOnChain(current, draft, targets, txHash))) {
-        return;
-      }
-      await completeConfirmedActivation(current, draft, txHash);
+      const settled = await settledActivation(current, draft, targets, txHash);
+      if (settled) await completeConfirmedActivation(current, draft, settled);
       return;
     }
 
@@ -1469,7 +1541,8 @@ export async function createWeb2ActivationSetup(
         });
         txHash = recoveredTxHash;
       } else {
-        if (!(await tryVerifyConfirmedOnChain(saved, draft, targets, txHash))) {
+        const settled = await settledActivation(saved, draft, targets, txHash);
+        if (!settled) {
           if (!saved.activationPending) {
             await journal.save({
               ...saved,
@@ -1479,6 +1552,7 @@ export async function createWeb2ActivationSetup(
           if (host.firstActivation) await resendActivationTransaction(directory, chain.client, txHash);
           return;
         }
+        txHash = settled;
       }
       await completeConfirmedActivation(saved, draft, txHash);
       return;

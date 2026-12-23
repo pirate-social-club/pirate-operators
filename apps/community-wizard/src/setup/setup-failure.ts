@@ -188,6 +188,8 @@ export function shouldPollWeb2State(input: {
 
 /** How often the page checks whether publishing has been delivered. */
 export const PUBLISHING_DELIVERY_POLL_MS = 15_000;
+/** A little more than the minute for which the server keeps its last read. */
+export const POSTING_WALLET_POLL_MS = 62_000;
 
 /** True when an approved install plan is durably saved and its apply has not
  * yet been confirmed running, so Try again can observe once and finish the

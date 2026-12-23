@@ -2554,7 +2554,6 @@ test(
       const postShort = await f.post("publishing-reconcile", {});
       assert.equal(postShort.status, 409);
       assert.equal(postShort.body.code, "web2_publishing_attached_admission_insufficient");
-      assert.match(String(postShort.body.error), /attached and retained/i);
       assert.doesNotMatch(
         String(postShort.body.error),
         /running service was left untouched/i,

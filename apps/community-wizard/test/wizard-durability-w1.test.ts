@@ -509,7 +509,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   );
   const stopped1 = stoppedFailureFromError(err1);
   assert.equal(stopped1.code, "web2_private_practice_activation_plan_missing");
-  assert.match(stopped1.detail ?? "", /retained original installation plan is missing/);
+  assert.match(stopped1.detail ?? "", /saved installation plan is missing/);
 
   // 2. Unknown snake-case AssertionError -> coded 409 with safe fallback message.
   mode = "unknown-assertion";
@@ -519,7 +519,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   assert.ok(err2 instanceof Error);
   assert.equal((err2 as { status?: number }).status, 409);
   assert.equal((err2 as { code?: string }).code, "web2_custom_invariant_failed");
-  assert.match(err2.message, /This Web2 step did not complete/);
+  assert.equal(err2.message, "This step didn’t finish. Try again.");
 
   // 3. Snake-case *_unavailable AssertionError -> coded 503.
   mode = "unavailable-assertion";
@@ -563,7 +563,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   assert.equal(res5.status, 502);
   const body5 = (await res5.json()) as { code?: string; error: string };
   assert.equal(body5.code, undefined);
-  assert.match(body5.error, /Provider errors are withheld/);
+  assert.equal(body5.error, "This step didn’t finish. Try again. If this message returns, ask the administrator.");
 
   // 6. Coded CommunityError 409 behaves identically.
   mode = "community-409";
@@ -926,7 +926,7 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
     getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       const all = [
         makeConfigLog(1n, zeroAddress, rev1Sha, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
-        ...(latestHead >= 25n && rev2Uri
+        ...(latestHead >= 25n && rev2Uri && actReceiptState !== "reverted"
           ? [
               makeConfigLog(
                 2n,
@@ -944,7 +944,7 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
       return all.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock);
     },
     readContract: async (args: { address: Address; functionName: string; blockNumber?: bigint }) => {
-      const rev = (args.blockNumber ?? latestHead) >= 25n && rev2Uri ? 2n : 1n;
+      const rev = (args.blockNumber ?? latestHead) >= 25n && rev2Uri && actReceiptState !== "reverted" ? 2n : 1n;
       if (args.address.toLowerCase() === directory) {
         switch (args.functionName) {
           case "getCommunity":
@@ -1016,9 +1016,10 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
   const { communityId: _c, communityKey: _k, installationId: _i, ...dirDeployment } =
     directoryProfile;
 
-  const openSetup = () =>
+  const openSetup = (activationRecorded?: () => Promise<boolean>) =>
     createWeb2ActivationSetup(dir, {
       activation: {
+        ...(activationRecorded && { activationRecorded }),
         template,
         chain: {
           client: mockClient,
@@ -1125,6 +1126,32 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
       err.code === "web2_activation_transaction_reverted",
   );
   assert.equal(hostActivateCalls, 0);
+
+  // A failed approval can be given again, but only once the chain is sure of
+  // the failure and the host keeps no record that names this transaction.
+  const beforeRepeat = await readFile(join(dir, "web2-activation-sidecar.json"), "utf8");
+  const repeatable = await openSetup(async () => false);
+  await repeatable.act("activation-reconcile", {}, draft);
+  assert.equal(repeatable.snapshot()?.transactionHash, actTxHash);
+  latestHead = safeHead = 25n;
+  const recorded = await openSetup(async () => true);
+  await assert.rejects(
+    () => recorded.act("activation-reconcile", {}, draft),
+    (err: unknown) => err instanceof CommunityError && err.code === "web2_activation_transaction_reverted",
+  );
+  assert.equal(recorded.snapshot()?.transactionHash, actTxHash);
+  await assert.rejects(
+    () => repeatable.act("activation-reconcile", {}, draft),
+    (err: unknown) => err instanceof CommunityError && err.status === 409 &&
+      err.code === "web2_activation_approval_failed",
+  );
+  const again = (await openSetup(async () => false)).snapshot()!;
+  assert.equal(again.transactionHash, null);
+  assert.equal(again.waitingForSafeBlock, false);
+  assert.equal(again.requestDigest, prepared.requestDigest);
+  assert.equal(hostActivateCalls, 0);
+  await writeFile(join(dir, "web2-activation-sidecar.json"), beforeRepeat, { mode: 0o600 });
+  latestHead = safeHead = 12n;
 
   // 5. Fail-closed check: latest catches up, but dance contract is not admitted -> rejects 409!
   actReceiptState = "success";
@@ -1369,6 +1396,9 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   ]);
 
   let latestHead = 12n, safeHead = 12n;
+  // A second approval of the same batch, sent after the first one worked.
+  const secondTxHash = hashText("lost-hash-act-tx-2");
+  let secondReceipt: "reverted" | "missing" = "reverted";
   let rev2Uri = "";
   let rev2Sha: Hex = ("0x" + "0".repeat(64)) as Hex;
   let validFromSaved = 0n;
@@ -1600,6 +1630,9 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
           ],
         };
       }
+      if (hash.toLowerCase() === secondTxHash && secondReceipt === "reverted")
+        return { status: "reverted", transactionHash: secondTxHash, blockNumber: 25n,
+          blockHash: actBlockHash, transactionIndex: 1, logs: [] };
       throw new TransactionReceiptNotFoundError({ hash });
     },
     getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
@@ -1716,6 +1749,7 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
     directoryProfile;
 
   let registrationMayMove = false;
+  let clock = nowSec;
   const openSetup = (directory = dir) =>
     createWeb2ActivationSetup(directory, {
       activation: {
@@ -1731,13 +1765,14 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
               headers: { "content-type": "application/json" },
             });
           },
-          now: () => nowSec,
+          now: () => clock,
           maxSafeBlockAgeSeconds: 120n,
           deployment: dirDeployment,
           registrar,
           registrarRevision: 1n,
         },
         registrationMayMove: async () => registrationMayMove,
+        activationRecorded: async () => false,
         activate: async (input) => {
           hostActivateCalls++;
           activatedTxHash = input.activationTransactionHash;
@@ -1815,6 +1850,13 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   assert.equal(restarted.snapshot()?.transactionHash, null);
   assert.equal(restarted.snapshot()?.live, false);
 
+  // The newest block is ahead of this server's clock. That is not "none yet",
+  // which would offer the approval once more.
+  clock = actBlockTs - 1n;
+  await assert.rejects(restarted.act("activation-reconcile", {}, draft), {
+    code: "web2_server_clock_behind", status: 503,
+  });
+  clock = nowSec;
   await assert.rejects(restarted.act("activation-reconcile", {}, draft), {
     code: "web2_activation_safe_block_pending", status: 503,
   });
@@ -1850,6 +1892,58 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   assert.equal(moved.snapshot()?.live, true);
   assert.equal(moved.snapshot()?.transactionHash, actTxHash);
   registrationMayMove = false;
+
+  // The recorded approval fails, or never lands, because an earlier one worked.
+  // Setup finishes with the one that worked.
+  const second = async () => {
+    const at = await mkdtemp(join(tmpdir(), "web2-second-approval-"));
+    t.after(() => rm(at, { recursive: true, force: true }));
+    await cp(join(dir, "web2-activation-sidecar.json"), join(at, "web2-activation-sidecar.json"));
+    const opened = await openSetup(at);
+    return { at, opened, confirm: () => opened.act("activation-confirm",
+      { transactionHash: secondTxHash, requestDigest: opened.snapshot()!.requestDigest }, draft) };
+  };
+  for (const outcome of ["reverted", "missing"] as const) {
+    secondReceipt = outcome;
+    activatedTxHash = null;
+    hostActivateCalls = 0;
+    safeHead = 12n;
+    const { at, opened, confirm } = await second();
+    await confirm();
+    assert.equal(opened.snapshot()?.transactionHash, secondTxHash);
+    assert.equal(opened.snapshot()?.waitingForSafeBlock, true);
+    assert.equal(hostActivateCalls, 0);
+    safeHead = latestHead;
+    // Also after a restart.
+    const later = await openSetup(at);
+    await later.act("activation-reconcile", {}, draft);
+    assert.equal(later.snapshot()?.live, true);
+    assert.equal(later.snapshot()?.transactionHash, actTxHash);
+    assert.equal(activatedTxHash, actTxHash);
+    assert.equal(hostActivateCalls, 1);
+  }
+
+  // Revision 2 holds something else: setup stops, says so and changes nothing.
+  const approvedPin = { uri: rev2Uri, sha: rev2Sha };
+  const otherConfig = { ...JSON.parse(new TextDecoder().decode(ipfsStore.get(rev2Uri.slice("ipfs://".length))!)),
+    app: { label: "Another name", origin } };
+  const otherBytes = new TextEncoder().encode(canonical(otherConfig));
+  const otherPin = await preparePin(otherBytes, "application/json");
+  ipfsStore.set(otherPin.uri.slice("ipfs://".length), otherBytes);
+  rev2Uri = otherPin.uri;
+  rev2Sha = hashJson(otherConfig);
+  hostActivateCalls = 0;
+  for (const outcome of ["reverted", "missing"] as const) {
+    secondReceipt = outcome;
+    const { opened, confirm } = await second();
+    for (const attempt of [confirm, () => opened.act("activation-reconcile", {}, draft)])
+      await assert.rejects(attempt, { code: "web2_activation_configuration_mismatch", status: 409 });
+    assert.equal(opened.snapshot()?.transactionHash, secondTxHash);
+    assert.equal(opened.snapshot()?.live, false);
+  }
+  assert.equal(hostActivateCalls, 0);
+  rev2Uri = approvedPin.uri;
+  rev2Sha = approvedPin.sha;
   admissionChecks = hostActivateCalls = runtimeActivateCalls = 0;
 
   await restarted.act("activation-reconcile", {}, draft);

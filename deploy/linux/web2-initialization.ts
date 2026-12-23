@@ -1,6 +1,6 @@
 import { nativeCanonical } from "../../packages/community/native-business-binding.ts";
 import { web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
-import { validateAppendOnlyMigrationTransition } from "./web2-append-only-migrations.ts";
+import { REVIEWED_APPEND_ONLY_MIGRATIONS, validateAppendOnlyMigrationTransition } from "./web2-append-only-migrations.ts";
 
 /** Explicit fresh-Web2 schema selection, not a numbered migration or upgrade.
  * The installed release pins the complete plan. Owning SQL guards and the
@@ -291,11 +291,8 @@ export async function upgradeWeb2Schema(
     const counts: Array<{ table: string; count: number }> = [];
     for (const table of [
       ...populatedTables,
-      ...(transition.allowedAlteredTables.includes("reward_inventory") ? ["reward_inventory"] : []),
-      // A rebuilt table must come back with every row it had.
-      ...(transition.allowedAlteredTables.includes("study_attempts")
-        ? ["study_attempts"]
-        : []),
+      // A changed table must come back with every row it had.
+      ...new Set(transition.allowedAlteredTables),
     ]) {
       const exists = await db
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name=?")
@@ -337,10 +334,12 @@ export async function upgradeWeb2Schema(
       .map((entry) => `AND (SELECT count(*) FROM ${entry.table})=${entry.count}`)
       .join(" ");
     const allowedAltered = new Set(transition.allowedAlteredTables);
-    for (const table of allowedAltered) {
-      if (table !== "reward_offers" && table !== "study_attempts" && table !== "reward_inventory") {
-        throw Error("web2_upgrade_unreviewed_migration_append_profile");
-      }
+    const added = new Map<string, string>(), rebuilt = new Set<string>();
+    for (const { name } of transition.appended) {
+      const { alters, adds } = REVIEWED_APPEND_ONLY_MIGRATIONS.find((row) => row.name === name)!;
+      if (alters && adds) added.set(alters, (added.get(alters) ?? "") + adds.map((column) => ", " + column).join(""));
+      else if (alters === "study_attempts") rebuilt.add(alters);
+      else if (alters) throw Error("web2_upgrade_unreviewed_migration_append_profile");
     }
     const excludeAllowedAlteredSql = transition.allowedAlteredTables
       .map(
@@ -349,20 +348,23 @@ export async function upgradeWeb2Schema(
       )
       .join(" ");
     const verifyAllowedAlteredSql = [
-      ...(allowedAltered.has("reward_offers")
-        ? [
-            `AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reward_offers' AND sql LIKE '%settled_at INTEGER%')`,
-          ]
-        : []),
+      // The table is the old one with exactly these columns. SQLite writes them
+      // after the last column, before any constraint of the table. A table that
+      // an earlier migration of this same step made or rebuilt has no old text
+      // to compare with. Its statements are pinned.
+      ...[...added].map(([table, columns]) => {
+        const text = columns.replaceAll("'", "''");
+        return `AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='${table}' AND instr(sql,'${text}')>0)` +
+          (rebuilt.has(table) ? "" : ` AND NOT EXISTS(
+              SELECT 1 FROM json_each((SELECT schema_json FROM _pirate_web2_schema WHERE singleton=1)) AS p
+              JOIN sqlite_schema AS s ON s.type='table' AND s.name='${table}'
+              WHERE json_extract(p.value,'$[0]')='table' AND json_extract(p.value,'$[1]')=s.name
+                AND replace(s.sql,'${text}','') IS NOT json_extract(p.value,'$[3]')
+            )`);
+      }),
       ...(allowedAltered.has("reward_inventory")
         ? [
-            `AND EXISTS(
-              SELECT 1 FROM json_each((SELECT schema_json FROM _pirate_web2_schema WHERE singleton=1)) AS p
-              JOIN sqlite_schema AS s ON s.type='table' AND s.name='reward_inventory'
-              WHERE json_extract(p.value,'$[0]')='table' AND json_extract(p.value,'$[1]')=s.name
-                AND s.sql=substr(json_extract(p.value,'$[3]'),1,length(json_extract(p.value,'$[3]'))-1)
-                  || ', funding_high TEXT, audit_high TEXT)'
-            ) AND NOT EXISTS(SELECT 1 FROM reward_inventory WHERE funding_high IS NOT NULL OR audit_high IS NOT NULL)
+            `AND NOT EXISTS(SELECT 1 FROM reward_inventory WHERE funding_high IS NOT NULL OR audit_high IS NOT NULL)
               AND NOT EXISTS(SELECT 1 FROM reward_anchor_slots)`,
           ]
         : []),
