@@ -1323,7 +1323,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect
         .poll(() => posts.nth(0).locator("video").evaluate((video: HTMLVideoElement) => video.currentTime))
         .toBeGreaterThan(0.2);
-      await page.getByRole("tab", { name: "Songs", exact: true }).click();
+      await page.getByRole("button", { name: "Songs", exact: true }).click();
       await expect(posts).toHaveCount(2);
     });
 

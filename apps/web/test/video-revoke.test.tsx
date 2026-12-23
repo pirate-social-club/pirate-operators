@@ -44,6 +44,9 @@ function pendingResponse() {
   return { promise, resolve };
 }
 
+// The menu scrolls to its trigger, which jsdom cannot.
+Element.prototype.scrollIntoView ??= () => {};
+
 let dispose: () => void;
 afterEach(() => {
   dispose?.();
