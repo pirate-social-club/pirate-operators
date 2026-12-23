@@ -89,8 +89,8 @@ export function LiveRewardOperator(props: {
       clearTimeout(deadline);
     }
   }
-  // The reply to a step can be lost after the step took effect, so the list is
-  // read again until it comes. A payment that may be out is then looked for.
+  // A payment went to the wallet and the service's reply was lost. The list is
+  // read again until it comes, and the payment is then looked for.
   const [outdated, setOutdated] = createSignal(false);
   createEffect(outdated, (active) => {
     if (!active) return;
@@ -117,7 +117,6 @@ export function LiveRewardOperator(props: {
       if (initialLoad) setNotice("");
       setOutdated(false);
     } catch (error) {
-      if (!initialLoad) setOutdated(true);
       setNotice(
         error instanceof Error
           ? (error as Error & { code?: string }).code ===
@@ -384,6 +383,7 @@ export function LiveRewardOperator(props: {
               busy={busy()}
               unconfirmed={unconfirmed()}
               onCheckAgain={() => looking?.again()}
+              onReplyLost={() => setOutdated(true)}
               data={data}
               run={run}
               sign={props.sign}

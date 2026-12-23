@@ -23,6 +23,8 @@ export function RewardPaymentPanel(props: {
   /** Looked for without an answer for a while. */
   unconfirmed: boolean;
   onCheckAgain: () => void;
+  /** The wallet step reached the service, and its end is not known here. */
+  onReplyLost: () => void;
   data: RewardsData;
   run: (work: () => Promise<void>) => Promise<void>;
   sign?: typeof signRewardPayment;
@@ -33,17 +35,20 @@ export function RewardPaymentPanel(props: {
     if (!selected) return;
     const { payment, action } = selected,
       attemptId = crypto.randomUUID();
-    let keepReview = false;
+    let keepReview = false,
+      dispatched = false;
     try {
       const result = await (props.sign ?? signRewardPayment)(
         payment,
         action,
         attemptId,
-        () =>
-          props.data.operation<RewardPayment>(
+        () => {
+          dispatched = true;
+          return props.data.operation<RewardPayment>(
             `/payments/${payment.paymentId}/dispatch`,
             { action, attemptId },
-          ),
+          );
+        },
       );
       await props.data.operation(`/payments/${payment.paymentId}/outcome`, {
         attemptId,
@@ -56,6 +61,7 @@ export function RewardPaymentPanel(props: {
       );
     } catch (error) {
       keepReview = error instanceof RewardWalletAccountError;
+      if (dispatched) props.onReplyLost();
       throw error;
     } finally {
       if (!keepReview) props.onSelect(null);
