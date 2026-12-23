@@ -61,7 +61,7 @@ test("when the handle service fails, the post goes through without one", async (
   await expect(page.getByRole("button", { name: "Post", exact: true })).toBeEnabled();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Post", exact: true }).click();
-  const required = page.getByRole("dialog", { name: "Choose your handle" });
+  const required = page.getByRole("dialog");
   await expect(required.getByText("Couldn’t claim handle")).toBeVisible();
   await required.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -82,8 +82,8 @@ test("claiming a .pirate handle and publishing a song credits the feed card to t
   await expect(offer).toBeVisible();
   await expect(offer.getByText("Available.")).toBeVisible();
   await offer.getByRole("button", { name: "Claim handle" }).click();
-  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
-  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
+  const ready = page.getByRole("dialog", { name: "quiet-harbor-4821.pirate" });
+  await expect(ready.getByText("Your handle is ready.")).toBeVisible({ timeout: 15_000 });
   await ready.getByRole("button", { name: "Done", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
@@ -158,8 +158,8 @@ test("a pre-existing profile displayName is kept when a .pirate handle is claime
   await expect(offer).toBeVisible();
   await expect(offer.getByText("Available.")).toBeVisible();
   await offer.getByRole("button", { name: "Claim handle" }).click();
-  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
-  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
+  const ready = page.getByRole("dialog", { name: "quiet-harbor-4821.pirate" });
+  await expect(ready.getByText("Your handle is ready.")).toBeVisible({ timeout: 15_000 });
   await ready.getByRole("button", { name: "Done", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
@@ -195,8 +195,8 @@ test("a song posted before the claim sync initially shows the fallback label and
   // Claim the handle; the pre-existing song fixes itself to the handle without a reload.
   await expect(offer.getByText("Available.")).toBeVisible();
   await offer.getByRole("button", { name: "Claim handle" }).click();
-  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
-  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible({ timeout: 15_000 });
+  const ready = page.getByRole("dialog", { name: "quiet-harbor-4821.pirate" });
+  await expect(ready.getByText("Your handle is ready.")).toBeVisible({ timeout: 15_000 });
   await ready.getByRole("button", { name: "Done", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
@@ -245,7 +245,7 @@ test("a handle the chain takes over ten minutes to confirm is never called a fai
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.clock.install();
   await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
-  const offer = page.getByRole("dialog", { name: "Choose your handle" });
+  const offer = page.getByRole("dialog");
   const slow = await slowClaim(page, offer);
   await page.goto(origin + "/#/");
   await slow.claim();
@@ -256,8 +256,8 @@ test("a handle the chain takes over ten minutes to confirm is never called a fai
   }
   slow.become("consumed");
   await slow.pass(0.1);
-  const ready = page.getByRole("dialog", { name: "Your handle is ready" });
-  await expect(ready.getByText("quiet-harbor-4821.pirate")).toBeVisible();
+  const ready = page.getByRole("dialog", { name: "quiet-harbor-4821.pirate" });
+  await expect(ready.getByText("Your handle is ready.")).toBeVisible();
 });
 
 test("an optional sheet can be left while confirming, and the first post still waits for the handle", async ({ page }) => {
@@ -265,7 +265,7 @@ test("an optional sheet can be left while confirming, and the first post still w
   await page.setViewportSize({ width: 390, height: 844 });
   await page.clock.install();
   await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
-  const sheet = page.getByRole("dialog", { name: "Choose your handle" });
+  const sheet = page.getByRole("dialog");
   const slow = await slowClaim(page, sheet), leave = sheet.getByRole("button", { name: "Continue", exact: true });
   await page.goto(origin + "/#/");
   await slow.claim();
@@ -296,7 +296,7 @@ test("an optional sheet can be left while confirming, and the first post still w
 test("a refused claim read says so at once", async ({ page }) => {
   await page.clock.install();
   await serve(page, true, false, true, "strict-origin", { membership: false, pirateNames: true });
-  const offer = page.getByRole("dialog", { name: "Choose your handle" });
+  const offer = page.getByRole("dialog");
   const slow = await slowClaim(page, offer);
   await page.route(`${origin}/api/pirate-names/claims/*`, (route) =>
     route.fulfill({ status: 404, json: { error: "claim_not_found", message: "fixture refusal" } }));

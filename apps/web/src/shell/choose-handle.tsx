@@ -59,7 +59,6 @@ export function ChooseHandle(props: ChooseHandleProps) {
     <Modal open={props.state.mode !== null} forceMobile={props.forceMobile}
       onOpenChange={(open) => { if (!open && closable()) props.onClose(); }}>
       <ModalContent
-        aria-label={phase() === "done" ? "Your handle is ready" : "Choose your handle"}
         mobileSide="bottom"
         hideCloseButton={!closable()}
         hideCloseButtonOnMobile
@@ -72,7 +71,7 @@ export function ChooseHandle(props: ChooseHandleProps) {
             event.preventDefault(); target.focus({ preventScroll: true });
           }
         }}
-        class="flex max-h-[90dvh] min-h-[252px] w-full max-w-[440px] flex-col justify-center gap-0 overflow-y-auto px-5 py-[31px] max-md:max-w-none"
+        class="flex max-h-[90dvh] min-h-[252px] w-full max-w-[440px] flex-col justify-center gap-0 overflow-y-auto outline-none px-5 py-[31px] max-md:max-w-none"
       >
         <div data-handle-phase={phase()} data-handle-mode={props.state.mode ?? "closed"}>
           <Show when={choosing()} fallback={
@@ -81,13 +80,11 @@ export function ChooseHandle(props: ChooseHandleProps) {
                 aria-busy={phase() === "getting" ? "true" : undefined}>
                 <StatusGlyph kind={message().kind}
                   class={message().kind === "waiting" ? "text-primary" : undefined} />
-                <ModalTitle class="mt-4 max-w-full break-all text-center text-xl font-semibold leading-7"
-                  dir={phase() === "done" ? "ltr" : undefined}>
-                  {message().title}
+                <ModalTitle class="mt-4 max-w-full break-all text-center text-xl font-semibold leading-7">
+                  <bdi>{message().title}</bdi>
                 </ModalTitle>
-                <p class="mt-2 max-w-full break-all text-base leading-6 text-muted-foreground"
-                  dir={phase() === "getting" ? "ltr" : undefined}>
-                  {message().line}
+                <p class="mt-2 max-w-full break-all text-base leading-6 text-muted-foreground">
+                  <bdi>{message().line}</bdi>
                 </p>
               </div>
               <Show when={message().button}>

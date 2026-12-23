@@ -39,7 +39,7 @@ export function SignInSheet(props: SignInSheetProps) {
       }}
     >
       <ModalContent
-        class="flex h-[220px] w-full max-w-[440px] flex-col items-center justify-center gap-0 px-5 py-0 max-md:max-w-none"
+        class="flex h-[220px] outline-none w-full max-w-[440px] flex-col items-center justify-center gap-0 px-5 py-0 max-md:max-w-none"
         hideCloseButton
       >
         <div

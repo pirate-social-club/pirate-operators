@@ -88,8 +88,8 @@ function Preview(props: {
 }
 
 const body = (canvasElement: HTMLElement) => within(canvasElement.ownerDocument.body);
-async function sheet(canvasElement: HTMLElement) {
-  const dialog = await body(canvasElement).findByRole("dialog", { name: "Choose your handle" });
+async function sheet(canvasElement: HTMLElement, name = "Choose your handle") {
+  const dialog = await body(canvasElement).findByRole("dialog", { name });
   return within(dialog);
 }
 /** Nothing jumps when the state changes. */
@@ -231,7 +231,7 @@ export const RequiredStillConfirming: Story = {
     await expect(await dialog.findByText("Still claiming handle…", undefined, { timeout: 3000 })).toBeVisible();
     await expect(dialog.queryByRole("button", { name: "Continue" })).toBeNull();
     await userEvent.keyboard("{Escape}");
-    await expect(body(canvasElement).getByRole("dialog", { name: "Choose your handle" })).toBeVisible();
+    await expect(body(canvasElement).getByRole("dialog", { name: "Still claiming handle…" })).toBeVisible();
   },
 };
 
@@ -242,8 +242,8 @@ export const Done: Story = {
     await dialog.findByText("Available.");
     await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
     // Pending is never shown as yours; only the settled claim says ready.
-    const ready = await body(canvasElement).findByRole("dialog", { name: "Your handle is ready" });
-    await expect(within(ready).getByText("quiet-harbor-4821.pirate")).toBeVisible();
+    const ready = await body(canvasElement).findByRole("dialog", { name: "quiet-harbor-4821.pirate" });
+    await expect(within(ready).getByText("Your handle is ready.")).toBeVisible();
     await expectOneHeight(canvasElement);
     await userEvent.click(within(ready).getByRole("button", { name: "Done" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
@@ -257,7 +257,7 @@ export const CouldNotGetIt: Story = {
     })} />
   ),
   play: async ({ canvasElement }) => {
-    const dialog = await sheet(canvasElement);
+    const dialog = await sheet(canvasElement, "Couldn’t claim handle");
     await expect(await dialog.findByText("Couldn’t claim handle")).toBeVisible();
     await userEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
