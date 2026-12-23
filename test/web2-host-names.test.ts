@@ -151,7 +151,7 @@ class Machine(m.Host):
     setup, keys, library = base / "s", base / "k", base / "lib"
     def own(self, path): pass
     def identity(self): return {}
-    def tools(self, release): return [node, "--import", str(repo / "node_modules/tsx/dist/loader.mjs")], repo / "deploy/linux"
+    def tools(self, release): return [node, "--import", str(repo / "apps/community-wizard/node_modules/tsx/dist/loader.mjs")], repo / "deploy/linux"
     def low_ports_restricted(self): return low
 s = m.Setup(Machine(), {"hostname": "${hostname}", "serverIpv4": "${serverIpv4}", "features": [], "drawingSender": False, "serviceUser": "u",
     "ports": {"front": ${front}, "inner": ${inner}, "upstream": 3}, "shipment": {"sha256": "1"}, **more})
@@ -176,7 +176,7 @@ except m.Stop as stop: print(json.dumps(stop.report))
   const until = async <T>(read: () => Promise<T>) => {
     for (const deadline = performance.now() + 30_000;;) {
       try { return await read(); } catch (error) {
-        if (performance.now() > deadline || child.exitCode !== null) throw error;
+        if (performance.now() > deadline || child.exitCode !== null) throw new Error("setup said " + JSON.stringify(rows), { cause: error });
         await new Promise(resolve => setTimeout(resolve, 50));
       }
     }
