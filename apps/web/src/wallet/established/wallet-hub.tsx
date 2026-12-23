@@ -8,7 +8,6 @@ import {
   CardHeader,
   IconArrowDown,
   IconArrowUp,
-  IconArrowsClockwise,
   IconWallet,
   Type,
 } from "../../design-system.ts";
@@ -132,14 +131,14 @@ export function WalletHub(props: WalletHubProps) {
           </Show>
           <Show when={props.onRefresh}>
             <Button
-              size="icon"
+              size="sm"
               variant="ghost"
               aria-label="Refresh balances"
               aria-busy={props.walletActionsPending ? "true" : "false"}
               disabled={props.walletActionsPending || !props.walletAddress}
               onClick={() => props.onRefresh?.()}
             >
-              <IconArrowsClockwise class="size-5" aria-hidden="true" />
+              {props.walletActionsPending ? "Refreshing…" : "Refresh"}
             </Button>
           </Show>
           <Show when={props.showChangeWalletAction !== false}>

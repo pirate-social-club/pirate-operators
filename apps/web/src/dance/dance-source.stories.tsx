@@ -143,14 +143,52 @@ export const UnknownSubmission = {
       throw new globalThis.Error("An acknowledged submission is not a verdict");
   },
 };
-export const PermissionRefused = { render: render("permission") };
-export const NoCamera = { render: render("no_camera") };
-export const CameraBusy = { render: render("camera_busy") };
-export const RecordingStopped = { render: render("take_stopped") };
-export const PhoneTurned = { render: render("take_turned") };
-export const LeftThePage = { render: render("take_left") };
-export const UnusableRecording = { render: render("take_unusable") };
-export const OutOfSpace = { render: render("storage_full") };
+/** Goes as far as the failure, so the story ends on the drawn screen. */
+const failed = (mode: DanceStoryMode, then: string[] = [], title?: string) => ({
+  render: render(mode),
+  globals: { viewport: { value: "dancePhone" } },
+  play: async ({ canvasElement: root }: { canvasElement: HTMLElement }) => {
+    (await button(root, "Open Dance 1 · 8.013 s")).click();
+    if (await assertDesktopNoPosting(root)) return;
+    for (const label of ["Do this dance", ...then]) (await button(root, label)).click();
+    for (let n = 0; n < 300; n++) {
+      const alert = root.querySelector('[role="alert"]')?.textContent;
+      if (alert && (!title || alert.includes(title))) return;
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+    throw new globalThis.Error("Expected the failure screen: " + root.textContent);
+  },
+});
+export const PermissionRefused = failed("permission");
+export const NoCamera = failed("no_camera");
+export const CameraBusy = failed("camera_busy");
+export const RecordingStopped = failed("take_stopped", ["Record"]);
+export const PhoneTurned = failed("take_turned", ["Record"]);
+export const LeftThePage = failed("take_left", ["Record"]);
+export const UnusableRecording = failed("take_unusable", ["Record"]);
+export const OutOfSpace = failed("storage_full", ["Record"]);
+export const ConnectionLost = failed("offline", ["Record"], "Connection lost");
+/** The take stays on screen while the dancer is still here. The drawn screen
+ * replaces it only for a dancer who comes back later. */
+export const SubmissionUnconfirmed = {
+  render: render("unknown"),
+  globals: { viewport: { value: "dancePhone" } },
+  play: async ({ canvasElement: root }: { canvasElement: HTMLElement }) => {
+    if (!(await frame(root))) return;
+    (await button(root, "Record")).click();
+    (await button(root, "Submit for review")).click();
+    await button(root, "Resume submission");
+  },
+};
+export const CheckFailed = {
+  render: render("check_failed"),
+  globals: { viewport: { value: "dancePhone" } },
+  play: async ({ canvasElement: root }: { canvasElement: HTMLElement }) => {
+    await button(root, "Check again");
+    if (!root.textContent?.includes("Couldn’t check your dance"))
+      throw new globalThis.Error("Expected the failed check: " + root.textContent);
+  },
+};
 export const AlreadyWaiting = { render: render("pending") };
 export const SubmittedReview = { render: render("submitted_review") };
 export const PassedVerdict = {

@@ -44,6 +44,8 @@ Sometimes the network has not confirmed a recent state yet. The page and the com
 
 The upgrade asks the network once more after the site has stopped. If the network is late at that moment, the site stays closed for up to ten minutes more. After that the old version returns, and the owner must approve again.
 
+On a site with paid Live, the command does not stop the site while a live runs, a paid live has not been broadcast, or a replay is not finished. It ends with 1 and `live_work_unfinished`, and `next` says what to wait for. On a site with prizes it ends the same way with `reward_payment_unfinished` while a prize payment from an earlier version is open in the wallet: settle it on the running site first. An approval that the owner has given stays good. If such work begins in the last moment before the stop, the old version returns and the command names it as `reason`.
+
 After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did.
 
 ## If it is interrupted

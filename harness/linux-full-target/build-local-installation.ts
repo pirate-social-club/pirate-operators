@@ -37,7 +37,7 @@ export function installationEntryPoints(profile:CandidateBuildOptions["profile"]
     "web2-upgrade-prepare-cli","web2-host-provision-cli","web2-release-build-cli",
     "web2-host-issuer-cli","web2-host-successor-issuer","web2-host-agent-cli","web2-managed-delivery-cli",
     // web2-host-setup-cli.py runs these on a host that has only the shipment.
-    "web2-host-compose-cli","web2-host-session-cli","web2-lifetime-preflight","web2-provisioning-preflight","docker-image-identity"]
+    "web2-host-compose-cli","web2-host-names-cli","web2-host-session-cli","web2-lifetime-preflight","web2-provisioning-preflight","docker-image-identity"]
   :["local-install-main"];
  return files.map((file,index)=>{
   const source="deploy/linux/"+file+".ts";

@@ -3,13 +3,18 @@
  * - a payment that was never opened, is final or belongs to PayOnce blocks it;
  * - a site without prizes, or without the table, is blocked;
  * - missing, doubled or unreadable state counts as settled;
+ * - `community-upgrade` learns of it only after the stop, or under another name;
  * - only one of the two checks around the stop is there. */
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { signRecord } from "../deploy/linux/installed-records.ts";
 import { requireNoOldRewardPayment } from "../deploy/linux/web2-reward-payment-state.ts";
 
 type Policy = Parameters<typeof requireNoOldRewardPayment>[0];
@@ -98,6 +103,30 @@ test("reward payments are judged from exactly one readable application database"
   await assert.rejects(f.check(), UNAVAILABLE);
   await rm(second);
   await assert.rejects(f.check(), IN_FLIGHT);
+});
+
+test("community-upgrade asks the same question of the installed site", async t => {
+  const f = await application(t);
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const trust = { keyId: "site", spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const signed = (body: object) => signRecord(body, trust, privateKey.export({ format: "der", type: "pkcs8" }));
+  const folder = join(f.root, "../site"), service = join(folder, "service.json");
+  await mkdir(join(folder, "service-secrets"), { recursive: true, mode: 0o700 });
+  await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/release" }) }), { mode: 0o600 });
+  await writeFile(join(folder, "service-secrets/backend.json"), JSON.stringify({ bindingPolicy: signed({
+    graph: { releaseRoot: "/srv/release", stateRoots: { database: f.root } }, privatePractice: { rewards: {} },
+  }) }), { mode: 0o600 });
+  const ask = async () => {
+    const going = promisify(execFile)(process.execPath, ["deploy/linux/web2-upgrade-host-facts.ts", "reward-payments"]);
+    going.child.stdin!.end(JSON.stringify({ service }));
+    return JSON.parse((await going).stdout);
+  };
+  f.only("submitted", oldId, 2);
+  assert.deepEqual(await ask(), { code: "web2_upgrade_old_reward_payment_in_flight" });
+  f.only("confirmed", oldId, 2);
+  assert.deepEqual(await ask(), { code: null });
+  f.db.exec("DROP TABLE _pirate_web2_schema");
+  assert.deepEqual(await ask(), { code: "web2_upgrade_reward_payment_state_unavailable" });
 });
 
 test("the upgrade checks reward payments before the stop and again before the backup", async () => {

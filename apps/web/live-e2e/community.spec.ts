@@ -299,7 +299,7 @@ test("fresh anonymous browser loads the real client, offers sign-in and preserve
     page.getByRole("button", { name: "Sign in", exact: true }),
   ).toBeEnabled();
   await expect(
-    page.getByText("No posts in this community yet.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Connect creator wallet" }),
@@ -312,7 +312,7 @@ test("fresh anonymous browser loads the real client, offers sign-in and preserve
     page.getByRole("button", { name: "Sign in", exact: true }),
   ).toBeEnabled();
   await expect(
-    page.getByText("No posts in this community yet.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await page.screenshot({
     path: test.info().outputPath("community-client.png"),
@@ -1112,7 +1112,7 @@ test("community retry explains connection and response failures without showing 
   await expect(page.getByRole("heading", { name: "Couldn’t load the feed" })).toBeVisible();
   await expect(page.locator("body")).not.toContainText("internal response");
   await retry.click();
-  await expect(page.getByText("No posts in this community yet.")).toBeVisible();
+  await expect(page.getByText("No posts yet")).toBeVisible();
 });
 
 test("feed error is not an empty community and retains the source retry control", async ({
@@ -1123,7 +1123,7 @@ test("feed error is not an empty community and retains the source retry control"
   });
   await page.goto(origin);
   await expect(
-    page.getByText("No posts in this community yet.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Try again", exact: true }),
@@ -1131,7 +1131,7 @@ test("feed error is not an empty community and retains the source retry control"
   state.feedOutage(false);
   await page.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(
-    page.getByText("No posts in this community yet.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
 });
 
@@ -1374,7 +1374,7 @@ test("anonymous mobile publish keeps the community sign-in path and no private c
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.locator("[data-community-page]")).toBeVisible();
   await expect(
-    page.getByText("No posts in this community yet.", { exact: true }),
+    page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Profile", exact: true })

@@ -30,6 +30,7 @@ export type DanceStoryMode =
   | "pending"
   | "passed_verdict"
   | "submitted_review"
+  | "check_failed"
   | "owner"
   | "permission"
   | "no_camera"
@@ -313,7 +314,11 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
       source: { ...f.c.source },
     },
   };
-  if (props.mode === "submitted_review") {
+  if (props.mode === "check_failed")
+    f.client.observe = async () => {
+      throw new TypeError("Simulated offline read");
+    };
+  if (props.mode === "submitted_review" || props.mode === "check_failed") {
     return (
       <DanceReviewPage
         source={{ ...f.ports, playback, nowMs: Date.now }}

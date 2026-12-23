@@ -6,6 +6,8 @@
  * - a purchase the server released still holds the installed upgrade;
  * - a release that is known only by its digest loses or changes the Live
  *   settings while it is prepared, switched to, or taken back;
+ * - `community-upgrade` learns only after the stop that a live is not finished,
+ *   or cannot name the reason for the refusal;
  * - a backup from before the upgrade rewinds purchases already spent on chain. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -79,7 +81,14 @@ async function installation(t: TestContext, gen2ExtraFiles?: Record<string, stri
   const history = () => sql(db => ["live_paid_orders", "live_broadcasts", "live_swarm_publications"]
     .map(table => db.prepare(`SELECT * FROM ${table} ORDER BY 1,2`).all().map(row => ({ ...row }))));
   const journal = () => optionalWeb2Record<Web2UpgradeJournal>(join(f.dirs.plan, "web2-upgrade-journal.json"));
-  return { f, live, state, history, journal };
+  // A feed write of the ended live that the service left behind when it stopped.
+  const feedWrite = (status: "pending" | "skipped") => sql(db => {
+    db.prepare("UPDATE live_swarm_publications SET final_sequence=NULL").run();
+    db.prepare(`INSERT OR REPLACE INTO live_swarm_publication_events
+      (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms)
+      VALUES (?,'b',1,'segment-1.m4s','media',?,1,1)`).run(community, status);
+  });
+  return { f, live, state, history, journal, feedWrite };
 }
 
 describe("installed paid Live upgrade", { concurrency: 2 }, () => {
@@ -247,6 +256,37 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     assert.deepEqual(await settings(), { ...before, generation: 2 });
     assert.deepEqual(history(), purchases);
     t.diagnostic(JSON.stringify({ shipment: shipped.shipmentSha256, planDigest: first.planDigest, live: canonicalDigest(live) }));
+  });
+
+  it("tells community-upgrade about unfinished live work before the stop, under the name that the tool uses after it", async t => {
+    const { f, state, feedWrite } = await installation(t);
+    const { serviceConfigPath: service } = await createInstalledBootEntry(f);
+    const linux = join(import.meta.dirname, "../deploy/linux");
+    const ask = async () => {
+      const going = promisify(execFile)(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "live-work"]);
+      going.child.stdin!.end(JSON.stringify({ service }));
+      return JSON.parse((await going).stdout);
+    };
+    const named = async () => {
+      const refused = await runOperatorCli(f.cliConfigPath, "upgrade");
+      assert.notEqual(refused.exitCode, 0);
+      const going = promisify(execFile)("/usr/bin/python3", ["-I", "-B", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); import host; print(host.refusal(sys.stdin.buffer.read()))",
+        join(linux, "web2-upgrade-host")]);
+      going.child.stdin!.end(refused.stderr);
+      return (await going).stdout.trim();
+    };
+    assert.deepEqual(await ask(), { code: "web2_live_paid_capture_active" });
+    assert.equal(await named(), "web2_live_paid_capture_active");
+    state("ended");
+    feedWrite("pending");
+    assert.deepEqual(await ask(), { code: "web2_live_paid_replay_unsettled" });
+    assert.equal(await named(), "web2_live_paid_replay_unsettled");
+    // The running service gives the write up when the replay expires.
+    feedWrite("skipped");
+    assert.deepEqual(await ask(), { code: null });
+    const upgraded = await runOperatorCli(f.cliConfigPath, "upgrade");
+    assert.equal(upgraded.exitCode, 0, upgraded.stderr);
   });
 
   it("refuses work that began during the stop and restarts the predecessor", async t => {

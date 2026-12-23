@@ -59,7 +59,7 @@ const SEND_UNKNOWN = "Your submission needs confirmation. Resume to continue.";
 
 function danceReviewStatusIcon(result: DanceResult): StatusGlyphKind | "clock" {
   if (result.kind === "review" && result.review.canonical?.canonical) {
-    return result.review.canonical.verdict === "pass" ? "done" : "failed";
+    return result.review.canonical.verdict === "pass" ? "done" : "calm";
   }
   if (
     (result.kind === "review" &&
@@ -907,8 +907,8 @@ export function DanceReviewPage(props: {
         </footer>
       </div>
       <Modal open={confirmCancel()} onOpenChange={setConfirmCancel}>
-        <ModalContent><ModalHeader><ModalTitle>Cancel review of this recording?</ModalTitle></ModalHeader>
-          <p>Stop review of this recording?</p>
+        <ModalContent><ModalHeader><ModalTitle>Cancel review of this video?</ModalTitle></ModalHeader>
+          <p>This video won’t be reviewed. You can record another.</p>
           <Button disabled={writeBlocked()} onClick={() => void act("withdraw")}>Cancel review</Button>
           <Button variant="secondary" onClick={() => setConfirmCancel(false)}>Keep waiting</Button>
         </ModalContent>

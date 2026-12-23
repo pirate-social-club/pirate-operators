@@ -66,27 +66,27 @@ export const DetailsAndReview: Story = {
     const dialog = await openSendDialog(canvasElement);
     const sheet = within(dialog);
     await expect(
-      await sheet.findByText("Wallet balance: 12.4 test USDm"),
+      await sheet.findByText("Balance 12.4 test USDm"),
     ).toBeVisible();
-    await userEvent.type(sheet.getByLabelText("Send to"), "0x123");
-    await userEvent.click(sheet.getByRole("button", { name: "Continue" }));
+    await userEvent.type(sheet.getByLabelText("To"), "0x123");
+    await userEvent.click(sheet.getByRole("button", { name: "Next" }));
     await expect(await sheet.findByRole("alert")).toBeVisible();
-    const to = sheet.getByLabelText("Send to");
+    const to = sheet.getByLabelText("To");
     await userEvent.clear(to);
     await userEvent.type(to, walletSendStoryAddresses.recipient);
-    const amount = sheet.getByLabelText("Amount (test USDm)");
+    const amount = sheet.getByLabelText("Amount");
     await userEvent.clear(amount);
     await userEvent.type(amount, "5");
-    await userEvent.click(sheet.getByRole("button", { name: "Continue" }));
+    await userEvent.click(sheet.getByRole("button", { name: "Next" }));
     await expect(
-      await sheet.findByRole("button", { name: "Authorize send" }),
+      await sheet.findByRole("button", { name: "Send 5 test USDm" }),
     ).toBeEnabled();
     await expect(sheet.getByText("0.02 test USDm reserved")).toBeVisible();
     await userEvent.click(
-      sheet.getByRole("button", { name: "Change details" }),
+      sheet.getByRole("button", { name: "Change" }),
     );
     await expect(
-      await sheet.findByLabelText("Amount (test USDm)"),
+      await sheet.findByLabelText("Amount"),
     ).toHaveValue("5");
   },
 };
@@ -97,30 +97,30 @@ export const PrepareFailureRecovery: Story = {
     const dialog = await openSendDialog(canvasElement);
     const sheet = within(dialog);
     await expect(
-      await sheet.findByText("Wallet balance: 12.4 test USDm"),
+      await sheet.findByText("Balance 12.4 test USDm"),
     ).toBeVisible();
     await userEvent.type(
-      sheet.getByLabelText("Send to"),
+      sheet.getByLabelText("To"),
       walletSendStoryAddresses.recipient,
     );
-    const amount = sheet.getByLabelText("Amount (test USDm)");
+    const amount = sheet.getByLabelText("Amount");
     await userEvent.clear(amount);
     await userEvent.type(amount, "5");
-    await userEvent.click(sheet.getByRole("button", { name: "Continue" }));
+    await userEvent.click(sheet.getByRole("button", { name: "Next" }));
     await userEvent.click(
-      await sheet.findByRole("button", { name: "Authorize send" }),
+      await sheet.findByRole("button", { name: "Send 5 test USDm" }),
     );
     await expect(await sheet.findByRole("alert")).toHaveTextContent(
       "Nothing new was signed. Check your last send.",
     );
     await userEvent.click(
-      sheet.getByRole("button", { name: "Cancel prepared Send" }),
+      sheet.getByRole("button", { name: "Cancel send" }),
     );
     await expect(
-      await sheet.findByText("This Send is cancelled."),
+      await sheet.findByRole("heading", { name: "Send cancelled" }),
     ).toBeVisible();
     await userEvent.click(sheet.getByRole("button", { name: "New send" }));
-    await expect(await sheet.findByLabelText("Send to")).toHaveValue("");
+    await expect(await sheet.findByLabelText("To")).toHaveValue("");
   },
 };
 
@@ -130,21 +130,61 @@ export const UnresolvedNetworkCheck: Story = {
     const dialog = await openSendDialog(canvasElement);
     const sheet = within(dialog);
     await expect(
-      await sheet.findByText(
-        "The network is checking this send. Check its status before any other action.",
-      ),
+      await sheet.findByRole("heading", { name: "Sending" }),
     ).toBeVisible();
     await userEvent.click(
-      sheet.getByRole("button", { name: "Refresh status" }),
+      sheet.getByRole("button", { name: "Check again" }),
     );
     await expect(
-      await sheet.findByText(
-        "This send is confirmed. The test USDm arrived at the recipient.",
-      ),
+      await sheet.findByRole("heading", { name: "Sent" }),
     ).toBeVisible();
     await expect(sheet.getByRole("button", { name: "New send" })).toBeEnabled();
   },
 };
+
+/** Stops on the review step, which DetailsAndReview goes back from. */
+export const Review: Story = {
+  args: { scenario: "details-review" },
+  play: async ({ canvasElement }) => {
+    const sheet = within(await openSendDialog(canvasElement));
+    await expect(await sheet.findByText("Balance 12.4 test USDm")).toBeVisible();
+    await userEvent.type(sheet.getByLabelText("To"), walletSendStoryAddresses.recipient);
+    const amount = sheet.getByLabelText("Amount");
+    await userEvent.clear(amount);
+    await userEvent.type(amount, "5");
+    await userEvent.click(sheet.getByRole("button", { name: "Next" }));
+    await expect(
+      await sheet.findByRole("button", { name: "Send 5 test USDm" }),
+    ).toBeEnabled();
+  },
+};
+
+/** A send as the sheet finds it, with exactly the buttons Paper draws for it. */
+const recorded = (
+  scenario: WalletSendStoryScenario,
+  heading: string,
+  line: string,
+  buttons: string[],
+): Story => ({
+  args: { scenario },
+  play: async ({ canvasElement }) => {
+    const sheet = within(await openSendDialog(canvasElement));
+    await expect(await sheet.findByRole("heading", { name: heading })).toBeVisible();
+    await expect(sheet.getByText(line)).toBeVisible();
+    for (const name of buttons)
+      await expect(await sheet.findByRole("button", { name })).toBeEnabled();
+  },
+});
+
+export const Sending = recorded("unresolved-reconcile", "Sending", "5 test USDm to 0x9f2c…3a1c", ["Check again"]);
+export const Declined = recorded("declined", "Not sent", "You declined. Nothing was sent.", ["Try again", "Cancel send"]);
+export const Failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Start again"]);
+export const Unconfirmed = recorded(
+  "unconfirmed",
+  "Couldn’t confirm the send",
+  "Don’t start a new send until this is checked.",
+  ["Check again", "Retry this send", "Cancel send"],
+);
 
 export const AuthorizationExpired: Story = {
   args: { scenario: "authorization-expired" },
@@ -152,16 +192,16 @@ export const AuthorizationExpired: Story = {
     const dialog = await openSendDialog(canvasElement);
     const sheet = within(dialog);
     await expect(
-      await sheet.findByText("Wallet balance: 12.4 test USDm"),
+      await sheet.findByText("Balance 12.4 test USDm"),
     ).toBeVisible();
     await userEvent.type(
-      sheet.getByLabelText("Send to"),
+      sheet.getByLabelText("To"),
       walletSendStoryAddresses.recipient,
     );
-    const amount = sheet.getByLabelText("Amount (test USDm)");
+    const amount = sheet.getByLabelText("Amount");
     await userEvent.clear(amount);
     await userEvent.type(amount, "5");
-    await userEvent.click(sheet.getByRole("button", { name: "Continue" }));
+    await userEvent.click(sheet.getByRole("button", { name: "Next" }));
     await expect(
       await sheet.findByText(
         "Your wallet authorization has ended. Use the usual sign-in to reconnect it before sending.",
@@ -169,7 +209,7 @@ export const AuthorizationExpired: Story = {
     ).toBeVisible();
     await userEvent.click(sheet.getByRole("button", { name: "Sign in" }));
     await expect(
-      await sheet.findByRole("button", { name: "Authorize send" }),
+      await sheet.findByRole("button", { name: "Send 5 test USDm" }),
     ).toBeEnabled();
   },
 };
@@ -183,7 +223,7 @@ export const PalmRequired: Story = {
       await sheet.findByRole("button", { name: "Verify palm" }),
     ).toBeEnabled();
     await expect(
-      sheet.queryByRole("button", { name: "Authorize recorded send" }),
+      sheet.queryByRole("button", { name: "Try again" }),
     ).toBeNull();
   },
 };

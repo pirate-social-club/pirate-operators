@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** The questions of `community-upgrade` that need this release's own functions. It
- * runs as the service account, reads JSON on stdin and prints JSON. It opens no
+ * runs as the service account, reads JSON on stdin and prints JSON. It prints no
  * private key and writes nothing. Root checks every answer, and gets only digests
  * of the units, because it never installs text from here. */
 import assert from "node:assert/strict";
@@ -11,6 +11,8 @@ import { hash } from "./backend-state.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
 import type { TelegramExpectation } from "./web2-upgrade-telegram.ts";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
@@ -66,6 +68,32 @@ const actions = {
       ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: await telegram(policy, backend.wizardDirectory),
       containers: policy.target.containers.map(({ key, name, user, argv, network, ports }) => ({ key, name, user, argv, network, ports })),
     };
+  },
+
+  // The upgrade tool asks this too, but only once the site has stopped. By then
+  // nobody finishes the work, and the refusal has cost an outage.
+  async "live-work"(input: { service: string }) {
+    const { policy } = await installed(input.service);
+    try {
+      await requireSettledPaidLive(policy, Date.now());
+      return { code: null };
+    } catch (error) {
+      const text = error instanceof Error ? error.message : "";
+      const found = /^(web2_live_[a-z_]+)(?:: replay pending until ([0-9TZ:.+-]+) .*)?$/.exec(text);
+      return { code: found?.[1] ?? "web2_live_paid_state_unavailable", ...(found?.[2] ? { until: found[2] } : {}) };
+    }
+  },
+
+  // Asked before the stop for the same reason.
+  async "reward-payments"(input: { service: string }) {
+    const { policy } = await installed(input.service);
+    try {
+      await requireNoOldRewardPayment(policy);
+      return { code: null };
+    } catch (error) {
+      const text = error instanceof Error ? error.message : "";
+      return { code: /^web2_upgrade_[a-z_]+$/.test(text) ? text : "web2_upgrade_reward_payment_state_unavailable" };
+    }
   },
 
   async "container-digests"(input: { containers: { key: string; name: string; config: unknown }[] }) {

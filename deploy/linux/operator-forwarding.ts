@@ -69,6 +69,10 @@ export function sshForwardingHint(
   };
 }
 
+/** Opens the page and pairs in one step. The code stands after #, so the browser
+ * never sends it in a request line, and it works once. */
+export const pairingLink = (origin: string, pairingCode: string) => `${new URL(origin).origin}/#${pairingCode}`;
+
 export function forwardingOutput(
   hint: ForwardingHint,
   pairingCode: string,
@@ -79,7 +83,7 @@ export function forwardingOutput(
       ? "Run this on your computer to forward it:"
       : "Run this on your computer, replacing the marked parts with how you reach this server:",
     "  " + hint.command,
-    "Then open " + hint.url,
+    "Then open " + pairingLink(hint.url, pairingCode),
     "Private pairing code: " + pairingCode,
     "",
   ];

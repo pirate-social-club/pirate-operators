@@ -50,7 +50,7 @@ export function winningViews(
           ...base,
           status: "Held",
           detail:
-            "This palm is linked to another account. Your winnings are held. Contact support.",
+            "This palm is linked to another account. Your winnings are held.",
           canClaim: false,
         },
       ];

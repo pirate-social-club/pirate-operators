@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdtemp, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { Hex } from "viem";
@@ -225,6 +225,13 @@ export async function createRedirectLeaf(directory: string, hostname: string): P
     allowedSpkiSha256: [spkiSha256OfCertificate(new X509Certificate(pem))] };
   await verifyRedirectLeaf(leaf);
   return leaf;
+}
+
+/** For the names page. One folder for each name: a certificate, once shown, is never replaced. */
+export async function hostRedirect(redirects: string, name: string) {
+  const folder = join(redirects, requireRedirectName(name));
+  await mkdir(folder, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+  return createRedirectLeaf(folder, name);
 }
 
 /** What the operator publishes in the Handshake zone. Everything is public. */

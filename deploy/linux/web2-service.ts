@@ -41,6 +41,7 @@ import {
 } from "./paired-operator-session.ts";
 import {
   forwardingOutput,
+  pairingLink,
   sshForwardingHint,
 } from "./operator-forwarding.ts";
 import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
@@ -907,6 +908,8 @@ function isPrivateOutputFile(fd: number): boolean {
  * truncating or renaming it would lose later output. The last line is current. */
 export function startUnattendedPairingRenewal(options: {
   session: {
+    /** Where the page is. A renewed code then also comes as a link. */
+    origin?: string;
     pairingRenewal(): PairingRenewalState;
     renewExpiredPairing(canIssue: () => boolean): Promise<ReissuedPairingCode | null>;
   };
@@ -934,10 +937,11 @@ export function startUnattendedPairingRenewal(options: {
       const issued = await session.renewExpiredPairing(canIssue);
       if (issued) {
         const line = `Private pairing code (expires ${new Date(issued.expiresAt).toISOString()}): ${issued.pairingCode}\n`;
+        const link = session.origin ? `Then open ${pairingLink(session.origin, issued.pairingCode)}\n` : "";
         const start = tornLine ? "\n" : "";
         tornLine = true; // Until the whole line is written.
         // Not process.stdout: a full disk there is an unhandled stream error.
-        writeFileSync(fd, start + line);
+        writeFileSync(fd, start + link + line);
         tornLine = false;
       }
       failing = false;

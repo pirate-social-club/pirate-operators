@@ -22,6 +22,24 @@ PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only wa
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
 AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
 
+# Work that only the running version finishes, web2-live-paid-state.ts and web2-reward-payment-state.ts.
+UNFINISHED = {
+    "web2_live_paid_capture_active": "A live is running or being prepared. Repeat the command when it has ended.",
+    "web2_live_paid_replay_unsettled": "The replay of an ended live is not finished. The running site finishes it by itself, or gives it up when "
+                                       "the replay expires. Repeat the command some minutes later.",
+    "web2_live_paid_quote_open": "Someone may be paying for a live. Repeat the command some minutes later.",
+    "web2_live_paid_purchase_outstanding": "A live is paid but has not been broadcast. Repeat the command when it has ended.",
+    "web2_upgrade_old_reward_payment_in_flight": "A prize payment that was opened in the wallet is not settled, and the new version cannot settle it. "
+                                                 "Settle it on the running site until it is confirmed or cancelled, then repeat the command. "
+                                                 "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
+}
+
+
+def refusal(stderr):
+    """The name that the upgrade tool gave to its refusal, if it gave one."""
+    found = re.search(rb"^(?:\w*Error)(?: \[\w+\])?: (web2_[a-z0-9_]{2,90})\b", stderr, re.M)
+    return found[1].decode() if found else None
+
 
 def spare_ports():
     with socket.socket() as one, socket.socket() as two:
@@ -82,6 +100,25 @@ class Host(Machine):
             raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
                        next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
         require_space(needs, SPACE_MARGIN)
+
+    def check_live(self):
+        """While the site runs, so that it can finish the work and nobody has to
+        approve again."""
+        row = self.helper("live-work", service=self.facts["service"])
+        code, until = row.get("code"), row.get("until")
+        if code == "web2_live_paid_state_unavailable":
+            # A busy database can be unreadable for a moment. The tool decides.
+            say(warning="live_work_unknown")
+            return
+        require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
+                next=UNFINISHED.get(code, "The state of the paid lives does not fit this site. Repeating does not help."))
+
+    def check_rewards(self):
+        code = self.helper("reward-payments", service=self.facts["service"]).get("code")
+        if code == "web2_upgrade_reward_payment_state_unavailable":
+            say(warning="reward_payments_unknown")  # As above, the tool decides.
+            return
+        require(code is None, "reward_payment_unfinished", code=code, next=UNFINISHED.get(code))
 
     def stage(self):
         return self.done.get("stage", "ready")
@@ -255,6 +292,8 @@ class Host(Machine):
         operation = self.done["operation"]
         done = self.release_tool("web2-upgrade-cli.ts", "--config", operation["file"], "--action", action,
                                  "--operation-sha256", operation["sha256"], *flags, docker_group=True, check=False, log=action, share_locks=True)
+        if action == "upgrade":
+            self.save("refused", refusal(done.stderr) if done.returncode else None)
         return done.returncode == 0
 
     def status(self):

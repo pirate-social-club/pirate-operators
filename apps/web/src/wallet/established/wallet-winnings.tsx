@@ -104,7 +104,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
       }
       if (step.kind === "support") {
         setNotice(
-          "Your winnings are held. Contact support.",
+          "Your winnings are held.",
         );
       }
       if (step.kind === "unavailable")

@@ -1701,7 +1701,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (composerBootstrapFailed()) {
       return {
         tone: "retryable",
-        title: "Couldn’t load this community",
+        title: "Couldn’t load the community",
         description: loadError() ?? "",
         actionLabel: "Try again",
         actionDisabled: publicRefreshing() || bootPending(),

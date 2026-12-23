@@ -1,7 +1,7 @@
 // Independently owned copy of pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/karaoke/karaoke-practice-surface.stories.tsx.
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { createSignal, onCleanup, onSettled } from "solid-js";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import { expectInsideLearningActivityColumn, expectLearningActivityFrameGeometry } from "../test-support/activity-frame-geometry.ts";
 
 import type { KaraokeResultsSummary } from "./results-model.ts";
@@ -325,6 +325,30 @@ export const PlaybackRefused: Story = {
       "Couldn’t play audio",
     );
     await expect(canvas.queryByText("Meet me by the old harbor")).toBeNull();
+  },
+};
+
+/** Closing while singing asks first; staying keeps the take. */
+export const StopSinging: Story = {
+  args: {
+    artworkSrc: storyArtworkSrc,
+    title: "Paper Moon",
+    lines: storyStageLines,
+    initialTimeMs: 2550,
+    initialDurationMs: 4800,
+    singingStatus: "active",
+    onExit: fn(),
+    onStartSinging: () => {},
+  },
+  play: async ({ canvasElement, args }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    const close = canvasElement.querySelector<HTMLElement>("[data-exit-icon]")!;
+    await userEvent.click(close);
+    await userEvent.click(await body.findByRole("button", { name: "Keep singing" }));
+    await waitFor(() => expect(body.queryByRole("dialog")).toBeNull());
+    await userEvent.click(close);
+    await expect(await body.findByRole("dialog", { name: "Stop singing?" })).toBeVisible();
+    await expect(args.onExit).not.toHaveBeenCalled();
   },
 };
 

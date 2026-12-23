@@ -41,7 +41,7 @@ const explicitPlay = async ({
   findButton(root, "Cancel review")!.click();
   const confirmation = () =>
     within(root.ownerDocument.body).queryByRole("dialog", {
-      name: "Cancel review of this recording?",
+      name: "Cancel review of this video?",
     });
   await until(root, () => {
     const dialog = confirmation();

@@ -555,7 +555,8 @@ test("paid interruption: one Resume revision wins, old capture fenced, joined ta
 
 for (const left of ["playlist without its feed write","segment still uploading","segment out of attempts"] as const) {
   test("paid interruption: Resume finishes a "+left+" from the page that went away",async t=>{
-    const {f,commits,source}=await lostHandoff(t);
+    // Still recording: a closed playlist has no more segments to add, so it cannot resume.
+    const {f,commits,source}=await lostHandoff(t,manifest(2));
     commits();
     await f.db.prepare("UPDATE live_swarm_publication_events SET error='swarm_paid_soc_unsent' "+
       "WHERE community_id=? AND broadcast_id=? AND status='uploading' AND kind='playlist'").bind(...f.scope).run();
@@ -1896,7 +1897,8 @@ test("paid grace expiry: a segment that never arrived ends the replay there inst
 
 for (const saved of ["never sent","sent and dropped","sent with a lost reply"] as const) {
   test("paid grace expiry: a feed write "+saved+" is settled, then the replay closes",async t=>{
-    const {f,forward,commits,source}=await lostHandoff(t);
+    // The host vanished while recording, so recovery has to write the closing playlist.
+    const {f,forward,commits,source}=await lostHandoff(t,manifest(2));
     commits();
     if(saved==="never sent") await f.db.prepare("UPDATE live_swarm_publication_events SET error='swarm_paid_soc_unsent' "+
       "WHERE community_id=? AND broadcast_id=? AND status='uploading' AND kind='playlist'").bind(...f.scope).run();
@@ -1941,6 +1943,7 @@ test("paid replay deadline: a feed write that never settled is closed with its l
   assert.equal(current.replayPending,undefined);
   assert.ok(current.replayLostAtMs);
   assert.deepEqual((await snapshots(f)).map(row=>row.status),["confirmed","skipped"]);
+  await upgradeCheck(t,f);
 });
 
 type ClosingIntent = {index:string;hash:string;reference?:string;sentAtMs?:number;resends?:number;nextAtMs?:number;stoppedAtMs?:number};
@@ -2284,6 +2287,10 @@ for (const stuck of ["a newer skipped playlist holds a feed slot","every read fa
       ({f,forward}=await lostHandoff(t));
       await f.interrupt(41_000);
       await f.worker().recover();
+      // Older releases skipped this row when the grace period ended. This one keeps it to settle the write.
+      assert.equal((await snapshots(f)).at(-1)!.status,"uploading");
+      await f.db.prepare("UPDATE live_swarm_publication_events SET status='skipped',error='live_grace_expired' "+
+        "WHERE community_id=? AND broadcast_id=? AND status='uploading' AND kind='playlist'").bind(...f.scope).run();
       const newest=(await snapshots(f)).at(-1)!;
       assert.deepEqual([newest.status,newest.feedIndex],["skipped",index(1)]);
     } else {

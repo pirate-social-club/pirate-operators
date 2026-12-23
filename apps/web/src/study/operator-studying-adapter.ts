@@ -98,8 +98,8 @@ export function operatorStudyResult(
       attempt.failure === "speech_member_daily_limit_reached"
         ? "Practice is used up today. Try again tomorrow."
         : lesson.speechRetryAfter
-        ? "Wait a minute, then record again."
-        : "The speech service declined that recording. Record a new answer.",
+        ? "Speech is busy. Not counted. Try again in a minute."
+        : "Couldn’t check that. Record it again.",
     );
   // The server reads an upload body before claiming assessing. A ready
   // readback can race that still-live upload; it proves no provider refusal.

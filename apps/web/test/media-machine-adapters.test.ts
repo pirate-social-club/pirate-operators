@@ -180,6 +180,64 @@ test(
   },
 );
 
+// A stop can fail by resuming on the next poll, resuming after a reload,
+// hiding an upload that had already arrived, or losing the way to send again.
+test(
+  "a stopped upload sends nothing until the author sends it again",
+  { timeout: 2000 },
+  async () => {
+    const storage = memory(await retained("upload"));
+    let uploads = 0,
+      entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const hanging: typeof fetch = async (_input, init) => {
+      if (init?.method !== "PUT") return json(status("uploading"));
+      uploads++;
+      entered();
+      return new Promise((_resolve, reject) =>
+        init.signal!.addEventListener(
+          "abort",
+          () => reject(new DOMException("Stopped", "AbortError")),
+          { once: true },
+        ),
+      );
+    };
+    const lane = controller(storage, hanging);
+    const work = assert.rejects(lane.restore());
+    await started;
+    await lane.stop();
+    await work;
+    await lane.refresh();
+    await controller(storage, hanging).restore();
+    assert.equal(uploads, 1);
+    assert.equal(storage.value()?.stopped, true);
+
+    const sent: string[] = [];
+    await controller(storage, async (input, init) => {
+      if (init?.method !== "PUT") return json(status("uploading"));
+      sent.push(String(input));
+      return json(status("queued"));
+    }).submit();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /media-fixture/);
+    assert.equal(storage.value()?.stopped, undefined);
+    assert.equal(storage.value()?.status?.state, "queued");
+  },
+);
+
+test(
+  "stopping an upload that had already arrived reports the upload",
+  { timeout: 2000 },
+  async () => {
+    const storage = memory(await retained("upload"));
+    await controller(storage, async () => json(status("queued"))).stop();
+    assert.equal(storage.value()?.status?.state, "queued");
+    assert.equal(storage.value()?.stopped, undefined);
+  },
+);
+
 test(
   "pending failed withdrawal denies playback immediately and survives reload",
   { timeout: 2000 },

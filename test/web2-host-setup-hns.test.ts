@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { renderPublicIngress } from "../deploy/linux/public-ingress.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
-import { composeHost, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import { composeHost, composeLayout, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
 import { handshakeRecords } from "../apps/community-wizard/server/web2-handshake-records.ts";
 import { createHostIdentities, createRedirectLeaf, redirectRecords } from "../deploy/linux/web2-host-keys.ts";
 import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
@@ -201,6 +201,25 @@ test("a chosen name composes into the signed ingress, and without one nothing ch
   const ingress = named.provision.bindingPolicyBody.ingress!;
   assert.deepEqual(ingress.hnsRedirect, redirect.tls);
   assert.match(renderPublicIngress(ingress), /https:\/\/club\.18p \{[^]*redir https:\/\/community\.example\/ 302/);
+  // The release is imported before a name can be chosen on the names page. The
+  // shipped receiver must accept that early file and the later one with a name.
+  const early = await composeLayout(facts, bootstrap);
+  assert(!/hns|redirect/i.test(JSON.stringify(early)));
+  assert.deepEqual(await composeLayout({ ...facts, redirect: redirect.tls }, bootstrap), early);
+  await writeFile(at("receiver.json"), JSON.stringify({ files: [early, named.provision], body: bootstrap, plan: at("state/plans"),
+    expected: { Id: bootstrap.imageId, User: "1000:1000", Entrypoint: [at("release/toolchain/node")],
+      Cmd: [at("release/full-launch.mjs"), at("state/plans/web2-launch.json")] } }));
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("receiver", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+v = json.load(open(sys.argv[2]))
+def answer(cfg, expected):
+    try: m.target(cfg, v["body"], v["plan"], expected); return "accepted"
+    except Exception as error: return str(error)
+print(json.dumps([*(answer(cfg, v["expected"]) for cfg in v["files"]), answer(v["files"][1], {**v["expected"], "User": "0:0"})]))`,
+    join(import.meta.dirname, "../deploy/linux/web2-release-shipment-cli.py"), at("receiver.json")]);
+  assert.deepEqual(JSON.parse(stdout), ["accepted", "accepted", "target_image_mismatch"]);
+
   delete ingress.hnsRedirect;
   assert.deepEqual(named, plain);
   // Composition is strict: only a restart tolerates a damaged leaf.
