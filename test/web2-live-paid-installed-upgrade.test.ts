@@ -153,8 +153,9 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     const archiveFile = join(f.root, "release.tar"), list = join(f.root, "release.list");
     const builtArtifactsFile = join(f.root, "built-artifacts.json");
     await writeFile(list, paths.join("\n") + "\n");
-    // As in every real release: only its owner reads this file.
-    await chmod(join(release.root, "source/backend.ts"), 0o400);
+    // The modes of every real release.
+    const modes: Record<string, number> = { "toolchain/node": 0o555, workerd: 0o555, "source/backend.ts": 0o400 };
+    for (const [path, mode] of Object.entries(modes)) await chmod(join(release.root, path), mode);
     await promisify(execFile)("tar", ["--format=ustar", "-cf", archiveFile, "-C", release.root, "--transform=s,^,release/,", "-T", list]);
     await chmod(archiveFile, 0o600);
     await writeFile(builtArtifactsFile, JSON.stringify({
@@ -164,7 +165,7 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
       archiveFile, builtArtifactsFile, sourceHead: release.sourceHead, sourceTree: release.sourceTree,
       imageId: release.imageId, root: release.root, lockfiles: { root: lock, web: lock, communityWizard: lock },
       fileModesDigest: canonicalDigest(Object.fromEntries(paths.map(path =>
-        [path, path === "toolchain/node" ? "0555" : path === "source/backend.ts" ? "0400" : "0444"]))),
+        [path, "0" + (modes[path] ?? 0o444).toString(8)]))),
     });
 
     const now = Date.now(), prior = f.priorPolicy.body;
@@ -196,6 +197,8 @@ describe("installed paid Live upgrade", { concurrency: 2 }, () => {
     const first = await prepare("first");
     const request = await readPrivateJSON<Web2UpgradeSigningRequest>(first.outputPaths.signingRequestFile);
     assert.equal(request.shipmentSha256, shipped.shipmentSha256);
+    // The key agent of this installation signs only for this target.
+    assert.equal(request.targetDigest, f.gen2TargetDigest);
     const next = request.successorPolicyBody;
     assert.deepEqual(next.live, live);
     assert.equal(next.target.livePolicyDigest, canonicalDigest(live));
