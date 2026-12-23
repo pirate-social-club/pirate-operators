@@ -12,7 +12,7 @@ import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
-import { requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
 import type { TelegramExpectation } from "./web2-upgrade-telegram.ts";
@@ -80,11 +80,13 @@ const actions = {
   },
 
   // The upgrade tool asks this too, but only once the site has stopped. By then
-  // nobody finishes the work, and the refusal has cost an outage.
+  // nobody finishes the work, and the refusal has cost an outage. A free live is
+  // asked about only here.
   async "live-work"(input: { service: string }) {
     const { policy } = await installed(input.service);
     try {
       await requireSettledPaidLive(policy, Date.now());
+      await requireNoFreeLive(policy);
       return { code: null };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";

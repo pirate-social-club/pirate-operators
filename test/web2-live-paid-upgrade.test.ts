@@ -10,7 +10,9 @@
  * - a damaged, foreign or inconclusive release record frees a paid order;
  * - a record sets its own, easier, storage minimum;
  * - one unrelated media write during the check hides a valid release;
- * - checking the state opens or changes the running writer's own database. */
+ * - checking the state opens or changes the running writer's own database;
+ * - a free live is cut off because only paid ones are looked at, or a site
+ *   whose free live has ended can never be upgraded. */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -259,6 +261,35 @@ test("an upgrade refuses a capture, upload, open quote or unconsumed purchase", 
     arrange(f);
     await assert.rejects(f.check(), expected, label);
   }
+});
+
+test("community-upgrade does not stop a site while a free live is prepared or on air", async t => {
+  const f = await database(t);
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const trust = { keyId: "site", spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const signed = (body: object) => signRecord(body, trust, privateKey.export({ format: "der", type: "pkcs8" }));
+  const site = join(f.root, "../site"), service = join(site, "service.json");
+  await mkdir(join(site, "service-secrets"), { recursive: true, mode: 0o700 });
+  await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/release" }) }), { mode: 0o600 });
+  const ask = async (live: object | undefined) => {
+    await writeFile(join(site, "service-secrets/backend.json"), JSON.stringify({ bindingPolicy: signed({
+      graph: { releaseRoot: "/srv/release", stateRoots: { database: f.root } }, ...(live ? { live } : {}),
+    }) }), { mode: 0o600 });
+    return JSON.parse(execFileSync(process.execPath, ["deploy/linux/web2-upgrade-host-facts.ts", "live-work"],
+      { input: JSON.stringify({ service }), encoding: "utf8" }));
+  };
+  assert.deepEqual(await ask(fixed), { code: null });
+  for (const state of ["preparing", "live"]) {
+    f.broadcast(state, state, {}, null);
+    assert.deepEqual(await ask(fixed), { code: "web2_live_capture_active" });
+    assert.deepEqual(await ask(undefined), { code: null });
+    f.db.prepare("UPDATE live_broadcasts SET admission_state='ended'").run();
+    // Its replay is finished by the new version.
+    f.event(state, "pending");
+    assert.deepEqual(await ask(fixed), { code: null });
+  }
+  f.db.exec("DROP TABLE _pirate_web2_schema");
+  assert.deepEqual(await ask(fixed), { code: "web2_live_state_unavailable" });
 });
 
 test("an upgrade accepts expired pending rows from older releases without changing them", async t => {

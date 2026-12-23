@@ -43,7 +43,7 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.payment, self.said = False, None, ""
+        self.live, self.payment, self.said = None, None, ""
 
     def effect(self, name, change):
         self.count += 1
@@ -86,8 +86,8 @@ class Server:
     def owner_approved(self): return "owner" in self.done
     def verify_owner(self): pass
     check_rewards = host.Host.check_rewards
-    def helper(self, action, **_): return {"code": self.payment if action == "reward-payments" else None}
-    def check_live(self): switch.require(not self.live, "live_work_unfinished")
+    check_live = host.Host.check_live
+    def helper(self, action, **_): return {"code": {"reward-payments": self.payment, "live-work": self.live}[action]}
     def check_docker(self): pass
     def check_space(self): pass
     def reachable(self): return False  # As behind some routers.
@@ -288,15 +288,17 @@ class Upgrade(unittest.TestCase):
         self.ends(s, 1)
 
     def test_unfinished_live_work_costs_no_outage_and_no_approval(self):
-        s = Server()
-        s.live = True
-        self.assertEqual(command(s), 1)
-        self.assertNotIn("terminate " + WEB, s.trace)
-        self.assertTrue(s.owner_approved())
-        self.ends(s, 1)
-        s.live = False
-        self.assertEqual(command(s), 0)
-        self.ends(s, 2)
+        for code in ("web2_live_paid_capture_active", "web2_live_capture_active"):
+            with self.subTest(code=code):
+                s = Server()
+                s.live = code
+                self.assertEqual(command(s), 1)
+                self.assertNotIn("terminate " + WEB, s.trace)
+                self.assertTrue(s.owner_approved())
+                self.ends(s, 1)
+                s.live = None
+                self.assertEqual(command(s), 0)
+                self.ends(s, 2)
 
     def test_an_open_prize_payment_costs_no_outage_and_no_approval(self):
         s = Server()

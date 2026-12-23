@@ -13,6 +13,7 @@ import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const UNAVAILABLE = "web2_live_paid_state_unavailable";
 const UNSETTLED = "web2_live_paid_replay_unsettled";
+const FREE_UNAVAILABLE = "web2_live_state_unavailable";
 const APPLICATION_TABLES = ["native_application_original", "_pirate_linux_migrations", "_pirate_web2_schema"];
 
 function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: number) {
@@ -91,4 +92,32 @@ export async function requireSettledPaidLive(
       !(objects && await allPaidOrdersReleased(objects, policy.graph.durableScope, state.purchases, now)))
     throw new Error("web2_live_paid_purchase_outstanding");
   if (state.quoteOpen) throw new Error("web2_live_paid_quote_open");
+}
+
+/** Refuse to stop a site while a free live is prepared or on air. Its broadcast
+ * ends for good after 40 seconds without the site, and an upgrade takes longer.
+ * Asked only before the stop: after it, going back would save nothing. The
+ * running site ends an abandoned live by itself, so no row stays for ever. */
+export async function requireNoFreeLive(policy: Pick<Web2RuntimeBindingPolicy, "live" | "graph">): Promise<void> {
+  const { live } = policy;
+  if (!live?.enabled || selectsPaidLive(live)) return;
+  const { database } = policy.graph.stateRoots;
+  const found: boolean[] = [];
+  try {
+    assert(database, FREE_UNAVAILABLE);
+    for (const path of await listSqliteFiles(database, "live", "database")) {
+      const active = await paidLiveSnapshot(path, "database", db => {
+        const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
+        if (!APPLICATION_TABLES.every(name => tables.has(name))) return undefined;
+        return db.prepare(`SELECT EXISTS (SELECT 1 FROM live_broadcasts
+          WHERE admission_state IN ('preparing','live')) AS found`).get()!.found === 1;
+      });
+      if (active !== undefined) found.push(active);
+    }
+    assert(found.length === 1, FREE_UNAVAILABLE);
+  } catch {
+    // Database errors can quote stored values. Never repeat them.
+    throw new Error(FREE_UNAVAILABLE);
+  }
+  if (found[0]) throw new Error("web2_live_capture_active");
 }

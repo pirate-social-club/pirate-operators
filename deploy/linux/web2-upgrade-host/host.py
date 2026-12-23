@@ -24,6 +24,7 @@ AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner
 
 # Work that only the running version finishes, web2-live-paid-state.ts and web2-reward-payment-state.ts.
 UNFINISHED = {
+    "web2_live_capture_active": "A live is running or being prepared, and the upgrade would cut it off for good. Repeat the command when it has ended.",
     "web2_live_paid_capture_active": "A live is running or being prepared. Repeat the command when it has ended.",
     "web2_live_paid_replay_unsettled": "The replay of an ended live is not finished. The running site finishes it by itself, or gives it up when "
                                        "the replay expires. Repeat the command some minutes later.",
@@ -118,7 +119,7 @@ class Host(Machine):
             say(warning="live_work_unknown")
             return
         require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
-                next=UNFINISHED.get(code, "The state of the paid lives does not fit this site. Repeating does not help."))
+                next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
 
     def check_rewards(self):
         code = self.helper("reward-payments", service=self.facts["service"]).get("code")
