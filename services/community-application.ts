@@ -1370,7 +1370,7 @@ async function communityFetchBusiness(
         (url.pathname === "/api/public/community/avatar.jpg" ||
           url.pathname === "/api/public/community/cover.jpg")) ||
       ((request.method === "GET" || request.method === "HEAD") &&
-        /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof|artwork)$/.test(
+        /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork))?$/.test(
           url.pathname,
         ) &&
         !url.search);
