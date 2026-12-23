@@ -15,7 +15,7 @@ const request = { expectedController: owner, requestDigest: hashJson(data) as `0
   Parameters<ReturnType<typeof createWeb2Wallet>["signTypedData"]>[0];
 
 function moss(options: {
-  remembered?: `0x${string}`; chosen?: `0x${string}`; network?: string;
+  remembered?: `0x${string}`; chosen?: `0x${string}` | "closed"; network?: string;
   result?: { status: "success" | "cancelled" | "error"; signature?: string }; afterwards?: `0x${string}` | null;
 }) {
   const state = { address: options.remembered as string | undefined, asked: 0, signed: 0 };
@@ -25,6 +25,7 @@ function moss(options: {
       // A remembered account comes back at once, unless another one was asked for.
       if (wanted && wanted.address !== state.address) {
         state.asked++;
+        if (options.chosen === "closed") return { status: "cancelled" };
         state.address = options.chosen;
       }
       return { status: state.address ? "connected" : "disconnected", address: state.address, network: options.network ?? "testnet" };
@@ -55,6 +56,7 @@ test("no account, another network and another account are told apart, and none o
   for (const [options, code] of [
     [{ remembered: other, chosen: other }, "web2_wallet_account_changed"],
     [{ remembered: other }, "web2_wallet_address_missing"],
+    [{ remembered: other, chosen: "closed" }, "web2_wallet_connection_cancelled"],
     [{ remembered: owner, network: "mainnet" }, "web2_wallet_network_changed"],
   ] as const) {
     const f = moss(options);

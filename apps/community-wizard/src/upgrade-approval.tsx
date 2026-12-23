@@ -25,8 +25,9 @@ const MESSAGES: Record<string, string> = {
   web2_upgrade_approval_note_invalid: "The release note does not match the approved release. Nothing was approved.",
   web2_upgrade_approval_chain_late: "The network has not confirmed a recent state yet. Wait a few minutes, then approve again.",
   web2_wallet_account_changed: "Choose the account that owns this community in MOSS, then approve again.",
-  web2_wallet_address_missing: "MOSS did not say which account is signed in. Sign in to MOSS, then approve again.",
-  web2_wallet_network_changed: "MOSS is on another network than your community. Nothing was approved.",
+  web2_wallet_address_missing: "No MOSS account is connected. Sign in to MOSS, then approve again.",
+  web2_wallet_network_changed: "MOSS used the wrong network. Nothing was approved. Try again.",
+  web2_wallet_connection_cancelled: "No account was chosen in MOSS. Nothing was approved.",
   web2_wallet_popup_blocked_retry: "Your browser blocked the MOSS window. Allow it, then approve again.",
 };
 
