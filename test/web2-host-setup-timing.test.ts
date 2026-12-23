@@ -89,7 +89,11 @@ test("every sequential and parallel step records its own finish and duration, an
     // They overlapped: the longer one started before the shorter one finished.
     assert(row(long).monotonicMs - row(long).elapsedMs <= row(short).monotonicMs, long);
   }
-  for (const [i, r] of rows.entries()) if (i) assert(r.monotonicMs >= rows[i - 1]!.monotonicMs, r.step);
+  // Lines follow the clock, except inside a group: a step reads the clock first,
+  // and one that runs beside it can still write its later line before it.
+  const beside = (a: string, b: string) => [FIRST, SECOND].some(group => group.includes(a) && group.includes(b));
+  for (const [i, r] of rows.entries()) for (const earlier of rows.slice(0, i))
+    assert(beside(r.step, earlier.step) || r.monotonicMs >= earlier.monotonicMs, `${earlier.step}, ${r.step}`);
 });
 
 test("standard output, errors and the step record are what they were without timing", async t => {
