@@ -25,7 +25,7 @@ With that key, the contract deployment and the server setup start together.
 | Server setup, up to the installed release | At once | Nothing |
 | DNS record for the hostname | At once | The server's address |
 | Learning contract | At once | The community key, the approved inputs and a funded deployer |
-| Dance contract | After Learning is `verified` at a safe block | Learning's proof. Dance has its own terms and approval |
+| Dance contract | As soon as Learning is `verified` | Learning's proof. Dance has its own terms and approval |
 | Registration service | At once | The reviewed policy |
 | Account funding | When setup prints `awaiting_services` | Addresses created on the server |
 | Live writer admission | When setup prints `awaiting_services` | The token digest and feed address from the server |

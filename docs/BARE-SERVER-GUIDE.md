@@ -302,7 +302,7 @@ Write the Learning terms as `STEP_TERMS`. These figures worked on 21 December 20
 
 The highest cost of a step is `gas` times `maxFeePerGasWei`, plus `dataFeeReserveWei`. The deployer’s balance must cover that and `danceReserveWei`, and stay below the cap. Send it 0.0015 test ETH before you start and do not touch it until Dance is verified. At the time of writing, the public MegaETH testnet faucet at `https://testnet.megaeth.com` gives 1 test ETH per 24 hours per IP address, covering the roughly 0.02 test ETH needed across steps 2 and 6.
 
-The Dance terms are a second file, written after Learning is verified. They have the same fields without `confirmation`, with `step` as `dance`, `gas` as `"320000000"` and `danceReserveWei` as `"0"`.
+The Dance terms are a second file with the same fields, with `step` as `dance`, `gas` as `"320000000"` and `danceReserveWei` as `"0"`. Write both files now, so that the reviewer can approve them together. Tools from an earlier release refuse `confirmation` in the Dance terms, so leave it out there.
 
 ```sh
 FIXED=(--inputs "$INPUTS" --inputs-sha256 "$INPUTS_SHA256")
@@ -320,9 +320,11 @@ node harness/launch-contracts.ts --action send --approve "$REVIEW_DIGEST" "${STE
 node harness/launch-contracts.ts --action verify "${STEP_ARGS[@]}"
 ```
 
-Repeat only `verify`, about once a minute, while it says `waiting`. Never repeat `send`. With `confirmation` as `included`, Learning should be verified soon after inclusion. That was not timed. At `586a9e81`, or without that line, it waits for a safe block, 2 to 10 minutes in samples.
+Repeat only `verify`, every few seconds, while it says `waiting`. Never repeat `send`. With `confirmation` as `included`, a step should be verified soon after inclusion. That was not timed. Without that line it waits for a safe block, 2 to 10 minutes in samples.
 
-Now set `STEP_TERMS` to the Dance terms, `STEP` to `dance`, and run `TERMS_ARGS`, `STEP_ARGS` and the four commands again. If `prepare` stops with `launch_contract_learning_not_verified`, the safe block has not reached Learning yet. Nothing was sent. Wait a minute and run the same `prepare` again, for up to 10 minutes. Dance itself always waits for a safe block, so its `verify` takes another 2 to 10 minutes. After 15 minutes of `waiting`, give the output to the reviewer.
+As soon as Learning is `verified`, set `STEP_TERMS` to the Dance terms, `STEP` to `dance`, and run `TERMS_ARGS`, `STEP_ARGS` and the four commands again. If `prepare` stops with `launch_contract_learning_not_verified`, Learning is not in the checked block. Nothing was sent. Run `verify` for Learning, then the same `prepare` again. After 15 minutes of `waiting`, give the output to the reviewer.
+
+The network can still replace a recent block. Dance contains its own block number, so it would then be another contract. Run Dance’s `verify` once more just before approval 4. It must say `verified` again, and it does not wait for a safe block. After anything else, stop and ask the reviewer.
 
 | Stop | What to do |
 | --- | --- |
@@ -1599,7 +1601,7 @@ This approval sends a transaction, so it is more than a signature. It also names
      else error("transaction_hash_absent") end' "$STATE/wizard/web2-activation-sidecar.json" > "$OUT/batch-before.json"
    ```
 
-2. The operator compares it with the contracts. `RESULT` is `launch-contracts-result.json` and `STOCK_PLAN` the dry run, both from step 2. `CONTROLLER` is the owner’s controller address.
+2. The operator runs `verify` for Dance from step 2 once more. It must say `verified`. This shows that Dance is still in the block that was reviewed. Then the operator compares the batch with the contracts. `RESULT` is `launch-contracts-result.json` and `STOCK_PLAN` the dry run, both from step 2. `CONTROLLER` is the owner’s controller address.
 
    ```sh
    node harness/launch-approval4.ts before \

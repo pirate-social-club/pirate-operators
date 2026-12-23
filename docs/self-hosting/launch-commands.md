@@ -67,7 +67,7 @@ These steps can use the current block, but only for the first installation on a 
 
 A restart during this time keeps using the current block. Once the registration and the first activation are safe, restarts use the safe block again. Renewals, upgrades and later generations always use it.
 
-The Learning contract has [its own option](launch-contracts.md#terms-one-file-for-each-step).
+The Learning and Dance contracts have [their own option](launch-contracts.md#terms-one-file-for-each-step).
 
 ### Where setup still waits for a safe block
 
@@ -79,7 +79,7 @@ Run `prompt` before the first two of these steps. `setup` does not predict them.
 4. The registrar journal reaches `closed` only after the registration is safe and its budget is settled. Keep the Wizard running until then, because [it does the settling read](enrollment-origin-cli.md). For a funded installation, keep the page open too.
 5. The setup preflight bundle needs a fresh safe block unless it sets `rpc.confirmation` to `included`.
 6. Cloud preflight and inspection need the original registration at a fresh safe block unless the config sets [`confirmation` to `included`](managed-install.md#continue-after-inclusion). `deploy` runs both. `recover`, `init`, `seal`, `attach` and `health` run the inspection again. After the first successful `health`, inspection always needs safe.
-7. [Dance contract verification](launch-contracts.md) needs a fresh safe block that covers both Learning and Dance. There is no `included` option for Dance.
+7. [Contract verification](launch-contracts.md) waits for a safe block only if the terms leave out `confirmation`.
 8. The public site shows only safe state.
 
 ### Which page setup resumes on

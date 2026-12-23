@@ -193,8 +193,6 @@ export const readTerms = (path: string, sha256: string, step: LaunchStep) => rev
   const reserve = amount(value.danceReserveWei), topUp = amount(value.reviewedTopUpWei);
   insist(step === "learning" ? reserve > 0n && topUp === 0n : reserve === 0n, "launch_contract_terms_reserve");
   insist(!value.confirmation || topUp === 0n, "launch_contract_terms_reserve");
-  // The stock result carries canonical Dance source and no provisional state.
-  insist(step !== "dance" || !value.confirmation, "launch_contract_dance_requires_safe");
   const terms = value as unknown as LaunchTerms;
   insist(requiredBalanceWei(terms) <= amount(value.walletBalanceCapWei), "launch_contract_budget_exceeds_cap");
   return terms;
