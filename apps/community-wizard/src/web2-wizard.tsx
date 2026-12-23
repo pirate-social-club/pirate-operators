@@ -431,7 +431,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           setFailure(null);
           return true;
         }
-        if (nextFailure?.kind === "approval" && nextFailure.error === "failed") resetAttempts();
+        if (nextFailure?.kind === "approval" && nextFailure.error === "failed") {
+          resetAttempts();
+          setActivationLooked(true);
+        }
         setFailure(nextFailure);
       } catch (lost) {
         setFailure({ kind: isWeb2SessionEnded(lost) ? "session-ended" : "connection-lost" });
@@ -660,6 +663,20 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     if (result.status === "cancelled") throw new WalletError("not-finished", "Approval cancelled.");
     if (result.status === "error") throw walletError(result.code);
     return result.transactionHash;
+  }
+
+  // Approval 4 can have been sent although this page never got its transaction:
+  // its window closed early, or another tab asked for it. So the chain is read
+  // before approval 4 is offered. Preparing it reads the chain already.
+  const [activationLooked, setActivationLooked] = createSignal(false);
+  /** Finishes with an approval that already took effect. Null when none did. */
+  async function finishSentActivation(): Promise<Web2Snapshot | null> {
+    try {
+      return await send("activation-reconcile");
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code === "web2_activation_transaction_required") return null;
+      throw error;
+    }
   }
 
   // Where a fresh or reloaded session resumes before enrollment: the earliest
@@ -1741,7 +1758,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return {
           page: "wait",
           kind: "activating-activities",
-          auto: ["activation-prepare", () => send("activation-prepare")],
+          auto: ["activation-prepare", async () => {
+            const next = await send("activation-prepare");
+            setActivationLooked(true);
+            return next;
+          }],
         };
       }
       if (activation.transactionHash) {
@@ -1760,13 +1781,49 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           ],
         };
       }
+      if (!activationLooked()) {
+        return {
+          page: "wait",
+          kind: "resuming",
+          auto: [
+            "activation-reconcile",
+            async () => {
+              const finished = await finishSentActivation();
+              if (finished) return finished;
+              resetAttempts();
+              setActivationLooked(true);
+              return api.state();
+            },
+            {
+              every: ACTIVATION_OBSERVE_MS,
+              budget: ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+              unsettled: "The network is still confirming activation.",
+              unsettledCode: "web2_activation_safe_block_pending",
+            },
+          ],
+        };
+      }
       const batch = activation.batch;
       const requestDigest = activation.requestDigest;
       return {
         page: "approve",
         kind: "activate",
         approve: async () => {
-          const transactionHash = await executeActivationBatch(batch, requestDigest);
+          let transactionHash: Hex;
+          try {
+            transactionHash = await executeActivationBatch(batch, requestDigest);
+          } catch (unfinished) {
+            let finished: Web2Snapshot | null;
+            try {
+              finished = await finishSentActivation();
+            } catch {
+              // Not known yet. The page waits and looks again before it offers this.
+              setActivationLooked(false);
+              return api.state();
+            }
+            if (finished) return finished;
+            throw unfinished;
+          }
           try {
             return await send("activation-confirm", { transactionHash, requestDigest });
           } catch (error) {
