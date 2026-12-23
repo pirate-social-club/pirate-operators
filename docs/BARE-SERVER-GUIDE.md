@@ -1584,9 +1584,11 @@ jq -e '.publicRemovals.pending == 0' "$OUT/inspect-removals.json"
 
 The last line must be `true`. After anything else, do not change the configuration. If `pending` is a number above 0, wait for the next scheduled runs and repeat the command. If the counts are missing or `null`, this release or this server cannot answer, which is not the same as zero. If nothing is printed, read `code` in the file: `unstable_sqlite_snapshot` means that the site was writing at that moment, so repeat the command.
 
-`outdated` counts videos whose post can only be hidden by a later release. They are gone from the site, and another configuration change makes them no worse, so they do not hold you up. This check does not cover a move to another site address.
+This check covers removals only, not songs or videos that are still being published, and not a move to another site address. Do not change the configuration while any post is unfinished.
 
-If the configuration changes while a removal is pending, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
+If the configuration changes all the same while a post or a removal is on its way, the schedule repairs it: it sends a lost transaction once more so that the contract refuses it, then signs a removal again. A lost song fails with `publication_configuration_outdated`, and its author can post it again. The log names each such send as `publication_nonce_released`.
+
+If the log says `publication_nonce_fee_too_low`, the network fee is above what that transaction may pay, and nobody can post until it falls. If you cannot wait, change the publisher address in a new configuration. Leave the old address its money until everything it sent is settled.
 
 ### Wait for the network to settle
 

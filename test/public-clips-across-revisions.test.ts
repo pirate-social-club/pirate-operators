@@ -336,7 +336,7 @@ test("a removal that failed is finished by the schedule after a new revision, an
   assert.deepEqual(await feed(clips), [200, [watched]]);
 });
 
-test("a hide signed before a new revision is never sent again and is named once", { timeout: 180_000 }, async (t) => {
+test("a hide is not touched while the node reports an earlier revision than it was signed for", { timeout: 180_000 }, async (t) => {
   const clips = await publishedClips(1),
     { f, ids, owner: author } = clips,
     id = ids[0]!,
@@ -356,50 +356,23 @@ test("a hide signed before a new revision is never sent again and is named once"
   const signed = await recordOf(clips, id);
   assert.equal(signed.erasePending, true);
   assert.ok(signed.videoPost.hide);
-  assert.equal(signed.videoPost.hideOutdated, undefined);
 
-  await f.chain.nextRevision();
-  // Also the case in which the code knows that it never sent the hide.
-  const { hide } = signed.videoPost;
-  await db
-    .prepare("UPDATE community_media SET body=? WHERE id=?")
-    .bind(JSON.stringify({ ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, retryAt: null } } }), id)
-    .run();
-  // A node behind the chain reports an earlier revision than the signed one.
-  // That proves nothing about the hide, so the run waits and marks nothing.
-  const setHide = async (next: object) => {
-    const row = await recordOf(clips, id);
-    await db
-      .prepare("UPDATE community_media SET body=? WHERE id=?")
-      .bind(JSON.stringify({ ...row, videoPost: { ...row.videoPost, hide: next } }), id)
-      .run();
-  };
-  const request = JSON.parse(hide.request_json),
-    before = f.chain.effects.broadcasts;
+  // That proves nothing about the hide, so the run waits.
+  const { hide } = signed.videoPost,
+    request = JSON.parse(hide.request_json);
   request.publication.configurationRevision = 9;
-  await setHide({ ...hide, retryAt: null, request_json: JSON.stringify(request) });
-  await assert.rejects(communityScheduled(env));
-  assert.equal((await recordOf(clips, id)).videoPost.hideOutdated, undefined);
-  assert.equal(f.chain.effects.broadcasts, before);
-  await setHide({ ...hide, retryAt: null });
-
+  const ahead = { ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, request_json: JSON.stringify(request) } } };
+  await db.prepare("UPDATE community_media SET body=? WHERE id=?").bind(JSON.stringify(ahead), id).run();
   const fees = async () =>
-    (await db.prepare("SELECT * FROM spending_reservations ORDER BY reservation_id").all()).results;
-  const sent = f.chain.effects.broadcasts,
-    paid = await fees(),
-    warn = t.mock.method(console, "warn", () => {});
-  for (let tick = 0; tick < 2; tick++) await assert.rejects(communityScheduled(env));
-  const named = warn.mock.calls
-    .map((call) => String(call.arguments[0]))
-    .filter((line) => line.includes("public_video_removal_unfinished"));
+      (await db.prepare("SELECT * FROM spending_reservations ORDER BY reservation_id").all()).results,
+    sent = f.chain.effects.broadcasts,
+    paid = await fees();
+  await assert.rejects(communityScheduled(env));
   assert.equal(f.chain.effects.broadcasts, sent, "no transaction is sent");
-  assert.deepEqual(await fees(), paid, "no fee is held or paid");
-  assert.equal(named.length, 1);
-  assert.equal(JSON.parse(named[0]!).mediaId, id);
+  assert.deepEqual(await fees(), paid);
   const after = await recordOf(clips, id);
   assert.equal(after.erasePending, true);
-  assert.equal(after.videoPost.hideOutdated, 2, "the later revision that was seen");
-  assert.equal(after.videoPost.hide.prepared_json, hide.prepared_json);
+  assert.deepEqual(after.videoPost.hide, ahead.videoPost.hide);
   assert.equal(await env.MEDIA.head(signed.renditionKey), null, "its file is gone all the same");
   assert.deepEqual(await errorOf(await play(clips, id)), removed);
 });
