@@ -44,7 +44,7 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.payment, self.why, self.said = None, None, None, ""
+        self.live, self.payment, self.why, self.said, self.copies = None, None, None, "", 0
 
     def effect(self, name, change):
         self.count += 1
@@ -89,6 +89,7 @@ class Server:
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
     def helper(self, action, **_):
+        self.copies += 1  # Each of these questions copies the database to /tmp.
         return {"code": {"reward-payments": self.payment, "live-work": self.live}[action], **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     def check_space(self): pass
@@ -348,6 +349,7 @@ class Upgrade(unittest.TestCase):
             for tight in names:
                 with self.subTest(full=tight):
                     self.assertEqual(command(s), 1)
+                    self.assertEqual(s.copies, 0)
                     self.assertNotIn("terminate " + WEB, s.trace)
                     self.assertTrue(s.owner_approved())
             # Room to go forward but not back: one byte less than 3 and 2 copies of 1 GiB.

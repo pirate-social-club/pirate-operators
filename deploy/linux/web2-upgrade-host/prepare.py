@@ -173,6 +173,7 @@ class Copy:
         require(release["planDirectory"] == now["bindingDirectory"], "release_plan_directory_changed",
                 installed=now["bindingDirectory"], release=release["planDirectory"])
         h.check_docker()  # Before anyone is asked to sign. Switch checks again.
+        h.check_space()  # The next two copy the database to /tmp.
         h.check_live()
         h.check_rewards()
 
