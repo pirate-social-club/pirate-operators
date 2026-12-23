@@ -44,7 +44,6 @@ const RECORDING_FAULTS: ReadonlySet<string> = new Set([
   "media_video_invalid",
   "media_video_too_short",
   "media_source_too_short",
-  "media_recording_mismatch",
 ]);
 /** A failed public video that nothing is wrong with: its author can start a new
  * round of tries. A private recording is retried by its page without a press, so

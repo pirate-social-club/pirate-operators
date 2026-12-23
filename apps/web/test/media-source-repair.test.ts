@@ -742,7 +742,7 @@ const COPIES: readonly Row[] = (() => {
     ["queued, other account", at("queued"), { session: "other" }, "song, stays", "waits", "-", "-"],
     ["failed, other account", again, { session: "other" }, "kept", "waits", "signed out", "kept"],
     ["withdraw, answer lost, other account", { ...at("processing"), ...deleting }, { session: "other" }, "kept", "waits", "-", "kept"],
-    ["never arrived, other account", at("expired", { received: false }), { session: "other" }, "kept", "waits", "signed out", "-"],
+    ["never arrived, other account", at("expired", { posted: false }), { session: "other" }, "kept", "waits", "signed out", "-"],
 
     // Being withdrawn. New video finishes it; Start over then drops the copy.
     ["withdraw, answer lost", { ...at("failed"), ...deleting }, {}, "kept", "waits", "-", "gone"],
@@ -754,7 +754,8 @@ const COPIES: readonly Row[] = (() => {
     ["withdraw of a lost reserve, song withdrawn since", { status: null, ...deleting }, { reserve: "410 media_unavailable" }, "kept", "waits", "-", "gone"],
 
     // Over.
-    ["never arrived", at("expired", { received: false }), {}, "kept", "waits", "sent", "gone"],
+    ["settings changed before it was posted", at("queued"), { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    ["never arrived", at("expired", { posted: false }), {}, "kept", "waits", "sent", "gone"],
     ...(["withdrawn", "revoked", "expired"] as const).flatMap((state): Row[] => [
       [state, at(state), {}, "kept", "waits", "-", "gone"],
       [`${state}, signed out then`, { ...at(state), ...hold }, {}, "kept", "waits", "-", "gone"],
@@ -775,14 +776,14 @@ test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) =
           (saved?.status
             ? saved.status.state +
               (saved.status.canRetry ? ", retry" : "") +
-              (saved.status.received === false ? ", never arrived" : "")
+              (saved.status.posted === false ? ", never arrived" : "")
             : undefined);
         const error = saved?.status?.error;
         const answer = () => {
           const [state, note] = video!.split(", ");
           return Response.json(status(state as MediaStatus["state"], {
             canRetry: note === "retry",
-            ...(note === "never arrived" ? { received: false } : {}),
+            ...(note === "never arrived" ? { posted: false } : {}),
             ...(state === "failed" && error ? { error } : {}),
           }));
         };
@@ -908,7 +909,7 @@ test("a recording the host never had goes up under a new request, once, as it wa
       sent.push(init.body);
       return Response.json(status("queued", { id: "media-next" }));
     }
-    return Response.json(status("expired", { received: false }));
+    return Response.json(status("expired", { posted: false }));
   });
   assert.equal((await lane.openNew())?.file, saved.file);
   assert.deepEqual([reserved, sent], [[], []], "Nothing goes without a press");

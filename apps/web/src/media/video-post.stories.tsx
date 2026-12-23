@@ -520,8 +520,8 @@ export const UploadRanOut: Story = {
     <SavedPost
       saved={{ status: UPLOADING, pending: "upload" }}
       answers={[
-        { body: { ...UPLOADING, state: "expired", received: false } },
-        { body: { ...UPLOADING, state: "expired", received: false } },
+        { body: { ...UPLOADING, state: "expired", posted: false } },
+        { body: { ...UPLOADING, state: "expired", posted: false } },
         { body: { ...UPLOADING, id: "next-video" } },
         { body: { ...UPLOADING, id: "next-video", state: "queued" } },
       ]}
@@ -532,7 +532,7 @@ export const UploadRanOut: Story = {
     leave.mockClear();
     await button(canvasElement, "Start over");
     await expect(
-      within(canvasElement).getByText("Your video didn’t get there. It’s saved here. Try again."),
+      within(canvasElement).getByText("Your video wasn’t posted. It’s saved here. Try again."),
     ).toBeInTheDocument();
     await userEvent.click(await button(canvasElement, "Try again"));
     await waitFor(() => expect(leave).toHaveBeenCalledWith(false));
