@@ -164,10 +164,22 @@ test("public report metadata is opt-in for community, post and slug reads", asyn
     assert.equal(named.telegramBot, "@harborlightsbot");
     delete named.telegramBot;
     assert.equal(JSON.stringify(named), plain, "only the name is published");
+    // An open page learns it from the feed it reads anyway.
+    const feedBot = async () => {
+      const response = await communityFetch(
+        new Request(origin + "/api/feed"),
+        { DB, MEDIA: { list: async () => ({ objects: [], delimitedPrefixes: [], truncated: false }) }, COMMUNITY_NAME: "Community", ...telegram } as unknown as CommunityEnv,
+        ports as unknown as CommunityDependencies,
+      );
+      assert.equal(response.status, 200, await response.clone().text());
+      return ((await response.json()) as { telegramBot?: string }).telegramBot;
+    };
+    assert.equal(await feedBot(), "@harborlightsbot");
     bot = { ...bot, state: "disconnecting" };
     assert.equal(await community(telegram), plain);
     bot = { state: "disconnected", generation: 7 };
     assert.equal(await community(telegram), plain, "the next read has no bot");
+    assert.equal(await feedBot(), undefined);
     bot = { state: "connected", botId: "9121969577", generation: 8, username: "@bad/name" };
     assert.equal(await community(telegram), plain);
   } finally {

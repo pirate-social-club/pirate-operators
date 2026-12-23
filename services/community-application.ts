@@ -39,6 +39,7 @@ import {
   verifiedTelegramReferenceAudio,
 } from "./telegram-selected-post-catalog.ts";
 import { telegramAlarmScheduler } from "./telegram-alarm.ts";
+import { hasWaitingTelegramWork } from "./telegram-runtime.ts";
 import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import type { CommunityImages } from "../packages/community-setup/community-images.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
@@ -2888,11 +2889,16 @@ async function communityFetchBusiness(
       });
     }
     if (request.method === "GET" && url.pathname === "/api/feed") {
+      const [livePosts, telegram] = await Promise.all([
+        liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
+        connectedTelegramBot(env),
+      ]);
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
         posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads)),
-        livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
+        livePosts,
+        ...telegram,
       };
       return reply(feed);
     }
@@ -4420,7 +4426,12 @@ export class TelegramSignupFreeStateImplementation {
       const active = await this.env.COMMUNITY_TELEGRAM_SERVICE.fetch(
         new Request("https://telegram.internal/v1/active", { method: "GET" }),
       );
-      if (active.status === 404) return;
+      if (active.status === 404) {
+        // The owner may connect the bot again, and nobody has to write first.
+        if (hasWaitingTelegramWork(this.ctx.storage))
+          await telegramAlarmScheduler(this.ctx.storage)(Date.now() + 300_000);
+        return;
+      }
       telegramCheck(active.ok, "telegram_active_unavailable", 503);
       const body = (await active.json()) as {
         botId?: unknown;

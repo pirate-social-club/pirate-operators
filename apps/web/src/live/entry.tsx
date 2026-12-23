@@ -1051,6 +1051,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setCommunityCover(undefined);
       setDescription("");
       setReportUrl(undefined);
+      setTelegramBot(undefined);
       document.title = "Community";
     }
   }
@@ -1074,7 +1075,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     feedReadsOpen++;
     try {
       // One that never answers must not stop every later read.
-      return await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+      const next = await get<CommunityFeed>("/api/feed", { timeoutMs: 30_000 });
+      if (next.communityId === boot()?.communityId) setTelegramBot(next.telegramBot);
+      return next;
     } finally {
       feedReadsOpen--;
       feedDueAt = performance.now() + FEED_FRESH_MS;

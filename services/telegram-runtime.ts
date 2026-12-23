@@ -14,6 +14,7 @@ import {
 } from "../packages/telegram/contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
 import type { TelegramTransition } from "../packages/telegram/transitions.ts";
+import { TelegramSqlJournal } from "./telegram-store.ts";
 import { laterToken } from "./telegram-token-change.ts";
 import { transitionKey } from "./telegram-transition-store.ts";
 
@@ -23,6 +24,16 @@ const MAX_ALARM_DELAY_MS = 3600_000;
 const OVERFLOW_ALARM_CAP_MS = 5_000;
 const DUE_SCAN_LIMIT = 1000;
 const NEW_TOKEN_CHECK_MS = 300_000;
+
+/** Whether anything here waits for the bot to be connected again. */
+export function hasWaitingTelegramWork(
+  storage: Pick<DurableObjectStorage, "sql" | "transactionSync">,
+) {
+  const store = new TelegramSqlJournal(storage);
+  return ["update-ready:", "job-ready:", "outbox-ready:", LOST_REPLY].some(
+    (prefix) => store.entries(prefix, 1).length > 0,
+  );
+}
 
 /** The coordinator supplies a durable earliest-deadline alarm/queue. An in-memory
  * timer or waitUntil alone does not meet this contract. No paid work runs in ACK. */
