@@ -32,7 +32,8 @@ say "source $commit, tree $tree"
 if [[ $mode == tools ]]; then
   "${clean[@]}" npm ci --ignore-scripts --no-audit --no-fund
   "${clean[@]}" npm ci --ignore-scripts --no-audit --no-fund --prefix apps/community-wizard
-  forge build
+  # Only these three. A build of all contracts numbers their sources differently from run to run.
+  forge build contracts/LearningResultsV5.sol contracts/dance/DanceVerdictsV2.sol contracts/dance/DanceCapturePolicyV2.sol
   (cd out && sha256sum LearningResultsV5.sol/LearningResultsV5.json DanceVerdictsV2.sol/DanceVerdictsV2.json DanceCapturePolicyV2.sol/DanceCapturePolicyV2.json)
   say "packing the operator tools"
   # This installs the locked packages again in its own folder, so it needs the network.
