@@ -1234,6 +1234,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         firstRead = undefined;
         setNotOpen(true);
       } else if (gen === bootGeneration) {
+        const capabilitiesAnswered = stagedCapabilities?.gen === gen && stagedCapabilities.ready;
         setNotOpen(false);
         setOffline(failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError"));
         setIdentityProblem(failure instanceof IdentityValidationError ? failure.message : undefined);
@@ -1242,6 +1243,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           clearScopedState({ clearPublic: true, clearCapabilities: true });
         }
         setError(true);
+        // An answer that came first waited for the community. Release it, as one
+        // that comes after the failure is, or the wallet page loads for ever.
+        if (capabilitiesAnswered) setCapabilitiesReady(true);
         setLoadError(
           failure instanceof IdentityValidationError || failure instanceof CommunityRequestError
             ? failure.message
