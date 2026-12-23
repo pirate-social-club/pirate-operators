@@ -188,6 +188,7 @@ export interface Web2WizardView {
         configurationUri: string;
       });
   challenge: unknown | null;
+  approvalBlock?: "web2_signed_home_required" | "web2_storage_check_required" | "web2_speech_check_required";
   enrollment: HostedEnrollmentStatus | null;
   enrollmentStep: EnrollmentStep;
   /** Whether the registrar can register now, from the first approval until a
@@ -266,6 +267,8 @@ export type Web2ActionView = Web2WizardView & {
     | Web2EnsMirrorOutcome;
 };
 export interface Web2SetupInputs {
+  /** Always a boolean on the installed service. Standalone adapters have no signed host. */
+  serviceHomeMatched?: boolean;
   policy: HostedPolicy;
   /** The controller in the host's services file. No other wallet is accepted. */
   controller?: string;
@@ -617,6 +620,22 @@ export async function createWeb2Setup(
       409,
     );
   }
+  function approvalBlock(): Web2WizardView["approvalBlock"] {
+    if (input.serviceHomeMatched === undefined) return;
+    if (!input.serviceHomeMatched) return "web2_signed_home_required";
+    if (storageCache?.state !== "saved" || storageCache.observation?.outcome !== "ok")
+      return "web2_storage_check_required";
+    // An older definitive success cannot replace the most recent observation.
+    if (speechCache?.state !== "saved" || speechCache.observation?.outcome !== "ok")
+      return "web2_speech_check_required";
+  }
+  async function requireApprovalInputs() {
+    if (input.serviceHomeMatched === undefined) return;
+    storageCache = await storage.read();
+    speechCache = await speech.read();
+    const block = approvalBlock();
+    if (block) throw new CommunityError(block, 409);
+  }
   let busy = false,
     active: Promise<unknown> = Promise.resolve();
   function unsignedCommitment() {
@@ -844,7 +863,8 @@ export async function createWeb2Setup(
     const e = journal.prepared
       ? parseEnrollment(journal.prepared.enrollment)
       : null;
-    const renewal = approvalRenewal();
+    const block = enrollmentStep(journal) === "approve" ? approvalBlock() : undefined;
+    const renewal = block ? undefined : approvalRenewal();
     const publishingView = publishing.snapshot(nowSeconds);
     const view: Web2WizardView = structuredClone({
       schema: "pirate.web2-wizard-view/1",
@@ -893,7 +913,8 @@ export async function createWeb2Setup(
               configurationUri: journal.plan.uri,
             }
           : null,
-      challenge: journal.prepared?.typedData ?? null,
+      challenge: block ? null : journal.prepared?.typedData ?? null,
+      ...(block ? { approvalBlock: block } : {}),
       enrollment: journal.enrollment,
       enrollmentStep: enrollmentStep(journal),
       ...(needsRegistrar() ? { registrationService } : {}),
@@ -1034,6 +1055,9 @@ export async function createWeb2Setup(
       try {
         await requireActivationCommunity();
         await requireFreeStateStorage();
+        if ((action === "authorize" && !journal.controllerSignature) || action === "approval-renew" ||
+            (action === "redeem" && !journal.controllerSignature && Object.hasOwn(body, "signature")))
+          await requireApprovalInputs();
       } finally {
         busy = false;
       }
@@ -1113,6 +1137,7 @@ export async function createWeb2Setup(
           publisher: inputAddress(body.publisher, "publisher"),
         };
         await requireVerifiedSpeech();
+        await requireApprovalInputs();
         if (!journal.request) {
           insist(
             input.publisherProof && serverPublisher,

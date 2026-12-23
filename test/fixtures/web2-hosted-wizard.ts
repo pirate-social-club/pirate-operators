@@ -100,6 +100,7 @@ import type { Web2PublishingAttachment } from "../../deploy/linux/web2-operator-
 
 export async function hostedWizardFixture(
   options: {
+    serviceHomeMatched?: boolean;
     contractController?: boolean;
     sameRecipient?: boolean;
     /** Seed only the service-admitted funding enrollment preparation. The test
@@ -522,6 +523,7 @@ export async function hostedWizardFixture(
     }
     const fixtureMedia = options.productionEntry ? undefined : await openFixtureMedia();
     const filebase = {
+      unavailable: false,
       accepted: new Map<string, number>(),
       calls: [] as Array<{ method: string; path: string; authorization: string | null }>,
     };
@@ -534,6 +536,7 @@ export async function hostedWizardFixture(
         authorization,
       });
       const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+      if (filebase.unavailable) return new Response("unavailable", { status: 503 });
       if (!filebase.accepted.has(token))
         return new Response("refused", { status: 401 });
       const pins: Record<string, { Type: string }> = {};
@@ -766,6 +769,7 @@ export async function hostedWizardFixture(
     };
     const scriptedPort=options.scriptedInstallation?scripted():undefined;
     const inputs = {
+      get serviceHomeMatched() { return options.serviceHomeMatched; },
       policy,
       ...(options.settlementReadMs ? { settlementReadMs: options.settlementReadMs } : {}),
       ...(options.handshake === undefined ? {} : { handshake: options.handshake }),
@@ -884,6 +888,7 @@ export async function hostedWizardFixture(
           assertHeld: () => current.binding.lease.assertHeld(),
           createRuntime: (authorization) => current.createWizard({
             directory, dist: resolve("apps/community-wizard/dist"), installation, authorization,
+            serviceHomeMatched: options.serviceHomeMatched ?? true,
           }),
         });
         origin = paired.origin;

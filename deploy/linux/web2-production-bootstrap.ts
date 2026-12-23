@@ -1034,6 +1034,8 @@ export async function createProductionWeb2BootstrapInputs(
         const redirect = bindingPolicy.ingress?.hnsRedirect;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
+          // Only this start's guard can supply the comparison. Missing evidence fails closed.
+          serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,
           // The site runs without it, but Status must not hide that.
           ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,

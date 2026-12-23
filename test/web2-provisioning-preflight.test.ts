@@ -142,6 +142,7 @@ interface TestHarness {
   enrollMethods: string[];
   enrollOverride: { status: number; body: Record<string, unknown> } | null;
   wizardView: Record<string, unknown>;
+  wizardRequests: number;
   wizardReceivedCookies: string[];
   rpcChainIdHex: string;
   rpcSafeTimestampsSec: number[];
@@ -186,6 +187,7 @@ async function createHarness(t: test.TestContext): Promise<TestHarness> {
         observation: { outcome: "ok", checkedAt: nowMs - 5_000 },
       },
     },
+    wizardRequests: 0,
     wizardReceivedCookies: [],
     rpcChainIdHex: "0x18c7",
     rpcSafeTimestampsSec: [nowSec - 30],
@@ -244,6 +246,7 @@ async function createHarness(t: test.TestContext): Promise<TestHarness> {
   });
 
   const wizardOrigin = await startServer(t, (req, res) => {
+    state.wizardRequests++;
     if (req.headers.cookie) state.wizardReceivedCookies.push(req.headers.cookie);
     if (req.url === "/api/web2/state" && req.method === "GET") {
       res.writeHead(200, { "content-type": "application/json", "x-pirate-service-home": "matched" });
@@ -675,7 +678,7 @@ test("streamed otherwise-passing Wizard JSON exceeding 256 KiB cancels stream ea
   assert.equal(report.rows.find((r) => r.check === "speech_provider")?.status, "REFUSE_MISSING_EVIDENCE");
 });
 
-test("CLI --bundle and --wizard-cookie-file enforce 0600 mode via privateFile and exit 0 on pass / 1 on refusal", async (t) => {
+test("CLI rejects cookie handoff at any file mode and repeats every host check without a Wizard request", async (t) => {
   const fx = await createHarness(t);
   const passPath = join(fx.dir, "pass-inputs.json");
   await writeFile(passPath, JSON.stringify(fx.bundle), "utf8");
@@ -691,21 +694,36 @@ test("CLI --bundle and --wizard-cookie-file enforce 0600 mode via privateFile an
   );
   assert.equal(openRes.ok, false);
   assert.equal(openRes.exitCode, 1);
-  assert.equal(openRes.error, "backend_private_file_required");
+  assert.equal(openRes.error, "web2_provisioning_preflight_cli_args_invalid");
   assert(!openErr.includes(COOKIE_SENTINEL));
 
   const privateCookiePath = join(fx.dir, "cookie-0600.txt");
   await writeFile(privateCookiePath, `${COOKIE_SENTINEL}\n`, "utf8");
   await chmod(privateCookiePath, 0o600);
+  const refused = await runWeb2ProvisioningPreflightCli(
+    ["--bundle", passPath, "--wizard-cookie-file", privateCookiePath],
+    { stdout: () => {}, stderr: (s) => (openErr += s) },
+  );
+  assert.equal(refused.error, "web2_provisioning_preflight_cli_args_invalid");
+  assert(!openErr.includes(COOKIE_SENTINEL));
+  const conflict = await runWeb2ProvisioningPreflightCli(
+    ["--bundle", passPath, "--server-only"], { stdout: () => {}, stderr: () => {} },
+  );
+  assert.equal(conflict.ok, false);
+  delete fx.bundle.wizard;
+  await writeFile(passPath, JSON.stringify(fx.bundle), "utf8");
   let jsonOut = "";
   const passRes = await runWeb2ProvisioningPreflightCli(
-    ["--bundle", passPath, "--wizard-cookie-file", privateCookiePath, "--json", "--now-ms", String(fx.nowMs)],
+    ["--bundle", passPath, "--server-only", "--json", "--now-ms", String(fx.nowMs)],
     { stdout: (s) => (jsonOut += s), stderr: () => {} },
     { fetch: fx.fetch, resolveDns: fx.resolveDns },
   );
   assert.equal(passRes.ok, true);
   assert.equal(passRes.exitCode, 0);
-  assert.deepEqual(fx.wizardReceivedCookies, [COOKIE_SENTINEL]);
+  assert.equal(fx.wizardRequests, 0);
+  assert.deepEqual(fx.wizardReceivedCookies, []);
+  const sections = new Set(passRes.report?.rows.map((row) => row.section));
+  assert.deepEqual(sections, new Set(["lifetimes", "signing_helper", "enrollment", "rpc", "dns"]));
   assert(!jsonOut.includes(COOKIE_SENTINEL));
   const parsed = JSON.parse(jsonOut) as { ok: boolean; exitCode: number };
   assert.equal(parsed.ok, true);
@@ -718,7 +736,7 @@ test("CLI --bundle and --wizard-cookie-file enforce 0600 mode via privateFile an
 
   let textOut = "";
   const failRes = await runWeb2ProvisioningPreflightCli(
-    ["--bundle", failPath, "--now-ms", String(fx.nowMs)],
+    ["--bundle", failPath, "--server-only", "--now-ms", String(fx.nowMs)],
     { stdout: (s) => (textOut += s), stderr: () => {} },
     { fetch: fx.fetch, resolveDns: fx.resolveDns },
   );

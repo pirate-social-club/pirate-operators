@@ -121,6 +121,7 @@ export interface Web2BootstrapInputs {
    * Persistent containers and whole-writer backup barriers remain untouched. */
   closeControl(): Promise<void>;
   createWizard(input: {
+    serviceHomeMatched?: boolean;
     directory: string;
     dist: string;
     installation: LinuxWeb2Installation;
@@ -808,6 +809,7 @@ export async function launchWeb2LocalInstallation(
       createRuntime: (authorization) =>
         inputs.createWizard({
           directory: runtime.wizardDirectory,
+          serviceHomeMatched: guarded.homeMatched,
           dist: execution.wizardDist,
           installation: installation.port,
           authorization,
