@@ -704,6 +704,33 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     expect(answers.length).toBe(2);
   });
 
+  test("a balance read after a send leaves the message of a claim on screen", async () => {
+    let held = false;
+    const wallet = createRoot((dispose) => {
+      disposers.push(dispose);
+      return useRewardWalletController({
+        csrf: "csrf-message",
+        onExit: () => {},
+        data: {
+          wallet: async () => makeView({ balanceAtomic: held ? "40" : "100" }),
+          credits: async () => [makeCredit(false)],
+          claim: async () => ({ outcome: "subject_conflict", credit: makeCredit(false) }),
+        } as unknown as RewardsData,
+      });
+    });
+    await vi.waitFor(() => expect(wallet.view()?.balanceAtomic).toBe("100"));
+    await vi.waitFor(() => expect(wallet.busy()).toBe(false));
+    const claiming = wallet.run(() => wallet.claim("credit_0001"));
+    held = true;
+    wallet.refreshAfterSend();
+    await claiming;
+    const message = wallet.notice();
+    expect(message).not.toBe("");
+    await vi.waitFor(() => expect([wallet.busy(), wallet.view()?.balanceAtomic]).toEqual([false, "40"]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(wallet.notice()).toBe(message);
+  });
+
   test("state === 'opening' with null launch_url from intent() or poll() stops polling with zero infinite requests and clean /wallet", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let intentCalls = 0;
