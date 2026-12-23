@@ -1,3 +1,4 @@
+import type { DanceJourneyEntry } from "./journey-store.ts";
 import { validateDanceMedia } from "./dance-upload-controller.ts";
 import type { AnyDanceReview, DanceCapture } from "../capture.ts";
 // Adapted from c7 dance-preparation-controller: original prepare/start/reconcile
@@ -133,6 +134,14 @@ export function createDancePreparationController(
       throw Error("dance_account_changed");
     return value;
   }
+  /** The server refused this upload, or never answered, before any of it was
+   * sent, and the take's time is over. It cannot be sent any more. */
+  const neverSent = (entry: DanceJourneyEntry) =>
+    entry.upload?.mediaId === null &&
+    entry.upload.put === "not_started" &&
+    entry.submission === "none" &&
+    !!entry.capture &&
+    now() >= entry.capture.expiresAtMs;
   /** A camera on another song that nobody holds any more, because its page was
    * left or its time is over, and that recorded nothing. Put it away so it does
    * not hold this song. */
@@ -152,7 +161,7 @@ export function createDancePreparationController(
       if (
         entry.capture?.captureId !== old.captureId ||
         entry.captureUnknown ||
-        entry.upload ||
+        (entry.upload && !neverSent(entry)) ||
         entry.submission !== "none"
       )
         return;
@@ -199,6 +208,13 @@ export function createDancePreparationController(
         }
         if (entry.submission !== "none" || entry.upload) {
           if (!entry.capture) throw Error("dance_original_command_missing");
+          if (neverSent(entry))
+            return {
+              kind: "expired",
+              session: danceSession(entry.capture, options.media.maximumBytes),
+              context: null,
+              unsent: true,
+            };
           if (entry.submission === "accepted" && options.client.observe) {
             const review = await options.client.observe(
               entry.capture.captureId,
@@ -545,7 +561,11 @@ export function createDancePreparationController(
           assertDanceReview(review, options.scope, entry.capture);
           if (!reviewOver(review))
             throw Error("dance_preparation_resolution_unproven");
-        } else if (entry.upload && entry.terminal !== "expired") {
+        } else if (
+          entry.upload &&
+          entry.terminal !== "expired" &&
+          !neverSent(entry)
+        ) {
           if (!entry.capture || !entry.upload.mediaId)
             throw Error("dance_preparation_resolution_unproven");
           const status = await options.media.status(

@@ -360,6 +360,39 @@ for (const moment of ["unsaved take", "opening camera"] as const)
     assert.equal(held.size, 0);
   });
 
+// 8. The server refuses to take the upload, and then the take's time is over:
+//    neither this song nor another could be danced again.
+// 9. That frees too much: a take that can still be sent, or one the server has.
+for (const [name, mediaId, over, frees] of [
+  ["refused, time over", null, true, true],
+  ["refused, still in time", null, false, false],
+  ["taken by the server, time over", "media", true, false],
+] as const)
+  for (const next of ["same", "other"] as const)
+    test(`an upload ${name}, ${frees ? "frees" : "still holds"} the ${next} song`, async () => {
+      const x = simulatedTerminalJourney(), a = await x.prepareTake();
+      x.cB.expiresAtMs = a.c.expiresAtMs + 60_000;
+      await x.f.journey.store.exclusive(scope, () => {}, async (h) => {
+        await h.save({ upload: { ...h.read().upload!, mediaId, put: mediaId ? "acknowledged" : "not_started" } });
+      });
+      if (over) x.clock(a.c.expiresAtMs + 1);
+      if (next === "same") {
+        const p = createDancePreparationController(x.select(scope));
+        const view = await p.prepare(consent.termsHash, signal());
+        assert.equal(view.kind, frees ? "expired" : "upload_recovery");
+        if (frees) {
+          assert.equal("unsent" in view && view.unsent, true);
+          await p.closeTerminal(signal());
+        } else await assert.rejects(p.closeTerminal(signal()), /resolution_unproven/);
+      } else {
+        const start = createDancePreparationController(x.select(x.scopeB)).start(consent.termsHash, signal());
+        if (frees) await start;
+        else await assert.rejects(start, /other_original_pending/);
+      }
+      const kept = (await x.f.journey.store.read(scope, () => {})).capture;
+      assert.equal(kept?.captureId ?? null, frees ? null : a.c.captureId);
+    });
+
 test("a camera left without a take holds another song only while it can still be used", async () => {
   const x = simulatedTerminalJourney();
   await createDancePreparationController(x.select(scope)).start(consent.termsHash, signal());
