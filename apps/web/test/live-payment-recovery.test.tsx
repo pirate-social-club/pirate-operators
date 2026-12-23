@@ -661,13 +661,14 @@ test("the page's own looking never disturbs the wallet, and a payment made elsew
   await appears(() => ui.button("Pay 6.08 xBZZ"), "second step");
 
   // The offer stays while the page looks, and the fee renews without a request.
-  await advance(125_000);
+  // Hashing needs real time, so the clock never jumps past the page's next look.
+  for (let passed = 0; passed < 125; passed += 5) await advance(5_000);
   await appears(() => ui.button("Pay 6.08 xBZZ")?.disabled === false, "offer renewed");
   expect(wallet.methods.filter(method => method === "eth_requestAccounts")).toHaveLength(1);
   expect(wallet.sends).toEqual([]);
 
   phase = "preparing";
-  await advance(20_000);
+  for (let passed = 0; passed < 30; passed += 5) await advance(5_000);
   await appears(() => ui.line() === preparing, "paid elsewhere");
   expectNothingToPay(ui.button);
   expect(wallet.sends).toEqual([]);

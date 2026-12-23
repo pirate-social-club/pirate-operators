@@ -133,6 +133,7 @@ export function sourceSendFixture(
       label: "MegaETH testnet",
       feeDescription:
         "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet.",
+      explorerTransactionUrl: (hash) => `https://testnet-mega.etherscan.io/tx/${hash}`,
     },
     async sender() {
       return { address: sourceSender };

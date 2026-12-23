@@ -245,6 +245,12 @@ test("a payer can see the fee and approve on a phone without a covered button", 
     const r = el.getBoundingClientRect();
     return [r.top + 2, r.bottom - 2].every(y => el.contains(document.elementFromPoint(r.left + r.width / 2, y)));
   })).toBe(true);
+  // On a computer the same offer is a dialog that shows all of it at once.
+  await page.setViewportSize({width: 1280, height: 800});
+  const dialog = page.getByRole("dialog", { name: "Pay" });
+  await expect(dialog.getByText(price, { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(button(page, "Approve " + price)).toBeInViewport({ ratio: 1 });
+  expect(await dialog.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
   expect(sends()).toEqual([]);
 });
 

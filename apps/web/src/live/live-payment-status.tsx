@@ -86,7 +86,7 @@ function PayFrame(props: { screen: Screen; tx?: string; extra?: JSX.Element; onC
   </Show>;
   const title = () => <span ref={element => (heading = element)} tabindex={-1}>Pay</span>;
   const body = () => <div role={failure() ? "alert" : "status"}
-    class="flex min-h-full flex-1 flex-col items-center justify-center gap-4 text-center">
+    class="flex flex-1 flex-col items-center justify-center gap-4 text-center">
     <Show when={!screen().amount} fallback={<>
       <p class="text-[40px] font-semibold leading-[48px] tabular-nums">{screen().title}</p>
       <p class="text-muted-foreground">{detail()}</p>
@@ -133,7 +133,7 @@ function PayFrame(props: { screen: Screen; tx?: string; extra?: JSX.Element; onC
     </section>
   }>
     <Modal open onOpenChange={open => { if (!open) props.onClose(); }}>
-      <ModalContent class="flex h-[420px] max-w-[480px] flex-col gap-4">
+      <ModalContent class="flex min-h-[420px] max-w-[480px] flex-col gap-4">
         <ModalTitle class="sr-only">{title()}</ModalTitle>
         {transaction("absolute end-14 top-4")}
         {body()}

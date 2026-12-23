@@ -722,7 +722,7 @@ function SponsoredSendSheet(
       modal={dependencies.externalWalletOwnsFocus ? false : undefined}
     >
       <ModalContent
-        class="flex max-h-[88dvh] min-h-[332px] w-full flex-col gap-4 overflow-y-auto px-5 pb-6 pt-4 md:max-w-[480px] md:px-7 md:pb-7 md:pt-7"
+        class="flex max-h-[88dvh] min-h-[360px] w-full flex-col gap-4 overflow-y-auto px-5 pb-6 pt-4 md:max-w-[480px] md:px-7 md:pb-7 md:pt-7"
         mobileSide="bottom"
       >
         <ModalHeader class="text-start">
