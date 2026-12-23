@@ -13,6 +13,7 @@ import {
   telegramCheck,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
+import { TelegramDeliveryError } from "../packages/telegram/messages.ts";
 import type { TelegramVoiceInput } from "../packages/telegram/study-contracts.ts";
 import type { TelegramJournal } from "./telegram-store.ts";
 import {
@@ -91,6 +92,8 @@ export interface TelegramSpeechJob {
     | "cancelled";
   retry: number;
   nextAt: number;
+  /** Failed downloads of this recording, separate from provider retries. */
+  downloads?: number;
   finishedAt: number | null;
   grade: TelegramGrade | null;
   failure: string | null;
@@ -122,6 +125,16 @@ const capacityRefused = (error: unknown) =>
     "speech_budget_exhausted",
     "speech_website_capacity_reserved",
   ].includes(error.message);
+/** Pauses between the tries to fetch one recording from Telegram. */
+const DOWNLOAD_PAUSES_MS = [5_000, 20_000, 60_000, 180_000];
+/** Another try cannot help: Telegram refused the file, or it is no voice note. */
+const recordingUnreadable = (error: unknown) =>
+  error instanceof TelegramDeliveryError
+    ? error.message === "telegram_delivery_rejected"
+    : error instanceof Error &&
+      "status" in error &&
+      Number(error.status) >= 400 &&
+      Number(error.status) < 500;
 export class TelegramTrialSpeech {
   readonly store: TelegramJournal;
   readonly config: { communityId: string; keyGeneration: string; sharedAdmission?: boolean };
@@ -356,6 +369,21 @@ export class TelegramTrialSpeech {
       true,
     );
     return next.state === "releasing" ? this.release(next) : next;
+  }
+  /** Nothing was sent to the speech service, so ending here costs no unit. */
+  private downloadFailed(job: TelegramSpeechJob, error: unknown) {
+    if (recordingUnreadable(error))
+      return this.stopUnsent(job, "refused", "telegram_recording_unreadable");
+    const failed = job.downloads ?? 0,
+      pause = DOWNLOAD_PAUSES_MS[failed];
+    if (pause === undefined)
+      return this.stopUnsent(job, "refused", "telegram_recording_unavailable");
+    const asked =
+      error instanceof TelegramDeliveryError ? error.retryAfterMs : 0;
+    return this.advance(job, {
+      downloads: failed + 1,
+      nextAt: this.now() + Math.max(pause, asked),
+    });
   }
   cancel(id: string) {
     const job = this.get(id);
@@ -617,15 +645,22 @@ export class TelegramTrialSpeech {
         if (job.state !== "queued") return job;
       }
     }
-    const audio = await readStudyAudio(
-      await this.files.read(job.actor, job.voice!),
-    );
-    const audioDigest = sha256(audio.audio);
-    telegramCheck(
-      !job.audioDigest || job.audioDigest === audioDigest,
-      "telegram_audio_changed",
-      409,
-    );
+    let audio: Awaited<ReturnType<typeof readStudyAudio>>;
+    let audioDigest: string;
+    try {
+      audio = await readStudyAudio(
+        await this.files.read(job.actor, job.voice!),
+      );
+      audioDigest = sha256(audio.audio);
+      telegramCheck(
+        !job.audioDigest || job.audioDigest === audioDigest,
+        "telegram_audio_changed",
+        409,
+      );
+    } catch (error) {
+      if (telegramWorkAuthorityLost(error)) throw error;
+      return this.downloadFailed(job, error);
+    }
     const hadReservation = hasTelegramReservationIntent(job);
     const claimed = ownership.claim({
       ...job,
