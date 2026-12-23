@@ -205,10 +205,14 @@ export class TelegramBotViews {
   }
   settings(actor: ChatActor): TelegramNativeMessage {
     const prefs = this.linking.grants.preferences(actor);
+    // Rewards and Dance belong to an account, so they need one connected.
+    const keys = (Object.keys(prefs) as (keyof typeof prefs)[]).filter(
+      (key) => this.linkingAvailable || key === "reminders",
+    );
     return {
       kind: "text",
       text: "Notifications",
-      buttons: (Object.keys(prefs) as (keyof typeof prefs)[]).map((key) => [
+      buttons: keys.map((key) => [
         this.button(
           actor,
           `${key[0].toUpperCase() + key.slice(1)}: ${prefs[key] ? "on" : "off"}`,

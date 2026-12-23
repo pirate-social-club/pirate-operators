@@ -294,6 +294,15 @@ export class TelegramOutbox {
       this.grants.store.delete(`outbox-ready:${actorKey(actor)}`);
     }
   }
+  /** A song is the whole answer to /download, so its loss is said. Call before
+   * the head advances, in the same transaction. */
+  private tellSongUnsent(row: TelegramOutbound) {
+    if (row.payload.kind !== "song") return;
+    this.enqueue(row.actor, `${row.effectId}:unsent`, {
+      kind: "text",
+      text: "The song may not have arrived. Send /download to try again, or play it on the website.",
+    });
+  }
   private cancelDependentPin(
     actor: ChatActor,
     targetEffect: string,
@@ -371,6 +380,7 @@ export class TelegramOutbox {
           escalatedAt: now,
         },
       );
+      this.tellSongUnsent(row);
       const pinCancelled = this.cancelDependentPin(
         row.actor,
         row.effectId,
@@ -544,6 +554,7 @@ export class TelegramOutbox {
               failure,
               resolvedAt: now,
             });
+            this.tellSongUnsent(row);
             const pinCancelled = this.cancelDependentPin(
               row.actor,
               row.effectId,
@@ -587,6 +598,7 @@ export class TelegramOutbox {
                 escalatedAt: now,
               },
             );
+            this.tellSongUnsent(row);
             const pinCancelled = this.cancelDependentPin(
               row.actor,
               row.effectId,
@@ -644,6 +656,7 @@ export class TelegramOutbox {
                 failure,
                 resolvedAt: now,
               });
+              this.tellSongUnsent(row);
               const pinCancelled = this.cancelDependentPin(
                 row.actor,
                 row.effectId,
@@ -676,6 +689,7 @@ export class TelegramOutbox {
                 failure,
                 resolvedAt: now,
               });
+              this.tellSongUnsent(row);
               const pinCancelled = this.cancelDependentPin(
                 row.actor,
                 row.effectId,

@@ -25,7 +25,7 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the public MegaETH testnet faucet at `https://testnet.megaeth.com` (at the time of writing) |
 | Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
-| First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
+| First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
 | Swarm writer and gateway, for Live only | `service_operator` | Two HTTPS addresses, and a running writer that accepts your site | Before step 5 | Nobody is named to run one. Without it, leave Live out |
 | Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
@@ -1723,11 +1723,12 @@ It must report `closed`. Until then no other community can be registered with th
 
 1. Open the public address in a new tab and check the certificate and the name.
 2. The owner signs in there with the controller wallet. This sign-in is separate from the Wizard. It works as soon as the site is open. A song can be posted at once. Until the registration and approval 4 are safe, 2 to 10 minutes in samples, it says “Waiting for the network to confirm this new community.” Then it goes on by itself, within about a minute. Never post it a second time. The one exception is a song posted before approval 4: it can end with “The community’s settings changed. Nothing was published.” Then choose “Start again” on that song.
-3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Keep the post’s address.
+3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Add the lyrics too if the site has Study or Telegram, one sung line per line. A song with fewer than four different lines does not appear in the bot, which then says “No songs are ready yet.” Keep the post’s address.
 4. Open that address in a second browser. Play the song and move to another place in it. The home page alone proves nothing.
 5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check without a usable answer is repeated after 1, 2, 4, 8, 16 and 30 minutes and then hourly, for about a day. After one hour, tell the operator and do not post again.
 6. To test a restart, the administrator runs `sudo systemctl restart "$WEB_UNIT"` while nobody is live, and looks at the same post again. The site should answer in about a minute.
 7. Do the reboot check below once, on the first day.
+8. If the site has a Telegram bot, give members its link, `https://t.me/` and the bot’s name without `@`. The site does not show it. The bot shows each line as text. [Voice examples](self-hosting/telegram-reference-clips.md) are optional.
 
 If a song says “Waiting for funds to post.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
 

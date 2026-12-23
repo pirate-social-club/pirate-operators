@@ -226,7 +226,7 @@ export class TelegramBot {
           kind: "text",
           text: this.views.linkingAvailable
             ? "Reply to the lesson line with a voice message between 1 and 60 seconds."
-            : "To practice this line, reply to the voice note with a voice message between 1 and 60 seconds.",
+            : "To practice, reply to the lesson line with a voice message between 1 and 60 seconds.",
         },
       ];
     if (update.kind === "voice") {

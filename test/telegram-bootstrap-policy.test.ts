@@ -85,7 +85,7 @@ function makeRecordingTransport() {
     if (parsed.pathname.endsWith("/setWebhook")) {
       return Response.json({ ok: true, result: true });
     }
-    if (parsed.pathname.endsWith("/sendMessage")) {
+    if (/\/send(Message|Audio)$/.test(parsed.pathname)) {
       return Response.json({ ok: true, result: { message_id: 1 } });
     }
     return Response.json({ ok: false }, { status: 404 });
@@ -456,6 +456,20 @@ test("installed upgrade owns the connected Telegram socket only under the same W
   const initial = await openInstalledCommunityTelegram(f.stateRoot, f.binding, { transport });
   try {
     await exerciseBootstrapRoundtrip(initial);
+    // The largest song the site takes, and the form around it, pass.
+    const song = await fetchCommunityTelegramSocket(
+      initial.socketPath,
+      new Request("https://telegram.internal/v1/bot/sendAudio", {
+        method: "POST",
+        headers: {
+          "content-type": "multipart/form-data; boundary=song",
+          "x-pirate-telegram-bot-id": TEST_BOT_ID,
+          "x-pirate-telegram-generation": "1",
+        },
+        body: new Uint8Array(25 * 1024 * 1024 + 64 * 1024),
+      }),
+    );
+    assert.equal(song.status, 200);
   } finally {
     await initial.close();
   }
