@@ -19,6 +19,7 @@ import { directoryAbi } from "../packages/community/directory-wire.ts";
 import { postsAbi, verifiedPostsHead } from "../packages/community/post-chain.ts";
 import { settleBudget } from "../packages/community/budgets.ts";
 import { publisherNonce } from "../packages/community/publisher-nonce.ts";
+import { resendDecision } from "../packages/community/resend-decision.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 
 /** Ends a song that was signed for an earlier configuration and never posted. */
@@ -226,7 +227,7 @@ async function closeSong(
 }
 
 /** The only place that sends the stored bytes of a post outside its ordinary
- * run. The caller decides why they may go out again. This decides whether they
+ * run. `resendDecision` says why they may go out again. This checks whether they
  * can: they own the open nonce, their fee is held, and the chain and the node
  * know nothing of them. Never signs, and never sends twice in one interval. */
 export async function resendStored(
@@ -235,6 +236,7 @@ export async function resendStored(
   ports: PostingPorts,
   head: bigint,
   now: number,
+  reason: string,
 ) {
   const { client, db } = ports;
   const address = ports.config.publisher;
@@ -266,6 +268,7 @@ export async function resendStored(
     if (!(error instanceof TransactionNotFoundError)) throw error;
   }
   const line = {
+    reason,
     kind: post.kind,
     id: post.id,
     transactionHash: tx.hash,
@@ -295,7 +298,7 @@ export async function resendStored(
     .bind(mark + slot, mark + slot, mark + (slot - 1))
     .run();
   if (claimed.meta.changes !== 1) return;
-  console.warn(JSON.stringify({ event: "publication_nonce_released", ...line }));
+  console.warn(JSON.stringify({ event: "publication_bytes_resent", ...line }));
   try {
     await client.sendRawTransaction({ serializedTransaction: tx.raw });
   } catch {
@@ -327,7 +330,14 @@ export async function freeOutdatedNonce(ports: PostingPorts, clock = Date.now) {
       const tx = await stored(post, ports);
       if (tx.revision >= present) continue;
       if (post.kind === "song") await closeSong(post, tx, ports, head, now);
-      await resendStored(post, tx, ports, head, now);
+      const decision = resendDecision({
+        signedRevision: tx.revision,
+        presentRevision: present,
+        permission: ports.ownerGrant,
+        now: Math.floor(now / 1000),
+      });
+      if (decision.kind === "send")
+        await resendStored(post, tx, ports, head, now, decision.reason);
     } catch (error) {
       errors.push(error);
     }

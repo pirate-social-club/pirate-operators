@@ -1586,7 +1586,7 @@ The last line must be `true`. After anything else, do not change the configurati
 
 This check covers removals only, not songs or videos that are still being published, and not a move to another site address. Do not change the configuration while any post is unfinished.
 
-If the configuration changes all the same while a post or a removal is on its way, the schedule repairs it: it sends a lost transaction once more so that the contract refuses it, then signs a removal again. A lost song fails with `publication_configuration_outdated`, and its author can post it again. The log names each such send as `publication_nonce_released`.
+If the configuration changes all the same while a post or a removal is on its way, the schedule repairs it: it sends a lost transaction once more so that the contract refuses it, then signs a removal again. A lost song fails with `publication_configuration_outdated`, and its author can post it again. The log names each such send as `publication_bytes_resent`.
 
 If the log says `publication_nonce_fee_too_low`, the network fee is above what that transaction may pay, and nobody can post until it falls. If you cannot wait, change the publisher address in a new configuration. Leave the old address its money until everything it sent is settled.
 
