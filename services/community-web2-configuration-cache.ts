@@ -45,8 +45,16 @@ export async function readAndCacheWeb2Configuration(input: {
     "community_configuration_changed",
     503,
   );
-  // Members' work stands on this row. An old safe block never writes it.
-  if (!young) return read;
+  // Members' work stands on this row. An old safe block never writes it, and
+  // never goes back behind a revision that this server has already stored.
+  if (!young) {
+    const newer = await input.db
+      .prepare("SELECT 1 FROM public_configurations WHERE community_id=? AND revision>? LIMIT 1")
+      .bind(read.config.communityId, read.config.configurationRevision)
+      .first();
+    insist(!newer, "web2_configuration_cache_changed", 503);
+    return read;
+  }
   const { document, log } = read.configurationEvidence;
   const row = {
     community_id: read.config.communityId,
