@@ -285,6 +285,11 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           Keys: c.contents.has(cid) ? { [cid]: { Type: "recursive" } } : {},
         });
       }
+      if (url.pathname === "/api/v0/pin/rm") {
+        const cid = url.searchParams.get("arg")!;
+        assert.ok(c.contents.delete(cid), "only a stored file is removed");
+        return Response.json({ Pins: [cid] });
+      }
       const bytes = c.contents.get(url.pathname.slice("/ipfs/".length));
       return bytes
         ? new Response(new Uint8Array(bytes))

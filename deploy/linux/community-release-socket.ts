@@ -1,3 +1,4 @@
+import { OWNER_PIN_REMOVE_PATH } from "../../packages/release/artifacts.ts";
 import { VIDEO_PIN_PATH, VIDEO_PIN_LIMIT } from "../../packages/community-media/video-pin.ts";
 import assert from "node:assert/strict";
 import { chmod } from "node:fs/promises";
@@ -32,7 +33,7 @@ export async function listenCommunityRelease(
         if (
           req.method !== "POST" ||
           req.headers.host !== origin.host ||
-          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status"].includes(
+          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status", OWNER_PIN_REMOVE_PATH].includes(
             req.url ?? "",
           )
         ) {

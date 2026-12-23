@@ -4,7 +4,7 @@ import { authorizeRecognitionRequest, recognitionAuthority, type RecognitionAuth
 import { acceptedIntent, recognitionProfile, reservationId, type AcceptedIntent, type PostingBinding, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
-import { ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt } from "../packages/recognition/reservation-receipt.ts";
+import {ENOUGH_HEADER,ENOUGH_IDENTIFIED,ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt} from "../packages/recognition/reservation-receipt.ts";
 import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
 import { ABANDONED_AFTER_MS, refuseUnresolved, UNANSWERED_AFTER_MS } from "../packages/recognition/operator-recovery.ts";
 import { logGateAlert, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
@@ -378,7 +378,9 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         } else if(!past) {
           stage='reservation_read';
           r=await s.refreshReady(id,a.communityId);
-          if(action==='intent_status') for(let left=ports.statusHoldMs??STATUS_HOLD_MS;left>0&&r&&underWay(r)&&r.recording_state!=='failed';left-=STATUS_LOOK_MS) {
+          const enough=request.headers.get(ENOUGH_HEADER)===ENOUGH_IDENTIFIED;
+          if(action==='intent_status') for(let left=ports.statusHoldMs??STATUS_HOLD_MS;left>0&&r&&underWay(r)&&r.recording_state!=='failed'&&
+            !(enough&&r.state==='enrollment_pending');left-=STATUS_LOOK_MS) {
             await new Promise(resolve=>setTimeout(resolve,Math.min(left,STATUS_LOOK_MS)));
             r=await s.snapshot(id,a.communityId);
             if(r?.state==='enrollment_pending'&&r.recording_state==='ready') r=await s.refreshReady(id,a.communityId);
@@ -404,8 +406,9 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           insist(canonical(publication)===r.publication_json,"recognition_published_facts_changed",409);
         }
         stage='receipt_fence';
-        // "Not yet" lets the community do nothing, so it needs no second proof,
-        // and a song that has moved on meanwhile does not make it an error.
+        // "Not yet" lets the community post nothing, so it needs no second proof,
+        // and a song that has moved on meanwhile does not make it an error. An
+        // identified song's files are stored on the pinner's own proof.
         if(!((action==='intent_status'||action==='intent_reserve')&&underWay(r))) await measure('fenceMs',async()=>{
           await verifyFreshIntentAndAuthority(p);
           insist(canonical(await s.snapshot(id,a.communityId))===before&&payload.expiresAt>Math.floor(now()/1000),"recognition_reservation_changed",409);

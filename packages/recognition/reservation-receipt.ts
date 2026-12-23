@@ -7,6 +7,16 @@ const types={Reservation:[{name:"payloadSha256",type:"bytes32"}]} as const;
 /** Terminal refusals of the original identification, as signed in `state`. */
 export const ORIGINAL_UNRESOLVED="recognition_original_unresolved";
 export const originalRefusals:readonly string[]=["recognition_music_match",ORIGINAL_UNRESOLVED];
+/** Sent with a status question by an asker that can go on once the song has
+ * passed its identification. It only ends the wait early; the signed answer
+ * says what is true. A service that does not know it answers as before. */
+export const ENOUGH_HEADER="x-pirate-enough", ENOUGH_IDENTIFIED="enrollment_pending";
+/** The song has passed its identification and has its recording, which is
+ * still being entered in the catalog. Its files may be stored now. It may be
+ * posted only once the recording is ready. */
+export const identified=(p:Pick<ReservationReceipt,"purpose"|"state"|"recordingId"|"recordingState">)=>
+  p.purpose==="accepted_intent"&&p.state==="enrollment_pending"&&p.recordingId!==null&&
+  ["pending","upload_unknown","processing","verification_unknown","ready"].includes(p.recordingState??"");
 export interface ReservationReceipt {
   schema:"pirate.recognition-reservation-receipt/1";
   purpose:"accepted_intent" | "posting_bound" | "publication_promoted" | "reservation_absent";

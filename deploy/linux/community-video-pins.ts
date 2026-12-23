@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
   operation_id TEXT PRIMARY KEY
 );`;
 
-async function removeRoot(
+/** Also removes the files of songs, under the same records. */
+export async function removeRoot(
   db: D1Database,
   id: string,
   cid: string,

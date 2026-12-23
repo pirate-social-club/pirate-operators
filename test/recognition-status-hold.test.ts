@@ -4,6 +4,7 @@ import { publicId } from "../packages/community/common.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { signRecognitionRequest } from "../packages/recognition/authorization.ts";
 import { reservationId } from "../packages/recognition/intent.ts";
+import { ENOUGH_HEADER, ENOUGH_IDENTIFIED } from "../packages/recognition/reservation-receipt.ts";
 import { reservationFixture, type ReservationFixture } from "./recognition-reservation-fixture.ts";
 import { rows, submit } from "./recognition-reservation-helpers.ts";
 
@@ -91,4 +92,22 @@ test("not yet stays an answer when the song moves on while it is signed", { time
   assert.equal(response.status, 202);
   const { receipt } = await response.json() as { receipt: { payload: { state: string } } };
   assert.equal(receipt.payload.state, "queued");
+});
+
+test("whoever can go on with an identified song is told so at once, and it is not called ready", { timeout: 120000 }, async (t) => {
+  const f = await reservationFixture({ statusHoldMs: 60_000 });
+  t.after(f.dispose);
+  const song = await indexing(f), config = await song.app.f.current(), now = Math.floor(Date.now() / 1000);
+  const wire = await signRecognitionRequest(song.app.f.ports.managed.publisher, { namespace: f.profile.namespace as `0x${string}`,
+    profileSha256: f.profile.sha256 as `0x${string}`, communityId: config.communityId, communityOrigin: config.app.origin,
+    serviceOrigin: f.profile.origin, configurationRevision: config.configurationRevision, action: "intent_status",
+    nonce: publicId(), issuedAt: now, expiresAt: now + 120 }, { jobId: song.jobId });
+  const started = Date.now();
+  const response = await f.fetch(new Request(f.profile.origin + statusPath, { method: "POST",
+    headers: { "content-type": "application/json", [ENOUGH_HEADER]: ENOUGH_IDENTIFIED }, body: JSON.stringify(wire) }));
+  assert.ok(Date.now() - started < 30_000, "it was not held");
+  assert.equal(response.status, 202);
+  const { receipt } = await response.json() as { receipt: { payload: { state: string; recordingId: string | null } } };
+  assert.equal(receipt.payload.state, "enrollment_pending");
+  assert.ok(receipt.payload.recordingId);
 });

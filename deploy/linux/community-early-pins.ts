@@ -1,0 +1,63 @@
+import { exact, insist, jsonBody, text } from "../../packages/community/common.ts";
+import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
+import { ipfsUri } from "../../packages/community/manifest-core.ts";
+import type { IpfsTransport } from "../../packages/community/ipfs.ts";
+import { authorizeServiceRequest, type ManagedPairing } from "../../packages/moderation/pairing.ts";
+import { pinOperationId, type ReleaseRole } from "../../packages/release/artifacts.ts";
+import type { OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
+import { ownerReleaseKey, ownerReleaseRoles } from "../../packages/release/owner-release.ts";
+import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts";
+import { removeRoot } from "./community-video-pins.ts";
+
+/** An add whose answer was lost can still arrive. After this it cannot. */
+const LATE_ADD_MS = 60 * 60_000;
+
+export interface EarlyPinAuthority {
+  origin: string;
+  ownerGrant: OwnerBudgetGrant;
+  pairings: ManagedPairing[];
+  currentConfiguration(): Promise<CommunityConfig>;
+}
+
+/** Takes back one file of a song that ended before it could be posted. The
+ * site's publisher asks for it by job and role. The caller lets no add run at
+ * the same time, so a file that another song stores is never removed. */
+export async function removeSongPin(
+  db: D1Database,
+  input: CommunityPinExecutorInputs,
+  send: IpfsTransport,
+  request: Request,
+  authority: EarlyPinAuthority,
+) {
+  const { body } = await authorizeServiceRequest(db, await jsonBody(request), "release_pin_remove",
+    authority.origin, authority.pairings, authority.currentConfiguration);
+  exact(body, ["jobId", "role"]);
+  const jobId = text(body.jobId, 128), role = text(body.role, 32) as ReleaseRole;
+  insist((ownerReleaseRoles as readonly string[]).includes(role), "unsupported_release_artifact", 400);
+  const released = await db.prepare("SELECT release_key FROM owner_releases WHERE job_id=?").bind(jobId)
+    .first<string>("release_key");
+  const id = pinOperationId(released ?? ownerReleaseKey(authority.ownerGrant, jobId), role);
+  // From here on a delayed request can no longer send this file.
+  await db.prepare("INSERT INTO video_pin_removals(operation_id) VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
+  const done = await db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").bind(id)
+    .first<number>("completed");
+  const row = await db.prepare(
+    `SELECT f.state,f.created_at,json_extract(f.intent_json,'$.uri') AS uri,c.generation FROM funded_pins f
+     LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id WHERE f.operation_id=?`,
+  ).bind(id).first<{ state: string; created_at: number; uri: string; generation: number | null }>();
+  if (!done && row && row.state !== "prepared") {
+    const uri = ipfsUri(row.uri);
+    // The same recording may belong to another song or video that stays.
+    const shared = await db.prepare(
+      `SELECT 1 FROM funded_pins f WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
+       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
+    ).bind(id, uri).first();
+    if (!shared) {
+      insist(row.generation, "community_pin_generation_unknown", 409);
+      const settled = row.state === "confirmed" || row.created_at < Date.now() - LATE_ADD_MS;
+      await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send), row.generation);
+    }
+  }
+  await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();
+  return Response.json({ removed: true }, { headers: { "cache-control": "no-store" } });
+}

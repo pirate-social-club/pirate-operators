@@ -2,7 +2,7 @@ import { canonical, hashJson, insist, object } from "./common.ts";
 import { catalogObligation, retainCatalogChainReceipt, retainCatalogPosting } from "./catalog-outbox.ts";
 import { canonicalPosting, readCanonicalIntent, sharedIntentAuthority, type CanonicalIntentPorts } from "../recognition/canonical-intent.ts";
 import { reservationClient } from "../recognition/reservation-client.ts";
-import { originalRefusals } from "../recognition/reservation-receipt.ts";
+import { identified, originalRefusals } from "../recognition/reservation-receipt.ts";
 import { preparedOperation, type OperationResult, type Reconciliation } from "./publication.ts";
 import { parseTransaction } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
@@ -58,11 +58,12 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
     v.value.reservationId=r.reservationId;return v;
   };
   return {
-    async reserve(mode:'execute'|'reconcile'):Promise<Reconciliation> {
+    /** `early`: the caller can use the time until the catalog is ready. */
+    async reserve(mode:'execute'|'reconcile',early=false):Promise<Reconciliation & {identified?:true}> {
       let r;
       if(mode==='execute')r=await client.reserve(p);
       else {
-        const evidence=await client.statusEvidence(p);
+        const evidence=await client.statusEvidence(p,early);
         if(evidence.payload.purpose==='reservation_absent')return {kind:'absent',proof:canonical({request:evidence.request,receipt:evidence.receipt})};
         r=evidence.payload;
         if(r.purpose==="accepted_intent" && originalRefusals.includes(r.state) &&
@@ -71,7 +72,7 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
           return {kind:"rejected",code:r.state,providerId:hashJson(value),value};
         }
       }
-      if(!['ready','committing','committed'].includes(r.state)||r.recordingState!=='ready') return {kind:'unknown'};
+      if(!['ready','committing','committed'].includes(r.state)||r.recordingState!=='ready') return {kind:'unknown',...(identified(r)?{identified:true as const}:{})};
       // Revalidating a saved rejection is read-only, even if a conflicting
       // signed status would ordinarily advance this reservation.
       insist(operation.status!=="failed","catalog_receipt_changed",503);

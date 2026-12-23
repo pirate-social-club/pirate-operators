@@ -1,0 +1,130 @@
+// A song's files are stored while its catalog entry is still being made, with
+// the site, its own pin service, the recognition service, the chain and the
+// databases as a server runs them. Only the outside providers are simulated.
+//
+// Ways this can fail:
+// - a file is public before the song has passed its identification;
+// - a file is sent twice, at the next look, after a restart or in its own step;
+// - the song is posted or shown before the catalog is ready;
+// - a song that can never be posted leaves its files public;
+// - the removal takes a file that another song of the same recording needs.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { communityQueue, communityScheduled } from "../services/community-application.ts";
+import { loadJob } from "../packages/community/publication-store.ts";
+import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+
+type Fixture = Awaited<ReturnType<typeof web2FirstSongFixture>>;
+const steps = ["pin_audio", "pin_lyrics", "pin_manifest"];
+
+async function deliver(f: Fixture, jobId: string) {
+  await communityQueue({ messages: [{ body: { jobId }, ack() {}, retry() {} } as Message<{ jobId: string }>] }, f.application.env);
+  return loadJob(f.application.db, jobId);
+}
+async function shown(f: Fixture) {
+  const response = await f.application.fetch("/api/feed");
+  assert.equal(response.status, 200);
+  return (await response.json() as { posts: unknown[] }).posts.length;
+}
+const pins = async (f: Fixture, jobId: string) =>
+  (await f.operations(jobId)).filter((row) => steps.includes(row.step)).map((row) => [row.step, row.status]).sort();
+/** A song that has passed its identification and is not in the catalog yet. */
+async function identifiedSong(f: Fixture, owner: Awaited<ReturnType<Fixture["login"]>>) {
+  const { jobId } = await f.publish(owner, { stopAtPendingRecording: true });
+  const { reservation } = await f.recognitionSnapshot(jobId);
+  assert.equal(reservation.state, "enrollment_pending");
+  return { jobId, recordingId: reservation.recording_id! };
+}
+
+test("an identified song stores its files once while the catalog works, and is posted only when that is ready", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId, recordingId } = await identifiedSong(f, owner);
+  assert.equal(f.sentPins().length, 0, "nothing was sent before the identification had passed");
+
+  for (const look of ["first", "second", "after a restart"]) {
+    if (look === "after a restart") await f.restartLocalPinner!();
+    const job = await deliver(f, jobId);
+    assert.deepEqual([job.phase, JSON.parse(job.progress_json).resumePhase], ["uncertain", "catalog_reserve"], look);
+    assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]), look);
+    assert.equal(new Set(f.sentPins().map((pin) => pin.uri)).size, 3, look);
+    assert.equal(f.sentPins().length, 3, look);
+  }
+  assert.equal(f.effects.broadcasts, 0, "no post without its catalog entry");
+  assert.equal(await shown(f), 0);
+
+  for (let n = 0; n < 6 && (await f.recognitionSnapshot(jobId)).recording.state !== "ready"; n++)
+    await f.deliverPendingRecording(recordingId);
+  assert.equal((await f.recognitionSnapshot(jobId)).recording.state, "ready");
+  for (let n = 0; n < 12 && (await loadJob(f.application.db, jobId)).phase !== "published"; n++) {
+    await f.chain.mine();
+    await deliver(f, jobId);
+  }
+  assert.equal((await loadJob(f.application.db, jobId)).phase, "published");
+  assert.equal(f.sentPins().length, 3, "its own steps took what was stored");
+  assert.equal(f.effects.broadcasts, 1);
+  assert.equal(await shown(f), 1);
+});
+
+test("a file whose answer was lost while the catalog works is only looked at again", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId } = await identifiedSong(f, owner);
+  const { env } = f.application, service = env.COMMUNITY_PIN_SERVICE!;
+  // The pin service stores every file, and the site hears nothing of it.
+  env.COMMUNITY_PIN_SERVICE = { fetch: async (request: Request) => {
+    await service.fetch(request);
+    throw new Error("connection lost");
+  } } as Fetcher;
+  await deliver(f, jobId);
+  env.COMMUNITY_PIN_SERVICE = service;
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "uncertain"]));
+  await deliver(f, jobId);
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]));
+  assert.equal(f.sentPins().length, 3, "none was sent again");
+});
+
+test("a song that ends before its catalog entry takes its files back, and leaves the recording to another song", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), seconds = Math.floor(Date.now() / 1000), end = seconds + 60;
+  await f.installOwnerWindow({ validFrom: seconds - 900, expiresAt: end });
+  const { jobId } = await identifiedSong(f, owner);
+  await deliver(f, jobId);
+  assert.ok(Date.now() < end * 1000, "SETUP TOO SLOW: the files were stored only after the end. Nothing was tested.");
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]));
+  const stored = () => f.sentPins().map((pin) => ({ ...pin, there: f.chain.contents.has(pin.uri.slice(7)) }));
+  const first = stored();
+  assert.ok(first.length === 3 && first.every((pin) => pin.there));
+
+  // A song that can still go on keeps its files.
+  await communityScheduled(f.application.env).catch(() => {});
+  assert.ok(stored().every((pin) => pin.there));
+
+  // The owner's permission runs out and is renewed, which ends this song.
+  await new Promise((done) => setTimeout(done, Math.max(0, end * 1000 + 1000 - Date.now())));
+  await deliver(f, jobId);
+  await f.installOwnerWindow({ validFrom: end, expiresAt: end + 3600 });
+  await deliver(f, jobId);
+  assert.equal((await loadJob(f.application.db, jobId)).phase, "failed");
+
+  // Its author posts the same recording again before anything is cleaned up.
+  const again = await f.publish(owner);
+  assert.equal(again.job.phase, "published");
+  await communityScheduled(f.application.env).catch(() => {});
+  const audio = first.find((pin) => pin.type === "audio/mpeg")!.uri;
+  for (const pin of stored()) {
+    const old = first.some((before) => before.uri === pin.uri) && pin.uri !== audio;
+    assert.equal(pin.there, !old, old ? "a file of the ended song is gone" : "the posted song keeps its files");
+  }
+  assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
+  await f.assertPublicSong(again);
+
+  // Asked again, and by a new process, the removal is already done.
+  await f.restartLocalPinner!();
+  await communityScheduled(f.application.env).catch(() => {});
+  assert.ok(f.chain.contents.has(audio.slice(7)));
+});

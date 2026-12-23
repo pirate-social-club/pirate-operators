@@ -26,7 +26,8 @@ export type OperationResult =
     };
 export type Reconciliation =
   | OperationResult
-  | { kind: "unknown" }
+  // `meanwhile` names later steps that this open answer already allows.
+  | { kind: "unknown"; meanwhile?: readonly PublicationStep[] }
   // Only a provider-specific proof of absence permits another execution. The
   // persisted intent, nonce and signed bytes are reused without modification.
   | { kind: "absent"; proof: string };
@@ -207,6 +208,7 @@ type StepEnd =
       code: string;
       reconcileErrorCode?: string;
       executeErrorCode?: string;
+      meanwhile?: readonly PublicationStep[];
     };
 const settled = (result: Extract<OperationResult, { kind: "held" | "rejected" }>): StepEnd => ({
   kind: "parked",
@@ -375,7 +377,11 @@ async function performStep(
       diagnostic = reconcileErrorCode(error);
       reconciliation = { kind: "unknown" };
     }
-    if (reconciliation.kind === "unknown") return uncertain(step, diagnostic);
+    if (reconciliation.kind === "unknown")
+      return {
+        ...uncertain(step, diagnostic),
+        ...(reconciliation.meanwhile ? { meanwhile: reconciliation.meanwhile } : {}),
+      };
     if (reconciliation.kind !== "absent")
       return accept(db, job, operation, driver, reconciliation, clock);
     insist(
@@ -459,9 +465,7 @@ export function publicationStep(
       // once, is never sent again here, and cannot move the job: whatever becomes
       // of it, its own phase reads that operation and decides.
       const companions: Promise<unknown>[] = [];
-      const startCompanions = () => {
-        const starts = driver.companions?.(phase) ?? [],
-          looks = driver.looks?.(phase) ?? [];
+      const startBeside = (starts: readonly PublicationStep[], looks: readonly PublicationStep[]) => {
         for (const step of new Set([...starts, ...looks])) {
           const run: StepRun = { db, job, step, driver, clock, hooks: {} };
           companions.push(
@@ -474,11 +478,17 @@ export function publicationStep(
             })().catch(() => undefined),
           );
         }
+      };
+      const startCompanions = () => {
+        startBeside(driver.companions?.(phase) ?? [], driver.looks?.(phase) ?? []);
         return true;
       };
       let end: StepEnd | null;
       try {
         end = await performStep({ db, job, step: phase, driver, clock, hooks }, startCompanions);
+        // This step stays open, and the time is used. Each of these is sent once
+        // and only looked at after that, as beside any other step.
+        if (end?.kind === "parked" && end.meanwhile) startBeside(end.meanwhile, end.meanwhile);
       } finally {
         // The lease is given up only once nothing is still running under it.
         await Promise.all(companions);
