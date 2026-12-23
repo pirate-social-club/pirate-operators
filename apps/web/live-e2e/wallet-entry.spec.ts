@@ -5,6 +5,7 @@
 //    nothing has read.
 // 3. Signed out on a phone, nothing there signs in; signed in, it asks anyway.
 // 4. It asks the community for rewards that it does not have.
+// 5. A read fails, and the page asks for a sign-in that it has no button for.
 import { expect, test } from "@playwright/test";
 import { origin, serveCommunity } from "./community-fixture.ts";
 import { noHorizontalOverflow } from "./community-controls.ts";
@@ -82,3 +83,30 @@ test("a community that cannot say whether it has rewards does not hide them", as
   await expect(page.getByRole("heading", { name: "Wallet unavailable" })).toBeVisible();
   await expect(page.locator("[data-member-wallet]")).toHaveCount(0);
 });
+
+for (const [failed, opens] of [
+  ["/api/capabilities", "sign-in"],
+  ["/api/public/community", "the reason"],
+] as const)
+  test(`a visitor can still press Sign in when ${failed} fails, which opens ${opens}`, async ({ page }) => {
+    await serveCommunity(page, false, false, false, "strict-origin", { songs: true });
+    await page.route(origin + failed, (route) => route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
+    const answered = page.waitForResponse(origin + failed);
+    await page.goto(origin + "/wallet");
+    await answered;
+    await expect(page.getByText("Sign in to see your wallet", { exact: true })).toBeVisible();
+    const signIn = page.getByRole("main").getByRole("button", { name: "Sign in", exact: true });
+    await expect(signIn).toBeEnabled();
+    const unavailable = page.locator('[data-sign-in-state="unavailable"]');
+    if (opens === "sign-in") {
+      for (const path of ["/#/me", "/#/settings", "/#/notifications"]) {
+        await page.goto(origin + path);
+        await expect(signIn).toBeEnabled();
+      }
+      await expect(unavailable).toHaveCount(0);
+      return;
+    }
+    await signIn.click();
+    await expect(unavailable).toBeVisible();
+    await expect(page.getByRole("button", { name: "Reload", exact: true })).toBeVisible();
+  });
