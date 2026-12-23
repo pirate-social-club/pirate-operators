@@ -8,10 +8,10 @@ import { check, evidence, fresh, parsePlan, read, remember, sha, sources, type P
 import { withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { terminal } from "./launch-break-terminal.ts";
 import { comparisons, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
-import { recordLook } from "./launch-break-approvals.ts";
+import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { deliver } from "./launch-break-delivery.ts";
 
-export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string) {
+export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string, checkOnly = false) {
   const io: Ports = { ...ports, async host(p, action, data) {
     for (let retry = 0; ; retry++) {
       const reply = await ports.host(p, action, data);
@@ -21,7 +21,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       await ports.wait(3000);
     }
   } };
-  io.notice("Registration may be open. On interruption check containment immediately (guide 1164).");
+  if (!checkOnly) io.notice("Registration may be open. On interruption check containment immediately (guide 1164).");
   const plan = parsePlan(await pinnedJSON(file, pin)), { pins, site, review } = plan;
   const source = (key: Source) => pinnedJSON(pins[key].path, pins[key].sha256);
   const request = await source("request"), selection = object(request.selection);
@@ -31,6 +31,15 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   check(hashJson(preview) === review && binding.hostInstallationId === site);
   const community = bytes32(binding.communityId);
   const dir = join(root, "publishing-break");
+  if (checkOnly) {
+    const look = validateLook(await pinnedJSON(lookFile, lookPin), pin, 1, null, 0);
+    freshLook(look, true);
+    for (const key of sources) if (key !== "workers") await source(key);
+    await verifySelection({ plan, io, dir, source, community }, binding, selection, comparisons());
+    windowOpen(await source("terms"));
+    io.notice("Reviewed inputs and first rights statement checked locally. No operator account ID comparison.");
+    return;
+  }
   await mkdir(dir, { mode: 0o700, recursive: true });
   const path = (name: string) => join(dir, name + ".json");
   const lines: Record<string, number> = {
@@ -84,7 +93,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     });
     io.notice("Registration disarmed. Check inclusion (guide 1165).");
     const tx = (await read(path("transaction"))).hash;
-    await step("inclusion", "repeat", async () => {
+    const observe = async () => {
       for (let n = 0; n <= 15; n++) {
         const row = await origin("observe-inclusion");
         if (row.error === "registration_inclusion_unconfirmed" && n < 15) {
@@ -95,12 +104,20 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           /^inclusion(?:-[0-9]+)?\.json$/.test(row.inclusionFile));
         const witness = await read(join(root, row.inclusionFile));
         check(witness.transactionHash === tx && witness.communityId === community && witness.review === review);
-        await remember(dir, "observation", witness);
-        return;
+        await remember(dir, "witness-" + row.inclusionFile.slice(0, -5), witness);
+        return witness;
       }
-    }, evidence(path("observation")));
+      throw Error("inclusion_pending");
+    };
+    await step("inclusion", "repeat", async () => {
+      if (!await lstat(path("first-witness")).catch(e => { if (e.code !== "ENOENT") throw e; }))
+        await createJSON(dir, "first-witness", await observe());
+    }, evidence(path("first-witness")));
     for (const key of sources) if (key !== "workers") await source(key);
     await step("export", "repeat", async () => {
+      const previous = await lstat(path("records")).catch(e => { if (e.code !== "ENOENT") throw e; });
+      if (previous) await rename(path("records"), path(fresh() + "-previous-export"));
+      let observation = previous ? await observe() : await read(path("first-witness"));
       for (let n = 0; n < 5; n++) {
         const records = await io.host(plan, "records"), input = object(records.input);
         const rpc = new URL(String(object(input.deployment).rpcUrl));
@@ -108,12 +125,15 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         const attempt = fresh(), result = path(attempt + "-original");
         const inputFile = path(attempt);
         await createJSON(dir, attempt, input);
+        const witness = path(attempt + "-witness");
+        await createJSON(dir, attempt + "-witness", observation);
         const report = await io.command("launch-registration-export", ["--confirmation", "included",
           "--input", inputFile, "--input-sha256", await sha(inputFile),
           "--policy", pins.policy.path, "--policy-sha256", pins.policy.sha256,
-          "--observation", path("observation"), "--observation-sha256", await sha(path("observation")), "--output", result]);
+          "--observation", witness, "--observation-sha256", await sha(witness), "--output", result]);
         if (report.error === "registration_export_observation_changed" && n < 4) {
           await io.wait(60_000);
+          observation = await observe();
           continue;
         }
         check(report.ok === true && report.fileSha256 === await sha(result) && report.includedBlock !== undefined &&
@@ -121,11 +141,14 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           object(input.enrollment).enrollmentId === binding.enrollmentId && object(input.plan).uri === binding.configUri &&
           hashJson(object(input.plan).config) === hashJson(object(selection.preparation).config));
         await remember(dir, "records", { input, plan: object(records.plan), original: object(records.original),
-          registrationOriginal: await read(result) });
+          registrationOriginal: await read(result), observation });
         return;
       }
     }, evidence(path("records")));
     const records = await read(path("records")), input = object(records.input), install = object(records.plan);
+    const used = object(records.observation);
+    check(used.transactionHash === tx && used.communityId === community && used.review === review);
+    await remember(dir, "observation", used);
     const host = verifyHost(ctx, records, binding, selection, audit);
     check(object(records.registrationOriginal).transactionHash === tx);
     await remember(dir, "registration-input", input);
@@ -274,11 +297,14 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
 
 if (import.meta.main) {
   process.umask(0o077);
-  if (process.argv.length !== 6) {
+  const args = process.argv.slice(2);
+  const checkOnly = args[0] === "--check";
+  if (checkOnly) args.shift();
+  if (args.length !== 4) {
     process.stderr.write('{"error":"break_arguments_required"}\n');
     process.exitCode = 1;
   } else try {
-    await runBreak(process.argv[2]!, process.argv[3]!, terminal, process.argv[4]!, process.argv[5]!);
+    await runBreak(args[0]!, args[1]!, terminal, args[2]!, args[3]!, checkOnly);
   } catch {
     process.stderr.write("Stopped. Keep all records. Check registration containment and the last guide step with the reviewer. Never repeat a send.\n");
     process.exitCode = 1;

@@ -31,11 +31,15 @@ function environment() {
 
 const waits = new Set(["registration_inclusion_unconfirmed", "registration_export_observation_changed",
   "install_receipt_unavailable"]);
+export function lostRead(result: { status: number | null; signal: string | null; stdout: string; error?: Error }) {
+  return result.status === 255 || (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
+    (result.status === 0 && !result.stdout?.trim() && !result.signal);
+}
 // Never relay a child stream, argv, SDK exception or provider message.
-function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, input = "") {
-  const result = spawnSync(program, args, { input, encoding: "utf8", env, timeout: 30 * 60_000,
+function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
+  const result = spawnSync(program, args, { input, encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
     maxBuffer: 16 * 1024 ** 2, cwd: fileURLToPath(new URL("../", import.meta.url)) });
-  if (program === "/usr/bin/ssh" && (result.status === 255 || (!result.status && !result.stdout && !result.signal)))
+  if (readOnly && lostRead(result))
     return { connectionLost: true };
   insist(!result.error && !result.signal, "break_interrupted");
   if (result.status === 0) return object(JSON.parse(result.stdout));
@@ -200,9 +204,9 @@ test "$SITE" = ${quote(plan.site)}
 test "$STATE" = ${quote(plan.state)}
 ${command}`;
     const result = invoke("/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-      "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=15", "--", plan.admin,
+      "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data
-        ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "");
+        ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "", action !== "stage");
     if ("connectionLost" in result) check(action !== "stage");
     return result;
   },

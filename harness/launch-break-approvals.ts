@@ -111,7 +111,11 @@ export async function ensureApprovals(req: Request) {
         check((await read(outcome)).valueHash === hash(value(i)));
         return;
       }
-      if (await exists(join(dir, sent + ".json"))) {
+      const refused = "denied-" + operations[i];
+      if (await exists(join(dir, refused + ".json"))) {
+        check((await read(join(dir, refused + ".json"))).valueHash === hash(value(i)) && !await session.has(at(i)));
+        manual = true;
+      } else if (await exists(join(dir, sent + ".json"))) {
         // A lost POST or a change held for approval never authorizes a paste.
         await verify(session, i);
       } else {
@@ -122,7 +126,9 @@ export async function ensureApprovals(req: Request) {
           await createJSON(dir, sent, { valueHash: hash(value(i)) });
           try { await session.create(at(i), value(i)); }
           catch (error) {
-            if (!(error instanceof Denied) || await session.has(at(i))) throw error;
+            if (!(error instanceof Denied)) throw error;
+            await createJSON(dir, refused, { valueHash: hash(value(i)) });
+            check(!await session.has(at(i)));
             manual = true;
           }
           if (!manual) await verify(session, i);

@@ -27,3 +27,12 @@ test("a plan marked create never substitutes for complete live absence checks", 
     assert.throws(() => assertVacant(plan, { ...empty, [key]: undefined }));
   }
 });
+
+import { lostRead } from "../harness/launch-break-terminal.ts";
+test("a read timeout, SSH disconnect or empty reply is retryable, a refusal is not", () => {
+  const base = { status: null, signal: "SIGTERM", stdout: "" };
+  assert(lostRead({ ...base, error: Object.assign(Error(), { code: "ETIMEDOUT" }) }));
+  assert(lostRead({ ...base, status: 255 }));
+  assert(lostRead({ ...base, status: 0, signal: null }));
+  assert(!lostRead({ ...base, status: 1, signal: null }));
+});

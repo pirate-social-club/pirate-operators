@@ -103,7 +103,7 @@ export async function deliver(ctx: Context, records: Records) {
     await remember(dir, "receiver", receiver);
     const log = comparisons(dir);
     log.compare("receiver", "seal+host+inclusion+packet", { ...object(p.rules.receiver), planDigest: install.planDigest,
-      registrationHash: (await read(path("observation"))).transactionHash, sealDigest: hashJson(await read(state("sealed"))) },
+      registrationHash: object((await read(path("records"))).observation).transactionHash, sealDigest: hashJson(await read(state("sealed"))) },
       "receiver-file", await read(path("receiver")));
     await remember(dir, "receiver-comparisons", { rows: log.rows });
   }, evidence(path("receiver"), path("receiver-comparisons")));

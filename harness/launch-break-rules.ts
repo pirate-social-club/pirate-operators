@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { exact, hashJson, object, bytes32 } from "../packages/community/common.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { rawDigest } from "../deploy/linux/backend-state.ts";
+import { SECRET_ROLES } from "./launch-deploy.ts";
 import { machinePolicy } from "./launch-break-approvals.ts";
 import { check, fresh, type Context } from "./launch-break-inputs.ts";
 
@@ -80,7 +81,7 @@ export function windowOpen(terms: Row) {
     terms.validFrom * 1000 <= now && terms.expiresAt * 1000 > now + 960000);
 }
 
-export async function verifySelection(ctx: Context, binding: Row, selection: Row, audit: Audit) {
+export async function verifySelection(ctx: Pick<Context, "plan" | "dir" | "source" | "community" | "io">, binding: Row, selection: Row, audit: Audit) {
   const { plan: p, dir, source, community } = ctx, r = p.rules;
   exact(object(r), ["release", "communityId", "name", "owner", "publisher", "policy", "origin", "learning", "termsDigest",
     "fixed", "receiver", "runtime", "bootstrap", "cloud", "bindings", "migrations", "catalog", "machine", "accounts"]);
@@ -118,6 +119,18 @@ export async function verifySelection(ctx: Context, binding: Row, selection: Row
     inputsTrust: { keyId: inputsTrust.keyId, spki: inputsTrust.spki },
     credential: { keyReference: "service-auth", generation: 1, sha256: credential.sha256 },
   });
+  const { accountId, bootstrapTokenId, prefix, projectId, automationProject } = p;
+  const cfg = join(dir, "config.json"), packageDir = join(dir, "package", "deployment"), stateDir = join(dir, "state");
+  const folder = "/services/" + prefix, secretPath = folder + "/automation";
+  const locations = Object.fromEntries(SECRET_ROLES.map(role => [role, {
+    secretPath: ["PIRATE_WIZARD_STATE_PASSWORD", "ACRCLOUD_CATALOG_TOKEN"].includes(role) ? secretPath : folder + "/bootstrap",
+    secretName: role === "CLOUDFLARE_API_TOKEN" ? "CLOUDFLARE_CREATE_TOKEN" : role,
+  }]));
+  const template = { schema: "pirate.managed-bootstrap-plan/1", operation: "deploy", config: cfg,
+    target: { accountId, bootstrapTokenId, prefix, packageDir, stateDir, bindingDigest: hashJson(await source("binding")) },
+    secrets: { siteUrl: "https://app.infisical.com", projectId, automationProjectId: automationProject,
+      environment: "staging", locations } };
+  compare("bootstrap", "guide+sealed-targets", template, "seal", r.bootstrap);
   compare("fixed", "seal", r.fixed, "reviewed-sources", {
     packageDir: join(dir, "package", "deployment"), stateDir: join(dir, "state"), accountId: p.accountId,
     cloudTokenId: p.cloudTokenId, bootstrapTokenId: p.bootstrapTokenId, installationId: p.site,
