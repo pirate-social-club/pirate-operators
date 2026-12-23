@@ -55,6 +55,7 @@ import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
+import { holdWallet } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -135,7 +136,7 @@ async function moss() {
 }
 /** The learner's consent, signed by their MOSS account. */
 const mossWallet: KaraokeWallet = {
-  async signConsent(request) {
+  signConsent: (request) => holdWallet("shared", async () => {
     const mega = await moss();
     await mega.connect();
     // MOSS validates typed data itself; the SDK README names the payload "value".
@@ -147,7 +148,7 @@ const mossWallet: KaraokeWallet = {
     if (signed.status !== "success" || !signed.signature)
       throw new ShownError("Your score wasn’t signed.");
     return signed.signature;
-  },
+  }),
 };
 
 function karaokeAvailable(caps: CommunityCapabilities | null) {
@@ -1387,7 +1388,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   async function settleSignIn(attempt: number) {
     setSignInSheet(null);
     const mega = await signInGuard.awaitActive(attempt, moss());
-    await signInOnce(mega, attempt);
+    await holdWallet("shared", () => signInOnce(mega, attempt));
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -1409,7 +1410,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (cleared) {
         setSignInSheet(null);
         try {
-          await signInOnce(mega, attempt);
+          await holdWallet("shared", () => signInOnce(mega, attempt));
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
           declined = error instanceof SignInCancelledByUser;
