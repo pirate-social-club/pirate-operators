@@ -338,8 +338,7 @@ async function inspectOriginal(
       (!p.privatePracticeTemplate ||
         (installed &&
           p.publisherCustody &&
-          p.preassignedCommunityKey &&
-          p.privatePracticeTemplate.dance)) &&
+          p.preassignedCommunityKey)) &&
       bootstrap.schema === "pirate.linux-web2-bootstrap-release/1" &&
       p.bootstrapArtifactDigest === bootstrap.artifactDigest &&
       p.bootstrapSourceDigest === bootstrap.sourceDigest &&

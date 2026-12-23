@@ -41,8 +41,7 @@ export async function resumePublishingBeforeBinding(
       p.generation >= 1 &&
       p.publisherCustody &&
       !p.privatePractice &&
-      (!p.privatePracticeTemplate ||
-        (p.preassignedCommunityKey && p.privatePracticeTemplate.dance)) &&
+      (!p.privatePracticeTemplate || p.preassignedCommunityKey) &&
       (await renewalCutoverPin(p.bindingDirectory)) === pin,
     "web2_renewal_cutover_changed",
     409,
