@@ -20,12 +20,11 @@ import { policyDockerBinary } from "./web2-docker-transition.ts";
 import { policyMaintenance } from "./web2-maintenance-transition.ts";
 import { verifyLiveSigningPolicy } from "./web2-live-release.ts";
 import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, open, readFile, readlink, realpath } from "node:fs/promises";
+import { lstat, readFile, readlink, realpath, unlink } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
 import { reclaimDeadSocket } from "./community-dead-socket.ts";
-import { installationReference, privateDirectory, privateFile, syncDirectory, type OperationLease } from "./backend-state.ts";
+import { installationReference, privateDirectory, privateFile, writePrivateFileOnce, type OperationLease } from "./backend-state.ts";
 import {
   canonicalDigest,
   canonicalPublicKeyIdentity,
@@ -726,27 +725,21 @@ export async function emitWeb2HostAgentUnit(configFile: string, options: { verif
   });
   const emittedUnitPath = emittedAgentPath(resolved.controlDirectory, resolved.cfg.systemd.unitName, resolved.policy.generation);
   const bytes = Buffer.from(rendered, "utf8");
-  let emittedStatus: "created" | "reused";
-  try {
-    const existing = await privateFile(emittedUnitPath, 65536);
-    try {
-      assert((await existing.readFile()).equals(bytes), "web2_agent_existing_material_mismatch");
-      emittedStatus = "reused";
-    } finally {
-      await existing.close();
-    }
-  } catch (error) {
+  const existing = await privateFile(emittedUnitPath, 65536).catch((error) => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const fh = await open(emittedUnitPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    try {
-      await fh.chmod(0o600);
-      await fh.writeFile(bytes);
-      await fh.sync();
-    } finally {
-      await fh.close();
+    return null;
+  });
+  const found = await existing?.readFile().finally(() => existing.close());
+  const reused = found?.equals(bytes) ?? false;
+  if (!reused) {
+    if (found) {
+      // An upgrade that went back, or was cut here, leaves its unit behind, and
+      // the next attempt may be another release. Nothing reads this copy: the
+      // upgrade command writes the installed unit itself.
+      assert(resolved.policy.generation > 1, "web2_agent_existing_material_mismatch");
+      await unlink(emittedUnitPath);
     }
-    await syncDirectory(resolved.controlDirectory);
-    emittedStatus = "created";
+    await writePrivateFileOnce(emittedUnitPath, bytes);
   }
   return {
     unitName: resolved.cfg.systemd.unitName,
@@ -754,7 +747,7 @@ export async function emitWeb2HostAgentUnit(configFile: string, options: { verif
     execStart,
     unitSha256,
     notifyType: "notify",
-    emittedStatus,
+    emittedStatus: reused ? "reused" : "created",
   };
 }
 
