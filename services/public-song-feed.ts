@@ -91,7 +91,7 @@ export async function publicSongFeed(
     return { config, posts, songs };
   };
   const ask = () =>
-    (input.renew ? store.renew(key, prove) : store.read(key, prove, input.background)).catch(
+    (input.renew ? store.renew(key, prove, async (feed) => feed.songs === (await localSongs(db, communityId))) : store.read(key, prove, input.background)).catch(
       (error: unknown) => {
         throw reported(error);
       },

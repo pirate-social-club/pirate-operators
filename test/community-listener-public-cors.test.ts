@@ -8,6 +8,7 @@ import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   communityFetch,
+  keptPublicAnswers,
   type CommunityDependencies,
   type CommunityEnv,
 } from "../services/community-application.ts";
@@ -437,6 +438,16 @@ test("Linux installed service renders and preserves COMMUNITY_MIRRORS_JSON throu
       runtime.db.prepare(`CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY,valid INTEGER NOT NULL CHECK(valid=1))`),
     ]);
     await initializeWeb2NativeOriginal(runtime.db, originalJson);
+    // Every installed database has this table, and the songs are compared with it.
+    const catalogue = await readFile(new URL("../packages/community/catalog-obligation.sql", import.meta.url), "utf8");
+    await runtime.db.batch(
+      catalogue
+        .replace(/^--.*$/gm, "")
+        .split(/;\s*(?=CREATE\s|$)/)
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => runtime.db.prepare(part)),
+    );
 
     const env = {
       DB: runtime.db,
@@ -478,6 +489,25 @@ test("Linux installed service renders and preserves COMMUNITY_MIRRORS_JSON throu
       env as never,
     );
     assert.equal(sessionRes.headers.get("access-control-allow-origin"), null);
+
+    // The first good answer of the installed entry also asks for the songs,
+    // which this path alone never does. A refused one before it does not.
+    const works: Promise<unknown>[] = [],
+      ctx = { waitUntil: (work: Promise<unknown>) => { works.push(work); } } as unknown as ExecutionContext,
+      songs = async () => {
+        await Promise.all(works);
+        return keptPublicAnswers.peek(`songs:${input.config.communityId}`) !== undefined;
+      };
+    const refused = await linuxApplication.fetch(new Request(origin + "/api/missing"), env as never, ctx);
+    assert.equal(refused.ok, false);
+    assert.equal(await songs(), false);
+    const first = await linuxApplication.fetch(
+      new Request(origin + "/.well-known/pirate-client.json"), env as never, ctx);
+    assert.equal(first.status, 200);
+    if (!(await songs())) {
+      const feed = await linuxApplication.fetch(new Request(origin + "/api/feed"), env as never);
+      assert.fail(`no songs after the first good answer; the feed itself says ${feed.status} ${await feed.text()}`);
+    }
   } finally {
     hosted.state.readInstallation = undefined;
     await runtime.dispose();
