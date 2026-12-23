@@ -187,7 +187,14 @@ for (const version of [1,2] as const) test(`V${version} lost paid pin reply reco
   const owner=await f.login();f.loseNextPinAcknowledgement("audio");
   const song=await f.publish(owner,{stopAfterLostPin:true});
   const original=await f.originalPin(song.jobId),effects={...f.effects};
-  assert.equal(original.operation.status,"uncertain");assert.equal(effects.pinAdds,2,"audio and the lyrics beside it are each sent once");
+  assert.equal(original.operation.status,"uncertain");
+  // The lyrics and the manifest that names both go beside the audio. Each file is sent once.
+  const sent=f.sentPins(),audio=sent.filter(p=>p.type==="audio/mpeg"),json=sent.filter(p=>p.type==="application/json");
+  assert.equal(audio.length,1,"the audio is sent once");
+  const manifest=json.filter(p=>p.text.includes(audio[0]!.uri)),lyrics=json.filter(p=>!p.text.includes(audio[0]!.uri));
+  assert.equal(lyrics.length,1,"the lyrics are sent once");assert.equal(manifest.length,1,"the manifest is sent once");
+  assert(manifest[0]!.text.includes(lyrics[0]!.uri),"the manifest names the lyrics");
+  assert.equal(sent.length,3);assert.equal(effects.pinAdds,3);
   if(version===2)await f.managedAdmission.revoke();
   await f.waitForOwnerExpiry();
   const recovered=await f.recoverOriginalPin(song.jobId,owner);
@@ -197,6 +204,7 @@ for (const version of [1,2] as const) test(`V${version} lost paid pin reply reco
   assert.equal(recovered.operation.prepared_json,original.operation.prepared_json);
   assert.equal(recovered.authorizationBytes,original.authorizationBytes);
   assert.deepEqual(f.effects,effects);
+  assert.deepEqual(f.sentPins(),sent,"after expiry nothing is sent again");
   assert.equal((await f.reserve(owner)).status,403);
   await f.writeRecoveryArtifact(`v${version}-expired-pin`,{original,recovered,effects});
 });

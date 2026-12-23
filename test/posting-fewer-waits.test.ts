@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { Effect } from "effect";
 import type { PublicClient } from "viem";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { verifyOwnerTypedAuthorization } from "../packages/community/owner-authorization-verifier.ts";
 import type { SignedOwnerAuthorization } from "../packages/community/owner-authorization-typed-data.ts";
+import { publicationStep, type PublicationDriver } from "../packages/community/publication.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
 import { leaseJob, loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
 import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
@@ -16,7 +18,7 @@ import { ownerBudgetKey, settleOwnerBudget } from "../packages/release/owner-gra
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
 import { firstSongDriver } from "../services/first-song-driver.ts";
 import { reservationFixture, reservationSigner, type ReservationFixture } from "./recognition-reservation-fixture.ts";
-import { rows, submit } from "./recognition-reservation-helpers.ts";
+import { drive, rows, submit } from "./recognition-reservation-helpers.ts";
 
 // Failure cases: a hanging question that is never repeated, or repeated after
 // an answer; an abandoned question that charges a second time; a long wait
@@ -338,4 +340,62 @@ test("a ready answer stands for its own delivery once; a copy, another delivery 
   assert.equal(await cost(() => firstSongDriver(app.ports).validate(operation, answer, job)), 1, "another delivery");
   await assert.rejects(driver.validate(operation, answer, { ...job, lease_token: "another-lease" }), /publication_lease_lost/);
   assert.deepEqual(await recognitionCharges(song), { original: [["settled", "1"]], verification: [["reserved", null]] });
+});
+
+/** A posted song about to be listed, and what listing it asks of the service. */
+async function aboutToList(t: TestContext) {
+  const f = await reservationFixture();
+  t.after(f.dispose);
+  const song = await submit(f), { f: app } = song.app, { db } = app.community;
+  for (let n = 0; n < 18 && (await loadJob(db, song.jobId)).phase !== "catalog_confirm"; n++) await drive(f, song.jobId, 0, 1);
+  assert.equal((await loadJob(db, song.jobId)).phase, "catalog_confirm");
+  const asked = (action: "status" | "commit") => f.requests.filter((request) => new URL(request.url).pathname === `/v1/reservations/${action}`).length;
+  return {
+    f, song, app, db, asked, driver: firstSongDriver(app.ports),
+    step: (driver: PublicationDriver) => Effect.runPromise(publicationStep(db, song.jobId, driver)),
+    cost: async (run: () => Promise<unknown>) => { const before = asked("status"); await run(); return asked("status") - before; },
+  };
+}
+
+test("the answer to a commit stands for its own delivery once; a copy, another delivery, operation or lease does not have it", { timeout: 180000 }, async (t) => {
+  const { app, asked, cost, driver, step } = await aboutToList(t), before = asked("status");
+  let checked = 0;
+  assert.equal(await step({ ...driver, async validate(operation, answer, job) {
+    checked++;
+    assert.ok(job);
+    assert.equal(asked("status"), before, "the commit was answered without a question");
+    // None of these may use up what the delivery itself was told.
+    assert.equal(await cost(() => driver.validate(operation, structuredClone(answer), job)), 1, "a stored result is not the answer itself");
+    assert.equal(await cost(() => firstSongDriver(app.ports).validate(operation, answer, job)), 1, "another delivery");
+    await assert.rejects(driver.validate({ ...operation, operation_id: hashJson("another operation") }, answer, job), /publication_lease_lost/);
+    await assert.rejects(driver.validate(operation, answer, { ...job, lease_token: "another-lease" }), /publication_lease_lost/);
+    assert.equal(await cost(() => driver.validate(operation, answer, job)), 0);
+    assert.equal(await cost(() => driver.validate(operation, answer, job)), 1, "it stands once");
+  } }), "published");
+  assert.equal(checked, 1);
+  assert.equal(asked("commit"), 1);
+});
+
+test("a commit found only by asking is asked about again before it is accepted", { timeout: 180000 }, async (t) => {
+  const { f, asked, cost, db, driver, song, step } = await aboutToList(t);
+  f.flags.loseCommitAck = true;
+  assert.equal(await step(driver), "uncertain");
+  const { account_id: account } = (await db.prepare("SELECT account_id FROM media_submissions WHERE submission_id=?").bind(song.submissionId).first<{ account_id: string }>())!;
+  await resumeUncertainJob(db, song.jobId, account);
+  assert.equal(await cost(async () => assert.equal(await step(driver), "published")), 2);
+  assert.equal(asked("commit"), 1);
+});
+
+test("a delivery that loses its lease after the commit is answered publishes nothing", { timeout: 180000 }, async (t) => {
+  const { asked, cost, db, driver, song, step } = await aboutToList(t);
+  await assert.rejects(step({ ...driver, async execute(operation, job) {
+    const answer = await driver.execute(operation, job);
+    await db.prepare("UPDATE publication_jobs SET lease_token='another-lease' WHERE job_id=?").bind(song.jobId).run();
+    return answer;
+  } }), /publication_lease_lost/);
+  assert.equal((await loadJob(db, song.jobId)).phase, "catalog_confirm");
+  // The other holder ends as well; the next one finds the result in the journal.
+  await db.prepare("UPDATE publication_jobs SET lease_token=NULL,lease_until=0 WHERE job_id=?").bind(song.jobId).run();
+  assert.equal(await cost(async () => assert.equal(await step(driver), "published")), 1, "a result from the journal is asked about, by the same driver too");
+  assert.equal(asked("commit"), 1);
 });

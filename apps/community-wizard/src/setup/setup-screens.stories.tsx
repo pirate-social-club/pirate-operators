@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { expect, within } from "storybook/test";
 import {
   AddDomainPage,
   AddressesPage,
@@ -105,6 +106,11 @@ export const PublishApprove: Story = {
 export const ActivateApprove: Story = {
   name: "activate-approve",
   render: () => <ApprovalPage total={4} kind="activate" rows={registerRows} />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "Turn on Study, Karaoke, and Dance" })).toBeVisible();
+    await expect(canvas.getByText("Lets this server save Study, Karaoke and Dance results.")).toBeVisible();
+  },
 };
 export const Activating: Story = {
   name: "activating",

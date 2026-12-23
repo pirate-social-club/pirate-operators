@@ -20,7 +20,7 @@ interface PinCounts {
 
 async function readyAtPhase(
   t: TestContext,
-  targetPhase: "pin_audio" | "pin_manifest",
+  targetPhase: "pin_audio",
 ) {
   const f = await reservationFixture();
   t.after(() => f.dispose());
@@ -240,19 +240,27 @@ test("still-pending companion pin_lyrics on normal handoff gets one bounded stat
   assert.equal(s.counts.status.lyrics, 2);
 });
 
-test("uncertain pin_manifest reconciles via one bounded status-only wake and proves original receipt", async (t) => {
-  const s = await readyAtPhase(t, "pin_manifest");
+test("uncertain companion pin_manifest reconciles via one bounded status-only wake and proves original receipt", async (t) => {
+  const s = await readyAtPhase(t, "pin_audio");
+  let firstManifestStatusPending = true;
   s.setIntercept(async (kind, role, _req, forward) => {
     if (kind === "execute" && role === "post_manifest") {
       await forward();
       throw new Error("simulated_manifest_timeout");
     }
+    if (kind === "status" && role === "post_manifest" && firstManifestStatusPending) {
+      firstManifestStatusPending = false;
+      return Response.json({ error: "pending" }, { status: 503 });
+    }
     return forward();
   });
-  assert.equal(await s.start(), "uncertain");
+  assert.equal(await s.start(), "pin_lyrics");
   const original = await s.operation("pin_manifest");
   assert.equal(original.status, "uncertain");
+  assert.equal(await s.deliver(s.pending.shift()!), "pin_manifest");
+  assert.equal(await s.deliver(s.pending.shift()!), "uncertain");
   assert.equal(s.counts.execute.post_manifest, 1);
+  assert.equal(s.counts.status.post_manifest, 1);
   const parked = await loadJob(s.db, s.jobId);
   assert.deepEqual(s.pending, [
     { jobId: s.jobId, revision: parked.revision, delay: 2 },
@@ -267,7 +275,41 @@ test("uncertain pin_manifest reconciles via one bounded status-only wake and pro
   assert.equal(confirmed.prepared_json, original.prepared_json);
   assert.equal(confirmed.status, "confirmed");
   assert.equal(s.counts.execute.post_manifest, 1);
-  assert.equal(s.counts.status.post_manifest, 1);
+  assert.equal(s.counts.status.post_manifest, 2);
+});
+
+test("a manifest lost before the service is only asked about on the fast handoff, then pinned once in its own step", async (t) => {
+  // With the lyrics already confirmed, and with their answer lost as well.
+  for (const lyricsAnswerLost of [false, true]) {
+    const s = await readyAtPhase(t, "pin_audio");
+    s.setIntercept(async (kind, role, _req, forward) => {
+      if (kind !== "execute") return forward();
+      if (role === "post_manifest") throw new Error("simulated_manifest_lost_before_service");
+      const answer = await forward();
+      if (role === "audio" || lyricsAnswerLost) throw new Error("simulated_lost_answer");
+      return answer;
+    });
+    assert.equal(await s.start(), "uncertain");
+    assert.equal((await s.operation("pin_lyrics")).status, lyricsAnswerLost ? "uncertain" : "confirmed");
+    assert.equal((await s.operation("pin_manifest")).status, "uncertain");
+    s.setIntercept(null);
+    s.advance(2000);
+    for (const phase of ["pin_lyrics", "pin_manifest", "uncertain"]) {
+      assert.equal(await s.deliver(s.pending.shift()!), phase);
+      assert.deepEqual(s.counts.execute, { audio: 1, lyrics: 1, post_manifest: 1 }, "nothing is sent again");
+    }
+    assert.equal(s.counts.status.post_manifest, 1);
+    assert.equal(s.pending.length, 0);
+    assert.equal((await rows(s.db, "external_operation_reconciliations")).length, 0);
+
+    // Normal cron recovery later observes absent and pins the manifest once.
+    s.advance(60_000);
+    await s.cron();
+    assert.equal(s.pending.length, 1);
+    assert.equal(await s.deliver(s.pending.shift()!), "publication");
+    assert.deepEqual(s.counts.execute, { audio: 1, lyrics: 1, post_manifest: 2 });
+    assert.equal((await s.operation("pin_manifest")).status, "confirmed");
+  }
 });
 
 test("status-only pin wakes never re-execute, stop at absence or mutation, and stay bounded while unknown", async (t) => {

@@ -1528,6 +1528,8 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
 
 ### Approval 4, “Turn on Study, Karaoke, and Dance”
 
+This approval sends a transaction, so it is more than a signature. It also names the owner’s wallet as the one that decides Dance results, for ten years.
+
 1. The administrator copies the saved batch.
 
    ```sh

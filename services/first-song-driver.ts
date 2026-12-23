@@ -376,8 +376,9 @@ export function firstSongDriver(
   // Pinned bytes are named by their own digest, so bytes proved public while
   // preparing a posting need no second download to broadcast it.
   const mediaPublic = onceUnderLease(validateMedia);
-  /** Signed "ready" answers this delivery has just asked for and checked. The
-   * key is the answer itself: a result read back from the journal is never here. */
+  /** Signed answers this delivery has just received and checked: a "ready"
+   * status, or the reply to the commit it sent itself. The key is the answer
+   * itself: a result read back from the journal is never here. */
   const justAnswered = new WeakMap<object, string>();
   const askedUnder = (operation: ExternalOperation, job: PublicationJob | undefined) =>
     job?.lease_token ? `${job.lease_token}:${operation.operation_id}` : null;
@@ -405,9 +406,12 @@ export function firstSongDriver(
       );
     },
     /** Lyrics and audio are sealed together and neither pin reads the other's
-     * result. The manifest names both, so it stays last. */
+     * result. An owner song's manifest names both by addresses that follow from
+     * their bytes, so it waits for neither. A registered song's manifest names
+     * its registration and stays last. */
     companions(step) {
-      return step === "pin_audio" ? ["pin_lyrics"] : [];
+      if (step !== "pin_audio") return [];
+      return ports.release.ownerGrant ? ["pin_lyrics", "pin_manifest"] : ["pin_lyrics"];
     },
     async prepare(operation,job) {
       const input = await load(operation);
@@ -459,7 +463,10 @@ export function firstSongDriver(
       }
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         const c=await catalogStep(operation,job);
-        return confirmed(await (operation.step === "catalog_reserve" ? c.reserve("execute") : c.commit("execute")));
+        if (operation.step === "catalog_reserve") return confirmed(await c.reserve("execute"));
+        const answer = confirmed(await c.commit("execute")), under = askedUnder(operation, job);
+        if (answer.kind === "confirmed" && under) justAnswered.set(answer, under);
+        return answer;
       }
       if (operation.step === "admission")
         return executeAdmission(
@@ -535,10 +542,11 @@ export function firstSongDriver(
         await authorizeExpiredCatalogConfirm(operation);
       if (operation.step === "catalog_reserve" || operation.step === "catalog_confirm") {
         // Asking the same question again, with nothing in between, proves nothing
-        // more. Anything else is asked for anew, and a commit always is.
+        // more, and neither does asking after a commit that was just answered.
+        // Anything else is asked for anew, also a commit found only by asking.
         const under = askedUnder(operation, job);
         let fresh: Reconciliation;
-        if (operation.step === "catalog_reserve" && under && justAnswered.get(result) === under) {
+        if (under && justAnswered.get(result) === under) {
           justAnswered.delete(result);
           fresh = result;
         } else {

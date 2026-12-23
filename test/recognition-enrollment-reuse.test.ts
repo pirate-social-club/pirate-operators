@@ -90,6 +90,8 @@ interface HttpHarness {
   hostActions: string[];
   offset: { ms: number };
   setConfig(next: CommunityConfig): void;
+  /** The owner signs a new, equally valid record at the community. */
+  replaceOwnerRecord(): Promise<void>;
   setOnConfigRead(hook?: (readIndex: number) => Promise<void> | void): void;
   setOnHostReply(hook?: (action: string, replyIndex: number) => Promise<void> | void): void;
   setAdmitted(hook?: () => Promise<void> | void): void;
@@ -175,6 +177,8 @@ async function httpHarness(): Promise<HttpHarness> {
     authorization: ownerAuthBody,
     signature: ownerAuthSignature,
   };
+  let hostOwnerRecord = ownerAuthV2;
+  const validatorCalls = new Set<string>([expectedValidatorCall]);
 
   const admitted = async () => {
     admissionChecks++;
@@ -199,7 +203,7 @@ async function httpHarness(): Promise<HttpHarness> {
     call: async (parameters: { data?: `0x${string}` }) => {
       signatureValidations++;
       return {
-        data: parameters.data === expectedValidatorCall ? "0x01" : "0x00",
+        data: validatorCalls.has(parameters.data ?? "") ? "0x01" : "0x00",
       };
     },
   } as unknown as PublicClient;
@@ -238,7 +242,7 @@ async function httpHarness(): Promise<HttpHarness> {
   const hostCatalogPorts = {
     ...app.f.ports.catalog!,
     currentConfiguration: async () => structuredClone(web2Config),
-    ownerAuthorization: async () => ownerAuthV2,
+    ownerAuthorization: async () => hostOwnerRecord,
     ownerVerification: hostOwnerVerification,
   };
 
@@ -320,6 +324,17 @@ async function httpHarness(): Promise<HttpHarness> {
     setConfig(next) {
       currentConfig = structuredClone(next);
     },
+    async replaceOwnerRecord() {
+      const authorization = { ...ownerAuthBody, expiresAt: ownerAuthBody.expiresAt + 60 },
+        typed = ownerAuthorizationTypedData(authorization, web2Config),
+        signature = await ownerController.signTypedData(typed);
+      validatorCalls.add(encodeDeployData({
+        abi: erc6492SignatureValidatorAbi,
+        bytecode: erc6492SignatureValidatorByteCode,
+        args: [web2Config.controller, hashTypedData(typed), signature],
+      }));
+      hostOwnerRecord = { authorization, signature };
+    },
     setOnConfigRead(hook) {
       onConfigRead = hook;
     },
@@ -349,7 +364,7 @@ async function httpHarness(): Promise<HttpHarness> {
   }
 }
 
-test("attempt-scoped reuse cuts upload (11->2 reads, 4->3 host calls) and verify (13->2 reads, 5->4 host calls) with allowlisted timings", async () => {
+test("attempt-scoped reuse cuts upload (11->2 reads, 4->2 host calls) and verify (13->2 reads, 5->3 host calls) with allowlisted timings", async () => {
   const h = await httpHarness();
   try {
     const [reservation] = await rows(h.f.db, "shared_recognition_reservations");
@@ -383,14 +398,14 @@ test("attempt-scoped reuse cuts upload (11->2 reads, 4->3 host calls) and verify
     assert.equal(h.configReads, 2, "upload attempt performs exactly 2 full configuration reads");
     assert.equal(h.admissionChecks, 4, "both uncached configuration reads run admission checks on both sides");
     assert.ok(h.signatureValidations > 0, "upload attempt exercises v2 EIP-712 owner authorization verification");
-    assert.deepEqual(h.hostActions, ["audio", "source", "read"]);
+    assert.deepEqual(h.hostActions, ["audio", "read"]);
     assert.equal(h.timings.length, 1);
     const uploadTiming = h.timings[0]!;
     assertAllowlistedTiming(uploadTiming);
     assert.equal(uploadTiming.effect, "upload");
     assert.equal(uploadTiming.outcome, "progress");
     assert.equal(uploadTiming.configReads, 2);
-    assert.equal(uploadTiming.hostCalls, 3);
+    assert.equal(uploadTiming.hostCalls, 2);
     assert.equal(uploadTiming.leaseMs, ENROLLMENT_CLAIM_LEASE_MS);
     assert.ok(uploadTiming.leaseHeadroomMs > 0);
 
@@ -401,14 +416,14 @@ test("attempt-scoped reuse cuts upload (11->2 reads, 4->3 host calls) and verify
     assert.equal(h.configReads, 2, "verify attempt performs exactly 2 full configuration reads");
     assert.equal(h.admissionChecks, 4, "both uncached configuration reads run admission checks on both sides");
     assert.ok(h.signatureValidations > 0, "verify attempt exercises v2 EIP-712 owner authorization verification");
-    assert.deepEqual(h.hostActions, ["audio", "authorize", "source", "read"]);
+    assert.deepEqual(h.hostActions, ["audio", "authorize", "read"]);
     assert.equal(h.timings.length, 1);
     const verifyTiming = h.timings[0]!;
     assertAllowlistedTiming(verifyTiming);
     assert.equal(verifyTiming.effect, "verify");
     assert.equal(verifyTiming.outcome, "ready");
     assert.equal(verifyTiming.configReads, 2);
-    assert.equal(verifyTiming.hostCalls, 4);
+    assert.equal(verifyTiming.hostCalls, 3);
     assert.equal(verifyTiming.leaseMs, ENROLLMENT_CLAIM_LEASE_MS);
     assert.ok(verifyTiming.leaseHeadroomMs > 0);
   } finally {
@@ -499,31 +514,31 @@ for (const effect of ["upload", "verify"] as const) {
   });
 }
 
-test("provisional 120s lease completes simulated slow upload (65s) and verify (70s) attempts, while exceeding 120s fails closed with recognition_claim_lost", async () => {
+test("provisional 120s lease completes simulated slow upload (70s) and verify (80s) attempts, while exceeding 120s fails closed with recognition_claim_lost", async () => {
   const h = await httpHarness();
   try {
-    // Simulate 25s per configuration read and 5s per host call:
-    // upload = 2*25s + 3*5s = 65s (> old 60s lease, < 120s lease).
-    // verify = 2*25s + 4*5s = 70s (> old 60s lease, < 120s lease).
+    // Simulate 25s per configuration read and 10s per host call:
+    // upload = 2*25s + 2*10s = 70s (> old 60s lease, < 120s lease).
+    // verify = 2*25s + 3*10s = 80s (> old 60s lease, < 120s lease).
     h.setOnConfigRead(() => {
       h.offset.ms += 25_000;
     });
     h.setOnHostReply(() => {
-      h.offset.ms += 5_000;
+      h.offset.ms += 10_000;
     });
 
     h.resetCounters();
     await h.f.runRecording(h.recordingId);
     assert.equal(h.sends().uploads, 1);
     assert.equal(h.timings[0]!.outcome, "progress");
-    assert.ok(h.timings[0]!.elapsedMs >= 65_000);
+    assert.ok(h.timings[0]!.elapsedMs >= 70_000);
     assert.ok(h.timings[0]!.leaseHeadroomMs > 40_000);
 
     h.resetCounters();
     await h.f.runRecording(h.recordingId);
     assert.equal(h.sends().identifies, 1);
     assert.equal(h.timings[0]!.outcome, "ready");
-    assert.ok(h.timings[0]!.elapsedMs >= 70_000);
+    assert.ok(h.timings[0]!.elapsedMs >= 80_000);
     assert.ok(h.timings[0]!.leaseHeadroomMs > 35_000);
   } finally {
     await h.f.dispose();
@@ -655,3 +670,40 @@ test("localCanonicalCommunity counts and times rejected opening and final config
     await f.dispose();
   }
 });
+
+for (const effect of ["upload", "verify"] as const) for (const what of ["owner record", "intent"] as const) {
+  test(`${effect}: an ${what} replaced after the last answer before the owner check stops the paid request`, async () => {
+    const h = await httpHarness();
+    try {
+      if (effect === "verify") {
+        await h.f.runRecording(h.recordingId);
+        assert.equal(h.sends().uploads, 1);
+      }
+      h.resetCounters();
+      const last = effect === "upload" ? "audio" : "authorize";
+      let replaced = false;
+      h.setOnHostReply(async (action) => {
+        if (action !== last || replaced) return;
+        replaced = true;
+        if (what === "owner record") return h.replaceOwnerRecord();
+        // The sealed audio is part of the intent.
+        const [reservation] = await rows(h.f.db, "shared_recognition_reservations");
+        const intent = JSON.parse(String(reservation!.intent_json)), media = h.f.apps[0]!.f.community.media;
+        const changed = new Uint8Array(await (await media.get(intent.audioObjectKey))!.arrayBuffer());
+        changed[4] = 99;
+        await media.put(intent.audioObjectKey, changed, { customMetadata: { sha256: intent.audioSha256 } });
+      });
+      await h.f.runRecording(h.recordingId);
+      assert.equal(replaced, true);
+      assert.deepEqual(h.hostActions, effect === "upload" ? ["audio", "read"] : ["audio", "authorize", "read"]);
+      assert.equal(effect === "upload" ? h.sends().uploads : h.sends().identifies, 0);
+      const [recording] = await rows(h.f.db, "shared_recognition_recordings");
+      assert.equal(recording!.state, effect === "upload" ? "pending" : "processing");
+      const unknown = effect === "upload" ? "upload_unknown" : "verification_unknown";
+      assert.equal((await rows(h.f.db, "shared_recognition_events")).filter((e) => e.kind === unknown).length, 0);
+      assert.equal(h.timings[0]!.outcome, "error");
+    } finally {
+      await h.f.dispose();
+    }
+  });
+}
