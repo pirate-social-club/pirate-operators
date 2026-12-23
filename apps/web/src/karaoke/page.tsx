@@ -180,6 +180,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       latestLineId: string | null;
     } | null>(null),
     [starting, setStarting] = createSignal(false),
+    /** The reopened take that Resume was pressed for. */
+    [resumedTake, setResumedTake] = createSignal<string | null>(null),
+    [retrying, setRetrying] = createSignal(false),
     [playingOutro, setPlayingOutro] = createSignal(false),
     [resume, setResume] = createSignal<{
       elapsedMs: number;
@@ -464,12 +467,55 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
               : "That didn’t work. Try again.";
     },
     (message) => {
-      if (message) {
-        setStarting(false);
-        setNotice(message);
+      if (!message || retrying()) return;
+      const ticketId = untrack(refusedTake);
+      if (ticketId) {
+        void resumeWhenAccepted(ticketId);
+        return;
       }
+      setStarting(false);
+      setNotice(message);
     },
   );
+  function refusedTake() {
+    const ticketId = resumedTake();
+    return ticketId !== null && ticketId === take()?.ticketId &&
+      capture.state()?.error?.code === "karaoke_socket_closed_before_open"
+      ? ticketId
+      : null;
+  }
+  /** For some 40 seconds after Stop the host still calls the take open, and
+   * turns it away. Ask until it is accepted or settled; never buy another. */
+  async function resumeWhenAccepted(ticketId: string) {
+    setRetrying(true);
+    const mine = () => isCurrentOwner() && take()?.ticketId === ticketId;
+    const deadline = performance.now() + 60_000;
+    try {
+      while (performance.now() < deadline) {
+        await sleep(2000);
+        if (!mine() || capture.state()?.status === "active") return;
+        const view = await attemptView().catch(() => null);
+        if (!mine()) return;
+        if (!view) continue;
+        if (view.state === "none") return returnToStart();
+        apply(view);
+        if (view.state === "finished" || !mine()) return;
+        await openCapture(ticketId, 0);
+        await until(() => !mine() || ["active", "error"].includes(capture.state()?.status ?? ""));
+        if (!mine() || capture.state()?.status === "active") return;
+        if (capture.state()?.micError) break;
+      }
+      setNotice("That didn’t work. Try again.");
+    } catch (failure) {
+      if (mine()) setNotice(readableError(failure, "That didn’t work. Try again."));
+    } finally {
+      if (isCurrentOwner()) {
+        setStarting(false);
+        setResumedTake(null);
+        setRetrying(false);
+      }
+    }
+  }
 
   function watchScoringResponses(ms: number) {
     const expected =
@@ -702,27 +748,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         };
         setTake(currentTake);
       }
-      const ticketId = currentTake.ticketId;
-      await until(() => capture.readyFor(ticketId));
-      if (!isCurrentOwner()) return;
-      if (!capture.readyFor(ticketId))
-        throw new ShownError(
-          "Couldn’t use the microphone. Try again.",
-        );
-      const resumed = resume();
-      if (resumed) {
-        const position = () =>
-          resumed.elapsedMs + (performance.now() - resumed.at);
-        fromMs = position();
-        if (playback)
-          cancelPlaybackPosition = positionPlaybackWhenReady(
-            playback,
-            position,
-          );
-        setResume(null);
-      }
-      songMs = fromMs;
-      await capture.controls.start(fromMs);
+      setResumedTake(resume() ? currentTake.ticketId : null);
+      await openCapture(currentTake.ticketId, fromMs);
     } catch (failure) {
       if (!isCurrentOwner()) return;
       if (isLearningAuthorityLoss(failure)) {
@@ -743,6 +770,28 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       if (isCurrentOwner()) setStarting(false);
     }
   }
+  async function openCapture(ticketId: string, fromMs: number) {
+    await until(() => capture.readyFor(ticketId));
+    if (!isCurrentOwner()) return;
+    if (!capture.readyFor(ticketId))
+      throw new ShownError(
+        "Couldn’t use the microphone. Try again.",
+      );
+    const resumed = resume();
+    if (resumed) {
+      const position = () =>
+        resumed.elapsedMs + (performance.now() - resumed.at);
+      fromMs = position();
+      if (playback)
+        cancelPlaybackPosition = positionPlaybackWhenReady(
+          playback,
+          position,
+        );
+      setResume(null);
+    }
+    songMs = fromMs;
+    await capture.controls.start(fromMs);
+  }
   /**
    * The surface arms playback on the start tap and cancels it on "idle". The
    * ticket and capture controller are created after that tap, so until
@@ -753,7 +802,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     if (finished()) return "ended" as const;
     const status = capture.state()?.status ?? "idle";
     if (status === "ended") return "finishing" as const;
-    return starting() && (status === "idle" || status === "error")
+    return (starting() || retrying() || refusedTake() !== null) && (status === "idle" || status === "error")
       ? ("connecting" as const)
       : status;
   };
@@ -961,7 +1010,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                     ) : undefined
                   }
                   centeredStatus={
-                    resultPhase() === "checking"
+                    retrying()
+                      ? { title: "Checking your last take…", loading: true }
+                      : resultPhase() === "checking"
                       ? { title: "Checking your result…", loading: true }
                       : resultPhase() === "unavailable"
                         ? { title: "Couldn’t load your result", tone: "retryable", error: true }
