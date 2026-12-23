@@ -7,7 +7,8 @@
  * operation and prints what it would do, with a digest to approve. `send` needs
  * the review's digest, takes one permanent claim, signs once and broadcasts
  * once. `verify` follows the original hash and reads the contracts at a safe
- * block. Only `send` can open the signer or use a method that is not a read.
+ * block, or at the current one when the terms allow inclusion. Only `send` can
+ * open the signer or use a method that is not a read.
  *
  * Any send without a clear reply and a saved receipt is a final hold. There is
  * no retry, replacement, fee bump, funding or recovery. */
@@ -261,11 +262,7 @@ async function send(
 }
 
 /** The stock receipt shape, with both contracts at the top level. */
-async function saveResult(launch: LaunchContracts, dance: StepProof) {
-  // Dance could not be prepared until Learning was proven at a safe block.
-  const learning = await stored<StepProof>(launch, "settled-learning") ??
-    await stored<StepProof>(launch, "verified-learning");
-  insist(learning, "launch_contract_learning_not_verified");
+async function saveResult(launch: LaunchContracts, learning: StepProof, dance: StepProof) {
   const { source, deploymentBlock } = dance.contract, name = "launch-contracts-result";
   insist(source && deploymentBlock, "launch_contract_result");
   const outcome = (proof: StepProof) => ({
@@ -296,8 +293,17 @@ async function verify(launch: LaunchContracts, step: LaunchStep, rpc: PilotRpc, 
   const anchor = launch.terms.confirmation === "included" ? { included: result.safe } : { safe: result.safe };
   const proven = { ...status, state: result.state, ...result.proof, ...anchor };
   if (held) return proven;
+  if (step === "learning") {
+    await keepProof(launch, step, result.proof);
+    return proven;
+  }
+  // An included Learning may have moved since its first proof. The result names its present block.
+  const { result: learning } = await prove(launch, "learning", rpc, clock);
+  insist(learning.state === "verified", "launch_contract_learning_not_verified");
+  await repeatLearning(launch, learning.proof, "launch_contract_learning_not_verified");
+  // Dance stores its block. In another block it is another contract, so this proof is always exact.
   await keepProof(launch, step, result.proof);
-  return step === "dance" ? { ...proven, ...await saveResult(launch, result.proof) } : proven;
+  return { ...proven, ...await saveResult(launch, learning.proof, result.proof) };
 }
 
 const isDigest = (value: string | undefined): value is Hex => /^0x[0-9a-f]{64}$/.test(value ?? "");

@@ -43,6 +43,15 @@ const permissionOf = (ports: FirstSongDriverPorts, job: PublicationJob, aheadSec
     (ports.ownerVerification?.now() ?? Math.floor((ports.clock?.now() ?? Date.now()) / 1000)) + aheadSeconds,
   );
 
+/** Whether an owner's song was accepted under an earlier configuration of this
+ * same community. Every step refuses such a song for good, whatever its window. */
+function earlierRevision(ports: FirstSongDriverPorts, job: PublicationJob) {
+  const authority = object(JSON.parse(job.authority_json)), present = ports.managed.configuration;
+  return authority.creator === null && authority.communityId === present.communityId &&
+    typeof authority.configurationRevision === "number" &&
+    authority.configurationRevision < present.configurationRevision;
+}
+
 /** Asked before a song is resumed or leased. Returns the phase it stays in or
  * ends in, or null when its ordinary run goes on. Asks no service. */
 export async function permissionGate(
@@ -55,7 +64,9 @@ export async function permissionGate(
     : job.phase;
   if (typeof step !== "string" || !gatedSteps.has(step)) return null;
   const waiting = permissionWaits.has(job.error_code ?? "");
-  const permission = permissionOf(ports, job);
+  const judged = permissionOf(ports, job);
+  const outdated = judged === "changed" && earlierRevision(ports, job);
+  const permission = outdated ? "revised" : judged;
   const goOn = async () => {
     if (waiting)
       await ports.db
@@ -85,6 +96,8 @@ export async function permissionGate(
   const unsettled = operations.some((row) =>
     (permission === "revised" || row.step.startsWith("pin_")) &&
     row.status !== "planned" && row.status !== "confirmed");
+  // Its owner's window says nothing about a request that is still open.
+  if (outdated && unsettled) return goOn();
   if (permission !== "ended" && !unsettled) {
     const code = permission === "revised" ? CONFIGURATION_OUTDATED : PERMISSION_RENEWED;
     // Ending a song is final, so the renewal must be the owner's own.

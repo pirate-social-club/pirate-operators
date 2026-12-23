@@ -67,20 +67,20 @@ These steps can use the current block, but only for the first installation on a 
 
 A restart during this time keeps using the current block. Once the registration and the first activation are safe, restarts use the safe block again. Renewals, upgrades and later generations always use it.
 
-The Learning contract has [its own option](launch-contracts.md#terms-one-file-for-each-step).
+The Learning and Dance contracts have [their own option](launch-contracts.md#terms-one-file-for-each-step).
 
 ### Where setup still waits for a safe block
 
-Run `prompt` before the first two of these steps. `setup` does not predict them.
+`plan` and `arm-service` for [the registrar](enrollment-origin-cli.md) use the newest block and do not wait. Run `prompt` before the first two of these steps. `setup` does not predict them.
 
-1. `plan` and `arm-service` for [the registrar](enrollment-origin-cli.md) need a fresh safe block.
+1. Creating or changing [the registration service](enrollment-bootstrap.md) needs a fresh safe block. This is done once, before a setup.
 2. Approval 3 needs a fresh safe block if the registration became safe before the owner reached it.
 3. The first transfer of network fees waits until the registration is safe. This applies only when the service funds the installation.
-4. The registrar journal reaches `closed` only after the registration is safe and its budget is settled. Keep the Wizard running until then, because [it does the settling read](enrollment-origin-cli.md). For a funded installation, keep the page open too.
+4. The registrar journal reaches `closed` only after the registration is safe and its budget is settled. This holds up the next registration, not the site: the permanent service [does the settling read](enrollment-origin-cli.md) as the Wizard does. For a funded installation, keep the Wizard and its page open until then.
 5. The setup preflight bundle needs a fresh safe block unless it sets `rpc.confirmation` to `included`.
 6. Cloud preflight and inspection need the original registration at a fresh safe block unless the config sets [`confirmation` to `included`](managed-install.md#continue-after-inclusion). `deploy` runs both. `recover`, `init`, `seal`, `attach` and `health` run the inspection again. After the first successful `health`, inspection always needs safe.
-7. [Dance contract verification](launch-contracts.md) needs a fresh safe block that covers both Learning and Dance. There is no `included` option for Dance.
-8. The public site shows only safe state.
+7. [Contract verification](launch-contracts.md) waits for a safe block only if the terms leave out `confirmation`.
+8. The public site and sign-in open once the registration is included, and the activities once approval 4 is. Prizes, payouts, paying for a livestream and background jobs, which includes publishing a posted song, wait for the safe block. Background jobs are tried again by themselves. The livestream pages say “Waiting for the network to confirm this new community. Paying opens in a few minutes.” and nobody can pay before then.
 
 ### Which page setup resumes on
 
