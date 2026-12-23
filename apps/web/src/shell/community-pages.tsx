@@ -188,7 +188,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     <>
       <Show when={props.hostLive}>
         {(resume) => (
-          <div class="px-5 py-4 md:px-0">
+          <div class="py-4">
             <YourLivestream secondary onResume={() => resume()()} />
           </div>
         )}

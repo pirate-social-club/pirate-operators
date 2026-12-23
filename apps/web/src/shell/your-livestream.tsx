@@ -1,3 +1,5 @@
+import { Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { Button } from "../design-system.ts";
 
 /** Only the host sees this. References: Paper "Feed" and "CommunityPage". */
@@ -19,11 +21,21 @@ export function YourLivestream(props: {
   );
 }
 
-/** Over the full-screen feed: below the phone header, at the top on a computer. */
-export function YourLivestreamOverFeed(props: { readonly onResume: () => void }) {
+/** The full-screen feed with the bar: over the picture on a phone, below the
+ * header, and above a shorter picture on a computer. */
+export function FeedWithLivestream(props: {
+  /** Set while the host's own broadcast is on. */
+  readonly onResume?: () => void;
+  readonly children: JSX.Element;
+}) {
   return (
-    <div class="absolute inset-x-4 top-[calc(env(safe-area-inset-top,0px)+4.5rem)] z-30 md:inset-x-6 md:top-4">
-      <YourLivestream onResume={() => props.onResume()} />
+    <div class={props.onResume ? "relative md:[&_main]:h-[calc(100vh-5.5rem)]" : "relative"}>
+      <Show when={props.onResume}>
+        <div class="absolute inset-x-4 top-[calc(env(safe-area-inset-top,0px)+4.5rem)] z-30 md:static md:px-6 md:pb-2 md:pt-4">
+          <YourLivestream onResume={() => props.onResume?.()} />
+        </div>
+      </Show>
+      {props.children}
     </div>
   );
 }

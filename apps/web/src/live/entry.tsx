@@ -1,5 +1,5 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
-import { YourLivestreamOverFeed } from "../shell/your-livestream.tsx";
+import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
@@ -2286,8 +2286,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       fallback={<HomeWaiting />}
     >
       {(communityId) => (
-        <div class="relative">
-        <Show when={ownLive()}><YourLivestreamOverFeed onResume={resumeOwnLive} /></Show>
+        <FeedWithLivestream onResume={ownLive() ? resumeOwnLive : undefined}>
         <DeferredFeatureBoundary
           feature="Videos"
           asMain
@@ -2312,7 +2311,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             refreshKey={videoFeedVersion()}
           />
         </DeferredFeatureBoundary>
-        </div>
+        </FeedWithLivestream>
       )}
     </Show>
   );
