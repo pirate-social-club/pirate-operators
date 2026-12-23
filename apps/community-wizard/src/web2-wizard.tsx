@@ -915,7 +915,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   let ensChecks: Checking | undefined;
   /** One read of the name's record. It publishes nothing. */
   async function lookAtEns(): Promise<boolean | "quiet"> {
-    if (ensPublish()) return false;
+    if (ensPublish()?.state === "publishing") return false;
     const look = ensMirrorAct("ens-check", {});
     ensLook = look;
     const result = await look;
