@@ -42,6 +42,7 @@ export {
   classifyEnsPublishOutage,
   createOriginMirrorAdmissionVerifier,
   mergePreservedMirrors,
+  mirrorsForNewPage,
   parseCheckedListenerReceipt,
   validateEnsMirrorConfig,
   type CheckedListenerReceipt,

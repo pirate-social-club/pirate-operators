@@ -14,6 +14,12 @@ export const WEB2_UPGRADE_PREPARE_NEXT: Readonly<Record<string, string>> = {
     "Your mirrors list leaves out the page that is published under the ENS name. Add its CID, or remove mirrors to keep the installed list.",
   web2_prepare_mirrors_page_unknown:
     "The server's record of the page under the ENS name cannot be read, so your mirrors list cannot be checked. Remove mirrors to keep the installed list.",
+  web2_prepare_ens_admission_invalid:
+    "The new page for the ENS name does not belong to this site and release, or its file changed. Make it again and repeat.",
+  web2_prepare_ens_name_changed:
+    "This site already has an ENS name. An upgrade cannot change it.",
+  web2_prepare_ens_key_changed:
+    "The new page uses another key than the one this site already publishes with. The ENS name would stay on the old page.",
   web2_prepare_listener_removed:
     "This site has an ENS name, but the new release has no page for it. Use a release with the ENS page.",
 };

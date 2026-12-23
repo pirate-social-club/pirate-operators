@@ -54,7 +54,7 @@ import {
   normalizeWeb2BuildInputs,
   type Web2BuildInputs,
 } from "./web2-build-inputs.ts";
-import { ensMirrorPagesInUse } from "./web2-ens-mirror.ts";
+import { ensMirrorInUse, readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { defaultOwnerWindowMs } from "./web2-host-provision.ts";
 import {
   selectWeb2PrivateDance,
@@ -190,6 +190,10 @@ export interface Web2UpgradePrepareConfiguration {
     /** Adds the Wizard's Telegram step to an installation without it. Its
      * folder is always `<state>/data/telegram`. */
     telegram?: Web2TelegramOptIn;
+    /** The signed admission of the page in this release, and the SHA-256 of its
+     * bytes. `mirrors` must then list that page. Omit it to keep the page and
+     * the admission that are installed. */
+    ensMirrorAdmission?: { file: string; sha256: string };
     issuedAt: number;
     expiresAt?: number;
     serviceSpeech?: Web2ServiceSpeechKeyReference;
@@ -217,6 +221,8 @@ export interface Web2UpgradeReviewDiff {
   livePolicyDigest?: string;
   /** Present only when this upgrade adds Telegram. */
   addedTelegram?: Web2RuntimeBindingPolicy["telegram"];
+  /** Present only when this upgrade brings a new page for the ENS name. */
+  ensMirror?: { ens?: string; rootCid: string; expectedIpns?: string; admissionSha256: string };
   schema: "pirate.linux-web2-upgrade-review-diff/1";
   planDigest: string;
   installationId: string;
@@ -2239,6 +2245,12 @@ export async function prepareWeb2UpgradeCandidate(
   if (Object.hasOwn(cfg.candidate, "dockerSha256")) {
     assertHex64(cfg.candidate.dockerSha256, "web2_prepare_docker_sha256_invalid");
   }
+  const { ensMirrorAdmission } = cfg.candidate;
+  if (ensMirrorAdmission !== undefined) {
+    exact(object(ensMirrorAdmission), ["file", "sha256"]);
+    assertNormalizedAbsolutePath(ensMirrorAdmission.file, "web2_prepare_ens_admission_invalid");
+    assertHex64(ensMirrorAdmission.sha256, "web2_prepare_ens_admission_invalid");
+  }
   const derived = deriveWeb2SuccessorInputs({
     sourceHead: approval.sourceHead,
     sourceTree: approval.sourceTree,
@@ -2256,6 +2268,7 @@ export async function prepareWeb2UpgradeCandidate(
     dockerSha256: cfg.candidate.dockerSha256,
     live: cfg.candidate.live,
     telegram: cfg.candidate.telegram,
+    ensMirrorAdmissionSha256: ensMirrorAdmission?.sha256,
     ...(cfg.candidate.mirrors !== undefined
       ? { mirrors: cfg.candidate.mirrors }
       : {}),
@@ -2270,10 +2283,10 @@ export async function prepareWeb2UpgradeCandidate(
   });
 
   // An own list replaces the installed one, so it can lose a page in use.
-  if (cfg.candidate.mirrors !== undefined && Object.hasOwn(backendConfig, "ensMirrorAdmissionFile")) {
-    let pages: string[];
+  let ensInUse: Awaited<ReturnType<typeof ensMirrorInUse>> | undefined;
+  if ((cfg.candidate.mirrors !== undefined || ensMirrorAdmission) && Object.hasOwn(backendConfig, "ensMirrorAdmissionFile")) {
     try {
-      pages = await ensMirrorPagesInUse({
+      ensInUse = await ensMirrorInUse({
         admissionFile: String(backendConfig.ensMirrorAdmissionFile),
         expectedSha256: priorPolicy.ensMirrorAdmissionSha256,
         wizardDirectory: String(backendConfig.wizardDirectory),
@@ -2285,7 +2298,38 @@ export async function prepareWeb2UpgradeCandidate(
       throw new CommunityError("web2_prepare_mirrors_page_unknown", 409);
     }
     const listed = extractConfiguredMirrors(derived.successorPolicyBody.graph);
-    insist(pages.every((page) => listed.includes(page)), "web2_prepare_mirrors_page_missing", 409);
+    insist(ensInUse.pages.every((page) => listed.includes(page)), "web2_prepare_mirrors_page_missing", 409);
+  }
+  // The new page of the ENS name. The switch only writes its path, so refuse
+  // here, before anyone signs, whatever the server could not use later.
+  let ensMirror: Web2UpgradeReviewDiff["ensMirror"];
+  if (ensMirrorAdmission) {
+    insist(cfg.approval.expectedTrustPublicKeySha256 === approvalTrustPublicKeySha256,
+      "web2_prepare_ens_approval_pin_required", 409);
+    let next: Awaited<ReturnType<typeof readSignedWeb2EnsMirrorAdmission>>;
+    try {
+      next = await readSignedWeb2EnsMirrorAdmission({ admissionFile: ensMirrorAdmission.file, optional: false,
+        expectedSha256: ensMirrorAdmission.sha256, trust, installationId: priorPolicy.installationId, canonicalOrigin: priorPolicy.origin });
+      await readAdmittedCar(next!);
+    } catch {
+      throw new CommunityError("web2_prepare_ens_admission_invalid", 409);
+    }
+    const { receipt, ensConfig } = next!;
+    insist(receipt.sourceCommit === approval.sourceHead &&
+      receipt.expectedCommunityId.toLowerCase() === originalPlan.draft.enrollment.communityId.toLowerCase(),
+      "web2_prepare_ens_admission_invalid", 409);
+    insist(extractConfiguredMirrors(derived.successorPolicyBody.graph).includes(receipt.rootCid),
+      "web2_prepare_mirrors_page_missing", 409);
+    if (ensInUse) {
+      // The owner's name points to one key. Another name or key would leave it
+      // on the old page for good.
+      const before = ensInUse.installed.ensConfig, ipns = before.expectedIpns ?? ensInUse.publishedIpns;
+      insist(ensConfig.ens === before.ens && ensConfig.keyLabel === before.keyLabel, "web2_prepare_ens_name_changed", 409);
+      insist(ipns === undefined || (ensConfig.expectedIpns === ipns &&
+        (ensInUse.publishedIpns === undefined || ensInUse.publishedIpns === ipns)), "web2_prepare_ens_key_changed", 409);
+    }
+    ensMirror = { ...(ensConfig.ens ? { ens: ensConfig.ens } : {}), rootCid: receipt.rootCid,
+      ...(ensConfig.expectedIpns ? { expectedIpns: ensConfig.expectedIpns } : {}), admissionSha256: ensMirrorAdmission.sha256 };
   }
 
   insist(
@@ -2456,6 +2500,7 @@ export async function prepareWeb2UpgradeCandidate(
     ...telegramSelection,
     ...(cfg.candidate.live !== undefined ? { live: cfg.candidate.live } : {}),
     ...(cfg.candidate.telegram !== undefined ? { telegram: cfg.candidate.telegram } : {}),
+    ...(ensMirrorAdmission ? { ensMirrorAdmission } : {}),
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
     ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
     issuedAt: candidateIssuedAt,
@@ -2731,6 +2776,7 @@ export async function prepareWeb2UpgradeCandidate(
     policy: wizardObj.policy,
     serviceConfigurationFile,
     ...(normalizedServiceSpeech ? { serviceSpeech: normalizedServiceSpeech } : {}),
+    ...(ensMirrorAdmission ? { ensMirrorAdmissionFile: ensMirrorAdmission.file } : {}),
     ...telegramSelection,
     ...(validatedReadback ? { readback: validatedReadback } : {}),
   };
@@ -2791,6 +2837,7 @@ export async function prepareWeb2UpgradeCandidate(
     ...(maintenanceTransition ? { maintenanceTransition } : {}),
     ...(dockerBinaryTransition ? { dockerBinaryTransition } : {}),
     ...(cfg.candidate.telegram !== undefined ? { addedTelegram: derived.successorPolicyBody.telegram } : {}),
+    ...(ensMirror ? { ensMirror } : {}),
     generation: {
       originalPlan: originalPlan.generation,
       prior: priorPolicy.generation,

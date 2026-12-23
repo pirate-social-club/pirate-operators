@@ -67,6 +67,7 @@ export interface Web2UpgradeOperationConfiguration {
   policy?: unknown;
   serviceConfigurationFile?: string;
   serviceSpeech?: Web2ServiceSpeechKeyReference;
+  ensMirrorAdmissionFile?: string;
   allowHeadlessWithoutServiceBoot?: boolean;
   backupManifestPath?: string;
   expectedBackupManifestSha256?: string;
@@ -163,6 +164,7 @@ export async function runWeb2UpgradeOperation(
       ? ["serviceConfigurationFile"]
       : []),
     ...(Object.hasOwn(row, "serviceSpeech") ? ["serviceSpeech"] : []),
+    ...(Object.hasOwn(row, "ensMirrorAdmissionFile") ? ["ensMirrorAdmissionFile"] : []),
     ...(Object.hasOwn(row, "allowHeadlessWithoutServiceBoot")
       ? ["allowHeadlessWithoutServiceBoot"]
       : []),
@@ -182,6 +184,10 @@ export async function runWeb2UpgradeOperation(
       (cfg.serviceConfigurationFile === undefined ||
         (typeof cfg.serviceConfigurationFile === "string" &&
           cfg.serviceConfigurationFile.startsWith("/"))) &&
+      (cfg.ensMirrorAdmissionFile === undefined ||
+        (typeof cfg.ensMirrorAdmissionFile === "string" &&
+          cfg.ensMirrorAdmissionFile.startsWith("/") &&
+          cfg.serviceConfigurationFile !== undefined)) &&
       (cfg.allowHeadlessWithoutServiceBoot === undefined ||
         typeof cfg.allowHeadlessWithoutServiceBoot === "boolean"),
     "web2_upgrade_cli_configuration_invalid",
@@ -355,6 +361,7 @@ export async function runWeb2UpgradeOperation(
           ? { serviceConfigurationFile: cfg.serviceConfigurationFile }
           : {}),
         ...(cfg.serviceSpeech ? { serviceSpeech: cfg.serviceSpeech } : {}),
+        ...(cfg.ensMirrorAdmissionFile ? { ensMirrorAdmissionFile: cfg.ensMirrorAdmissionFile } : {}),
         ...(cfg.allowHeadlessWithoutServiceBoot !== undefined
           ? {
               allowHeadlessWithoutServiceBoot:
@@ -495,6 +502,7 @@ export async function runWeb2UpgradeOperation(
             }
           : {}),
         ...(cfg.serviceSpeech ? { serviceSpeech: cfg.serviceSpeech } : {}),
+        ...(cfg.ensMirrorAdmissionFile ? { ensMirrorAdmissionFile: cfg.ensMirrorAdmissionFile } : {}),
         ...(cfg.allowHeadlessWithoutServiceBoot !== undefined
           ? {
               allowHeadlessWithoutServiceBoot:

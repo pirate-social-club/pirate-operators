@@ -162,18 +162,19 @@ export async function readSignedWeb2EnsMirrorAdmission(input: {
   });
 }
 
-/** The pages that a site with an ENS name still needs in its list: the installed
- * one and the published one. They differ after an upgrade until the owner
- * publishes the new page. Without them the server cannot renew the record, and
- * the page refuses the site. Reads only. */
-export async function ensMirrorPagesInUse(input: {
+/** What a site with an ENS name uses now. `pages` are those that its list still
+ * needs, the installed one and the published one. They differ after an upgrade
+ * until the owner publishes the new page, and the server renews only a listed
+ * page. `publishedIpns` is the key in the server's own unsigned record. Reads
+ * only. */
+export async function ensMirrorInUse(input: {
   admissionFile: string;
   expectedSha256?: string;
   wizardDirectory: string;
   trust: TrustAnchor;
   installationId: string;
   canonicalOrigin: string;
-}): Promise<string[]> {
+}): Promise<{ installed: Web2EnsMirrorAdmission; pages: string[]; publishedIpns?: string }> {
   const admission = await readSignedWeb2EnsMirrorAdmission({ ...input, optional: false });
   const pages = new Set([admission!.receipt.rootCid]);
   let bytes: Buffer | undefined;
@@ -186,11 +187,13 @@ export async function ensMirrorPagesInUse(input: {
     // Nothing was published yet. Any other fault leaves the page unknown.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  let publishedIpns: string | undefined;
   if (bytes) {
-    const { published } = validateJournal(JSON.parse(bytes.toString("utf8")));
+    const { published, createdIpns } = validateJournal(JSON.parse(bytes.toString("utf8")));
     if (published) pages.add(published.rootCid);
+    publishedIpns = published?.ipns ?? createdIpns ?? undefined;
   }
-  return [...pages];
+  return { installed: admission!, pages: [...pages], ...(publishedIpns ? { publishedIpns } : {}) };
 }
 
 /** Reviewed release-binding consumer for COMMUNITY_MIRRORS_JSON. Preserves all
