@@ -15,7 +15,6 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
-import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
 import { applyWeb2PrivatePracticeToGraph, buildWeb2PrivatePracticeFromPolicy } from "../deploy/linux/web2-private-practice-release.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
@@ -59,8 +58,7 @@ test("generation 1 can be upgraded after an upgrade that went back", async (t) =
     const { graph } = (await readPrivateJSON<Web2LaunchConfiguration>(join(f.dirs.plan, "web2-launch.json"))).release.body;
     const practice = buildWeb2PrivatePracticeFromPolicy(
       JSON.parse(graph.directoryRuntimeBinding), graph.durableScope, priorPolicy.body.privatePracticeTemplate!);
-    const rendered = renderFullNativeConfig(applyWeb2PrivatePracticeToGraph(graph, practice).graph, "initialize",
-      undefined, undefined, graph.socket, true, true, true, true);
+    const rendered = applyWeb2PrivatePracticeToGraph(graph, practice).renderedConfig;
     const programs = rendered.split('(name="SPEECH_DAILY_UNITS",text=');
     assert(programs.length <= 2);
     if (programs[1]) assert.equal(programs[0]!.match(/.*\(name="([^"]+)",worker=/s)?.[1], "operator");
