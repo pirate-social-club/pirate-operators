@@ -24,6 +24,7 @@ import {
   type SongDetailActivity,
   type SongEarnActivity,
 } from "./song-detail-screen.tsx";
+import { LiveNotifications } from "../live/notifications.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
   IconPerson,
@@ -457,7 +458,17 @@ export function CommunityPages(props: CommunityPagesProps) {
         </Show>
       </Show>
       <Show when={props.view === "notifications"}>
-        <NotificationsPage />
+        <NotificationsPage>
+          <Show when={props.session?.authorId} keyed>
+            {(authorId) => (
+              <LiveNotifications
+                communityId={props.communityId}
+                authorId={authorId}
+                openDance={props.integrations?.danceNavigation?.open}
+              />
+            )}
+          </Show>
+        </NotificationsPage>
       </Show>
       <Show when={props.view === "song"}>
         <SongDetailScreen

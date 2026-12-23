@@ -1,6 +1,6 @@
 import { hashJson, insist, token } from "../community/common.ts";
 import { rewardProfileAncestors } from "./rehearsal.ts";
-import { isRewardCreditExpired } from "./validation.ts";
+import { isRewardCreditExpired, REWARD_CLAIM_EXPIRY_MS } from "./validation.ts";
 import type {
   RewardsProfile,
   RewardPayment,
@@ -218,6 +218,24 @@ export class RewardStore {
       cursor,
       limit,
     ).all<CreditRow>();
+    return rows.results;
+  }
+  /** Prizes this member can still claim, newest first. */
+  async claimable(account: string, wallet: string, now: number, limit: number) {
+    const rows = await this.statement(
+      `SELECT c.credit_id,c.amount_atomic,COALESCE(o.settled_at,o.cutoff_at) AS ready_at
+      FROM reward_credits c
+      JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+      WHERE c.program_id=? AND c.account_id=? AND c.wallet=? AND c.claim_state='unclaimed' AND c.amount_atomic<>'0'
+        AND (o.${this.claimStartColumn} IS NULL OR o.${this.claimStartColumn}+?>?)
+      ORDER BY ready_at DESC,c.credit_id LIMIT ?`,
+      this.program,
+      account,
+      wallet,
+      REWARD_CLAIM_EXPIRY_MS,
+      now,
+      limit,
+    ).all<{ credit_id: string; amount_atomic: string; ready_at: number }>();
     return rows.results;
   }
   creditView(row: CreditRow, now: number = Date.now()): RewardCredit {

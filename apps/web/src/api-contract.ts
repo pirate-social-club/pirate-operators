@@ -13,6 +13,18 @@ export interface CommunityClientConfig {
   readonly signature?: never;
   readonly fixture?: true;
 }
+/** One thing a member can open. `at` is when it happened, in Unix milliseconds. */
+export type CommunityNotification = Readonly<{ id: string; at: number }> &
+  (
+    | Readonly<{ kind: "claim_ready"; amountAtomic: string; tokenDecimals: number }>
+    | Readonly<{ kind: "dance_reviewed"; verdict: "pass" | "not_passed" }>
+  );
+/** GET /api/notifications: the signed-in member's own list, newest first. */
+export interface CommunityNotifications {
+  readonly schema: "pirate.community-notifications/1";
+  readonly communityId: string;
+  readonly items: readonly CommunityNotification[];
+}
 export interface CreatorConnectionView {
   connectionId: string;
   state: string | null;
