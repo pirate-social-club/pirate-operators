@@ -38,6 +38,15 @@ export function songFailureMessage(view: SongSubmissionView): string | null {
 export const SONG_ON_HOLD_HEADING = "This song is on hold";
 /** Nothing at the server restarts a held song, so no word about later. */
 export const SONG_ON_HOLD_TEXT = "It hasn’t been posted.";
+/** What to say of a held song. The community's own limits are refused before anything is sent. */
+export function songHoldText(code: string | null | undefined): string {
+  return code === "funding_cap_exhausted"
+    ? "This community has reached its posting limit. The song hasn’t been posted."
+    : SONG_ON_HOLD_TEXT;
+}
+export function songViewHoldText(view: SongSubmissionView): string {
+  return songHoldText(view.status === "processing_failed" ? view.reasonCode : null);
+}
 
 /** The server holds this song, for a reason that does not let it be posted again. */
 export function songOnHold(view: SongSubmissionView): boolean {

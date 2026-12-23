@@ -25,7 +25,7 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the public MegaETH testnet faucet at `https://testnet.megaeth.com` (at the time of writing) |
 | Karaoke test token, not for songs only | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
-| First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
+| First song | `community_owner` | Three MP3 files of up to 25 MB each: the full song, the instrumental and the vocals. For Study and Telegram also the lyrics, with at least four different lines | After setup | Music you have the right to publish. One ordinary MP3 is not enough |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
 | Swarm writer and gateway, for Live only | `service_operator` | Two HTTPS addresses, and a running writer that accepts your site | Before step 5 | Nobody is named to run one. Without it, leave Live out |
 | Very app ID and a test site, for Rewards only | `service_operator` | The public app ID, and a second site on which both wallets were tried | Before step 5 | Nobody is named for either. Without both, leave Rewards out |
@@ -405,7 +405,7 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 
 1. The owner enters the name on [the names page](#choose-the-names).
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
-3. When the site is live, the owner opens the name on the Status page and chooses Publish.
+3. When the permanent site runs, the administrator [opens the setup page again](#open-the-setup-page-again). The owner opens the name on the Status page and chooses Publish.
 4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, the Check button is back.
 
 Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee. New songs and pictures appear by themselves, because the page reads the site each time it opens. If renewal keeps failing, the name’s row on Status says “Needs attention”, and its page says what the owner can do. That is after three failures in a row, or after two days without a renewal. A published page works for seven days without one.
@@ -422,7 +422,7 @@ Setup stops in these cases before the policy is signed. To go on without the nam
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 
-The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
+The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again under Storage on Status, after `sudo community-open`. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
 
 Never use one Filebase bucket for a test server and a live name. The key of a bucket can publish every name in it. A test server needs its own bucket and its own key, as [listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes.
 
@@ -592,7 +592,7 @@ Create exactly three account-owned API tokens for one account. Cloudflare calls 
 
 The account needs three things first. It needs an R2 subscription, [as Cloudflare says](https://developers.cloudflare.com/r2/get-started/), and a `workers.dev` name, which you can see and change under “Workers & Pages”. It also needs the Workers Paid plan: the three Workers are set to 30 seconds of processor time per request, the [Free plan allows 10 milliseconds](https://developers.cloudflare.com/workers/platform/limits/#cpu-time), and only the paid plan lets you raise it. An installation on the Free plan has not been tried.
 
-Count the Workers in the account before you start. The registration command in this step refuses an account with 99 or more. One installation adds three, one here and two in step 9.
+One installation adds three Workers to the account, one here and two in step 9.
 
 The creation and automation tokens need an expiry date, or they are refused. Let both last 60 days, and the machine identity below as well, so that a pause in setup does not end them. Record the 32-character ID of each, which is not the token. The two IDs must differ and become `bootstrapTokenId` and `cloudTokenId`. No setup command changes DNS. If your domain is at Cloudflare, add its records by hand. If a command is refused for a missing permission, stop and tell the reviewer. Do not widen a token, and do not try a second `deploy`.
 
@@ -933,26 +933,26 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Publishing terms
 
-Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The numbers are examples.
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Signed terms cannot be changed later, so a small number stops the site one day. The small balance of the publisher wallet protects network fees only. Storage is billed by the pinning provider: every signed-in account can post up to 20 videos of 32 MiB a day, they are stored before the wallet is looked at, and `pinAdds` and `pinBytes` are the only totals. Decide on `pinBytes` with that in mind. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
 
 ```json
 {
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
-    "songs": 10, "pinAdds": 100, "pinBytes": "1073741824",
-    "recognitionRequests": 50, "postFeeWei": "10000000000000000"
+    "songs": 100000, "pinAdds": 1000000, "pinBytes": "109951162777600",
+    "recognitionRequests": 1000000, "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,
   "requestCap": 25,
-  "quotas": { "service": 1000, "community": 1000 }
+  "quotas": { "service": 1000000, "community": 1000000 }
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops, so ten songs in ten years is only an example |
-| `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. The example is 0.01 test ETH for all ten songs together |
+| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops |
+| `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. A post reserves at most 0.00003 ETH and gets back what it did not cost |
 | `requestCap` | Moderation requests, from `1` to `100` |
 | `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
 
@@ -1119,7 +1119,7 @@ The owner does this in the browser, except where another role is named.
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
 7. When the check succeeds, the page returns to Addresses and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
-   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload.
+   Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload. To replace a key once the site runs, [open the setup page again](#open-the-setup-page-again) and choose Replace on Status.
 
 8. Before Connect wallet, the administrator repeats the server checks for lifetimes, signing, enrollment, the chain and DNS. Leave the owner’s session in the paired browser. Never copy or send a session cookie.
 
@@ -1701,6 +1701,29 @@ The recorded site answered 48 seconds after the start. If it does not answer wit
 
 A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`. `firstSong` is `not_ready` until a song is published. Save the [evidence of the run](BARE-SERVER-REFERENCE.md#keep-evidence-of-the-run) the same day.
 
+### Open the setup page again
+
+The owner needs the Wizard again to connect a Telegram bot, publish the `.eth` name or replace a storage or speech key. The permanent service shows its code nowhere, and a restart or an upgrade ends every earlier session. The administrator opens the page at any time, as often as needed:
+
+```sh
+sudo community-open
+```
+
+The site keeps running. The command prints the `ssh` line and `readThisFile`. Only root can read that file, so open it with `sudo cat`. It holds the same `ssh` line and a link. Send both to the owner privately. The owner runs the line on their own computer, leaves it running, and pastes the link into the address bar of a new tab. The Wizard opens on the Status page.
+
+The link works once and for 24 hours, or until the site restarts. A new link ends an earlier unused one. A browser that is connected stays connected until the link is used, because only one browser can be connected at a time. Add `--site NAME` if the server has more than one community.
+
+| Error | What to do |
+| --- | --- |
+| `site_not_running` | Start the site, or wait until it has started, and repeat |
+| `port_not_held_by_site` | No link was made, because another program listens on the port of the setup page. During setup, use the link that setup gave. Otherwise find it with `sudo ss -ltnp`, stop it, start the site and repeat |
+| `version_cannot_open_the_page` | The running version is older than this command. Upgrade first |
+| `site_refused` | Repeat once. If it stays, read `sudo journalctl --no-pager -n 100 -u "$WEB_UNIT"` |
+
+### Connect a Telegram bot
+
+Only for a site that was set up with `telegram`. When the site is live, the administrator [opens the setup page](#open-the-setup-page-again) for the owner. On Status, the owner chooses the Telegram row, pastes the token of the bot and saves it. The same row replaces or disconnects the bot later.
+
 ### Clean up after the site is open
 
 Two things remain. Neither holds up the site.
@@ -1723,11 +1746,12 @@ It must report `closed`. Until then no other community can be registered with th
 
 1. Open the public address in a new tab and check the certificate and the name.
 2. The owner signs in there with the controller wallet. This sign-in is separate from the Wizard. It works as soon as the site is open. A song can be posted at once. Until the registration and approval 4 are safe, 2 to 10 minutes in samples, it says “Waiting for the network to confirm this new community.” Then it goes on by itself, within about a minute. Never post it a second time. The one exception is a song posted before approval 4: it can end with “The community’s settings changed. Nothing was published.” Then choose “Start again” on that song.
-3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Keep the post’s address.
+3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Add the lyrics too if the site has Study or Telegram, one sung line per line. A song with fewer than four different lines does not appear in the bot, which then says “No songs are ready yet.” Keep the post’s address.
 4. Open that address in a second browser. Play the song and move to another place in it. The home page alone proves nothing.
 5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check without a usable answer is repeated after 1, 2, 4, 8, 16 and 30 minutes and then hourly, for about a day. After one hour, tell the operator and do not post again.
 6. To test a restart, the administrator runs `sudo systemctl restart "$WEB_UNIT"` while nobody is live, and looks at the same post again. The site should answer in about a minute.
 7. Do the reboot check below once, on the first day.
+8. If the site has a Telegram bot, give members its link, `https://t.me/` and the bot’s name without `@`. The site does not show it. The bot shows each line as text. [Voice examples](self-hosting/telegram-reference-clips.md) are optional.
 
 If a song says “Waiting for funds to post.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
 
@@ -1804,7 +1828,9 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 
 | What you see | What to do |
 | --- | --- |
-| “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, open the current link again |
+| “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, open the current link again. Once the permanent site runs, the administrator runs [`sudo community-open`](#open-the-setup-page-again) |
+| “That code didn’t work” | Copy the code again from the last line of the file. Ten wrong tries lock the page for 30 minutes |
+| “Code expired” or “Too many tries” | During setup, wait for the next code as in “Open the Wizard”. Once the permanent site runs, the administrator runs [`sudo community-open`](#open-the-setup-page-again) |
 | “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
 | “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |
@@ -1822,7 +1848,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | The server rebooted, or setup says `controller_already_running` before the end | The permanent unit runs in place of the setup service. Follow the two cases before “Open the Wizard” |
 | The setup service ended unexpectedly, or a service does not start because something exists or is in use | Delete nothing. The permanent unit repairs an ordinary crash by itself. Read [After an unclean exit](BARE-SERVER-REFERENCE.md#after-an-unclean-exit) |
 | `recognition_provider_binding_changed` | Stop and keep the records. Do not change the binding or the profile |
-| `bootstrap_inventory_full`, or `bootstrap_inventory_incomplete` with 100 or more Workers in the account | The Cloudflare account has too many Workers for the registration command, which reads one page of the list. `plan` created nothing. Ask the owner of the account which Workers may be deleted, until fewer than 99 are left, or use another account with new tokens. Then run `plan` again. With fewer than 100 Workers, `bootstrap_inventory_incomplete` has another cause: give it to the reviewer |
+| `bootstrap_inventory_incomplete` | The list of Workers or databases was not complete, or changed while it was read. `plan` created nothing. Run it once more, and give a second refusal to the reviewer |
 | `web2_service_home_mismatch` | `HOME` differs from the signed value. Correct the unit, not the policy |
 | A setup command stops with a code that is not on this page | Nothing was approved by that. Give the code and the last step’s name to the reviewer |
 

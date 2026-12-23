@@ -7,3 +7,11 @@
     --success: oklch(44.8% 0.119 151.328);
   }
 }
+
+/* The backdrop that stands in for a broadcast's picture. */
+@layer base {
+  :root {
+    --live-poster-from: oklch(0.5187 0.0118 58);
+    --live-poster-to: oklch(0.3405 0.0302 41.1);
+  }
+}

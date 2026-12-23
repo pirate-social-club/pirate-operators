@@ -1,12 +1,13 @@
 import type { JSX } from "@solidjs/web";
 import { Match, Show, Switch } from "solid-js";
 import { Button, buttonVariants, IconCheckCircle, IconWarningCircle, IconX, Spinner, Type } from "../design-system.ts";
+import { StatusGlyph } from "../ui/error-state.tsx";
 
 export interface LiveEndingText {
   readonly title: string;
   readonly line: string;
   /** `wait` has a spinner for its mark, and nothing to press. */
-  readonly tone?: "done" | "wait";
+  readonly tone?: "done" | "wait" | "failed";
   /** The main button. Close when nothing is given. */
   readonly action?: string;
 }
@@ -69,11 +70,12 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
       </Show>
       <div
         class="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center"
-        role={props.tone ? "status" : "alert"}
+        role={props.tone && props.tone !== "failed" ? "status" : "alert"}
       >
         <Switch fallback={<IconWarningCircle aria-hidden="true" class="size-14 text-warning" />}>
           <Match when={props.tone === "done"}><IconCheckCircle aria-hidden="true" class="size-14 text-success" /></Match>
           <Match when={props.tone === "wait"}><Spinner decorative class="size-14 text-primary" /></Match>
+          <Match when={props.tone === "failed"}><StatusGlyph kind="failed" size="page" /></Match>
         </Switch>
         <div class="flex flex-col gap-2">
           <Type as="h2" class="text-xl font-semibold leading-7" variant="h2">{props.title}</Type>
