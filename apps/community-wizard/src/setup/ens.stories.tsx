@@ -71,3 +71,22 @@ export const PublishUpdate: Story = {
   name: "ens-publish-update",
   render: () => <EnsPage {...published} check="found" onPublish={act} />,
 };
+export const RenewalFails: Story = {
+  name: "ens-renewal-fails",
+  render: () => (
+    <EnsPage
+      {...published}
+      check="found"
+      onPublish={act}
+      renewal="This name wasn’t renewed for two days. After seven days it stops opening your page. Choose Publish update. If that fails, ask the administrator of this server."
+    />
+  ),
+};
+export const LiveEnsAttention: Story = {
+  name: "live-ens-attention",
+  render: () => (
+    <StatusPage domain={domain} kind="live">
+      <EnsRow attention content={content} name={name} onOpen={act} />
+    </StatusPage>
+  ),
+};

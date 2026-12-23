@@ -7,6 +7,7 @@ import type { PublicProfile } from "../../../../packages/community-profile/contr
 import { decodeProfile } from "../shell/profiles/client.ts";
 import type { ShellPostAuthors } from "../shell/interfaces.ts";
 import type { SongPlaybackGrant } from "../shell/playback-access.ts";
+import { songArtworkSrc } from "../shell/song-artwork.ts";
 
 export interface ListenerEntranceConfig {
   readonly schema: "pirate.listener-entrance-config/1";
@@ -20,6 +21,8 @@ export interface ListenerCommunitySummary {
   readonly description: string;
   readonly lang: string;
   readonly dir: "ltr" | "rtl";
+  readonly avatarUrl?: string;
+  readonly coverUrl?: string;
 }
 
 export interface ListenerSnapshot {
@@ -32,6 +35,8 @@ export interface ListenerSnapshot {
 
 const BYTES32 = /^0x[0-9a-f]{64}$/;
 export const LISTENER_READ_TIMEOUT_MS = 10_000;
+const COMMUNITY_AVATAR_PATH = "/api/public/community/avatar.jpg";
+const COMMUNITY_COVER_PATH = "/api/public/community/cover.jpg";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -184,7 +189,7 @@ export function canonicalPlaybackAccess(
 
 /**
  * Meta Content-Security-Policy for the IPFS listener mirror. Meta elements
- * cannot carry frame-ancestors; connect-src and media-src allow only
+ * cannot carry frame-ancestors; connect-src, media-src and img-src allow only
  * 'self' and the fixed canonical HTTPS origin.
  */
 export function listenerContentSecurityPolicy(canonicalOrigin: string): string {
@@ -193,7 +198,7 @@ export function listenerContentSecurityPolicy(canonicalOrigin: string): string {
     "default-src 'self'",
     "script-src 'self'",
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
+    `img-src 'self' data: ${origin}`,
     `media-src 'self' ${origin}`,
     "font-src 'self'",
     `connect-src 'self' ${origin}`,
@@ -203,9 +208,11 @@ export function listenerContentSecurityPolicy(canonicalOrigin: string): string {
   ].join("; ");
 }
 
-async function fetchPublicJson<T>(
+async function fetchPublic<T>(
   fetcher: typeof fetch,
   url: string,
+  accept: string,
+  read: (response: Response) => Promise<T>,
   signal?: AbortSignal,
   timeoutMs = LISTENER_READ_TIMEOUT_MS,
 ): Promise<T> {
@@ -220,16 +227,54 @@ async function fetchPublicJson<T>(
       credentials: "omit",
       redirect: "error",
       cache: "no-store",
-      headers: { accept: "application/json" },
+      headers: { accept },
       signal: controller.signal,
     });
     if (!response.ok) {
       throw new Error(`listener_read_failed:${response.status}`);
     }
-    return (await response.json()) as T;
+    return await read(response);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
+  }
+}
+
+const fetchPublicJson = <T>(
+  fetcher: typeof fetch,
+  url: string,
+  signal?: AbortSignal,
+) =>
+  fetchPublic(
+    fetcher,
+    url,
+    "application/json",
+    async (response) => (await response.json()) as T,
+    signal,
+  );
+
+/**
+ * The community picture as a data URL. The shared avatar's <img> cannot leave
+ * cookies out, so the page reads the picture itself. Undefined when it cannot.
+ */
+export async function fetchCommunityPicture(
+  url: string,
+  fetcher: typeof fetch = globalThis.fetch.bind(globalThis),
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    const bytes = await fetchPublic(
+      fetcher,
+      url,
+      "image/jpeg",
+      async (response) => new Uint8Array(await response.arrayBuffer()),
+      signal,
+    );
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return `data:image/jpeg;base64,${btoa(binary)}`;
+  } catch {
+    return undefined;
   }
 }
 
@@ -276,6 +321,12 @@ function parseSongView(
       return null;
     throw error;
   }
+  const artwork = songArtworkSrc({
+    manifest: { postId },
+    ...(typeof raw.artworkUrl === "string"
+      ? { artworkUrl: raw.artworkUrl }
+      : {}),
+  });
   return {
     manifest: {
       schema,
@@ -294,6 +345,7 @@ function parseSongView(
     audioUrl,
     postUrl: canonicalSongHref(canonicalOrigin, postId),
     transactionHash: raw.transactionHash,
+    ...(artwork ? { artworkUrl: canonicalOrigin + artwork } : {}),
     ...(typeof raw.lyricsText === "string"
       ? { lyricsText: raw.lyricsText }
       : {}),
@@ -337,7 +389,7 @@ async function fetchPublicAuthors(
         profiles.push(profile);
       }
     }
-    // A cross-site <img> can send cookies. Keep uploaded images on the profile page.
+    // Members' own pictures stay on their profile page.
     return {
       communityId,
       rows: profiles.map((profile) => ({
@@ -429,6 +481,12 @@ export async function fetchListenerCommunity(
       description: rawCommunity.description,
       lang: typeof rawCommunity.lang === "string" ? rawCommunity.lang : "en",
       dir: rawCommunity.dir === "rtl" ? "rtl" : "ltr",
+      ...(rawCommunity.avatarUrl === COMMUNITY_AVATAR_PATH
+        ? { avatarUrl: origin + COMMUNITY_AVATAR_PATH }
+        : {}),
+      ...(rawCommunity.coverUrl === COMMUNITY_COVER_PATH
+        ? { coverUrl: origin + COMMUNITY_COVER_PATH }
+        : {}),
     },
     skippedPostCount: rawFeed.posts.length - posts.length,
     feed: {

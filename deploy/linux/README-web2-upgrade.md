@@ -121,6 +121,10 @@ resume the same signed upgrade with its original operation digest.
 After startup verify the recurring alarm and the next maintenance run.
 Later upgrades that keep the interval follow the ordinary restore rules.
 
+### The page of an `.eth` name
+
+An upgrade keeps publishing and renewing the page that the `.eth` name already shows; it does not replace it with the page of the new release.
+
 ### Changing the Docker client
 
 Every Docker command first checks the client's SHA-256 against the signed

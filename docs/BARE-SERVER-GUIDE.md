@@ -406,7 +406,7 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 3. When the site is live, the owner opens the name on the Status page and chooses Publish.
 4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, the Check button is back.
 
-Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee.
+Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee. New songs and pictures appear by themselves, because the page reads the site each time it opens. If renewal keeps failing, the name’s row on Status says “Needs attention”, and its page says what the owner can do. That is after three failures in a row, or after two days without a renewal. A published page works for seven days without one.
 
 Do not use `ensName` together with `ensMirrorAdmissionFile`. Setup refuses that with `choices_ens_name_and_admission_file`.
 

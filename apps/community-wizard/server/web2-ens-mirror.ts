@@ -104,6 +104,9 @@ export interface Web2EnsMirrorView {
     ttlSeconds?: number;
   } | null;
   publishedStale?: boolean;
+  /** Not renewed for two days, whatever the reason. A renewal that is skipped,
+   * for example while the site does not answer, records no failure. */
+  renewalOverdue?: boolean;
   renewal?: EnsMirrorRenewalState | null;
   mirrorAdmission: MirrorAdmissionState;
   activeMirrors?: readonly string[];
@@ -421,6 +424,16 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     );
   }
 
+  function freshness(published: PersistedEnsMirrorJournal["published"]) {
+    const age = published ? clock() - published.publishedAt : 0;
+    return {
+      publishedStale: Boolean(
+        published && age >= (published.ttlSeconds ?? LEGACY_IPNS_PUBLISH_TTL_SECONDS),
+      ),
+      renewalOverdue: age >= 2 * IPNS_REFRESH_INTERVAL_SECONDS,
+    };
+  }
+
   async function readAdmission(
     selection: Web2EnsMirrorSelection | null,
   ): Promise<MirrorAdmissionResult> {
@@ -456,11 +469,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     const ens = usableState ? state.ens : null;
     const check = usableState ? state.check : null;
     const renewal = usableState ? (state.renewal ?? null) : null;
-    const publishedStale = Boolean(
-      published &&
-        clock() - published.publishedAt >=
-          (published.ttlSeconds ?? LEGACY_IPNS_PUBLISH_TTL_SECONDS),
-    );
     return {
       state: published ? "published" : "idle",
       ens,
@@ -474,7 +482,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           }
         : null,
       published: published ? { ...published } : null,
-      publishedStale,
+      ...freshness(published),
       renewal: renewal ? { ...renewal } : null,
       mirrorAdmission: admission.state,
       ...(admission.activeMirrors
@@ -520,18 +528,13 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     const ens = usableState ? state.ens : null;
     const check = usableState ? state.check : null;
     const renewal = usableState ? (state.renewal ?? null) : null;
-    const publishedStale = Boolean(
-      published &&
-        clock() - published.publishedAt >=
-          (published.ttlSeconds ?? LEGACY_IPNS_PUBLISH_TTL_SECONDS),
-    );
     return {
       ...cached,
       state: published ? "published" : "idle",
       ens,
       ipns: published?.ipns ?? null,
       published: published ? { ...published } : null,
-      publishedStale,
+      ...freshness(published),
       renewal: renewal ? { ...renewal } : null,
       check: check ? { ...check } : null,
     };

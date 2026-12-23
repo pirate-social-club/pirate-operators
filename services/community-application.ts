@@ -1300,7 +1300,10 @@ async function communityFetchBusiness(
           url.pathname === "/api/live/posts" ||
           url.pathname === "/api/feed")) ||
       ((request.method === "GET" || request.method === "HEAD") &&
-        /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof)$/.test(
+        (url.pathname === "/api/public/community/avatar.jpg" ||
+          url.pathname === "/api/public/community/cover.jpg")) ||
+      ((request.method === "GET" || request.method === "HEAD") &&
+        /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/(audio|proof|artwork)$/.test(
           url.pathname,
         ) &&
         !url.search);
@@ -2838,6 +2841,8 @@ async function communityFetchBusiness(
       const encoded = url.pathname === avatarUrl ? images?.avatar : images?.cover;
       insist(encoded && !url.search, "not_found", 404);
       security.set("content-type", "image/jpeg");
+      // The .eth page reads both pictures from another origin, without cookies.
+      security.set("access-control-allow-origin", "*");
       const body = request.method === "HEAD" ? null : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
       return new Response(body, { headers: security });
     }
