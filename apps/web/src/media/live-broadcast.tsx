@@ -13,6 +13,7 @@ import {
   ModalHeader,
   ModalTitle,
   Spinner,
+  toast,
   Type,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
@@ -85,7 +86,6 @@ export interface LiveBroadcastPorts {
     singleRendition?: boolean;
     upload: (path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   }) => Promise<LiveCaptureSession>;
-  readonly copyAddress?: (address: string) => Promise<boolean>;
 }
 
 export interface LiveBroadcastFlowProps {
@@ -173,8 +173,26 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setStream(null);
   }
   const [flipping, setFlipping] = createSignal(false);
-  const [copied, setCopied] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
+  let switchToast: number | undefined;
+  const clearSwitchFailure = () => {
+    if (switchToast !== undefined) toast.dismiss(switchToast);
+    switchToast = undefined;
+    setError((message) => message.startsWith("Couldn’t switch ") ? "" : message);
+  };
+  /** The picture goes on, so this is one line over it until it is closed or
+   * the next try. Before the live, that place holds the title and Go live. */
+  const switchFailed = (device: "camera" | "microphone") => {
+    const message = `Couldn’t switch ${device}`;
+    if (phase() === "broadcasting") switchToast = toast.error(message, { persistent: true });
+    else setError(`${message}.`);
+  };
+  const switchMicrophone = () => {
+    clearSwitchFailure();
+    const current = stream();
+    if (current && !current.getAudioTracks().some((track) => track.readyState !== "ended")) return switchFailed("microphone");
+    setMicOn(!micOn());
+  };
   /** From the first failed heartbeat until one succeeds. */
   const [reconnecting, setReconnecting] = createSignal(false);
   let video: HTMLVideoElement | undefined;
@@ -326,7 +344,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     (broadcasting) => {
       if (!broadcasting) return;
       const lock = acquireScreenWakeLock();
-      return () => lock.release();
+      return () => {
+        lock.release();
+        if (switchToast !== undefined) toast.dismiss(switchToast);
+        switchToast = undefined;
+      };
     },
   );
   onCleanup(() => {
@@ -437,6 +459,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     for (const track of previousVideoTracks) switchingVideoTracks.add(track);
     setFlipping(true);
     setError("");
+    clearSwitchFailure();
     try {
       let candidate = await openCamera(next);
       if (candidate === "aborted") return;
@@ -451,7 +474,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       if (!flipStillValid()) return;
       if (previousVideoTracks.some((track) => track.readyState !== "ended")) {
-        setError("Couldn’t switch cameras.");
+        switchFailed("camera");
         return;
       }
       const restored = await openCamera(previousFacing);
@@ -460,7 +483,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         const result = await installCamera(restored, previousFacing);
         if (result === "aborted") return;
         if (result === "installed") {
-          setError("Couldn’t switch cameras.");
+          switchFailed("camera");
           return;
         }
       }
@@ -703,12 +726,15 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const micButton = (light = false) => (
     <Button
       aria-label={micOn() ? "Turn microphone off" : "Turn microphone on"}
-      class={`size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
-      onClick={() => setMicOn(!micOn())}
+      class={`relative size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
+      onClick={switchMicrophone}
       type="button"
       variant="ghost"
     >
       <IconMicrophone class="size-5" />
+      <Show when={!micOn()}>
+        <span aria-hidden="true" class="absolute h-6 w-0.5 -rotate-45 rounded-full bg-current" />
+      </Show>
     </Button>
   );
   const flipButton = () => (
@@ -760,14 +786,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       )}
     </Show>
   );
-  const copyPostLink = async (current: LiveBroadcastView) => {
-    const href = new URL(postHref(current), location.origin).href;
-    const copiedValue = ports.copyAddress
-      ? await ports.copyAddress(href)
-      : await navigator.clipboard.writeText(href).then(() => true, () => false);
-    setCopied(copiedValue);
-    if (copiedValue) setTimeout(() => !disposed && setCopied(false), 2_000);
-  };
   const reconnectingMark = () => (
     <Show when={phase() === "broadcasting" && reconnecting()}>
       <div role="status" class="inline-flex items-center gap-2.5 rounded-full bg-black/60 px-3 py-1.5 text-sm font-semibold leading-5 text-white">
@@ -776,39 +794,12 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       </div>
     </Show>
   );
-  const broadcastingControls = (current: LiveBroadcastView, mobile: boolean) => (
-    <section aria-label="Broadcasting" class="grid gap-3" data-live-broadcasting>
-      <Show when={phase() === "broadcasting"}>
-        <div class="flex items-center gap-2">
-          <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
-          <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">{reconnecting() ? "Reconnecting" : "You are live"}</Type>
-        </div>
-        <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
-          Signed-out viewers can watch at this post link while you are live.
-        </Type>
-        <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground">
-          {postHref(current)}
-        </code>
-        <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
-          {copied() ? "Copied" : "Copy post link"}
-        </Button>
-      </Show>
-      <Button
-        class="h-12 w-full rounded-xl"
-        disabled={busy() || phase() === "blocked"}
-        loading={busy()}
-        onClick={() => void endLive()}
-        type="button"
-      >
-        End live
-      </Button>
-    </section>
+  /** The board shows only the picture. A screen reader still hears that it is on. */
+  const liveStatus = () => (
+    <Show when={phase() === "broadcasting"}>
+      <p class="sr-only" data-live-broadcasting role="status">{reconnecting() ? "" : "You are live"}</p>
+    </Show>
   );
-  const broadcastControls = (mobile: boolean) => {
-    const current = broadcast();
-    if (!current) return null;
-    return broadcastingControls(current, mobile);
-  };
 
   const mobileSurface = () => (
     <section
@@ -840,12 +831,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           <Show when={error()}>{(message) => warning(message())}</Show>
         </div>
       </Show>
-      <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
-        <Show when={!broadcast()} fallback={broadcastControls(true)}>
+      {liveStatus()}
+      <Show when={!broadcast()}>
+        <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
           {setupFields(true)}
           {goLiveAction(true)}
-        </Show>
-      </div>
+        </div>
+      </Show>
     </section>
   );
 
@@ -875,16 +867,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         )}
       </Show>
       <Show when={error()}>{(message) => warning(message())}</Show>
-      <Show
-        when={!broadcast()}
-        fallback={
-          <div class="grid gap-5">
-            {desktopCamera()}
-            {broadcastControls(false)}
-          </div>
-        }
-      >
-        {desktopCamera()}
+      {liveStatus()}
+      {desktopCamera()}
+      <Show when={!broadcast()}>
         {setupFields(false)}
         <div class="flex justify-end border-t border-border-soft pt-4">
           {goLiveAction(false)}

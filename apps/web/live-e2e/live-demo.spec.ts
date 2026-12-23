@@ -1,4 +1,4 @@
-import { expect, test, type Browser } from "@playwright/test";
+import { expect, test, type Browser, type Page } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
@@ -65,6 +65,14 @@ const summarizeDelay = (samples: ViewerSample[], endAtMs?: number) => {
     passes: maxDelayMs <= passBar.maxDelayMs && delayAtEndMs <= passBar.maxDelayMs
       && trendMsPerMinute !== null && trendCovered >= passBar.trendWindowMs * 0.9 && trendMsPerMinute <= passBar.maxTrendMsPerMinute,
   };
+};
+/** While live, the close mark asks first. After a failed End, the button is on the page. */
+const endLive = async (page: Page) => {
+  const end = page.getByRole("button", { name: "End live", exact: true });
+  const close = page.getByRole("button", { name: "Close live setup" });
+  await expect(close).toBeEnabled();
+  if (!(await end.count())) await close.click();
+  await end.click();
 };
 const writeReceipt = async (path: string, receipt: Record<string, unknown>) => {
   try {
@@ -297,15 +305,14 @@ test("owner broadcasts through the local community service and the public feed l
     await page.getByLabel("Live title").fill(title);
     const goLiveResponsePromise = page.waitForResponse(response => response.url().includes("/go-live") && response.request().method() === "POST");
     await page.getByRole("button", { name: "Go live", exact: true }).click({ timeout: 20_000 });
-    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string } };
+    const goLiveBody = await (await goLiveResponsePromise).json() as { broadcast: { id: string; postPath: string } };
     broadcastId = goLiveBody.broadcast.id;
     journalTimer = setInterval(() => void sampleJournal("interval", 900), 1_000);
     probeTimer = setInterval(() => void probeGatewayReferences(), 500);
     await expect(page.locator("[data-live-broadcasting]")).toBeVisible();
     const goLiveAtMs = Date.now();
     await samplePublication("go-live");
-    await page.getByRole("button", { name: "Copy post link" }).click();
-    const postUrl = await page.evaluate(() => navigator.clipboard.readText());
+    const postUrl = new URL(goLiveBody.broadcast.postPath, origin).href;
     expect(new URL(postUrl).origin).toBe(origin);
     expect(new URL(postUrl).pathname).toMatch(/^\/posts\/[a-z0-9-]+\/$/);
     Object.assign(artifact, {
@@ -398,7 +405,7 @@ test("owner broadcasts through the local community service and the public feed l
     await sampleViewer("end-click");
     const endClickAtMs = Date.now();
     Object.assign(artifact, { endClickAtMs, endResponseDeadlineAtMs: endClickAtMs + endResponseTimeoutMs, delaySummary: summarizeDelay(viewerSamples as ViewerSample[], endClickAtMs) });
-    await page.getByRole("button", { name: "End live", exact: true }).click();
+    await endLive(page);
     void sampleJournal("end-click");
     let endResponse;
     try {
@@ -975,7 +982,7 @@ test("host retries a lost service acknowledgement and still finishes replay", as
     const hostFailureMessages = await page.getByText("The upload stopped.", { exact: true }).count();
     expect(hostFailureMessages).toBe(0);
     const endPromise = page.waitForResponse(response => response.url().endsWith("/end") && response.request().method() === "POST", { timeout: 20_000 });
-    await page.getByRole("button", { name: "End live", exact: true }).click();
+    await endLive(page);
     const endResponse = await endPromise;
     const endBody = await endResponse.json() as { broadcast?: { state?: string; publication?: { failedFiles?: number } } };
     const afterEnd = await journal();
@@ -1090,7 +1097,7 @@ test("a second End click after an outage re-uploads the closing playlist and fin
     await expect.poll(async () => (await journal())?.events.filter(row => row.kind === "playlist" && row.status === "confirmed").length, { timeout: 20_000 }).toBeGreaterThan(0);
     const clickEnd = async () => {
       const pending = page.waitForResponse(response => response.url().endsWith("/end") && response.request().method() === "POST", { timeout: 25_000 });
-      await page.getByRole("button", { name: "End live", exact: true }).click();
+      await endLive(page);
       const response = await pending;
       const body = await response.json() as { error?: string; broadcast?: { state?: string } };
       return { status: response.status(), error: body.error, state: body.broadcast?.state };

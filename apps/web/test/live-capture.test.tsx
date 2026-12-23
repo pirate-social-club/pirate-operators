@@ -1095,7 +1095,17 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       resumeHost={resumed ? { id: broadcast.id, title: setup.title, revision: 2, interrupted: true } : undefined}
       onClose={() => {}} />, host);
     const advance = async (ms = 0) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
-    const click = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === label)!.click();
+    const button = (label: string, within: ParentNode = host) =>
+      [...within.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+    const click = (label: string) => button(label)!.click();
+    /** On an ending, End live is its button. While live, the close mark asks first. */
+    const end = async () => {
+      if (!button("End live")) {
+        host.querySelector<HTMLButtonElement>('button[aria-label="Close live setup"]')!.click();
+        await advance();
+      }
+      (button("End live") ?? button("End live", document.querySelector('[role="dialog"]')!)!).click();
+    };
     try {
       await advance();
       if (!reserved && !resumed) {
@@ -1117,7 +1127,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         await emit("segment-2.m4s", "second");
         const tail = playlist + "#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T04:00:04.000Z\nsegment-2.m4s\n";
         finalize = vi.fn(() => emit("live.m3u8", tail + "#EXT-X-ENDLIST\n"));
-        click("End live");
+        await end();
         await advance(20_001);
         const outage = files.length;
         expect(outage).toBeGreaterThan(3);
@@ -1125,7 +1135,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         expect(host.textContent).toContain("Couldn’t end live");
         expect(ends).toBe(0);
         recovered = true;
-        click("End live");
+        await end();
         await advance(1_600);
         expect(files.slice(outage)).toEqual(["init.m4s", segment, "segment-2.m4s", segment, segment]);
         // Both transports settle before either rejection can abort its sibling.
@@ -1151,7 +1161,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         expect(ends).toBe(0);
         return;
       }
-      click("End live");
+      await end();
       // A transient outage holds End for its whole 20 s budget.
       await advance(racingEnd || expiry || mode === "permanent" ? 1_600 : 20_001);
       const refused = closings.length;
@@ -1202,7 +1212,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         expect(pulses).not.toContain(true);
         for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
         recovered = true;
-        click("End live");
+        await end();
         await advance();
         expect([starts, acknowledged, ends]).toEqual([1, 1, 1]);
         expect(captures.size).toBe(1);
@@ -1232,7 +1242,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       expect(host.querySelector("[data-live-broadcasting]")).toBeTruthy();
       expect(host.querySelector('button[aria-label="Flip camera"]')).toBeNull();
       recovered = true;
-      click("End live");
+      await end();
       if (mode === "timeout") {
         await advance(1_000);
         expect(ends).toBe(1);
