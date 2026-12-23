@@ -3016,6 +3016,91 @@ test(
   },
 );
 
+// Ways the first setup can fail when approval 3 leaves its restart to approval 4:
+// 1. The restart refuses, because publishing has no receipt of its own yet.
+// 2. It writes one receipt only, so renewal and upgrade refuse the site later.
+// 3. A lost Docker reply, or a stop between the two receipts, cannot be resumed.
+// 4. The site is started again between the approvals and does not come back.
+// 5. A site that has a receipt gets a staged publishing file attested, or an
+//    unreadable receipt is taken for none.
+test(
+  "the first setup restarts once, and that restart attests publishing and practice",
+  { timeout: 365_000 },
+  async (t) => {
+    const offline = await renewalInstallation();
+    const practice = renewalPractice(offline.draft, tmpdir());
+    const h = await createInstallationHarness(t, { offline, practice });
+    let service = h.firstService;
+    t.after(() => service.shutdownService().catch(() => {}));
+    const reopen = async () => {
+      await service.shutdownService();
+      service = (await h.openService()).service;
+    };
+    offline.register();
+    await offline.retainFirst(join(h.planDir, "wizard"));
+    const file = (name: string) => join(h.planDir, "web2-" + name + "-activation-applied.json");
+    const read = async (name: string) => JSON.parse(await readFile(file(name), "utf8"));
+    const absent = (name: string) => assert.rejects(lstat(file(name)), { code: "ENOENT" });
+
+    const publishing = await h.writeSignedActivation(1, offline.first);
+    const between = await h.docker.readState();
+    await h.docker.writeState({ ...between, running: false, pid: 0 });
+    await reopen();
+    await service.resumeOriginal();
+    assert.equal((await service.status(h.selection)).state, "running");
+    await absent("publishing");
+
+    const study = await h.activatePractice();
+    for (const name of ["publishing", "private-practice"]) {
+      await writeFile(file(name), "null\n", { mode: 0o600 });
+      await assert.rejects(service.activatePrivatePractice!(h.selection, study),
+        { code: "web2_activation_companion_changed" });
+      await rm(file(name));
+    }
+    const before = await h.docker.readState();
+    await h.docker.writeState({ ...before, loseStopReply: true });
+    await assert.rejects(service.activatePrivatePractice!(h.selection, study),
+      /backend_command_failed_or_custody_uncertain/);
+    await absent("publishing");
+    await absent("private-practice");
+    const fence = join(h.planDir, "web2-private-practice-activation-restart.json");
+    const intent = await readFile(fence, "utf8");
+    await reopen();
+    await service.resumeOriginal();
+    assert.equal((await service.status(h.selection)).state, "running");
+    const after = await h.docker.readState();
+    assert.deepEqual([after.stopCount - before.stopCount, after.startCount - before.startCount], [1, 1]);
+
+    const containers = [{ key: "application", id: after.containerId, startedAt: after.startedAt }];
+    assert.deepEqual(await read("publishing"), {
+      schema: "pirate.web2-publishing-activation-applied/1", ...h.selection,
+      activationDigest: publishing, privatePracticeActivationDigest: study, containers,
+    });
+    const applied = await read("private-practice");
+    assert.deepEqual([applied.activationDigest, applied.publishingActivationDigest, applied.containers],
+      [study, publishing, containers]);
+
+    // The process ended after the first receipt.
+    await rm(file("private-practice"));
+    await writeFile(fence, intent, { mode: 0o600 });
+    await reopen();
+    await service.resumeOriginal();
+    assert.equal((await service.status(h.selection)).state, "running");
+    await h.retainPracticeApproval((await read("private-practice")).restartElapsedMs);
+    const original = JSON.parse(await readFile(join(h.planDir, "web2-original.json"), "utf8"));
+    const evidence = await readPracticeEvidence({ policy: offline.binding.policy,
+      trust: offline.binding.trust, wizardDirectory: join(h.planDir, "wizard") }, original.body);
+    assert(evidence?.pair);
+    evidence.pair.verify(await readFile(file("publishing"), "utf8"), publishing, containers);
+
+    // Asking again for either changes nothing.
+    await service.activatePublishing!(h.selection, publishing);
+    await service.activatePrivatePractice!(h.selection, study);
+    assert.equal((await h.docker.readState()).startCount, after.startCount);
+    assert.equal(offline.providerCalls, 0);
+  },
+);
+
 // Ways an upgraded site with Study can fail to start again:
 // 1. The signed activation of generation 1 is compared with the active plan of
 //    generation 2, so every start refuses it before the public address opens.

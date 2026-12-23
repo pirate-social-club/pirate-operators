@@ -118,9 +118,11 @@ export async function deliver(ctx: Context, records: Records) {
       return;
     }
   }, evidence(state("delivery")));
-  const active = "web2-publishing-activation";
+  const active = "web2-publishing-activation", learning = Object.hasOwn(await source("services"), "learning");
   await step("activation", "repeat", async () => {
-    io.notice("Receipt saved. Waiting for approval 3 and its attachment. Hold approval 4.");
+    io.notice("Receipt saved. " + (learning
+      ? "Do approval 4 as soon as its batch is compared. Its restart also starts publishing, and this program goes on after it."
+      : "Waiting for approval 3 and its attachment."));
     for (;;) {
       const records = await io.host(p, "activation");
       if (records.waiting === true) {
@@ -137,6 +139,5 @@ export async function deliver(ctx: Context, records: Records) {
   const finish = await approvals("finish");
   await step("attach", "repeat", async () => machine("attach"), evidence(path("attach-1")), () => finish("attach"));
   await step("health", "repeat", async () => machine("health"), evidence(path("health-1")), () => finish("health"));
-  io.notice("Publishing health confirmed. Revoke the creation token. Continue at " +
-    (Object.hasOwn(await source("services"), "learning") ? "Approval 4, Turn on Study, Karaoke, and Dance." : "Hand over to the permanent service."));
+  io.notice("Publishing health confirmed. Revoke the creation token. Continue at Hand over to the permanent service.");
 }

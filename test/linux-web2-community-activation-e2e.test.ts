@@ -5,7 +5,7 @@
 // 2. Runs the real packaged Linux Web2 release (`buildCompleteLinuxArtifacts` +
 //    `full-launch.mjs` + `workerd`), managed key agent, speech vault, Wizard
 //    (`createWeb2Setup`), runtime binder, and local installation through:
-//      rev-1 registration -> rev-1 boot -> publishing-attach restart ->
+//      rev-1 registration -> rev-1 boot -> publishing-attach without a restart ->
 //      post-enrollment activation step (exact 2-call atomic batch from a
 //      deployed ERC-1271 staging controller contract) -> rev 1 -> rev 2 restart.
 // 3. Measures and reports the extra rev 1 -> rev 2 restart duration, verifies
@@ -3070,9 +3070,11 @@ test(
         string,
         unknown
       >;
-      assert.equal(postPubCaps.upload, true);
-      assert.equal(postPubCaps.publication, true);
+      // The site stays open. Nobody can post until the restart of the next approval.
+      assert.equal(postPubCaps.upload, false);
+      assert.equal(postPubCaps.publication, false);
       assert.equal(postPubCaps.study, false);
+      await assert.rejects(readFile(join(planDir, "web2-publishing-activation-applied.json")), { code: "ENOENT" });
 
       // 9. Run the post-enrollment Wizard activation step:
       //    activation-prepare -> atomic 2-call batch in ONE tx from the controller contract
@@ -3262,6 +3264,11 @@ test(
         expectedExpiresAtSeconds,
       );
       assert.equal(appliedReceipt.restartElapsedMs, restartElapsedMs);
+      // The same restart attests publishing, and posting is on.
+      const publishingReceipt = JSON.parse(await readFile(join(planDir, "web2-publishing-activation-applied.json"), "utf8"));
+      assert.deepEqual(publishingReceipt.containers, (appliedReceipt as unknown as { containers: unknown }).containers);
+      const openedCaps = await (await callIngress("/api/capabilities")).json() as Record<string, unknown>;
+      assert.deepEqual([openedCaps.upload, openedCaps.publication], [true, true]);
 
       // (b) Launcher readback serve-readback.json AND rev-2 serve.capnp +
       //     real full-launch.mjs FFmpeg verification under privateRuntimeDirectory

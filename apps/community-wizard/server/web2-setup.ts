@@ -486,6 +486,10 @@ export async function createWeb2Setup(
     },
     activateRuntime: async (_attachment, activationDigest) => {
       if (!journal.installPlan || !input.installation?.activatePublishing) return;
+      // The restart of the next approval loads this activation too. Until then
+      // the site runs on without posting.
+      const next = activation.snapshot();
+      if (next && !next.live) return;
       const p = journal.installPlan;
       const observation = await input.installation.activatePublishing(
         { planId: p.planId, planDigest: p.planDigest },

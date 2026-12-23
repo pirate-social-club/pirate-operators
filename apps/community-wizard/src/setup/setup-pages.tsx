@@ -379,7 +379,7 @@ export const APPROVALS = {
   activate: {
     title: "Turn on Study, Karaoke, and Dance",
     index: 4,
-    effect: "Lets this server save Study, Karaoke and Dance results.",
+    effect: "Your site is open, but nobody can post yet. This turns on posting, and lets this server save Study, Karaoke and Dance results.",
   },
 } as const;
 

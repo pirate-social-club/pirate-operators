@@ -623,6 +623,14 @@ export async function createWeb2Installation(
       );
       return false;
     }
+    // The first setup attaches publishing without a restart, and the restart of
+    // the practice activation loads both. The caller then writes both receipts.
+    // Any earlier receipt, even an unreadable one, means that this is not it.
+    if (!publishing && plan.generation === 1 && !selected.activeUpgrade) {
+      const saved = await readdir(selected.planDirectory);
+      if (!saved.includes("web2-publishing-activation-applied.json") &&
+          !saved.includes("web2-private-practice-activation-applied.json")) return false;
+    }
     const other = await optionalRecord<Applied>(
       publishing ? privatePracticeAppliedReceiptPath : appliedReceiptPath,
     );
@@ -2134,6 +2142,26 @@ export async function createWeb2Installation(
             startedAt: String(r.actual!.State.StartedAt ?? ""),
           })),
         };
+        // Publishing first: with that receipt alone, a retry still finds the
+        // restart intent and completes the pair.
+        if (companion && !(await readdir(selected.planDirectory))
+          .includes("web2-publishing-activation-applied.json")) {
+          const publishingReceipt: PublishingActivationAppliedReceipt = {
+            schema: "pirate.web2-publishing-activation-applied/1",
+            planId: body.planId,
+            planDigest,
+            activationDigest: companion.digest,
+            privatePracticeActivationDigest: postSigned.digest,
+            containers: appliedReceipt.containers,
+          };
+          await writeAtomicPrivateJson(appliedReceiptPath, publishingReceipt);
+          await lease.record("web2-publishing-activation-verified", {
+            planId: body.planId,
+            planDigest,
+            activationDigest: companion.digest,
+            containers: appliedReceipt.containers,
+          });
+        }
         await writeAtomicPrivateJson(
           privatePracticeAppliedReceiptPath,
           appliedReceipt,
