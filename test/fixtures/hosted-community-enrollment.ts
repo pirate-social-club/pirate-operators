@@ -202,6 +202,8 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       omitLogs: false,
       changeBlockHash: false,
       heldSafe: undefined as Hex | undefined,
+      /** How often a question for the safe block was given the held one. */
+      heldSafeReads: 0,
       clock: initialTimestamp + 30,
       invalidPin: false,
       redirectPin: false,
@@ -232,38 +234,44 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
       return;
     }
     const body = Buffer.concat(chunks),
-      parsed = JSON.parse(body.toString());
-    if (parsed.method === "eth_getLogs") {
-      const filter = parsed.params?.[0];
-      state.logRanges.push([filter?.fromBlock, filter?.toBlock]);
+      parsed = JSON.parse(body.toString()),
+      // The application sends reads it asks for together as one request, so
+      // every fault below applies to each call in it.
+      calls = Array.isArray(parsed) ? parsed : [parsed],
+      asked = (method: string) => calls.filter((call) => call?.method === method),
+      sends = asked("eth_sendRawTransaction").length,
+      // Taken before a held safe block turns a tag into a number.
+      numberedBlocks = asked("eth_getBlockByNumber").filter((call) => /^0x[0-9a-f]+$/.test(call.params[0]));
+    for (const { params } of asked("eth_getLogs"))
+      state.logRanges.push([params?.[0]?.fromBlock, params?.[0]?.toBlock]);
+    if (state.directoryReads) {
+      for (const { params: [{ to, data }, block] } of asked("eth_call"))
+        state.directoryReads.calls.push({ to, data, block });
+      for (const { params } of asked("eth_getTransactionReceipt"))
+        state.directoryReads.receipts.push(params[0]);
     }
-    if (state.directoryReads && parsed.method === "eth_call") {
-      const [{ to, data }, block] = parsed.params;
-      state.directoryReads.calls.push({ to, data, block });
-    }
-    if (state.directoryReads && parsed.method === "eth_getTransactionReceipt") {
-      state.directoryReads.receipts.push(parsed.params[0]);
-    }
-    if (parsed.method === "eth_call" && state.failContractReads) {
+    // The whole request is lost, as it would be on a failing connection.
+    if (state.failContractReads && asked("eth_call").length > 0) {
       res.writeHead(503);
       res.end("Contract reads unavailable");
       return;
     }
-    if (
-      parsed.method === "eth_sendRawTransaction" &&
-      state.dropBeforeSend > 0
-    ) {
+    if (sends > 0 && state.dropBeforeSend > 0) {
       state.dropBeforeSend--;
       res.destroy();
       return;
     }
-    if (parsed.method === "eth_sendRawTransaction" && state.beforeSend) {
+    if (sends > 0 && state.beforeSend) {
       const before = state.beforeSend;
       state.beforeSend = undefined;
       await before();
     }
-    if (state.heldSafe && parsed.method === "eth_getBlockByNumber" && parsed.params[0] === "safe")
-      parsed.params[0] = state.heldSafe;
+    if (state.heldSafe)
+      for (const { params } of asked("eth_getBlockByNumber"))
+        if (params[0] === "safe") {
+          params[0] = state.heldSafe;
+          state.heldSafeReads++;
+        }
     const response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -271,33 +279,35 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     });
     let text = await response.text();
     // Remember what the node accepted before any simulated reply loss below.
-    const calls = Array.isArray(parsed) ? parsed : [parsed];
-    if (response.ok && calls.some((call) => call?.method === "eth_sendRawTransaction"))
-      pending.observe(calls, text);
-    if (state.corruptRevert && parsed.method === "eth_call") {
-      const upstream = JSON.parse(text);
-      if (upstream.error) {
-        upstream.error.data = "0xdeadbeef";
-        text = JSON.stringify(upstream);
-      }
-    }
-    if (state.omitLogs && parsed.method === "eth_getLogs")
-      text = JSON.stringify({ ...JSON.parse(text), result: [] });
+    if (response.ok && sends > 0) pending.observe(calls, text);
+    /** The node's answers to these calls, found by id inside a batch. */
+    const answersTo = (selected: typeof calls, answers: any) =>
+      Array.isArray(answers)
+        ? answers.filter((answer) => selected.some((call) => call.id === answer.id))
+        : [answers];
+    const change = (selected: typeof calls, edit: (answer: any) => void) => {
+      if (selected.length === 0) return;
+      const answers = JSON.parse(text);
+      answersTo(selected, answers).forEach(edit);
+      text = JSON.stringify(answers);
+    };
+    if (state.corruptRevert)
+      change(asked("eth_call"), (answer) => {
+        if (answer.error) answer.error.data = "0xdeadbeef";
+      });
+    if (state.omitLogs)
+      change(asked("eth_getLogs"), (answer) => { answer.result = []; });
     // Change only a numbered recheck, irrespective of which head was pinned.
-    if (state.changeBlockHash && parsed.method === "eth_getBlockByNumber" &&
-        /^0x[0-9a-f]+$/.test(JSON.parse(body.toString()).params[0])) {
-      const upstream = JSON.parse(text);
-      upstream.result.hash = "0x" + "d".repeat(64);
-      text = JSON.stringify(upstream);
-    }
+    if (state.changeBlockHash)
+      change(numberedBlocks, (answer) => { answer.result.hash = "0x" + "d".repeat(64); });
     // Anvil keeps real time between mines, but this clock only moves in mine().
     // On a slow machine an auto-mined block could otherwise look like the future.
-    if (parsed.method === "eth_getBlockByNumber" && parsed.params[0] === "latest") {
-      const head = JSON.parse(text).result;
-      if (head) state.clock = Math.max(state.clock, Number(head.timestamp));
-    }
-    if (parsed.method === "eth_sendRawTransaction") {
-      state.sendCount++;
+    const latest = asked("eth_getBlockByNumber").filter((call) => call.params[0] === "latest");
+    if (latest.length > 0)
+      for (const { result: head } of answersTo(latest, JSON.parse(text)))
+        if (head) state.clock = Math.max(state.clock, Number(head.timestamp));
+    if (sends > 0) {
+      state.sendCount += sends;
       if (state.dropSend > 0) {
         state.dropSend--;
         res.destroy();

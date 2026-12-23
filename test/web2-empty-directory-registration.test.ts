@@ -307,6 +307,13 @@ test(
     assert.equal(hosted.state.sendCount, 0);
     hosted.state.failRpc = false;
 
+    // The application must really have been shown the held safe block.
+    const readsHeldSafe = async <T>(what: string, read: () => Promise<T>) => {
+      const before = hosted.state.heldSafeReads,
+        result = await read();
+      assert(hosted.state.heldSafeReads > before, `${what} did not ask for the held safe block`);
+      return result;
+    };
     const chainReadback = async (nonce: string) =>
       ingress.call(
         `/.well-known/pirate-community.json?enrollmentId=${prepared.e.id}&communityId=${input.config.communityId}&installationId=${input.config.installationId}&nonce=${nonce}`,
@@ -318,7 +325,7 @@ test(
     // No Directory existed at genesis. The signed pre-registration probe
     // must verify that the binding is vacant at the current head.
     hosted.state.heldSafe = "0x0";
-    assert.equal((await chainReadback("0x" + "9".repeat(64))).status, 200);
+    assert.equal((await readsHeldSafe("vacancy check", () => chainReadback("0x" + "9".repeat(64)))).status, 200);
     hosted.state.heldSafe = undefined;
     const clockBeforeFuture = hosted.state.clock;
     const beforeFuture = await hosted.rpc("evm_snapshot");
@@ -406,7 +413,7 @@ test(
     // the community configuration or claim a global name from pending data.
     assert.equal((await ingress.call("/")).status, 200);
     for (const path of ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed"]) {
-      const pending = await ingress.call(path);
+      const pending = await readsHeldSafe(path, () => ingress.call(path));
       assert.equal(pending.status, 503, path);
       assert.deepEqual(JSON.parse(pending.body), { error: "community_registration_confirming" });
     }
