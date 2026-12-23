@@ -1,6 +1,6 @@
 import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
 import {
-  communityFetch, communityQueue, communityTick, keptPublicAnswers,
+  communityFetch, communityQueue, communityTick, keptPublicAnswers, openPublicPage,
   TelegramSignupFreeStateImplementation,
   web2PublishingActivationEnvironment,
   type CommunityEnv,
@@ -56,9 +56,10 @@ export default {
       const answer=await communityFetch(request, requestEnv);
       if(isWeb2Deployment(deployment)){
         const origin=deployment.origin;
-        warmOnce(answer,()=>warmPublicResults((path,waitUntil)=>
+        // First what the last process had checked, then the full check behind it.
+        warmOnce(answer,()=>openPublicPage(requestEnv).then(()=>warmPublicResults((path,waitUntil)=>
           communityFetch(new Request(origin+path),{...requestEnv,LIVE_WAIT_UNTIL:waitUntil}),
-          ["/api/feed","/api/media/feed"]),ctx&&((work)=>ctx.waitUntil(work)));
+          ["/api/feed","/api/media/feed"])),ctx&&((work)=>ctx.waitUntil(work)));
       }
       return answer;
     } catch(error) {
