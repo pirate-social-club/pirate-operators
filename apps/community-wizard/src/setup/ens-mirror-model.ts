@@ -1,144 +1,46 @@
-// Pure view-model and plain-copy helpers for the optional additive ENS listener
-// mirror UI. Kept free of SolidJS/DOM imports so both browser components and
-// Node integration tests share one source of truth.
-import { normalize } from "viem/ens";
+// What the ENS row and page show for the server's view. No SolidJS or DOM
+// imports, so Node tests check the same rules as the browser.
 import type {
   EnsCheckOutcome,
   EnsPublishOutageCode,
   Web2EnsMirrorView,
 } from "../../server/web2-ens-mirror.ts";
 
-export function normalizeEnsMirrorName(input: string): string | null {
-  const raw = input.trim();
-  if (!raw || raw.length > 63 || /[\s/:?#\\@\x00-\x1f]/.test(raw)) return null;
-  try {
-    const normalized = normalize(raw);
-    if (
-      !normalized.endsWith(".eth") ||
-      normalized.length <= 4 ||
-      normalized.length > 63 ||
-      normalized.startsWith(".") ||
-      normalized.includes("..")
-    ) {
-      return null;
-    }
-    return normalized;
-  } catch {
-    return null;
-  }
-}
+/** Why the owner cannot publish now. */
+export type EnsBlocked =
+  | "not-set-up"
+  | "page-missing"
+  | "update-pending"
+  | "storage-missing"
+  | "storage-refused"
+  | "name-limit"
+  /** Filebase holds another key than the one recorded for this site. A Content
+   * record that points elsewhere is not this: that is only named. */
+  | "key-mismatch";
+
+export const ENS_BLOCKED: Record<EnsBlocked, string> = {
+  "not-set-up": "This server isn’t set up for ENS.",
+  "page-missing": "The page to publish isn’t ready on this server.",
+  "update-pending": "Your community needs an update before you can publish.",
+  "storage-missing": "Storage isn’t connected. Connect it first.",
+  "storage-refused": "Filebase refused the key. Save a new one in Connect storage.",
+  "name-limit": "Filebase allows no further name on this plan.",
+  "key-mismatch": "Filebase holds a different key for this name. Don’t create a new one.",
+};
+export const ENS_FAILED: Record<EnsPublishOutageCode, string> = {
+  ens_mirror_storage_auth_failed: ENS_BLOCKED["storage-refused"],
+  ens_mirror_ipns_quota_exceeded: ENS_BLOCKED["name-limit"],
+  ens_mirror_ipns_key_missing: "The key for this name is missing in Filebase. Don’t create a new one.",
+  ens_mirror_ipns_key_custody_conflict: ENS_BLOCKED["key-mismatch"],
+  ens_mirror_publish_unavailable: "Couldn’t publish right now. Try again.",
+};
 
 export function ensContentValue(ipns: string): string {
   return `ipns://${ipns}`;
 }
 
-export function ensRecordStatus(
-  outcome?: EnsCheckOutcome | null,
-): "Found" | "Not found yet" | "Points elsewhere" | undefined {
-  if (outcome === "found") return "Found";
-  if (outcome === "missing") return "Not found yet";
-  if (outcome === "elsewhere") return "Points elsewhere";
-  return undefined;
-}
-
-export function ensCheckAlert(
-  ens: string,
-  outcome?: EnsCheckOutcome | null,
-): string | undefined {
-  if (outcome === "missing") {
-    return "Not found yet. It can take a few minutes after updating ENS.";
-  }
-  if (outcome === "elsewhere") {
-    return `${ens} points elsewhere. Set Content to this value in the ENS app, then check again.`;
-  }
-  if (outcome === "unavailable") {
-    return "Couldn’t check ENS right now. Try again.";
-  }
-  return undefined;
-}
-
-export function ensPublishAlert(
-  code?: EnsPublishOutageCode | null,
-): string | undefined {
-  if (code === "ens_mirror_ipns_key_custody_conflict") {
-    return "The IPNS key in Filebase does not match the expected key for this community. Verify key custody in Filebase before retrying; do not create a replacement key.";
-  }
-  if (code === "ens_mirror_ipns_key_missing") {
-    return "The configured IPNS key isn’t available in Filebase. Verify the configured key on the server, then try again.";
-  }
-  if (code === "ens_mirror_ipns_quota_exceeded") {
-    return "Filebase IPNS name limit reached. Remove an unused IPNS name or upgrade your Filebase plan, then try again.";
-  }
-  if (code === "ens_mirror_storage_auth_failed") {
-    return "Filebase declined the IPNS storage key. Ask the host operator to update it.";
-  }
-  if (code === "ens_mirror_publish_unavailable") {
-    return "Couldn’t publish the listener archive right now. Try again.";
-  }
-  return undefined;
-}
-
-export function ensActionErrorAlert(code?: string | null): string | undefined {
-  if (code === "web2_ens_mirror_busy") {
-    return "Another ENS mirror action is already running. Wait a moment and try again.";
-  }
-  if (code === "ens_mirror_car_digest_mismatch") {
-    return "The listener archive on the server does not match the verified build. Reload the page or check the server files before retrying.";
-  }
-  if (code === "ens_mirror_receipt_selection_mismatch") {
-    return "The verified listener archive does not match this community. Reload the page and check the server configuration.";
-  }
-  if (code === "ens_mirror_name_changed") {
-    return "The saved ENS name changed. Reload the page and try again.";
-  }
-  if (code === "web2_ens_mirror_admission_pin_mismatch") {
-    return "The ENS mirror configuration on the server changed or could not be verified. Check the server setup before retrying.";
-  }
-  if (code === "web2_ens_mirror_live_community_required") {
-    return "Finish setting up your live community before managing the ENS mirror.";
-  }
-  if (code === "ens_mirror_credential_unavailable" || code === "media_storage_unavailable") {
-    return "Ask the host operator to check the dedicated Filebase IPNS storage key.";
-  }
-  return undefined;
-}
-
-export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
-  if (!view.published) return undefined;
-  const code = view.renewal?.lastErrorCode ?? null;
-  if (view.publishedStale) {
-    if (code === "ens_mirror_ipns_key_custody_conflict") {
-      return "IPNS refresh is overdue. Check which Filebase key is active.";
-    }
-    if (code === "ens_mirror_ipns_key_missing") {
-      return "IPNS refresh is overdue. The Filebase key is missing.";
-    }
-    if (code === "ens_mirror_ipns_quota_exceeded") {
-      return "IPNS refresh is overdue. Filebase IPNS name limit reached.";
-    }
-    if (code === "ens_mirror_storage_auth_failed") {
-      return "IPNS refresh is overdue. Filebase declined the IPNS storage key.";
-    }
-    return "IPNS refresh is overdue. Check the dedicated Filebase IPNS storage key.";
-  }
-  if (code === "ens_mirror_ipns_key_custody_conflict") {
-    return "Filebase key mismatch. Retrying IPNS refresh.";
-  }
-  if (code === "ens_mirror_ipns_key_missing") {
-    return "Filebase key missing. Retrying IPNS refresh.";
-  }
-  if (code === "ens_mirror_ipns_quota_exceeded") {
-    return "Filebase IPNS name limit reached. Retrying IPNS refresh.";
-  }
-  if (code === "ens_mirror_storage_auth_failed") {
-    return "Filebase declined the IPNS storage key. Retrying IPNS refresh.";
-  }
-  if (code === "ens_mirror_publish_unavailable") {
-    return "Retrying IPNS refresh.";
-  }
-  return undefined;
-}
-
+/** The ENS record alone is not enough. The site must list this exact page, and
+ * the publication must still be valid. */
 export function ensMirrorIsConnected(view: Web2EnsMirrorView): boolean {
   return Boolean(
     view.ens &&
@@ -151,51 +53,88 @@ export function ensMirrorIsConnected(view: Web2EnsMirrorView): boolean {
   );
 }
 
-export function ensRowSummary(view: Web2EnsMirrorView): {
-  label: string;
-  actionText: string;
-  actionLabel: string;
-  statusLabel?: string;
-  connected: boolean;
-} {
-  if (!view.ens && !view.ipns) {
-    return {
-      label: "ENS mirror",
-      actionText: "Add",
-      actionLabel: "Add ENS mirror",
-      connected: false,
-    };
-  }
-  const connected = ensMirrorIsConnected(view);
-  const cidOutdated = Boolean(
-    view.published &&
-      view.checkedListener &&
-      view.published.rootCid !== view.checkedListener.rootCid,
-  );
-  const statusLabel = connected
-    ? "Connected"
-    : view.published && view.publishedStale
-      ? "Refresh overdue"
-      : view.check?.outcome === "unavailable"
-        ? "Check failed"
-        : view.check?.outcome === "elsewhere"
-          ? "Points elsewhere"
-          : view.check?.outcome === "missing"
-            ? "Not found yet"
-            : cidOutdated
-              ? "Update pending"
-              : view.published
-                ? view.mirrorAdmission === "unavailable"
-                  ? "Mirror check failed"
-                  : view.mirrorAdmission === "pending"
-                    ? "Mirror pending"
-                    : "Published (not checked yet)"
-                : "Not published";
+/** The server renews the published page by itself. This names a problem. */
+export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
+  if (!view.published) return undefined;
+  const code = view.renewal?.lastErrorCode;
+  const reason =
+    code === "ens_mirror_publish_unavailable"
+      ? "The last renewal failed. The server tries again."
+      : code && ENS_FAILED[code];
+  if (!view.publishedStale) return reason || undefined;
+  return ["This name may no longer open your page.", reason].filter(Boolean).join(" ");
+}
+
+export interface EnsPublishInput {
+  confirmPublish: true;
+  expectedEns: string;
+  expectedRootCid: string;
+  expectedCarSha256: string;
+}
+
+export interface EnsPageState {
+  name: string;
+  content?: string;
+  check?: EnsCheckOutcome;
+  blocked?: EnsBlocked;
+  renewal?: string;
+  /** Present only while there is something to publish and nothing blocks it. */
+  publishInput?: EnsPublishInput;
+}
+
+/** Null without a name: it is chosen in host setup and never entered here. */
+export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPageState | null {
+  if (!view?.ens) return null;
+  const page = view.checkedListener;
+  const outcome = view.check?.outcome;
+  const blocked: EnsBlocked | undefined = !page
+    ? "page-missing"
+    : view.mirrorAdmission === "pending"
+      ? "update-pending"
+      : !view.storageReady
+        ? "storage-missing"
+        : undefined;
+  const due = !view.published || view.publishedStale || view.published.rootCid !== page?.rootCid;
+  const renewal = ensRenewalAlert(view);
   return {
-    label: view.ens ? `${view.ens} · ENS mirror` : "ENS mirror",
-    actionText: "Open",
-    actionLabel: `Manage ENS mirror ${view.ens ?? ""}`.trim(),
-    statusLabel,
-    connected,
+    name: view.ens,
+    ...(view.ipns ? { content: ensContentValue(view.ipns) } : {}),
+    // "found" reads as Connected, so it is held back until that is true.
+    ...(outcome && (outcome !== "found" || ensMirrorIsConnected(view)) ? { check: outcome } : {}),
+    ...(blocked ? { blocked } : {}),
+    ...(renewal ? { renewal } : {}),
+    ...(page && !blocked && due
+      ? {
+          publishInput: {
+            confirmPublish: true,
+            expectedEns: view.ens,
+            expectedRootCid: page.rootCid,
+            expectedCarSha256: page.carSha256,
+          },
+        }
+      : {}),
   };
+}
+
+/** Refusals that prove nothing was published. For any other error, also a lost
+ * reply, the page says that it is not confirmed. */
+export function ensRefusal(code?: string | null): EnsBlocked | undefined {
+  switch (code) {
+    case "ens_mirror_credential_unavailable":
+    case "media_storage_unavailable":
+    case "media_storage_credential_missing":
+      return "storage-missing";
+    case "ens_mirror_car_unavailable":
+    case "ens_mirror_car_digest_mismatch":
+    case "ens_mirror_receipt_changed":
+    case "ens_mirror_receipt_selection_mismatch":
+    case "ens_mirror_name_changed":
+    case "web2_ens_mirror_admission_digest_mismatch":
+    case "web2_ens_mirror_admission_pin_mismatch":
+      return "page-missing";
+    case "web2_ens_mirror_live_community_required":
+      return "not-set-up";
+    default:
+      return undefined;
+  }
 }

@@ -85,14 +85,22 @@ is accepted, and a new admission needs a new signed policy. A missing or
 refused file switches off only the mirror. Explicit ENS mirror
 admission is refused in exclusive hosted-origin named mode.
 
-The operator confirms the ENS name and archive in the Wizard. The installed
-host requires a dedicated Filebase IPNS credential for both publication and
-refresh. The media vault cannot supply it. Before upgrading a host with an
-active mirror, arrange the dedicated credential or renewal will fail.
-Confirm it can access the original IPNS key and recursively pinned root.
-Preserve the current key and target. Stop the upgrade if access is unproven.
+With `ensName` in the choices, setup makes this record itself. See
+[ENS name](../BARE-SERVER-GUIDE.md#ens-name). The rest of this section applies
+to both ways.
 
-An authorized host operator projects the managed secret at
+The key from “Connect storage” publishes and renews the name. A host can use a
+separate token file instead. While that file exists, only the file counts. A
+damaged one stops publication and is never replaced by the storage key. Before
+upgrading a host with an active mirror, confirm that the key in use can access
+the original IPNS key and the recursively pinned root. Preserve the current key
+and target. Stop the upgrade if access is unproven.
+
+Never share a Filebase bucket between a test server and a live name. The key of
+a bucket can publish every name in it. Give a test server its own bucket and its
+own token file.
+
+For a separate token, an authorized host operator projects the managed secret at
 `<wizardDirectory>/ens-mirror/filebase-ipns.token` in the private directory
 owned by the service user. Use a regular file owned by that user with mode
 `0400` or `0600`, no links, and one bearer token of at most 1024 ASCII bytes
@@ -101,18 +109,11 @@ release artifacts, evidence, browser requests and admission records. Rotate
 by atomic replacement. The host reopens the file on every operation. The
 Wizard checks file metadata only. Actual authorization is checked on use.
 
-If the Wizard started without the file, open the saved ENS mirror after the
-operator installs the projection by atomic replacement. Choose “Refresh IPNS
-key” beside the missing-key notice. Reloading the page can reuse cached
-readiness. Refresh checks local file metadata without reading the token,
-changing the saved name, creating a key or publishing. If the notice remains,
-check the path, ownership, permissions and size before refreshing again.
-
-For a saved unpublished name, verify the unchanged name and archive CID,
-then check the confirmation box and choose “Publish listener”. A malformed
-file can pass the metadata check. If publication reports a credential error,
-have the operator correct the projection and confirm again. Keep the same
-admitted key. Refresh does not reset a scheduled renewal or its retry delay.
+Reload the ENS page in the Wizard after adding, replacing or removing the file.
+If it still reports a missing key, check the path, ownership, permissions and
+size. A malformed file can pass the metadata check. Publish then reports the
+error and changes nothing. Correct the file and choose Publish again. Keep the
+same admitted key. A scheduled renewal keeps its retry delay.
 
 To reuse a key, set `allowCreate: false` and supply
 the exact `expectedIpns`. Verify the key appears in the bucket's `key/list`.
@@ -137,8 +138,8 @@ A conflicting target stops the refresh. The host requires a successful
 publish reply and an uncached readback before recording success. It never
 creates keys, uploads archives or edits ENS during renewal. After 168 hours
 without confirmation (or 48 hours for pre-upgrade entries before their first
-168-hour refresh), the Wizard shows “Refresh overdue”. Check again only
-reads ENS and the site's mirror configuration.
+168-hour refresh), the Wizard says “This name may no longer open your page.”
+Check only reads ENS and the site's mirror configuration.
 
 A new host can name the `rootCid` in its first signed policy. See
 [ENS mirror from the first day](host-setup.md#ens-mirror-from-the-first-day).

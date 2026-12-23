@@ -91,14 +91,14 @@ async function site(t: TestContext) {
   const rootCid = await cid("checked listener"), car = "invented archive";
   await writeFile(at("keys/ens/site.car"), car, { mode: 0o600 });
   /** The stock issuer signs it on the host, as the operator does at awaiting_services. */
-  const admit = async (name: string, change: { community?: string; installationId?: string; sourceCommit?: string } = {}) => {
+  const admit = async (name: string, change: { community?: string; installationId?: string; sourceCommit?: string; ens?: string } = {}) => {
     const receipt = { schema: "pirate.listener-offline-check/1", canonicalOrigin: origin,
       expectedCommunityId: change.community ?? identities.communityId, sourceCommit: change.sourceCommit ?? bootstrap.sourceHead, rootCid,
       carSha256: createHash("sha256").update(car).digest("hex"), releaseManifestSha256: "d".repeat(64) };
     await put("receipt.json", receipt);
     await issueWeb2EnsMirrorAdmission({ issuerDir: at("keys/issuer"), installationId: change.installationId ?? installationId,
       canonicalOrigin: origin, receiptFile: at("receipt.json"), carFile: at("keys/ens/site.car"),
-      ensConfig: { rpcUrl, keyLabel, expectedIpns: ipns, allowCreate: false }, outFile: at("keys/ens/" + name) });
+      ensConfig: { rpcUrl, keyLabel, expectedIpns: ipns, allowCreate: false, ...(change.ens ? { ens: change.ens } : {}) }, outFile: at("keys/ens/" + name) });
     return at("keys/ens/" + name);
   };
   return { at, compose, admit, issuer, identities, rootCid, bootstrap };
@@ -153,6 +153,15 @@ test("the mirror list and the signed admission reach the host file, and unusable
     admissionSha256: hash(await readFile(ensMirrorAdmissionFile)), rootCid, keyLabel, expectedIpns: ipns, allowCreate: false });
   // Without an admission the list alone is accepted, for one added later.
   assert.deepEqual((await compose({ mirrors })).review.ensMirror, { mirrors });
+
+  // A page that setup packed itself joins the list, once and at its end. The
+  // operator could not know it. The reviewer sees the fixed ENS name.
+  const packed = { ensMirrorAdmissionFile: await admit("packed.json", { ens }), ensMirrorRootCid: rootCid };
+  for (const [list, all] of [[undefined, [rootCid]], [[older], mirrors], [mirrors, mirrors]] as const) {
+    const made = await compose(list ? { mirrors: list } : {}, packed);
+    assert.deepEqual(extractConfiguredMirrors(made.provision.bindingPolicyBody.graph), all);
+    assert.equal((made.review.ensMirror as { ens?: string }).ens, ens);
+  }
 
   // The service's own check accepts the configuration that provisioning writes.
   const key = await readFile(at("keys/issuer/issuer-ed25519.pkcs8.der")), p = provision;

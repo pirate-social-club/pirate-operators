@@ -55,6 +55,8 @@ interface Result {
   releaseSha256: string;
   snapshotSha256: string;
   initialJsGzipBytes: number;
+  listenerInventorySha256: string;
+  listenerPackerSha256: string;
 }
 
 async function runCleanBuild(attempt: number): Promise<Result> {
@@ -80,6 +82,19 @@ async function runCleanBuild(attempt: number): Promise<Result> {
       ...process.env,
       SOURCE_COMMIT: commit,
     });
+    // The .eth bundle must not depend on the folder it is built in either.
+    const bundle = JSON.parse(
+      await runAsync(
+        "node",
+        [
+          "--input-type=module",
+          "-e",
+          `import { buildListenerBundle } from "./scripts/build-listener-bundle.ts";
+           console.log(JSON.stringify(await buildListenerBundle({ sourceCommit: ${JSON.stringify(commit)}, outDir: "dist/listener-bundle" })));`,
+        ],
+        cwd,
+      ),
+    ) as { inventorySha256: string; packerSha256: string };
     const sha = async (path: string) =>
       createHash("sha256")
         .update(await readFile(join(cwd, path)))
@@ -96,6 +111,8 @@ async function runCleanBuild(attempt: number): Promise<Result> {
       releaseSha256: await sha("dist/site/app/release.json"),
       snapshotSha256: await sha("dist/site/public/snapshot.json"),
       initialJsGzipBytes: budget.totalGzipBytes,
+      listenerInventorySha256: bundle.inventorySha256,
+      listenerPackerSha256: bundle.packerSha256,
     };
   } finally {
     await rm(dir, { recursive: true, force: true });
