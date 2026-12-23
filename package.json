@@ -32,6 +32,7 @@
     "effect": "4.1.2",
     "files-sdk": "3.1.2",
     "ipfs-unixfs-importer": "17.1.1",
+    "jpeg-js": "0.4.4",
     "multiformats": "14.0.5",
     "viem": "2.57.16"
   },
