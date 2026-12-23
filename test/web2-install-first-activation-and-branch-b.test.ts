@@ -316,6 +316,8 @@ async function startAnvil(chainId = CHAIN_ID) {
   let safeTag = "latest";
   // A provider that has forgotten one receipt.
   const forgotten = { hash: undefined as Hex | undefined, reads: 0 };
+  // A provider that has blocks and receipts, but not yet the events from here on.
+  const unindexed = { from: undefined as bigint | undefined, answers: 0 };
   // A network that accepts nothing. It keeps what it was offered.
   const offline = { on: false, offered: [] as Hex[] };
   const proxy = createHttpServer((req, res) => {
@@ -338,13 +340,20 @@ async function startAnvil(chainId = CHAIN_ID) {
         res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "offline" } }));
         return;
       }
+      const hideFrom = body.includes("eth_getLogs") && unindexed.answers > 0 ? unindexed.from : undefined;
+      if (hideFrom !== undefined) unindexed.answers--;
       void fetch(rawRpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
       })
         .then(async (up) => {
-          const buf = Buffer.from(await up.arrayBuffer());
+          let buf = Buffer.from(await up.arrayBuffer());
+          if (hideFrom !== undefined) {
+            const answer = JSON.parse(buf.toString("utf8")) as { result: { blockNumber: Hex }[] };
+            answer.result = answer.result.filter((log) => BigInt(log.blockNumber) < hideFrom);
+            buf = Buffer.from(JSON.stringify(answer));
+          }
           res.writeHead(up.status, {
             "content-type": up.headers.get("content-type") ?? "application/json",
           });
@@ -364,6 +373,7 @@ async function startAnvil(chainId = CHAIN_ID) {
     rpcUrl,
     rpc,
     forgotten,
+    unindexed,
     offline,
     freezeSafe(freeze: boolean | bigint) {
       safeTag = freeze === false ? "latest" : `0x${(freeze === true ? 0n : freeze).toString(16)}`;
@@ -2055,10 +2065,25 @@ for (const [quicknet, live, paid, drawing, emptySlot] of [
         assert.equal(await readFile(activationPath, "utf8"), pendingBytes);
         assert.equal(runtimeActivateCalls, 0);
       }
-      const confirmRes = await w1.post("activation-confirm", {
+      const confirm = () => w1.post("activation-confirm", {
         transactionHash: publishTxHash.toLowerCase(),
         requestDigest: preparedAct.requestDigest,
       });
+      anvil.unindexed.from = beforeActivation + 1n;
+      if (emptySlot) {
+        // Events that stay away leave the activation unconfirmed, not failed.
+        anvil.unindexed.answers = Infinity;
+        const waiting = await confirm();
+        assert.equal(waiting.status, 200, JSON.stringify(waiting.json));
+        assert.equal(runtimeActivateCalls, 0);
+        assert.equal((JSON.parse(await readFile(activationPath, "utf8")) as { live: boolean }).live, false);
+        await assert.rejects(readFile(join(admissionDir, "web2-private-practice-activation.json"))
+          .then((bytes) => assert(bytes.length > 0)));
+      }
+      // Events that arrive a moment later do not cost the owner a second request.
+      anvil.unindexed.answers = 2;
+      const confirmRes = await confirm();
+      assert.equal(anvil.unindexed.answers, 0);
       assert.equal(
         confirmRes.status,
         200,

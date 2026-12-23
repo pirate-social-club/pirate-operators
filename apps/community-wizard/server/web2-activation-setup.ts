@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   BaseError,
   ContractFunctionRevertedError,
@@ -59,6 +60,9 @@ import {
 } from "../../../deploy/linux/web2-private-practice-release.ts";
 import { checkedCommunityActivationBatch } from "../src/web2-moss-window.ts";
 import { resendActivationTransaction, retainActivationTransaction } from "./web2-activation-transaction.ts";
+
+/** How long one request waits for the read to catch up with its own receipt. */
+const INCLUDED_READ_WAIT_MS = 5_000;
 
 export interface Web2ActivationSidecar {
   schema: "pirate.web2-activation-sidecar/1";
@@ -763,7 +767,7 @@ export async function createWeb2ActivationSetup(
   async function activationDirectory(
     draft: LinuxWeb2Draft,
     targets: ReturnType<typeof resolveTargets>,
-    options: { discover?: Web2ActivationSidecar; hash?: Hex } = {},
+    options: { discover?: Web2ActivationSidecar; hash?: Hex; includedAt?: bigint } = {},
   ) {
     insist(chain, "web2_activation_unavailable", 503);
     const authority = chain;
@@ -773,7 +777,22 @@ export async function createWeb2ActivationSetup(
         { now: authority.now, maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds },
         authority.send, diagnostic ? undefined : authority.cache, undefined, tag,
       );
-    if (await head(options.hash) === "latest") return readAt("latest");
+    if (await head(options.hash) === "latest") {
+      // A provider can show a receipt before the same node, or another one, has
+      // the block or its events. Until then this read says nothing about the
+      // activation. Ask again here; the owner's request does not have to fail.
+      for (const until = Date.now() + INCLUDED_READ_WAIT_MS;;) {
+        try {
+          const read = await readAt("latest");
+          if (options.includedAt === undefined || read.blockNumber >= options.includedAt) return read;
+        } catch (error) {
+          if (options.includedAt === undefined || !(error instanceof CommunityError) ||
+              error.code !== "configuration_history_missing") throw error;
+        }
+        if (Date.now() >= until) throw new CommunityError("web2_activation_safe_block_pending", 503);
+        await delay(250);
+      }
+    }
 
     let stable: Awaited<ReturnType<typeof readAt>>;
     try {
@@ -868,7 +887,8 @@ export async function createWeb2ActivationSetup(
       409,
     );
     const profile = targets.profile;
-    const read = await activationDirectory(draft, targets, { hash: normalizedTxHash });
+    const read = await activationDirectory(draft, targets,
+      { hash: normalizedTxHash, includedAt: receipt.blockNumber });
     if (read.eligibility.status !== "available") {
       const error = new CommunityError(
         read.eligibility.reason === "safe_block_stale"
