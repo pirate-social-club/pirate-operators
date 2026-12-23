@@ -337,6 +337,8 @@ test("checking a purchase right after submitting in the same review replaces the
   );
 
   await ui.click("Review wallet order");
+  // The review reads the saved purchase first, which takes real time.
+  await appears(() => ui.button("Connect wallet"), "review opened");
   expect(ui.text()).toContain("Approve the exact amount, then buy storage.");
   expect(ui.text()).toContain("Start within about four days.");
   await ui.click("Connect wallet");
