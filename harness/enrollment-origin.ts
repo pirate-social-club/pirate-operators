@@ -69,6 +69,13 @@ type Witness = Awaited<ReturnType<typeof includedRegistration>> &
   { review: Hex; armedVersionId?: string; disarmedVersionId?: string };
 type Report = { binding: Binding; review: Hex; phase: string; pending: Pending | null; originalHash: Hex | null; registration?: Safe; inclusionFile?: string };
 
+/** Before a registration. An unfinished change would only be refused at opening, after approval 1. */
+export async function settledService(io: Pick<OriginPorts, "inspect">): Promise<WorkerState> {
+  const state = await io.inspect();
+  insist(!state.interrupted, "enrollment_change_interrupted");
+  return state;
+}
+
 export async function runOrigin(directory: string, input: unknown, io: OriginPorts,
   action: string, reviewed?: string): Promise<Report> {
   await privateDirectory(directory);
@@ -89,7 +96,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
   }
   let preview = await read<Preview>("preview");
   if (action === "plan" && !preview) {
-    const before = await io.inspect();
+    const before = await settledService(io);
     insist(!before.armed, "service_already_armed");
     const state = await ledger(io, selected);
     if (!state.original) selected.live();

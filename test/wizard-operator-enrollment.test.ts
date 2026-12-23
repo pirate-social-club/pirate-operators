@@ -10,7 +10,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { keccak256, type PublicClient } from "viem";
-import { runOrigin, type OriginPorts, type WorkerState } from "../harness/enrollment-origin.ts";
+import { runOrigin, settledService, type OriginPorts, type WorkerState } from "../harness/enrollment-origin.ts";
 import { canonical, hashJson } from "../packages/community/common.ts";
 import { enrollmentDocument, policyDocument, policyHash } from "../packages/community/hosted-enrollment.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -106,6 +106,14 @@ async function enrollmentService(t: TestContext) {
       target: { installationId: HOST }, origin: config.app.origin, issuedAt: 1, expiresAt: now * 1_000 + 1_000_000 }),
     preparation: { profile: web2ProfileDocument(plan.profile), config, uri: plan.uri, noticeSha256: policy.noticeSha256 },
   };
+  // A service that an earlier setup left unfinished is seen before approval 1,
+  // with or without the key, and nothing is saved from it.
+  for (const armed of [false, true]) {
+    world.worker = { versionId: "version-0", armed, interrupted: "broken" };
+    await assert.rejects(settledService(io), { code: "enrollment_change_interrupted" });
+    await assert.rejects(runOrigin(journal, input, io, "plan"), { code: "enrollment_change_interrupted" });
+  }
+  world.worker = { versionId: "version-0", armed: false };
   const { review } = await runOrigin(journal, input, io, "plan");
   return { id, review, world, transactionHash, run: (action: string) => runOrigin(journal, input, io, action, review) };
 }

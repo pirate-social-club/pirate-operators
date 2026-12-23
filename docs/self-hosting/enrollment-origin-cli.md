@@ -69,6 +69,8 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    registrar permission and exact simulation at the newest block.
    Both `plan` and a new `arm-service` need a fresh newest block. Run
    [`launch-safe-block.ts setup`](launch-commands.md#safe-block-age) first.
+   `enrollment_change_interrupted` means that an earlier `arm-service` or
+   `disarm` was cut off. Run `disarm` with that request and review first.
    An existing signed transaction instead yields `observe-only`. Skip
    activation and proceed directly to observation.
 2. Set `REVIEW` to the reviewed `review` digest from the command output.

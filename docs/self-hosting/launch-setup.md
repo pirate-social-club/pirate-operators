@@ -58,6 +58,8 @@ If nothing was sent, the same command makes a new plan in the next folder, `atte
 
 If the line “THE REGISTRATION SERVICE COULD NOT BE CLOSED” appears, run the printed `disarm` command until it answers `contained` or `closed`. It may be repeated, also after a change that was cut off. `arm_outcome_unknown_do_not_retry` means that opening never finished and the service holds no key. After `disarm_outcome_unknown_do_not_retry` something else changed the service: do not repeat it, and get help before the next registration.
 
+If the program stops with `enrollment_change_interrupted` before approval 1, an earlier opening or closing was cut off. Go on with the setup that opened the service: start its command again, or run `disarm` with its request and review. Then start this one again.
+
 After a lost reply from a signature or the deployment, follow [the handoff page](launch-break.md#if-a-reply-is-lost). After the deployment, revoke the creation token at Cloudflare. Nothing waits for that.
 
 `timing.jsonl` in `directory` and in the last `attempt-…/journal/publishing-break` holds the duration of each part.
