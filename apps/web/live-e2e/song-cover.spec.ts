@@ -167,7 +167,8 @@ for (const [width, height] of [[390, 844], [1280, 900]] as const)
     expect((await shown(page, preview)).color).toBe("red");
     await choose("harbor-at-night-from-the-end-of-the-long-pier-2026.jpeg", "image/jpeg", photo);
     await expect(page.getByRole("alert")).toHaveCount(0);
-    expect(await shown(page, preview)).toEqual({ width: 900, height: 600, color: "blue" });
+    // The recording's own picture stays up until the chosen one is ready.
+    await expect.poll(() => shown(page, preview)).toEqual({ width: 900, height: 600, color: "blue" });
     await audio.setInputFiles(song("second.mp3", tagged(await silence(), "Second", red)));
     await expect(page.getByText("second.mp3", { exact: true })).toBeVisible();
     expect((await shown(page, preview)).color).toBe("blue");
