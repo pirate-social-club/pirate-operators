@@ -19,6 +19,7 @@ test("an author's videos are paged, theirs alone and only while public", { timeo
     author = await authorOf(owner.cookie),
     stranger = await authorOf(other.cookie);
   env.PUBLIC_RESULTS = new PublicResultStore({
+    now: () => Date.now(),
     unreachable: chainUnreachable,
     places: { playback: 8, clips: 2 },
   });

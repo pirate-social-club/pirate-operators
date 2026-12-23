@@ -340,10 +340,7 @@ test(
     // The reply to the first pin was lost. A quick look is asked for, and it
     // finds that pin instead of adding the file again.
     assert.equal(wakes.at(-1), 2);
-    const [shown] = (await f.service.feed()).items;
-    // The public author id a song's manifest carries, and nothing of the account.
-    assert.equal(shown?.authorId, (await f.repository.get(record.id)).videoPost!.authorId);
-    assert.ok(!JSON.stringify(shown).includes(actor.accountId));
+    assert.equal((await f.service.feed()).items.length, 1);
     await f.service.process(record.id);
     assert.equal(adds, 2);
     assert.equal(posts.broadcasts() - songSends, 1);
@@ -429,7 +426,11 @@ test(
     await f.service.recover();
     assert.equal((await f.repository.get(legacy.id)).state, "expired");
     assert.equal((await f.repository.get(privateTake.id)).state, "expired");
-    assert.equal((await f.service.feed()).items[0]?.id, record.id);
+    const [shown] = (await f.service.feed()).items;
+    assert.equal(shown?.id, record.id);
+    // The public author id a song's manifest carries, and nothing of the account.
+    assert.equal(shown?.authorId, event.authorId);
+    assert.ok(!JSON.stringify(shown).includes(actor.accountId));
     assert.equal(adds, 2);
     const ready = await f.repository.get(record.id);
     assert.equal(await f.media.head(legacy.sourceKey!), null);
