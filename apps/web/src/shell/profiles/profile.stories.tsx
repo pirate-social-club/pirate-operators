@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, within } from "storybook/test";
+import { expect, waitFor, within } from "storybook/test";
 import { ProfileCompositionInput } from "../../../test/profile-composition-inputs.tsx";
 
 // Reused from origin/main (`f4605c0`): real CommunityProfilePage over a
@@ -28,8 +28,12 @@ export const Populated: Story = {};
 export const WithPosts: Story = {
   args: { scenario: "with-posts" },
   play: async ({ canvasElement }) => {
-    const posts = await within(canvasElement).findAllByRole("article");
-    await expect(posts.map((post) => post.getAttribute("data-community-post"))).toEqual(["video-1", "song-2", "video-5", "song-26"]);
+    // The songs are there at once; the videos join them.
+    await waitFor(() =>
+      expect(
+        within(canvasElement).getAllByRole("article").map((post) => post.getAttribute("data-community-post")),
+      ).toEqual(["video-1", "song-2", "video-5", "song-26"]),
+    );
   },
 };
 export const NoNameYet: Story = { args: { scenario: "empty" } };
