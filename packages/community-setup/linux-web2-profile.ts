@@ -136,6 +136,9 @@ export interface LinuxWeb2Installation {
     activationDigest: string,
   ): Promise<LinuxWeb2Observation & { restartElapsedMs?: number }>;
   status(selection: LinuxWeb2PlanSelection): Promise<LinuxWeb2Observation>;
+  /** Whether this process now serves the signed Handshake redirect. Undefined
+   * until the public ingress has started. This says nothing about DNS. */
+  handshakeRedirectServed?(): boolean | undefined;
   close(): Promise<void>;
 }
 

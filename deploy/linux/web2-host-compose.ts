@@ -57,6 +57,8 @@ export interface HostFacts {
   ensMirrorAdmissionFile?: string;
   /** SHA-256 of that file, measured just before composition. */
   ensMirrorAdmissionSha256?: string;
+  /** The page that setup packed itself, so the operator cannot list it. */
+  ensMirrorRootCid?: string;
   /** The optional Handshake name that redirects to this site. */
   redirect?: HnsRedirectTls;
 }
@@ -332,7 +334,9 @@ export async function composeHost(input: {
     origins.push("https://bridge.very.org", "https://verify.very.org", quicknetRelayOrigin, rewards.rpcUrl);
   }
 
-  const ensMirror = await hostEnsMirror({ mirrors: services.mirrors, admissionFile: facts.ensMirrorAdmissionFile,
+  const root = facts.ensMirrorRootCid, listed = services.mirrors ?? [];
+  const mirrors = root === undefined || listed.includes(root) ? services.mirrors : hostMirrors([...listed, root]);
+  const ensMirror = await hostEnsMirror({ mirrors, admissionFile: facts.ensMirrorAdmissionFile,
     admissionSha256: facts.ensMirrorAdmissionSha256,
     trust: issuer.trust, installationId, origin, communityId: identities.communityId,
     sourceHead: bootstrap.sourceHead });

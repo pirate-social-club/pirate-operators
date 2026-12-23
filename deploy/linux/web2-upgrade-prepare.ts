@@ -572,7 +572,7 @@ async function inspectTarArchiveWithoutExtraction(
       ? rawStream.pipe(createGunzip())
       : rawStream;
 
-    let buffer = Buffer.alloc(0);
+    let buffer: Buffer = Buffer.alloc(0);
     let expandedBytes = 0;
     let state: "header" | "body" | "pad" = "header";
     let remaining = 0;

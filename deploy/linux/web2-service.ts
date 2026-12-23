@@ -294,6 +294,7 @@ export async function createWeb2BootstrapInstallation(
     }
   }
   const port: LinuxWeb2Installation = {
+    handshakeRedirectServed: () => installation?.handshakeRedirectServed?.(),
     stateWriterConflicts: () => exclusive(() => binder.stateWriterConflicts()),
     checkRegisteredApproval: (selection, commitment) =>
       exclusive(async () => {
@@ -790,6 +791,7 @@ export async function launchWeb2LocalInstallation(
         runtime.wizardDirectory,
         inputs.binding,
         inputs.communityEnsMirror,
+        storage?.vault,
       );
     }
     const paired = await startPairedOperator({

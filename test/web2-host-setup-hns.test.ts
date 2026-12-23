@@ -10,6 +10,7 @@ import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts"
 import { renderPublicIngress } from "../deploy/linux/public-ingress.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
 import { composeHost, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import { handshakeRecords } from "../apps/community-wizard/server/web2-handshake-records.ts";
 import { createHostIdentities, createRedirectLeaf, redirectRecords } from "../deploy/linux/web2-host-keys.ts";
 import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
 
@@ -149,6 +150,10 @@ test("the redirect leaf names exactly one host for thirty years and its records 
   assert.deepEqual(made.allowedSpkiSha256, [spki]);
   assert.deepEqual(redirectRecords(made, serverIpv4), [
     "club.77c. A 203.0.113.10", "_443._tcp.club.77c. TLSA 3 1 1 " + spki]);
+  // The Wizard shows the same records, without the final dots.
+  assert.deepEqual(handshakeRecords(made, serverIpv4), { hostname: "club.77c", records: [
+    { type: "A", at: "club.77c", value: serverIpv4 },
+    { type: "TLSA", at: "_443._tcp.club.77c", value: "3 1 1 " + spki }] });
 
   // Repeating reports the same leaf. Setup never replaces a published key.
   assert.deepEqual(await createRedirectLeaf(join(base, "redirect"), "club.77c"), made);

@@ -114,6 +114,8 @@ export async function hostedWizardFixture(
     ordinaryPublishing?: boolean;
     /** The host's check of the operator's delivery. Absent where none is needed. */
     publishingDelivery?: Web2SetupInputs["publishingDelivery"];
+    /** The Handshake name of the signed policy. Null when it has none. */
+    handshake?: Web2SetupInputs["handshake"];
     settlementReadMs?: number;
     grantWindowSeconds?:number;
     grantPostFeeWei?:string;
@@ -766,6 +768,7 @@ export async function hostedWizardFixture(
     const inputs = {
       policy,
       ...(options.settlementReadMs ? { settlementReadMs: options.settlementReadMs } : {}),
+      ...(options.handshake === undefined ? {} : { handshake: options.handshake }),
       ...(options.observeInstallationAttempts ? {installation:{prepare:installationUnavailable,apply:installationUnavailable,status:installationUnavailable,close:async()=>{}}} : scriptedPort ? {installation:scriptedPort} : {}),
       ...(options.signingOrigin ? {signingOrigin:options.signingOrigin} : {}),
       ...(options.signingClosureSha256 !== undefined ? { signingClosureSha256: options.signingClosureSha256 } : {}),

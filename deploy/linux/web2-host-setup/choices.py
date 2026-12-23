@@ -36,7 +36,7 @@ def load_choices(path):
         raise Stop("choices_unreadable")
     c = closed(raw, ("schema", "hostname", "serverIpv4", "shipment", "features"),
                ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports",
-                "ensMirrorAdmissionFile", "hnsHostname"))
+                "ensMirrorAdmissionFile", "hnsHostname", "ensName", "ensKey", "ensRpcUrl"))
     require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
     label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
@@ -79,6 +79,19 @@ def load_choices(path):
         absolute(c["caddy"])
     if "ensMirrorAdmissionFile" in c:
         require(len(absolute(c["ensMirrorAdmissionFile"])) <= 1024, "choices_path_invalid")
+    if "ensName" in c:
+        # The service checks the full ENS rules. This stops a typing error early.
+        require(type(c["ensName"]) is str and len(c["ensName"]) <= 253
+                and re.fullmatch(rf"(?:{label}\.)+eth", c["ensName"]), "choices_ens_name_invalid")
+        # Setup makes this admission itself, so a second one could contradict it.
+        require("ensMirrorAdmissionFile" not in c, "choices_ens_name_and_admission_file")
+    require("ensName" in c or not {"ensKey", "ensRpcUrl"} & c.keys(), "choices_ens_name_missing")
+    if "ensKey" in c:
+        key = closed(c["ensKey"], ("label", "ipns"))
+        require(type(key["label"]) is str and re.fullmatch("[A-Za-z0-9._-]{1,128}", key["label"])
+                and type(key["ipns"]) is str and re.fullmatch("k(?:51|2k4)[0-9a-z]{40,80}", key["ipns"]), "choices_ens_key_invalid")
+    if "ensRpcUrl" in c:
+        https(c["ensRpcUrl"])
     ports = {"front": 8789, "inner": 8790, "upstream": 29443, **closed(c.get("ports", {}), (), ("front", "inner", "upstream"))}
     require(all(type(n) is int and 1024 <= n <= 65535 for n in ports.values()) and len(set(ports.values())) == 3,
             "choices_ports_invalid")

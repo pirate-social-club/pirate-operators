@@ -235,6 +235,7 @@ interface BuildInputsDoc {
     executable?: boolean;
   }>;
   wizardFiles: Array<{ source: string; path: string; sha256: string }>;
+  listenerFiles?: Array<{ source: string; path: string; sha256: string }>;
   nativeModules: Array<{ source: string; output: string; sha256: string }>;
   node: { path: string; sha256: string };
   native: { path: string; sha256: string };
@@ -390,6 +391,14 @@ function normalizeBuildInputs(doc: BuildInputsDoc): Record<string, unknown> {
     wizardFiles: doc.wizardFiles
       .map((w) => ({ path: w.path, sha256: w.sha256 }))
       .sort((a, b) => a.path.localeCompare(b.path)),
+    // Absent, not empty, so a release without the page keeps its digest.
+    ...(doc.listenerFiles
+      ? {
+          listenerFiles: doc.listenerFiles
+            .map((l) => ({ path: l.path, sha256: l.sha256 }))
+            .sort((a, b) => a.path.localeCompare(b.path)),
+        }
+      : {}),
     nativeModules: doc.nativeModules
       .map((n) => ({ output: n.output, sha256: n.sha256 }))
       .sort((a, b) => a.output.localeCompare(b.output)),
@@ -1368,6 +1377,13 @@ export async function buildAndVerifyWeb2Release(
     for (const w of buildInputs.wizardFiles) {
       insist(
         onDisk.files["wizard/" + w.path] === w.sha256,
+        "web2_release_build_inventory_disk_mismatch",
+        409,
+      );
+    }
+    for (const l of buildInputs.listenerFiles ?? []) {
+      insist(
+        onDisk.files["listener/" + l.path] === l.sha256,
         "web2_release_build_inventory_disk_mismatch",
         409,
       );

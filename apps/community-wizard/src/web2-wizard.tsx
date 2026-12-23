@@ -39,8 +39,8 @@ import {
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
 import type { Web2EnsMirrorOutcome } from "../server/web2-ens-mirror.ts";
-import { ensActionErrorAlert } from "./setup/ens-mirror-model.ts";
-import { EnsMirrorPage, EnsMirrorRow, ensPublishAlert } from "./setup/ens-mirror.tsx";
+import { ENS_BLOCKED, ensPageState, ensRefusal, type EnsBlocked } from "./setup/ens-mirror-model.ts";
+import { EnsPage, EnsRow, type EnsPublishState } from "./setup/ens-pages.tsx";
 import {
   AddDomainPage,
   AddressesPage,
@@ -78,6 +78,7 @@ import {
   type SessionCountdownAnchor,
 } from "./setup/session-status.ts";
 import { PublishingGapPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
+import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { StorageRow } from "./setup/storage-row.tsx";
 import {
@@ -185,7 +186,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [telegramError, setTelegramError] = createSignal<TelegramError | TelegramRefusal>();
   const [telegramDisconnectError, setTelegramDisconnectError] = createSignal<string>();
   const [ensMirrorOpen, setEnsMirrorOpen] = createSignal(false);
-  const [ensPublishError, setEnsPublishError] = createSignal<string>();
+  const [handshakeOpen, setHandshakeOpen] = createSignal(false);
+  const [ensPublish, setEnsPublish] = createSignal<EnsPublishState>();
+  const [ensRefused, setEnsRefused] = createSignal<EnsBlocked>();
+  const [ensChecking, setEnsChecking] = createSignal(false);
+  const [ensCheckFailed, setEnsCheckFailed] = createSignal(false);
   const [telegramCleanupAutoTried, setTelegramCleanupAutoTried] = createSignal(false);
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
   const [confirmedTelegram, setConfirmedTelegram] = createSignal(confirmedTelegramRequest());
@@ -268,7 +273,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     },
   });
   const telegram = () => view()?.telegram ?? null;
-  const ensMirror = () => view()?.ensMirror ?? null;
+  const ensPage = () => ensPageState(view()?.ensMirror);
+  const handshake = () => view()?.handshake;
   const supportedNames = () => {
     const v = view();
     const kinds = v?.supportedCommunityAddresses;
@@ -816,45 +822,76 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   // Community Telegram bot (once live) -----------------------------------
   const telegramBusy = () => busy() || Boolean(view()?.busy);
   const skippedTelegram = () => telegramSkipped() === view()?.selection?.communityId;
+  /** One ENS action. Null means that it was not sent or the session ended. */
   async function ensMirrorAct(
     action: Web2EnsMirrorOutcome["action"],
-    input: Record<string, unknown>,
-  ): Promise<Web2EnsMirrorOutcome | null> {
+    input: object,
+  ): Promise<{ outcome: Web2EnsMirrorOutcome } | { code?: string } | null> {
     if (busy() || Boolean(view()?.busy)) return null;
     setBusy(true);
-    setEnsPublishError(undefined);
     try {
-      const snap = await send(action, input);
+      const snap = await send(action, { ...input });
       setSnapshot(snap);
       const reply = snap.view.outcome;
-      if (reply && reply.action.startsWith("ens-")) {
-        const ensOutcome = reply as Web2EnsMirrorOutcome;
-        if (ensOutcome.action === "ens-publish" && ensOutcome.state === "unavailable") {
-          setEnsPublishError(ensPublishAlert(ensOutcome.errorCode));
-        }
-        return ensOutcome;
-      }
-      return null;
+      return reply?.action === action ? { outcome: reply as Web2EnsMirrorOutcome } : {};
     } catch (e) {
       if (isWeb2SessionEnded(e)) {
         setFailure({ kind: "session-ended" });
         return null;
       }
-      setEnsPublishError(
-        ensActionErrorAlert(stoppedFailureFromError(e).code) ??
-          (e instanceof Error && e.message
-            ? e.message
-            : "Couldn’t complete that ENS mirror action right now. Try again."),
-      );
-      try {
-        setSnapshot(await api.state());
-      } catch (lost) {
-        if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
-      }
-      return null;
+      const code = stoppedFailureFromError(e).code;
+      await readEnsAgain();
+      return code ? { code } : {};
     } finally {
       setBusy(false);
     }
+  }
+  async function readEnsAgain(): Promise<boolean> {
+    try {
+      setSnapshot(await api.state());
+      return true;
+    } catch (lost) {
+      if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" });
+      return false;
+    }
+  }
+  function openEns() {
+    setEnsPublish(undefined);
+    setEnsRefused(undefined);
+    setEnsCheckFailed(false);
+    setEnsMirrorOpen(true);
+    // Storage or the site can have changed since the last read. This only reads.
+    if (ensPage()?.blocked) void ensMirrorAct("ens-refresh", {});
+  }
+  async function publishEns() {
+    const input = ensPage()?.publishInput;
+    if (!input || busy() || Boolean(view()?.busy)) return;
+    setEnsRefused(undefined);
+    setEnsPublish({ state: "publishing" });
+    const result = await ensMirrorAct("ens-publish", input);
+    if (result && "outcome" in result && result.outcome.action === "ens-publish") {
+      setEnsPublish(
+        result.outcome.state === "unavailable" ? { state: "failed", code: result.outcome.errorCode } : undefined,
+      );
+      return;
+    }
+    const refused = result && "code" in result ? ensRefusal(result.code) : undefined;
+    setEnsRefused(refused);
+    // A page that is no longer due was published, although its reply was lost.
+    setEnsPublish(refused || !result || !ensPage()?.publishInput ? undefined : { state: "unconfirmed" });
+  }
+  /** Reads what the server recorded. It never publishes again by itself. */
+  async function checkEnsPublish() {
+    setEnsPublish({ state: "checking" });
+    const read = await readEnsAgain();
+    setEnsPublish(read && !view()?.busy ? undefined : { state: "unconfirmed" });
+  }
+  async function checkEns() {
+    setEnsCheckFailed(false);
+    setEnsChecking(true);
+    const result = await ensMirrorAct("ens-check", {});
+    setEnsCheckFailed(Boolean(result && !("outcome" in result)));
+    setEnsChecking(false);
   }
   /** The optional step before the finish page. */
   const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram() });
@@ -1939,6 +1976,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "addresses"}>
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
+                  handshakeName={handshake() === null ? null : handshake()?.hostname}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go("add-domain")}
                   onContinue={() => void leaveAddresses()}
@@ -2133,34 +2171,53 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         />
                       )}
                     </Show>
-                    <Show when={ensMirror()}>
-                      {(mirror) => (
-                        <EnsMirrorRow
-                          onOpen={() => {
-                            setEnsPublishError(undefined);
-                            setEnsMirrorOpen(true);
-                          }}
-                          view={mirror()}
+                    <Show when={handshake()}>
+                      {(name) => (
+                        <HandshakeRow
+                          name={name().hostname}
+                          onOpen={() => setHandshakeOpen(true)}
+                          redirectRunning={name().redirectRunning}
                         />
+                      )}
+                    </Show>
+                    <Show when={view()?.ensMirror && !ensPage()}>
+                      <p class="text-sm leading-5 text-muted-foreground">No ENS name.</p>
+                    </Show>
+                    <Show when={view()?.ensMirrorDown}>
+                      <p class="text-sm leading-5 text-muted-foreground">{ENS_BLOCKED["not-set-up"]}</p>
+                    </Show>
+                    <Show when={ensPage()}>
+                      {(ens) => (
+                        <EnsRow check={ens().check} content={ens().content} name={ens().name} onOpen={openEns} />
                       )}
                     </Show>
                   </StatusPage>
                 }
               >
-                <Match when={ensMirrorOpen() && ensMirror()}>
-                  {(mirror) => (
-                    <EnsMirrorPage
-                      busy={busy() || Boolean(view()?.busy)}
-                      onBack={() => {
-                        setEnsPublishError(undefined);
-                        setEnsMirrorOpen(false);
-                      }}
-                      onCheck={() => void ensMirrorAct("ens-check", {})}
-                      onRefresh={() => void ensMirrorAct("ens-refresh", {})}
-                      onPublish={(input) => void ensMirrorAct("ens-publish", input)}
-                      onSelectEns={(ens) => void ensMirrorAct("ens-select", { ens })}
-                      publishError={ensPublishError()}
-                      view={mirror()}
+                <Match when={handshakeOpen() && handshake()}>
+                  {(name) => (
+                    <HandshakePage
+                      name={name().hostname}
+                      onBack={() => setHandshakeOpen(false)}
+                      records={name().records}
+                      redirectRunning={name().redirectRunning}
+                    />
+                  )}
+                </Match>
+                <Match when={ensMirrorOpen() && ensPage()}>
+                  {(ens) => (
+                    <EnsPage
+                      blocked={ensRefused() ?? ens().blocked}
+                      check={ensCheckFailed() ? "unavailable" : ens().check}
+                      checking={ensChecking()}
+                      content={ens().content}
+                      name={ens().name}
+                      onBack={() => setEnsMirrorOpen(false)}
+                      onCheck={() => void checkEns()}
+                      onCheckPublish={() => void checkEnsPublish()}
+                      onPublish={ens().publishInput ? () => void publishEns() : undefined}
+                      publish={ensPublish()}
+                      renewal={ens().renewal}
                     />
                   )}
                 </Match>

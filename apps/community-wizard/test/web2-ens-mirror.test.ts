@@ -41,15 +41,12 @@ import {
   type Web2EnsMirrorSelection,
 } from "../server/web2-ens-mirror.ts";
 import {
-  ensActionErrorAlert,
-  ensCheckAlert,
+  ENS_FAILED,
   ensContentValue,
   ensMirrorIsConnected,
-  ensPublishAlert,
-  ensRecordStatus,
+  ensPageState,
+  ensRefusal,
   ensRenewalAlert,
-  ensRowSummary,
-  normalizeEnsMirrorName,
 } from "../src/setup/ens-mirror-model.ts";
 
 // Failure modes this offline integration suite protects against:
@@ -502,9 +499,7 @@ test("enforces provider validators, busy serialization, 502 malformed provider r
   ]) {
     const classified = classifyEnsPublishOutage(new Error(code));
     assert.equal(classified, "ens_mirror_ipns_key_custody_conflict");
-    const alert = ensPublishAlert(classified) ?? "";
-    assert.match(alert, /Verify key custody/i);
-    assert.match(alert, /do not create a replacement key/i);
+    assert.match(ENS_FAILED[classified], /Don’t create a new one/);
   }
   assert.equal(
     classifyEnsPublishOutage(new Error("ens_key_missing")),
@@ -991,14 +986,7 @@ test("verifies signed admission, opens production mirror, derives successor mirr
 test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmission=admitted for Connected", async () => {
   const fx = await makeFixtureArtifacts();
 
-  assert.equal(normalizeEnsMirrorName("  Harbor.ETH  "), "harbor.eth");
-  assert.equal(normalizeEnsMirrorName("songs.example.com"), null);
   assert.equal(ensContentValue(fx.ipnsKey), `ipns://${fx.ipnsKey}`);
-  assert.equal(ensRecordStatus("found"), "Found");
-  assert.equal(ensRecordStatus("missing"), "Not found yet");
-  assert.equal(ensRecordStatus("elsewhere"), "Points elsewhere");
-  assert.equal(ensRecordStatus("unavailable"), undefined);
-  assert.match(ensCheckAlert("harbor.eth", "unavailable") ?? "", /Couldn’t check ENS right now/);
 
   const baseView = {
     state: "published" as const,
@@ -1023,14 +1011,16 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
   };
 
   assert.equal(ensMirrorIsConnected(baseView), true);
-  assert.equal(ensRowSummary(baseView).connected, true);
-  assert.equal(ensRowSummary(baseView).statusLabel, "Connected");
+  const shown = ensPageState(baseView);
+  assert.deepEqual(shown, { name: "harbor.eth", content: `ipns://${fx.ipnsKey}`, check: "found" });
+  assert.equal(ensPageState({ ...baseView, ens: null }), null, "a name is never entered here");
+  assert.equal(ensPageState(null), null);
 
   // Pending mirror admission must NOT show Connected.
   const pendingMirror = { ...baseView, mirrorAdmission: "pending" as const };
   assert.equal(ensMirrorIsConnected(pendingMirror), false);
-  assert.equal(ensRowSummary(pendingMirror).connected, false);
-  assert.equal(ensRowSummary(pendingMirror).statusLabel, "Mirror pending");
+  assert.equal(ensPageState(pendingMirror)?.check, undefined);
+  assert.equal(ensPageState(pendingMirror)?.blocked, "update-pending");
 
   // Published CID mismatch with newer checked CID must NOT show Connected.
   const outdatedPublish = {
@@ -1038,15 +1028,34 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
     published: { ...baseView.published, rootCid: fx.priorMirrorCid },
   };
   assert.equal(ensMirrorIsConnected(outdatedPublish), false);
-  assert.equal(ensRowSummary(outdatedPublish).connected, false);
-  assert.equal(ensRowSummary(outdatedPublish).statusLabel, "Update pending");
+  assert.equal(ensPageState(outdatedPublish)?.check, undefined);
+  assert.deepEqual(ensPageState(outdatedPublish)?.publishInput, {
+    confirmPublish: true,
+    expectedEns: "harbor.eth",
+    expectedRootCid: fx.rootCid,
+    expectedCarSha256: fx.carSha256,
+  });
 
   // Stale (>168h, or >48h for pre-upgrade entries) publication evidence must NOT show Connected.
   const stalePublish = { ...baseView, publishedStale: true };
   assert.equal(ensMirrorIsConnected(stalePublish), false);
-  assert.equal(ensRowSummary(stalePublish).connected, false);
-  assert.equal(ensRowSummary(stalePublish).statusLabel, "Refresh overdue");
-  assert.match(ensRenewalAlert(stalePublish) ?? "", /overdue/i);
+  assert.equal(ensPageState(stalePublish)?.check, undefined);
+  assert.equal(ensPageState(stalePublish)?.publishInput?.expectedRootCid, fx.rootCid);
+  assert.equal(ensRenewalAlert(stalePublish), "This name may no longer open your page.");
+
+  // A record that points elsewhere is named and never blocks a publication.
+  const elsewhere = ensPageState({ ...outdatedPublish, check: { outcome: "elsewhere", checkedAt: 1 } });
+  assert.equal(elsewhere?.check, "elsewhere");
+  assert.equal(elsewhere?.blocked, undefined);
+  assert(elsewhere?.publishInput);
+  for (const [change, blocked] of [
+    [{ checkedListener: null }, "page-missing"],
+    [{ storageReady: false }, "storage-missing"],
+  ] as const) {
+    const state = ensPageState({ ...stalePublish, ...change });
+    assert.equal(state?.blocked, blocked);
+    assert.equal(state?.publishInput, undefined);
+  }
 
   // Non-stale automatic refresh retry surfaces a terse retry alert without losing Connected.
   const retryingPublish = {
@@ -1061,8 +1070,7 @@ test("UI helpers require check=found, publishedCid=checkedCid, and mirrorAdmissi
     },
   };
   assert.equal(ensMirrorIsConnected(retryingPublish), true);
-  assert.match(ensRenewalAlert(retryingPublish) ?? "", /IPNS storage key/i);
-  assert.match(ensRenewalAlert(retryingPublish) ?? "", /retrying/i);
+  assert.equal(ensRenewalAlert(retryingPublish), ENS_FAILED.ens_mirror_storage_auth_failed);
 });
 
 test("unattended renewal requires prior explicit publish, refreshes at 24h under live admission, backs off on failure without hot loop, and catches up on restart", async (t) => {
@@ -2066,28 +2074,61 @@ test("act('ens-publish') calls verifyAdmission before loadCar and ipnsCredential
   assert.equal(providerCalls, 0);
 });
 
-test("ensActionErrorAlert maps server action error codes to terse plain copy", () => {
-  const mappedCodes = [
-    "web2_ens_mirror_busy",
-    "ens_mirror_car_digest_mismatch",
-    "ens_mirror_receipt_selection_mismatch",
-    "ens_mirror_name_changed",
-    "web2_ens_mirror_admission_pin_mismatch",
-    "web2_ens_mirror_live_community_required",
-    "media_storage_unavailable",
-    "ens_mirror_credential_unavailable",
-  ] as const;
+test("only refusals that prove nothing was published are named, and every other error stays unconfirmed", () => {
+  for (const [code, blocked] of [
+    ["ens_mirror_credential_unavailable", "storage-missing"],
+    ["media_storage_unavailable", "storage-missing"],
+    ["ens_mirror_car_digest_mismatch", "page-missing"],
+    ["ens_mirror_receipt_selection_mismatch", "page-missing"],
+    ["ens_mirror_name_changed", "page-missing"],
+    ["web2_ens_mirror_admission_pin_mismatch", "page-missing"],
+    ["web2_ens_mirror_live_community_required", "not-set-up"],
+    // Another publication may be running, or the reply may be lost.
+    ["web2_ens_mirror_busy", undefined],
+    ["ens_mirror_provider_response_invalid", undefined],
+    ["unmapped_code", undefined],
+    [undefined, undefined],
+  ] as const) assert.equal(ensRefusal(code), blocked, String(code));
+});
 
-  for (const code of mappedCodes) {
-    const alert = ensActionErrorAlert(code);
-    assert.equal(typeof alert, "string", `expected copy for ${code}`);
-    assert.ok((alert ?? "").length > 0, `expected non-empty copy for ${code}`);
-    assert.equal(alert?.includes(code), false, `must not leak raw code ${code}`);
-    assert.equal(alert?.includes("_"), false, `must not leak raw identifiers for ${code}`);
-  }
+test("a name signed at host setup replaces a saved one and cannot be changed in the Wizard", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-fixed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fx = await makeFixtureArtifacts();
+  const open = (ens?: string) =>
+    createWeb2EnsMirrorSetup({
+      directory: dir,
+      ipnsCredential: makeIpnsCredential(SECRET_TOKEN),
+      checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+      ensConfig: { rpcUrl: RPC_URL, keyLabel: "listener", allowCreate: true, ...(ens ? { ens } : {}) },
+      mirrorAdmission: { checkAdmission: async () => ({ state: "admitted" }) },
+      fetcher: async () => {
+        throw new Error("no request expected");
+      },
+    });
+  // A host without a fixed name keeps the name that its owner saved.
+  const earlier = await open();
+  await earlier.act("ens-select", { ens: "earlier-test.eth" }, fx.selection);
+  assert.equal((await (await open()).read(fx.selection)).ens, "earlier-test.eth");
 
-  assert.equal(ensActionErrorAlert(undefined), undefined);
-  assert.equal(ensActionErrorAlert("unmapped_code"), undefined);
+  const fixed = await open("community-test.eth");
+  assert.equal((await fixed.read(fx.selection)).ens, "community-test.eth");
+  const refused = (code: string) => (error: unknown) => error instanceof CommunityError && error.code === code;
+  await assert.rejects(fixed.act("ens-select", { ens: "other-test.eth" }, fx.selection), refused("ens_mirror_name_fixed"));
+  await assert.rejects(
+    fixed.act("ens-publish", { confirmPublish: true, expectedEns: "earlier-test.eth", expectedRootCid: fx.rootCid,
+      expectedCarSha256: fx.carSha256 }, fx.selection),
+    refused("ens_mirror_name_changed"),
+  );
+  assert.equal((await fixed.read(fx.selection)).ens, "community-test.eth");
+  // The signed text must be the name itself.
+  for (const ens of ["Community-Test.eth", " community-test.eth", "community-test.com", ""])
+    await assert.rejects(async () => createWeb2EnsMirrorSetup({
+      directory: dir,
+      ipnsCredential: makeIpnsCredential(SECRET_TOKEN),
+      checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
+      ensConfig: { rpcUrl: RPC_URL, keyLabel: "listener", allowCreate: true, ens },
+    }), CommunityError, ens);
 });
 
 test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publish/renewal alerts", async (t) => {
@@ -2151,10 +2192,7 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
   });
   assert.equal(listCalls, 1);
   if (outcome.action === "ens-publish" && outcome.state === "unavailable") {
-    assert.equal(
-      ensPublishAlert(outcome.errorCode),
-      "Filebase IPNS name limit reached. Remove an unused IPNS name or upgrade your Filebase plan, then try again.",
-    );
+    assert.equal(ENS_FAILED[outcome.errorCode], "Filebase allows no further name on this plan.");
   }
 
   const parsedRenewal = parseRenewalState({
@@ -2191,10 +2229,10 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
   };
   assert.equal(
     ensRenewalAlert({ ...baseView, publishedStale: true }),
-    "IPNS refresh is overdue. Filebase IPNS name limit reached.",
+    "This name may no longer open your page. Filebase allows no further name on this plan.",
   );
   assert.equal(
     ensRenewalAlert({ ...baseView, publishedStale: false }),
-    "Filebase IPNS name limit reached. Retrying IPNS refresh.",
+    "Filebase allows no further name on this plan.",
   );
 });
