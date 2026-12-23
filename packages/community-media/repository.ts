@@ -12,13 +12,6 @@ import { PUBLIC_RETENTION_MS, requireMedia } from "./validation.ts";
 export interface MediaReservationFence {
   sql: string;
   values: (string | number | null)[];
-  /** Further limits of that runtime, each with its own refusal. */
-  limits?: MediaLimit[];
-}
-export interface MediaLimit {
-  code: string;
-  sql: string;
-  values: (string | number | null)[];
 }
 const DAY_MS = 86_400_000;
 const defaultQuota = {
@@ -52,11 +45,7 @@ const stored = `CASE WHEN json_extract(body,'$.sourceKey') IS NOT NULL
 /** Every upload and Dance release meets these limits in the statement that
  * records it. Each names its own refusal. None looks at a member's posted
  * videos beyond today's, and a community that is over a limit keeps all it has. */
-export function mediaCapacity(
-  record: MediaRecord,
-  quota?: MediaQuota,
-  further: MediaLimit[] = [],
-) {
+export function mediaCapacity(record: MediaRecord, quota?: MediaQuota) {
   const { perAccount, perCommunity, perAccountDaily, bytesPerCommunity } = {
     ...defaultQuota,
     ...quota,
@@ -70,8 +59,7 @@ export function mediaCapacity(
   const { communityId, accountId, createdAt } = record;
   const count = (where: string) =>
     `(SELECT count(*) FROM community_media WHERE community_id=? AND ${where}) < ?`;
-  const limits: MediaLimit[] = [
-    ...further,
+  const limits = [
     {
       code: "media_capacity_full_unfinished",
       sql: count(`account_id=? AND ${unfinished}`),
@@ -146,7 +134,7 @@ export class MediaRepository {
     quota?: MediaQuota,
     fence?: MediaReservationFence,
   ): Promise<MediaRecord> {
-    const capacity = mediaCapacity(record, quota, fence?.limits);
+    const capacity = mediaCapacity(record, quota);
     // Capacity is reserved in the same statement as intent. Uncollected and
     // pending-erasure bytes retain capacity until the recovery sweep removes them.
     const guard = fence ? `AND (${fence.sql})` : "";
