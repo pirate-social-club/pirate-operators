@@ -1,8 +1,7 @@
 // Run from the reviewed checkout. The operator login opens only the reader.
 // POSIX exec replaces this process, preserving the command's streams and status.
-import { createHash } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { InfisicalTarget } from "../packages/community/infisical-target.ts";
 import type { openInfisicalCli } from "./launch-deploy.ts";
@@ -57,9 +56,7 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
   const [script, fixed, names] = routes[route as keyof typeof routes];
   // Validate the child option names without rewriting or forwarding an action.
   const remaining = new Set([loginProject, ...names.map(name => "--" + name)]);
-  const clientPin = "--client-id-sha256";
-  const toolsPin = "--tested-tools-list-sha256";
-  const optional = new Set([siteOption, environmentOption, clientPin, toolsPin]);
+  const optional = new Set([siteOption, environmentOption]);
   const parsed = new Map<string, string>();
   const forwarded: string[] = [];
   for (let i = 0; i < values.length; i += 2) {
@@ -67,7 +64,7 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
     if (!(remaining.delete(key) || optional.delete(key)) || !value || value.startsWith("-"))
       return "managed_login_arguments_refused";
     parsed.set(key, value);
-    if (key !== toolsPin && key !== clientPin && key !== loginProject && key !== siteOption && key !== environmentOption) forwarded.push(key, value);
+    if (key !== loginProject && key !== siteOption && key !== environmentOption) forwarded.push(key, value);
   }
   if (remaining.size) return "managed_login_arguments_refused";
   const file = parsed.get("--config")!, commitment = parsed.get("--commitment")!;
@@ -85,30 +82,11 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
   const login: Record<string, string> = {};
   for (const key of loginNames) if (env[key] !== undefined) login[key] = env[key];
   const reader = new URL("launch-deploy.ts", readerDirectory);
-  let command = fileURLToPath(new URL("../harness/" + script, readerDirectory));
+  const command = fileURLToPath(new URL("../harness/" + script, readerDirectory));
   let open: typeof openInfisicalCli;
   let target: InfisicalTarget;
   let prefix: string | undefined;
   try {
-    // The package and the later health check both depend on the original
-    // absolute dependency directory. The break checks the complete archive.
-    // Recheck its pinned list and the fixed command here before opening login.
-    if (parsed.has(toolsPin)) {
-      const root = process.cwd(), path = "harness/" + script;
-      if (!parsed.has(clientPin) || await realpath(root) !== root || process.execPath !== join(root, "bin/node"))
-        return "managed_login_checkout_refused";
-      const list = await readFile(join(root, "SHA256SUMS"));
-      if (createHash("sha256").update(list).digest("hex") !== parsed.get(toolsPin))
-        return "managed_login_checkout_refused";
-      const entries = list.toString("utf8").split("\n");
-      for (const name of [path, "bin/node"]) {
-        const file = join(root, name);
-        const digest = createHash("sha256").update(await readFile(file)).digest("hex");
-        if (await realpath(file) !== file || !entries.includes(digest + "  " + name))
-          return "managed_login_checkout_refused";
-      }
-      command = join(root, path);
-    }
     if (!process.execve || await realpath(reader) !== fileURLToPath(reader) || await realpath(command) !== command)
       return "managed_login_checkout_refused";
     const { readPrivateJSON } = await import(new URL("../deploy/linux/installed-records.ts", readerDirectory).href);
@@ -140,8 +118,6 @@ async function launchManagedLogin(argv: string[], env: NodeJS.ProcessEnv) {
     for (const secretName of machine) {
       const value = await read({ projectId, environment, secretPath, secretName });
       if (!value || value.length > 16384 || value.trim() !== value || /[\x00-\x1f]/.test(value)) return "managed_login_unavailable";
-      if (secretName === "INFISICAL_CLIENT_ID" && parsed.has(clientPin) &&
-        createHash("sha256").update(value).digest("hex") !== parsed.get(clientPin)) return "managed_login_identity_changed";
       child[secretName] = value;
     }
   } catch { return "managed_login_unavailable"; }

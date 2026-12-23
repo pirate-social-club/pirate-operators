@@ -8,7 +8,7 @@ import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import type { Ports } from "../harness/launch-break-inputs.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { SECRET_ROLES } from "../harness/launch-deploy.ts";
-import { resourcesFor, runtime, bindings, migrations } from "../harness/launch-break-rules.ts";
+import { resourcesFor, bindings } from "../harness/launch-break-rules.ts";
 import { machinePolicy } from "../harness/launch-break-approvals.ts";
 import { runBreak } from "../harness/launch-break.ts";
 
@@ -17,13 +17,12 @@ import { runBreak } from "../harness/launch-break.ts";
 // Use the real file and resume paths.
 // Only the command, provider and terminal boundaries are simulated.
 const forbidden: Record<string, string> = {
-  swapped: "sign", tested: "sign", wrongFolder: "sign", owner: "sign", publisher: "sign", policy: "sign", origin: "sign", learning: "sign", terms: "sign",
-  folder: "sign", binding: "sign", tracks: "sign", capture: "sign", others: "sign", name: "sign",
-  release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
+  tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
+  learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
   extraBinding: "init", bundle: "init", generation: "stage", credential: "stage", profile: "stage",
   foreign: "attach", signature: "recognition", activation: "attach",
 };
-for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
+for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "lost-registration", "lost-recognition", "lost-seal", "absent-registration", "absent-recognition", "absent-seal",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
@@ -43,88 +42,48 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
   const config = { app: { origin: "https://community.example" }, controller: "controller", publisher: "publisher", policies: { admission: "owner" } };
   const input = { plan: { config, uri: "ipfs://fixture" }, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
-  const preview = { binding: { hostInstallationId: site, communityId: id, enrollmentId: id, configUri: input.plan.uri, controller: config.controller, publisher: config.publisher, origin: config.app.origin } };
+  const preview = { binding: { hostInstallationId: site, communityId: id, enrollmentId: id, configUri: input.plan.uri, controller: scenario === "owner" ? "other" : config.controller,
+    publisher: scenario === "publisher" ? "other" : config.publisher, origin: scenario === "origin" ? "https://other.example" : config.app.origin } };
   await save(join(dir, "preview.json"), preview);
   const review = hashJson(preview);
-  const tools = { sourceHead: "a".repeat(40), sourceTree: "b".repeat(40), listSha256: "c".repeat(64) };
   const release = { sourceHead: "d".repeat(40), sourceTree: "e".repeat(40),
     artifactDigest: "0x" + "d".repeat(64), sourceDigest: "0x" + "e".repeat(64) };
-  const folders = { tested: "/tested/operator-tools", handoff: "/handoff/operator-tools" };
-  const testedTools = { schema: "pirate.operator-tools/1", sourceHead: release.sourceHead,
+  const tools = { schema: "pirate.operator-tools/1", sourceHead: release.sourceHead,
     sourceTree: release.sourceTree, listSha256: "f".repeat(64) };
-  const workers = { alchemy: id, publishing: id, recognition: id };
   const host = { schema: "pirate.linux-web2-install-plan/1", installationId: site, generation: 1,
     planId: "web2-" + id.slice(2), releaseArtifactDigest: release.artifactDigest, releaseSourceDigest: release.sourceDigest,
     draft: { name: site, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
   const files = {
-    testedTools: scenario === "tested" ? { ...testedTools, sourceHead: tools.sourceHead } : testedTools,
-    tools: { schema: "pirate.operator-tools/1", ...tools },
+    tools: scenario === "tested" ? { ...tools, sourceHead: "a".repeat(40) } : tools,
     release: { schema: "pirate.linux-web2-release-build-manifest/1", profile: "web2-first-song/1", ...release },
     request: { journal: dir, selection: { hostInstallationId: site, trust, preparation: input.plan } },
     policy: {}, rolePlan: { prefix, projectId: "11111111-1111-1111-1111-111111111111",
       automationProjectId: "22222222-2222-2222-2222-222222222222" }, identities: {}, serviceTrust: trust, inputsTrust: trust,
     credential: { ref: "service-auth", generation: 1, sha256: id },
-    services: { recognition: {}, learning: { contract: "learning" } },
+    services: { recognition: {}, ...(scenario === "songs-only" ? {} : { learning: scenario === "learning" ? {} : { contract: "learning" } }) },
     binding: { catalogOrigin: "https://catalog.example", projectId: "1", bucketId: "2" }, values: { recognition: { epoch: id, restoreAnchorSha256: id },
       publishing: { epoch: id, restoreAnchorSha256: id } },
     terms: { limits: {}, quotas: {}, requestCap: 1, validFrom: seconds - 60, expiresAt: seconds + 86400 * 7 },
-    others: { otherCatalogs: [] }, catalog: { reads: [{ url: "https://catalog.example/api/buckets/2",
-      capturedAtMs: now, response: { data: { num: 0 } } }] }, workers: {},
+    others: scenario === "others" ? { otherCatalogs: [], more: true } : { otherCatalogs: [] }, catalog: { reads: [{ url: "https://catalog.example/api/buckets/2",
+      capturedAtMs: now, response: { data: { num: scenario === "tracks" ? 1 : 0 } } }] }, workers: {},
   };
   const pins = Object.fromEntries(await Promise.all(Object.entries(files).map(async ([key, value]) => {
     const path = join(dir, key + ".json");
     return [key, { path, sha256: await save(path, value) }];
   })));
-  const base = { schema: "pirate.launch-break/1", pins, site, prefix, review,
+  const base = { schema: "pirate.launch-break/1", pins, site, name: site, prefix, review, clientId: "client", operatorProfile: "profile",
     admin: "fixture", state: "/state", admission: "registration", period: "first",
     publishingOrigin: "https://" + prefix + ".example", rpcOrigin: "https://rpc.example",
     projectId: "11111111-1111-1111-1111-111111111111", automationProject: "22222222-2222-2222-2222-222222222222",
     accountId: "a".repeat(32), cloudTokenId: "b".repeat(32), bootstrapTokenId: "c".repeat(32) };
-  const root = join(dir, "publishing-break"), folder = "/services/" + prefix;
-  const fixed = { packageDir: join(root, "package", "deployment"), stateDir: join(root, "state"),
-    accountId: base.accountId, cloudTokenId: base.cloudTokenId, bootstrapTokenId: base.bootstrapTokenId, installationId: site,
-    serviceTrust: trust, hostTrust: trust, inputsTrust: trust, publisherPolicy: {}, confirmation: "included" };
-  const receiver = { schema: "pirate.attended-managed-import/1", installationId: site,
-    managedInputsFile: "/state/service/service-secrets/managed-inputs.json", inputsTrust: trust,
-    credential: { keyReference: "service-auth", generation: 1, sha256: id } };
-  const locations = Object.fromEntries(SECRET_ROLES.map(name => [name, {
-    secretName: name === "CLOUDFLARE_API_TOKEN" ? "CLOUDFLARE_CREATE_TOKEN" : name,
-    secretPath: folder + (["PIRATE_WIZARD_STATE_PASSWORD", "ACRCLOUD_CATALOG_TOKEN"].includes(name) ? "/automation" : "/bootstrap"),
-  }]));
-  const bootstrap = { schema: "pirate.managed-bootstrap-plan/1", operation: "deploy", config: join(root, "config.json"),
-    target: { accountId: base.accountId, bootstrapTokenId: base.bootstrapTokenId, prefix, packageDir: fixed.packageDir,
-      stateDir: fixed.stateDir, bindingDigest: hashJson(files.binding) },
-    secrets: { siteUrl: "https://app.infisical.com", projectId: base.projectId,
-      automationProjectId: base.automationProject, environment: "staging", locations } };
-  const cloud = resourcesFor(prefix);
-  const rules = { tools, release, workers, folders, communityId: id, name: site, owner: config.controller, publisher: config.publisher, policy: "owner",
-    origin: config.app.origin, learning: "learning", termsDigest: hashJson(files.terms), fixed, receiver, runtime, bootstrap, cloud,
-    bindings, migrations, accounts: { clientId: "client", operatorAccount: "operator", identityId: "machine", operatorProfile: "profile" },
-    machine: machinePolicy(prefix, base.automationProject, base.cloudTokenId),
-    catalog: { binding: files.binding, bindingDigest: hashJson(files.binding), writer: prefix + "-recognition", others: files.others,
-      exclusive: true, tracks: 0, seenAtMs: now, access: ["service_operator"], maxAgeMs: 900000 } };
-  const plan = { ...base, rules: structuredClone(rules) };
+  const root = join(dir, "publishing-break");
+  const fixed = { packageDir: join(root, "package", "deployment"), stateDir: join(root, "state") };
+  const credential = { keyReference: "service-auth", generation: 1, sha256: id };
+  const cloud = resourcesFor(prefix), plan = base;
   const wrong = "0x" + "2".repeat(64);
-  const r = plan.rules;
-  if (scenario === "swapped") {
-    [r.tools.sourceHead, r.release.sourceHead] = [r.release.sourceHead, r.tools.sourceHead];
-    [r.tools.sourceTree, r.release.sourceTree] = [r.release.sourceTree, r.tools.sourceTree];
-  }
-  if (scenario === "wrongFolder") r.folders.tested = r.folders.handoff;
-  if (scenario === "owner") r.owner = "other";
-  if (scenario === "publisher") r.publisher = "other";
-  if (scenario === "policy") r.policy = "other";
-  if (scenario === "origin") r.origin = "https://other.example";
-  if (scenario === "learning") r.learning = "changed";
-  if (scenario === "terms") r.termsDigest = bytes32(wrong);
-  if (scenario === "folder") r.machine.secretPath += "/other";
-  if (scenario === "binding") r.bindings.publishing.push("EXTRA");
-  if (scenario === "tracks") r.catalog.tracks++;
-  if (scenario === "capture") r.catalog.seenAtMs--;
-  if (scenario === "others") Object.assign(r.catalog.others, { otherCatalogs: [{ worker: "other" }] });
   if (scenario === "name") host.draft.name = "different";
   if (scenario === "release") host.releaseSourceDigest = "0x" + "f".repeat(64);
-  if (scenario === "trust") r.fixed.hostTrust.spki = "another";
+  if (scenario === "configuration") host.draft.configuration = { ...config, policies: { admission: "other" } };
   const path = join(dir, "plan.json"), pin = await save(path, plan);
   let look = join(dir, "look.json");
   const first = { schema: "pirate.launch-rights/1", pin, number: 1,
@@ -166,18 +125,25 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
         grants.set(key, value);
       }
     },
-    release: async () => ({ folders, testedListSha256: testedTools.listSha256, listSha256: tools.listSha256, publishing: id, recognition: id, alchemy: id }),
-    hostPlan: original => original,
+    release: async () => scenario === "folder" ? "c".repeat(64) : tools.listSha256,
+    hostPlan: (original, anchor) => {
+      assert.deepEqual(anchor, trust);
+      if (scenario === "trust") throw Error("signature");
+      return original;
+    },
     registration: input => input,
     package: async (_, __, expected) => {
-      const inputs = structuredClone(expected);
+      const inputs = structuredClone(expected), publishing = object(inputs.publishing);
+      // The strict package reader refuses a key without an address.
+      if (scenario === "songs-only") assert(!Object.hasOwn(publishing, "privatePracticeTargets"));
+      else assert.deepEqual(publishing.privatePracticeTargets, { [id]: "learning" });
       if (scenario === "package") Object.assign(object(inputs.publishing), { privatePracticeTargets: { [id]: "wrong" } });
       return { inputs, bundles: [id, id] };
     },
-    packet: () => ({ profileHash: id, generation: 1, credential: receiver.credential, transaction: id }),
+    packet: () => ({ profileHash: id, generation: 1, credential, transaction: id }),
     activation: async () => {
       if (scenario === "activation") throw Error("no authenticated activation");
-      if (scenario === "foreign") grants.set(r.machine.names[3]!, "foreign");
+      if (scenario === "foreign") grants.set("MANAGED_ACCESS_APPROVAL_ATTACH", "foreign");
       if (!activated && delayed) t.mock.timers.setTime(now + 25 * 3600000);
       activated = true;
     },
@@ -232,8 +198,8 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
             schema: "pirate.linux-web2-managed-service-inputs/1", installationId: site, serviceTrust: trust, publisherPolicy: {},
             registration: await read(join(root, "signed-registration.json")), managedProfileHash: scenario === "profile" ? wrong : id, managedProfileGeneration: scenario === "generation" ? 2 : 1 } } };
           if (scenario === "credential") packet.record.body.registration.body.credential.sha256 = wrong;
-          await output(operation, join((await read(get("config"))).stateDir, "sealed.json"), packet);
           seal = hashJson(packet);
+          await output(operation, join((await read(get("config"))).stateDir, "sealed.json"), packet);
           return { ok: true, command: operation, digest: seal, keyRemoved: true, commandProcesses: "stopped" };
         }
         if (name === "launch-managed-login") {

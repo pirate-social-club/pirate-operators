@@ -8,16 +8,15 @@ import { withBreakJournal } from "../harness/launch-break-journal.ts";
 import { ensureApprovals, recognizeDenial, checkWindow, machinePolicy, validateLook, freshLook } from "../harness/launch-break-approvals.ts";
 
 for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field", "extra", "existing",
-  "lost", "held", "login", "list", "window", "paste-stop", "partial-paste", "version", "folder", "changed-scope", "expired"]) {
+  "lost", "held", "login", "list", "window", "paste-stop", "partial-paste", "version", "folder", "expired"]) {
   test("machine approvals / " + scenario, async t => {
     const dir = await mkdtemp(join(tmpdir(), "break-access-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const prefix = "pirate-test", projectId = "automation", cloudTokenId = "b".repeat(32);
     const target = { accountId: "a".repeat(32), prefix, profileHash: "fixture", packageDir: dir, bindingDigest: "binding" };
-    const policy = machinePolicy(prefix, projectId, cloudTokenId);
+    const policy = machinePolicy(prefix);
     const access = { lookedAtMs: Date.now(), machineReadOnly: true,
       operatorProfile: "operator", separate: true, projectId, canCreate: !["unproven", "paste-stop", "partial-paste"].includes(scenario) };
-    if (scenario === "changed-scope") policy.secretPath += "/elsewhere";
     const saved = new Map<string, string>();
     if (scenario === "existing") saved.set(policy.names[1]!, "exists");
     let writes = 0, pastes = 0, logins = 0, lists = 0, stopped = false;
@@ -56,7 +55,7 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
         }, evidence, guard);
       for (const group of ["initial", "finish"] as const) await ensureApprovals({
       group,
-      dir, step, policy, access, target, projectId, cloudTokenId, commitment: "fixture",
+      dir, step, access, target, projectId, cloudTokenId, commitment: "fixture",
       store: async () => {
         if (scenario === "login" && ++logins === 2) throw Error("login");
         return store;
@@ -78,14 +77,13 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
         }
       },
     }); });
-    if (["held","version","folder","existing","extra","wrong-field","changed-scope"].includes(scenario)) {
+    if (["held","version","folder","existing","extra","wrong-field"].includes(scenario)) {
       await assert.rejects(run());
       if (scenario === "held") {
         await assert.rejects(run());
         assert.equal(writes, 1);
         assert.equal(pastes, 0);
       }
-      if (scenario === "changed-scope") assert.equal(writes, 0);
       return;
     }
     if (["lost", "login", "list", "window", "paste-stop", "partial-paste"].includes(scenario)) await assert.rejects(run());

@@ -7,12 +7,12 @@ import { pinnedJSON } from "./launch-cli.ts";
 import { check, evidence, fresh, parsePlan, read, remember, sha, sources, type Ports, type Source } from "./launch-break-inputs.ts";
 import { withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { terminal } from "./launch-break-terminal.ts";
-import { comparisons, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
+import { comparisons, learningContract, migrations, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { deliver } from "./launch-break-delivery.ts";
 
 const section = "Approval 2, Install on this server";
-const closeRegistration = section + '. To close registration from the tested release tools, use ' +
+const closeRegistration = section + '. To close registration from the operator tools, use ' +
   'node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"';
 const sections: Record<string, string> = {
   registration: section, disarm: section, inclusion: section, export: "Export the registration",
@@ -51,7 +51,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const look = validateLook(await pinnedJSON(lookFile, lookPin), pin, 1, null, 0);
     freshLook(look, true);
     for (const key of sources) if (key !== "workers") await source(key);
-    await verifySelection({ plan, io, dir, source, community }, binding, selection, comparisons());
+    await verifySelection({ plan, io, source }, binding, selection, comparisons());
     windowOpen(await source("terms"));
     const probe = await io.host(plan, "registration");
     check(probe.state === "waiting");
@@ -80,7 +80,6 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const look = await recordLook(dir, pin, lookFile, lookPin);
     const ctx = { plan, io, step, dir, path, source, community, look };
     const audit = comparisons(dir);
-    const rules = plan.rules;
     io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
     await verifySelection(ctx, binding, selection, audit);
     await step("registration", "repeat", async () => {
@@ -162,7 +161,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const used = object(records.observation);
     check(used.transactionHash === tx && used.communityId === community && used.review === review);
     await remember(dir, "observation", used);
-    const host = verifyHost(ctx, records, binding, selection, audit);
+    await verifyHost(ctx, records, binding, selection, audit);
     check(object(records.registrationOriginal).transactionHash === tx);
     await remember(dir, "registration-input", input);
 
@@ -187,30 +186,21 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         reply.commandProcesses === "stopped" && reply.digest === hashJson(await read(output)));
     };
     const signed = path("signed-registration"), body = path("recognition");
-    await step("registration-input", "repeat", async () => {
-      await remember(dir, "registration", {
-        schema: "pirate.managed-registration-input/1", admissionReference: plan.admission, deployment: input.deployment,
-        scope: { enrollmentId: binding.enrollmentId, hostInstallationId: site, controller, ownerWallet: controller,
-          policy: object(config.policies).admission, publisher },
-        grant, configurationSha256: hashJson(config), registrationOriginal: records.registrationOriginal,
-        custody: { keyReference: "publisher", generation: 1 }, credential: reference,
-        moderation: { budgetPeriod: plan.period, requestCap: terms.requestCap },
-      });
-    }, evidence(path("registration")));
+    // verifyHost and the export bound this deployment and configuration to the reviewed request.
+    const issuerInput = {
+      schema: "pirate.managed-registration-input/1", admissionReference: plan.admission, deployment: input.deployment,
+      scope: { enrollmentId: binding.enrollmentId, hostInstallationId: site, controller, ownerWallet: controller,
+        policy: object(config.policies).admission, publisher },
+      grant, configurationSha256: hashJson(config), registrationOriginal: records.registrationOriginal,
+      custody: { keyReference: "publisher", generation: 1 }, credential: reference,
+      moderation: { budgetPeriod: plan.period, requestCap: terms.requestCap },
+    };
+    await step("registration-input", "repeat", () => remember(dir, "registration", issuerInput), evidence(path("registration")));
     await step("sign-registration", "recover", async uncertain => {
-      const expected = { schema: "pirate.managed-registration-input/1", admissionReference: plan.admission,
-        deployment: object(host.draft).deployment, scope: { enrollmentId: binding.enrollmentId, hostInstallationId: plan.site,
-          controller: rules.owner, ownerWallet: rules.owner, policy: rules.policy, publisher: rules.publisher },
-        grant: { limits: terms.limits, validFrom: terms.validFrom, expiresAt: terms.expiresAt },
-        configurationSha256: hashJson(object(selection.preparation).config), registrationOriginal: records.registrationOriginal,
-        custody: { keyReference: "publisher", generation: 1 }, credential: object(rules.receiver).credential,
-        moderation: { budgetPeriod: plan.period, requestCap: terms.requestCap } };
-      audit.compare("registration", "seal+host+terms+export", expected, "issuer-input", await read(path("registration")));
       windowOpen(terms);
       const comparison = await io.command("launch-terms", ["registration", ...termsArgs,
         "--registration", path("registration"), "--registration-sha256", await sha(path("registration"))]);
       check(comparison.ok === true && comparison.termsDigest === hashJson(terms));
-      await remember(dir, "registration-comparisons", { rows: audit.rows });
       if (!uncertain || !await lstat(path("sent-sign-registration")).catch(e => { if (e.code !== "ENOENT") throw e; }))
         await sign("registration", ["--input", path("registration")]);
       else io.notice("Do not sign again. Check issuer key cleanup and verify the saved output.");
@@ -218,24 +208,18 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       const verified = await io.command("managed-registration-cli", ["verify", "--record", signed, "--trust", trust]);
       check(verified.ok === true && verified.command === "verify" && verified.communityId === community &&
         verified.recordDigest === hashJson(output) &&
-        hashJson(output.body) === hashJson(io.registration(expected, await source("serviceTrust"))));
+        hashJson(output.body) === hashJson(io.registration(issuerInput, await source("serviceTrust"))));
     }, evidence(signed));
     const registration = await read(signed), services = await source("services"), values = await source("values");
     const catalog = await source("binding"), recognitionJournal = object(values.recognition);
-    await step("recognition-input", "repeat", async () => {
-      await remember(dir, "recognition", { schema: "pirate.shared-recognition-service/1", profile: services.recognition,
-        binding: catalog, journal: { epoch: recognitionJournal.epoch, restoreAnchorSha256: recognitionJournal.restoreAnchorSha256 },
-        quotas: terms.quotas, communities: [registration] });
-    }, evidence(body));
+    await step("recognition-input", "repeat", () => remember(dir, "recognition", {
+      schema: "pirate.shared-recognition-service/1", profile: services.recognition,
+      binding: catalog, journal: { epoch: recognitionJournal.epoch, restoreAnchorSha256: recognitionJournal.restoreAnchorSha256 },
+      quotas: terms.quotas, communities: [registration] }), evidence(body));
     const proof = { trust: hashJson(await source("serviceTrust")), registration: hashJson(registration),
       binding: hashJson(catalog), body: hashJson(await read(body)) };
     const record = path("signed-recognition");
     await step("sign-recognition", "recover", async uncertain => {
-      const approved = { schema: "pirate.shared-recognition-service/1", profile: services.recognition,
-        binding: object(rules.catalog).binding, journal: { epoch: recognitionJournal.epoch,
-          restoreAnchorSha256: recognitionJournal.restoreAnchorSha256 }, quotas: terms.quotas, communities: [registration] };
-      check(hashJson(approved) === proof.body && hashJson(object(rules.fixed).serviceTrust) === proof.trust &&
-        proof.binding === object(rules.catalog).bindingDigest);
       windowOpen(terms);
       const compared = await io.command("launch-terms", ["recognition", ...termsArgs, "--configuration", body,
         "--configuration-sha256", await sha(body)]);
@@ -266,23 +250,14 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       const recognition = await read(record);
       const publishing = object(values.publishing);
       const key = "build-" + fresh(), directory = join(dir, key);
-      await createJSON(dir, key, { directory, inputs: {
-        prefix: plan.prefix, planId,
-        publishing: { schema: "pirate.managed-publishing-service/1", origin: plan.publishingOrigin,
-          journal: { epoch: publishing.epoch, restoreAnchorSha256: publishing.restoreAnchorSha256 }, registrations: [registration],
-          disabledAdmissionReferences: [], privatePracticeTargets: { [community]: object(services.learning).contract } },
-        recognition, trust: await source("serviceTrust"), admissionMigrationName: "0005_managed_publishing_admission.sql",
-        admissionWindowRotationMigrationName: "0006_managed_publishing_admission_window_rotation.sql",
-        recognitionMigrationName: "0001_shared_recognition.sql", recognitionOperationsMigrationName: "0002_recognition_operations.sql",
-      } });
+      const learning = learningContract(services);
       const expected = { prefix: plan.prefix, planId, publishing: {
         schema: "pirate.managed-publishing-service/1", origin: plan.publishingOrigin,
         journal: { epoch: publishing.epoch, restoreAnchorSha256: publishing.restoreAnchorSha256 },
-        registrations: [registration], disabledAdmissionReferences: [], privatePracticeTargets: { [community]: rules.learning } },
-        recognition, trust: object(rules.fixed).serviceTrust, ...object(rules.migrations) };
-      const build = comparisons(dir);
-      build.compare("package", "seal+journal+verified-signatures", { directory, inputs: expected }, "build-input", await read(path(key)));
-      await remember(dir, key + "-checked", { rows: build.rows });
+        registrations: [registration], disabledAdmissionReferences: [],
+        ...(learning === undefined ? {} : { privatePracticeTargets: { [community]: learning } }) },
+        recognition, trust: await source("serviceTrust"), ...migrations };
+      await createJSON(dir, key, { directory, inputs: expected });
       const dest = join(dir, "package");
       if (!await lstat(dest).catch(error => { if (error.code !== "ENOENT") throw error; })) {
         const pkg = await io.command("managed-install-cli", ["--action", "package", "--config", path(key),
@@ -293,7 +268,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       }
       const { profileHash } = await read(join(dest, "build.json"));
       const loaded = await io.package(plan, join(dest, "deployment"), expected, bytes32(profileHash));
-      build.compare("inputs", "seal+journal+verified-signatures", expected, "loaded-package", loaded.inputs);
+      const build = comparisons(dir);
+      build.compare("inputs", "pinned+journal+verified-signatures", expected, "loaded-package", loaded.inputs);
       await remember(dir, key + "-verified", { rows: build.rows });
       await remember(dir, "profile", { profileHash, bundles: loaded.bundles });
       await remember(dir, "install-original", records.original);

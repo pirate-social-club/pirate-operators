@@ -12,7 +12,6 @@ import { recognizeDenial } from "./launch-break-approvals.ts";
 import { check, fresh } from "./launch-break-inputs.ts";
 import { setTimeout } from "node:timers/promises";
 import { join } from "node:path";
-import { pinnedJSON } from "./launch-cli.ts";
 import { fileURLToPath } from "node:url";
 import { bytes32, hashText, hashJson, insist, object } from "../packages/community/common.ts";
 import { infisicalTarget } from "../packages/community/infisical-target.ts";
@@ -21,7 +20,7 @@ import { openInfisicalCli } from "./launch-deploy.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import type { Ports } from "./launch-break-inputs.ts";
 
-const handoff = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
+const folder = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
 const login = ["PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "INFISICAL_PROFILE"];
 function environment() {
@@ -85,33 +84,19 @@ export const terminal: Ports = {
   async wait(ms) { await setTimeout(ms); },
   paste(plan, values, digest) {
     check(process.stderr.isTTY);
-    this.notice("Hold for t5gz approval of this block SHA-256 " + digest + ". Administrator only. Create absent shared names once.");
+    this.notice("Hold for the reviewer's approval of this block SHA-256 " + digest + ". Administrator only. Create absent shared names once.");
     this.notice("https://app.infisical.com staging " + plan.automationProject + " /services/" + plan.prefix + "/automation");
     this.notice(JSON.stringify(values));
   },
   async release(plan) {
-    const env = environment();
-    check(env.INFISICAL_PROFILE === object(plan.rules.accounts).operatorProfile);
-    const tested = process.cwd(), folders = object(plan.rules.folders);
-    check(tested === folders.tested && handoff === folders.handoff && tested !== handoff &&
-      await realpath(tested) === tested && await realpath(handoff) === handoff &&
-      process.execPath === join(tested, "bin/node"));
-    const verify = async (root: string, expected: unknown) => {
-      const digest = hash(await readFile(join(root, "SHA256SUMS")));
-      check(digest === expected);
-      const result = spawnSync("/usr/bin/sha256sum", ["--check", "--strict", "--quiet", "SHA256SUMS"],
-        { cwd: root, env: {}, timeout: 600000, stdio: "ignore" });
-      check(result.status === 0);
-      return digest;
-    };
-    const pin = plan.pins.testedTools;
-    const report = await pinnedJSON(pin.path, pin.sha256);
-    const listSha256 = await verify(handoff, object(plan.rules.tools).listSha256);
-    const testedListSha256 = await verify(tested, report.listSha256);
-    const workers = await loadWorkerBuild(plan.pins.workers);
-    return { listSha256, testedListSha256, folders: { handoff, tested },
-      alchemy: hashText(await readFile(tested + "/apps/managed-moderation/alchemy.run.ts", "utf8")),
-      publishing: hashText(workers.publishing), recognition: hashText(workers.recognition) };
+    check(environment().INFISICAL_PROFILE === plan.operatorProfile);
+    check(process.cwd() === folder && await realpath(folder) === folder && process.execPath === join(folder, "bin/node"));
+    const digest = hash(await readFile(join(folder, "SHA256SUMS")));
+    const result = spawnSync("/usr/bin/sha256sum", ["--check", "--strict", "--quiet", "SHA256SUMS"],
+      { cwd: folder, env: {}, timeout: 600000, stdio: "ignore" });
+    check(result.status === 0);
+    await loadWorkerBuild(plan.pins.workers);
+    return digest;
   },
   async activation(config, packet, sealDigest) {
     const { r } = authenticateInstalledWeb2ManagedServiceInputs(
@@ -137,7 +122,8 @@ export const terminal: Ports = {
       check(profile.bundles[index]?.sha256 === digest && profile.configurationDelivery[kind] === delivered.digest);
       return digest;
     });
-    check(profile.sourceHashes["apps/managed-moderation/alchemy.run.ts"] === object(plan.rules.workers).alchemy &&
+    check(profile.sourceHashes["apps/managed-moderation/alchemy.run.ts"] ===
+      hashText(await readFile(join(folder, "apps/managed-moderation/alchemy.run.ts"), "utf8")) &&
       !object(profile).operatorSigning && profile.identity.prefix === plan.prefix);
     const { prefix, publishing, recognition, trust, admissionMigrationName, admissionWindowRotationMigrationName,
       recognitionMigrationName, recognitionOperationsMigrationName } = profile;
@@ -152,22 +138,20 @@ export const terminal: Ports = {
       const read = await openInfisicalCli("https://app.infisical.com", env);
       const value = await read({ projectId: capture.automationProject, secretName,
         secretPath: "/services/" + capture.prefix + "/automation", environment: "staging" });
-      const script = join(args[0] === "names" ? handoff : process.cwd(), "harness/launch-evidence-capture.ts");
-      return invoke(process.execPath, [script, ...args],
+      return invoke(process.execPath, [join(folder, "harness/launch-evidence-capture.ts"), ...args],
         { PATH: "/usr/bin:/bin", [secretName]: value });
     }
-    const root = name === "launch-managed-login" ? handoff : process.cwd();
-    return invoke(process.execPath, [join(root, "harness/" + name + ".ts"), ...args], env);
+    return invoke(process.execPath, [join(folder, "harness/" + name + ".ts"), ...args], env);
   },
   async approvals(plan) {
     const target = infisicalTarget("https://app.infisical.com", "staging");
-    const env = environment(), accounts = object(plan.rules.accounts);
-    check(env.INFISICAL_PROFILE === accounts.operatorProfile);
+    const env = environment();
+    check(env.INFISICAL_PROFILE === plan.operatorProfile);
     const read = await openInfisicalCli(target.siteUrl, env);
     const login = (secretName: string) => read({ projectId: plan.projectId, secretPath: "/services/" + plan.prefix + "/bootstrap",
       environment: target.environment, secretName });
     const client = await login("INFISICAL_CLIENT_ID");
-    check(client === accounts.clientId);
+    check(client === plan.clientId);
     const machine = await preflightManagedInfisicalGate({ env: {
       INFISICAL_AUTH_MODE: "machine", INFISICAL_SITE_URL: target.siteUrl, INFISICAL_CLIENT_ID: client,
       INFISICAL_CLIENT_SECRET: await login("INFISICAL_CLIENT_SECRET"),

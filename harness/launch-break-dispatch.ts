@@ -43,7 +43,6 @@ export async function dispatch(ctx: Context, records: Records) {
   }
 
   const claim = state("bootstrap-dispatch"), file = path("bootstrap"), result = path("dispatch-result");
-  const fixed = object(p.rules.fixed), reviewed = object(p.rules.catalog);
   const folder = "/services/" + prefix, secretPath = folder + "/automation";
   const locations = Object.fromEntries(SECRET_ROLES.map(role => [role, {
     secretPath: ["PIRATE_WIZARD_STATE_PASSWORD", "ACRCLOUD_CATALOG_TOKEN"].includes(role) ? secretPath : folder + "/bootstrap",
@@ -53,24 +52,20 @@ export async function dispatch(ctx: Context, records: Records) {
     target: { accountId, bootstrapTokenId, prefix, packageDir, stateDir, bindingDigest: proof.binding },
     secrets: { siteUrl: "https://app.infisical.com", projectId, automationProjectId: automationProject,
       environment: "staging", locations } };
-  const expected = (commitment: string, planDigest: string, validUntilMs: number) => {
-    const sealed = object(p.rules.bootstrap);
-    return { ...sealed, target: { ...object(sealed.target), profileHash }, commitment, planDigest, validUntilMs };
-  };
+  const bootstrap = (commitment: unknown, planDigest: unknown, stamp: number) => ({ ...template,
+    target: { ...template.target, profileHash }, commitment, planDigest, validUntilMs: stamp + 7200000 });
+  const cloud = resourcesFor(prefix);
   const verify = async () => {
     const log = comparisons(dir);
     const intent = await read(state("installation"));
-    const planDigest = hashJson(p.rules.cloud), commitment = bytes32(intent.commitment);
-    const checked = { ...fixed, profileHash, registrationDigest: proof.registration, planId: install.planId,
-      planDigest: install.planDigest, draftDigest, custody: { bindingDigest: reviewed.bindingDigest,
-        writers: [reviewed.writer], inventoryDigest: hashJson(await read(catalog)) } };
-    log.compare("config", "sealed+verified-records", checked, "config-file", await read(cfg));
-    log.compare("intent", "sealed+checked-config", { commitment: hashJson(checked), planDigest, plan: p.rules.cloud },
+    const planDigest = hashJson(cloud), commitment = bytes32(intent.commitment);
+    const checked = config(hashJson(await read(catalog)));
+    log.compare("config", "pinned+verified-records", checked, "config-file", await read(cfg));
+    log.compare("intent", "stock-create-only+checked-config", { commitment: hashJson(checked), planDigest, plan: cloud },
       "installation", intent);
-    log.compare("bootstrap-template", "seal", p.rules.bootstrap, "deployment-contract", template);
     const stamp = Number((await read(path("capture-time"))).at);
     const raw = await read(file);
-    log.compare("deployment", "sealed+intent+clock", expected(commitment, planDigest, stamp + 7200000), "bootstrap", raw);
+    log.compare("deployment", "pinned+intent+clock", bootstrap(commitment, planDigest, stamp), "bootstrap", raw);
     return { log, stamp, commitment, planDigest, approval: hashJson(parseBootstrapPlan(raw)) };
   };
   await step("inventory-to-dispatch", "recover", async recovering => {
@@ -115,21 +110,20 @@ export async function dispatch(ctx: Context, records: Records) {
         check(result.action === "intent" && result.commitment === hashJson(await read(cfg)) &&
           result.commitment === intent.commitment && result.planDigest === intent.planDigest);
         const captured = await read(inventory);
-        check(captured.writer === reviewed.writer && hashJson(captured.otherCatalogs) === hashJson(object(reviewed.others).otherCatalogs));
+        check(captured.writer === writer && hashJson(captured.otherCatalogs) === hashJson((await source("others")).otherCatalogs));
       }, evidence(path("empty"), inventory, catalog, cfg, state("installation"), path("capture-time")));
       await run("plan", "once", async () => {
         io.notice("Deploy once. Compare the exact bootstrap plan.");
         const intent = await read(state("installation"));
-        const validUntilMs = Number((await read(path("capture-time"))).at) + 7200000;
-        await createJSON(dir, "bootstrap", { ...template, target: { ...template.target, profileHash },
-          validUntilMs, commitment: intent.commitment, planDigest: intent.planDigest });
+        await createJSON(dir, "bootstrap", bootstrap(intent.commitment, intent.planDigest,
+          Number((await read(path("capture-time"))).at)));
       }, evidence(file));
       const { log, commitment, planDigest, approval, stamp } = await verify();
       await run("review", "once", async () => {
         io.notice("Deploy once. Require fresh custody and absence of all resource names.");
         check(await verifyCustody(catalog, cfg) === (await read(catalog)).evidenceDigest);
         const names = await capture(["names", "--account", accountId]);
-        assertVacant(resourcesFor(prefix), object(names.names));
+        assertVacant(cloud, object(names.names));
         await createJSON(attempt, "comparisons", { rows: log.rows, vacant: true, accountDigest: hashJson(names.names) });
       });
       await run("deploy", "once", async () => {
@@ -142,7 +136,7 @@ export async function dispatch(ctx: Context, records: Records) {
         windowOpen(await source("terms"));
         freshLook(ctx.look, true);
         const now = Date.now();
-        check(now >= stamp && now - stamp <= Number(reviewed.maxAgeMs));
+        check(now >= stamp && now - stamp <= 900000);
         for (const name of ["empty", "inventory"]) {
           const list = (await read(path(name))).reads;
           check(Array.isArray(list) && list.length && list.every(entry => {

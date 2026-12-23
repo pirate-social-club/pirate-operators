@@ -9,13 +9,11 @@ import { pinnedJSON } from "./launch-cli.ts";
 
 const hour = 3600000;
 const operations = ["recover", "init", "seal", "attach", "health"];
-export const machinePolicy = (prefix: string, projectId: string, cloudTokenId: string) => ({
-  siteUrl: "https://app.infisical.com", projectId, environment: "staging", secretPath: "/services/" + prefix + "/automation",
-  type: "shared", names: operations.map(key => "MANAGED_ACCESS_APPROVAL_" + key.toUpperCase()),
-  scope: "existing-only", cloudTokenId, lifetimeMs: 3 * hour, finishLifetimeMs: 24 * hour,
-  commitment: "hashJson(config)", targetDigest: "hashJson(accountId,prefix,profileHash,packageDir,bindingDigest,operation)",
+export const machinePolicy = (prefix: string) => ({
+  secretPath: "/services/" + prefix + "/automation",
+  names: operations.map(key => "MANAGED_ACCESS_APPROVAL_" + key.toUpperCase()),
+  lifetimeMs: 3 * hour, finishLifetimeMs: 24 * hour,
 });
-export type Policy = ReturnType<typeof machinePolicy>;
 type Row = Record<string, unknown>;
 export type Look = { lookedAtMs: number; canCreate: boolean };
 export function freshLook(look: Look, deploy = false, now = Date.now()) {
@@ -68,7 +66,7 @@ export const recognizeDenial = (send: PostOnce): PostOnce => async (...args) => 
 };
 type Group = "recover" | "initial" | "finish";
 type Request = {
-  dir: string; step: Step; group: Group; recovered?: boolean; policy: Policy; access: Look;
+  dir: string; step: Step; group: Group; recovered?: boolean; access: Look;
   target: { accountId: string; prefix: string; profileHash: string; packageDir: string; bindingDigest: string };
   projectId: string; cloudTokenId: string; commitment: string;
   store(): Promise<RoleStore>; wait(ms: number): Promise<void>;
@@ -76,8 +74,8 @@ type Request = {
 };
 
 export async function ensureApprovals(req: Request) {
-  const { dir, group, step, policy, access, target, projectId, cloudTokenId, commitment, store } = req;
-  check(hashJson(policy) === hashJson(machinePolicy(target.prefix, projectId, cloudTokenId)));
+  const { dir, group, step, access, target, projectId, cloudTokenId, commitment, store } = req;
+  const policy = machinePolicy(target.prefix);
   exact(object(target), ["accountId", "prefix", "profileHash", "packageDir", "bindingDigest"]);
   const lifetime = group === "finish" ? policy.finishLifetimeMs : policy.lifetimeMs;
   const keys = group === "recover" ? [0] : group === "initial" ? [1, 2] : [3, 4];
@@ -105,7 +103,7 @@ export async function ensureApprovals(req: Request) {
     const key = "approval-" + operations[i], outcome = join(dir, key + ".json");
     await step(key, "recover", async () => {
       const session = await store();
-      const sent = "sent-" + operations[i];
+      const sent = "sent-approval-" + operations[i];
       const exists = (name: string) => lstat(name).catch(e => { if (e.code !== "ENOENT") throw e; return null; });
       if (await exists(outcome)) {
         check((await read(outcome)).valueHash === hash(value(i)));

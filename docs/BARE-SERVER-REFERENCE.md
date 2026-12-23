@@ -1627,7 +1627,7 @@ The service issuer writes the registration input with the schema `pirate.managed
 }
 ```
 
-Because approval 4 activates a second configuration, `privatePracticeTargets` must pin this community’s Learning contract, from `launch-contracts-result.json`, under the community ID calculated in [Choose the community key and deploy the contracts](BARE-SERVER-GUIDE.md#step-2-community-key-and-contracts).
+A site with songs only has no Learning contract and leaves out `privatePracticeTargets`. On any other site, because approval 4 activates a second configuration, `privatePracticeTargets` must pin this community’s Learning contract, from `launch-contracts-result.json`, under the community ID calculated in [Choose the community key and deploy the contracts](BARE-SERVER-GUIDE.md#step-2-community-key-and-contracts).
 
 `CONFIG` can only be completed after `package` has run. It has exactly these fields.
 

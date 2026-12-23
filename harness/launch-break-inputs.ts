@@ -8,16 +8,16 @@ import type { Look } from "./launch-break-approvals.ts";
 import type { Step } from "./launch-break-journal.ts";
 
 export const sources = ["request", "policy", "rolePlan", "identities", "serviceTrust", "inputsTrust",
-  "credential", "services", "binding", "values", "terms", "others", "catalog", "tools", "testedTools", "release", "workers"] as const;
+  "credential", "services", "binding", "values", "terms", "others", "catalog", "tools", "release", "workers"] as const;
 export type Source = typeof sources[number];
 type Row = Record<string, unknown>;
 export interface BreakPlan {
   schema: string;
-  rules: Row;
   pins: Record<Source, { path: string; sha256: string }>;
-  site: string; prefix: string; review: string; admin: string; state: string;
+  site: string; name: string; prefix: string; review: string; admin: string; state: string;
   admission: string; period: string; publishingOrigin: string; rpcOrigin: string;
   projectId: string; automationProject: string; accountId: string; cloudTokenId: string; bootstrapTokenId: string;
+  clientId: string; operatorProfile: string;
 }
 export interface Ports {
   command(name: string, args: string[], capture?: BreakPlan): Promise<Row>;
@@ -26,7 +26,7 @@ export interface Ports {
   wait(ms: number): Promise<void>;
   notice(message: string): void;
   paste(plan: BreakPlan, values: Record<string, string>, digest: string): void;
-  release(plan: BreakPlan): Promise<Row>;
+  release(plan: BreakPlan): Promise<string>;
   activation(config: Row, packet: Row, sealDigest: string): Promise<void>;
   registration(input: Row, trust: Row): unknown;
   hostPlan(signed: Row, trust: Row): Row;
@@ -36,11 +36,12 @@ export interface Ports {
 }
 
 export function parsePlan(v: Row) {
-  exact(v, ["schema", "pins", "rules", "site", "prefix", "review", "admin", "state", "admission", "period",
-    "publishingOrigin", "rpcOrigin", "projectId", "automationProject", "accountId", "cloudTokenId", "bootstrapTokenId"]);
+  exact(v, ["schema", "pins", "site", "name", "prefix", "review", "admin", "state", "admission", "period",
+    "publishingOrigin", "rpcOrigin", "projectId", "automationProject", "accountId", "cloudTokenId", "bootstrapTokenId",
+    "clientId", "operatorProfile"]);
   const p = v as unknown as BreakPlan;
   insist(p.schema === "pirate.launch-break/1" && Object.entries(v).every(([k, x]) =>
-    k === "pins" || k === "rules" || typeof x === "string" && x.length && !/[\x00-\x1f]/.test(x)), "break_invalid");
+    k === "pins" || typeof x === "string" && x.length && !/[\x00-\x1f]/.test(x)), "break_invalid");
   exact(object(p.pins), [...sources]);
   for (const key of sources) {
     const pin = p.pins[key];
@@ -53,7 +54,8 @@ export function parsePlan(v: Row) {
     /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(p.admin) && /^(?:\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$/.test(p.state) &&
     uuid.test(p.projectId) && uuid.test(p.automationProject) && p.projectId !== p.automationProject &&
     [p.accountId, p.cloudTokenId, p.bootstrapTokenId].every(id => /^[a-f0-9]{32}$/.test(id)) &&
-    p.cloudTokenId !== p.bootstrapTokenId && p.period.length <= 64 && p.admission.length <= 200 &&
+    p.cloudTokenId !== p.bootstrapTokenId && [p.clientId, p.operatorProfile].every(id => /^[a-zA-Z0-9_-]{1,128}$/.test(id)) &&
+    p.period.length <= 64 && p.admission.length <= 200 &&
     [p.rpcOrigin, p.publishingOrigin].every(url => url.startsWith("https://") && new URL(url).origin === url) &&
     new URL(p.publishingOrigin).hostname.startsWith(p.prefix + "."), "break_target_invalid");
   bytes32(p.review);
