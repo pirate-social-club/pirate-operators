@@ -847,15 +847,15 @@ test("released during Go live closes the camera, returns to setup with the relea
     // Non-released confirm failure keeps the camera open with the retryable error.
     await ui.click("Go live");
     await appears(
-      () => ui.text().includes("Couldn’t check the purchase. Nothing started. Try again."),
+      () => ui.text().includes("Couldn’t check the purchase") && ui.text().includes("Nothing started."),
       "retryable confirm failure",
     );
     expect(stopVideo).not.toHaveBeenCalled();
     expect(stopAudio).not.toHaveBeenCalled();
-    expect(ui.button("Go live")?.disabled).toBe(false);
+    expect(ui.button("Try again")?.disabled).toBe(false);
 
     // Released at Go live closes the camera, stops tracks, returns to setup with the released notice, and never starts.
-    await ui.click("Go live");
+    await ui.click("Try again");
     await appears(() => ui.root.querySelector<HTMLInputElement>("input[maxlength]"), "returned to setup after released at go live");
     expect(stopVideo).toHaveBeenCalledTimes(1);
     expect(stopAudio).toHaveBeenCalledTimes(1);

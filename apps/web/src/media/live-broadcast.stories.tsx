@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, userEvent, within } from "storybook/test";
+import { expect, userEvent, waitFor, within } from "storybook/test";
 import { TransactionLink } from "./live-storage-payment.tsx";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
 import type { LiveBroadcastView, LiveSetupView } from "../../../../packages/community/live.ts";
@@ -65,22 +65,27 @@ function ports(): LiveBroadcastPorts {
   };
 }
 
-function LiveBroadcastFixture(props: { failure?: "encoder" | "takeover" }) {
+type Failure = "encoder" | "takeover" | "expired" | "ended" | "camera" | "start";
+function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
       <h1 class="sr-only">Broadcast studio</h1>
       <LiveBroadcastFlow onClose={() => undefined}
         initialSetup={props.failure ? setup : undefined}
-        purchaseLink={props.failure
+        purchaseLink={props.paid
           ? () => <TransactionLink label="Purchase" hash={"0x" + "6".repeat(64)} />
           : undefined}
         ports={{
           ...ports(),
+          ...(props.failure === "camera" ? { openPreview: () => Promise.reject(new Error("NotAllowedError")) } : {}),
+          ...(props.failure === "start" ? { goLive: () => Promise.reject(new Error("unavailable")) } : {}),
           checkCapture: async () => {
             if (props.failure === "encoder") throw new Error("live_capture_capability_unavailable");
           },
           heartbeat: async () => {
             if (props.failure === "takeover") throw new Error("live_capture_changed");
+            if (props.failure === "expired") throw new Error("live_capture_expired");
+            if (props.failure === "ended") throw new Error("live_broadcast_ended");
           },
         }} />
     </main>
@@ -173,31 +178,65 @@ export const DesktopEnded: Story = {
   },
 };
 
-export const CaptureUnavailable: Story = {
-  name: "Unsupported browser after checkout",
-  args: { failure: "encoder" },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
+/** Each ending has one heading, one line and one main button. */
+const ending = (failure: Failure, title: string, line: string, action: string): Story["play"] => async ({ canvasElement }) => {
+  const canvas = within(canvasElement);
+  if (failure !== "camera") {
     const start = await canvas.findByRole("button", { name: "Go live" });
-    await expect(start).toBeEnabled();
+    await waitFor(() => expect(start).toBeEnabled());
     await userEvent.click(start);
-    await expect(await canvas.findByRole("alert")).toHaveTextContent("Don’t pay again.");
-    await expect(canvas.queryByRole("button", { name: "Go live" })).toBeNull();
-    await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
-      "href", "https://gnosisscan.io/tx/0x" + "6".repeat(64),
-    );
-    await expect(canvas.getByRole("button", { name: "Close" })).toBeEnabled();
+  }
+  await canvas.findByRole("heading", { name: title });
+  await expect(canvas.getByText(line, { exact: false })).toBeVisible();
+  await expect(canvas.getByRole("button", { name: action })).toBeEnabled();
+  await expect(canvas.queryByRole("button", { name: "Go live" })).toBeNull();
+  await expect(canvas.queryByRole("button", { name: "End live" })).toBeNull();
+};
+const phone = { viewport: { value: "livePhone" } };
+const desktop = { viewport: { value: "liveDesktop" } };
+
+export const EndConfirm: Story = {
+  name: "End live?",
+  globals: phone,
+  play: async ({ canvasElement }) => {
+    const canvas = await goLive(canvasElement);
+    await userEvent.click(canvas.getByRole("button", { name: "Close live setup" }));
+    const dialog = within(await within(document.body).findByRole("dialog", { name: "End live?" }));
+    await expect(dialog.getByText("It stops for everyone.")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Keep going" })).toBeEnabled();
+    await expect(dialog.getByRole("button", { name: "End live" })).toBeEnabled();
   },
 };
-
+export const EndConfirmDesktop: Story = { ...EndConfirm, name: "End live? desktop", globals: desktop };
+export const CameraOff: Story = {
+  name: "Camera is off", globals: phone, args: { failure: "camera" },
+  play: ending("camera", "Camera is off", "Allow camera and microphone, then try again.", "Try again"),
+};
+export const CameraOffDesktop: Story = { ...CameraOff, name: "Camera is off desktop", globals: desktop };
+export const CouldNotStart: Story = {
+  name: "Couldn’t go live", globals: phone, args: { failure: "start" },
+  play: ending("start", "Couldn’t go live", "Try again in a moment.", "Try again"),
+};
+export const ConnectionLost: Story = {
+  name: "Connection didn’t come back", globals: phone, args: { failure: "expired" },
+  play: ending("expired", "Live ended", "The connection didn’t come back.", "Done"),
+};
 export const CameraReplaced: Story = {
-  name: "Stream moved to another camera",
-  args: { failure: "takeover" },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Go live" }));
-    await expect(await canvas.findByRole("alert")).toHaveTextContent("This camera stopped broadcasting.");
-    await expect(canvas.queryByRole("button", { name: "End live" })).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Close" })).toBeEnabled();
+  name: "Live on another screen", globals: phone, args: { failure: "takeover" },
+  play: ending("takeover", "Live on another screen", "You opened it there.", "Done"),
+};
+export const CameraStopped: Story = {
+  name: "This camera stopped", globals: phone, args: { failure: "ended" },
+  play: ending("ended", "This camera stopped", "Close Live to check the stream.", "Close"),
+};
+export const CaptureUnavailable: Story = {
+  name: "Unsupported browser after checkout",
+  globals: phone,
+  args: { failure: "encoder", paid: true },
+  play: async (context) => {
+    await ending("encoder", "Can’t stream from this browser", "Don’t pay again.", "Close")!(context);
+    await expect(within(context.canvasElement).getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
+      "href", "https://gnosisscan.io/tx/0x" + "6".repeat(64),
+    );
   },
 };

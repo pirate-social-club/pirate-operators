@@ -1156,12 +1156,12 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         await advance(1_500);
         expect(pulses).toEqual([false, false]);
         const changed = mode === "changed during End";
-        expect(host.textContent?.includes("This camera stopped broadcasting.")).toBe(changed);
+        expect(host.textContent?.includes("Live on another screen")).toBe(changed);
         expect(host.querySelector("[data-live-ended]")).toBeNull();
         release();
         await advance(4_000);
         expect(!!host.querySelector("[data-live-ended]")).toBe(!changed);
-        expect(host.textContent?.includes("This camera stopped broadcasting.")).toBe(changed);
+        expect(host.textContent?.includes("Live on another screen")).toBe(changed);
         expect([starts, ends, acknowledged]).toEqual([1, 1, 1]);
         expect(pulses).toEqual([false, false]);
         for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
@@ -1171,10 +1171,10 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         const sent = mode === "expiry during End" ? 1 : 0;
         expect(ends).toBe(sent);
         await advance(1_500);
-        expect(host.textContent).toContain("This camera stopped broadcasting.");
+        expect(host.textContent).toContain("The connection didn’t come back.");
         release();
         await advance(4_000);
-        expect(host.textContent).toContain("This camera stopped broadcasting.");
+        expect(host.textContent).toContain("The connection didn’t come back.");
         expect(pulses).toEqual([false, false]);
         for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
         expect(ends).toBe(sent);
@@ -1220,7 +1220,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       expect(pulses).not.toContain(true);
       if (mode === "expired") {
         expect(pulses).toHaveLength(before + 1);
-        expect(host.textContent).toContain("This camera stopped broadcasting.");
+        expect(host.textContent).toContain("The connection didn’t come back.");
         for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
         return;
       }
