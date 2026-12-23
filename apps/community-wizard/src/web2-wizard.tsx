@@ -61,6 +61,7 @@ import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.
 import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage, SpeechRow } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
+import { keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
 import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
@@ -120,13 +121,15 @@ type ApprovalError = "failed" | "not-finished" | "popup-blocked" | "signing-unav
 const DIFFERENT_WALLET = "web2_controller_not_selected";
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
+type ApprovalStep = "register" | "install" | "publish" | "activate";
 type Failure =
   | (StoppedFailureBase & {
       recovery?: Recovery;
       /** The explicit step Try again runs, where re-reading state is not enough. */
       retry?: () => Promise<Web2Snapshot>;
     })
-  | { kind: "approval"; error: ApprovalError }
+  /** Shown on the page of this approval, and nowhere else. */
+  | { kind: "approval"; error: ApprovalError; step?: ApprovalStep }
   | { kind: "connection-lost" }
   | { kind: "session-ended" };
 
@@ -177,12 +180,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     }
     const pub = next.view.publishing;
     if (!pub || pub.live) setExpiredGrant(undefined);
+    // The server follows a transaction now. A kept one is never sent again.
+    if (sent() && (next.view.activation?.transactionHash || next.view.activation?.live)) keepSent(null);
     setRawSnapshot(next);
   };
   const [busy, setBusy] = createSignal(false);
   const [checkingStorage, setCheckingStorage] = createSignal(false);
   const [storageCheckError, setStorageCheckError] = createSignal<{ message: string; code?: string }>();
-  const [failure, setFailure] = createSignal<Failure | null>(null);
+  const [heldFailure, setFailure] = createSignal<Failure | null>(null);
+  /** Another tab can move setup on while an approval fails here. The page that
+   * then waits must go on by itself, so that failure does not count there. */
+  const failure = (): Failure | null => {
+    const held = heldFailure();
+    if (held?.kind !== "approval" || !held.step) return held;
+    const page = shownPage();
+    return !page || (page.page === "approve" && page.kind === held.step) ? held : null;
+  };
   const [screen, setScreen] = createSignal<Screen | null>(null);
   const [storageDetour, setStorageDetour] = createSignal(false);
   const [speechDetour, setSpeechDetour] = createSignal(false);
@@ -416,11 +429,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";
       const storageBlocked = stopped.code === "web2_storage_check_required";
       if (stopped.code === "web2_signed_home_required") stopped.detail = stopped.message;
+      const asked = shownPage();
       // Do not offer a retry while the state read can still resolve the failure.
       const nextFailure: Failure | null = e instanceof WalletError
-        ? { kind: "approval", error: e.kind }
+        ? { kind: "approval", error: e.kind, step: asked?.page === "approve" ? asked.kind : undefined }
         // The chain is sure that it failed, so the same approval is asked again.
-        : stopped.code === "web2_activation_approval_failed" ? { kind: "approval", error: "failed" }
+        : stopped.code === "web2_activation_approval_failed" ? { kind: "approval", error: "failed", step: "activate" }
         : speechBlocked || storageBlocked ? null : { ...stopped, recovery };
       try {
         setSnapshot(await api.state());
@@ -669,6 +683,36 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   // its window closed early, or another tab asked for it. So the chain is read
   // before approval 4 is offered. Preparing it reads the chain already.
   const [activationLooked, setActivationLooked] = createSignal(false);
+  // The one that the wallet did return, until the server has recorded it.
+  const [sent, setSent] = createSignal(sentActivation());
+  const keepSent = (value: SentActivation | null) => {
+    keepSentActivation(value);
+    setSent(value);
+  };
+  /** Safe to repeat: the server takes the same transaction again. */
+  async function recordActivation(activation: SentActivation): Promise<Web2Snapshot> {
+    try {
+      const next = await send("activation-confirm", { ...activation });
+      keepSent(null);
+      return next;
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (isActivationPendingError(error)) {
+        const fresh = await api.state();
+        if (fresh.view.activation?.transactionHash === activation.transactionHash) {
+          keepSent(null);
+          return fresh;
+        }
+      }
+      // It failed for good, or the server follows another tab's transaction.
+      if (code === "web2_activation_approval_failed") keepSent(null);
+      if (code === "web2_activation_transaction_changed") {
+        keepSent(null);
+        return api.state();
+      }
+      throw error;
+    }
+  }
   /** Finishes with an approval that already took effect. Null when none did. */
   async function finishSentActivation(): Promise<Web2Snapshot | null> {
     try {
@@ -1781,6 +1825,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           ],
         };
       }
+      const returned = sent();
+      if (returned && returned.requestDigest === activation.requestDigest)
+        return {
+          page: "wait",
+          kind: "activating-activities",
+          auto: ["activation-confirm", () => recordActivation(returned)],
+        };
       if (!activationLooked()) {
         return {
           page: "wait",
@@ -1824,13 +1875,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             if (finished) return finished;
             throw unfinished;
           }
+          const returned = { transactionHash, requestDigest };
+          keepSent(returned);
           try {
-            return await send("activation-confirm", { transactionHash, requestDigest });
+            return await recordActivation(returned);
           } catch (error) {
-            if (isActivationPendingError(error)) {
-              const fresh = await api.state();
-              if (fresh.view.activation?.transactionHash === transactionHash) return fresh;
-            }
+            // Another tab moved setup on. The page sends it again on fresh state.
+            if ((error as { code?: string } | null)?.code === "web2_revision_changed") return api.state();
             throw error;
           }
         },
@@ -2086,6 +2137,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const stopped = currentFailure?.kind === "stopped" ? currentFailure : undefined;
     resetAttempts();
     setFailure(null);
+    // What stopped setup can have been an approval that was sent.
+    setActivationLooked(false);
     if (stopped?.recovery?.action === "install") {
       void perform(retrySavedInstall, { recovery: installRecovery });
       return;
