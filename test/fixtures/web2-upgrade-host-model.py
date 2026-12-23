@@ -325,16 +325,17 @@ class Upgrade(unittest.TestCase):
                 self.ends(s, 1)
 
     def test_every_disk_that_is_written_is_checked_before_the_stop(self):
-        gib, tight = 1024 ** 3, None
+        gib, tight, left = 1024 ** 3, None, 1024 ** 2
         size = {"/tmp": 4 * gib, "/run/systemd/system": gib}  # Often a part of the memory.
         names = ["/state/database", "/state/maintenance", "/state", "/binding", "/srv/release", "/docker", "/var/lib/pirate-web2-upgrade",
                  "/var/lib/pirate-web2-setup", "/var/lib/pirate-web2-keys", "/etc/systemd/system", *size]
         def disk(path):
             if str(path) == tight:
-                return names.index(str(path)), 1024 ** 2
+                return names.index(str(path)), left
             return names.index(str(path)), size.get(str(path), 100 * gib)
         s = Server()
-        s.facts.update(stateRoot="/state", databaseDirectory="/state/database", maintenanceDirectory="/state/maintenance", bindingDirectory="/binding")
+        s.facts.update(stateRoot="/state", databaseDirectory="/state/database", maintenanceDirectory="/state/maintenance", bindingDirectory="/binding",
+                       databaseCopies={"maintenance": 3, "database": 2})
         s.done["place"] = {"root": "/srv/release"}
         s.as_service, s.docker_folders = lambda args: str(gib).encode(), lambda: ["/docker"]
         s.check_space = s.real_check_space
@@ -344,7 +345,13 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual(command(s), 1)
                     self.assertNotIn("terminate " + WEB, s.trace)
                     self.assertTrue(s.owner_approved())
-            tight = None
+            # Room to go forward but not back: one byte less than 3 and 2 copies of 1 GiB.
+            for tight, copies in (("/state/maintenance", 3), ("/state/database", 2)):
+                left = (copies + 2) * gib + gib // 2 - 1
+                with self.subTest(nearly=tight):
+                    self.assertEqual(command(s), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+            left += 1
             self.assertEqual(command(s), 0)
         self.ends(s, 2)
 

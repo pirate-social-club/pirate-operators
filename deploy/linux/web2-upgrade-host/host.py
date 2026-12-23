@@ -108,7 +108,8 @@ class Host(Machine):
         f = self.facts
         try:
             size = int(self.as_service(["size", f["databaseDirectory"]]))
-            needs = [(f["maintenanceDirectory"], 2 * size), (f["databaseDirectory"], size),
+            copies = f["databaseCopies"]  # From web2-upgrade-space.ts.
+            needs = [(f["maintenanceDirectory"], copies["maintenance"] * size), (f["databaseDirectory"], copies["database"] * size),
                      *((p, 0) for p in (f["stateRoot"], f["bindingDirectory"], self.done["place"]["root"], *self.docker_folders(),
                                      RECORDS, SETUP, KEYS, SYSTEM))]
         except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -180,6 +181,7 @@ class Host(Machine):
             good = (f["installationId"] == self.id
                     and all(plain_path(f[k]) for k in ("service", "priorRoot", "bindingDirectory", "resourceDirectory", "stateRoot",
                                                        "databaseDirectory", "maintenanceDirectory", "socketDirectory", "controlDirectory"))
+                    and f["databaseCopies"].keys() == {"maintenance", "database"} and all(number(n, 1, 9) for n in f["databaseCopies"].values())
                     and number(f["generation"], 1, 2 ** 31) and f["nextGeneration"] == f["generation"] + 1
                     and number(f["priorExpiresAt"], 1, 2 ** 53) and number(f["priorAdmissionExpiresAt"], 1, 2 ** 53)
                     and re.fullmatch("0x[0-9a-fA-F]{64}", f["communityId"]) and f["names"].keys() == {"hns", "ens"}

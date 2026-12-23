@@ -15,6 +15,7 @@ import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
+import { UPGRADE_DATABASE_COPIES } from "./web2-upgrade-space.ts";
 import type { TelegramExpectation } from "./web2-upgrade-telegram.ts";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
 
@@ -68,6 +69,7 @@ const actions = {
       priorAdmissionExpiresAt: admission.expiresAt, bindingDirectory: policy.bindingDirectory,
       resourceDirectory: policy.target.resourceDirectory, stateRoot: policy.target.stateRoot,
       databaseDirectory: policy.graph.stateRoots.database, maintenanceDirectory: policy.target.maintenanceDirectory,
+      databaseCopies: UPGRADE_DATABASE_COPIES,
       socketDirectory: dirname(policy.graph.readbackKeyFile), docker: policy.target.docker, dockerSha256: policy.target.dockerSha256,
       ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: await telegram(policy, backend.wizardDirectory),
       communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
