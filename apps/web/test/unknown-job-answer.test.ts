@@ -125,7 +125,7 @@ async function onlyRuns(page: Awaited<ReturnType<typeof sent>>) {
   assert.deepEqual(await page.controller.observe(), running);
   await assert.rejects(page.controller.resume(), /cannot be resumed/);
   await assert.rejects(page.controller.close(), /has not reached a known closure point/);
-  await assert.rejects(page.controller.discard(), /already sent/);
+  await assert.rejects(page.controller.edit(undefined), /already sent/);
   assert.deepEqual(await page.controller.post(), running);
   assert.equal(page.saved()?.jobId, jobId);
   assert.deepEqual(page.writes, []);

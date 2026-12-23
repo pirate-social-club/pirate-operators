@@ -79,22 +79,29 @@ export async function readSongFile(
   };
 }
 
+export type CoverSource = "embedded" | "upload";
+
 /** The cover a saved release will have: `file` null takes one away again. */
 export interface SavedCover {
   file: File | null;
   sha256: string | null;
   /** The community has exactly this. */
   stored: boolean;
+  /** The author's own choice outlives a change of recording. */
+  source?: CoverSource;
 }
 
 export async function savedCover(
   saved: SavedCover | undefined,
   file: File | null | undefined,
+  source?: CoverSource,
 ): Promise<SavedCover | undefined> {
   if (!file)
     return saved?.file ? { file: null, sha256: null, stored: false } : saved;
   const sha256 = await fileHash(file);
-  return saved?.sha256 === sha256 ? saved : { file, sha256, stored: false };
+  const from = source ? { source } : {};
+  if (saved?.sha256 !== sha256) return { file, sha256, stored: false, ...from };
+  return !source || saved.source === source ? saved : { ...saved, ...from };
 }
 
 export const validCover = (cover: SavedCover | undefined) =>

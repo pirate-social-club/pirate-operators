@@ -2,6 +2,7 @@ import {
   createEffect,
   createRoot,
   createSignal,
+  flush,
   getOwner,
   onCleanup,
 } from "solid-js";
@@ -35,7 +36,7 @@ import type { SongUploadProgress } from "./reference/src/features/posts/post-com
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
-import { songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { SONG_REPLY_LOST_TEXT, songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
@@ -94,6 +95,9 @@ export function createCommunityComposerRuntime(
     const [uploading, setUploading] = createSignal(false, { ownedWrite: true });
     /** The publish request has left: a stop can no longer call it back. */
     const [publishing, setPublishing] = createSignal(false, { ownedWrite: true });
+    /** An open form is also saved in this browser, from Edit song. */
+    const [editing, setEditing] = createSignal(false, { ownedWrite: true });
+    let copied = false;
     let stopped = false,
       removing = false,
       posting: Promise<SongSubmissionHandover> | null = null;
@@ -147,14 +151,17 @@ export function createCommunityComposerRuntime(
       if (!active()) return;
       // A saved copy that goes away other than by our own doing was finished
       // in another tab. Its form must not stay behind, ready to post again.
-      if (latest && !next && !removing) {
+      if ((latest || copied) && !next && !removing) {
         setSong({});
         setLyrics("");
         setError(new SavedCopyGone().message);
       }
-      latest = next;
-      setRecord(next);
-      if (next) {
+      copied = next?.editing === true;
+      latest = copied ? null : next;
+      setEditing(copied);
+      setRecord(latest);
+      // An open form keeps what it holds now, which may be newer.
+      if (next && !removing && !(copied && drafting())) {
         setSong({
           title: next.body.title,
           primaryAudioUpload: next.files.audio,
@@ -163,6 +170,7 @@ export function createCommunityComposerRuntime(
           vocalAudioUpload: next.files.vocals,
           coverUpload: next.cover?.file ?? null,
           coverLabel: next.cover?.file?.name,
+          coverSource: next.cover?.file ? next.cover.source : undefined,
         });
         setLyrics(next.body.lyrics);
       }
@@ -345,12 +353,12 @@ export function createCommunityComposerRuntime(
         return "Posting is unavailable right now. Your song is saved. Try again.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
-      if (!latest) return "Couldn’t upload. Try again.";
+      if (!latest) return "Couldn’t upload your song.";
       // The job is known; only this look at it failed.
       if (latest.jobId) return "Couldn’t check your song. Try again.";
       if (latest.pending === "seal")
-        return "Couldn’t confirm your song. Your song is saved.";
-      return "Couldn’t upload. Your files are saved.";
+        return SONG_REPLY_LOST_TEXT;
+      return "Couldn’t upload your song.";
     };
     /** `quiet` is for a read the author did not ask for. */
     const run = async <T>(work: () => Promise<T>, quiet?: () => boolean) => {
@@ -398,10 +406,37 @@ export function createCommunityComposerRuntime(
         () => !!latest && !latest.jobId && latest.pending !== "seal",
       );
     };
+    /** Leaving a song that reads as posted, with its link, ends it here: its
+     * saved copy goes, and New post opens an empty form next time. */
+    const retire = () => {
+      const id = latest?.submissionId;
+      if (!active() || main || !id || latest?.job?.phase !== "published") return;
+      if (items().find((item) => item.submissionId === id)?.view.status !== "published") return;
+      observer.dismiss(id);
+      jobs.delete(id);
+      setSelectedId(undefined);
+      setSong({});
+      setLyrics("");
+      latest = null;
+      setRecord(null);
+      removing = true;
+      // A copy that could not be removed is found again, and leaves again.
+      void run(() => requireController().close(), () => true)
+        .catch(() => {})
+        .finally(() => {
+          removing = false;
+          latest = null;
+          if (active()) setRecord(null);
+        });
+    };
     const viewClosed = () => {
       viewEpoch++;
       views = 0;
-      if (!controller?.working) return;
+      if (!controller?.working) {
+        const epoch = viewEpoch;
+        queueMicrotask(() => { if (epoch === viewEpoch) retire(); });
+        return;
+      }
       controller.pause();
       // A seal/PUT can ignore abort and still commit. After it leaves its lock,
       // recover only via reads and attach the canonical accepted job if present.
@@ -478,6 +513,7 @@ export function createCommunityComposerRuntime(
       uploadProgress,
       error,
       drafting,
+      editing,
       selectedId,
       draftVersion,
       observer,
@@ -554,13 +590,14 @@ export function createCommunityComposerRuntime(
           owner.assert();
           return adopt(c.current!, view);
         }),
-      /** Start again, or post another: drop the saved copy. What was filled in
-       * stays for a song that was never sent, and for one whose reason code
-       * proves it can be posted again. Otherwise the form empties, so that the
-       * same song cannot be published twice. */
+      /** Edit song, or post another. What was filled in stays, also through a
+       * reload, for a song that was never sent and for one whose reason code
+       * proves it can be posted again. Otherwise the saved copy goes and the
+       * form empties, so that the same song cannot be posted twice. */
       closeSaved: () =>
         run(async () => {
           const c = requireController(),
+            held = latest?.requestId,
             id = latest?.submissionId,
             sent = !!latest?.jobId,
             job = latest?.job,
@@ -570,8 +607,25 @@ export function createCommunityComposerRuntime(
                 songFailureSentence(job?.errorCode) !== null);
           removing = true;
           try {
-            if (sent) await c.close();
-            else await c.discard();
+            if (keep) await c.edit(song().coverUpload, song().coverSource);
+            else await c.close();
+          } catch (failure) {
+            removing = false;
+            const now = c.current;
+            // Another tab was faster. What it left is shown, or an empty form.
+            if (active() && (now?.requestId !== held || (now?.jobId && !sent))) {
+              if (id) {
+                observer.dismiss(id);
+                jobs.delete(id);
+              }
+              setSelectedId(undefined);
+              setSong({});
+              setLyrics("");
+              flush();
+              receive(now);
+              setDraftVersion((value) => value + 1);
+            }
+            throw failure;
           } finally {
             removing = false;
           }
@@ -586,6 +640,9 @@ export function createCommunityComposerRuntime(
             setLyrics("");
           }
           setDraftVersion((value) => value + 1);
+        }).catch((failure) => {
+          if (active() && latest?.jobId && !selectedId()) void reconcile().catch(() => {});
+          throw failure;
         }),
       stopUpload: () => {
         owner.assert();

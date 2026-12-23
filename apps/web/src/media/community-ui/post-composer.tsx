@@ -13,18 +13,24 @@ import {
   IconButton,
   IconWarningCircle,
   IconX,
-  Spinner,
   Type,
 } from "../../design-system.ts";
 import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
+  SONG_FAILED_HEADING,
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
   SONG_POSTED_HEADING,
   SONG_POSTED_TEXT,
-  SONG_SAVED_HEADING,
-  SONG_SAVED_TEXT,
+  SONG_REPLY_LOST_TEXT,
+  SONG_UNCONFIRMED_HEADING,
+  SONG_UNKNOWN_END_TEXT,
 } from "../reference/src/features/posts/song-submission/song-failure.ts";
+import {
+  SONG_PUBLISHING_TEXT,
+  UPLOAD_CHECK_PROCESSING_TEXT,
+} from "../reference/src/features/posts/song-submission/pending-songs.tsx";
+import { SongState, SongStateFrame } from "../reference/src/features/posts/song-submission/posted-song.tsx";
 import { createPostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
 import { defaultComposerCopy } from "../reference/src/features/posts/post-composer/copy.ts";
 import type { PostComposerProps } from "../reference/src/features/posts/post-composer/types.ts";
@@ -32,12 +38,12 @@ import { createPhoneLayout } from "../reference/src/features/shell/composing-sur
 
 /** A song saved in this browser, as the form's footer needs to know it. */
 export type SavedSong =
-  /** Never sent for publishing: it can be posted, or started again. */
+  /** Never sent for publishing: it can be posted, or edited. */
   | { readonly kind: "unposted"; readonly startAgain: () => void }
-  /** The publish request may have arrived and no job is known: it can only be checked. */
+  /** The publish request may have arrived and no job is known: the same request is sent again. */
   | { readonly kind: "unconfirmed" }
   /** On the chain and not listed yet: it is not posted again. */
-  | { readonly kind: "saved"; readonly posted?: true; readonly startAgain: () => void }
+  | { readonly kind: "saved"; readonly startAgain: () => void }
   /** The job ended and its own screen is not showing. `reason` is the sentence
    * of a listed code; without one the same song is not posted again. */
   | {
@@ -62,6 +68,8 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
   });
   const flow = () => props.songFlowRuntime;
   const uploading = () => flow()?.uploading === true;
+  /** The request to post has left, so nothing can be stopped any more. */
+  const publishing = () => uploading() && !flow()?.onStopUpload;
   const progress = () => {
     const raw = flow()?.uploadProgress;
     if (!raw || !Number.isFinite(raw.completedFiles) || !(raw.totalFiles > 0))
@@ -119,78 +127,107 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     </header>
   );
 
-  const content = () => (
-    <Show
-      when={uploading()}
-      fallback={
-        <SongStep
-          controller={controller}
-          runtime={props.songFlowRuntime}
-          release={props.release}
-          onCoverPreparing={setCoverPreparing}
-          onSongReading={setSongReading}
-        />
-      }
+  const again = (label: "Edit song" | "Post another song", press: () => void) => (
+    <Button
+      class="w-full"
+      disabled={props.submit?.loading === true}
+      onClick={press}
+      size="lg"
+      variant={label === "Edit song" ? "default" : "outline"}
     >
-      <div
-        aria-busy="true"
-        aria-live="polite"
-        class="flex min-h-80 flex-1 flex-col items-center justify-center gap-4 px-6 py-12 text-center"
-        data-composer-uploading
-        role="status"
-      >
-        <Spinner class="size-14 text-primary" decorative size="lg" />
-        <div class="flex flex-col items-center gap-1">
-          <Type as="h2" variant="h3" class="text-center">
-            Uploading
-          </Type>
-          <Type
-            as="p"
-            variant="body"
-            class="text-center text-muted-foreground"
-            data-upload-files={progress() ? `${progress()!.done}/${progress()!.total}` : undefined}
-          >
-            <Show when={progress()}>
-              {(files) => <>{files().done} of {files().total} files. </>}
-            </Show>
-            Keep this page open.
-          </Type>
-        </div>
-      </div>
-    </Show>
+      {label}
+    </Button>
   );
-
-  const action = (): JSX.Element => (
-    <Show
-      when={!uploading()}
-      fallback={
-        <Show when={flow()?.onStopUpload}>
+  /** A song that was sent has a screen of its own in place of the form. */
+  const settled = () => {
+    const saved = props.saved;
+    if (!saved || saved.kind === "unposted") return undefined;
+    if (saved.kind === "unconfirmed") {
+      if (props.submit?.loading === true)
+        return { mark: "waiting" as const, title: SONG_PUBLISHING_TEXT, detail: UPLOAD_CHECK_PROCESSING_TEXT };
+      return {
+        mark: "unknown" as const,
+        title: SONG_UNCONFIRMED_HEADING,
+        detail: props.release.issue() || props.submit?.error || SONG_REPLY_LOST_TEXT,
+        action: (
           <Button
-            class={phone() ? "h-12 w-full" : "min-w-40"}
-            onClick={() => flow()?.onStopUpload?.()}
+            class="w-full"
+            disabled={!props.release.authorized() || props.submit?.disabled === true}
+            onClick={() => props.submit?.onSubmit?.()}
             size="lg"
-            variant="outline"
           >
+            Try again
+          </Button>
+        ),
+      };
+    }
+    const another = again("Post another song", saved.startAgain);
+    // The saved copy alone does not say yet whether the list has it.
+    if (saved.kind === "finished" && saved.published && props.submit?.loading === true)
+      return { mark: "done" as const, title: SONG_POSTED_HEADING, detail: props.titleValue ?? "" };
+    if (saved.kind === "saved" || saved.published)
+      return { mark: "done" as const, title: SONG_POSTED_HEADING, detail: SONG_POSTED_TEXT, action: another };
+    if (saved.reason)
+      return {
+        mark: "failed" as const, title: SONG_FAILED_HEADING, detail: saved.reason,
+        action: again("Edit song", saved.startAgain),
+      };
+    return saved.held
+      ? { mark: "held" as const, title: SONG_ON_HOLD_HEADING, detail: SONG_ON_HOLD_TEXT, action: another }
+      : { mark: "unknown" as const, title: SONG_UNCONFIRMED_HEADING, detail: SONG_UNKNOWN_END_TEXT, action: another };
+  };
+
+  const content = () => (
+    <SongStep
+      controller={controller}
+      runtime={props.songFlowRuntime}
+      release={props.release}
+      onCoverPreparing={setCoverPreparing}
+      onSongReading={setSongReading}
+    />
+  );
+  /** From Post until the server has the song. */
+  const sending = () => (
+    <SongStateFrame
+      closeLabel="Close composer"
+      onClose={() => props.onClose?.()}
+      action={
+        <Show when={flow()?.onStopUpload}>
+          <Button class="w-full" onClick={() => flow()?.onStopUpload?.()} size="lg" variant="outline">
             Stop
           </Button>
         </Show>
       }
     >
-      <SongActions
-        phone={phone()}
-        saved={props.saved}
-        issue={props.release.issue()}
-        error={props.submit?.error ?? undefined}
-        label={props.submit?.label ?? "Post"}
-        loading={props.submit?.loading === true}
-        missing={missing()}
-        disabled={missing().length > 0 || coverPreparing() || songReading() || !props.release.authorized() || props.submit?.disabled === true}
-        onPost={() => props.submit?.onSubmit?.()}
-      />
-    </Show>
+      <div data-composer-uploading>
+        <SongState
+          mark="waiting"
+          title={publishing() ? SONG_PUBLISHING_TEXT : "Uploading your song"}
+          detail={
+            publishing()
+              ? "You can leave this page."
+              : `${progress() ? `${progress()!.done} of ${progress()!.total} files. ` : ""}Keep this page open.`
+          }
+        />
+      </div>
+    </SongStateFrame>
   );
 
-  return (
+  const action = (): JSX.Element => (
+    <SongActions
+      phone={phone()}
+      onEdit={props.saved?.kind === "unposted" ? props.saved.startAgain : undefined}
+      issue={props.release.issue()}
+      error={props.submit?.error ?? undefined}
+      label={props.submit?.label ?? "Post"}
+      loading={props.submit?.loading === true}
+      missing={missing()}
+      disabled={missing().length > 0 || coverPreparing() || songReading() || !props.release.authorized() || props.submit?.disabled === true}
+      onPost={() => props.submit?.onSubmit?.()}
+    />
+  );
+
+  const form = () => (
     <Show
       when={phone()}
       fallback={
@@ -225,12 +262,22 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
       </div>
     </Show>
   );
+  return (
+    <Show when={!uploading() && settled()} fallback={<Show when={uploading()} fallback={form()}>{sending()}</Show>}>
+      {(state) => (
+        <SongStateFrame closeLabel="Close composer" onClose={() => props.onClose?.()} action={state().action}>
+          <SongState mark={state().mark} title={state().title} detail={state().detail} />
+        </SongStateFrame>
+      )}
+    </Show>
+  );
 }
 
 /** The footer: what happened to the last attempt, then what can be done. */
 function SongActions(props: {
   phone: boolean;
-  saved?: SavedSong;
+  /** A song saved here and never sent: its files and words are fixed until this. */
+  onEdit?: () => void;
   issue: string;
   error?: string;
   label: string;
@@ -240,42 +287,11 @@ function SongActions(props: {
   disabled: boolean;
   onPost: () => void;
 }) {
-  const kind = () => props.saved?.kind;
   const failed = () => Boolean(props.error) && !props.loading;
-  // A line that is news, not a fault. Nothing is said while a read is running.
-  const note = () => {
-    if (props.loading || props.error) return undefined;
-    const saved = props.saved;
-    if (props.missing.length && !props.issue && (!saved || saved.kind === "unposted"))
-      return `To post, add ${new Intl.ListFormat("en-GB").format(props.missing)}.`;
-    if (saved?.kind === "unposted") return "Not posted yet.";
-    if (saved?.kind === "unconfirmed") return "Couldn’t confirm your song. Your song is saved.";
-    if (saved?.kind === "saved")
-      return saved.posted
-        ? `${SONG_POSTED_HEADING}. ${SONG_POSTED_TEXT}`
-        : `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`;
-    if (saved?.kind === "finished") {
-      if (saved.published) return `${SONG_POSTED_HEADING}.`;
-      if (saved.reason) return saved.reason;
-      return saved.held ? `${SONG_ON_HOLD_HEADING}. ${SONG_ON_HOLD_TEXT}` : "Couldn’t publish this song.";
-    }
-    return undefined;
-  };
-  const primary = () => {
-    if (kind() === "unconfirmed") return "Check again";
-    if (kind() === "unposted" && failed()) return "Try again";
-    return props.label;
-  };
-  const startAgain = () => {
-    const saved = props.saved;
-    return saved && saved.kind !== "unconfirmed" ? saved.startAgain : undefined;
-  };
-  /** A finished song that did not publish, with a reason that allows another try. */
-  const again = () => {
-    const saved = props.saved;
-    return saved?.kind === "finished" && !saved.published && saved.reason !== null;
-  };
-  const published = () => props.saved?.kind === "finished" && props.saved.published;
+  const note = () =>
+    props.loading || props.error || props.issue || !props.missing.length
+      ? undefined
+      : `To post, add ${new Intl.ListFormat("en-GB").format(props.missing)}.`;
   return (
     <div class="flex w-full flex-col gap-3 md:items-end">
       <Show when={props.issue}>
@@ -297,40 +313,25 @@ function SongActions(props: {
         )}
       </Show>
       <div class="flex w-full flex-col gap-2 md:w-auto md:flex-row-reverse md:gap-3">
-        <Show
-          when={kind() !== "finished" && kind() !== "saved"}
-          fallback={
-            <Button
-              class={props.phone ? "h-12 w-full" : "min-w-40"}
-              disabled={props.loading}
-              onClick={() => startAgain()?.()}
-              size="lg"
-              variant={again() || published() ? "default" : "ghost"}
-            >
-              {again() ? "Start again" : "Post another song"}
-            </Button>
-          }
+        <Button
+          class={props.phone ? "h-12 w-full" : "min-w-40"}
+          disabled={props.disabled}
+          loading={props.loading}
+          onClick={() => props.onPost()}
+          size="lg"
         >
+          {props.onEdit && failed() ? "Try again" : props.label}
+        </Button>
+        <Show when={props.onEdit}>
           <Button
-            class={props.phone ? "h-12 w-full" : "min-w-40"}
-            disabled={props.disabled}
-            loading={props.loading}
-            onClick={() => props.onPost()}
+            class={props.phone ? "h-12 w-full" : undefined}
+            disabled={props.loading}
+            onClick={() => props.onEdit?.()}
             size="lg"
+            variant="outline"
           >
-            {primary()}
+            Edit song
           </Button>
-          <Show when={startAgain()}>
-            <Button
-              class={props.phone ? "h-12 w-full" : undefined}
-              disabled={props.loading}
-              onClick={() => startAgain()?.()}
-              size="lg"
-              variant="ghost"
-            >
-              Start again
-            </Button>
-          </Show>
         </Show>
       </div>
     </div>

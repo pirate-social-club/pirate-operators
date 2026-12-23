@@ -657,7 +657,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     let drainFailed = false;
     try {
       try {
-        await session.stop();
+        // The recording closes at once. Only its files still need time, not the camera.
+        const sent = session.stop();
+        cameraOff();
+        await sent;
       } catch (reason) {
         // Preserve deliberate End for an ordinary host with an acknowledged
         // prefix and only the closing playlist outstanding. A reserved setup
@@ -685,8 +688,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (ended.endReason === "grace_expired") return lostCamera(ended.endReason);
       if (ended.state !== "ended") throw new Error("live_end_unconfirmed");
       stopPulses?.();
-      stopTracks(stream()?.getTracks() ?? []);
-      setStream(null);
       let replay = replayOf(ended, session.uploadedPaths());
       if (replay === "unknown") replay = await readReplay(ended.id);
       if (disposed) return;
@@ -696,7 +697,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (lossOfControl(failure)) return lostCamera(errorCode(failure));
       // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
       setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(drainFailed) });
-      cameraOff();
     } finally {
       endRequest = undefined;
     }

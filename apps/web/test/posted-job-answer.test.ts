@@ -21,7 +21,7 @@ import {
   type CommunitySongDraft,
 } from "../src/media/community-song-controller.ts";
 import { hostContext, mp3, service } from "../src/media/community-song.fixtures.ts";
-import { songPosted, songSaved } from "../src/media/reference/src/features/posts/song-submission/song-failure.ts";
+import { songSaved } from "../src/media/reference/src/features/posts/song-submission/song-failure.ts";
 
 const submissionId = "submission-1";
 const posted = { status: "processing", submissionId, phase: "publish", reasonCode: "publication_posted" } as const;
@@ -84,9 +84,9 @@ test("a posted song that is not listed reads as posted in every phase, with no r
     const view = await page.controller.observe();
     // No link: the view carries none before the feed shows the song.
     assert.deepEqual(view, posted, state.phase);
-    assert.equal(songSaved(view!) && songPosted(view!), true);
+    assert.equal(songSaved(view!), true);
     await assert.rejects(page.controller.resume(), /cannot be resumed/);
-    await assert.rejects(page.controller.discard(), /already sent/);
+    await assert.rejects(page.controller.edit(undefined), /already sent/);
     assert.deepEqual(await page.controller.post(), posted, state.phase);
   }
   page.answers({ phase: "uncertain", errorCode: null }, { resumable: false });
@@ -165,7 +165,6 @@ test("a song posted under an earlier setup keeps its own words", async () => {
     page.answers({ phase, errorCode: "publication_outdated_posted" });
     const view = await page.controller.observe();
     assert.deepEqual(view, saved, phase);
-    assert.equal(songPosted(view!), false);
   }
 });
 
