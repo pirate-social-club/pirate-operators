@@ -34,7 +34,7 @@ import { runSetup } from "../harness/launch-setup.ts";
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
-  extraBinding: "seal", bundle: "seal", generation: "stage", credential: "stage", profile: "stage",
+  extraBinding: "seal", bundle: "seal", generation: "stage", credential: "stage", profile: "stage", "packet-terms": "stage",
   foreign: "attach", signature: "recognition", activation: "attach",
   "setup-wallet": "plan", "setup-community": "arm-service", "setup-open": "approved",
   "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
@@ -255,10 +255,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       if (action === "records") return { input: { schema: "pirate.public-registration-input/1", ...input },
         plan: { planId: host.planId, planDigest: canonicalDigest(host) }, original: host };
       if (action === "stage") {
+        assert(notices.some(line => line.includes("limits and dates match the accepted terms")), "compared before staging");
         handback = hashJson(data!.receiver);
         return { sealDigest: seal, admitted: false };
       }
       if (action === "receipt") {
+        // It exists only after the owner's press, so the press is invited first.
+        assert(notices.some(line => line.includes("may press Approve once")));
         if (++reads === 1) return { error: "install_receipt_unavailable" };
         return { handbackDigest: handback, sealDigest: seal, commitment, recordDigest: hashJson((await read(join(fixed.stateDir, "sealed.json"))).record),
           credentialDigest: hashJson({ keyReference: "service-auth", generation: 1, sha256: id }) };
@@ -335,6 +338,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
             schema: "pirate.linux-web2-managed-service-inputs/1", installationId: site, serviceTrust: trust, publisherPolicy: {},
             registration: await read(join(root, "signed-registration.json")), managedProfileHash: scenario === "profile" ? wrong : id, managedProfileGeneration: scenario === "generation" ? 2 : 1 } } };
           if (scenario === "credential") packet.record.body.registration.body.credential.sha256 = wrong;
+          if (scenario === "packet-terms") packet.record.body.registration.body.grant.limits = { songs: 9 };
           seal = hashJson(packet);
           await output(scenario === "absent-seal" ? "sealed" : operation, join((await read(get("config"))).stateDir, "sealed.json"), packet);
           if (scenario === "sealed-tomorrow") throw Error("lost");
