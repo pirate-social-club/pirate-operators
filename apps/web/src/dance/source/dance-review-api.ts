@@ -173,18 +173,17 @@ export function assertDanceReview(
   )
     throw Error("dance_result_projection_invalid");
 }
-/** A settled take that earned no pass. A verdict that can still change, or a
- * take that is still waiting, offers no new attempt. */
+/** A settled take that did not pass. A verdict that can still change offers no
+ * new attempt, and neither does a take nobody checked: the phone that recorded
+ * it still holds it as sent, so a new take could not start there. */
 export function danceCanTryAgain(result: DanceResult): boolean {
   if (result.kind !== "review") return false;
-  const { canonical, localDenied, state, decision } = result.review;
-  if (canonical)
-    return (
-      canonical.canonical &&
-      canonical.verdict === "not_passed" &&
-      canonical.finality === "safe"
-    );
-  return state === "expired" && !localDenied && !decision;
+  const { canonical } = result.review;
+  return (
+    canonical?.canonical === true &&
+    canonical.verdict === "not_passed" &&
+    canonical.finality === "safe"
+  );
 }
 export function danceResultPresentation(result: DanceResult): {
   title: string;

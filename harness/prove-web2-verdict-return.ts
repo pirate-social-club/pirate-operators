@@ -1812,7 +1812,7 @@ test(
     await takeC.page.reload();
     await takeC.page.getByRole("heading", { name: "Not passed" }).waitFor({ state: "visible", timeout: 15_000 });
     await takeC.page
-      .getByText("Your dance didn't pass. The result is public, your video isn't.")
+      .getByText("No reward this time.")
       .waitFor({ state: "visible" });
     const shotDancerCFailed = join(evidenceDir, "05-dancer-not-passed-after-reload.png");
     await takeC.page.screenshot({ path: shotDancerCFailed });
