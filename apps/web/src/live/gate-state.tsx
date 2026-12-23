@@ -28,6 +28,7 @@ export function GateState(props: {
   /** Offered where a signed-in member's own page could not load. */
   onSignOut?: () => void;
   onClose?: () => void;
+  learningPolicy?: { termsUrl: string; privacyUrl: string };
 }) {
   const failed = () => (props.gate.kind === "failed" ? props.gate : undefined);
   const signedOut = () => (props.gate.kind === "signed-out" ? props.gate : undefined);
@@ -60,7 +61,8 @@ export function GateState(props: {
             titleInHeader={props.titleInHeader && HEADINGS[state().page].inHeader}
             onClose={state().page === "post" ? props.onClose : undefined}
           >
-            <SignedOut page={state().page} ended={props.ended} busy={props.busy} onSignIn={props.onSignIn} />
+            <SignedOut page={state().page} ended={props.ended} busy={props.busy} onSignIn={props.onSignIn}
+              learningPolicy={props.learningPolicy} />
           </PageFrame>
         )}
       </Match>

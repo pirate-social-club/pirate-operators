@@ -16,6 +16,7 @@ import {
   Type,
 } from "../design-system.ts";
 import { IconPerson } from "../shell/reference/profile-avatar.tsx";
+import { CommunityDocuments } from "./community-documents.tsx";
 import { ErrorState } from "./error-state.tsx";
 
 /** The community has not opened yet. It replaces the whole app and rechecks by itself. */
@@ -107,6 +108,8 @@ export function SignedOut(props: {
   compact?: boolean;
   busy?: boolean;
   onSignIn?: () => void;
+  /** The learning documents, for the profile page's row of links. */
+  learningPolicy?: { termsUrl: string; privacyUrl: string };
 }) {
   const spec = () => SIGNED_OUT[props.page];
   const mark = () => {
@@ -133,7 +136,12 @@ export function SignedOut(props: {
       primaryAction={
         props.onSignIn ? { label: "Sign in", onClick: props.onSignIn, disabled: props.busy } : undefined
       }
-    />
+    >
+      {/* The signed-out account page keeps the community's documents in reach. */}
+      <Show when={props.page === "profile"}>
+        <CommunityDocuments learning={props.learningPolicy} />
+      </Show>
+    </ErrorState>
   );
 }
 

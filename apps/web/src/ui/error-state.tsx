@@ -275,6 +275,8 @@ export interface ErrorStateProps {
    * focus and is described by the line under it, so nothing else announces.
    */
   titleRef?: (element: HTMLElement) => void;
+  /** Drawn under the buttons. */
+  children?: JSX.Element;
 }
 
 function StateAction(props: { action: ErrorStateAction; variant?: "outline" }) {
@@ -376,6 +378,7 @@ export function ErrorState(props: ErrorStateProps) {
           </Show>
         </div>
       </Show>
+      {props.children}
     </div>
   );
 }

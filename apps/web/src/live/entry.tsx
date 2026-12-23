@@ -2111,6 +2111,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             ? () => void profileLogout().catch(() => toast.error("That didn’t work. Try again."))
             : undefined}
           onClose={() => navigateInApp("/#/community")}
+          learningPolicy={capabilities()?.learningPolicy}
         />
       </Show>
       <Show when={walletPage && showsPage()}>
