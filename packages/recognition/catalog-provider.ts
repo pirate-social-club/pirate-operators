@@ -9,6 +9,7 @@ import {
   type ProviderTransport,
 } from "../moderation/provider-http.ts";
 import {
+  ACCESS_REFUSALS,
   type CatalogFile,
   type CatalogLookup,
   type RecognitionCatalog,
@@ -46,6 +47,8 @@ export function acrCatalog(
     "recognition_catalog_unconfigured",
     503,
   );
+  /** Files that earlier songs left share the title, so there can be several. */
+  const PER_PAGE = 20;
   const base = `${origin.origin}/api/buckets/${options.bucketId}/files`,
     title = (r: Recording) => `pirate-${r.recording_id.slice(2)}`;
   const send = async (
@@ -107,12 +110,12 @@ export function acrCatalog(
     };
   };
   return {
-    async find(r, signal, beforeSend): Promise<CatalogLookup> {
+    async find(r, signal, beforeSend, enrollment): Promise<CatalogLookup> {
       const url = new URL(base);
       url.search = new URLSearchParams({
         search: title(r),
         page: "1",
-        per_page: "3",
+        per_page: String(PER_PAGE),
         sort: "id",
         order: "asc",
       }).toString();
@@ -127,23 +130,25 @@ export function acrCatalog(
       if (response.status === 429 || response.status >= 500)
         return { outcome: "retryable" };
       const data = providerJson(response),
-        rows = data.data;
-      insist(Array.isArray(rows), "recognition_catalog_listing_invalid", 503);
+        listed = data.data;
+      insist(Array.isArray(listed), "recognition_catalog_listing_invalid", 503);
       const meta = data.meta === undefined ? null : object(data.meta),
         links = data.links === undefined ? null : object(data.links),
         // Other rows can share the title. Only the full marker proves a file ours.
-        own = rows.flatMap((v) => {
+        marked = listed.flatMap((row) => {
           try {
-            return [decode(r, v)];
+            return [{ row, file: decode(r, row), enrollment: object(row.user_defined).enrollment ?? 0 }];
           } catch {
             return [];
           }
         }),
-        known = own.find((file) => file.fileId === r.provider_file_id);
-      if (known)
-        return { outcome: "exact", file: known, others: own.filter((file) => file !== known) };
+        known = marked.find(({ file }) => file.fileId === r.provider_file_id);
+      if (known) return { outcome: "exact", file: known.file };
+      const earlier = new Set(marked.filter((m) => m.enrollment !== enrollment).map((m) => m.row)),
+        rows = listed.filter((row) => !earlier.has(row)),
+        own = marked.filter((m) => m.enrollment === enrollment).map((m) => m.file);
       if (
-        rows.length >= 3 ||
+        listed.length >= PER_PAGE ||
         data.next_page_url ||
         links?.next ||
         (typeof meta?.last_page === "number" && meta.last_page > 1) ||
@@ -158,7 +163,7 @@ export function acrCatalog(
           : { outcome: "ambiguous", files: own };
       return { outcome: "exact", file: decode(r, exact[0]) };
     },
-    async upload(r, audio, signal, dispatch) {
+    async upload(r, audio, signal, dispatch, enrollment) {
       insist(r.namespace === namespace, "recognition_namespace_mismatch", 403);
       insist(
         audio.byteLength === r.audio_bytes && sha256(audio) === r.audio_sha256,
@@ -174,6 +179,7 @@ export function acrCatalog(
           namespace,
           recording_id: r.recording_id,
           audio_sha256: r.audio_sha256,
+          enrollment,
         }),
       );
       body.set(
@@ -200,6 +206,8 @@ export function acrCatalog(
         undefined,
         { deadlineMs: 30000, ...dispatch, signal, timer: options.timer },
       );
+      if (ACCESS_REFUSALS.includes(response.status))
+        return { outcome: "refused" };
       if (
         response.status >= 400 &&
         response.status < 500 &&

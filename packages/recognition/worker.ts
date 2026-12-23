@@ -17,7 +17,7 @@ import {
   type Recording,
   type VerifiedPublication,
 } from "./model.ts";
-import { CHECK_REPEATED, RecognitionStore } from "./store.ts";
+import { CHECK_REPEATED, RecognitionStore, UPLOAD_REFUSED } from "./store.ts";
 import {
   endedRecording,
   FILE_LEFT,
@@ -165,6 +165,8 @@ export async function advanceEnrollment(
   ): EffectDispatch => {
     let operation: string | undefined,
       inside: (() => void) | undefined;
+    // A repeated check leaves its unknown state only with an answer.
+    const repeated = effect === "verify" && r!.state === "verification_unknown";
     return {
       before: () =>
         atStage("preflight", async () => {
@@ -209,7 +211,7 @@ export async function advanceEnrollment(
           // Commits only while the exact source checked above is still
           // eligible; otherwise nothing is journaled and nothing is sent.
           r = await store.transition(r!, effect === "upload" ? "upload_unknown" : "verification_unknown", {
-            reason: effect === "upload" ? "upload_intent" : "verification_intent",
+            reason: effect === "upload" ? "upload_intent" : repeated ? CHECK_REPEATED : "verification_intent",
             attempt: r!.attempt,
             operationId: operation,
           }, undefined, source);
@@ -222,7 +224,7 @@ export async function advanceEnrollment(
         }),
       release: () =>
         atStage("journal_release", async () => {
-          r = await store.releaseDispatch(r!, effect === "upload" ? "pending" : "processing", effect, operation!);
+          r = await store.releaseDispatch(r!, effect === "upload" ? "pending" : repeated ? "verification_unknown" : "processing", effect, operation!);
         }),
     };
   };
@@ -258,6 +260,7 @@ export async function advanceEnrollment(
   };
   try {
     signal.throwIfAborted();
+    const enrollment = await store.enrollment(id);
     const publication = await store.source(id);
     if (!publication) {
       if (r.state === "pending") {
@@ -277,7 +280,7 @@ export async function advanceEnrollment(
       if (ended && store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS)
         return await leave();
       if (!r.provider_file_id) {
-        const found = await deps.catalog.find(r, signal, beforeSend("lookup"));
+        const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
         if (found.outcome === "exact") {
           await accept(found.file);
           return "progress";
@@ -312,9 +315,10 @@ export async function advanceEnrollment(
       r = await store.transition(r, "deleted", { fileId: r.provider_file_id });
       return "deleted";
     }
+    if (r.state === "pending" && await store.uploadPaused(r)) return "waiting";
     if (r.state === "pending" || r.state === "upload_unknown") {
       const lookupStarted = store.now();
-      const found = await deps.catalog.find(r, signal, beforeSend("lookup"));
+      const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
       stages.lookupMs += Math.max(0, store.now() - lookupStarted);
       if (found.outcome === "exact") {
         await accept(found.file);
@@ -352,12 +356,18 @@ export async function advanceEnrollment(
           audio,
           signal,
           dispatchFor("upload", publication, scope),
+          enrollment,
         );
       } finally {
         const totalUploadMs = Math.max(0, store.now() - providerStarted);
         stages.providerMs += Math.max(0, totalUploadMs - (stages.preflightMs - preflightBefore));
       }
       if (result.outcome === "unknown") {
+        outcome = "waiting";
+        return "waiting";
+      }
+      if (result.outcome === "refused") {
+        r = await store.transition(r, "pending", { reason: UPLOAD_REFUSED });
         outcome = "waiting";
         return "waiting";
       }
@@ -398,13 +408,14 @@ export async function advanceEnrollment(
       return "ready" as const;
     };
     let found: CatalogLookup | undefined;
+    const repeating = r.state === "verification_unknown";
     const look = async () => {
       const lookupStarted = store.now();
-      const listed = await deps.catalog.find(r!, signal, beforeSend("lookup"));
+      const listed = await deps.catalog.find(r!, signal, beforeSend("lookup"), enrollment);
       stages.lookupMs += Math.max(0, store.now() - lookupStarted);
       return listed;
     };
-    if (r.state === "verification_unknown") {
+    if (repeating) {
       const retained = await deps.recoverVerification(r);
       if (retained) return await finishVerification(retained);
       // The check only listens, so it is asked again while our finished file is
@@ -415,10 +426,8 @@ export async function advanceEnrollment(
       found = await look();
       if (found.outcome === "none" && again.anHour) return await unanswered();
       if (found.outcome !== "exact" || found.file.state === "processing") return "waiting";
-      if (again.usedUp && again.anHour && found.file.state === "ready") return await unanswered();
-      r = await store.transition(r, "processing", { reason: CHECK_REPEATED });
-    }
-    if (r.state !== "processing") return "waiting";
+      if (again.usedUp && found.file.state === "ready") return again.anHour ? await unanswered() : "waiting";
+    } else if (r.state !== "processing") return "waiting";
     found ??= await look();
     if (found.outcome !== "exact") return "waiting";
     insist(

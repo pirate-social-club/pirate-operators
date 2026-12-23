@@ -73,8 +73,8 @@ Without that table it ends nothing, and the song waits for an operator.
 A song that has a recording ends when the worker has marked that recording
 failed. A request without an answer is not a failure by itself.
 
-- At once: the provider refused the upload with one of the statuses listed under
-  `upload_rejected` below, says that it cannot process the file, or answered the
+- At once: the provider refused the file with status 400, 411, 413, 415 or 422,
+  says that it cannot process the file, or answered the
   check of the stored file and heard something else.
 - After an hour: several files carry the title and it is not clear which one is
   ours, or the upload was answered with another client error, such as 409. Until
@@ -91,8 +91,14 @@ it got no usable answer and our finished file is listed, the service asks it
 again after 2.5, 4, 8, 16 and 32 minutes and then every hour, twelve times in
 all for one file. An hour after the last repeat the song ends. A check that was
 never answered goes on under its first charge. An answer about the request or
-our own access, such as a used-up limit, counts as no answer, but the next
-repeat is charged anew. The provider may count each repeat.
+our own access, such as a used-up limit, counts as no answer. The provider may
+count each repeat.
+
+An upload refused with status 401, 402, 403, 404 or 405 is about the service's
+own access and ends no song. The song keeps the gate, and the service sends the
+upload again every ten minutes under the same charge. The alert has the reason
+`catalog_access_refused`. Repair the catalog token or the bucket; the song then
+goes on by itself.
 
 If exactly one of several files carries the recording's own marker, the service
 uses that one and nothing ends.
@@ -105,16 +111,15 @@ same alert comes when an unclear upload is not listed at the end. Both the
 removed and the left file count for nothing if the provider still hears them, so
 the same song can be posted again.
 
-The service looks for a left file again after 10 minutes, 1 hour, 6 hours, and
-1, 3 and 7 days, and removes what it finds. That is saved as
-`catalog_file_removed` for the same song. The new file of a song that was posted
-again stays.
+The service does not look for a left file again. A song that is posted again
+stores a file of its own and never uses the left one. Each file carries the
+number of its enrollment, which tells the two apart.
 
 Once every song with some audio has ended and none was ever public, another
 creator can post that audio. A public song keeps its place.
 
-Every other readable answer, and any other HTTP status such as 401 or 403, may
-be about the service's own access. Such a song keeps the gate for an operator.
+Every other readable answer to a lookup, and any other HTTP status such as 401 or
+403, may be about the service's own access. Such a song keeps the gate for an operator.
 
 While an upload has no answer, the service looks for the file each minute. If
 exactly one file carries the recording's title and marker, it carries on with
@@ -140,8 +145,8 @@ The same alert has three more statuses, which need no resolution:
 - `file_left` with `catalog_file_left`: that song has ended, and a file titled
   `pirate-` and its recording identity may still be at the provider. It holds
   nobody up and its creator is not told. Never remove a file whose recording has
-  been posted again since. The service looks again by itself; act only if no
-  `catalog_file_removed` follows within a week.
+  been posted again since, unless its file number differs from the recording's
+  `provider_file_id`.
 
 Each alert is saved in `shared_recognition_gate_events` before it is written to
 the log, so a lost log line or a restart does not lose it. Nothing sends the

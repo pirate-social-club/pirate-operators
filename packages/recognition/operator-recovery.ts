@@ -11,6 +11,7 @@ import type { Recording } from "./model.ts";
 import { firstLookupAt, identificationAnswer, lookupRepeat, outdatedAnswer, withoutFingerprint } from "./original-identification.ts";
 import { ORIGINAL_UNRESOLVED } from "./reservation-receipt.ts";
 import type { OriginalCall, Reservation } from "./reservation-store.ts";
+import { UPLOAD_REFUSED } from "./store.ts";
 
 /** Longer than any request deadline and claim lease, so nothing is in flight. */
 export const UNANSWERED_AFTER_MS = 10 * 60_000;
@@ -51,10 +52,9 @@ export async function observe(db: D1Database, namespace: string): Promise<Observ
     all(`SELECT * FROM shared_recognition_reservations WHERE reservation_id=${held} AND namespace=?`, 2),
     all(`SELECT * FROM shared_recognition_original_calls WHERE reservation_id=${held}`, 1),
     all(`SELECT * FROM shared_recognition_recordings WHERE recording_id=${recording} AND namespace=?`, 2),
-    // Lookup answers are reads. A confirmed deletion ends an earlier enrollment,
-    // and what is done about a file it left is no part of a later one.
+    // Lookup answers are reads. A confirmed deletion ends an earlier enrollment.
     all(`SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=${recording}
-      AND kind NOT IN ('receipt:lookup','receipt:delete','leftover_look','leftover_removed')
+      AND kind NOT IN ('receipt:lookup','receipt:delete')
       AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=${recording} AND kind='deleted'),0) ORDER BY event_id`, 2),
     all(`SELECT (SELECT count(*) FROM shared_recognition_publications WHERE recording_id=${recording})
       +(SELECT count(*) FROM shared_recognition_reservations WHERE recording_id=${recording} AND reservation_id<>${held} AND state NOT IN ('held','cancelled')) AS n`, 3),
@@ -102,7 +102,8 @@ export function rejectedUpload(o: Observation, now: number): UploadEvidence | nu
       else if (event.kind === "receipt:upload") {
         if (!open.delete(evidence.attempt) || !definitelyRefused(evidence.receipt)) return null;
         rejected.push({ eventId: event.event_id, evidenceSha256: hashText(event.evidence_json) });
-      } else if (event.kind !== "failed" || i !== events.length - 1 || evidence.reason !== "catalog_upload_rejected") return null;
+      } else if (event.kind === "pending" && evidence.reason === UPLOAD_REFUSED) continue;
+      else if (event.kind !== "failed" || i !== events.length - 1 || evidence.reason !== "catalog_upload_rejected") return null;
     }
   } catch { return null; }
   if (open.size || !rejected.length || events.at(-1)!.kind !== "failed") return null;
@@ -151,6 +152,7 @@ export function decide(o: Observation, now: number): Decision {
   }
   if (["deleting", "deleted"].includes(o.recording.state)) return blocked("catalog_effect_uncertain");
   const last = o.events.at(-1);
+  if (o.recording.state === "pending" && last?.kind === "pending") return automatic(UPLOAD_REFUSED);
   if (["upload_unknown", "verification_unknown"].includes(o.recording.state) && (!last || now - last.created_at >= UNANSWERED_AFTER_MS))
     return blocked("catalog_effect_uncertain");
   return automatic("enrolling");
