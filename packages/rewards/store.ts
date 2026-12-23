@@ -262,7 +262,9 @@ export class RewardStore {
             ? "confirmed"
             : row.payment_state === "submitted"
               ? "sending"
-              : row.payment_state === "review_required"
+              : // Opened in a wallet: it may be out, whether or not an answer came.
+                row.payment_state === "awaiting_signature" ||
+                  row.payment_state === "review_required"
                 ? "unconfirmed"
                 : "awaiting_payment",
         claim_by:
