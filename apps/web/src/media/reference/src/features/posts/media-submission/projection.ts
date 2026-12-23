@@ -34,7 +34,8 @@ export type SongSubmissionView =
       readonly reasonCode?:
         | "publication_fee_exceeds_cap"
         | "publication_publisher_balance_low"
-        | "publication_permission_ended";
+        | "publication_permission_ended"
+        | "publication_outdated_posted";
       readonly progress?: SongPublishProgress;
     }
   | {

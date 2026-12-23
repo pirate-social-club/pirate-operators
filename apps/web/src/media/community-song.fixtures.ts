@@ -144,7 +144,7 @@ export function service() {
         postId: upload.postId,
         phase: state.phase,
         errorCode: state.errorCode,
-        resumable: state.phase === "uncertain",
+        resumable: state.phase === "uncertain" && state.errorCode !== "publication_outdated_posted",
       });
     }
     // A published song reaches the feed, which is what makes it read as posted.

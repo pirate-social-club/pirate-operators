@@ -43,3 +43,19 @@ export const SONG_ON_HOLD_TEXT = "It hasn’t been published.";
 export function songOnHold(view: SongSubmissionView): boolean {
   return view.status === "processing_failed" && view.held === true && songFailureMessage(view) === null;
 }
+
+// Not a failure: the song is on the chain and the community's list does not
+// carry it yet. It may still become published and is never turned into a
+// failed one, so there is nothing to post again.
+export const SONG_SAVED_HEADING = "Your song is saved";
+export const SONG_SAVED_TEXT = "It doesn’t show here yet. You don’t need to post it again.";
+const SAVED_CODE = "publication_outdated_posted";
+
+/** The job's answer that says so, in the two phases it comes with. */
+export function songSavedOnServer(job: { readonly phase: string; readonly errorCode: string | null }): boolean {
+  return job.errorCode === SAVED_CODE && (job.phase === "publication" || job.phase === "uncertain");
+}
+
+export function songSaved(view: SongSubmissionView): boolean {
+  return view.status === "processing" && view.reasonCode === SAVED_CODE;
+}

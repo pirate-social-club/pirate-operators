@@ -16,8 +16,11 @@ import type {
 import {
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
+  SONG_SAVED_HEADING,
+  SONG_SAVED_TEXT,
   songFailureMessage,
   songOnHold,
+  songSaved,
 } from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
@@ -151,6 +154,8 @@ function songTitle(title: string): string {
 function attention(
   view: SongSubmissionView,
 ): { readonly text: string; readonly tone: "status" | "alert" } | null {
+  if (songSaved(view))
+    return { text: `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`, tone: "status" };
   switch (view.status) {
     case "manual_review":
       // Never reached here: a held song is reported as failed.
@@ -215,7 +220,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
           const view = item().view;
           return view.status === "processing_failed" && view.retryable;
         };
-        const publishing = () => songPublishing(item().view);
+        const publishing = () => songPublishing(item().view) && !songSaved(item().view);
         const note = () => attention(item().view);
         const author = () => item().authorHandle ?? "You";
         // The card is named by its title and described by its status, and the

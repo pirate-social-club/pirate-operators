@@ -551,6 +551,59 @@ describe("what the form says and offers", () => {
       expect(server.jobs()).toBe(2);
     });
 
+  for (const phase of ["publication", "uncertain"] as const)
+    test(`a song on the chain but not listed yet, in the ${phase} phase, is saved and turns published by itself`, async () => {
+      const { server, open, shut } = setup();
+      let page = open();
+      await page.fill("On the chain");
+      server.state.phase = phase;
+      server.state.errorCode = "publication_outdated_posted";
+      await page.tap("Post");
+      const line = "It doesn’t show here yet. You don’t need to post it again.";
+      const says = async () => {
+        await until(() => page.text().includes(line) && page.button("Post another song"), "the saved song");
+        expect(page.text()).toContain("Your song is saved");
+        expect(page.button("Start again")).toBeUndefined();
+        expect(page.button("Check again")).toBeUndefined();
+        expect(page.button("Post")).toBeUndefined();
+        expect(page.host.querySelector('[role="progressbar"]')).toBeNull();
+      };
+      await says();
+      await page.reopen();
+      await says();
+      shut(page);
+      page = open();
+      await says();
+      server.state.phase = "published";
+      server.state.errorCode = null;
+      window.dispatchEvent(new Event("online"));
+      await until(() => page.text().includes("Published"), "the published song");
+      expect(server.publishes()).toBe(1);
+    });
+
+  test("Post another song after a song saved on the chain drops only this browser's copy", async () => {
+    const { server, store, open } = setup();
+    const page = open();
+    await page.fill("Saved on the chain");
+    server.state.phase = "uncertain";
+    server.state.errorCode = "publication_outdated_posted";
+    await page.tap("Post");
+    await until(() => page.text().includes("Your song is saved"), "the saved song");
+    const writes = server.writes();
+    await page.tap("Post another song");
+    await until(() => !store.saved() && page.title() === "", "the empty form");
+    expect(page.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("");
+    expect(page.button("Remove audio")).toBeUndefined();
+    expect(server.writes()).toBe(writes);
+    server.state.phase = "published";
+    server.state.errorCode = null;
+    await page.fill("The next song");
+    await page.tap("Post");
+    await until(() => page.button("Post another song") && page.text().includes("Published"), "the next song");
+    expect(server.publishes()).toBe(2);
+    expect(server.jobs()).toBe(2);
+  });
+
   test("a song waiting for a renewed permission says so and offers no second post", async () => {
     const { server, open } = setup();
     const page = open();

@@ -25,8 +25,11 @@ import {
 import {
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
+  SONG_SAVED_HEADING,
+  SONG_SAVED_TEXT,
   songFailureMessage,
   songOnHold,
+  songSaved,
 } from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
@@ -177,6 +180,14 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             "status",
           )}
         </Match>
+        <Match when={songSaved(view())}>
+          {state(
+            <IconCheckCircle aria-hidden="true" class="size-14 text-muted-foreground" />,
+            SONG_SAVED_HEADING,
+            SONG_SAVED_TEXT,
+            "status",
+          )}
+        </Match>
         <Match when={view().status === "processing_failed" || view().status === "manual_review"}>
           {state(
             <IconWarningCircle
@@ -265,6 +276,14 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             </Button>
           </Show>
         </>
+      );
+    }
+    // On the chain already: the way on is offered at once.
+    if (songSaved(current) && props.onStartAgain) {
+      return (
+        <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="ghost">
+          Post another song
+        </Button>
       );
     }
     // Published, and the feed has not shown the song for a minute: the host

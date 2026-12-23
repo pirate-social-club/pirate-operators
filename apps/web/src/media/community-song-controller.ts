@@ -5,6 +5,7 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
+import { songSavedOnServer } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 export type { SongUploadProgress };
 import {
@@ -865,7 +866,7 @@ export class CommunitySongController {
       job.submissionId !== draft.submissionId ||
       job.postId !== draft.postId ||
       !phases.includes(job.phase) ||
-      job.resumable !== (job.phase === "uncertain")
+      job.resumable !== (job.phase === "uncertain" && !songSavedOnServer(job))
     )
       throw new Error("Job reply changed saved publication authority.");
     await this.save({
@@ -915,6 +916,14 @@ export class CommunitySongController {
         postHref: `/#song-${draft.postId}`,
       };
     }
+    // Read like a running song, so that it turns published by itself.
+    if (songSavedOnServer(job))
+      return {
+        status: "processing",
+        submissionId: draft.submissionId,
+        phase: "publish",
+        reasonCode: "publication_outdated_posted",
+      };
     if (job.phase === "uncertain")
       return {
         status: "reconciling",
@@ -999,12 +1008,10 @@ export class CommunitySongController {
   close() {
     return this.exclusive(async () => {
       const draft = this.require();
-      if (
-        !draft.jobId ||
-        !draft.job ||
-        !["held", "failed", "published"].includes(draft.job.phase) ||
-        draft.pending
-      )
+      const ended =
+        !!draft.job && ["held", "failed", "published"].includes(draft.job.phase) && !draft.pending;
+      // A song that is already on the chain needs nothing more from this browser.
+      if (!draft.jobId || !draft.job || !(ended || songSavedOnServer(draft.job)))
         throw new Error(
           "The saved release has not reached a known closure point.",
         );

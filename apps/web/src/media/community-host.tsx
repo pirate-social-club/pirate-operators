@@ -22,7 +22,10 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { readSongFile } from "./community-song-cover.ts";
-import { songFailureSentence } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import {
+  songFailureSentence,
+  songSavedOnServer,
+} from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { mediaClient } from "./client.ts";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
 import { communityHttp } from "./community-http.ts";
@@ -315,6 +318,11 @@ function CommunityHostView(
       capability().allowed
     );
   };
+  /** On the chain and not listed yet: the saved copy has nothing left to do. */
+  const onChain = () => {
+    const job = r.record()?.job;
+    return !!job && songSavedOnServer(job) && capability().allowed;
+  };
   const startAgain = () => {
     void r.closeSaved().catch(() => {});
   };
@@ -330,6 +338,7 @@ function CommunityHostView(
         reason: songFailureSentence(draft.job!.errorCode),
         startAgain,
       };
+    if (onChain()) return { kind: "saved", startAgain };
     // The server has it: the song's own screen says where it is.
     if (draft.jobId) return undefined;
     if (draft.pending === "seal") return { kind: "unconfirmed" };
@@ -393,7 +402,9 @@ function CommunityHostView(
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
     publish: () => r.post(input()),
     startAgain: (submissionId) =>
-      finished() && r.record()?.submissionId === submissionId ? startAgain : undefined,
+      (finished() || onChain()) && r.record()?.submissionId === submissionId
+        ? startAgain
+        : undefined,
     render: (events) => (
       <CommunitySongComposer
         {...composer}

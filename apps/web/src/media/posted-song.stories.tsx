@@ -310,3 +310,21 @@ export const PausedPermission: Story = {
     />
   ),
 };
+
+/** On the chain already, and not in the community's list yet. */
+export const SavedNotListed: Story = {
+  render: () => (
+    <PostedSongScreen
+      startAgain
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "publish",
+          reasonCode: "publication_outdated_posted",
+        },
+      }}
+    />
+  ),
+};

@@ -20,6 +20,8 @@ import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
 import {
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
+  SONG_SAVED_HEADING,
+  SONG_SAVED_TEXT,
 } from "../reference/src/features/posts/song-submission/song-failure.ts";
 import { createPostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
 import { defaultComposerCopy } from "../reference/src/features/posts/post-composer/copy.ts";
@@ -32,6 +34,8 @@ export type SavedSong =
   | { readonly kind: "unposted"; readonly startAgain: () => void }
   /** The publish request may have arrived and no job is known: it can only be checked. */
   | { readonly kind: "unconfirmed" }
+  /** On the chain and not listed yet: it is not posted again. */
+  | { readonly kind: "saved"; readonly startAgain: () => void }
   /** The job ended and its own screen is not showing. `reason` is the sentence
    * of a listed code; without one the same song is not posted again. */
   | {
@@ -228,6 +232,7 @@ function SongActions(props: {
     const saved = props.saved;
     if (saved?.kind === "unposted") return "Not posted yet.";
     if (saved?.kind === "unconfirmed") return "Couldn’t confirm your song. Your song is saved.";
+    if (saved?.kind === "saved") return `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`;
     if (saved?.kind === "finished") {
       if (saved.published) return "Published.";
       if (saved.reason) return saved.reason;
@@ -272,7 +277,7 @@ function SongActions(props: {
       </Show>
       <div class="flex w-full flex-col gap-2 md:w-auto md:flex-row-reverse md:gap-3">
         <Show
-          when={kind() !== "finished"}
+          when={kind() !== "finished" && kind() !== "saved"}
           fallback={
             <Button
               class={props.phone ? "h-12 w-full" : "min-w-40"}
