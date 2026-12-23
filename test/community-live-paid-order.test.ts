@@ -553,6 +553,31 @@ test("paid interruption: one Resume revision wins, old capture fenced, joined ta
   await checkVersion(f,media.at(-1)!,"next-segment");
 });
 
+for (const left of ["playlist without its feed write","segment still uploading","segment out of attempts"] as const) {
+  test("paid interruption: Resume finishes a "+left+" from the page that went away",async t=>{
+    const {f,commits,source}=await lostHandoff(t);
+    commits();
+    await f.db.prepare("UPDATE live_swarm_publication_events SET error='swarm_paid_soc_unsent' "+
+      "WHERE community_id=? AND broadcast_id=? AND status='uploading' AND kind='playlist'").bind(...f.scope).run();
+    if(left!=="playlist without its feed write") {
+      await f.drain();
+      await f.put(segment(3));
+      await f.drain();
+      await f.db.prepare("UPDATE live_swarm_publication_events SET status=?,attempts=3,reference=NULL "+
+        "WHERE community_id=? AND broadcast_id=? AND path=?")
+        .bind(left==="segment still uploading"?"uploading":"failed",...f.scope,segment(3)).run();
+    }
+    const {revision}=await f.interrupt(11_000);
+    const epoch=crypto.randomUUID();
+    await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+    const {current}=await f.state();
+    assert.equal(current.hostCapture.id,epoch);
+    assert.equal(current.hostCapture.continuation?.offset,left==="playlist without its feed write"?2:3);
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(source)]);
+    assert.ok((await f.journal()).every(row=>row.status==="confirmed"));
+  });
+}
+
 test("paid grace expiry: cold recovery appends both sides of a lagging snapshot once",async t=>{
   const f=await crossing(t);
   await f.interrupt(41_000);

@@ -1898,6 +1898,21 @@ export function createSwarmLiveTransport(
   async function resume(broadcast: Recoverable, revision: number, captureId: string) {
     await checkPublication(broadcast);
     const capture = broadcast.hostCapture;
+    if (capture && "paidOwner" in config) {
+      // A paid writer works only while a request keeps it alive. The page that
+      // went away may have left its last files unfinished, and scheduled recovery
+      // can come after the grace period. Finish them here, within one request.
+      const held = `EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=? AND b.broadcast_id=?
+        AND b.admission_state='live' AND json_extract(b.broadcast_json,'$.hostCapture.id')=?)`;
+      const args = [broadcast.communityId, broadcast.id, capture.id];
+      await reopenFeedIntent(broadcast, held, args);
+      await db.prepare(
+        `UPDATE live_swarm_publication_events SET status='pending', attempts=0, error=NULL
+         WHERE community_id=? AND broadcast_id=? AND kind='media' AND status='failed' AND ${held}`,
+      ).bind(broadcast.communityId, broadcast.id, ...args).run();
+      // The checks below decide what a failed or incomplete turn left behind.
+      await pump(broadcast, runtimeFor(broadcast), undefined, Date.now() + DISPATCH_MS).catch(() => undefined);
+    }
     const snapshot = await recordingBoundary(broadcast);
     if (!capture || !snapshot || snapshot.alreadyClosed || snapshot.state.finalSequence !== undefined ||
         snapshot.rows.some(row => row.status !== "confirmed" && !(row.status === "skipped" &&
