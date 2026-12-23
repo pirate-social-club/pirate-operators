@@ -1537,7 +1537,7 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | `command_failed` | A release command refused. `command` names it and `reason` has its code |
 | `host_setup_recognition_identify_host_mismatch` | The binding is for another provider host |
 | `recognition_credentials_not_private` | The key file must be a regular file with mode `0600`. It was removed, so send it again |
-| `inputs_changed_after_prepare` | The services file changed after the review began |
+| `inputs_changed_after_prepare` | The services file or the ENS name changed after the review began |
 | `host_not_ready` | The units were not accepted. The reasons are listed |
 | `attended_service_stopped`, `attended_stop_failed`, `attended_not_released` | Follow [After an unclean exit](#after-an-unclean-exit) |
 | `attended_output_missing` | The service runs, but its output file is gone. No new code can be written |

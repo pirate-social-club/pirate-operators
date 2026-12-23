@@ -52,6 +52,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | --- | --- | --- |
 | Hostname | A domain or new subdomain you control, lowercase | Owner |
 | Handshake name, optional | One name of two labels that redirects to the hostname, such as `club.example-name`. Choose it together with the hostname, before the first setup run, because it cannot be added or changed later without a new signature | Owner |
+| ENS name, optional | One name such as `your-name.eth` that the owner controls. Needs a release with the ENS page, a free IPNS name at Filebase and a small Ethereum fee, once | Owner |
 | `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
 | Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
 | Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. No release document says how to create one, so ask the operator of the signing site, and open it once before the setup day | Owner |
@@ -391,9 +392,9 @@ A community with a Handshake or ENS name can add these fields here. Leave them o
 
 ### ENS name
 
-Skip this without an ENS name. It works only if your release contains the ENS page. Ask the release builder first, because most releases do not have it yet. Without it, setup stops with `host_setup_ens_page_not_in_release` before the policy is signed. An older setup does not know `ensName` at all. Nobody has set up an ENS name this way on a server yet.
+Skip this without an ENS name. Ask the release builder first whether your release contains the ENS page. Nobody has set up an ENS name this way on a server yet.
 
-1. The operator puts `ensName` in `choices.json` before the first run of setup.
+1. The administrator puts `ensName` in `choices.json`, best before the first run of setup.
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
 3. When the site is live, the owner opens the name on the Status page and chooses Publish.
 4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check.
@@ -402,22 +403,21 @@ Setup makes the page and signs it. It publishes nothing and never changes the EN
 
 Do not use `ensName` together with `ensMirrorAdmissionFile`. Setup refuses that with `choices_ens_name_and_admission_file`.
 
-Setup stops in two cases before the policy is signed.
+Setup stops in these cases before the policy is signed. To go on without the name, remove `ensName`, `ensKey` and `ensRpcUrl` together, because setup refuses the other two alone with `choices_ens_name_missing`.
 
 | Message | Meaning |
 | --- | --- |
-| `ens_name_unread` | The Ethereum address gave no answer. Run setup again, or remove `ensName` from `choices.json` |
-| `ens_key_not_named`, `ens_key_differs` | The name already uses the IPNS key in the message. To keep it, add `ensKey` with exactly that key. Otherwise remove `ensName`. Setup never makes a second key for such a name |
-
-If setup says `host_setup_ens_page_not_in_release`, remove `ensName` from `choices.json` and run setup again, or ask the release builder for a release with the ENS page.
+| `host_setup_ens_page_not_in_release` | This release has no ENS page. Go on without the name, or ask the release builder for a release with the page |
+| `ens_name_unread` | The Ethereum address gave no answer. Run setup again, or go on without the name |
+| `ens_key_not_named`, `ens_key_differs` | The name already uses the IPNS key in the message. To keep it, add `ensKey` with exactly that key. Otherwise go on without the name. Setup never makes a second key for such a name |
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 
-Never use one Filebase bucket for a test server and a live name. The key of a bucket can publish every name in it. A test server needs its own bucket and its own token file, as [listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes.
+Never use one Filebase bucket for a test server and a live name. The key of a bucket can publish every name in it. A test server needs its own bucket and its own key, as [listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes.
 
 #### Add an ENS name later
 
-Choose the name before the first setup if you can. You cannot add it in the Wizard or by running setup again, because it is part of the signed policy. It needs a new signed policy with the next upgrade, and no command does that yet. Ask the release builder before you promise a name to anyone.
+You can add, change or remove the name in `choices.json` until setup shows the review. After that setup refuses with `inputs_changed_after_prepare`, because the name is part of the signed policy. Adding it then needs a new signed policy with the next upgrade, and no command does that yet. The Wizard cannot add it. Ask the release builder before you promise a name to anyone.
 
 ### Open the low ports for a Handshake name
 
@@ -925,7 +925,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 }
 ```
 
-Those are two more fields of the same object in `choices.json`. Change nothing else there, because setup refuses changed choices.
+Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS name, because setup refuses other changed choices.
 
 Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
 
