@@ -24,6 +24,7 @@ import { signRecognitionRequest, type RecognitionAction } from "../packages/reco
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import type { RecognitionReservationTimingEvent } from "../packages/recognition/failure-diagnostics.ts";
 import { reservationId } from "../packages/recognition/intent.ts";
+import { ReservationStore } from "../packages/recognition/reservation-store.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
 import { RESERVATION_REQUEST_BUDGET_MS } from "../services/shared-recognition-reservations.ts";
 import { ownerController } from "./fixtures/recognition-community.ts";
@@ -84,6 +85,7 @@ interface ReservationHttpHarness {
   timings: RecognitionReservationTimingEvent[];
   offset: { ms: number };
   configReads: number;
+  plannedReads: number;
   admissionChecks: number;
   signatureValidations: number;
   hostActions: string[];
@@ -102,6 +104,8 @@ interface ReservationHttpHarness {
  * owner signature verification and full uncached currentConfiguration() tracking. */
 async function reservationHttpHarness(options?: {
   requestBudgetMs?: number;
+  /** Planning answers always keep the first configuration; setConfig moves only the live one. */
+  planning?: boolean;
 }): Promise<ReservationHttpHarness> {
   const timings: RecognitionReservationTimingEvent[] = [];
   const offset = { ms: 0 };
@@ -289,9 +293,15 @@ async function reservationHttpHarness(options?: {
       ownerVerification: hostOwnerVerification,
     };
 
+    const remembered = async () => {
+      h.plannedReads++;
+      return structuredClone(web2Config) as CommunityConfig;
+    };
+    const h = { plannedReads: 0 };
     const client = canonicalCommunityClient({
       signer: reservationSigner,
       currentConfiguration,
+      ...(options?.planning ? { planningConfiguration: remembered } : {}),
       transport: async (request) => {
         const wire = JSON.parse(await request.clone().text()) as {
           payload: { action: string };
@@ -313,6 +323,12 @@ async function reservationHttpHarness(options?: {
           currentConfiguration,
           now: () => Math.floor((Date.now() + offset.ms) / 1000),
           maxSafeBlockAgeSeconds: 120n,
+          ...(options?.planning ? { planning: {
+            client: verificationClient,
+            currentConfiguration: remembered,
+            now: () => Math.floor((Date.now() + offset.ms) / 1000),
+            maxSafeBlockAgeSeconds: 120n,
+          } } : {}),
         },
         posts: {
           address: app.f.posts.profile.address,
@@ -362,6 +378,9 @@ async function reservationHttpHarness(options?: {
       offset,
       get configReads() {
         return configReads;
+      },
+      get plannedReads() {
+        return h.plannedReads;
       },
       get admissionChecks() {
         return admissionChecks;
@@ -951,4 +970,79 @@ test("simulated realistic WAN latencies keep every reservation route well below 
   } finally {
     await h.f.dispose();
   }
+});
+
+// Every write rests on a live answer. In these the remembered one still says
+// yes, and only the live configuration has moved on.
+const movedOn = (h: ReservationHttpHarness) =>
+  h.setConfig({ ...h.web2Config, configurationRevision: h.web2Config.configurationRevision + 1 });
+const gate = async (h: ReservationHttpHarness) =>
+  (await rows(h.f.db, "shared_recognition_original_gate")).map((row) => row.reservation_id).filter((held) => held !== null);
+
+test("a remembered answer neither accepts a song nor takes the gate and charges for a queued one", { timeout: 120000 }, async (t) => {
+  const h = await reservationHttpHarness({ planning: true });
+  t.after(h.f.dispose);
+  const song = await submit(h.f), id = reservationId(song.intent);
+  movedOn(h);
+  const refused = await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"));
+  assert.equal(refused.status, 403, await refused.clone().text());
+  assert.ok(h.plannedReads > 0, "the request opened on the remembered answer");
+  assert.equal((await rows(h.f.db, "shared_recognition_reservations")).length, 0);
+
+  h.setConfig(h.web2Config);
+  assert.equal((await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"))).status, 202);
+  movedOn(h);
+  const planned = h.plannedReads;
+  await h.f.runShared(id);
+  assert.equal(h.plannedReads, planned, "a queued song never asks for the remembered answer");
+  assert.equal((await rows(h.f.db, "shared_recognition_quota_charges")).length, 0);
+  assert.deepEqual(await gate(h), []);
+  assert.equal(h.f.counts.identifies, 0);
+});
+
+test("a lookup released by another run after the first look is not begun again on a remembered answer", { timeout: 120000 }, async (t) => {
+  const h = await reservationHttpHarness({ planning: true });
+  t.after(h.f.dispose);
+  const song = await submit(h.f), id = reservationId(song.intent), store = new ReservationStore(h.f.db, h.f.profile.namespace as `0x${string}`);
+  assert.equal((await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"))).status, 202);
+  h.f.flags.lostIdentify = true;
+  await h.f.runShared(id);
+  h.f.flags.lostIdentify = false;
+  const saved = (await store.call(id))!;
+  assert.equal(saved.state, "unknown");
+  const charged = await rows(h.f.db, "shared_recognition_quota_charges"), identifies = h.f.counts.identifies, planned = h.plannedReads;
+  let released = false;
+  h.setOnHostReply(async (action) => {
+    if (action !== "read" || released) return;
+    released = true;
+    await store.release(id, saved.operation_id);
+    movedOn(h);
+  });
+  await h.f.runShared(id);
+  assert.ok(released && h.plannedReads > planned, "the run looked first at the remembered answer");
+  assert.deepEqual(await gate(h), [], "the gate was taken on a remembered answer");
+  assert.deepEqual(await rows(h.f.db, "shared_recognition_quota_charges"), charged);
+  assert.equal(h.f.counts.identifies, identifies);
+  assert.equal((await rows(h.f.db, "shared_recognition_reservations"))[0]!.state, "queued");
+});
+
+test("a status question makes a song ready only on a live answer", { timeout: 120000 }, async (t) => {
+  const h = await reservationHttpHarness({ planning: true });
+  t.after(h.f.dispose);
+  const song = await submit(h.f), id = reservationId(song.intent);
+  assert.equal((await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"))).status, 202);
+  await h.f.runShared(id);
+  const read = async () => (await rows(h.f.db, "shared_recognition_reservations"))[0]!, recording = String((await read()).recording_id);
+  for (let n = 0; n < 12 && (await rows(h.f.db, "shared_recognition_recordings"))[0]!.state !== "ready"; n++) await h.f.runRecording(recording);
+  assert.equal((await rows(h.f.db, "shared_recognition_recordings"))[0]!.state, "ready");
+  assert.equal((await read()).state, "enrollment_pending");
+  const held = await gate(h), planned = h.plannedReads;
+  movedOn(h);
+  assert.equal((await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"))).status, 403);
+  assert.ok(h.plannedReads > planned);
+  assert.equal((await read()).state, "enrollment_pending");
+  assert.deepEqual(await gate(h), held);
+  h.setConfig(h.web2Config);
+  assert.equal((await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"))).status, 200);
+  assert.equal((await read()).state, "ready");
 });

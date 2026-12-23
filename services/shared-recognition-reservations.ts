@@ -140,6 +140,9 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           await s.yieldUndispatched(p);
           throw new CommunityError("owner_authorization_outside_window",403);
         }
+        // Another run may have released this song's lookup since the first look.
+        // The gate and both charges never rest on a remembered answer.
+        if(purpose==='plan') await verifyIntentAndAuthority();
         const start=await s.begin(p,ports.quotas).catch(async error=>{
           // The last wake for the older job may have run before renewal.
           // Only a verified successor can yield its own community's fence.
@@ -363,7 +366,17 @@ export function sharedReservationService(ports:SharedReservationPorts) {
             if(next?.recording_id) await ports.wakeRecording(next.recording_id);
             return next;
           });
-        } else if(!past) {stage='reservation_read';r=await s.refreshReady(id,a.communityId);}
+        } else if(!past && r?.state==='enrollment_pending' && r.recording_state==='ready') {
+          // Making a song ready and giving up the gate is a write, once per song,
+          // so both questions are asked live before it. A recording that becomes
+          // ready after this look waits for the next question or run.
+          stage='freshness';
+          await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));
+          stage='reservation_read';
+          r=await s.refreshReady(id,a.communityId);
+        } else if(!past && (r?.state==='ready'||r?.state==='committing'||r?.state==='committed')) {
+          stage='reservation_read';r=await s.refreshReady(id,a.communityId);
+        }
         insist(r,"recognition_reservation_not_found",404);
         const state=await s.receiptState(p,r);
         // An operator refusal names no recording: this song never gained one, and
