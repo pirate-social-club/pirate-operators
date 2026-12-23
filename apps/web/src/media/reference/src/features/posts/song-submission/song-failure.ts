@@ -50,8 +50,9 @@ export function songOnHold(view: SongSubmissionView): boolean {
 export const SONG_SAVED_HEADING = "Your song is saved";
 export const SONG_SAVED_TEXT = "It doesn’t show here yet. You don’t need to post it again.";
 const SAVED_CODE = "publication_outdated_posted";
-/** The phases this page knows of a job that has not ended. */
-const RUNNING_PHASES = [
+/** The phases this page knows of a job that has not ended. The controller's
+ * list of all phases is built from it, so that a new one is added only here. */
+export const RUNNING_PHASES = [
   "catalog_reserve", "admission", "pin_audio", "pin_lyrics", "registration",
   "pin_manifest", "publication", "catalog_confirm", "uncertain",
 ];
