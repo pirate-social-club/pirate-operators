@@ -48,7 +48,7 @@ export function normalizeWeb2BuildInputs(doc: Web2BuildInputs): Record<string, u
       .map((w) => ({ path: w.path, sha256: w.sha256 }))
       .sort((a, b) => a.path.localeCompare(b.path)),
     // Absent, not empty, so a release without the page keeps its digest.
-    ...(doc.listenerFiles
+    ...(doc.listenerFiles !== undefined
       ? {
           listenerFiles: doc.listenerFiles
             .map((l) => ({ path: l.path, sha256: l.sha256 }))
@@ -76,16 +76,22 @@ export function normalizeWeb2BuildInputs(doc: Web2BuildInputs): Record<string, u
 }
 
 /** True when the list and the release name exactly the same files of the page
- * with the same digests. A file that nobody listed is not in the build digest. */
+ * with the same digests. A file that nobody listed is not in the build digest.
+ * A release without the page has no list at all: an empty one would change the
+ * digest. The list comes from a file, so its shape is checked too. */
 export function listenerFilesMatch(
-  listed: Web2BuildInputs["listenerFiles"],
+  listed: unknown,
   files: Readonly<Record<string, string>>,
 ): boolean {
-  const rows = new Map((listed ?? []).map((row) => ["listener/" + row.path, row.sha256]));
   const present = Object.keys(files).filter((path) => path.startsWith("listener/"));
-  return (
-    rows.size === (listed ?? []).length &&
-    rows.size === present.length &&
-    present.every((path) => rows.get(path) === files[path])
-  );
+  if (present.length === 0) return listed === undefined;
+  if (!Array.isArray(listed) || listed.length !== present.length) return false;
+  const rows = new Map<string, string>();
+  for (const row of listed as unknown[]) {
+    if (row === null || typeof row !== "object") return false;
+    const { path, sha256 } = row as { path?: unknown; sha256?: unknown };
+    if (typeof path !== "string" || typeof sha256 !== "string") return false;
+    rows.set("listener/" + path, sha256);
+  }
+  return rows.size === present.length && present.every((path) => rows.get(path) === files[path]);
 }
