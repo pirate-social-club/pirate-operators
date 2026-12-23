@@ -1268,9 +1268,11 @@ export async function communityFetch(
       businessEnv = await web2PublishingActivationEnvironment(env, original);
     }
     // Bind the verified activation before constructing the HTTP media factory.
-    // Prizes and payouts wait for the safe block.
+    // Prizes, payouts and paying for a livestream wait for the safe block.
+    const { pathname } = new URL(request.url);
     const base = provided ?? dependencies(businessEnv, timing,
-      /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(new URL(request.url).pathname) ? "settled" : "included");
+      /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
+        (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included");
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
@@ -1313,6 +1315,15 @@ function privateKaraokePath(path: string) {
     ["/api/karaoke", "/karaoke", "/attempt", "/api/operator/song-alignment", "/api/public/karaoke/results"].some(
       (prefix) => path === prefix || path.startsWith(prefix + "/"),
     );
+}
+/** Everything from the invitation to the proof of payment. */
+function livePaymentPath(method: string, path: string) {
+  if (method === "POST") return path.startsWith("/api/live/setup") || path.startsWith("/api/live/payment-confirmation/");
+  return method === "GET" && (
+    /^\/api\/live\/setup\/[a-f0-9-]{36}(?:\/payment-link)?$/.test(path) ||
+    path === "/api/live/reserved-setup" ||
+    path.startsWith("/api/live/payment-review/") ||
+    path.startsWith("/api/public/live-payment/"));
 }
 function livePaymentSelected(env: CommunityEnv, ports: CommunityDependencies) {
   return paidLiveSelected(env) || "liveStartAdmission" in ports || "liveOrderQuote" in ports;
@@ -2360,14 +2371,10 @@ async function communityFetchBusiness(
     const liveStarted = performance.now();
     let writer: FirstSongDriverPorts["liveTransport"];
     let paidStart: LiveStartAdmission | undefined;
-    if (((request.method === "POST" && (url.pathname.startsWith("/api/live/setup") ||
-        url.pathname.startsWith("/api/live/payment-confirmation/"))) ||
-         (request.method === "GET" && (
-           /^\/api\/live\/setup\/[a-f0-9-]{36}(?:\/payment-link)?$/.test(url.pathname) ||
-           url.pathname === "/api/live/reserved-setup" ||
-           url.pathname.startsWith("/api/live/payment-review/") ||
-           url.pathname.startsWith("/api/public/live-payment/")))) &&
-        livePaymentSelected(env, ports)) {
+    if (livePaymentPath(request.method, url.pathname) && livePaymentSelected(env, ports)) {
+      // Refuses by name while the registration is not safe. Some of these
+      // routes read no configuration of their own, or hide why it failed.
+      await ports.awaitsSafe?.();
       // Select before resolving authority. Runtime fallback cannot grant a free start.
       const owner = env.LIVE_PAID_OWNER;
       const host = env.LIVE_HOST_WALLET?.trim().toLowerCase();

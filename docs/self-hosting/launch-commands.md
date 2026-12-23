@@ -80,7 +80,7 @@ The Learning and Dance contracts have [their own option](launch-contracts.md#ter
 5. The setup preflight bundle needs a fresh safe block unless it sets `rpc.confirmation` to `included`.
 6. Cloud preflight and inspection need the original registration at a fresh safe block unless the config sets [`confirmation` to `included`](managed-install.md#continue-after-inclusion). `deploy` runs both. `recover`, `init`, `seal`, `attach` and `health` run the inspection again. After the first successful `health`, inspection always needs safe.
 7. [Contract verification](launch-contracts.md) waits for a safe block only if the terms leave out `confirmation`.
-8. The public site and sign-in open once the registration is included, and the activities once approval 4 is. Prizes, payouts and background jobs, which includes publishing a posted song, wait for the safe block. They are tried again by themselves.
+8. The public site and sign-in open once the registration is included, and the activities once approval 4 is. Prizes, payouts, paying for a livestream and background jobs, which includes publishing a posted song, wait for the safe block. Background jobs are tried again by themselves. The livestream pages say “Waiting for the network to confirm this new community. Paying opens in a few minutes.” and nobody can pay before then.
 
 ### Which page setup resumes on
 

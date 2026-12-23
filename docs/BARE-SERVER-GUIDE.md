@@ -1762,7 +1762,7 @@ The forced reset restarted the kernel without a clean stop. A power cut can also
 
 ## Run a live stream
 
-Skip this without Live. It covers storage paid for each stream. With storage you already hold, the host goes straight to the title and camera.
+Skip this without Live. It covers storage paid for each stream. With storage you already hold, the host goes straight to the title and camera. In the first minutes after setup the live pages say “Waiting for the network to confirm this new community. Paying opens in a few minutes.” Nobody can pay before that ends. Then choose “Try again”, or open the link again.
 
 An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in to the site with the same address. Nobody has shown yet that this works, so try it before you agree on a date.
 
