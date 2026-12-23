@@ -2,7 +2,7 @@ import {
   canonicalHandleLabel, PirateNamesError, type PirateNameClaimView, type PirateNamesPort,
 } from "./pirate-names.ts";
 
-/** offer: once after the first sign-in, closable. profile: Get handle, closable.
+/** offer: once after the first sign-in, closable. profile: Claim handle, closable.
  * required: a public action without a handle; it cannot be closed until the
  * handle settles or the service fails (then the action continues as the
  * account's fallback name). A slow chain is neither. */

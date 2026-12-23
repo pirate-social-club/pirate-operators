@@ -300,7 +300,9 @@ export function LivePaymentPage(props: {
         payer={session?.mossAddress} current={current} signIn={props.signIn} />
     }>
       <Show when={!reserved()} fallback={<p role="status">Storage reserved. Ask the host for the payment link.</p>}>
-        <p>Reserve with your paying account. You’ll review the price before you pay.</p>
+        <Show when={!waiting()}>
+          <p>Reserve with your paying account. You’ll review the price before you pay.</p>
+        </Show>
         <Show when={session} fallback={<Button onClick={props.signIn}>Sign in to reserve</Button>}>
           <Button disabled={busy()} onClick={() => void reserve()}>Reserve storage</Button>
         </Show>

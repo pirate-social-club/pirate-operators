@@ -129,7 +129,7 @@ export function RewardPaymentPanel(props: {
               >
                 {selected().action === "pay"
                   ? "Approve in wallet"
-                  : "Confirm cancellation in wallet"}
+                  : "Cancel"}
               </Button>
               <Show when={!selected().payment.everDispatched}>
                 <Button
@@ -145,7 +145,7 @@ export function RewardPaymentPanel(props: {
                     })
                   }
                 >
-                  Cancel prepared payment
+                  Cancel
                 </Button>
               </Show>
               <Button
@@ -230,7 +230,7 @@ export function RewardPaymentPanel(props: {
                           })
                         }
                       >
-                        Cancel prepared payment
+                        Cancel
                       </Button>
                     }
                   >
@@ -241,7 +241,7 @@ export function RewardPaymentPanel(props: {
                         props.onSelect({ payment, action: "cancel" })
                       }
                     >
-                      Cancel through wallet
+                      Cancel
                     </Button>
                   </Show>
                 </Show>

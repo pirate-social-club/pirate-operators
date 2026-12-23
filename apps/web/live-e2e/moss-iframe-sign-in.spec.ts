@@ -458,13 +458,13 @@ test("verify succeeding with no session shows failed sheet, and retry closes she
       timeout: 5000,
     });
     await expect(page.locator('[data-sign-in-state="failed"]')).toContainText(
-      "Couldn’t sign in. Try again.",
+      "Couldn’t sign in",
     );
 
     // Now allow /api/session to succeed and retry from the failed sheet.
     state.sessionReturns401EvenWhenSignedIn = false;
     state.signedIn = false;
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
 
     // Failed sheet must be closed before MOSS connect and sign prompts open.
     await clickMossButton(page, "#moss-connect");

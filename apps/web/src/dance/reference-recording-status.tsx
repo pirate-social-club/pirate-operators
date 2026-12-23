@@ -142,7 +142,7 @@ export function DanceRecordingStatusSurface(props: {
               disabled={props.busy}
               onClick={() => setConfirmCancel(true)}
             >
-              Cancel review
+              Cancel
             </Button>
           </details>
         </Show>
@@ -166,7 +166,7 @@ export function DanceRecordingStatusSurface(props: {
               props.onWithdraw?.();
             }}
           >
-            Cancel review
+            Cancel
           </Button>
           <Button variant="secondary" onClick={() => setConfirmCancel(false)}>
             Keep waiting

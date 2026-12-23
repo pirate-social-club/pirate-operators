@@ -252,8 +252,6 @@ export interface ErrorStateAction {
 export interface ErrorStateProps {
   title: string;
   description?: string;
-  /** One quieter line under the description, such as who a payment went to. */
-  footnote?: string;
   tone?: ErrorStateTone;
   /** Resumable or held states may explain what is paused; blocked/retryable states omit it. */
   status?: string;
@@ -364,9 +362,6 @@ export function ErrorState(props: ErrorStateProps) {
           )}
         </Show>
       </div>
-      <Show when={props.footnote}>
-        {(footnote) => <Type class="text-muted-foreground" variant="caption">{footnote()}</Type>}
-      </Show>
       <Show when={(props.tone === "resumable" || props.tone === "held") && props.status}>
         <Type role="status" variant="caption">{props.status}</Type>
       </Show>
