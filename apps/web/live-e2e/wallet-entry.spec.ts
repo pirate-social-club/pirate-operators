@@ -99,7 +99,7 @@ for (const [failed, opens] of [
     await expect(signIn).toBeEnabled();
     const unavailable = page.locator('[data-sign-in-state="unavailable"]');
     if (opens === "sign-in") {
-      for (const path of ["/#/me", "/#/settings", "/#/notifications"]) {
+      for (const path of ["/#/account", "/#/settings", "/#/notifications"]) {
         await page.goto(origin + path);
         await expect(signIn).toBeEnabled();
       }
