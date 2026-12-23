@@ -85,6 +85,7 @@ class Server:
     def verify_owner(self): pass
     def check_docker(self): pass
     def check_space(self): pass
+    def reachable(self): return False  # As behind some routers.
     def site_answers(self): return WEB in self.running and self.lock == "service"
     def sync_enablement(self): self.effect("sync", lambda: None)
     def arm(self): self.effect("arm", lambda: setattr(self, "armed", True))
@@ -297,6 +298,17 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(command(s), 5)
         self.assertEqual((s.stage(), s.armed), ("back", True))
         self.assertEqual(command(s, "--continue"), 4)
+        self.ends(s, 1)
+
+    def test_the_boot_unit_has_a_fixed_number_of_rounds_after_each_start(self):
+        s = Server(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        self.assertEqual(command(s), 5)
+        self.assertEqual([command(s, "--continue") for _ in range(8)], [5] * 6 + [1] * 2)
+        self.assertTrue(s.armed)
+        s.refuse.clear()
+        with mock.patch.object(cli, "boot_id", lambda: "the next start"):
+            self.assertEqual(command(s, "--continue"), 4)
         self.ends(s, 1)
 
     def test_a_restart_never_opens_the_page_or_begins_an_upgrade(self):

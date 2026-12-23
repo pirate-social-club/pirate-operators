@@ -8,11 +8,16 @@
 // 6. The command runs a program that is not from the release with this digest.
 // 7. A repeat takes away the copy of the program that the boot unit needs.
 // 8. A unit differs from the one that the release itself renders.
-// 9. The service account's helper follows a planted link or keeps half a file.
+// 9. A server that cannot reach its own public address counts as down for ever,
+//    or a listener without the community behind it counts as up.
+// 10. The service account's helper follows a planted link or keeps half a file.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { chmod, chown, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -104,6 +109,35 @@ print(m.install(base / "release", sys.argv[3]))`, join(linux, cli), base, pin]);
 
   await chmod(join(release, "image.tar"), 0o666);
   await refused("release_folder_not_private");
+});
+
+test("a site counts as up when it answers on this server, whatever its public address does", async t => {
+  const base = await folder(t), key = join(base, "key.pem"), cert = join(base, "cert.pem");
+  await run("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+    "-keyout", key, "-out", cert, "-subj", "/CN=site.invalid", "-addext", "subjectAltName=DNS:site.invalid"]);
+  let health: object = { schema: "pirate.community-application/1", infrastructure: "provisioned", signIn: "available" };
+  const hosts = new Set<string | undefined>();
+  const server = createServer({ key: await readFile(key), cert: await readFile(cert) }, (request, reply) => {
+    hosts.add(request.headers.host);
+    reply.end(JSON.stringify(health));
+  }).listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const ask = async (name: string) => JSON.parse((await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import host
+host.SITE_WAIT = 0
+h = host.Host("site", "0" * 64)
+h.facts = {"origin": sys.argv[2]}
+print(json.dumps([h.site_answers(), h.reachable()]))`, parts, `https://${name}:${port}`], { env: { ...process.env, SSL_CERT_FILE: cert } })).stdout);
+  // Nothing resolves a name under .invalid, as nothing leads back through such a router.
+  assert.deepEqual(await ask("site.invalid"), [true, false]);
+  assert.deepEqual([...hosts], [`site.invalid:${port}`]);
+  assert.deepEqual(await ask("other.invalid"), [false, false], "the certificate must be for this site");
+  health = { status: "ok" };
+  assert.deepEqual(await ask("site.invalid"), [false, false]);
 });
 
 test("the service account's helper replaces whole files and follows no link", async t => {

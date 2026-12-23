@@ -52,6 +52,10 @@ Before the site stops, repeat the same command. It goes on where it was. After t
 
 The way back waits while the new version still has jobs in its queue, because going back would lose them. The command then ends with 5 and `going_back_incomplete`. A repeat first tries the new version again, which can finish those jobs.
 
+The warning `public_address_not_reached` means that the site answers on the server, but the server cannot reach it at its public address. That is normal behind some routers. Open the site from another network to be sure.
+
+After each start, the server tries at most six times to finish by itself. Then it waits for you to repeat the command.
+
 ## What it does not do
 
 It changes only the version. A new Docker program, a new bot, a new name or paid Live need their own steps. It refuses a site whose paid Live client came with its release. An approval is good for seven days.

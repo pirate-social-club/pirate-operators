@@ -30,6 +30,7 @@ import tarfile
 LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sbin/community-upgrade")
 SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
+ROUNDS = 6  # What the boot unit tries after one start of the server.
 USAGE = "community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--check] [--site NAME]"
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
@@ -158,6 +159,10 @@ def only_site(system):
     return names[0]
 
 
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
 def upgrade(folder, digest, flags, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, SYSTEM, Stop, say
@@ -170,6 +175,9 @@ def upgrade(folder, digest, flags, site):
 
     def finish(stage):
         ok = h.site_answers()
+        if ok and not h.reachable():
+            say(warning="public_address_not_reached", next="The site answers on this server, but not at its public address from here. "
+                "Some routers never allow that. Open the site from another network.")
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"),
             **({"next": "The old version is back with its data. A repeat asks the owner for a new approval."} if stage == "rolled_back" else {}))
         return 5 if not ok else 0 if stage == "done" else 4
@@ -199,6 +207,13 @@ def upgrade(folder, digest, flags, site):
                 say(status="checked", next="Nothing was stopped. Repeat without --check to ask the owner and upgrade.")
                 return 0
             prepare.rest()
+        if "--continue" in flags:
+            # Counted here, because a reload of systemd can forget its own count.
+            boot, round = h.done.get("rounds", [None, 0])
+            round = round + 1 if boot == boot_id() else 1
+            if round > ROUNDS:
+                raise Stop("boot_rounds_used_up", stage=stage, next="Repeat the command. The next start of the server tries again too.")
+            h.save("rounds", [boot_id(), round])
         # From here on, only the end stops this. A closed terminal does not.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         for unit in (web, h.done["plan"]["agent"]):

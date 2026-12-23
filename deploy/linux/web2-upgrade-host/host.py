@@ -7,8 +7,9 @@ from pathlib import Path
 import re
 import shlex
 import socket
+import ssl
 import time
-import urllib.request
+from urllib.parse import urlsplit
 
 from base import (
     DOCKER, KEPT_SOCKETS, LOCK, RUNTIME, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, plain_path, require,
@@ -16,6 +17,7 @@ from base import (
 )
 from machine import Machine
 
+SITE_WAIT = 300  # Seconds until a started site must answer.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
 AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
@@ -43,20 +45,28 @@ def port_free(port):
     return True
 
 
-def site_ok(origin):
-    """The community itself must answer, not only its public listener."""
-    deadline = time.monotonic() + 300
-    while time.monotonic() < deadline:
+def healthy(origin, address=None):
+    """The community itself must answer, not only its public listener. With an
+    address, ask there, under the site's own name and certificate."""
+    site = urlsplit(origin)
+    port = site.port or 443
+    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15)
+    try:
+        plain = socket.create_connection((address or site.hostname, port), timeout=15)
         try:
-            with urllib.request.urlopen(origin + "/health", timeout=15) as reply:
-                body = json.loads(reply.read(65536)) if reply.status == 200 else None
-            if (isinstance(body, dict) and body.get("schema") == "pirate.community-application/1"
-                    and body.get("infrastructure") == "provisioned" and body.get("signIn") == "available"):
-                return True
-        except (OSError, ValueError, http.client.HTTPException):
-            pass
-        time.sleep(3)
-    return False
+            asked.sock = ssl.create_default_context().wrap_socket(plain, server_hostname=site.hostname)
+        except BaseException:
+            plain.close()
+            raise
+        asked.request("GET", "/health")
+        reply = asked.getresponse()
+        body = json.loads(reply.read(65536)) if reply.status == 200 else None
+        return (isinstance(body, dict) and body.get("schema") == "pirate.community-application/1"
+                and body.get("infrastructure") == "provisioned" and body.get("signIn") == "available")
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        asked.close()
 
 
 class Host(Machine):
@@ -266,7 +276,18 @@ class Host(Machine):
         return f"community-upgrade-{self.id}.service"
 
     def site_answers(self):
-        return site_ok(self.facts["origin"])
+        """On this server first: behind some routers a server cannot reach its own
+        public address, although visitors can."""
+        origin, deadline = self.facts["origin"], time.monotonic() + SITE_WAIT
+        while not (healthy(origin, "127.0.0.1") or healthy(origin)):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(3)
+        return True
+
+    def reachable(self):
+        """Only a warning, because this server may not be able to tell."""
+        return healthy(self.facts["origin"])
 
     def arm(self):
         """Only what the owner has signed goes on, so it never opens a page. Exit 1
