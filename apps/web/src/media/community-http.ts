@@ -40,7 +40,7 @@ export function communityHttp(
       cache: "no-store",
       signal: AbortSignal.any(signals),
     });
-    const body = await response.json();
+    const body = (await response.json()) as { error?: unknown } | null;
     if (!response.ok)
       throw new CommunityPortError(
         response.status,
