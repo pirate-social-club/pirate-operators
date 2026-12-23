@@ -26,19 +26,27 @@ export const releaseRoles = [
 export type ReleaseRole = (typeof releaseRoles)[number];
 export const pinOperationId = (grantHash: string, role: ReleaseRole) =>
   hashJson({ grantHash, role });
-export async function retainedArtifact(
+async function confirmedArtifact(
   db: D1Database,
   grantHash: string,
   role: ReleaseRole,
-): Promise<RetainedPin> {
+): Promise<RetainedPin | undefined> {
   const row = await db
     .prepare(
       "SELECT result_json FROM funded_pins WHERE operation_id=? AND state='confirmed'",
     )
     .bind(pinOperationId(grantHash, role))
     .first<{ result_json: string }>();
-  insist(row, "release_dependency_not_ready", 409);
-  return JSON.parse(row.result_json) as RetainedPin;
+  return row ? (JSON.parse(row.result_json) as RetainedPin) : undefined;
+}
+export async function retainedArtifact(
+  db: D1Database,
+  grantHash: string,
+  role: ReleaseRole,
+): Promise<RetainedPin> {
+  const pin = await confirmedArtifact(db, grantHash, role);
+  insist(pin, "release_dependency_not_ready", 409);
+  return pin;
 }
 const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
 export async function releaseArtifact(
@@ -61,7 +69,16 @@ export async function releaseArtifact(
   else if (release.unregistered && role !== "post_manifest")
     insist(false, "registration_artifact_not_applicable", 409);
   else {
-    const audio = await retainedArtifact(db, grant.sha256, "audio");
+    // A file's address follows from its bytes alone, so an owner song's manifest
+    // names its files without waiting for their pins. The community reads all
+    // three back before it signs a posting. Whatever a registration is asked
+    // for is public on another chain first, so that still waits.
+    const named = async (file: "audio" | "lyrics"): Promise<PinIntent> =>
+      role === "post_manifest" && release.unregistered
+        ? ((await confirmedArtifact(db, grant.sha256, file)) ??
+          (await releaseArtifact(db, media, release, file)).intent)
+        : retainedArtifact(db, grant.sha256, file);
+    const audio = await named("audio");
     const identity = {
       chainId: 6343,
       postsContract: config.postsContract,
@@ -102,7 +119,7 @@ export async function releaseArtifact(
         attributes: [{ trait_type: "Lineage", value: "root" }],
       });
     else {
-      const lyrics = await retainedArtifact(db, grant.sha256, "lyrics");
+      const lyrics = await named("lyrics");
       let registration: RegistrationReceipt | AbsentRegistration;
       if (release.unregistered) registration = { ...ABSENT_REGISTRATION };
       else {

@@ -545,10 +545,12 @@ test("an upload that had arrived is still taken after the end, and the next step
     pins.uploads = 0;
     endPermission(t, f);
     let job = await round(f, jobId);
-    for (let i = 0; i < 4 && job.error_code !== "publication_permission_ended"; i++) job = await laterRound(t, f, jobId);
-    assert.deepEqual([job.phase, job.error_code], ["pin_manifest", "publication_permission_ended"]);
+    for (let i = 0; i < 6 && job.error_code !== "publication_permission_ended"; i++) job = await laterRound(t, f, jobId);
+    assert.deepEqual([job.phase, job.error_code], ["publication", "publication_permission_ended"]);
     const rows = await operations(f, jobId);
-    assert.deepEqual(["pin_audio", "pin_lyrics"].map((step) => rows.find((row) => row.step === step)?.status), ["confirmed", "confirmed"]);
+    for (const step of ["pin_audio", "pin_lyrics", "pin_manifest"])
+      assert.equal(rows.find((row) => row.step === step)?.status, "confirmed", step);
+    assert.equal(rows.find((row) => row.step === "publication")?.prepared_json ?? null, null, "nothing is signed");
     assert.equal(pins.uploads, 0, "nothing is sent again");
   } finally {
     t.mock.timers.reset();
