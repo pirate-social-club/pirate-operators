@@ -4,7 +4,7 @@ This guide takes one community from an empty Linux server to a public HTTPS site
 
 ## What you receive and from whom
 
-Version 1 has no public download and no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
+A release can be a public download, but there is no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
 
 The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Nobody has finished this route on a server yet.
 
@@ -351,7 +351,7 @@ If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now an
 
 Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
 
-Copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
+If the release is public, [download it on the server](self-hosting/upgrade.md#download-a-release) with one command, set `SHIPMENT` to its folder, and go on with the `tar` line. Use the same folder as `shipment.directory` below. Otherwise copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
 
 ```sh
 umask 077
