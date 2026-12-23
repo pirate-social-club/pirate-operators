@@ -129,7 +129,7 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
         if (result.tx) {
           purchase = { kind: result.phase === "confirming" ? "seen" : "recorded", tx: result.tx };
         } else if (purchase.kind === "submitted") {
-          if (result.phase === "expired") {
+          if (result.phase === "expired" && purchase.receipt !== "reverted") {
             purchase = { ...purchase, display: { source: "server", phase: "expired" } };
           } else if (result.phase === "waiting" &&
               purchase.receipt !== "mined" && purchase.receipt !== "reverted") {
@@ -151,13 +151,15 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
   }
 }
 
+const checkingPayment = "Checking your payment. Don’t pay again.";
+const priceExpired = "This price expired. Check any payment you sent.";
 const messages: Record<Observation["phase"], string> = {
-  waiting: "No payment found yet. If you paid, check again.",
-  expired: "This price expired. Check any pending payment.",
-  confirming: "Confirming payment. Don’t pay again.",
-  preparing: "Preparing storage. Payment confirmed.",
-  released: "This storage no longer covers a replay. The host can set up a new stream.",
-  ready: "Storage is ready.",
+  waiting: "",
+  expired: priceExpired,
+  confirming: checkingPayment,
+  preparing: "Paid. Getting storage ready.",
+  released: "No longer covers a full replay. The host can set up a new stream.",
+  ready: "Paid. Storage is ready.",
 };
 
 export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
@@ -165,56 +167,43 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
   const open = quote === "open" && purchase.kind === "none";
   const error = last.kind === "failed" ? last.message
     : last.kind === "stale" ? "Checked a while ago. Check again before you go live." : "";
+  // Only a receipt for this exact purchase says so, never a missing answer.
+  const failed = purchase.kind === "submitted" && purchase.receipt === "reverted";
   const message = () => {
     if (purchase.kind === "submitted") {
       if (purchase.display.source === "server") {
-        return purchase.display.phase === "expired"
-          ? "The quote has expired. Check your purchase before paying again."
+        return purchase.display.phase === "expired" ? priceExpired
           // Without a hash only the wallet can say whether anything was sent.
           : purchase.tx ? "Not found yet. Don’t pay again." : "Check your wallet. Don’t pay again.";
       }
-      if (purchase.display.source === "receipt") {
-        if (purchase.display.outcome === "mined")
-          return "Purchase mined. Don’t pay again.";
-        if (purchase.display.outcome === "reverted")
-          return "The purchase reverted. Check the transaction and payment status before starting a new order.";
-        return "Checking your payment. Don’t pay again.";
-      }
-      return purchase.tx
-        ? "This browser already submitted a purchase. Don’t pay again."
-        : "Check your wallet. Don’t pay again.";
+      return purchase.tx ? checkingPayment : "Check your wallet. Don’t pay again.";
     }
-    if (purchase.kind === "missing") return "This purchase is no longer visible. Check the transaction. Don’t pay again.";
+    if (purchase.kind === "missing") return "This payment can’t be seen now. Don’t pay again.";
     if (purchase.kind === "released") return messages.released;
     if (purchase.kind === "none" && quote === "expired") return messages.expired;
     if (result) return messages[result.phase];
-    if (purchase.kind === "seen") return "Purchase seen. Don’t pay again.";
-    if (purchase.kind === "recorded") return "Purchase recorded. Don’t pay again.";
+    if (purchase.kind === "seen") return checkingPayment;
+    if (purchase.kind === "recorded") return messages.preparing;
     return "";
   };
-  const checking = inFlight !== undefined;
-  const manualChecking = inFlight === "manual";
-  const canCheckReceipt = purchase.kind === "submitted" && Boolean(purchase.tx) &&
-    purchase.receipt !== "mined" && purchase.receipt !== "reverted";
   return {
-    error, message: message(),
+    error, message: message(), failed,
     tx: purchase.kind === "none" ? undefined : purchase.tx,
     recorded: purchase.kind === "recorded" || purchase.kind === "released" ? purchase.tx : undefined,
+    released: purchase.kind === "released",
     ready: result?.phase === "ready" ? result : undefined,
-    checking,
+    checking: inFlight !== undefined,
     answered: result !== undefined,
     sent: purchase.kind !== "none",
-    /** Something was sent and only the service can say what became of it. */
-    follow: purchase.kind !== "none" && purchase.kind !== "released" &&
-      !(purchase.kind === "submitted" && purchase.receipt === "reverted") &&
-      result?.phase !== "ready" && last.kind !== "stale",
+    /** The service may still have something new to say. */
+    follow: purchase.kind !== "released" && result?.phase !== "ready" && last.kind !== "stale",
     /** The message already says why the check cannot go further by itself. */
-    unclear: purchase.kind === "missing" ||
+    unclear: purchase.kind === "missing" || (purchase.kind === "none" && quote === "expired") ||
       (purchase.kind === "submitted" && purchase.display.source === "server" && purchase.display.phase === "expired"),
-    showReview: open || purchase.kind === "submitted",
-    canPay: open && !manualChecking && !error,
-    canCheck: ((open && !error) || canCheckReceipt) && !manualChecking,
-    canReview: open || (quote === "open" && canCheckReceipt),
+    /** The wallet can still say what became of this purchase. */
+    receiptOf: purchase.kind === "submitted" && purchase.receipt !== "mined" && purchase.receipt !== "reverted"
+      ? purchase.tx : undefined,
+    canPay: open && !error,
     open,
   };
 }

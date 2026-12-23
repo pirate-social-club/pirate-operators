@@ -5,7 +5,7 @@ import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadca
 import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
 import { CheckoutUnavailable, liveCheckout, reserveWaitEnded, stillSettling, whileSettling } from "./live-checkout.ts";
-import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
+import { LiveOrder, LivePageHeader, ShareLink } from "./live-payment-status.tsx";
 
 interface HostProps {
   csrf: () => string;
@@ -194,11 +194,8 @@ function PaidLiveHost(props: HostProps) {
   }
 
   return <Show when={capture()} keyed fallback={
-    <section aria-label="Live setup" class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
-      <div class="flex items-center justify-between gap-3">
-        <h1 class="text-xl font-semibold">Set up a live stream</h1>
-        <Button variant="ghost" onClick={props.onClose}>Close</Button>
-      </div>
+    <section aria-label="Live setup" class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 pb-4 sm:px-5 sm:pb-8">
+      <LivePageHeader title="Set up a live stream" onClose={props.onClose} />
       <Show when={loaded()} fallback={
         <Show when={busy()} fallback={<Button onClick={() => void perform(() => recover(true))}>Try again</Button>}>
           <p role="status">Checking for an existing stream…</p>
@@ -233,13 +230,10 @@ function PaidLiveHost(props: HostProps) {
             <Show when={row.handle} keyed fallback={
               <Button disabled={busy()} onClick={() => void perform(() => issue(row.setup))}>Show payment link</Button>
             }>
-              {handle => <>
-                <ShareLink label="Payment link" route="live-payment" handle={handle} />
-                <LiveOrder handle={handle} community={row.setup.communityId} client={client}
-                  payer={props.host.mossAddress} current={currentToken}
-                  released={renew}
-                  ready={tx => setCapture({setup: row.setup, handle, tx})} />
-              </>}
+              {handle => <LiveOrder handle={handle} community={row.setup.communityId} client={client} share
+                payer={props.host.mossAddress} current={currentToken} leave={props.onClose}
+                released={renew}
+                ready={tx => setCapture({setup: row.setup, handle, tx})} />}
             </Show>
           </>}
         </Show>

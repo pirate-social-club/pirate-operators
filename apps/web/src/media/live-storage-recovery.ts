@@ -21,10 +21,14 @@ function replace(store: RecoveryBrowser["localStorage"], key: string,
   if (store.getItem(key) !== value) throw Error("record_unverified");
 }
 
+const slotPrefix = "pirate.live-payment.v1.";
 async function storageSlot(identity: string) {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity)));
-  return "pirate.live-payment.v1." + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  return slotPrefix + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
+
+/** Whether this browser sent anything for any order. The order says which. */
+export const mayHoldStoragePurchase = () => Object.keys(localStorage).some(key => key.startsWith(slotPrefix));
 
 // Display only. Always check the slot again under the lock before dispatch.
 export async function pendingStoragePurchase(order: string, payer: string) {

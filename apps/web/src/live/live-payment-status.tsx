@@ -1,10 +1,14 @@
-import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, flush, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { CommunitySessionView } from "../api-contract.ts";
-import { Button, Input, Spinner } from "../design-system.ts";
-import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
-import { LivePayerReview, TransactionLink } from "../media/live-storage-payment.tsx";
 import {
-  CheckoutUnavailable, liveCheckout, reserveWaitEnded, stillSettling, whileSettling, type LiveCheckout,
+  Button, buttonVariants, IconCheckCircle, IconWarningCircle, IconX, Input, MobilePageHeader, Spinner,
+} from "../design-system.ts";
+import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
+import {
+  createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
+} from "../media/live-storage-payment.tsx";
+import {
+  CheckoutUnavailable, liveCheckout, stillSettling, whileSettling, type LiveCheckout,
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState } from "./live-payment-state.ts";
 
@@ -25,15 +29,85 @@ export function ShareLink(props: {label: string; route: "live-payment" | "live-i
   </label>;
 }
 
-const checkEveryMs = 4_000, confirmationWindowMs = 5 * 60_000;
+function CopyPaymentLink(props: { handle: string }) {
+  const [state, setState] = createSignal<"ready" | "copied" | "select">("ready");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(location.origin + "/#/live-payment/" + props.handle);
+      setState("copied");
+    } catch { setState("select"); }
+  };
+  return <Show when={state() !== "select"} fallback={
+    <ShareLink label="Payment link" route="live-payment" handle={props.handle} />
+  }>
+    <Button class="justify-self-center" variant="ghost" onClick={() => void copy()}>
+      {state() === "copied" ? "Copied" : "Copy payment link"}
+    </Button>
+  </Show>;
+}
+
+type Line = {
+  text: string;
+  mark?: "checking" | "warning" | "note" | "failed" | "done";
+  button?: { label: string; press?: () => void };
+};
+
+/** What it pays for, the price, one status line and one button. */
+function StorageCard(props: { price?: string; line: Line; details?: string }) {
+  const line = createMemo(() => props.line);
+  const mark = () => line().mark;
+  return <section aria-label="Storage payment"
+    class="grid min-w-0 gap-4 rounded-2xl border border-border-soft bg-card p-5 text-foreground">
+    <div class="grid gap-1">
+      <h2 class="text-sm font-normal text-muted-foreground">Storage for this live stream and its replay</h2>
+      <Show when={props.price}>
+        <p class="text-2xl font-semibold leading-8 tabular-nums">{props.price}</p>
+      </Show>
+    </div>
+    <Show when={line().text}>
+      <div class="flex items-start gap-2">
+        <Show when={mark()}>
+          <span class="mt-0.5 shrink-0" aria-hidden="true">
+            {mark() === "checking" ? <Spinner class="size-5" decorative />
+              : mark() === "done" ? <IconCheckCircle class="size-5 text-success" />
+              : mark() === "failed" ? <IconX class="size-5 text-destructive-text" />
+              : <IconWarningCircle class={"size-5 " + (mark() === "note" ? "text-muted-foreground" : "text-warning")} />}
+          </span>
+        </Show>
+        <p role={mark() === "warning" || mark() === "failed" ? "alert" : "status"}
+          class={"min-w-0 flex-1 text-base " + (mark() === "failed" ? "font-semibold text-destructive-text"
+            : mark() === "done" ? "text-success" : "")}>{line().text}</p>
+      </div>
+    </Show>
+    <Show when={line().button}>
+      {button => <Button class="w-full" size="lg" disabled={!button().press} onClick={() => button().press?.()}>
+        {button().label}
+      </Button>}
+    </Show>
+    <Show when={props.details}>
+      {hash => <a class={buttonVariants({ variant: "link", size: "sm" }) + " justify-self-center"} target="_blank"
+        rel="noopener noreferrer" href={transactionHref(hash())}>Details</a>}
+    </Show>
+  </section>;
+}
+
+const confirmationWindowMs = 5 * 60_000;
 export const couldNotCheck = "Couldn’t check. Don’t pay again.";
-const waitingAttempts = 6;
+const couldNotCheckApproval = "Couldn’t check the wallet or order. Check the payment first.";
+const signInAgain = "Sign in again to check this payment.";
+const notYours = "No payment of yours on this link. Check the account.";
+const time = (at: number, day: boolean) => new Intl.DateTimeFormat("en-GB", {
+  hour: "2-digit", minute: "2-digit", ...(day ? { day: "numeric", month: "short" } : {}),
+}).format(at);
 
 export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
   ready?: (tx: string) => void;
   released?: () => void;
+  leave: () => void;
+  /** The host can send the link to a sponsor while nothing is paid. */
+  share?: boolean;
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
   type Order = { value: Public; payment: PaymentState };
@@ -53,20 +127,13 @@ export function LiveOrder(props: {
   let stopped = false;
   let expires: ReturnType<typeof setTimeout> | undefined;
   let quoteTimer: ReturnType<typeof setTimeout> | undefined;
-  let nextCheck: ReturnType<typeof setTimeout> | undefined;
   let checking: AbortController | undefined;
-  let checkingAutomatic = false;
-  let walletActive = false;
-  const stopChecking = (onlyAutomatic = false) => {
-    clearTimeout(nextCheck);
-    nextCheck = undefined;
-    if (checking && (!onlyAutomatic || checkingAutomatic)) {
-      const active = checking;
-      checking = undefined;
-      checkingAutomatic = false;
-      active.abort();
-      if (!stopped) send({ type: "cancelled" });
-    }
+  let payerActive = false;
+  const stopChecking = () => {
+    const active = checking;
+    checking = undefined;
+    active?.abort();
+    if (active && !stopped) send({ type: "cancelled" });
   };
   // Another payer or link ends the checks begun here.
   const [replaced, setReplaced] = createSignal(false);
@@ -95,6 +162,36 @@ export function LiveOrder(props: {
     }
   }
   onSettled(() => { void read(); });
+
+  // One payer for one order and account, whatever its status becomes.
+  const terms = createMemo(() => loaded()?.value);
+  const account = createMemo(() => props.payer?.toLowerCase());
+  const payer = createMemo<StoragePayer | undefined>(() => {
+    const value = terms(), address = account();
+    if (!value || !address || replaced()) return;
+    return untrack(() => createStoragePayer({
+      handle: props.handle, terms: value.funding, client: props.client, payer: address, current: props.current,
+      canPay: () => !!view()?.canPay,
+      async look() {
+        stopChecking();
+        try { if (!await confirm(false, view()?.recorded)) return false; }
+        catch (failure) {
+          const message = refused(failure);
+          if (!message) { send({ type: "cancelled" }); throw failure; }
+          send({ type: "failed", message });
+        }
+        flush();
+        return !!view()?.canPay;
+      },
+      submitted: (tx, sent) => send({ type: "submitted", tx, sent }),
+      receipt: (outcome, tx) => send({ type: "receipt", outcome, tx }),
+      onActive(active) {
+        payerActive = active;
+        if (active) stopChecking();
+      },
+    }));
+  });
+  createEffect(payer, current => { if (view()?.open) void current?.recall(); });
   function retry() {
     if (order() !== "failed") return;
     setOrder("loading");
@@ -105,11 +202,10 @@ export function LiveOrder(props: {
     const controller = new AbortController();
     const { signal } = controller;
     checking = controller;
-    checkingAutomatic = automatic;
     clearTimeout(expires);
     send({ type: "verify", automatic });
     const done = () => {
-      if (checking === controller) { checking = undefined; checkingAutomatic = false; }
+      if (checking === controller) checking = undefined;
     };
     try {
       const result = await props.client.confirm(props.handle, known, signal);
@@ -132,37 +228,39 @@ export function LiveOrder(props: {
   const refused = (failure: unknown) => {
     const status = failure instanceof CheckoutUnavailable ? failure.status : 0;
     return status === 401 || status === 403
-      ? "Sign in again to verify this purchase."
-      : status === 404
-        ? "Couldn’t find this purchase for your account. Check the link and account."
-        : undefined;
+      ? signInAgain : status === 404 ? notYours : undefined;
   };
 
-  // Once something was sent, the page follows it without being asked.
+  // The page looks by itself: for a payment made elsewhere while the price
+  // holds, and for the end of one that was sent.
   const [quiet, setQuiet] = createSignal(false);
   let following: Checking | undefined;
-  const follow = createMemo(() => !!props.payer && !replaced() && !!view()?.follow);
-  createEffect(follow, active => {
-    if (!active) return;
-    // The automatic checks take over from a press.
-    clearTimeout(nextCheck);
-    nextCheck = undefined;
+  const follow = createMemo(() => {
+    const current = view();
+    if (!props.payer || replaced() || !current?.follow) return "";
+    return current.sent ? "sent" : current.open ? "open" : "expired";
+  });
+  createEffect(follow, what => {
+    if (!what) return;
     const checks = checkUntilAnswered({
       async ask() {
         const previous = view();
-        if (stopped || !previous || previous.checking || walletActive) return false;
-        try {
-          const result = await confirm(true, previous.recorded);
-          if (!result) return false;
-          if (result.phase === "ready" || result.phase === "released") return true;
-          return view()?.unclear ? "quiet" : false;
-        } catch (failure) {
+        if (stopped || !previous || previous.checking || payerActive) return false;
+        let result: Awaited<ReturnType<typeof confirm>>;
+        try { result = await confirm(true, previous.recorded); }
+        catch (failure) {
           const message = refused(failure);
           if (message) { send({ type: "failed", message }); return "quiet"; }
-          // The last answer stays on screen.
+          // The last answer stays on screen. The wallet may still know more.
           send({ type: "cancelled" });
+          if (previous.receiptOf) await payer()?.readReceipt();
           throw failure;
         }
+        if (!result) return false;
+        if (result.phase === "ready" || result.phase === "released") return true;
+        if (!result.tx && previous.receiptOf) await payer()?.readReceipt();
+        flush();
+        return view()?.unclear ? "quiet" : false;
       },
       justAsked: untrack(() => view()?.answered),
       patienceMs: confirmationWindowMs,
@@ -171,91 +269,100 @@ export function LiveOrder(props: {
     following = checks;
     return () => { checks.stop(); setQuiet(false); };
   });
-  const waitingForService = () => follow() && !quiet();
-  const problem = () => {
-    const error = view()?.error;
-    if (!follow()) return error;
-    if (!quiet()) return "";
-    return error || (view()?.unclear ? "" : couldNotCheck);
-  };
 
-  async function verify(attempt = 1, automatic = false) {
-    const previous = view();
-    if (stopped || !previous || previous.checking || (automatic && walletActive)) return;
-    clearTimeout(nextCheck);
-    nextCheck = undefined;
-    try {
-      const result = await confirm(automatic, previous.recorded);
-      if (result?.phase === "waiting" && !walletActive && !follow() && attempt < waitingAttempts)
-        nextCheck = setTimeout(() => void verify(attempt + 1, true), checkEveryMs);
-    } catch (failure) {
-      send({ type: "failed", message: refused(failure) ??
-        (previous.sent ? couldNotCheck
-          : "We couldn’t check the purchase. Verify it again before making another payment.") });
-    }
-  }
-  const checkAgain = () => { if (follow()) following?.again(); else void verify(); };
-  function open() {
+  function openCamera() {
     const checked = view()?.ready;
     if (checked?.tx && checked.validUntilMs && checked.validUntilMs > Date.now()) {
       props.current();
       props.ready?.(checked.tx);
     } else if (checked) send({ type: "stale", result: checked });
   }
-  return <section aria-label="Storage payment" class="grid min-w-0 gap-3 rounded-2xl border border-border-soft bg-card p-4 text-foreground sm:gap-4 sm:p-5">
-    <Show when={loaded()?.value} keyed fallback={
-      <Show when={order() === "failed"} fallback={<p role="status">Checking the storage order…</p>}>
-        <p role="alert">Payment details are unavailable. Check the link and try again.</p>
-        <Button onClick={retry}>Try again</Button>
-      </Show>
-    }>
-      {value => <>
-        <div class="grid gap-1">
-          <h2 class="text-sm font-medium">Live storage · Gnosis (100)</h2>
-          <p class="text-lg font-semibold tabular-nums [overflow-wrap:anywhere] sm:text-2xl">{value.funding.amountDisplay}</p>
-          <Show when={view()?.open}>
-            <p class="text-sm">Fees in xDAI · Expires {value.view.deadline}</p>
-          </Show>
-        </div>
-        <div class="grid min-w-0 gap-1 border-y border-border-soft py-3 text-sm">
-          <span>Payment contract</span>
-          <code class="select-all break-all text-xs sm:text-sm">{value.funding.contractAddress}</code>
-          <p>Never send tokens directly to this address.</p>
-        </div>
-        <Show when={view()?.tx} keyed>{hash => <TransactionLink label="Purchase" hash={hash} />}</Show>
-        <Show when={view()?.message}>{text => <div class="flex items-center gap-2">
-          <Show when={waitingForService()}><Spinner class="size-5 shrink-0" decorative /></Show>
-          <p role="status">{text()}</p>
-        </div>}</Show>
-        <Show when={props.payer} keyed fallback={
-          <Show when={props.signIn && view()?.canPay}><Button onClick={props.signIn}>Sign in to pay</Button></Show>
-        }>
-          {payer => <>
-            <Show when={view()?.showReview}>
-              <LivePayerReview payer={payer.toLowerCase()} terms={value.funding} handle={props.handle}
-                submitted={(tx, sent) => send({ type: "submitted", tx, sent })}
-                receipt={(outcome, tx) => send({ type: "receipt", outcome, tx })}
-                onWalletAction={() => stopChecking(true)}
-                onWalletActive={active => { walletActive = active; }}
-                open={!!view()?.open} canPay={!!view()?.canPay} canCheck={!!view()?.canCheck}
-                canReview={!!view()?.canReview}
-                client={props.client} current={props.current} />
-            </Show>
-            <Show when={view()?.ready} fallback={
-              <Show when={!waitingForService()}>
-                <Button variant="outline" disabled={!follow() && view()?.checking} onClick={checkAgain}>
-                  {view()?.sent ? "Check again" : "Verify purchase"}
-                </Button>
-              </Show>
-            }>
-              <Show when={props.ready}><Button onClick={open}>Open camera</Button></Show>
-            </Show>
-          </>}
-        </Show>
-      </>}
-    </Show>
-    <Show when={problem()}>{message => <p role="alert">{message()}</p>}</Show>
-  </section>;
+  async function recheck() {
+    if (view()?.checking) return;
+    try { await confirm(false, view()?.recorded); }
+    catch (failure) { send({ type: "failed", message: refused(failure) ?? couldNotCheck }); }
+  }
+  const checkAgain = () => { if (follow()) following?.again(); else void recheck(); };
+  const again = { label: "Check again", press: checkAgain };
+  const done = { label: "Done", press: () => props.leave() };
+
+  /** While nothing was sent: the price, then the two steps of paying it. */
+  function payLine(current: StoragePayer, value: Public): Line {
+    const step = current.step(), price = storagePrice(value.funding.amountDisplay);
+    const held = "Price held until " + time(value.funding.expiresAtMs, true) + ".";
+    switch (step.kind) {
+      case "working": return step.text
+        ? { text: step.text, mark: "checking", button: { label: step.sending ? "Paying" : "Pay" } }
+        : { text: held, mark: "checking", button: { label: "Pay" } };
+      case "offer": {
+        const press = () => void current.spend(step.action);
+        if (step.replaces !== undefined) return {
+          text: "Your wallet already allows " + roundedUp(step.replaces, 16) + " xBZZ. This changes it to " + price + ".",
+          button: { label: "Change allowance", press },
+        };
+        const buy = step.action === "buy";
+        return {
+          text: "Step " + (buy ? 2 : 1) + " of 2. Fee about " + roundedUp(step.feeWei, 18) + " xDAI.",
+          button: { label: (buy ? "Pay " : "Allow ") + price + " xBZZ", press },
+        };
+      }
+      case "approval": return step.stopped
+        ? { text: couldNotCheckApproval, mark: "warning", button: { label: "Check again", press: current.checkApproval } }
+        : { text: "Approval sent. Waiting for it to confirm.", mark: "checking" };
+      case "problem": return {
+        text: step.text, mark: "warning",
+        button: step.button === "Done" ? done : { label: step.button, press: () => void current.pay() },
+      };
+      default: return { text: held + " The fee is paid in xDAI.", button: { label: "Pay", press: () => void current.pay() } };
+    }
+  }
+  const line = (value: Public): Line => {
+    const now = view()!, current = payer();
+    if (now.error === signInAgain && props.signIn) return { text: now.error, mark: "warning", button: { label: "Sign in", press: props.signIn } };
+    if (now.error) return { text: now.error, mark: "warning", button: now.error === notYours ? done : again };
+    // A request that is open in the wallet stays in view when the price runs out.
+    if (current && !now.sent && current.step().kind === "working") return payLine(current, value);
+    if (now.open) return current ? payLine(current, value) : {
+      text: "Price held until " + time(value.funding.expiresAtMs, true) + ".",
+      button: props.signIn && { label: "Sign in", press: props.signIn },
+    };
+    if (now.failed) {
+      const until = value.funding.expiresAtMs;
+      return { text: "Payment failed. No storage was bought. " + (until > Date.now()
+        ? "After " + time(until, false) + ", start with a new invitation." : "Start with a new invitation."),
+        mark: "failed", button: done };
+    }
+    if (now.released) return { text: now.message, mark: "note", button: done };
+    if (now.ready) return { text: now.message, mark: "done",
+      button: props.ready ? { label: "Open camera", press: openCamera } : done };
+    // Without a session only the public status is known.
+    if (!props.payer) return { text: now.message };
+    if (now.unclear) return { text: now.message, mark: "warning", button: again };
+    if (follow() && !quiet()) return { text: now.message, mark: "checking" };
+    return { text: couldNotCheck, mark: "warning", button: again };
+  };
+  const details = () => {
+    const step = payer()?.step();
+    return view()?.tx ?? (view()?.open && step?.kind === "approval" ? step.hash : undefined);
+  };
+  return <Show when={loaded()?.value} keyed fallback={
+    <StorageCard line={order() === "failed"
+      ? { text: "Couldn’t load this payment. Check the link.", mark: "warning", button: { label: "Try again", press: retry } }
+      : { text: "Checking the storage order…", mark: "checking" }} />
+  }>
+    {value => <>
+      <StorageCard price={storagePrice(value.funding.amountDisplay) + " xBZZ"} line={line(value)} details={details()} />
+      <Show when={props.share && view()?.open}><CopyPaymentLink handle={props.handle} /></Show>
+    </>}
+  </Show>;
+}
+
+export function LivePageHeader(props: { title: string; onClose: () => void }) {
+  return <>
+    <h1 class="sr-only">{props.title}</h1>
+    <MobilePageHeader class="static -mx-4 border-b-0 sm:-mx-5" density="compact" title={props.title}
+      onCloseClick={() => props.onClose()} />
+  </>;
 }
 
 export function LivePaymentPage(props: {
@@ -273,40 +380,40 @@ export function LivePaymentPage(props: {
   onCleanup(() => lifetime.abort());
   const client = liveCheckout(current, lifetime.signal);
   const handle = route.split("/").at(-1)!;
-  const [busy, setBusy] = createSignal(false);
-  const [reserved, setReserved] = createSignal(false);
-  const [problem, setProblem] = createSignal("");
-  const [waiting, setWaiting] = createSignal("");
+  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "failed";
+  const [reserving, setReserving] = createSignal<Reserving>("ready");
+  const [settling, setSettling] = createSignal(false);
   async function reserve() {
-    if (busy()) return;
-    setBusy(true);
-    setProblem("");
+    if (reserving() === "waiting") return;
+    setReserving("waiting");
     try {
-      await whileSettling(() => client.reserve(handle), lifetime.signal, setWaiting);
+      await whileSettling(() => client.reserve(handle), lifetime.signal, message => setSettling(!!message));
       current();
-      setReserved(true);
+      setReserving("reserved");
     } catch (error) {
-      if (!lifetime.signal.aborted) setProblem(stillSettling(error) ? reserveWaitEnded
-        : "Couldn’t reserve. Ask the host before trying again.");
-    } finally { if (!lifetime.signal.aborted) setBusy(false); }
+      if (!lifetime.signal.aborted) setReserving(stillSettling(error) ? "settling" : "failed");
+    }
   }
-  return <section class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
-    <div class="flex items-center justify-between gap-3">
-      <h1 class="text-xl font-semibold">Sponsor a live stream</h1>
-      <Button variant="ghost" onClick={props.leave}>Close</Button>
-    </div>
+  const line = (): Line => {
+    if (!session) return { text: "Nothing is reserved yet.", button: { label: "Sign in", press: props.signIn } };
+    const press = () => void reserve();
+    switch (reserving()) {
+      case "ready": return { text: "Nothing is reserved yet.", button: { label: "Reserve", press } };
+      case "waiting": return { text: "Nothing is reserved yet.", mark: "checking", button: { label: "Reserve" } };
+      case "reserved": return { text: "Storage reserved. Ask the host for the payment link.", mark: "done" };
+      case "settling": return { text: "Prices are still updating. Nothing was reserved. Try again in a few minutes.",
+        mark: "warning", button: { label: "Try again", press } };
+      case "failed": return { text: "Couldn’t reserve. Ask the host before trying again.",
+        mark: "warning", button: { label: "Try again", press } };
+    }
+  };
+  return <section class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 pb-4 sm:px-5 sm:pb-8">
+    <LivePageHeader title="Sponsor a live stream" onClose={props.leave} />
     <Show when={route.startsWith("#/live-invite/")} fallback={
-      <LiveOrder client={client} community={props.community} handle={handle}
+      <LiveOrder client={client} community={props.community} handle={handle} leave={props.leave}
         payer={session?.mossAddress} current={current} signIn={props.signIn} />
     }>
-      <Show when={!reserved()} fallback={<p role="status">Storage reserved. Ask the host for the payment link.</p>}>
-        <p>Reserve with your paying account. You’ll review the price before you pay.</p>
-        <Show when={session} fallback={<Button onClick={props.signIn}>Sign in to reserve</Button>}>
-          <Button disabled={busy()} onClick={() => void reserve()}>Reserve storage</Button>
-        </Show>
-        <Show when={waiting()}><p role="status">{waiting()} Nothing is reserved yet.</p></Show>
-        <Show when={problem()}><p role="alert">{problem()}</p></Show>
-      </Show>
+      <StorageCard price={settling() ? "Getting the price" : undefined} line={line()} />
     </Show>
   </section>;
 }
