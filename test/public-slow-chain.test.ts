@@ -3,8 +3,8 @@
 // pages that close with an old safe block, one that stays open past a refusal
 // or on a chain that has stopped or is ahead of the clock, a kept answer that
 // outlives a refusal another page has met, a removal that has to wait, and a
-// sign-in, an upload, a signature or
-// private media that goes on without a young safe block.
+// sign-in, an upload, a signature, a new broadcast or private media that goes
+// on without a young safe block. A broadcast that runs already goes on.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { openPublicPage } from "../services/community-application.ts";
@@ -115,6 +115,50 @@ test("public pages stay open while the chain is only slow, and nothing else does
       assert.equal(await openPublicPage(env), "opened");
       refused(await strict());
     });
+
+  // The row and the files are what a start on this server's own storage leaves.
+  await t.test("a broadcast that runs already goes on, and no other starts", async () => {
+    const id = crypto.randomUUID(),
+      setupId = crypto.randomUUID(),
+      postId = `0x${"5".repeat(64)}`,
+      slug = "slow-chain-live",
+      at = Date.now(),
+      { account_id: accountId } = (await db.prepare("SELECT account_id FROM media_submissions LIMIT 1").first<{ account_id: string }>())!;
+    await db
+      .prepare(
+        `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+         VALUES(?,?,?,?,?,?,'live',?,?,?)`,
+      )
+      .bind(communityId, id, setupId, accountId, postId, slug, JSON.stringify({
+        schema: "pirate.community-live-broadcast/1", id, setupId, communityId, accountId, postId, slug,
+        title: "Slow chain live", state: "live", startedAtMs: at, updatedAtMs: at, replayUntilMs: at + 86_400_000,
+        playlistPath: `/api/public/live/${postId}/live.m3u8`,
+      }), at, at)
+      .run();
+    const upload = async (name: string, text: string, as = owner) =>
+        (await as.write(`/api/live/broadcast/${id}/file/${name}`, "PUT", text, { "content-length": String(text.length) })).status,
+      watch = async (path: string) => {
+        const response = await f.application.fetch(path);
+        return [response.status, await response.text()];
+      },
+      state = async () => (JSON.parse((await watch(`/api/public/live/${postId}`))[1] as string) as { broadcast: { state: string } }).broadcast.state;
+    assert.equal(await upload("live.m3u8", "#EXTM3U\n"), 201);
+    assert.equal(await upload("segment-1.m4s", "first segment"), 201);
+    assert.notEqual(await upload("segment-2.m4s", "not the host", controller), 201);
+    assert.deepEqual(await watch(`/api/public/live/${postId}/live.m3u8`), [200, "#EXTM3U\n"]);
+    assert.deepEqual(await watch(`/api/public/live/${postId}/segment-1.m4s`), [200, "first segment"]);
+    assert.equal((await watch(`/api/public/live-post/${slug}`))[0], 200);
+    assert.equal(await state(), "live");
+    const start = await owner.write("/api/live/setup", "POST", JSON.stringify({ requestId: "slow-chain-start-1", title: "Another" }),
+      { "content-type": "application/json" });
+    assert.deepEqual([start.status, await start.json()], [503, { error: "community_authority_unavailable" }]);
+    const end = await owner.write(`/api/live/broadcast/${id}/end`, "POST", "{}", { "content-type": "application/json" });
+    assert.equal(end.status, 200, await end.clone().text());
+    assert.equal(await state(), "ended");
+    assert.deepEqual(await watch(`/api/public/live/${postId}/segment-1.m4s`), [200, "first segment"], "its replay");
+    // The feed names broadcasts too. What follows compares with the first answers.
+    await db.prepare("DELETE FROM live_broadcasts WHERE broadcast_id=?").bind(id).run();
+  });
 
   await t.test("a chain that has stopped is not a slow one", async () => {
     restart();

@@ -199,7 +199,7 @@ import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { retireCommunity } from "./public-result-local.ts";
-import { publicReading, requireOnlySlow, takingAway } from "./public-slow-chain.ts";
+import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
@@ -1289,7 +1289,8 @@ export async function communityFetch(
     const base = provided ?? dependencies(businessEnv, timing,
       /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
         (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
-      async () => takingAway(request) || publicReading(request, env.DB, deployment.directoryProfile.communityId));
+      async () => takingAway(request) || runningBroadcast(request) ||
+        publicReading(request, env.DB, deployment.directoryProfile.communityId));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
