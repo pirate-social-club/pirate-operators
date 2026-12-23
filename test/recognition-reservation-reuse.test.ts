@@ -18,6 +18,7 @@ import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { requireAuthorizedOwner } from "../packages/community/owner-authorization.ts";
 import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
+import { safeViews } from "../packages/community/safe-view.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import { requireOwnerGrantScope } from "../packages/release/owner-release.ts";
 import { signRecognitionRequest, type RecognitionAction } from "../packages/recognition/authorization.ts";
@@ -328,6 +329,10 @@ async function reservationHttpHarness(options?: {
             currentConfiguration: remembered,
             now: () => Math.floor((Date.now() + offset.ms) / 1000),
             maxSafeBlockAgeSeconds: 120n,
+            // Its clock stands still, so what was once found stays remembered.
+            view: { views: safeViews(() => 0), scope: {
+              communityId: web2Config.communityId, configuration: hashText("reservation-reuse"), endpoint: "https://rpc.example",
+            } },
           } } : {}),
         },
         posts: {
