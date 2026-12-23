@@ -28,7 +28,7 @@ export interface PairedOperatorRuntime {
 }
 export interface PairedOperatorInputs {
   installationId:string;frontPort:number;innerPort:number;pairingSecret:Uint8Array;pairingNonceDirectory:string;
-  setup?:"linux"|"linux-web2"|"web2-upgrade";
+  setup?:"linux"|"linux-web2"|"web2-upgrade"|"web2-names";
   /** True only if this service compared the HOME it received with its signed target and they matched. */
   serviceHomeMatched?:boolean;
   clock?:PairedOperatorClock;
@@ -50,6 +50,10 @@ const RETURNING_HTML =
 const PAIRING_REQUIRED_HTML =
   '<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title><main role="alert"><h1>Pairing code required</h1><p>Already connected in another browser? Continue there. Only one browser can be connected at a time, and a private window counts as another one.</p><p>Your community keeps running.</p>' + RETURNING_HTML +
   '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code.</p><p><a href="/">Open pairing page</a></p></main>';
+/** A link can carry the code after #. The code leaves the address first, so a
+ * reload never sends a used or wrong one again. */
+const PAIRING_LINK_SCRIPT =
+  '<script>const code=location.hash.slice(1);if(/^[A-Za-z0-9_-]{43}$/.test(code)){history.replaceState(null,"","/");const form=document.forms[0];form.code.value=code;form.requestSubmit();}</script>';
 /** Only this proxy may set it. web2-provisioning-preflight.ts reads it. */
 const SERVICE_HOME_HEADER = "x-pirate-service-home";
 
@@ -108,7 +112,7 @@ function writeOperatorDenied(
 export async function startPairedOperator(value:PairedOperatorInputs){
   const input={...value,pairingSecret:Buffer.from(value.pairingSecret)};
   assert(input.frontPort!==input.innerPort && input.pairingSecret.length===32);
-  assert(input.setup===undefined || input.setup==="linux" || input.setup==="linux-web2" || input.setup==="web2-upgrade");
+  assert(input.setup===undefined || input.setup==="linux" || input.setup==="linux-web2" || input.setup==="web2-upgrade" || input.setup==="web2-names");
   const clock=input.clock??defaultPairedOperatorClock;
   let activeRuntime:PairedOperatorRuntime|undefined;
   let activeProxy:ReturnType<typeof createServer>|undefined;
@@ -144,7 +148,7 @@ export async function startPairedOperator(value:PairedOperatorInputs){
     res.setHeader("Cache-Control","no-store");res.setHeader("Referrer-Policy","same-origin");
     if(sessionState.canServePairingForm() && req.method==="GET" && new URL(req.url??"/",origin).pathname==="/"){
       res.setHeader("Content-Type","text/html; charset=utf-8");
-      res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title>'+RETURNING_HTML+'<form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>');return;
+      res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Connect this operator</title>'+RETURNING_HTML+'<form method="post" action="/pair"><label>Private operator pairing code <input name="code" type="password" autocomplete="off" required></label><button>Connect</button></form>'+PAIRING_LINK_SCRIPT);return;
     }
     if(req.method==="POST" && req.url==="/pair"){
       assert(req.headers.origin===origin);

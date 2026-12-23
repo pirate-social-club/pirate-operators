@@ -385,10 +385,14 @@ test("the detached service renews into its private stdout until pairing, then st
   await until(() => written().endsWith("\n"), "initial output");
   const initial = written();
   assert.match(initial, /\nPrivate pairing code: [A-Za-z0-9_-]{43}\n$/);
+  // The owner only opens a link: the same code, after #, on the line before.
+  const links = () => written().split("\n").filter((line) => line.startsWith("Then open "));
+  assert.deepEqual(links(), [`Then open ${s.origin}/#${/code: (\S+)\n$/.exec(initial)![1]}`]);
   await s.tell({ advance: PAIRING_CODE_TTL_MS });
   await until(() => written() !== initial, "renewed code");
   assert(written().startsWith(initial));
   const [renewed] = renewedCodes(written());
+  assert.equal(links().at(-1), `Then open ${s.origin}/#${renewed!.code}`);
   assert.equal((await pairBrowser(s.origin, renewed!.code)).status, 303);
   const settled = written();
   await s.tell({ advance: OPERATOR_SESSION_TTL_MS + PAIRING_CODE_TTL_MS });

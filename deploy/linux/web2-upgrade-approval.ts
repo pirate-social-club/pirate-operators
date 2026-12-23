@@ -1,14 +1,9 @@
 /** The owner's one approval of an upgrade, on the paired page they already use.
  * This process belongs to the new release and runs beside the live old one. It
  * holds no key, changes nothing installed and writes only its own records. */
-import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdtemp, open, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
-import type { IncomingMessage } from "node:http";
+import { lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { createPublicClient, http, type Address, type Hex, type PublicClient } from "viem";
-import { createWizardServer } from "../../apps/community-wizard/server/http.ts";
 import { verifyAccountTypedData } from "../../packages/community/account-signature-verifier.ts";
 import { exact, hashJson, insist, object } from "../../packages/community/common.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
@@ -19,8 +14,7 @@ import {
   unsignedInstallationPlanCommitment,
   type Web2InstallationPlanCommitment,
 } from "../../packages/community/web2-installation-commitment.ts";
-import { createJSON, hash, privateDirectory, syncDirectory } from "./backend-state.ts";
-import { startPairedOperator } from "./bootstrap-local-target.ts";
+import { createJSON, hash, privateDirectory } from "./backend-state.ts";
 import {
   assertIndependentTrustAnchors,
   canonicalDigest,
@@ -32,9 +26,9 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
-import { sshForwardingHint, forwardingOutput } from "./operator-forwarding.ts";
 import { defaultPairedOperatorClock, type PairedOperatorClock } from "./paired-operator-session.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
+import { replacePrivateFile, servePairedPage } from "./web2-paired-page.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { describeUpgrade, type Web2UpgradeApprovalView } from "./web2-upgrade-approval-view.ts";
@@ -53,7 +47,7 @@ const MAX = 16 * 1024 ** 2;
 const APPROVAL = "owner-approval";
 const CONFIG = "pirate.web2-upgrade-approval-page/1";
 const ENVELOPE = "pirate.web2-upgrade-owner-approval/1";
-export const OWNER_ACCESS_FILE = "owner-access.txt";
+export { OWNER_ACCESS_FILE } from "./web2-paired-page.ts";
 /** A tracked file, so every build ships it and the release digest covers it. */
 export const RELEASE_NOTE = "source/deploy/linux/RELEASE-NOTE.txt";
 
@@ -379,21 +373,6 @@ async function requireOwnerSignature(review: Review, signature: Hex, now: number
   insist(valid, "web2_upgrade_approval_signature_invalid", 403);
 }
 
-/** Complete bytes first, then the name that others read. Both the file and its
- * name are on disk when this returns, and a failure leaves no draft behind. */
-async function replaceFile(directory: string, name: string, text: string) {
-  const draft = join(directory, "draft-" + randomBytes(8).toString("hex"));
-  try {
-    const file = await open(draft, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-    try { await file.writeFile(text); await file.sync(); } finally { await file.close(); }
-    await rename(draft, join(directory, name));
-  } catch (error) {
-    await unlink(draft).catch(() => {});
-    throw error;
-  }
-  await syncDirectory(directory);
-}
-
 async function savedApproval(cfg: Web2UpgradeApprovalConfiguration): Promise<unknown | null> {
   const path = join(cfg.directory, APPROVAL + ".json");
   try { await lstat(path); }
@@ -471,7 +450,7 @@ export async function createUpgradeApproval(cfg: Web2UpgradeApprovalConfiguratio
           schema: ENVELOPE, installationId: shown.prior.installationId, priorGeneration: shown.prior.generation,
           generation: shown.prior.generation + 1, planDigest: cfg.planDigest, requestSha256: cfg.requestSha256,
           approvedAt: now(), expiresAt: shown.window.until, commitment };
-        await replaceFile(cfg.directory, APPROVAL + ".json", JSON.stringify(envelope) + "\n");
+        await replacePrivateFile(cfg.directory, APPROVAL + ".json", JSON.stringify(envelope) + "\n");
         approved = true;
         finish();
         return snapshot();
@@ -480,62 +459,16 @@ export async function createUpgradeApproval(cfg: Web2UpgradeApprovalConfiguratio
   };
 }
 
-/** The Wizard's own pairing, cookie, origin and request checks, on two spare
- * loopback ports, because the live service still holds the Wizard's ports. */
+/** On two spare loopback ports, because the live service still holds the Wizard's. */
 export async function serveUpgradeApproval(cfg: Web2UpgradeApprovalConfiguration, options: Options & {
   dist?: string; clock?: PairedOperatorClock;
 } = {}) {
   const clock = options.clock ?? defaultPairedOperatorClock;
   const approval = await createUpgradeApproval(cfg, { ...options, now: options.now ?? clock.now });
-  const dist = options.dist ?? join(approval.review.release.root, "wizard");
-  const secret = randomBytes(32);
-  let closed = false;
-  const paired = await startPairedOperator({
-    installationId: approval.review.prior.installationId,
-    frontPort: cfg.frontPort, innerPort: cfg.innerPort, setup: "web2-upgrade",
-    pairingSecret: secret, pairingNonceDirectory: cfg.directory, clock,
-    assertHeld: async () => { assert(!closed, "web2_upgrade_approval_closed"); },
-    createRuntime: async ({ authorize }: { authorize(request: IncomingMessage, action: "read" | "write"): Promise<void> }) => {
-      const server = createWizardServer(undefined, dist, { infisical: false, cloudflare: false }, {
-        upgrade: approval, authorizeUpgrade: authorize });
-      return {
-        server,
-        async listen(port: number) {
-          await readFile(join(dist, "index.html"));
-          await new Promise<void>((resolve, reject) => {
-            server.once("error", reject);
-            server.listen(port, "127.0.0.1", () => { server.removeListener("error", reject); resolve(); });
-          });
-        },
-        close: () => new Promise<void>((resolve, reject) => {
-          if (!server.listening) return resolve();
-          server.close((error) => (error ? reject(error) : resolve()));
-        }),
-      };
-    },
+  const page = await servePairedPage({
+    installationId: approval.review.prior.installationId, setup: "web2-upgrade", directory: cfg.directory,
+    dist: options.dist ?? join(approval.review.release.root, "wizard"), frontPort: cfg.frontPort, innerPort: cfg.innerPort,
+    ssh: cfg.ssh, clock, integrations: (authorizeUpgrade) => ({ upgrade: approval, authorizeUpgrade }),
   });
-  // The code goes to a private file only, never to output that is logged.
-  async function writeAccess(code: string) {
-    const hint = sshForwardingHint(cfg.frontPort, cfg.ssh
-      ? { PIRATE_SSH_DESTINATION: cfg.ssh.destination, PIRATE_SSH_PORT: String(cfg.ssh.port) } : {});
-    await replaceFile(cfg.directory, OWNER_ACCESS_FILE, forwardingOutput(hint, code));
-  }
-  let renewal: ReturnType<typeof setInterval> | undefined;
-  const close = async () => {
-    clearInterval(renewal);
-    closed = true;
-    await paired.close();
-  };
-  try {
-    await writeAccess(secret.toString("base64url"));
-  } catch (error) { await close(); throw error; }
-  finally { secret.fill(0); }
-  /** Nobody types at this process, so an unused code is replaced when it ends. */
-  const renew = async () => {
-    const issued = await paired.renewExpiredPairing(() => !closed);
-    if (issued) await writeAccess(issued.pairingCode);
-  };
-  renewal = setInterval(() => void renew().catch(() => {}), 15_000);
-  renewal.unref();
-  return { origin: paired.origin, accessFile: join(cfg.directory, OWNER_ACCESS_FILE), done: approval.done, renew, close };
+  return { ...page, done: approval.done };
 }

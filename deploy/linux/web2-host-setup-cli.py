@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare one fresh Linux host for a Web2 community, up to the attended Wizard.
 
-    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--approve DIGEST | --stop-attended]
+    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--approve DIGEST | --names | --stop-attended]
 
 Pin this file before running it. It pins its own parts in `web2-host-setup/`, and
 runs none of them if one has changed. It needs only the Python standard library.
@@ -29,14 +29,15 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "choices": "c145750a034661c38eadc2173156a6c8ccc808412d7e1901180e861af8bb37bf",
+    "choices": "3d328334cf3570a98b16d1047146529e7f7b07bb0c2e3bd4901b15cdc56afcf2",
     "host": "db96479b76c21d39ef61f31df990c221cdb2eb089c21d0c4a0a400fb366504e7",
-    "record": "3cbc9502f90443d33743b050b91e8fa50388472a1eddaf6c3fd371e1eaabd2e9",
+    "record": "2b59bbf77ff84138577f067a57f6d28ab8a242eba949c14478871e3be18f5d58",
     "space": "269a3cb742dc379ca9b800a9834296ab279cadf31bf515b3c212bc32c235dc07",
     "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
-    "compose": "30b7598ed0ba3a74f5360e65d96b47c83e0148fb459efa764d2d7b93d457f1d5",
+    "names": "eb02dbf6f027eda571de69e22dfa1781c812d791e72982c76c6e644ecfc36740",
+    "compose": "2cf7d8f14c73dd63f1fa9c3050ee407baef81b47aa53f03a9d057340b1810d3e",
     "approval": "c8fd7bb028dbbe3ecfc0ad4e3f3bf5ad99f3c734c6478cdaf7091fa2dd2862cd",
-    "units": "ec965a0874dc8e43c92b762034712a58b37ea3470706dc46b3c805eca0750d2f",
+    "units": "2ad0e9736134ed8417fe1d298f6d93d3c3ccc6e41b2ce2a2f060ceafee9fbd03",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -68,11 +69,14 @@ from web2_host_setup_base import Stop, require, sha256  # noqa: E402
 from web2_host_setup_choices import KEY_AGAIN, load_choices, pinned, service_user, take_key  # noqa: E402
 from web2_host_setup_compose import ComposeSteps  # noqa: E402
 from web2_host_setup_host import Host  # noqa: E402
+from web2_host_setup_names import NamesSteps  # noqa: E402
 from web2_host_setup_release import ReleaseSteps  # noqa: E402
 
 
-class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
+class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps):
     """The order of the steps. Each part holds the steps themselves."""
+    asking = False  # Whether this run opens the names page.
+
     def program(self):
         folder = SELF.removesuffix("-cli.py")
         return {SELF: sha256(__file__), **{f"{folder}/{name}.py": pin for name, pin in PARTS.items()}}
@@ -118,6 +122,8 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
     def steps(self):
         # A Unix socket path is limited to 107 bytes. Check before keys exist.
         require(len(str(self.keys / "agent/socket/temporary")) < 104, "choices_hostname_too_long")
+        if self.asking:
+            self.names_open()
         if "choices" in self.done:
             self.space()  # A continued setup needs only what is still to come.
         self.step("choices", lambda: self.fixed)
@@ -134,13 +140,16 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
         public = self.step("identities", self.identities)
         self.step("measure", self.measure)
         self.step("install", self.layout)
+        if self.asking:
+            self.ask_names()
+        self.check_names()
         self.ens()  # Before the pause, so a name with a key stops here early.
         if "services" not in self.c:
             shown = {**public["identities"], "issuer": self.done["issuer"]}
             if "drawing" in public:
                 shown["drawingWallet"] = public["drawing"]["drawingWallet"]
-            if "redirect" in public:
-                shown["hnsRecords"] = public["redirect"]["records"]
+            if self.redirect():
+                shown["hnsRecords"] = self.redirect()["records"]
             raise Stop("awaiting_services", 3, public=shown)
         self.saved = self.compose()  # Rechecked on every run.
         if "signed" not in self.done:
@@ -169,7 +178,8 @@ def main(args, host):
         held = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
         try:
             stopping = args[1:] == ["--stop-attended"]
-            choices = load_choices(args[0]) if len(args) in (1, 3) or stopping else None
+            naming = args[1:] == ["--names"]
+            choices = load_choices(args[0]) if len(args) in (1, 3) or stopping or naming else None
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, held)
@@ -177,8 +187,9 @@ def main(args, host):
         if len(args) == 3 and args[1] == "--approve":
             approve = pinned(args[2])
         else:
-            require(len(args) == 1 or stopping, "usage: web2-host-setup-cli.py CHOICES [--approve DIGEST | --stop-attended]")
+            require(len(args) == 1 or stopping or naming, "usage: web2-host-setup-cli.py CHOICES [--approve DIGEST | --names | --stop-attended]")
         setup = Setup(host, choices, approve, key)
+        setup.asking = naming
         setup.main(stopping)
         return 0
     except Stop as stop:

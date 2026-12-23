@@ -1,0 +1,69 @@
+// The names page of host setup, opened from its link as the owner opens it.
+//
+// Ways this can fail:
+// - the link shows the code form and waits, or leaves the code in the address;
+// - a refusal does not stand at its own field, or clears what was typed;
+// - the records are missing, or the page widens on a phone;
+// - Change loses the names, or Finish does not end the page.
+//
+// The page, its server and the pairing are real. Only the ENS reader is a stand-in.
+import { expect, test } from "@playwright/test";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { hostEnsName } from "../../../deploy/linux/web2-host-ens-name.ts";
+import { serveHostNames } from "../../../deploy/linux/web2-host-names.ts";
+import { availablePorts } from "../../../test/fixtures/linux-web2-installation.ts";
+
+test.use({ viewport: { width: 390, height: 844 } });
+
+test("the owner opens one link, enters both names and sees what to set", async ({ page }) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "names-page-")));
+  for (const name of ["names", "redirects"]) await mkdir(join(base, name), { mode: 0o700 });
+  const [frontPort, innerPort] = await availablePorts(2);
+  let state = "key_not_named";
+  const served = await serveHostNames({
+    schema: "pirate.web2-host-names/1", installationId: "songs-example-com", hostname: "songs.example.com", serverIpv4: "203.0.113.10",
+    offer: ["hns", "ens"], portsClosed: false, directory: join(base, "names"), redirects: join(base, "redirects"),
+    dist: fileURLToPath(new URL("../dist/", import.meta.url)), frontPort: frontPort!, innerPort: innerPort!,
+  }, { readEns: (async ({ ensName }) => ({ state, ensName })) as unknown as typeof hostEnsName });
+  try {
+    const link = /^Then open (\S+)$/m.exec(await readFile(served.accessFile, "utf8"))![1]!;
+    await page.goto(link);
+    await expect(page.getByRole("heading", { name: "Add names" })).toBeVisible();
+    expect(page.url()).toBe(served.origin + "/?setup=web2-names");
+    await expect(page.getByText("After setup, a name can only be added with a new release.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Continue without names" })).toBeEnabled();
+
+    const hns = page.getByLabel("Handshake name"), ens = page.getByLabel("ENS name");
+    await hns.fill("club");
+    await ens.fill("my-songs.eth");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Enter a full name like club.example-name.")).toBeVisible();
+    await expect(hns).toHaveAttribute("aria-invalid", "true");
+    await hns.fill("club.example-name");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("This name already uses an IPNS key.", { exact: false })).toBeVisible();
+    await expect(hns).toHaveValue("club.example-name");
+
+    state = "ready";
+    await page.getByRole("button", { name: "Save" }).click();
+    const handshake = page.getByRole("region", { name: "Handshake name" });
+    await expect(handshake.getByText("203.0.113.10", { exact: true })).toBeVisible();
+    await expect(handshake.getByText("_443._tcp.club.example-name", { exact: true })).toBeVisible();
+    await expect(page.getByRole("region", { name: "ENS name" })).toContainText("publish this name from Status");
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    await page.getByRole("button", { name: "Change" }).click();
+    await expect(ens).toHaveValue("my-songs.eth");
+    await page.getByRole("button", { name: "Save" }).click();
+    await page.getByRole("button", { name: "Finish" }).click();
+    await expect(page.getByText("You can close this page.")).toBeVisible();
+    await expect(handshake.getByText("203.0.113.10", { exact: true })).toBeVisible();
+    await served.done;
+  } finally {
+    await served.close();
+    await rm(base, { recursive: true, force: true });
+  }
+});

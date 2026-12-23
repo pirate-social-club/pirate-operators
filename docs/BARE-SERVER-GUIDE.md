@@ -57,8 +57,8 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Value | Rule or example | Who chooses |
 | --- | --- | --- |
 | Hostname | A domain or new subdomain you control, lowercase | Owner |
-| Handshake name, optional | One name of two labels that redirects to the hostname, such as `club.example-name`. Choose it together with the hostname, before the first setup run, because it cannot be added or changed later without a new signature | Owner |
-| ENS name, optional | One name such as `your-name.eth` that the owner controls. Needs a release with the ENS page, a free IPNS name at Filebase and a small Ethereum fee, once | Owner |
+| Handshake name, optional | One name of two labels that redirects to the hostname, such as `club.example-name`. The owner enters it on [the names page](#choose-the-names). After the review it can only be added with a new release | Owner |
+| ENS name, optional | One name such as `your-name.eth` that the owner controls. Entered on the same page. Needs a release with the ENS page, a free IPNS name at Filebase and a small Ethereum fee, once | Owner |
 | `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
 | Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
 | Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. Choose “Create account” on `https://account.megaeth.com`, before the setup day. An ordinary Ethereum wallet does not work here | Owner |
@@ -368,7 +368,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 `verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
 
-Write `choices.json` beside the program. Set `hostname`, and beside it `hnsHostname` if the site will have a Handshake name. Leave out the activities you do not want, and keep `communityKey` from step 2. Study and Karaoke need Dance: without `"dance"`, they are refused with `study_and_karaoke_require_dance`. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
+Write `choices.json` beside the program. Set `hostname`. The owner enters a Handshake or ENS name later, on [the names page](#choose-the-names). Leave out the activities you do not want, and keep `communityKey` from step 2. Study and Karaoke need Dance: without `"dance"`, they are refused with `study_and_karaoke_require_dance`. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
 
 ```json
 {
@@ -388,7 +388,7 @@ Leave `serviceUser` out. Setup then uses the account that has user ID `1000`, or
 
 Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. When setup installs Docker itself, it holds the packages it added, normally `docker.io`, `containerd` and `runc`, prints them as `dockerPackagesHeld` and goes on. If Docker was already there, it changes nothing and only refuses. Held packages get no security updates on their own, so plan them as [an approved Docker change](../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
 
-A community with a Handshake or ENS name can add these fields here. Leave them out otherwise.
+The names page replaces the first two fields below. Use a field only if the administrator must set the name, for example to keep an IPNS key with `ensKey`. The page then does not offer that name.
 
 | Optional field | Meaning |
 | --- | --- |
@@ -401,7 +401,7 @@ A community with a Handshake or ENS name can add these fields here. Leave them o
 
 Skip this without an ENS name. Ask the release builder first whether your release contains the ENS page. Nobody has set up an ENS name this way on a server yet.
 
-1. The administrator puts `ensName` in `choices.json`, best before the first run of setup.
+1. The owner enters the name on [the names page](#choose-the-names).
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
 3. When the site is live, the owner opens the name on the Status page and chooses Publish.
 4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check.
@@ -410,25 +410,25 @@ Setup makes the page and signs it. It publishes nothing and never changes the EN
 
 Do not use `ensName` together with `ensMirrorAdmissionFile`. Setup refuses that with `choices_ens_name_and_admission_file`.
 
-Setup stops in these cases before the policy is signed. To go on without the name, remove `ensName`, `ensKey` and `ensRpcUrl` together, because setup refuses the other two alone with `choices_ens_name_missing`.
+Setup stops in these cases before the policy is signed. To go on without the name, open the names page again and clear it. If the name is in `choices.json`, remove `ensName`, `ensKey` and `ensRpcUrl` together, because setup refuses the other two alone with `choices_ens_name_missing`.
 
 | Message | Meaning |
 | --- | --- |
 | `host_setup_ens_page_not_in_release` | This release has no ENS page. Go on without the name, or ask the release builder for a release with the page |
 | `ens_name_unread` | The Ethereum address gave no answer. Run setup again, or go on without the name |
-| `ens_key_not_named`, `ens_key_differs` | The name already uses the IPNS key in the message. To keep it, add `ensKey` with exactly that key. Otherwise go on without the name. Setup never makes a second key for such a name |
+| `ens_key_not_named`, `ens_key_differs` | The name already uses the IPNS key in the message. To keep it, clear the name on the names page and add `ensName` and `ensKey` with exactly that key to `choices.json`. Otherwise go on without the name. Setup never makes a second key for such a name |
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 
 Never use one Filebase bucket for a test server and a live name. The key of a bucket can publish every name in it. A test server needs its own bucket and its own key, as [listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes.
 
-#### Add an ENS name later
+#### Add a name later
 
-You can add, change or remove the name in `choices.json` until setup shows the review. After that setup refuses with `inputs_changed_after_prepare`, because the name is part of the signed policy. Adding it then needs a new signed policy with the next upgrade, and no command does that yet. The Wizard cannot add it. Ask the release builder before you promise a name to anyone.
+Both names are part of the policy that the host signs. Until setup shows the review, the owner can change them on [the names page](#choose-the-names). After that, a name can only be added together with a new release, and no command does that yet. Setup then refuses with `names_fixed_after_prepare`, or with `inputs_changed_after_prepare` for a change in `choices.json`. Ask the release builder before you promise a name to anyone.
 
 ### Open the low ports for a Handshake name
 
-Only with `hnsHostname`. The release takes every capability away from Caddy when it serves two names, so ordinary accounts must be allowed to listen on ports 80 and 443. Ubuntu normally reserves every port below 1024. Setup never changes this itself. It stops with `hns_unprivileged_ports_required` before it makes any key.
+Only with a Handshake name. The release takes every capability away from Caddy when it serves two names, so ordinary accounts must be allowed to listen on ports 80 and 443. Ubuntu normally reserves every port below 1024. Setup never changes this itself. It stops with `hns_unprivileged_ports_required` before it prepares anything to sign. The names from the names page are kept, so open the ports and run setup again.
 
 The floor of 80 is host-wide, which is acceptable on a server used for this site alone. It covers the whole network namespace, not one program. Every account on the server, and every container that uses the host network, can then listen on any free port from 80 up. SSH on port 22 stays reserved. The administrator first looks for other accounts, containers and existing settings.
 
@@ -512,6 +512,24 @@ It ends with exit code 3 and the status `awaiting_services`. The output is publi
 | `addresses.live-feed`, `swarmTokenSha256` | The Swarm writer’s admission, for Live only |
 | `drawingWallet` | The drawing account, for Rewards only |
 | `issuer` | The host issuer’s digest and public record, `hostTrust` below |
+
+### Choose the names
+
+Skip this if the community will have neither a Handshake name nor an ENS name. Do it any time between the first run of setup and [step 6](#step-6-review-sign-and-open-the-setup-page), for example while the operator does step 4. Nobody has used this page on a server yet.
+
+1. The administrator starts the page. The command waits until the owner has finished, so keep the terminal open.
+
+   ```sh
+   sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --names
+   ```
+
+2. It prints the path of a private file as `readThisFile`. The administrator reads that file with `sudo cat` in a second terminal and gives the owner the `ssh` command and the link, by phone or private message. The link works once and lasts 24 hours. A new one then replaces it in the same file.
+3. The owner runs the `ssh` command, opens the link, enters one name, both or none, and chooses Save.
+4. The page shows an `A` and a `TLSA` record for the Handshake name. The owner sets both where they manage that name. An ENS name needs nothing yet. [Its Content value](#ens-name) comes from the Status page once the community is online.
+5. If the page asks for the low ports, the administrator [opens them](#open-the-low-ports-for-a-handshake-name).
+6. The owner chooses Finish. Setup prints `names_saved` and goes on to its usual stop.
+
+If the command ends with `awaiting_names`, the owner had not finished. Run it again. The later setup page uses the same port and also opens with one link, so the owner can leave the `ssh` command running.
 
 Save the server’s names in a file for later shells. It holds no secret.
 
@@ -961,7 +979,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 }
 ```
 
-Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS name, because setup refuses other changed choices.
+Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS fields, because setup refuses other changed choices.
 
 Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
 
@@ -1029,9 +1047,9 @@ The last line must end in `"false";`. When the permanent site runs, remove the f
 
 ## Open the Wizard
 
-The owner uses one computer, one browser and one tab from here to the end. Pairing happens once. The service, the tunnel, the tab and the key agent all stay up.
+The owner uses one computer, one browser and one tab from here to the end. Pairing happens once, after the names page if there was one. The service, the tunnel, the tab and the key agent all stay up.
 
-1. The administrator reads the file and gives the owner only the code and the port, by phone or private message.
+1. The administrator reads the file and gives the owner the link after “Then open” and the port, by phone or private message.
 
    ```sh
    . "$HOME/server.env"
@@ -1039,7 +1057,7 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
    sudo cat "$OUTPUT"
    ```
 
-   The file belongs to the service account, has mode `0600` and is new for each start. A code lasts 24 hours. If nobody has paired by then, the service adds a new code as the last line of the same file within about 15 seconds, with its expiry time. The last line is always the current one, so later use `sudo tail -n 1 "$OUTPUT"`. After the first pairing no new code is ever written.
+   The file belongs to the service account, has mode `0600` and is new for each start. The link holds the code, works once and lasts 24 hours. If nobody has paired by then, the service adds a new link and its code as the last two lines of the same file within about 15 seconds, with the expiry time. The last two lines are always the current ones, so later use `sudo tail -n 2 "$OUTPUT"`. After the first pairing no new code is ever written.
 
 2. The owner runs this on their computer, with their normal SSH destination and the port they were given, and leaves it open. An owner without a login on the server gets one from the administrator first. It needs no `sudo`. The command prints nothing while it works.
 
@@ -1050,7 +1068,7 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
      -L "$PORT:127.0.0.1:$PORT" "$SSH_DESTINATION"
    ```
 
-3. The owner opens `http://127.0.0.1:<port>`, pastes the code into “Private operator pairing code” and chooses Connect. The Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
+3. The owner opens the link. It connects by itself, and the Wizard opens on “Name your community”. The recorded start and pairing took 27 seconds.
 4. The administrator confirms the pairing on the server.
 
    ```sh
@@ -1066,7 +1084,7 @@ The owner uses one computer, one browser and one tab from here to the end. Pairi
 | `000` | Any | The page is not listening. Read `sudo journalctl --no-pager -n 50 -u pirate-web2-attended.service` |
 | Any other pair | | Stop and ask the reviewer |
 
-Use a new code only while the second number is `0`. It appears when the 24 hours of the old one are over, or 30 minutes after ten wrong tries, so read the last line of the file then. If you cannot wait, or no new line appears, stop the session cleanly and start it again. Nothing is on the chain yet, so this loses nothing.
+Use a new code only while the second number is `0`. It appears when the 24 hours of the old one are over, or 30 minutes after ten wrong tries, so read the last two lines of the file then. If you cannot wait, or no new line appears, stop the session cleanly and start it again. Nothing is on the chain yet, so this loses nothing.
 
 ```sh
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
@@ -1772,7 +1790,7 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 
 | What you see | What to do |
 | --- | --- |
-| “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, choose “Open pairing page” and paste the code again |
+| “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, open the current link again |
 | “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
 | “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |
