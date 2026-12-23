@@ -112,7 +112,9 @@ export async function publishedClips(clips: number, allowsDerivatives = true) {
     const ids: string[] = [];
     for (let index = 0; index < clips; index++) {
       const id = crypto.randomUUID(),
-        bytes = new TextEncoder().encode(`explicit fixture video ${id}`),
+        bytes = process.env.CLIP_FILES
+          ? new Uint8Array(await readFile(process.env.CLIP_FILES.split(",")[index]!))
+          : new TextEncoder().encode(`explicit fixture video ${id}`),
         { uri, sha256, byteLength } = await preparePin(bytes, "video/mp4"),
         video = { uri, sha256, byteLength, mediaType: "video/mp4" as const },
         postId = hashText(`feed clip ${id}`);
