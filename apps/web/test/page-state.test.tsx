@@ -26,6 +26,9 @@ interface Server {
   signIn: boolean;
   reads: string[];
   release?: () => void;
+  /** The full answer about the community never comes; the quick one does. */
+  fullAnswer?: "waits";
+  publisher?: boolean;
 }
 
 let server: Server;
@@ -44,7 +47,7 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
     if (server.session === "refused") return fail(403, "session_refused");
     if (server.session !== "in") return fail(401, "session_required");
     return Response.json({ authenticated: true, authorId: "0x" + "3".repeat(64), mossAddress: "0x" + "4".repeat(40),
-      csrf: "c", creator: null, pendingConnection: null, publicResults: "on", publisher: false });
+      csrf: "c", creator: null, pendingConnection: null, publicResults: "on", publisher: server.publisher === true });
   }
   if ([CONFIG, "/api/public/community", "/api/capabilities", "/api/feed"].includes(url.pathname)) {
     if (server.community === "slow") await new Promise<void>(() => {});
@@ -61,6 +64,10 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
     return Response.json({ communityId: id, name: "Harbor Collective", posts: [{
       manifest: { schema: "pirate.community-post/3", postId, authorId: "0x" + "5".repeat(64), title: "Harbor Lights", language: "en", rating: "general" },
       audioUrl: "/api/public/posts/" + postId + "/audio", postUrl: "/api/public/posts/" + postId, transactionHash: id }] });
+  if (url.pathname === "/api/capabilities" && server.fullAnswer === "waits") await new Promise<void>(() => {});
+  if (url.pathname === "/api/capabilities/opening" && server.fullAnswer === "waits")
+    return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, study: true,
+      learningServiceMode: "internal", upload: false, publication: false, policyVersion: "x" });
   if (url.pathname === "/api/capabilities")
     return Response.json({ schema: "pirate.community-capabilities/1", signIn: server.signIn, study: true,
       learningServiceMode: "internal", policyVersion: "x" });
@@ -301,6 +308,19 @@ test("a payment link does not say the post is unavailable while it loads", async
   await turn(200);
   expect(text()).not.toContain("This isn’t here");
   expect(host.querySelector("[data-list-skeleton]")).not.toBeNull();
+});
+
+test("a practice link opens on the quick answer while the full one still waits for the chain", async () => {
+  await open(`/?study=${postId}`, { fullAnswer: "waits" });
+  await shows("Sign in to study");
+  expect(host.querySelector(".live-study-overlay h1")!.textContent).toBe("Harbor Lights");
+});
+
+test("the quick answer never opens New post, whatever it says", async () => {
+  await open("/#/publish", { fullAnswer: "waits", session: "in", publisher: true });
+  await vi.waitFor(() => expect(server.reads).toContain("/api/capabilities/opening"), { timeout: 30_000, interval: 100 });
+  await turn(200);
+  expect(host.querySelectorAll("input, textarea")).toHaveLength(0);
 });
 
 test("a practice link to a missing song is one message with a way on", async () => {

@@ -380,6 +380,9 @@ export async function serveStudy(
       authenticated = false;
       return json({ signedOut: true });
     }
+    // The quick first answer is optional: without it the page waits for the full one.
+    if (path === "/api/capabilities/opening")
+      return route.fulfill({ status: 404, body: "not_found" });
     // The .pirate handle route is not mounted yet; the worker's plain 404
     // keeps the handle step off (apps/web/src/shell/pirate-names.ts).
     if (path === "/api/pirate-names/mine")
