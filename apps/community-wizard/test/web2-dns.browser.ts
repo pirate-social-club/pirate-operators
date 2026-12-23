@@ -85,7 +85,7 @@ test("operator saves storage with lost-reply recovery, then proves DNS control b
 
     // The exact TXT challenge and the routing record appear, unverified.
     await expect(heading("Connect your domain")).toBeVisible();
-    await expect(page.getByText("Add these records where you manage your domain.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Add these records where you manage your domain. Wait a few minutes, then check.", { exact: true })).toBeVisible();
     const first = (await f.state()).dns!.challenge!;
     expect(first.txtName).toBe("_pirate-challenge.songs.example.com");
     expect(first.value).toMatch(/^pirate-verify=[0-9a-f-]{36}$/);

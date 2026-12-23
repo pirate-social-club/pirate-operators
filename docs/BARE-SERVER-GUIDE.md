@@ -1014,7 +1014,14 @@ On `attended_wizard_ready` the page is open. Setup prints the path of a private 
 
 The setup service, `pirate-web2-attended.service`, is a transient systemd unit. No SSH session owns it, so a lost connection cannot stop it, and you need no `tmux`. It runs with `KillMode=control-group`, and Caddy is in the same group. If the main process ends unexpectedly, systemd ends the rest, and no old public page stays open. Never start it with `systemd-run --pty` or `--pipe`.
 
-Do not reboot the server from here until the permanent site runs. Turn off automatic reboots for the day. Setup has already enabled the permanent unit, so a reboot starts that unit and not the setup service. The setup page, its code and its pairing are then gone, and the setup program answers `controller_already_running`. If a reboot happens anyway, do this.
+Do not reboot the server from here until the permanent site runs. Turn off automatic reboots with the commands below, and any reboot or maintenance planned at the hosting provider. Setup has already enabled the permanent unit, so a reboot starts that unit and not the setup service. The setup page, its code and its pairing are then gone, and the setup program answers `controller_already_running`. If a reboot happens anyway, follow the two points after the commands.
+
+```sh
+echo 'Unattended-Upgrade::Automatic-Reboot "false";' | sudo tee /etc/apt/apt.conf.d/99-pirate-setup-no-reboot
+apt-config dump Unattended-Upgrade::Automatic-Reboot
+```
+
+The last line must end in `"false";`. When the permanent site runs, remove the file with `sudo rm /etc/apt/apt.conf.d/99-pirate-setup-no-reboot` if you want your earlier setting back.
 
 1. Before approval 2, nothing is installed or registered. If the operator has already armed registration, ask the reviewer first. Otherwise the administrator stops the permanent unit with `sudo systemctl stop "$WEB_UNIT"`, checks that it is `inactive` and runs setup again without `--approve`. The owner pairs again with the new code. If setup answers `attended_not_released`, stop and ask the reviewer.
 2. After approval 2, leave the permanent unit as it is and start nothing. The single session is broken. The operator and the reviewer compare the records first.
@@ -1102,7 +1109,16 @@ The owner does this in the browser, except where another role is named.
 
 ## Step 8. Approve the installation
 
-There are four approvals. For each one the owner compares the community, address, server, wallet and publisher with the values the operator read to them from the review record. Stop on a difference. Do not reload the tab or send a request twice. From “Connect wallet” the owner has 30 days for approvals 1 and 2, and may stop between them. If less than 15 minutes are left before approval 1, the page shows “Waiting for a new approval” with a time, and continues by itself then.
+There are four approvals. For each one the owner compares what the page shows with the values the operator read to them from the review record. Stop on a difference.
+
+| Approval | The page shows |
+| --- | --- |
+| 1 | Community, address and the full address of the connected wallet |
+| 2 | Community, address and “This server” |
+| 3 | The full address of the owner’s wallet, “This server” as publisher, the dates and the limits |
+| 4 | Community and address |
+
+Do not reload the tab or send a request twice. From “Connect wallet” the owner has 30 days for approvals 1 and 2, and may stop between them. If less than 15 minutes are left before approval 1, the page shows “Waiting for a new approval” with a time, and continues by itself then.
 
 ### Prepare registration
 

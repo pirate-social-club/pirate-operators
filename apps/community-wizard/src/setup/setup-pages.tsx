@@ -158,7 +158,7 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
   return (
     <SetupShell step="addresses">
       <SetupHeading
-        line="Add these records where you manage your domain."
+        line="Add these records where you manage your domain. Wait a few minutes, then check."
         onBack={props.onBack}
         title="Connect your domain"
       />
@@ -359,7 +359,7 @@ export const APPROVALS = {
   activate: {
     title: "Turn on Study, Karaoke, and Dance",
     index: 4,
-    effect: "Lets this server save Study, Karaoke and Dance results.",
+    effect: "Lets this server save Study, Karaoke and Dance results. Your wallet becomes the Dance judge.",
   },
 } as const;
 

@@ -200,7 +200,9 @@ export function StatusPage(props: StatusPageProps) {
             <>
               <IconCheckCircle class="size-14 text-success" />
               <StateText line={props.domain} title="Your community is live" />
-              <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">{FIRST_SONG}</Type>
+              <Type as="p" class="text-center text-sm text-muted-foreground" variant="body">
+                Post when your operator says the site is ready. {FIRST_SONG}
+              </Type>
               <div class="flex justify-center pt-2">
                 <a class={cn(buttonVariants({ size: "lg" }), "px-7")} href={props.href ?? `https://${props.domain}`}>
                   Open community
