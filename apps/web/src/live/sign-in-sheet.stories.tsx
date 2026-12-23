@@ -47,6 +47,7 @@ const previewFeed: CommunityFeed = {
 function SignInPreview(props: {
   initialState: SignInSheetState;
   errorMessage?: string;
+  onReload?: () => void;
 }) {
   const [state, setState] = createSignal<SignInSheetState>(props.initialState);
   const [open, setOpen] = createSignal(true);
@@ -104,6 +105,7 @@ function SignInPreview(props: {
         state={state()}
         errorMessage={props.errorMessage}
         onContinue={() => setState("waiting")}
+        onReload={props.onReload}
         onCancel={() => {
           setState("choose");
           setOpen(false);
@@ -149,6 +151,17 @@ export const FailedReturn: Story = {
   ),
 };
 
+const reload = fn();
 export const Unavailable: Story = {
-  render: () => <SignInPreview initialState="unavailable" />,
+  render: () => <SignInPreview initialState="unavailable" onReload={reload} />,
+  play: async ({ canvasElement }) => {
+    reload.mockClear();
+    const dialog = within(
+      await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Sign in" }),
+    );
+    await expect(dialog.getByRole("alert")).toHaveTextContent("Sign-in can’t start right now.");
+    await expect(dialog.queryByRole("button", { name: "Continue" })).toBeNull();
+    await userEvent.click(dialog.getByRole("button", { name: "Reload" }));
+    await expect(reload).toHaveBeenCalledOnce();
+  },
 };
