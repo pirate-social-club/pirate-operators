@@ -1,8 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { actor, fixture } from "./community-media-fixture.ts";
+import { MediaError } from "../packages/community-media/validation.ts";
 import type { MediaStatus, OwnerVideoPage } from "../packages/community-media/contracts.ts";
 
+/** Calls `seen` with the key before each object is stored. */
+const watchPuts = (bucket: R2Bucket, seen: (key: string) => void) =>
+  new Proxy(bucket, {
+    get(target, name) {
+      const value = Reflect.get(target, name);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if (name === "put") seen(String(args[0]));
+        return Reflect.apply(value, target, args);
+      };
+    },
+  });
 const publicVideo = { purpose: "public-feed", publicConsent: true } as const;
 const other = { accountId: "learner-b" };
 const remove = {
@@ -56,6 +69,59 @@ test("a request for a video names its account, and another one signed in is told
   assert.equal((await f.http(path, null, { headers: mine }))?.status, 401);
   const own = await f.http(path, actor, { headers: mine });
   assert.equal(((await own?.json()) as { state: string }).state, "uploading");
+});
+
+// The renderer or the song file can be away for a minute. That took all tries,
+// and the page was left with Start over, which deletes the recording.
+test("a good public recording can be tried again after every round the host spoils", async (t) => {
+  const f = await fixture(t);
+  f.allowPublic();
+  const working = f.ports.processor!, puts: string[] = [];
+  f.ports.bucket = watchPuts(f.ports.bucket, (key) => void puts.push(key));
+  let failure = "media_song_audio_unavailable";
+  f.ports.processor = { render: async () => { throw new MediaError(failure, 503); } };
+  const { id } = await f.reserve(publicVideo);
+  await f.service.upload(id, actor, f.source);
+  for (failure of ["media_song_audio_unavailable", "media_render_timeout", "media_processing_failed"]) {
+    for (let n = 0; n < 3; n++) {
+      await f.service.process(id).catch(() => {});
+      // What nobody can name waits for a press after each try.
+      if (failure === "media_processing_failed") break;
+    }
+    const status = await f.service.status(id, actor);
+    assert.deepEqual([status.state, status.canRetry, status.error], ["failed", true, failure]);
+    assert.equal((await f.service.retry(id, actor)).state, "queued");
+    assert.equal((await f.repository.get(id)).attempts, 0);
+  }
+  f.ports.processor = working;
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).readyAt !== undefined, true);
+  assert.equal(puts.filter((key) => key.includes("/source/")).length, 1, "The bytes went once");
+});
+
+test("a recording that is at fault itself still comes to an end", async (t) => {
+  const f = await fixture(t);
+  f.allowPublic();
+  f.ports.processor = { render: async () => { throw new MediaError("media_video_invalid", 422); } };
+  const { id } = await f.reserve(publicVideo);
+  await f.service.upload(id, actor, f.source);
+  for (let n = 1; n <= 3; n++) {
+    await f.service.process(id);
+    assert.equal((await f.service.status(id, actor)).canRetry, n < 3);
+    if (n < 3) await f.service.retry(id, actor);
+  }
+  await assert.rejects(f.service.retry(id, actor), /media_retry_unavailable/);
+});
+
+test("a recording whose hour ends while the host stores it is not posted under the old reservation", async (t) => {
+  const f = await fixture(t);
+  f.allowPublic();
+  const { id } = await f.reserve(publicVideo);
+  const { uploadExpiresAt } = await f.repository.get(id);
+  f.ports.bucket = watchPuts(f.ports.bucket, () => f.setNow(uploadExpiresAt));
+  await assert.rejects(f.service.upload(id, actor, f.source), /media_upload_expired/);
+  const status = await f.service.status(id, actor);
+  assert.deepEqual([status.state, status.received], ["expired", false]);
 });
 
 test("an expired video says when its recording never arrived", async (t) => {
