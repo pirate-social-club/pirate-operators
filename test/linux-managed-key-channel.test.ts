@@ -250,10 +250,18 @@ test(
     const gate = new Promise<void>((resolve) => {
       releaseAgent = resolve;
     });
+    let agentFinished!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      agentFinished = resolve;
+    });
 
+    // The agent checks its lease once before it records the nonce, and again
+    // after its last file access.
+    let checks = 0;
     const fixture = await createChannelFixture({
       clock: virtual.clock,
       onAgentAssertHeld: async () => {
+        if (++checks === 2) return agentFinished();
         agentEntered();
         await gate;
       },
@@ -284,7 +292,10 @@ test(
 
     virtual.advanceBy(1);
     await assert.rejects(pending, /key_channel_timeout/);
+    // The client has given up, but the agent still finishes this request, and
+    // closing the agent does not wait for it. Removing its folder must.
     releaseAgent();
+    await finished;
   },
 );
 
