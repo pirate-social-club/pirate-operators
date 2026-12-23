@@ -617,7 +617,11 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     const closeEarly = async () => {
       const opening = page.waitForEvent("popup");
       await approve.click();
-      await (await opening).close();
+      const popup = await opening;
+      // Closed before its page has loaded, a window here is only missed by the
+      // 10 second limit, which has its own error. So it has the request first.
+      await expect(popup.getByText("Confirm in MOSS…", { exact: true })).toBeVisible();
+      await popup.close();
     };
     await closeEarly();
     await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible({ timeout: 15_000 });
