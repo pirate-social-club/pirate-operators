@@ -53,7 +53,7 @@ import {
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
-import { DancePublicationAvailable } from "../dance/publication-context.ts";
+import { DanceCommunityName, DancePublicationAvailable } from "../dance/publication-context.ts";
 import type { DanceProductionRoute } from "../dance/production.tsx";
 import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
@@ -2482,6 +2482,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               loading={!boot() || (!canShow() && !activityCapabilities()) || sessionStatus() === "pending"}
               onCreateDance={
                 videoPublishing() ? openNewDanceComposer : undefined
+          <DanceCommunityName value={name}>
               }
               onOpenQueue={() => openDance({ kind: "queue" })}
               onBack={closeDance}
@@ -2512,6 +2513,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               art={screen().art !== undefined}
               artworkSrc={screen().art?.src}
               title={screen().title}
+          </DanceCommunityName>
               ctaLabel={screen().button}
               busy={busy() || settling()}
               onConnect={signInAvailable() ? () => void startFreshSignIn() : undefined}
