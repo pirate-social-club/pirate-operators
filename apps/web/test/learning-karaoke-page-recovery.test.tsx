@@ -596,15 +596,15 @@ test("Sing again shows that it is working while the next take is requested", asy
   });
   await vi.waitFor(() => expect(host.textContent).not.toContain("Great work!"));
 });
-test("a singer at their own daily limit is told so in plain words", async () => {
+test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a singer is told in plain words that the day is used up: %s", async (code) => {
   const { host, capture } = mount(port(), "idle");
   await start(host);
   await vi.waitFor(() => expect(capture.started).toHaveBeenCalled());
-  capture.message({ type: "error", code: "speech_member_daily_limit_reached" });
+  capture.message({ type: "error", code });
   await vi.waitFor(() =>
     expect(host.textContent).toContain(
       "Practice is used up today. Try again tomorrow.",
     ),
   );
-  expect(host.textContent).not.toContain("speech_member");
+  expect(host.textContent).not.toContain(code);
 });

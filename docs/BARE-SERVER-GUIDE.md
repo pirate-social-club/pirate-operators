@@ -874,11 +874,13 @@ curl --fail --silent --show-error "$SIGNING_ORIGIN/operator-signing/manifest.jso
 
 Do not copy the published value without the independent one, because then the check compares the site with itself.
 
-`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+`speechAdmission.perAccountDailyUnits` is the most speech units one member may use in a UTC day, from 1 to `dailyUnits`. Leave it out for no member limit. Decide before the first signing, because an upgrade refuses any change to `speechAdmission`. Only the total for all members together can be raised later, with [`community-upgrade --speech-units`](self-hosting/upgrade.md#raise-the-speech-units). Only this field reaches the signed host policy. The Wizard's learning settings have a field with the same name, but they make a plan for review with its own shape (`speechDailyUnits`, `websiteReservedUnits`, `telegramDailyUnits`), and nothing copies it to a host.
+
+One unit is one recording in Study or on Telegram, one connection of a Karaoke take to the speech service, which counts again if the line drops, or one song prepared for Karaoke. With songs of up to 4 minutes, the 400 units of the example cost at most about 4.50 dollars a day at the public ElevenLabs prices of December 2026 ($0.20 an hour for recordings, $0.22 for live Karaoke). Karaoke costs by the length of the song: with 10-minute songs a full day costs about 10 dollars, and with hour-long songs far more, about 60. To raise the 400 later, upgrade with [`--speech-units`](self-hosting/upgrade.md#raise-the-speech-units). When the units are used up, members read that practice is used up today and can go on after midnight UTC.
 
 Setup refuses a misspelt field or an impossible value in `speechAdmission` with `host_setup_speech_admission_invalid`, before anything is signed.
 
-`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. To offer more trials than the example does, 20 is a suggested starting value, not 200.
+`telegramTrialUnits` is the most units that all Telegram guests together may use in a UTC day. Guests have no community account, so `perAccountDailyUnits` does not cover them. One guest can use up to 30 units a day, or `telegramTrialUnits` if that is lower. A member who also practises as a guest can use that much on top of the member limit. Set `0` to close trials. The example allows 30.
 
 ```json
 {
@@ -909,8 +911,8 @@ Setup refuses a misspelt field or an impossible value in `speechAdmission` with 
     "contract": "<Learning address from launch-contracts-result.json>",
     "paymentToken": "<Karaoke test token>",
     "speechAdmission": {
-      "keyGeneration": "gen-1", "dailyUnits": 80, "websiteStudyReservedUnits": 30, "telegramTrialUnits": 5,
-      "perAccountDailyUnits": 20
+      "keyGeneration": "gen-1", "dailyUnits": 400, "websiteStudyReservedUnits": 130, "telegramTrialUnits": 30,
+      "perAccountDailyUnits": 40
     }
   },
   "dance": {

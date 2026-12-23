@@ -611,20 +611,25 @@ test("the ticket's participant is the member whose daily speech limit applies", 
   }
 });
 
-test("a daily limit reached when the stream reconnects during a pause is told at once, and once", async () => {
+// The member's own limit, and the community's day outside what is kept for Study.
+for (const [code, dailyUnits, perAccountDailyUnits] of [
+  ["speech_member_daily_limit_reached", 10, 1],
+  ["speech_budget_exhausted", 2, 2],
+] as const)
+test(`${code} when the stream reconnects during a pause is told at once, and once`, async () => {
   const c = await audioCommunity(
     evm,
-    "paused-limit",
+    `paused-limit-${dailyUnits}`,
     [{ words: [], dropAfterChunks: 3 }],
     undefined,
     {
       speechAdmission: JSON.stringify({
         communityId: "0x" + "a".repeat(64),
         keyGeneration: "fixture-1",
-        dailyUnits: 10,
+        dailyUnits,
         websiteStudyReservedUnits: 1,
         telegramTrialUnits: 0,
-        perAccountDailyUnits: 1,
+        perAccountDailyUnits,
       }),
     },
   );
@@ -635,7 +640,7 @@ test("a daily limit reached when the stream reconnects during a pause is told at
     // No more audio is sent. The stream dropped and its replacement was refused.
     assert.deepEqual(await a.socket.next(), {
       type: "error",
-      code: "speech_member_daily_limit_reached",
+      code,
     });
     // Singing again does not repeat it: the next answer is to the later frame.
     await c.sing(a.socket, a, 300, 500);

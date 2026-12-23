@@ -20,7 +20,7 @@ sudo community-upgrade /srv/release-folder RELEASE_DIGEST
 
 Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it. After that you can delete it.
 
-Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+Add `--names` to add a Handshake name or an ENS name, see [below](#add-a-name). Add `--speech-units N` to [raise the speech units](#raise-the-speech-units). Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
 
 ## Download a release
 
@@ -61,6 +61,14 @@ Closing the page in the browser ends nothing: the command still waits. Stop it w
 A Handshake name needs [the low ports](../BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name). The command stops with `hns_unprivileged_ports_required` until they are open, and keeps the names. An ENS name is published after the upgrade, from Status in the Wizard. Open it with [`sudo community-open`](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). If the name already shows other IPNS content, clear its Content record in the ENS app first.
 
 An upgrade cannot change or remove a name that the site has.
+
+## Raise the speech units
+
+```sh
+sudo community-upgrade COMMIT RELEASE_DIGEST --speech-units 900
+```
+
+This sets how many speech units all members together may use in a UTC day. It cannot be lower than the amount that was signed when the site was set up, and it needs a new release, like a name. The owner sees the old and the new number before approving. Later upgrades keep it. If the upgrade goes back, the old version counts with its own amount again. What one unit is and costs is in [the guide](../BARE-SERVER-GUIDE.md#step-5-describe-the-services-to-the-server). The limits for one member, for Study and for Telegram guests stay as they were signed.
 
 ## The first time
 
@@ -128,4 +136,4 @@ If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have
 
 ## What it does not do
 
-It changes only the version, and adds the names that the owner chose with `--names`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units with `--speech-units`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

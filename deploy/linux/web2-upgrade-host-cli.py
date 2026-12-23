@@ -1,13 +1,14 @@
 #!/usr/bin/python3 -IB
 """Upgrade the community on this server to a downloaded release.
 
-    sudo community-upgrade RELEASE RELEASE_DIGEST [--names] [--check] [--site NAME]
+    sudo community-upgrade RELEASE RELEASE_DIGEST [--names] [--speech-units N] [--check] [--site NAME]
 
 RELEASE is the commit of a public release, which is then downloaded, or a folder
 with its six files. RELEASE_DIGEST is the digest that the person who approved the
 release gave you, never one from the page of the download. --names first opens a
 page where the owner adds a Handshake name or an ENS name, which the upgrade then
-brings. --check prepares and shows the upgrade and stops nothing.
+brings. --speech-units raises how many speech units all members together may use
+in a day. --check prepares and shows the upgrade and stops nothing.
 --site is needed only if the server has more than one community.
 
 Repeat the same command after any interruption. Exit codes: 0 done, 1 refused and
@@ -36,7 +37,7 @@ OPEN = COMMAND.with_name("community-open")  # web2-upgrade-host/open.py
 SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
 ROUNDS = 6  # What the boot unit tries after one start of the server.
-USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--check] [--site NAME]"
+USAGE = "community-upgrade COMMIT_OR_FOLDER RELEASE_DIGEST [--names] [--speech-units N] [--check] [--site NAME]"
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
 
@@ -47,7 +48,7 @@ def refuse(code, **detail):
 
 
 def arguments(argv):
-    rest, flags, site = [], set(), None
+    rest, flags, site, units = [], set(), None, None
     argv = list(argv)
     while argv:
         word = argv.pop(0)
@@ -55,16 +56,18 @@ def arguments(argv):
             flags.add(word)
         elif word == "--site" and argv:
             site = argv.pop(0)
+        elif word == "--speech-units" and argv and re.fullmatch("[1-9][0-9]{0,8}", argv[0]):
+            units = int(argv.pop(0))
         else:
             rest.append(word)
     if len(rest) != 2 or not re.fullmatch("[0-9a-f]{64}", rest[1]) or (site and not re.fullmatch("[a-z0-9][a-z0-9-]{0,99}", site)):
         refuse("usage", usage=USAGE)
     if re.fullmatch("[0-9a-f]{40}", rest[0]) and not os.path.isdir(rest[0]):
-        return rest[0], rest[1], flags, site
+        return rest[0], rest[1], flags, site, units
     folder = os.path.abspath(rest[0])
     if UNSAFE.search(folder):
         refuse("release_folder_name_unsafe", next="Use a folder name without spaces or special characters.")
-    return Path(folder), rest[1], flags, site
+    return Path(folder), rest[1], flags, site, units
 
 
 def download(commit, digest):
@@ -188,7 +191,7 @@ def boot_id():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
-def upgrade(folder, digest, flags, site):
+def upgrade(folder, digest, flags, site, units=None):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, SYSTEM, Stop, say
     from host import UNFINISHED, Host
@@ -223,7 +226,7 @@ def upgrade(folder, digest, flags, site):
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
-        if flags & {"--check", "--names"} and begun:
+        if (flags & {"--check", "--names"} or units) and begun:
             raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(command)}")
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
@@ -231,7 +234,7 @@ def upgrade(folder, digest, flags, site):
                 h.done.pop("refused", None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
-            prepare.all("--names" in flags)
+            prepare.all("--names" in flags, units)
             if "--check" in flags:
                 say(status="checked", next="Nothing was stopped. Repeat without --check to ask the owner and upgrade.")
                 return 0
@@ -256,7 +259,7 @@ def upgrade(folder, digest, flags, site):
 
 
 def main(argv):
-    folder, digest, flags, site = arguments(argv)
+    folder, digest, flags, site, units = arguments(argv)
     if not (sys.flags.isolated and sys.dont_write_bytecode) or os.geteuid() != 0:
         refuse("run_as_root_with_python3_-I_-B")
     os.umask(0o022)
@@ -265,7 +268,7 @@ def main(argv):
     if isinstance(folder, str):
         folder = download(folder, digest)
         # Everything after this knows only the folder, also after a restart.
-        argv = [str(folder), digest, *sorted(flags), *(["--site", site] if site else [])]
+        argv = [str(folder), digest, *sorted(flags), *(["--speech-units", str(units)] if units else []), *(["--site", site] if site else [])]
     if Path(__file__).resolve() != LIBRARY / digest / NAME:
         try:
             program = install(folder, digest)
@@ -277,7 +280,7 @@ def main(argv):
     # Here and not in `install`, which can be the one of an older release.
     point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")
     try:
-        return upgrade(folder, digest, flags, site)
+        return upgrade(folder, digest, flags, site, units)
     except Exception as error:
         # The type is enough to report. The boot unit tries again after a 5.
         print(json.dumps({"error": "upgrade_failed", "type": type(error).__name__, "next": "Repeat the command."}), file=sys.stderr, flush=True)

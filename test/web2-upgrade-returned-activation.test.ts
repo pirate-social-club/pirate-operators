@@ -6,12 +6,18 @@
  * 2. The same after a restore, where the receipts can already name the new version.
  * 3. A cut between the two receipts leaves one of each, and the repeat of the way
  *    back or the next upgrade refuses.
- * 4. The same after a restore by hand of an upgrade that was finished. */
+ * 4. The same after a restore by hand of an upgrade that was finished.
+ * The new version also raises the day's speech units here. Written before that:
+ * 5. The raise does not reach the speech ledger, or reaches another program.
+ * 6. The old version, back after the raise, refuses to start or keeps it. */
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
+import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
+import type { Web2LaunchConfiguration } from "../deploy/linux/web2-launch.ts";
+import { applyWeb2PrivatePracticeToGraph, buildWeb2PrivatePracticeFromPolicy } from "../deploy/linux/web2-private-practice-release.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import {
   executeWeb2StatePreservingUpgrade, restoreWeb2PreMigrationBackup, rollbackStoppedWeb2Upgrade,
@@ -25,7 +31,7 @@ type Receipt = { containers: Array<{ key: string; id: string; startedAt: string 
 
 test("generation 1 can be upgraded after an upgrade that went back", async (t) => {
   const f = await createDisposableInstallationFixture(t, { fixtureTransport: FIXTURE_RENDERER_TRANSPORT });
-  const site = await setupDualActivePostG4Gen1(f);
+  const site = await setupDualActivePostG4Gen1(f, { speechDailyUnits: 900 });
   const { priorPolicy, successorPolicy, containerKey, pubAppliedPath, ppAppliedPath } = site;
   const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
   const journal = () => readPrivateJSON<Web2UpgradeJournal>(journalPath);
@@ -48,6 +54,21 @@ test("generation 1 can be upgraded after an upgrade that went back", async (t) =
   const restore = (cut?: string) => held((lease) => restoreWeb2PreMigrationBackup({
     ...common, lease, onRestorePhasePersisted: (phase) => { if (phase === cut) throw new Error("restore_cut"); },
   }));
+  /** What the launcher gives each program of the installed version. */
+  const speechUnits = async () => {
+    const { graph } = (await readPrivateJSON<Web2LaunchConfiguration>(join(f.dirs.plan, "web2-launch.json"))).release.body;
+    const practice = buildWeb2PrivatePracticeFromPolicy(
+      JSON.parse(graph.directoryRuntimeBinding), graph.durableScope, priorPolicy.body.privatePracticeTemplate!);
+    const rendered = renderFullNativeConfig(applyWeb2PrivatePracticeToGraph(graph, practice).graph, "initialize",
+      undefined, undefined, graph.socket, true, true, true, true);
+    const programs = rendered.split('(name="SPEECH_DAILY_UNITS",text=');
+    assert(programs.length <= 2);
+    if (programs[1]) assert.equal(programs[0]!.match(/.*\(name="([^"]+)",worker=/s)?.[1], "operator");
+    // The signed amount stays what it was, beside any raise.
+    const signed = practice.applicationBindings.find((row) => row.name === "SPEECH_ADMISSION_CONFIG")!.text!;
+    assert(rendered.includes(`(name="SPEECH_ADMISSION_CONFIG",text=${JSON.stringify(signed)})`));
+    return programs[1]?.match(/^"(\d+)"/)?.[1];
+  };
   const container = async () => (await f.docker.readState()).containers[0]!;
   const follows = async (before: string) => {
     const row = await container();
@@ -82,12 +103,15 @@ test("generation 1 can be upgraded after an upgrade that went back", async (t) =
   await writeFile(ppAppliedPath, practice, { mode: 0o600 });
   await restore();
   await follows(returned);
+  assert.equal(await speechUnits(), undefined);
 
   assert.equal((await upgrade()).generation, 2);
+  assert.equal(await speechUnits(), "900");
 
   // A person goes back after the upgrade was finished, and upgrades again.
   const finished = (await container()).Id;
   await restore();
   await follows(finished);
+  assert.equal(await speechUnits(), undefined);
   assert.equal((await upgrade()).generation, 2);
 });

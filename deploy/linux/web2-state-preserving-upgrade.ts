@@ -7859,6 +7859,8 @@ export function deriveWeb2SuccessorInputs(input: {
   live?: Web2LiveOptIn;
   /** Only for an installation without Telegram. Omit it to keep the policy. */
   telegram?: Web2TelegramOptIn;
+  /** The day's speech units, at least the signed amount. Omit it to keep the policy. */
+  speechDailyUnits?: number;
   /** The admission of a new ENS page. Omit it to keep the policy. */
   ensMirrorAdmissionSha256?: string;
   /** The redirect of a new Handshake name. Omit it to keep the policy. */
@@ -7986,6 +7988,9 @@ export function deriveWeb2SuccessorInputs(input: {
       ? { privatePractice: structuredClone(input.privatePractice) }
       : {}),
     ...(live ? { live } : {}),
+    ...(input.speechDailyUnits !== undefined
+      ? { speechDailyUnits: input.speechDailyUnits }
+      : {}),
     ...(input.ensMirrorAdmissionSha256 !== undefined
       ? { ensMirrorAdmissionSha256: input.ensMirrorAdmissionSha256 }
       : {}),
