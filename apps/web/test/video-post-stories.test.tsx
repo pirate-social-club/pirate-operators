@@ -345,6 +345,47 @@ test("Start over in one tab leaves a newer video of another tab posted and saved
   expect(saved()).toBe("third.mp4");
 }, 40_000);
 
+test("Start over in one tab leaves the same video posted when another tab has finished it", async () => {
+  const { host, mount, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  host.slow = true;
+  await first.post();
+  await first.press("Stop");
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  host.slow = false;
+  const second = mount();
+  await second.press("Try again");
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.reserved).toHaveLength(1);
+
+  await first.press("Start over");
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Your video has uploaded."), { timeout: 5_000 });
+  expect(host.withdrawn).toEqual([]);
+  expect(saved()).toBe("first.mp4");
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 10_000 });
+}, 40_000);
+
+test("a video that another tab finished and let go is posted here too, not sent a second time", async () => {
+  const { host, mount, open } = twoTabs();
+  const first = await open("first.mp4");
+  host.slow = true;
+  await first.post();
+  await first.press("Stop");
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  host.slow = false;
+  const second = mount();
+  await second.press("Try again");
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  // New video opens at the song and lets that copy go.
+  const third = mount();
+  await third.press("Next");
+
+  await first.press("Try again");
+  await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.reserved).toHaveLength(1);
+  expect(host.received).toEqual(["first.mp4"]);
+}, 40_000);
+
 test("Start over withdraws the stopped video this tab shows", async () => {
   const { host, open, saved } = twoTabs();
   const first = await open("first.mp4");

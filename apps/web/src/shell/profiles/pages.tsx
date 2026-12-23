@@ -162,7 +162,7 @@ function activityDependencies(
       })),
     };
   };
-  const read = newestFirst<Item>(publicVideo && client.videos ? [songs, videos] : [songs]);
+  const read = newestFirst<Item>(songs, publicVideo && client.videos ? videos : undefined);
   return {
     loadPage: async ({ profileId, cursor, signal }) => {
       if (profileId !== authorId) throw new Error("profile_authority_changed");

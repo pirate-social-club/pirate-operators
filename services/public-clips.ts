@@ -4,14 +4,13 @@ import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/con
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { MediaError, terminal } from "../packages/community-media/validation.ts";
 import type { CommunityMedia, ProvedClip, PublicClipReuse } from "./community-media.ts";
+import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
 import { activeCommunityAccounts } from "./dance-private-catalogue.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { reported, watched } from "./public-chain-watch.ts";
 import { localSongs, retireOtherConfigurations, settledSongs } from "./public-result-local.ts";
 import { OPENED_AGE_MS, type PublicCheck, type PublicResultStore } from "./public-result-store.ts";
 
-/** Clips proved at a time, so a full page is ready well before its 90 s end. */
-const CLIPS_AT_A_TIME = 5;
 /** A visitor's refresh leaves out a clip proved less than this long ago. */
 const YOUNG_MS = 45_000;
 /** The scheduler leaves out only what was proved just now: whatever it passes
@@ -58,8 +57,13 @@ export interface ReusedClips {
 const keys = (communityId: string) => ({
   clip: (id: string) => `playback:${communityId}:${id}`,
   refused: (id: string) => `refused:${communityId}:${id}`,
-  page: (limit: number) => `clips:${communityId}:${limit}`,
+  // An author's page has places of its own, or readers of profiles could keep
+  // everyone's page from being checked.
+  page: (limit: number, author?: string) =>
+    author ? `authorclips:${communityId}:${author}:${limit}` : `clips:${communityId}:${limit}`,
 });
+const firstRows = (repository: MediaRepository, limit: number, author?: string) =>
+  author ? repository.authorFeed(author, limit) : repository.feed(limit);
 const same = (known: Refused | undefined, record: MediaRecord, songs: string) =>
   known !== undefined && known.songs === songs && known.record === canonical(record);
 
@@ -104,18 +108,24 @@ export function openClips(
 export const clipRefused = (store: PublicResultStore, communityId: string, id: string) =>
   store.refused(keys(communityId).clip(id));
 
-/** The first page of the public clip feed. Which clips it lists is read from
+export const hasClips = async ({ db, communityId }: PublicClipInput, author: string) =>
+  /^0x[0-9a-f]{64}$/.test(author) &&
+  (await new MediaRepository(db, communityId).authorFeed(author, 1)).length > 0;
+
+/** The first page of the public clip feed, or of one author's clips. Which clips it lists is read from
  * the community's database on every call; the store only says which of them the
  * chain has proved, each up to 90 s after its own proof. */
 export async function publicClipFeed(
   input: PublicClipInput,
   limit: number,
+  author?: string,
 ): Promise<ReusedClips> {
   const { store, db, communityId } = input,
-    key = keys(communityId);
+    key = keys(communityId),
+    pageKey = key.page(limit, author);
   /** Every listed clip needs an answer for exactly the rows there are now. */
   const covered = async () => {
-    const rows = await new MediaRepository(db, communityId).feed(limit),
+    const rows = await firstRows(new MediaRepository(db, communityId), limit, author),
       songs = await localSongs(db, communityId);
     return rows.every(
       (row) =>
@@ -123,15 +133,15 @@ export async function publicClipFeed(
         same(store.peek<Refused>(key.refused(row.id)), row, songs),
     );
   };
-  if (store.peek<Page>(key.page(limit)) && !(await covered())) store.drop(key.page(limit));
+  if (store.peek<Page>(pageKey) && !(await covered())) store.drop(pageKey);
   // What this request proved itself, in case it may not be kept. A clip it left
   // out as young enough is not in here: that one ends with its own 90 s, also
   // when the others took so long that it has run out meanwhile.
   const own = new Map<string, Proof>(),
-    prove = (check: PublicCheck) => provePage(input, limit, check, own);
+    prove = (check: PublicCheck) => provePage(input, limit, check, own, author);
   const page = await (input.renew
-    ? store.renew<Page>(key.page(limit), prove, async (page) => page.whole && (await covered()))
-    : store.read<Page>(key.page(limit), prove, input.background)
+    ? store.renew<Page>(pageKey, prove, async (page) => page.whole && (await covered()))
+    : store.read<Page>(pageKey, prove, input.background)
   ).catch((error: unknown) => {
     throw reported(error);
   });
@@ -156,26 +166,12 @@ interface Answer {
   /** False when the chain could not be asked. */
   readonly refused?: boolean;
 }
-/** Runs `task` for every item, `limit` at a time, and keeps their order. */
-async function atMost<T, R>(limit: number, items: readonly T[], task: (item: T) => Promise<R>) {
-  const results: R[] = [];
-  let next = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (next < items.length) {
-        const at = next++;
-        results[at] = await task(items[at]!);
-      }
-    }),
-  );
-  return results;
-}
-
 async function provePage(
   input: PublicClipInput,
   limit: number,
   check: PublicCheck,
   own: Map<string, Proof>,
+  author?: string,
 ): Promise<Page> {
   const { store, db, communityId } = input,
     key = keys(communityId),
@@ -186,7 +182,7 @@ async function provePage(
       songs,
       settled,
     } = await settledSongs(db, communityId, async () => {
-      const records = await media.ports.repository.feed(limit),
+      const records = await firstRows(media.ports.repository, limit, author),
         songs = await localSongs(db, communityId);
       return atMost(CLIPS_AT_A_TIME, records, async (record): Promise<Answer> => {
         // It keeps its own age: this page does not make it any younger.

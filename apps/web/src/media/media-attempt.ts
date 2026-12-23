@@ -74,12 +74,15 @@ const UNFIT = new Set([
   "media_source_too_short",
   "media_recording_mismatch",
 ]);
+const SONG_CHANGED = new Set(["media_song_revision_changed", "dance_song_revision_changed"]);
 /** These settle a reservation, also one whose earlier answer was lost: the host
  * is full only after finding nothing kept for the request, and no byte is sent
  * before a reservation is answered, so nothing can have been posted. */
 const settles = (command: MediaCommand, code: string) =>
   NOT_ALLOWED.has(code) ||
-  (command === "reserve" && noRoom(code));
+  (command === "reserve" && noRoom(code)) ||
+  // Bytes go only after the host has said that it waits for them.
+  (command === "upload" && SONG_CHANGED.has(code));
 /** Signed out, or signed in as another account. It says nothing about the video. */
 const notSignedIn = (error: unknown) =>
   error instanceof MediaHttpError &&
@@ -185,6 +188,9 @@ export class MediaAttemptController {
   private justReserved = false;
   private ownsStorage = false;
   private loaded = false;
+  /** This page's video is no longer the stored one: another tab finished or let it
+   * go. The host is asked about it and nothing is written, until bytes must go. */
+  private apart = false;
   private busyDone: Promise<void> | undefined;
   private withdrawal: Promise<void> | undefined;
   private writes: Promise<void> = Promise.resolve();
@@ -238,7 +244,7 @@ export class MediaAttemptController {
       let record = change(this.record);
       if (this.withdrawing(record) && !terminal(record.status))
         record = { ...record, pending: "withdraw" };
-      await this.ports.storage.save(record);
+      if (!this.apart) await this.ports.storage.save(record);
       this.record = record;
       if (fence.current()) this.ports.onChange?.(record, fence.current);
     });
@@ -304,6 +310,7 @@ export class MediaAttemptController {
           if (stored) await this.validate(stored);
           const adopt = adopts(stored);
           if (adopt) this.record = stored;
+          this.apart = !adopt && this.record !== null;
           this.loaded = true;
           if (adopt && stored && this.withdrawing(stored) && !terminal(stored.status))
             await this.update(
@@ -320,6 +327,7 @@ export class MediaAttemptController {
             await tail;
             if (tail === this.writes) break;
           }
+          this.apart = false;
           this.loaded = false;
           this.ownsStorage = false;
         }
@@ -453,6 +461,11 @@ export class MediaAttemptController {
       throw new Error("Reconcile the retained command first");
     const priorUnknown =
       record.pending === command && record.commandDispatched !== false;
+    // Whatever may be lost on the way has its copy stored first.
+    if (this.apart && (command === "upload" || command === "retry")) {
+      await this.makeRoom(await this.ports.storage.load(), active);
+      this.apart = false;
+    }
     active.assert();
     await this.update(
       (current) => ({ ...current!, pending: command, commandDispatched: true }),
@@ -481,7 +494,7 @@ export class MediaAttemptController {
         } else if (command === "retry")
           status = await this.ports.client.retry(record.status.id, record.accountId);
         else
-          status = await this.ports.client.withdraw(record.status.id, undefined, record.accountId);
+          status = await this.ports.client.abandon(record.status.id, record.accountId);
       }
       await this.accept(status, active); // Persist late replies even if paused meanwhile.
       active.assert();
@@ -540,8 +553,16 @@ export class MediaAttemptController {
       try {
         await this.execute("withdraw", active);
       } catch (error) {
-        if (!unknownToHost(error)) throw error;
-        await this.over(active);
+        if (unknownToHost(error)) return this.over(active);
+        if (!(error instanceof MediaHttpError && error.code === "media_already_held")) throw error;
+        // Finished in another tab, or all bytes had arrived before the stop.
+        // That is a posted video, and starting over does not take it down.
+        this.withdrawalRequested = false;
+        await this.update((current) => {
+          const { rejection: _rejection, stopped: _stopped, ...kept } = current!;
+          return { ...kept, pending: null, commandDispatched: false };
+        }, active);
+        await this.reconcile(active);
       }
   }
   private async over(active: OperationFence) {
@@ -630,6 +651,21 @@ export class MediaAttemptController {
       return null;
     });
   }
+  /** Only while the host says now that it has the stored video is its copy spare.
+   * Otherwise it is what that video is finished or retried from, and stays. */
+  private async makeRoom(stored: MediaAttempt | null, active: OperationFence) {
+    if (!stored) return;
+    const id = mediaHeldByHost(stored) ? stored.status!.id : undefined;
+    const answer = id
+      ? await this.ports.client.status(id, stored.accountId).catch(() => undefined)
+      : undefined;
+    active.assert();
+    if (answer?.id !== id || !held(answer))
+      throw new ShownError(
+        "Your last video isn’t finished. Open New video in another tab to finish it first.",
+      );
+    await this.ports.storage.remove();
+  }
   async begin(input: {
     file: File;
     rating: "general" | "adult_18";
@@ -643,20 +679,7 @@ export class MediaAttemptController {
     if (this.record)
       throw new Error("Resolve the retained video before starting another");
     return this.exclusive(async (active, stored) => {
-      if (stored) {
-        // Only while the host says now that it has that one is its copy spare.
-        // Otherwise it is what the video is finished or retried from, and stays.
-        const id = mediaHeldByHost(stored) ? stored.status!.id : undefined;
-        const answer = id
-          ? await this.ports.client.status(id, stored.accountId).catch(() => undefined)
-          : undefined;
-        active.assert();
-        if (answer?.id !== id || !held(answer))
-          throw new ShownError(
-            "Your last video isn’t finished. Open New video in another tab to finish it first.",
-          );
-        await this.ports.storage.remove();
-      }
+      await this.makeRoom(stored, active);
       // Direct owner rights decision is a separate gate from technical upload
       // capability. No public consent or permission is inferred here.
       if (input.publicConsent !== true)
@@ -721,11 +744,13 @@ export class MediaAttemptController {
       this.justReserved = true;
     }, () => false);
   }
-  /** The same recording under a new request. The old one stays over. */
+  /** The same recording under a new request. The old one stays over. The new name
+   * follows from the old, so two tabs that both send it again send one video. */
   private async renew(active: OperationFence) {
+    const { intent: over } = this.require();
     const intent: MediaIntent = {
-      ...this.require().intent,
-      requestId: this.ports.createId?.() ?? crypto.randomUUID(),
+      ...over,
+      requestId: await digestBytes(new TextEncoder().encode(`again:${over.requestId}`)),
     };
     const intentDigest = await digestIntent(intent);
     active.assert();
@@ -768,7 +793,7 @@ export class MediaAttemptController {
       else if (record.status?.state === "failed" && record.status.canRetry)
         await this.execute("retry", active);
       return this.require().status;
-    });
+    }, this.shown());
   }
   /** Abort the bytes and keep them stopped. The host may already hold the whole
    * video, so its status is read before this settles. */
@@ -780,7 +805,7 @@ export class MediaAttemptController {
       if (!this.record || mediaNeedsStartOver(this.record)) return;
       await this.update((current) => ({ ...current!, stopped: true }), active);
       await this.reconcile(active);
-    });
+    }, this.shown());
   }
   refresh() {
     return this.exclusive(async (active) => {
@@ -789,7 +814,7 @@ export class MediaAttemptController {
       if (this.require().authenticationHold) return this.require().status;
       await this.reconcile(active);
       return this.require().status;
-    });
+    }, this.shown());
   }
   /** Accepts only the video this page shows, or any before one was read. */
   private shown() {
@@ -869,6 +894,7 @@ export class MediaAttemptController {
       record.commandDispatched === false;
     if (!terminal(record.status) && !rejectedBeforeCommit)
       await this.withdraw();
-    if (this.record) await this.discard();
+    // One the host has stays, and so does its copy until the next New video.
+    if (this.record && !mediaHeldByHost(this.record)) await this.discard();
   }
 }

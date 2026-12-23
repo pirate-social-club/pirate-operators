@@ -82,6 +82,7 @@ export interface VideoFlowProps {
 
 /** The pinned statechart is the sole video flow owner. This projection binds
  * its ComposerOperations seam to actual media HTTP and browser device ports. */
+const HELD = "Your video has uploaded.";
 export function useCommunityVideoFlow(props: VideoFlowProps) {
   const owner = {
     accountId: props.accountId,
@@ -341,6 +342,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     },
     async startOver() {
       await controller.startOver();
+      if (controller.current) throw new ShownError(HELD);
     },
     async refresh() {
       await controller.refresh();
@@ -568,13 +570,15 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
                   record()?.status?.state ?? "",
                 )
               ? "This isn’t here. Start over."
+              : record()?.rejection?.endsWith("song_revision_changed") && mediaNeedsStartOver(record())
+                ? "The song changed. Start over."
               : failed() || record()?.rejection
                 ? (mediaReason(record()?.rejection ?? record()?.status?.error) ??
                   (mediaNeedsStartOver(record())
                     ? "That video didn’t work. Choose another."
                     : "That didn’t work. Try again."))
                 : completedUpload()
-                  ? "Your video has uploaded."
+                  ? HELD
                   : busy()
                     ? "Uploading video…"
                     : "That didn’t work. Try again.",

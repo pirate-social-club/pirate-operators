@@ -58,6 +58,31 @@ test("a request for a video names its account, and another one signed in is told
   assert.equal(((await own?.json()) as { state: string }).state, "uploading");
 });
 
+// Start over in one tab, after the same video was finished in another.
+test("starting over withdraws an unfinished upload, never a video the host has", async (t) => {
+  const f = await fixture(t);
+  f.allowPublic();
+  const abandon = async (id: string) => {
+    const response = await f.http(`/api/media/${id}?unless=held`, actor, remove);
+    return [response?.status, ((await response?.json()) as { state?: string; error?: string })];
+  };
+  const unsent = await f.reserve({ requestId: "request_0003" });
+  const [status, answer] = await abandon(unsent.id);
+  assert.deepEqual([status, (answer as { state: string }).state], [200, "withdrawn"]);
+  const queued = await f.reserve({ requestId: "request_0004" });
+  await f.service.upload(queued.id, actor, f.source);
+  const posted = await f.ready(publicVideo);
+  const posting = await f.ready({ ...publicVideo, requestId: "request_0005" });
+  await f.repository.save(posting, { state: "publishing" });
+  for (const id of [queued.id, posted.id, posting.id]) {
+    const before = await f.repository.get(id);
+    assert.deepEqual(await abandon(id), [409, { error: "media_already_held" }]);
+    assert.deepEqual(await f.repository.get(id), before);
+  }
+  // Taking a posted video down on purpose still works, as in Settings.
+  assert.equal((await f.http("/api/media/" + posted.id, actor, remove))?.status, 200);
+});
+
 test("an expired video says when its recording never arrived", async (t) => {
   const f = await fixture(t);
   const read = async (id: string) => (await (await f.http("/api/media/" + id))?.json()) as MediaStatus;

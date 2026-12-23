@@ -42,6 +42,11 @@ test("an author's videos are paged, theirs alone and only while public", { timeo
   const second = await read(`?author=${author}&limit=3&cursor=${encodeURIComponent(first.cursor!)}`);
   assert.deepEqual([second.items?.map((item) => item.id), second.cursor], [ids.slice(3), null]);
 
+  // What the chain has proved a moment ago is not asked for again.
+  const asked = f.chain.rpcMethods.length;
+  assert.deepEqual(await listed(`?author=${author}&limit=3`), ids.slice(0, 3));
+  assert.equal(f.chain.rpcMethods.length, asked);
+
   // Neither another author's, nor one without a public author, nor one taken down.
   const change = (id: string, sql: string, ...values: string[]) =>
     db.prepare(`UPDATE community_media SET ${sql} WHERE id=?`).bind(...values, id).run();

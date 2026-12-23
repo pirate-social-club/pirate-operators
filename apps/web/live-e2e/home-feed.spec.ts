@@ -1403,11 +1403,12 @@ for (const [screen, viewport] of Object.entries(screens)) {
             }
           : profile(id!) });
       });
-      let down = true;
+      let down = true, slow: Promise<void> | undefined;
       const asked: string[] = [];
-      await page.route(/\/api\/media\/feed\?author=/, (route) => {
+      await page.route(/\/api\/media\/feed\?author=/, async (route) => {
         const query = new URL(route.request().url()).searchParams, id = query.get("author"), cursor = query.get("cursor");
         asked.push(`${id === authorId ? "singer" : "quiet"}:${cursor ?? "first"}`);
+        await slow;
         if (down) return route.fulfill({ status: 503, json: { error: "down" } });
         const video = (index: number, at: number) => ({ ...VIDEOS[index]!, readyAt: at, authorId });
         // Every video of the middle page was held back: it is empty, not the end.
@@ -1424,11 +1425,11 @@ for (const [screen, viewport] of Object.entries(screens)) {
 
       await page.goto(`${site.origin}/#profile-${authorId}`);
       const posts = page.locator("[data-profile-activity]").getByRole("article");
-      // Half an answer is not the person's list.
-      await expect(page.getByRole("heading", { name: "Couldn’t load posts" })).toBeVisible();
-      await expect(posts).toHaveCount(0);
+      // Videos that cannot be read leave the songs, and can be asked for again.
+      await expect(posts.locator("time")).toHaveText(["2h", "5h"]);
+      await expect(page.getByRole("heading", { name: "Couldn’t load posts" })).toHaveCount(0);
       down = false;
-      await page.getByRole("button", { name: "Try again", exact: true }).click();
+      await page.getByRole("button", { name: "Load more", exact: true }).click();
       await expect(posts.locator("time")).toHaveText(["1h", "2h", "3h", "5h"]);
       expect(
         await posts.evaluateAll((all) => all.map((post) => post.getAttribute("data-community-post"))),
@@ -1438,7 +1439,21 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
       expect(asked.slice(-3)).toEqual(["singer:first", "singer:two", "singer:three"]);
 
+      // Slow ones do not hold the songs back, and join them when they come.
+      let answer!: () => void;
+      slow = new Promise<void>((done) => { answer = done; });
+      await page.reload();
+      await expect(posts.locator("time")).toHaveText(["2h", "5h"]);
+      answer();
+      await expect(posts.locator("time")).toHaveText(["1h", "2h", "3h", "5h"]);
+
+      // Someone without songs: nothing is said before the videos have answered.
+      down = true;
       await page.goto(`${site.origin}/#profile-${quiet}`);
+      await expect(page.getByRole("heading", { name: "Couldn’t load posts" })).toBeVisible();
+      await expect(page.getByText("No posts yet", { exact: true })).toHaveCount(0);
+      down = false;
+      await page.getByRole("button", { name: "Try again", exact: true }).click();
       await expect(page.getByText("No posts yet", { exact: true })).toBeVisible();
     });
 
