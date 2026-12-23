@@ -175,6 +175,45 @@ test("an audio pin refused for good after the manifest is pinned holds the song"
   } finally { await h.dispose(); }
 });
 
+test("an older pin service that refuses the early manifest costs nothing but the time it would have saved", async () => {
+  // Its answer to a manifest whose files are not confirmed yet, on its own and
+  // with the audio's answer lost as well.
+  for (const audioAnswerLost of [false, true]) {
+    const h = await harness();
+    try {
+      await h.until("pin_audio");
+      const { client } = h.f.ports.release, transport = client.transport;
+      let refused = 0, lost = 0;
+      client.transport = async (request: Request) => {
+        const body = await request.clone().text(), early = await h.phase() === "pin_audio";
+        if (early && body.includes('"role":"post_manifest"')) {
+          refused++;
+          return Response.json({ error: "release_dependency_not_ready" }, { status: 409 });
+        }
+        const answer = await transport(request);
+        if (early && audioAnswerLost && lost === 0 && body.includes('"role":"audio"')) {
+          lost++;
+          throw new Error("fixture lost the audio answer");
+        }
+        return answer;
+      };
+      assert.equal(await h.step(), audioAnswerLost ? "uncertain" : "pin_lyrics");
+      assert.deepEqual([refused, lost], [1, audioAnswerLost ? 1 : 0]);
+      const early = (await h.operation("pin_manifest"))!;
+      assert.equal(early.status, "uncertain", "the refusal is not taken as final");
+      assert.deepEqual([...h.adds].sort(), ["audio", "json"]);
+      // Reaching the end proves that the song is never held: that would be final.
+      await h.until("published");
+      assert.equal(refused, 1, "the manifest is sent again only in its own step");
+      assert.deepEqual([...h.adds].sort(), ["audio", "json", "json"], "exactly three adds");
+      const settled = (await h.operation("pin_manifest"))!;
+      assert.deepEqual([settled.operation_id, settled.request_hash, settled.status], [early.operation_id, early.request_hash, "confirmed"]);
+      const budget = await h.f.managed.db.prepare("SELECT reserved,spent FROM spending_budgets WHERE asset='pin_adds'").first<{ reserved: string; spent: string }>();
+      assert.equal(BigInt(budget!.reserved) + BigInt(budget!.spent), 3n, "no fourth add is ever charged");
+    } finally { await h.dispose(); }
+  }
+});
+
 test("a restart between the pinned manifest and the audio finishes with that same manifest", async () => {
   for (const delivered of [false, true]) {
     const h = await harness();
