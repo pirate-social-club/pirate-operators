@@ -128,6 +128,10 @@ test("public pages stay open while the chain is only slow, and nothing else does
     assert.ok((await statuses()).every((status) => status === 503));
     restart();
     assert.ok((await statuses()).every((status) => status === 503), "nor does a new process open it");
+    f.chain.lagCalls(true);
+    restart();
+    assert.ok((await statuses()).every((status) => status >= 500), "nor a node that does not have it yet");
+    f.chain.lagCalls(false);
     refused(await strict());
     f.chain.releaseSafe();
     await f.chain.rpc("anvil_mine", ["0x80", "0x0"]);

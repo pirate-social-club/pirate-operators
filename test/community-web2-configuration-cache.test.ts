@@ -52,11 +52,28 @@ test("authenticated Web2 configuration caches its original event provenance and 
         .first("n"),
       1,
     );
+    // An old safe block that the caller allows is answered, and writes nothing.
+    const slow = {
+      ...input,
+      policy: { ...f.policy, now: () => f.policy.now() + 1_000n },
+      slowAllowed: async () => true,
+    };
+    const old = await readAndCacheWeb2Configuration(slow);
+    assert.equal(old.eligibility.status, "unavailable");
+    assert.deepEqual(old.config, first.config);
+    assert.deepEqual(
+      await app.native.prepare("SELECT * FROM public_configurations").first(),
+      row,
+    );
     // A stale read must not become current, and a same-revision conflict must
     // remain visible rather than silently replacing original evidence.
     await app.native
       .prepare("UPDATE public_configurations SET revision=2")
       .run();
+    await assert.rejects(
+      readAndCacheWeb2Configuration(slow),
+      /web2_configuration_cache_changed/,
+    );
     await assert.rejects(
       readAndCacheWeb2Configuration(input),
       /web2_configuration_cache_changed/,

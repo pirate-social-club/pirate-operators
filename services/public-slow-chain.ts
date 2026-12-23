@@ -32,12 +32,14 @@ export async function requireOnlySlow(
     503,
   );
   // One block back, as for every read of posts: not every node has the newest.
+  // By its hash: a node without that block fails, and answers for no older one.
   const community = await client.readContract({
     address: profile.directory,
     abi: directoryV3Abi,
     functionName: "getCommunity",
     args: [profile.communityId],
-    blockNumber: latest.number - 1n,
+    blockHash: latest.parentHash,
+    requireCanonical: true,
   });
   insist(
     community.configurationRevision === BigInt(config.configurationRevision) &&
