@@ -1,5 +1,5 @@
 // Paper Screens/Shell/Notifications, the rows and states, display only. The app
-// does not use it yet: no server supplies results, and no to-do can be acted on.
+// passes results; no to-do can be acted on yet.
 import type { JSX } from "@solidjs/web";
 import { For, Match, Show, Switch } from "solid-js";
 import { IconBell, IconCaretRight, IconCheck, IconShield, cn } from "../design-system.ts";
@@ -21,6 +21,10 @@ export interface NotificationResult {
   readonly text: string;
   readonly age: string;
   readonly unread?: boolean;
+  /** What the row opens. */
+  readonly href?: string;
+  /** Opens it in place of following the link. */
+  readonly onOpen?: () => void;
 }
 
 export type NotificationsView =
@@ -101,6 +105,13 @@ function ResultIcon(props: { tone: NotificationResult["tone"] }) {
   );
 }
 
+/** A new tab or window is still the browser's to open. */
+function openInPlace(event: MouseEvent, open?: () => void) {
+  if (!open || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  open();
+}
+
 export function NotificationsContent(props: { view: NotificationsView }) {
   let region: HTMLDivElement | undefined;
   const ready = () => props.view.status === "ready" ? props.view : undefined;
@@ -153,18 +164,21 @@ export function NotificationsContent(props: { view: NotificationsView }) {
                 <ul aria-label="Activity" class="list-none p-0">
                   <For each={view().results}>
                     {(result) => (
-                      <li class={row}>
-                        <ResultIcon tone={result.tone} />
-                        <span class={cn("min-w-0 flex-1", result.unread ? "font-semibold" : "font-medium")}>
-                          {result.text}
-                        </span>
-                        <span class="flex w-9 shrink-0 flex-col items-end gap-1.5">
-                          <span class="text-sm leading-5 text-muted-foreground">{result.age}</span>
-                          <Show when={result.unread}>
-                            <span aria-hidden="true" class="size-2.5 rounded-full bg-primary" />
-                            <span class="sr-only">New</span>
-                          </Show>
-                        </span>
+                      <li>
+                        <a href={result.href} onClick={(event) => openInPlace(event, result.onOpen)}
+                          class={cn(row, "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}>
+                          <ResultIcon tone={result.tone} />
+                          <span class={cn("min-w-0 flex-1", result.unread ? "font-semibold" : "font-medium")}>
+                            {result.text}
+                          </span>
+                          <span class="flex w-9 shrink-0 flex-col items-end gap-1.5">
+                            <span class="text-sm leading-5 text-muted-foreground">{result.age}</span>
+                            <Show when={result.unread}>
+                              <span aria-hidden="true" class="size-2.5 rounded-full bg-primary" />
+                              <span class="sr-only">New</span>
+                            </Show>
+                          </span>
+                        </a>
                       </li>
                     )}
                   </For>

@@ -73,16 +73,16 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
     };
   };
   // Title, the full song and both parts. A saved song already has its files.
-  const complete = () => {
+  const missing = () => {
     const song = controller.song.state,
       saved = flow();
-    return (
-      saved?.prepared === true ||
-      ((Boolean(song.primaryAudioUpload) || saved?.audioPrepared === true) &&
-        (Boolean(song.instrumentalAudioUpload) || saved?.stems?.instrumental === true) &&
-        (Boolean(song.vocalAudioUpload) || saved?.stems?.vocals === true) &&
-        Boolean(song.title?.trim()))
-    );
+    if (saved?.prepared === true) return [];
+    return [
+      !song.title?.trim() && "a title",
+      !song.primaryAudioUpload && saved?.audioPrepared !== true && "the full song",
+      !song.instrumentalAudioUpload && saved?.stems?.instrumental !== true && "the instrumental",
+      !song.vocalAudioUpload && saved?.stems?.vocals !== true && "the vocals",
+    ].filter((part) => part !== false);
   };
 
   // Post waits while a chosen cover or recording is still being read, or what
@@ -183,7 +183,8 @@ export function CommunitySongComposer(props: CommunitySongComposerProps) {
         error={props.submit?.error ?? undefined}
         label={props.submit?.label ?? "Post"}
         loading={props.submit?.loading === true}
-        disabled={!complete() || coverPreparing() || songReading() || !props.release.authorized() || props.submit?.disabled === true}
+        missing={missing()}
+        disabled={missing().length > 0 || coverPreparing() || songReading() || !props.release.authorized() || props.submit?.disabled === true}
         onPost={() => props.submit?.onSubmit?.()}
       />
     </Show>
@@ -234,6 +235,8 @@ function SongActions(props: {
   error?: string;
   label: string;
   loading: boolean;
+  /** What the form still needs before it can be posted. */
+  missing: string[];
   disabled: boolean;
   onPost: () => void;
 }) {
@@ -243,6 +246,8 @@ function SongActions(props: {
   const note = () => {
     if (props.loading || props.error) return undefined;
     const saved = props.saved;
+    if (props.missing.length && !props.issue && (!saved || saved.kind === "unposted"))
+      return `To post, add ${new Intl.ListFormat("en-GB").format(props.missing)}.`;
     if (saved?.kind === "unposted") return "Not posted yet.";
     if (saved?.kind === "unconfirmed") return "Couldn’t confirm your song. Your song is saved.";
     if (saved?.kind === "saved")

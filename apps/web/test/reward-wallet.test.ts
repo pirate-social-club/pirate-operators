@@ -101,6 +101,7 @@ test("manual payout dispatch is durable before an explicit MOSS call; only the r
     "persist dispatch",
     "status",
     "call",
+    "status",
   ]);
   assert.deepEqual(hash, { outcome: "approved", hash: `0x${"aa".repeat(32)}` });
   const word = (value: bigint | string) =>
@@ -395,6 +396,98 @@ test("a payment prepared for the old account call is refused before the wallet o
       signRewardPayment(old, action, "attempt_001", untouched, untouched),
       /prepared before the wallet changed/,
     );
+});
+
+test("an account that changed while the wallet was open is never reported as an approved payment, and its hash is kept", async () => {
+  const hash = `0x${"aa".repeat(32)}`;
+  for (const change of [{ address: recipient }, { network: "mainnet" }, null]) {
+    let called = false;
+    const connected = { status: "connected", network: "testnet", address: sender } as const;
+    const moss: RewardMoss = {
+      initialise: async () => {},
+      connect: async () => connected,
+      status: async () => {
+        if (!called) return connected;
+        if (!change) throw Error("Wallet unavailable");
+        return { ...connected, ...change };
+      },
+      open: async () => {},
+      callContract: async () => {
+        called = true;
+        return { status: "approved", receipt: { chainId: 6343, transactionHash: hash } };
+      },
+    };
+    assert.deepEqual(
+      await signRewardPayment(
+        payment, "pay", "attempt_001", async () => dispatched(), async () => moss,
+      ),
+      { outcome: "unknown", hash },
+    );
+  }
+});
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+test("a payment holds the wallet alone: other wallet uses are refused until it ends, and it is refused while they are open", async () => {
+  const gate = deferred(),
+    calling = deferred(),
+    opening = deferred();
+  const connected = { status: "connected", network: "testnet", address: sender } as const;
+  let connects = 0,
+    dispatches = 0;
+  const moss: RewardMoss = {
+    initialise: async () => {},
+    connect: async () => {
+      connects++;
+      return connected;
+    },
+    status: async () => connected,
+    open: async () => {},
+    callContract: async () => {
+      calling.resolve();
+      await gate.promise;
+      return { status: "cancelled" };
+    },
+  };
+  const view = {
+    schema: "pirate.learner-wallet/1", address: sender, chainId: 6343, token,
+    decimals: 6, balanceAtomic: "0", operator: true, practiceOnly: true, drawings: [],
+  } as RewardWalletView;
+  const pay = () =>
+    signRewardPayment(
+      payment, "pay", "attempt_001",
+      async () => {
+        dispatches++;
+        return dispatched();
+      },
+      async () => moss,
+    );
+  const open = () => openRewardWallet(view, async () => moss);
+  const paying = pay();
+  await calling.promise;
+  await assert.rejects(open(), /wallet is already open/);
+  await assert.rejects(pay(), /wallet is already open/);
+  assert.deepEqual([connects, dispatches], [1, 1]);
+  gate.resolve();
+  assert.equal((await paying).outcome, "cancelled");
+
+  const shut = deferred();
+  const other = { ...moss, open: async () => {
+    opening.resolve();
+    await shut.promise;
+  } };
+  const visiting = openRewardWallet(view, async () => other);
+  await opening.promise;
+  await assert.rejects(pay(), /wallet is already open/);
+  assert.equal(dispatches, 1);
+  shut.resolve();
+  await visiting;
+  assert.equal((await pay()).outcome, "cancelled");
 });
 
 for (const action of ["pay", "cancel"] as const) {

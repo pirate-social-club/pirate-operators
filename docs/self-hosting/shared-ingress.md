@@ -163,7 +163,7 @@ overwrite a live file, edit a retained record or discard the original to rotate.
 ## Local evidence
 
 Use Node 24, OpenSSL, an owned private `TMPDIR`, the pinned Caddy 2.11.9
-binary and its executable digest from `.github/workflows/local.yml`. Run the
+binary and its executable digest from `harness/ci/install-caddy.sh`. Run the
 provisioning test as a non-root user with a writable test parent under `/run`.
 
 ```sh

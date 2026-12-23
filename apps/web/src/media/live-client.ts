@@ -79,7 +79,9 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ revision: active.revision }),
-        signal: AbortSignal.timeout(6_000),
+        // The service first finishes uploads left by the previous page, for up to
+        // 26 seconds. Giving up sooner could leave this capture holding the live.
+        signal: AbortSignal.timeout(30_000),
       });
       const response = await send().catch(error => {
         if (error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")) return send();

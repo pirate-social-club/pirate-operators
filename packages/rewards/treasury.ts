@@ -18,8 +18,10 @@ export class RewardTreasury {
           `SELECT o.transaction_hash,o.log_index,o.receipt_json FROM reward_outgoing o
   LEFT JOIN reward_payments p ON p.program_id=o.program_id AND p.transaction_hash=o.transaction_hash AND p.transfer_log_index=o.log_index AND p.state='confirmed'
   LEFT JOIN reward_costs c ON c.program_id=o.program_id AND c.transaction_hash=o.transaction_hash AND c.log_index=o.log_index
-  WHERE o.program_id=? AND p.payment_id IS NULL AND c.cost_id IS NULL ORDER BY o.transaction_hash,o.log_index LIMIT 101`,
+  WHERE o.program_id=? AND p.payment_id IS NULL AND c.cost_id IS NULL
+  AND json_extract(o.receipt_json,'$.amountAtomic')<>'0' AND json_extract(o.receipt_json,'$.recipient')<>? ORDER BY o.transaction_hash,o.log_index LIMIT 101`,
           this.store.program,
+          this.store.profile.payoutWallet,
         )
         .all<{
           transaction_hash: string;
@@ -169,6 +171,7 @@ export class RewardTreasury {
       sender: event.sender,
       recipient: event.recipient,
       amountAtomic: event.amountAtomic,
+      logIndex: index,
     });
     insist(
       verified &&

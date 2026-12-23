@@ -2,6 +2,7 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -10,18 +11,29 @@ permissions:
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# A draft runs only the draft job. Its six suites are skipped, and release-ready
+# accepts nothing but success, so it stays red until a full run has passed.
 jobs:
+  draft:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft
+    uses: ./.github/workflows/draft.yml
   local:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     uses: ./.github/workflows/local.yml
   web:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     uses: ./.github/workflows/web.yml
   study:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     uses: ./.github/workflows/study.yml
   karaoke:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     uses: ./.github/workflows/karaoke.yml
   wizard:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     uses: ./.github/workflows/community-wizard.yml
   creator:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     uses: ./.github/workflows/creator-spike.yml
   image-runtime-ca:
     name: image-runtime-ca
@@ -72,6 +84,7 @@ jobs:
           IMAGE_RESULT: ${{ needs.image-runtime-ca.result }}
         run: |
           set -euo pipefail
+          echo "Full suites run once the pull request is ready for review; skipped does not count as passed."
           for result in "$LOCAL_RESULT" "$WEB_RESULT" "$STUDY_RESULT" "$KARAOKE_RESULT" "$WIZARD_RESULT" "$CREATOR_RESULT" "$IMAGE_RESULT"; do
             test "$result" = success
           done

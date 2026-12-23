@@ -41,6 +41,7 @@ import {
 } from "../deploy/linux/web2-runtime-binding.ts";
 import {
   prepareWeb2UpgradeCandidate,
+  type Web2ApprovedBuilds,
   type Web2ApprovedReleaseRecord,
   type Web2UpgradePrepareConfiguration,
   type Web2UpgradePrepareOutcome,
@@ -50,6 +51,8 @@ import {
   createImmutableReleaseTree, hasAmbientCheckoutOrModules, restoreWritable,
   GEN1_SOURCE_HEAD, GEN2_SOURCE_HEAD, loadMigrationAndSchemaPlan,
 } from "./fixtures/web2-upgrade-installation.ts";
+
+import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
 
 const execute = promisify(execFile);
 const CONTROLLER_ACCOUNT = { address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as Hex };
@@ -139,8 +142,10 @@ async function fixture(t: TestContext, priorGeneration: number) {
   const candidateMigrationPlan = await loadMigrationAndSchemaPlan("22".repeat(32), { studyGraderV5: false });
   const priorReleaseRoot = join(root, "prior");
   const candidateReleaseRoot = join(root, "release");
+  // Every real release has this file, and a service unit names it.
+  const bootSelector = { "source/deploy/linux/web2-service-boot.ts": "// fixture\n" };
   const signedPriorBootstrap = await createImmutableReleaseTree(priorReleaseRoot, GEN1_SOURCE_HEAD,
-    PRIOR_TREE, PRIOR_IMAGE_ID, priorMigrationPlan, "prior", hostIssuer.trust, hostIssuer.privateKey);
+    PRIOR_TREE, PRIOR_IMAGE_ID, priorMigrationPlan, "prior", hostIssuer.trust, hostIssuer.privateKey, undefined, bootSelector);
   const priorBootstrapBody = signedPriorBootstrap.body;
   const candidateLockRoot = Buffer.from("{}");
   const candidateLockWeb = Buffer.from('{"name":"web"}');
@@ -149,7 +154,7 @@ async function fixture(t: TestContext, priorGeneration: number) {
     .map(m => ["sql/" + m.name.split("/").at(-1), m.sql]));
   const candidate = (await createImmutableReleaseTree(candidateReleaseRoot, GEN2_SOURCE_HEAD,
     CANDIDATE_TREE, CANDIDATE_IMAGE_ID, candidateMigrationPlan, "next", approvalAuthority.trust,
-    approvalAuthority.privateKey, undefined, { ...sql, "source/package-lock.json": candidateLockRoot.toString() })).body;
+    approvalAuthority.privateKey, undefined, { ...sql, ...bootSelector, "source/package-lock.json": candidateLockRoot.toString() })).body;
   await chmod(join(candidateReleaseRoot, "source/backend.ts"), 0o400);
   await chmod(join(candidateReleaseRoot, "workerd"), 0o555);
   const fileModes = Object.fromEntries(Object.keys(candidate.files).map(path => [
@@ -600,7 +605,7 @@ async function fixture(t: TestContext, priorGeneration: number) {
 
   const paths = { bootstrapFile: join(root, "signed-bootstrap-\uFFFD.json"), bindingPolicyFile: join(root, "signed-policy.json") };
   const approvalKey = canonicalPublicKeyIdentity(approvalAuthority.trust);
-  const config: Web2UpgradePrepareConfiguration = {
+  const config: Web2UpgradePrepareConfiguration & Web2ApprovedBuilds = {
     schema: "pirate.linux-web2-upgrade-prepare/1", serviceConfigurationFile,
     approval: { recordFile: approvalRecordFile, trustFile: approvalTrustFile, expectedTrustPublicKeySha256: approvalKey },
     primaryBuild: await bundle("primary"), pairedBuild: await bundle("paired"),
@@ -619,7 +624,7 @@ async function fixture(t: TestContext, priorGeneration: number) {
     "--issuer-dir", dir, "--prepare", file,
     "--plan", plan, "--request", requestPin, "--approval-key", key,
   ]);
-  return { root, file, config, paths, request, requestFile, invoke, hostIssuer, candidateReleaseRoot, tools,
+  return { root, issuerDir, file, config, paths, request, requestFile, invoke, hostIssuer, candidateReleaseRoot, tools,
     currentAdmissionFile, approvalAuthority, signedApproval, approvalRecordFile };
 }
 
@@ -682,6 +687,42 @@ for (const prior of [1, 2]) {
       installed: process.env.PIRATE_TEST_SUCCESSOR_TOOLS !== undefined }));
   });
 }
+
+test("issuer signs a shipped release only under the digest that the operator gave", async t => {
+  const f = await fixture(t, 1), body = f.signedApproval.body;
+  const { approval: _approval, primaryBuild, pairedBuild: _paired, ...rest } = f.config;
+  const shipped = await shipRelease(join(f.root, "shipment"), { ...primaryBuild, sourceHead: body.sourceHead, sourceTree: body.sourceTree,
+    imageId: body.imageId, root: body.installedReleaseRoot, fileModesDigest: body.fileModesDigest, lockfiles: body.lockfiles });
+  const file = join(f.root, "shipped.json"), outputDirectory = join(f.root, "shipped-review");
+  await writePrivateFile(file, JSON.stringify({ ...rest, release: { ...shipped, restartDeadlineAt: body.restartDeadlineAt }, outputs: { outputDirectory } }));
+  const prepared = await f.tools.prepare(file), pin = sha256(await readFile(prepared.outputPaths.signingRequestFile));
+  const issue = (...release: string[]) => f.tools.issue(["--issuer-dir", f.issuerDir, "--prepare", file,
+    "--plan", prepared.planDigest, "--request", pin, ...release]);
+  for (const release of [["--shipment", "0".repeat(64)], ["--approval-key", canonicalPublicKeyIdentity(f.approvalAuthority.trust)]]) {
+    await assert.rejects(issue(...release), { code: 1, stdout: "", stderr: /web2_successor_issuer_refused/ });
+    await assert.rejects(lstat(f.paths.bootstrapFile), { code: "ENOENT" });
+  }
+  assert.equal(JSON.parse((await issue("--shipment", shipped.shipmentSha256)).stdout).generation, 2);
+  assert.deepEqual(verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(f.paths.bootstrapFile), f.hostIssuer.trust),
+    JSON.parse(await readFile(join(shipped.directory, "bootstrap-body.json"), "utf8")));
+
+  // What `community-upgrade` asks about the same site, before and after that.
+  const service = f.config.serviceConfigurationFile;
+  const ask = async (action: string, input: object) => {
+    const going = promisify(execFile)(process.execPath, [join(import.meta.dirname, "../deploy/linux/web2-upgrade-host-facts.ts"), action]);
+    going.child.stdin!.end(JSON.stringify(input));
+    return JSON.parse((await going).stdout);
+  };
+  const facts = await ask("facts", { current: service });
+  assert.deepEqual([facts.service, facts.generation, facts.nextGeneration, facts.telegram], [service, 1, 2, null]);
+  assert(facts.containers.length > 0 && facts.databaseDirectory && facts.maintenanceDirectory);
+  const { root: installedRoot } = JSON.parse(await readFile(join(shipped.directory, "bootstrap-body.json"), "utf8"));
+  const unit = { installationId: facts.installationId, unitName: "site.service", serviceUser: "service", keyAgentUnit: "agent.service" };
+  const units = await ask("web-unit", { service, bootstrap: f.paths.bootstrapFile, unit });
+  assert.notEqual(facts.priorRoot, installedRoot);
+  assert.match(units.old + units.new, /^[0-9a-f]{128}$/);
+  assert.notEqual(units.old, units.new);
+});
 
 test("issuer refuses substituted authority, unsigned-body edits, path drift, revoked lineage and output conflicts", async t => {
   const f = await fixture(t, 1);

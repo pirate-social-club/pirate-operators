@@ -6,6 +6,7 @@
  * migration. A song without a row is on. */
 import { insist } from "../packages/community/common.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
+import { songChangeKey } from "./song-changes.ts";
 
 const prefix = (community: string) => `dance-song:${community}:`;
 const OFF = "off";
@@ -154,6 +155,9 @@ export async function songAwaitingDance(
        AND NOT EXISTS(SELECT 1 FROM community_media_recovery w
          WHERE w.community_id=?2||p.post_id
          AND w.after_id IN ('off','unsupported:'||p.revision))
+       AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+         WHERE c.key=${songChangeKey("?1", "p.post_id")}
+         AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
        AND NOT EXISTS(SELECT 1 FROM dance_host_song_keys k
          JOIN dance_host_selections s ON s.community_id=k.community_id
          AND s.song_key=k.song_key AND s.reference_id='' AND s.offer_id=''

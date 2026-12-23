@@ -22,10 +22,11 @@ export interface Web2BootstrapRelease extends Omit<FullRelease,"schema"|"graph"|
 const digest=(bytes:Uint8Array)=>createHash("sha256").update(bytes).digest("hex");
 /** The caller owns the buffer and must not share it between concurrent calls.
  * A new buffer per chunk leaves the startup processes holding that memory. */
-const digestFile=async(path:string,buffer:Uint8Array)=>{
+const digestFile=async(path:string,buffer:Uint8Array,signal?:AbortSignal)=>{
   const hash=createHash("sha256"),file=await open(path,"r");
   try{
     for(;;){
+      signal?.throwIfAborted();
       const {bytesRead}=await file.read(buffer,0,buffer.byteLength,null);
       if(bytesRead===0)return hash.digest("hex");
       hash.update(buffer.subarray(0,bytesRead));
@@ -52,7 +53,7 @@ export function installedExecutionPaths(release:FullRelease|Web2BootstrapRelease
   return {node:join(release.root,e.node),loader:join(release.root,e.loader),backend:join(release.root,e.backend),
     main:join(release.sourceRoot,web2?"deploy/linux/web2-service.ts":"deploy/linux/local-install-main.ts"),wizardDist:join(release.root,"wizard")};
 }
-async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease) {
+async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease,signal?:AbortSignal) {
   const started=performance.now(),fileCount=Object.keys(release.files).length;
   let filesVerified=0,completed=false;
   const facts={event:"installed-artifact-verification",sourceHead:release.sourceHead,artifactDigest:release.artifactDigest,fileCount};
@@ -88,12 +89,12 @@ async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease
   const entries=Object.entries(release.files);let next=0;
   const verified=await Promise.allSettled(Array.from({length:Math.min(8,entries.length)},async()=>{
    const buffer=Buffer.allocUnsafeSlow(64*1024); // one per worker, reused for every file it reads
-   for(;;){const index=next++;if(index>=entries.length)return;const [path,sha]=entries[index]!;
+   for(;;){signal?.throwIfAborted();const index=next++;if(index>=entries.length)return;const [path,sha]=entries[index]!;
     assert(!path.startsWith("/") && path.split("/").every(x=>x && x!=="." && x!==".."));
     const file=join(release.root,path),s=await lstat(file);assert(s.isFile() && !s.isSymbolicLink());
     assert.equal(await realpath(file),file,"installed_symlink_ancestor_refused");
     assert(!(s.mode&0o222),"immutable_installed_file_required");
-    assert.equal(await digestFile(file,buffer),sha,"complete_release_bytes_changed");
+    assert.equal(await digestFile(file,buffer,signal),sha,"complete_release_bytes_changed");
     filesVerified++;
    }
   }));
@@ -151,22 +152,22 @@ const artifactIdentity=(release:FullRelease|Web2BootstrapRelease,trust:TrustAnch
   sourceDigest:release.sourceDigest,
   imageId:release.imageId,
 });
-async function verifyInstalledArtifactsInScope(release:FullRelease|Web2BootstrapRelease,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope) {
-  if(scope===undefined){await verifyInstalledArtifacts(release);return;}
+async function verifyInstalledArtifactsInScope(release:FullRelease|Web2BootstrapRelease,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope,signal?:AbortSignal) {
+  if(scope===undefined){await verifyInstalledArtifacts(release,signal);return;}
   const verified=verifiedArtifactScopes.get(scope);
   assert(verified,"invalid_installed_artifact_verification_scope");
   installedExecutionPaths(release);
   const identity=artifactIdentity(release,trust);
   if(verified.has(identity))return;
-  await verifyInstalledArtifacts(release);
+  await verifyInstalledArtifacts(release,signal);
   verified.add(identity);
 }
-export async function verifyWeb2BootstrapRelease(record:SignedRecord<Web2BootstrapRelease>,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope) {
+export async function verifyWeb2BootstrapRelease(record:SignedRecord<Web2BootstrapRelease>,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope,signal?:AbortSignal) {
   const release=verifyRecord(record,trust);
   assert(release.schema==="pirate.linux-web2-bootstrap-release/1","explicit_web2_bootstrap_required");
   assert.deepEqual(Object.keys(release).sort(),["artifactDigest","execution","files","imageId","root","schema",
     "sourceDigest","sourceHashes","sourceHead","sourceRoot","sourceTree"].sort(),"bootstrap_must_not_prebind_community");
-  await verifyInstalledArtifactsInScope(release,trust,scope);return release;
+  await verifyInstalledArtifactsInScope(release,trust,scope,signal);return release;
 }
 export async function verifyInstalledRelease(record:SignedRecord<FullRelease>,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope) {
   const release=verifyRecord(record,trust);

@@ -331,7 +331,7 @@ export function deriveHostAdmissions(input: {
  * and derive signing admissions for the selected generation. */
 export async function resolveWeb2HostAgentConfig(
   configFileInput: string,
-  options: { now?: () => number; verificationScope?: InstalledArtifactVerificationScope } = {},
+  options: { now?: () => number; verificationScope?: InstalledArtifactVerificationScope; signal?: AbortSignal } = {},
 ) {
   const now = options.now ?? Date.now;
   const configFile = absPath(configFileInput);
@@ -399,7 +399,7 @@ export async function resolveWeb2HostAgentConfig(
   // 3. Verify signed bootstrap release & signed binding policy (exact 4-key envelopes, pinned generation, active ms window)
   const bootstrapRaw = await readPrivateJSON<unknown>(bootstrapFile, 16 * 1024 ** 2);
   exactKeys(bootstrapRaw, ["schema", "keyId", "body", "signature"], "web2_agent_signed_record_invalid");
-  const bootstrap = await verifyWeb2BootstrapRelease(bootstrapRaw as SignedRecord<Web2BootstrapRelease>, cfg.trust, options.verificationScope);
+  const bootstrap = await verifyWeb2BootstrapRelease(bootstrapRaw as SignedRecord<Web2BootstrapRelease>, cfg.trust, options.verificationScope, options.signal);
   const policyRaw = await readPrivateJSON<unknown>(bindingPolicyFile, 16 * 1024 ** 2);
   exactKeys(policyRaw, ["schema", "keyId", "body", "signature"], "web2_agent_signed_record_invalid");
   const policy = verifyRecord(policyRaw as SignedRecord<Web2RuntimeBindingPolicy>, cfg.trust);
@@ -611,7 +611,8 @@ export async function resolveWeb2HostAgentConfig(
  * readiness once listening, and handles partial failure cleanly. */
 export async function startWeb2HostAgent(
   configFile: string,
-  options: { notifyReady?: () => Promise<void> } = {},
+  /** The signal ends the start only while it still reads and checks files. */
+  options: { notifyReady?: () => Promise<void>; signal?: AbortSignal } = {},
 ): Promise<{
   installationId: string;
   socket: string;
@@ -619,7 +620,11 @@ export async function startWeb2HostAgent(
   admissionsCount: number;
   close(): Promise<void>;
 }> {
-  const resolved = await resolveWeb2HostAgentConfig(configFile);
+  const resolved = await resolveWeb2HostAgentConfig(configFile, { signal: options.signal }).catch((error) => {
+    options.signal?.throwIfAborted();
+    throw error;
+  });
+  options.signal?.throwIfAborted();
   const control = await acquireWeb2ServiceControl(resolved.controlDirectory, resolved.cfg.installationId, {
     ownerKind: "web2-host-agent",
     // An upgrade needs this agent to sign while its maintenance guard is held.

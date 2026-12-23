@@ -95,7 +95,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Proposed Paper Screens/Shell/Notifications inside the production shell and page. The rows come from this story: no server supplies them yet, and the live page still says Nothing yet. The to-do rows open the planned sheets. Turn on notifications shows the sheet for a refused permission.",
+          "Proposed Paper Screens/Shell/Notifications inside the production shell and page. The app shows a prize to claim and a reviewed dance; the other rows and every to-do are still planned. The to-do rows open the planned sheets. Turn on notifications shows the sheet for a refused permission.",
       },
     },
   },

@@ -205,20 +205,18 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
     const { f, heading } = w;
     try {
       // First verify the widest countdown format (59m 59s) does not overlap the header on desktop or mobile.
-      await page.route(
-        "**/api/web2/state",
-        async (route) => {
-          const response = await route.fetch();
-          await route.fulfill({
-            response,
-            headers: {
-              ...response.headers(),
-              "x-pirate-session-remaining-seconds": "3599",
-            },
-          });
-        },
-        { times: 1 },
-      );
+      // Every state handler here stays for the whole test. Removing the last route
+      // while the page still loads can stall a request and hold back "load".
+      await page.route("**/api/web2/state", async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({
+          response,
+          headers: {
+            ...response.headers(),
+            "x-pirate-session-remaining-seconds": "3599",
+          },
+        });
+      });
       await w.open();
       await expect(heading("Your community is live")).toBeVisible();
       const badge = page.locator("[data-session-remaining]");
@@ -262,16 +260,12 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       expect(w.stateGets()).toBe(stateGetsBeforeExpiry);
 
       // Verify 403 operator_authorization_required also shows the updated session-ended page.
-      await page.unroute("**/api/web2/state");
-      await page.route(
-        "**/api/web2/state",
-        (route) =>
-          route.fulfill({
-            status: 403,
-            contentType: "application/json",
-            body: JSON.stringify({ error: "operator_authorization_required" }),
-          }),
-        { times: 1 },
+      await page.route("**/api/web2/state", (route) =>
+        route.fulfill({
+          status: 403,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "operator_authorization_required" }),
+        }),
       );
       await w.open();
       await expect(heading("Setup session ended")).toBeVisible();

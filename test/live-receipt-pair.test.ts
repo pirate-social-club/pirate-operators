@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { batchCreatedTopic, request, validate, type Order } from "../services/community-live-receipt.ts";
+import { batchCall, batchCreatedTopic, request, validate, type Order } from "../services/community-live-receipt.ts";
 import type { ReadRpc } from "../services/live-chain-read.ts";
 import { readLiveReceiptPair } from "../services/live-receipt-pair.ts";
 
@@ -27,7 +27,6 @@ const pin = hex("a");
 const quantity = (n: number) => "0x" + n.toString(16);
 
 function view({
-  head = 30,
   finalized = 21,
   finalHash = hex(finalized.toString(16).slice(-1)),
   hash = pin,
@@ -64,8 +63,10 @@ function view({
     switch (method) {
       case "eth_chainId":
         return chain;
-      case "eth_blockNumber":
-        return quantity(head);
+      case "eth_call":
+        assert.deepEqual(params, [batchCall(order), "latest"]);
+        return "0x" + (hits ? [order.owner.slice(2), "15", "10", "1", normalized, "14"] : Array(6).fill("0"))
+          .map((s: string) => s.padStart(64, "0")).join("");
       case "eth_getLogs":
         return Array(hits).fill(event);
       case "eth_getTransactionByHash":
@@ -94,8 +95,8 @@ function view({
 
 test("different heads use the lower watermark regardless of reader order", async () => {
   for (const finalized of [19, 20, 21]) {
-    const slow = view({ head: 22, finalized }).rpc;
-    const fast = view({ head: 34, finalized: 25 }).rpc;
+    const slow = view({ finalized }).rpc;
+    const fast = view({ finalized: 25 }).rpc;
     for (const pair of [
       [slow, fast],
       [fast, slow],
@@ -111,7 +112,7 @@ test("different heads use the lower watermark regardless of reader order", async
 
 test("only two empty discoveries return null", async () => {
   const empty = view({ hits: 0 }).rpc;
-  assert.equal(await readLiveReceiptPair([empty, view({ head: 15 }).rpc], order, null), null);
+  assert.equal(await readLiveReceiptPair([empty, view({ hits: 0 }).rpc], order, null), null);
   for (const pair of [
     [empty, view().rpc],
     [view().rpc, empty],
@@ -154,6 +155,6 @@ test("pins require both finalized receipts and never rediscover", async () => {
   for (const other of failures) await assert.rejects(readLiveReceiptPair([a.rpc, other.rpc], order, pin));
   for (const reader of [a, b, ...failures]) {
     assert.ok(!reader.methods.includes("eth_getLogs"));
-    assert.ok(!reader.methods.includes("eth_blockNumber"));
+    assert.ok(!reader.methods.includes("eth_call"));
   }
 });

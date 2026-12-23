@@ -240,7 +240,7 @@ An installation with paid Live can move to a later release only while it keeps t
 - Leave `candidate.live` out of the preparation file. The successor inherits the settings and commits them in `target.livePolicyDigest`.
 - The upgrade copies each database to a private directory under `TMPDIR`. Leave up to 512 MiB free there for each copy.
 - Wait out anything in progress. The upgrade refuses with `web2_live_paid_capture_active` during a broadcast, `web2_live_paid_replay_unsettled` until replays are final, `web2_live_paid_quote_open` while a quote is open, at most ten minutes, and `web2_live_paid_purchase_outstanding` until a bought order is used or released by the server.
-- Once the successor has started, recovery is forward only. `--action restore-backup` refuses with `web2_restore_paid_live_forward_only`. Before that point, `--action rollback` restarts the installed release.
+- An upgrade whose new version never passed its check can go back with `--action restore-backup`, only to the backup that this upgrade made. The site stays closed until then, so no order can be newer. After a completed upgrade, recovery is forward only and that action refuses with `web2_restore_paid_live_forward_only`. Before the successor has started, `--action rollback` restarts the installed release.
 
 ## Notes moved from the operator steps
 

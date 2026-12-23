@@ -172,6 +172,7 @@ export class RewardPayments {
       insist(previous.account_id === accountId, "reward_payment_conflict", 409);
       return this.revalidatePreparation(previous);
     }
+    await this.lifecycle().settleEarlier(accountId);
     const group = this.store.profile.mode === "quicknet-6343";
     const checked = group ? await backing(this.store, this.chain) : undefined;
     if (!checked) {
@@ -185,8 +186,10 @@ export class RewardPayments {
         this.store.profile.payoutWallet,
       ),
     );
+    // The ID is proven unused at a safe block. A newer block can be replaced, and
+    // the payment then lands at a height that this record would refuse for good.
     const minimumBlock = (
-      rewardAmount(await this.chain.position(this.store.profile)) + 1n
+      rewardAmount(await this.chain.confirmedPosition(this.store.profile)) + 1n
     ).toString();
     const guardNonce = paymentGuardNonce(
       this.store.program,
@@ -194,8 +197,9 @@ export class RewardPayments {
       id,
     );
     insist(
-      (await this.chain.guard(this.store.profile, guardNonce, minimumBlock)) ===
-        null,
+      (await this.chain.guard(
+        this.store.profile, guardNonce, minimumBlock, null,
+      )) === null,
       "reward_guard_already_used",
       409,
     );

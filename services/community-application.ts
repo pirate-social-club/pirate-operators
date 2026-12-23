@@ -50,7 +50,9 @@ import { communityCanonicalFetch } from "./community-canonical.ts";
 import { runningDeliveryConfiguration } from "./running-deliveries.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
+import { communityNotificationsApi } from "./community-notifications.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
+import { songChangeApi } from "./song-changes.ts";
 import {
   parsePirateNamesProxyEnv,
   pirateNamesCommunityProxyApi,
@@ -1818,11 +1820,26 @@ async function communityFetchBusiness(
             })
           : undefined;
       const chain = ports.rewards?.chain ?? rewardChain();
-      const groupSources = profile.mode === "quicknet-6343"
+      // A payment already sent must settle, and balances must load, while the
+      // Karaoke operator restarts. These routes read no drawing source. The
+      // operator page and dispatch go on without one, but dispatch then only
+      // cancels. Everything else still needs the operator.
+      const group = profile.mode === "quicknet-6343";
+      const withoutSources = group && (
+        (request.method === "GET" && /^\/api\/rewards\/(?:wallet|credits)$/.test(url.pathname)) ||
+        /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
+      const sourcesOptional = url.pathname === "/api/operator/rewards" ||
+        /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
+      let sourcesError: unknown;
+      const groupSources = group && !withoutSources
         ? await installedQuicknet(env, config, privatePractice, profile, ports, chain)
+          .catch((error: unknown) => {
+            if (!sourcesOptional) throw error;
+            sourcesError = error;
+            return undefined;
+          })
         : undefined;
-      const sources =
-        groupSources ??
+      const sources = group ? groupSources :
         ports.rewards?.sources ??
         web2SimulatedSources ??
         web2LiveTestnetSources ??
@@ -1924,6 +1941,7 @@ async function communityFetchBusiness(
           chain,
           verification,
           sources,
+          ...(sourcesError === undefined ? {} : { sourcesError }),
           now: ports.now,
           confirmedCutoffTimestamp: groupSources ? readChainCutoffTimestamp :
             ports.rewards?.confirmedCutoffTimestamp ??
@@ -2063,6 +2081,28 @@ async function communityFetchBusiness(
       profileResponse.headers.set("server-timing", timing.header());
       return profileResponse;
     }
+    if (url.pathname === "/api/notifications") {
+      const rewards = () => {
+        try {
+          if (web2) return requirePrivateRewards(env, privatePractice);
+          return env.REWARDS_PROFILE_JSON ? rewardProfile(env.REWARDS_PROFILE_JSON) : null;
+        } catch {
+          return null; // The wallet offers no claims here either.
+        }
+      };
+      const listed = await communityNotificationsApi(request, {
+        db: env.DB,
+        context,
+        rewards: rewards(),
+        dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
+        now: ports.now,
+      });
+      for (const [name, value] of security) listed.headers.set(name, value);
+      listed.headers.set("cache-control", "no-store");
+      listed.headers.set("vary", "Cookie");
+      listed.headers.set("server-timing", timing.header());
+      return listed;
+    }
     if (url.pathname === "/api/pirate-names" || url.pathname.startsWith("/api/pirate-names/")) {
       const proxyConfig =
         ports.pirateNamesProxy ??
@@ -2143,6 +2183,9 @@ async function communityFetchBusiness(
         ),
         liveHost,
         ...(liveHost && paidLiveSelected(env) ? { livePaid: true } : {}),
+        ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
+          ? { operator: true }
+          : {}),
         danceBootstrap: await sessionDanceBootstrap(
           session.wallet,
           sessionConfig,
@@ -2173,6 +2216,14 @@ async function communityFetchBusiness(
         env.MEDIA,
         context.origin,
       );
+    const songChanged = await songChangeApi(request, {
+      db: env.DB,
+      context,
+      freshController: async () =>
+        checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      now: ports.now,
+    });
+    if (songChanged) return reply(songChanged);
     if (url.pathname === "/api/operator/owner-curated") {
       insist(request.method === "POST" && !url.search, "not_found", 404);
       requestOrigin(request, context.origin);

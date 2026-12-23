@@ -13,6 +13,18 @@ export interface CommunityClientConfig {
   readonly signature?: never;
   readonly fixture?: true;
 }
+/** One thing a member can open. `at` is when it happened, in Unix milliseconds. */
+export type CommunityNotification = Readonly<{ id: string; at: number }> &
+  (
+    | Readonly<{ kind: "claim_ready"; amountAtomic: string; tokenDecimals: number }>
+    | Readonly<{ kind: "dance_reviewed"; verdict: "pass" | "not_passed" }>
+  );
+/** GET /api/notifications: the signed-in member's own list, newest first. */
+export interface CommunityNotifications {
+  readonly schema: "pirate.community-notifications/1";
+  readonly communityId: string;
+  readonly items: readonly CommunityNotification[];
+}
 export interface CreatorConnectionView {
   connectionId: string;
   state: string | null;
@@ -38,6 +50,9 @@ export interface CommunitySessionView {
   liveHost?: boolean;
   /** Only the designated host needs the paid setup controls. */
   livePaid?: true;
+  /** Whether this account is the community controller. Display only: every
+   * operator route reads the controller again. */
+  operator?: true;
   /** Whether this account is the community controller on a community with
    * private-v2 Dance configured. Display only: POST /api/dance/songs/:postId/switch
    * enforces controller authority and runtime policy on every write. */

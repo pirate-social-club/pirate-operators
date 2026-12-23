@@ -12,8 +12,12 @@
  * 8. A takeover runs while a maintenance guard is present.
  * 9. The installed backend does not pass the service start through, or lets an
  *    offline tool take over.
- * 10. A lost terminal ends the service or its boot wrapper without cleanup, or
+ * 10. The PID of a dead upgrade now belongs to root, whose namespaces nobody
+ *    else can read, and no later upgrade gets the lock.
+ * 11. A lost terminal ends the service or its boot wrapper without cleanup, or
  *    a write to that terminal aborts the cleanup.
+ * 12. A full disk refuses the last record of a stopped service, so it keeps the
+ *    lock and hangs without serving. Any other failure must still keep the lock.
  *
  * Holders are real processes ended by real signals. A reboot, a foreign
  * namespace and PID reuse are made by editing the lock such a process left. */
@@ -21,8 +25,10 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
+import fs from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -227,6 +233,27 @@ test("each owner takes over only its own kind", async (t) => {
   await (await f.start()).closeControl();
 });
 
+test("an upgrade takes over a dead upgrade's lock although root now has its PID", async (t) => {
+  const upgrade: AcquireWeb2ServiceControlOptions = {
+    ownerKind: "web2-upgrade-cli", reclaimDeadOwnerKind: "web2-upgrade-cli",
+  };
+  const f = await control(t);
+  const owner = await hold(t, f.directory, upgrade);
+  assert(owner.journal, owner.errors());
+  await f.refuses(STILL_ACTIVE, upgrade);
+  await owner.kill();
+  await f.edit((lock) => { lock.holder.hostPid = 1; });
+  await (await acquireWeb2ServiceControl(f.directory, INSTALLATION, upgrade)).closeControl();
+
+  // After a reboot the same PID and start time prove nothing about the owner.
+  await (await hold(t, f.directory, upgrade)).kill();
+  const reused = await processIdentity(process.ppid);
+  await f.edit((lock) => { lock.holder = { ...reused }; });
+  await f.refuses(STILL_ACTIVE, upgrade);
+  await f.edit((lock) => { lock.bootId = OTHER_BOOT; });
+  await (await acquireWeb2ServiceControl(f.directory, INSTALLATION, upgrade)).closeControl();
+});
+
 test("a host agent takes over only an agent's lock and may start under a maintenance guard", async (t) => {
   const f = await control(t);
   const agent: AcquireWeb2ServiceControlOptions = {
@@ -387,4 +414,36 @@ test("SIGTERM and SIGHUP stop the service through its boot wrapper, even when th
     await assert.rejects(lstat(f.path), { code: "ENOENT" });
     assert.equal(await processIdentity(f.service), null);
   }
+});
+
+test("a stopped service gives up its lock on a full disk, but not on another write failure", async (t) => {
+  const originalOpen = fs.promises.open;
+  t.after(() => { fs.promises.open = originalOpen; syncBuiltinESMExports(); });
+  const failWrites = (code: string) => {
+    fs.promises.open = (async (...args: Parameters<typeof originalOpen>) => {
+      const file = await originalOpen(...args);
+      if (String(args[0]).includes("/service-boot-") && Number(args[1]) & fs.constants.O_CREAT)
+        file.writeFile = async () => { throw Object.assign(new Error(code), { code }); };
+      return file;
+    }) as typeof originalOpen;
+    syncBuiltinESMExports();
+  };
+  const f = await control(t);
+  const broken = await f.start();
+  failWrites("EIO");
+  await assert.rejects(broken.closeControl(), { code: "EIO" });
+  await lstat(f.path);
+  failWrites("ENOSPC");
+  await broken.closeControl();
+  await assert.rejects(lstat(f.path), { code: "ENOENT" });
+  fs.promises.open = originalOpen;
+  syncBuiltinESMExports();
+  await (await f.start()).closeControl();
+
+  // A full disk does not excuse a lock that is no longer this owner's.
+  const lost = await f.start();
+  await f.edit((lock) => { lock.operationId = "someone-else"; });
+  failWrites("ENOSPC");
+  await assert.rejects(lost.closeControl(), /web2_service_control_changed/);
+  await lstat(f.path);
 });

@@ -38,6 +38,7 @@ import { publicIngressFrom } from "./public-ingress.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { describeUpgrade, type Web2UpgradeApprovalView } from "./web2-upgrade-approval-view.ts";
+import { releaseFolders } from "./web2-upgrade-release.ts";
 import { assertNoInProgressRenewalOrActivationRestart } from "./web2-renewal-upgrade.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
 import { assertNoInProgressWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
@@ -61,8 +62,10 @@ export interface Web2UpgradeApprovalConfiguration {
   /** The first preparation pass and the digests the upgrade command kept. */
   prepareFile: string;
   prepareSha256: string;
-  /** The release approver's key, from the operator and not from a file here. */
-  expectedTrustPublicKeySha256: string;
+  /** Exactly one of these two, from the operator and not from a file here: the
+   * release approver's key, or the digest of a shipped release. */
+  expectedTrustPublicKeySha256?: string;
+  shipmentSha256?: string;
   planDigest: string;
   requestSha256: string;
   reviewSha256: string;
@@ -99,9 +102,10 @@ const hex64 = (value: unknown): value is string => typeof value === "string" && 
 export async function readApprovalConfiguration(path: string): Promise<Web2UpgradeApprovalConfiguration> {
   const row = object(await readPrivateJSON<unknown>(path));
   const code = "web2_upgrade_approval_configuration_invalid";
-  exact(row, ["schema", "prepareFile", "prepareSha256", "expectedTrustPublicKeySha256", "planDigest", "requestSha256", "reviewSha256", "directory", "frontPort", "innerPort",
+  const pin = Object.hasOwn(row, "shipmentSha256") ? "shipmentSha256" : "expectedTrustPublicKeySha256";
+  exact(row, ["schema", "prepareFile", "prepareSha256", pin, "planDigest", "requestSha256", "reviewSha256", "directory", "frontPort", "innerPort",
     ...(Object.hasOwn(row, "ssh") ? ["ssh"] : [])]);
-  insist(row.schema === CONFIG && [row.prepareSha256, row.expectedTrustPublicKeySha256, row.planDigest, row.requestSha256, row.reviewSha256].every(hex64), code);
+  insist(row.schema === CONFIG && [row.prepareSha256, row[pin], row.planDigest, row.requestSha256, row.reviewSha256].every(hex64), code);
   for (const value of [row.prepareFile, row.directory])
     insist(typeof value === "string" && isAbsolute(value) && normalize(value) === value, code);
   for (const port of [row.frontPort, row.innerPort])
@@ -166,9 +170,7 @@ function protectedFolders(prepared: Web2UpgradePrepareConfiguration, prior: Web2
     target.maintenanceDirectory, target.resourceDirectory, target.outputDirectory, target.dockerConfig,
     ...target.containers.flatMap((row) => row.mounts.map((mount) => mount.source)),
     prepared.candidate.installedReleaseRoot, ...Object.values(prepared.candidate.extraStateRoots ?? {}), prepared.outputs.outputDirectory,
-    ...[prepared.primaryBuild, prepared.pairedBuild].flatMap((build) =>
-      [build.archiveFile, build.buildInputsFile, build.builtArtifactsFile].map((file) => dirname(file))),
-    dirname(prepared.approval.trustFile), dirname(prepared.approval.recordFile),
+    ...releaseFolders(prepared),
   ];
 }
 
@@ -188,7 +190,9 @@ async function prepareAgain(cfg: Web2UpgradeApprovalConfiguration, prepared: Web
   try {
     await createJSON(temporary, "prepare", {
       ...prepared,
-      approval: { ...prepared.approval, expectedTrustPublicKeySha256: cfg.expectedTrustPublicKeySha256 },
+      ...(prepared.approval
+        ? { approval: { ...prepared.approval, expectedTrustPublicKeySha256: cfg.expectedTrustPublicKeySha256 } }
+        : {}),
       candidate: {
         ...prepared.candidate,
         signingAdmissionPaths: prepared.candidate.signingAdmissionPaths ?? {
@@ -258,22 +262,31 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
   await requireSeparate(cfg.directory, protectedFolders(prepared, prior, backend));
 
   // The release approver: a different key from the server's, pinned by the operator.
-  const reviewerTrust = await capture<TrustAnchor>(prepared.approval.trustFile);
-  assertIndependentTrustAnchors(boot.trust, reviewerTrust);
-  const keySha256 = canonicalPublicKeyIdentity(reviewerTrust);
-  insist(keySha256 === cfg.expectedTrustPublicKeySha256, "web2_upgrade_approval_reviewer_key_mismatch", 409);
-  const approval = verifyRecord(await capture<SignedRecord<Web2ApprovedReleaseRecord>>(prepared.approval.recordFile), reviewerTrust);
-  const window = { from: approval.issuedAt, until: approval.restartDeadlineAt };
+  // A shipped release has none. The operator pinned its digest instead.
+  const reviewed = prepared.approval ? await (async ({ trustFile, recordFile }) => {
+    const reviewerTrust = await capture<TrustAnchor>(trustFile);
+    assertIndependentTrustAnchors(boot.trust, reviewerTrust);
+    const keySha256 = canonicalPublicKeyIdentity(reviewerTrust);
+    insist(keySha256 === cfg.expectedTrustPublicKeySha256, "web2_upgrade_approval_reviewer_key_mismatch", 409);
+    return { keySha256, approval: verifyRecord(await capture<SignedRecord<Web2ApprovedReleaseRecord>>(recordFile), reviewerTrust) };
+  })(prepared.approval) : null;
+  insist(reviewed || (cfg.shipmentSha256 !== undefined && prepared.release!.shipmentSha256 === cfg.shipmentSha256),
+    "web2_upgrade_approval_release_digest_mismatch", 409);
+  const window = reviewed
+    ? { from: reviewed.approval.issuedAt, until: reviewed.approval.restartDeadlineAt }
+    : { from: prepared.candidate.issuedAt, until: prepared.release!.restartDeadlineAt };
   requireOpen({ window }, now());
 
   const request = await prepareAgain(cfg, prepared, now);
   const { successorPolicyBody: next, successorBootstrapBody: release, requiredSigners } = request;
   const controller = original.draft.configuration.controller;
   insist(
-    approval.scope.installationId === prior.installationId && approval.targetDigest === request.targetDigest &&
-      approval.migrationPlanSha256 === release.files["migration-plan.json"] &&
+    (reviewed
+      ? reviewed.approval.scope.installationId === prior.installationId && reviewed.approval.targetDigest === request.targetDigest &&
+        reviewed.approval.migrationPlanSha256 === release.files["migration-plan.json"] &&
+        requiredSigners.releaseApproval?.spkiSha256 === reviewed.keySha256
+      : request.shipmentSha256 === cfg.shipmentSha256) &&
       requiredSigners.hostIssuer.spkiSha256 === canonicalPublicKeyIdentity(boot.trust) &&
-      requiredSigners.releaseApproval.spkiSha256 === keySha256 &&
       requiredSigners.controller.address.toLowerCase() === controller.toLowerCase() &&
       request.installationId === prior.installationId && next.generation === prior.generation + 1,
     "web2_upgrade_approval_reviewer_mismatch", 409);
@@ -305,20 +318,25 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
     ...description,
     during: [
       "Your site goes offline while the new version is put in place.",
-      "If this fails before the new version starts, the old version comes back.",
-      "Once the new version has started, the upgrade can only be finished.",
+      ...(reviewed
+        ? ["If this fails before the new version starts, the old version comes back.",
+          "Once the new version has started, the upgrade can only be finished."]
+        : ["If the new version does not pass its check, the old version and its data come back.",
+          "Visitors can use the site again only after that check."]),
     ],
-    reviewer: { releaseId: approval.releaseId, keySha256 },
-    approveBeforeMs: approval.restartDeadlineAt,
+    ...(reviewed
+      ? { reviewer: { releaseId: reviewed.approval.releaseId, keySha256: reviewed.keySha256 } }
+      : { release: { version: release.sourceHead.slice(0, 12), digest: cfg.shipmentSha256! } }),
+    approveBeforeMs: window.until,
     details: [
       { label: "Upgrade plan", text: cfg.planDigest },
       { label: "Commit", text: release.sourceHead },
-      { label: "Release digest", text: release.artifactDigest },
+      { label: reviewed ? "Release digest" : "Files digest", text: release.artifactDigest },
       { label: "Source digest", text: release.sourceDigest },
       { label: "Image digest", text: release.imageId },
       { label: "Server settings digest", text: request.targetDigest },
       { label: "Server", text: prior.hostFingerprint },
-      { label: "Release approver’s key", text: keySha256 },
+      ...(reviewed ? [{ label: "Release approver’s key", text: reviewed.keySha256 }] : []),
       ...details,
     ],
     signing: { origin: backend.signingOrigin, controller: controller.toLowerCase(), requestDigest: hashJson(data), data },

@@ -11,6 +11,8 @@
 //  7. The broadcast's close does nothing.
 //  8. The reads Home waits for leave only once the page is built, leave twice,
 //     or a failure of the first ones cannot be tried again.
+//  9. The wallet page loads for ever when the community fails after the
+//     capabilities have been answered.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { browser, mp3 } from "./support/song-post.tsx";
 
@@ -30,6 +32,8 @@ let server: {
   capabilities?: Promise<void>;
   /** How many reads of the community fail before one is answered. */
   communityFailures?: number;
+  /** Held until the community is read, or fails to be. */
+  community?: Promise<void>;
 };
 /** Every path asked for, in order. */
 let asked: string[] = [];
@@ -41,6 +45,7 @@ let dispose: (() => void) | undefined;
 async function answer(input: RequestInfo | URL): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
   asked.push(url.pathname);
+  if (url.pathname === "/api/public/community") await server.community;
   if (url.pathname === "/api/public/community" && server.communityFailures) {
     server.communityFailures--;
     throw new TypeError("Failed to fetch");
@@ -73,9 +78,9 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
   return Response.json({ error: "not_found" }, { status: 404 });
 }
 
-async function open(set: Partial<typeof server> = {}) {
+async function open(set: Partial<typeof server> = {}, path = "/#/publish") {
   server = { liveHost: true, publisher: true, sessionReads: 0, ...set };
-  history.replaceState(null, "", "/#/publish");
+  history.replaceState(null, "", path);
   host = document.body.appendChild(document.createElement("div"));
   host.id = "app";
   vi.resetModules();
@@ -275,4 +280,13 @@ test("a community that could not be read puts no host into a broadcast", async (
   expect(text()).toContain("New post");
   expect(broadcast()).toBeNull();
   expect(cameraAsks).toBe(0);
+});
+
+test("the wallet page stops loading when the community fails after the capabilities are answered", async () => {
+  let fail!: () => void;
+  await open({ communityFailures: 1, community: new Promise<void>((resolve) => { fail = resolve; }) }, "/wallet");
+  await until(() => times("/api/capabilities") === 1 && text().includes("Loading wallet…"));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  fail();
+  await until(() => !text().includes("Loading wallet…") && button("Try again"));
 });
