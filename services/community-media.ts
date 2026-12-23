@@ -48,6 +48,7 @@ import {
 } from "./community-media-jobs.ts";
 import { CONFIGURATION_OUTDATED } from "../packages/community/publication-permission.ts";
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
+import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
 
 /** What the chain has proved about one public clip. */
 export interface ProvedClip {
@@ -426,9 +427,16 @@ export class CommunityMedia {
     return this.statusOf(queued);
   }
   /** With `unsent`, a private recording that a review already has is refused.
-   * The save below fails if a submission arrives after this read. */
-  async withdraw(id: string, actor: MediaActor, only?: "unsent") {
+   * `unlessHeld`: a page that starts over lets go of an unfinished upload, and
+   * the same video may have been finished in another tab since. The save below
+   * fails if either changes after this read. */
+  async withdraw(id: string, actor: MediaActor, only?: "unsent", unlessHeld = false) {
     const record = await this.owned(id, actor);
+    requireMedia(
+      !unlessHeld || !["queued", "processing", "publishing", "ready"].includes(record.state),
+      "media_already_held",
+      409,
+    );
     requireMedia(
       only !== "unsent" ||
         record.purpose !== "private-review" ||
@@ -674,23 +682,24 @@ export class CommunityMedia {
           : null,
     };
   }
-  async feed(limit = 20, cursor?: string): Promise<MediaFeedPage> {
+  async feed(limit = 20, cursor?: string, author?: string): Promise<MediaFeedPage> {
     const position = mediaPosition(limit, cursor);
-    const rows = await this.ports.repository.feed(limit, position),
-      activeAuthors = await this.reuse?.activeAuthors?.(rows.map((row) => row.accountId)),
-      items: MediaFeedPage["items"] = [];
-    for (const record of rows) {
+    requireMedia(author === undefined || /^0x[0-9a-f]{64}$/.test(author), "invalid_media_author");
+    const rows = await (author
+        ? this.ports.repository.authorFeed(author, limit, position)
+        : this.ports.repository.feed(limit, position)),
+      activeAuthors = await this.reuse?.activeAuthors?.(rows.map((row) => row.accountId));
+    const items = await atMost(CLIPS_AT_A_TIME, rows, async (record) => {
       try {
         if (this.reuse) {
           await this.presentable(record, activeAuthors);
           const proof = await this.reuse.proof(record);
-          if (proof) items.push(feedItem(record, proof.title));
-          continue;
+          return proof && feedItem(record, proof.title);
         }
         let song: PublishedMediaSong | undefined;
         if (record.publicationConsent) {
           const video = this.ports.video;
-          if (!video) continue;
+          if (!video) return;
           await verifiedVideo(
             record,
             await video.currentConfiguration(),
@@ -704,16 +713,17 @@ export class CommunityMedia {
           song = await this.usable(record);
         }
         if (!song || !(await this.visibility({ accountId: record.accountId }, song)).allowed)
-          continue;
-        items.push(feedItem(record, song.title));
+          return;
+        return feedItem(record, song.title);
       } catch {
         /* Fail closed on unavailable publication authority. */
+        return;
       }
-    }
+    });
     const last = rows.at(-1);
     return {
       version: MEDIA_VERSION,
-      items,
+      items: items.filter((item) => item !== undefined),
       cursor:
         rows.length === limit && last
           ? btoa(JSON.stringify({ readyAt: last.readyAt, id: last.id }))
@@ -724,7 +734,9 @@ export class CommunityMedia {
 
 const feedItem = (record: MediaRecord, title: string): MediaFeedPage["items"][number] => ({
   id: record.id,
-  ...(record.videoPost?.transactionHash ? { postId: record.videoPost.postId } : {}),
+  ...(record.videoPost?.transactionHash
+    ? { postId: record.videoPost.postId, authorId: record.videoPost.authorId }
+    : {}),
   songKey: record.songKey,
   songRevision: record.songRevision,
   title,

@@ -2306,6 +2306,63 @@ test("a Song winning while Dance signs prevents its send before either transacti
   assert.equal(parseTransaction(attempts[0]!).nonce, 4);
 });
 
+test("a video is stored only once the wallet can pay for its post, and goes on after a refill", async (t) => {
+  const f = await setup(t), video = f.service.ports.video!, pin = video.pin, asked: string[] = [];
+  video.pin = async (request) => {
+    const body = await request.clone().arrayBuffer(), end = 4 + new DataView(body).getUint32(0);
+    asked.push(JSON.parse(new TextDecoder().decode(body.slice(4, end))).message.action);
+    return pin(request);
+  };
+  let balance = 0n;
+  f.posts.client.getBalance = async () => balance;
+  const id = await f.queue("empty_wallet");
+  for (let sweep = 0; sweep < 3; sweep++) await f.service.process(id);
+  const waiting = await f.repository.get(id);
+  assert.deepEqual([waiting.state, waiting.error, asked, f.sent.length], ["publishing", "media_publication_pending", [], 0]);
+
+  balance = 10n ** 16n;
+  f.posts.client.sendRawTransaction = new Proxy(f.posts.client.sendRawTransaction, {
+    apply(send, self, args) {
+      f.sent.push(args[0].serializedTransaction);
+      return Reflect.apply(send, self, args);
+    },
+  });
+  // The minute sweep wakes it; nobody presses anything.
+  const woken: string[] = [];
+  f.service.ports.enqueue = async (each) => { woken.push(each); };
+  await f.service.recover();
+  assert.deepEqual(woken, [id]);
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+  // The film and its manifest once each, and one post.
+  assert.deepEqual([asked, f.sent.length, (await f.logs()).length], [["pin", "pin"], 1, 1]);
+});
+
+test("a video that was stored before the wallet ran empty is not stored again", async (t) => {
+  const f = await setup(t), id = await f.queue("stored_before");
+  let balance = 10n ** 16n;
+  f.posts.client.getBalance = async () => balance;
+  const count = f.posts.client.getTransactionCount;
+  // Stored, but its post could not be signed yet.
+  f.posts.client.getTransactionCount = async () => { throw Error("chain away"); };
+  await f.service.process(id);
+  assert.equal(f.pins.size, 2);
+  f.posts.client.getTransactionCount = count;
+  balance = 0n;
+  const pin = f.service.ports.video!.pin;
+  let asked = 0;
+  f.service.ports.video!.pin = async (request) => { asked++; return pin(request); };
+  await f.service.process(id);
+  assert.deepEqual([asked, f.pins.size, (await f.repository.get(id)).state], [0, 2, "publishing"]);
+  balance = 10n ** 16n;
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.deepEqual([(await f.repository.get(id)).state, f.pins.size, (await f.logs()).length], ["ready", 2, 1]);
+});
+
 test("a video that new community settings overtook says that it was not posted, and goes up anew", async (t) => {
   const f = await setup(t), id = await f.queue("overtaken"), pin = f.service.ports.video!.pin;
   f.service.ports.video!.pin = async () => { throw Error("provider away"); };

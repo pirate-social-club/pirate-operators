@@ -155,6 +155,7 @@ export function CommunityPages(props: CommunityPagesProps) {
       authors && authors.communityId === props.communityId
         ? authors
         : undefined,
+      props.integrations?.publicVideos?.(),
     );
   };
   const referenceLinks = () => {
@@ -218,13 +219,13 @@ export function CommunityPages(props: CommunityPagesProps) {
       </Show>
       {props.pendingSongs?.()}
       {props.integrations?.drawSummary?.(props.context())}
-      {props.integrations?.publicFeed?.(props.context())}
     </>
   );
   const feedLeadCount = () => {
     const songs = props.pendingSongCount ?? 0;
     if (songs || !props.integrations?.publicFeed) return songs;
-    return props.integrations.publicFeedCount;
+    // The videos are in the feed itself: until they are known, it is not called empty.
+    return props.integrations.publicVideos?.() ? 0 : undefined;
   };
   const library = () =>
     props.feed
@@ -389,6 +390,9 @@ export function CommunityPages(props: CommunityPagesProps) {
           (props.view === "home" && !props.home)
         }
       >
+        <Show when={props.view !== "publish"}>
+          {props.integrations?.publicFeed?.(props.context())}
+        </Show>
         <CommunityPageShell
           community={community()}
           feed={() =>

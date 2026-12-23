@@ -1,6 +1,7 @@
 import type { PublicLivePostView } from "../../api-contract.ts";
 import type { JSX } from "@solidjs/web";
 import type { SongPlaybackGrant } from "../playback-access.ts";
+import type { ContentAction } from "./content-overflow-menu.tsx";
 
 // Presentation projection only. Absent backend facts remain absent.
 export interface CommunityPost {
@@ -21,6 +22,7 @@ export interface CommunityPost {
   readonly mediaArtist?: string;
   readonly readPlayback: (id: string) => Promise<SongPlaybackGrant>;
   readonly video?: JSX.Element;
+  readonly menuActions?: readonly ContentAction[];
 }
 export interface CommunityData {
   readonly id: string;
