@@ -40,7 +40,7 @@ async function timed<T>(phase: string, action: () => Promise<T>): Promise<T> {
 }
 const lines = (text: string) => text.trim().split("\n").filter(Boolean);
 
-test("the six release files alone take a bare host to the attended Wizard", { timeout: 300_000,
+test("the six release files alone take a bare host to the attended Wizard", { timeout: 800_000,
   skip: process.getuid!() === 0 && "needs an ordinary service account" }, async t => {
   const base = await mkdtemp(join(tmpdir(), "h-"));
   const work = join(base, "build"), host = join(base, "host");

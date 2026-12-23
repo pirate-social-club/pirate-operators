@@ -34,6 +34,7 @@ class Record:
         self.run_dir = host.runtime / ("pirate-" + hashlib.sha256(self.id.encode()).hexdigest()[:12])
         self.units = {"web": f"pirate-web2-{self.id}.service", "agent": f"pirate-web2-agent-{self.id}.service"}
         self.done, self.lock, self.here = {}, threading.Lock(), threading.local()
+        self.checked = False  # Whether this run knows that the recognition key fits the composed file.
         self.session = None  # Never recorded, so a continued setup checks the release again.
 
     def directory(self, path, private=True, mode=None):
@@ -133,7 +134,8 @@ class Record:
     def node(self, script, *args, installed=False, allow=(0,), feed=None):
         args = [*map(str, args)]
         prefix, linux = self.h.tools(self.release if installed else Path(self.done["tools"]))
-        if installed and script in SESSION and args[args.index("--action") + 1] in SESSION[script]:
+        action = args[args.index("--action") + 1] if "--action" in args else None
+        if installed and action in SESSION.get(script, ()):
             if self.session is None:
                 self.session = self.h.converse([*prefix, str(linux / "web2-host-session-cli.ts")])
             began = time.monotonic()

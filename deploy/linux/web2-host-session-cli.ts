@@ -40,7 +40,7 @@ export async function answerWeb2HostSession(line: string, verificationScope: Ins
   }
   if (!Array.isArray(request) || !request.every(value => typeof value === "string")) return refused;
   const [name, ...args] = request as string[], program = PROGRAMS.get(name), action = args.indexOf("--action");
-  if (!program || action < 0 || !program.actions.includes(args[action + 1] ?? "")) return refused;
+  if (!program || action < 0 || args.lastIndexOf("--action") !== action || !program.actions.includes(args[action + 1] ?? "")) return refused;
   // The check of the release reports its duration through console.error.
   const before = console.error;
   console.error = (...values: unknown[]) => { err += values.map(String).join(" ") + "\n"; };
