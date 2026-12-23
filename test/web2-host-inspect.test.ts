@@ -421,9 +421,13 @@ test("unfinished removals of public videos are counted, and unknown is never zer
     insert("withdrawn", removed);
     insert("signed", { ...removed, videoPost: { hide } });
     insert("bare-flag", { ...removed, videoPost: { hide, hideOutdated: true } });
+    // Neither a flag nor text is a revision, whatever SQLite makes of them.
+    const unsigned = { request_json: JSON.stringify({ publication: { configurationRevision: 0 } }) };
+    insert("flag-above-zero", { ...removed, videoPost: { hide: unsigned, hideOutdated: true } });
+    insert("text", { ...removed, videoPost: { hide, hideOutdated: "3" } });
     const report = await inspect();
     assertNoSecrets(report);
-    assert.deepEqual(report.publicRemovals, { pending: 3, outdated: 1 });
+    assert.deepEqual(report.publicRemovals, { pending: 5, outdated: 1 });
     assert.deepEqual(codes(report), ["public_video_removal_unfinished", "video_hide_outdated"]);
 
     insert("unreadable", "{");
