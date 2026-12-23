@@ -2,11 +2,12 @@
 // title, one line and at most one button. Setup waits may also list their
 // real steps (owner ruling 2026-12-06), from durable runner facts only; see
 // setup-progress.ts.
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, Match, Show, Switch } from "solid-js";
 import {
   Button,
   IconCheck,
   IconCheckCircle,
+  IconClock,
   IconWarningCircle,
   Spinner,
   Type,
@@ -148,14 +149,16 @@ export function PublishingWaitPage(props: { reconnecting?: boolean }) {
   );
 }
 
-type StatusKind = "live" | "stopped" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
+type StatusKind = "live" | "stopped" | "publishing-expired" | "publishing-unavailable" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
 
 interface Status {
   title: string;
   line: string;
   /** Colour of the mark. Red when it is not given. */
   mark?: string;
-  action?: "Try again" | "Reload";
+  /** A warning mark when it is not given. */
+  icon?: "clock" | "question";
+  action?: "Try again" | "Reload" | "Check again";
 }
 
 const STATUSES: Record<Exclude<StatusKind, "live">, Status> = {
@@ -165,6 +168,20 @@ const STATUSES: Record<Exclude<StatusKind, "live">, Status> = {
     line: "Ask your server operator to finish setting it up.",
     mark: "text-warning",
     action: "Reload",
+  },
+  "publishing-expired": {
+    title: "Publishing has expired",
+    line: "Ask your server operator to renew it.",
+    mark: "text-muted-foreground",
+    icon: "clock",
+    action: "Check again",
+  },
+  "publishing-unavailable": {
+    title: "Couldn’t check publishing",
+    line: "Your setup is saved.",
+    mark: "text-warning",
+    icon: "question",
+    action: "Check again",
   },
   // Final: a reverted network transaction does not change by retrying.
   "transaction-failed": { title: "Setup can’t continue", line: "A transaction failed. Contact your server operator." },
@@ -197,6 +214,25 @@ export interface StatusPageProps {
   children?: JSX.Element;
 }
 
+function QuestionCircle(props: { class?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      class={props.class}
+      fill="none"
+      stroke="currentColor"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      stroke-width="1.5"
+      viewBox="0 0 24 24"
+    >
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1.9-1.1 1.8" />
+      <path d="M12 16.5h.01" />
+    </svg>
+  );
+}
+
 export function StatusPage(props: StatusPageProps) {
   const stopped = () =>
     props.kind === "stopped"
@@ -225,7 +261,14 @@ export function StatusPage(props: StatusPageProps) {
         >
           {(status) => (
             <>
-              <IconWarningCircle class={cn("size-14", status().mark ?? "text-destructive-text")} />
+              <Switch fallback={<IconWarningCircle class={cn("size-14", status().mark ?? "text-destructive-text")} />}>
+                <Match when={status().icon === "clock"}>
+                  <IconClock class={cn("size-14", status().mark)} />
+                </Match>
+                <Match when={status().icon === "question"}>
+                  <QuestionCircle class={cn("size-14", status().mark)} />
+                </Match>
+              </Switch>
               <StateText line={stopped()?.detail ?? status().line} title={status().title} />
               <Show when={status().action}>
                 {(action) => (

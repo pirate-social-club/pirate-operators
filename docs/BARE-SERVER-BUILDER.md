@@ -275,7 +275,7 @@ The winner claims the prize in their wallet page and passes the Very palm check.
 - If a pairing code expires or is refused, check the existing tab first, then have the administrator run [the pairing check](BARE-SERVER-REFERENCE.md#check-the-code-and-the-pairing) on the server. Only if it shows that nobody has ever paired, [get a fresh code](BARE-SERVER-REFERENCE.md#get-a-fresh-code-before-pairing). Otherwise ask the operator.
 - If the page is titled “Setup stopped” and says your progress is saved, it is no longer checking. Wait, then choose “Try again”.
 - If the service stops at start with `web2_service_home_mismatch`, `HOME` differs from the signed value. Correct the unit’s setting. Do not change the policy.
-- If the owner chose “Review limits” before the packet was staged, the page reports an error and nothing is admitted. Finish staging, then have the owner try again in the same tab.
+- Until the packet is staged, the page shows “Waiting for publishing” and has nothing to approve. It changes to “Turn on publishing” by itself.
 
 - If songs stay pending for more than an hour, see [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check).
 

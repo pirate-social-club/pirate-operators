@@ -12,3 +12,16 @@ export const registerRows = [
 ];
 export const installRows = [...registerRows, { label: "Server", value: "This server" }];
 export const publishRows = [{ label: "Publisher", value: "This server" }];
+export const publishTerms = {
+  window: [
+    { label: "Starts", value: "2026-12-23 09:00:00 UTC" },
+    { label: "Ends", value: "2027-01-22 09:00:00 UTC" },
+  ],
+  limits: [
+    { label: "Songs", value: "50" },
+    { label: "Storage", value: "5 GiB", detail: "5368709120 bytes" },
+    { label: "Uploads", value: "250" },
+    { label: "Song checks", value: "200" },
+    { label: "Post fees", value: "0.01 ETH", detail: "10000000000000000 wei" },
+  ],
+};
