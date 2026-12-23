@@ -166,7 +166,7 @@ def boot_id():
 def upgrade(folder, digest, flags, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, SYSTEM, Stop, say
-    from host import LIVE_WORK, Host
+    from host import UNFINISHED, Host
     from owner import Approved
     from switch import Switch
     site = site or only_site(SYSTEM)
@@ -181,7 +181,7 @@ def upgrade(folder, digest, flags, site):
         why = h.done.get("refused") if stage == "rolled_back" else None
         back = "The old version is back with its data. A repeat asks the owner for a new approval."
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
-            **({"next": " ".join(filter(None, [back, LIVE_WORK.get(why)]))} if stage == "rolled_back" else {}))
+            **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {}))
         return 5 if not ok else 0 if stage == "done" else 4
 
     try:

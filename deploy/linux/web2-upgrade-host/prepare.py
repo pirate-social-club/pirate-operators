@@ -174,6 +174,7 @@ class Copy:
                 installed=now["bindingDirectory"], release=release["planDirectory"])
         h.check_docker()  # Before anyone is asked to sign. Switch checks again.
         h.check_live()
+        h.check_rewards()
 
     def window(self):
         """The new version is valid as long as the installed one. Kept for every
