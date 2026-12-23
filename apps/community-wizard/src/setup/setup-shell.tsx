@@ -150,22 +150,28 @@ export interface SetupHeadingProps {
   onBack?: () => void;
 }
 
+export function SetupBack(props: { onBack?: () => void }) {
+  return (
+    <Show when={props.onBack}>
+      {(back) => (
+        <Button
+          aria-label="Back"
+          class="size-10 border border-border-soft"
+          onClick={back()}
+          size="icon"
+          variant="ghost"
+        >
+          <IconArrowLeft class="size-5" />
+        </Button>
+      )}
+    </Show>
+  );
+}
+
 export function SetupHeading(props: SetupHeadingProps) {
   return (
     <div class="flex flex-col gap-5">
-      <Show when={props.onBack}>
-        {(back) => (
-          <Button
-            aria-label="Back"
-            class="size-10 border border-border-soft"
-            onClick={back()}
-            size="icon"
-            variant="ghost"
-          >
-            <IconArrowLeft class="size-5" />
-          </Button>
-        )}
-      </Show>
+      <SetupBack onBack={props.onBack} />
       <div class="flex flex-col gap-2">
         <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em]" variant="h1">
           {props.title}

@@ -404,7 +404,7 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 1. The owner enters the name on [the names page](#choose-the-names).
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
 3. When the site is live, the owner opens the name on the Status page and chooses Publish.
-4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check.
+4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, the Check button is back.
 
 Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee.
 
@@ -1764,9 +1764,9 @@ An order buys eight days of storage, and the site needs at least 96 hours left a
 2. A sponsor opens the invitation link, signs in and chooses “Reserve storage”, and the host chooses “Check reservation”. A host who pays chooses “Reserve for myself”.
 3. The host chooses “Show payment link” and sends it to the sponsor, or stays on the page to pay. The quote lasts 10 minutes, so everyone should be present.
 4. The payer chooses “Review wallet order”, compares the payer, storage owner and amount, and chooses “Connect wallet”. Keep the page open and visible.
-5. The payer chooses “Check wallet”, then “Approve xBZZ”. After it confirms, “Check wallet” again and “Buy storage”. Never send tokens to the contract by hand.
-6. When the purchase is mined, choose “Verify purchase” once. The page checks every 4 seconds for up to 5 minutes, because both Gnosis endpoints must agree that it is final. Wait for “Storage is ready.” Choose it again if it stops before that. Never pay again.
-7. The host chooses “Verify purchase” on their own page, then “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
+5. The payer chooses “Check wallet”, then “Approve xBZZ”. The page waits for the approval by itself and then offers “Buy storage”. Never send tokens to the contract by hand.
+6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Storage is ready.” If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
+7. If a sponsor paid, the host chooses “Verify purchase” on their own page once, and the page then follows the purchase by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
 If the camera page closes, open Live again at once and choose “Resume live”. The site ends the broadcast about 40 seconds after it last heard from the camera. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
@@ -1780,7 +1780,7 @@ Skip this without Rewards. A song must be published and Karaoke must work. Both 
 3. The site closes and seals the drawing by itself on a one-minute clock. The seal takes one or two minutes plus the time to a safe block, 2 to 10 minutes. The result comes at the close plus `delayMs`, one hour in the example. Look at the panel after the close and after the result. If a button appears, choose it once.
 4. The winner claims the prize in their wallet page and passes the Very palm check. An unclaimed prize expires 30 days after the close.
 5. Under “Ready claims”, the operator chooses “Prepare payment” once and compares the recipient, amount, token, chain and sender. The payout holder chooses “Approve in wallet”.
-6. Wait for “confirmed”, which needs a safe block, 2 to 10 minutes. “Submitted” is no proof. After 15 minutes choose “Check account proof” on the same payment. Never prepare a second payment and never send a prize by hand.
+6. Wait for “confirmed”, which needs a safe block, 2 to 10 minutes. “Submitted” is no proof. The page checks by itself while it is open. After 15 minutes without proof it says “Couldn’t confirm the payment”: choose “Check again”. Never prepare a second payment and never send a prize by hand.
 
 The records to keep and the guarded retry are in [Pay a winner](BARE-SERVER-REFERENCE.md#pay-a-winner).
 

@@ -51,6 +51,10 @@ export const NameLimit: Story = {
   render: () => <EnsPage {...first} blocked="name-limit" />,
 };
 export const SetContent: Story = { name: "ens-set-content", render: () => <EnsPage {...published} /> };
+export const Waiting: Story = {
+  name: "ens-waiting",
+  render: () => <EnsPage {...published} check="missing" waiting />,
+};
 export const PointsElsewhere: Story = {
   name: "ens-points-elsewhere",
   render: () => <EnsPage {...published} check="elsewhere" />,
@@ -61,7 +65,7 @@ export const Connected: Story = {
 };
 export const PublishUpdateBeforeCheck: Story = {
   name: "ens-publish-update-before-check",
-  render: () => <EnsPage {...published} check="missing" onPublish={act} />,
+  render: () => <EnsPage {...published} check="missing" onPublish={act} waiting />,
 };
 export const PublishUpdate: Story = {
   name: "ens-publish-update",

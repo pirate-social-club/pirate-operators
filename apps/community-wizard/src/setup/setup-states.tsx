@@ -240,7 +240,7 @@ export function StatusPage(props: StatusPageProps) {
   );
 }
 
-function StateText(props: { title: string; line?: string }) {
+export function StateText(props: { title: string; line?: string }) {
   return (
     <div class="flex flex-col items-center gap-1.5 text-center">
       <Type as="h1" class="text-[28px] leading-9 tracking-[-0.02em]" variant="h1">

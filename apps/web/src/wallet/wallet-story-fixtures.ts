@@ -278,6 +278,8 @@ export type WalletSendStoryScenario =
   | "details-review"
   | "prepare-failure"
   | "unresolved-reconcile"
+  | "sending"
+  | "check-stopped"
   | "declined"
   | "failed"
   | "unconfirmed"
@@ -388,12 +390,12 @@ export function createWalletSendStoryDependencies(
 ): WalletSponsoredSendDependencies {
   let authorized = scenario !== "authorization-expired";
   let recorded: WalletSponsoredSendRecord | null =
-    scenario === "unresolved-reconcile"
+    scenario === "unresolved-reconcile" || scenario === "sending"
       ? buildSendRecord("submitted", {
           everDispatched: true,
           transactionHash: `0x${"5a".repeat(32)}`,
         })
-      : scenario === "declined" || scenario === "unconfirmed"
+      : scenario === "declined" || scenario === "unconfirmed" || scenario === "check-stopped"
         ? buildSendRecord("review_required", {
             everDispatched: true,
             outcome: scenario === "declined" ? "cancelled" : "unknown",
@@ -451,6 +453,8 @@ export function createWalletSendStoryDependencies(
         return new Promise<WalletSponsoredSendRecord>(() => {});
       },
       async reconcile() {
+        if (scenario === "check-stopped") throw new Error("the read failed");
+        if (scenario === "sending" || scenario === "unconfirmed") return recorded!;
         recorded = buildSendRecord("confirmed", {
           everDispatched: true,
           transactionHash: `0x${"5a".repeat(32)}`,

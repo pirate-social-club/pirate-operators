@@ -1780,9 +1780,9 @@ These notes belong to the steps in [Run a live stream](BARE-SERVER-GUIDE.md#run-
 
 - Reserving: a host who pays has no “Check reservation” step. If Swarm prices are updating, the page waits up to 90 seconds and nothing is reserved yet.
 - Approving: if the wallet already allows a different amount, the button reads “Change approval” and the page shows the old amount. Approving replaces it with the exact amount. The approval stays in place until it is spent or revoked.
-- Buying: if the page says “Purchase sent. Check again after it confirms.”, choose “Check wallet” until it says “Purchase mined. Check the payment page for storage confirmation.”
-- Verifying: both Gnosis endpoints must agree that the purchase is final, so this can take several minutes. After one click the page checks every 4 seconds. It stops after six checks if it finds no purchase, and after five minutes once it has seen one. While it says “Confirming payment. Don’t pay again.” or “Preparing storage. Payment confirmed.”, leave it. If it stops before “Storage is ready.”, choose “Verify purchase” again.
-- Opening the camera: the result expires. If the page says “Verify the purchase again to refresh the storage check.” or “Verify storage again before opening the camera.”, choose “Verify purchase” once more.
+- Buying: while the page says “Checking your payment. Don’t pay again.”, “Not found yet. Don’t pay again.” or “Purchase mined. Don’t pay again.”, leave it.
+- Verifying: both Gnosis endpoints must agree that the purchase is final, so this can take several minutes. Once a purchase was sent or seen, the page checks by itself: quickly at first, then about every 10 seconds, and not while it is hidden. After 5 minutes, or when the checks keep failing, it shows “Check again” and goes on once a minute. A host waiting for a sponsor’s purchase chooses “Verify purchase” first; that stops after six checks if it finds none.
+- Opening the camera: the result expires. If the page says “Checked a while ago. Check again before you go live.”, choose “Check again”.
 
 The page prices the order again before each payment. If the Swarm price has risen by more than about 6.7 percent since the reservation, it says “The storage price changed after this order was reserved, so it can’t be paid.” No storage has been bought. When the quote expires, start again with a new invitation.
 
@@ -1823,7 +1823,7 @@ Nobody needs to be present. Check the panel after the close and again after the 
 1. The operator finds the winner under “Ready claims” and chooses “Prepare payment” once.
 2. Compare the recipient, amount, token, chain and sender with the approved payment. The sender must be the payout account.
 3. The payout holder chooses “Approve in wallet”. The wallet asks to allow the exact amount and to pay it, in one approval. The signing window is asked for the payout account by address. If the page says “Wrong wallet account. Open the From account <address> to continue.”, open that account. If it says “Wrong wallet network. This payment uses MegaETH testnet.”, switch networks. The payment stays open for review in both cases.
-4. If the window closes or gives no answer, choose “Check account proof” on the same payment. Do not prepare another payment and do not send the prize by hand. A manual transfer does not mark the prize as paid. If the check finds no payment and the reviewer agrees to try again, choose “Review guarded retry” on that same payment under “Recorded payments”, then “Approve in wallet”. Only one attempt can take effect.
+4. If the window closes or gives no answer, leave the page open: it checks that payment by itself. After 15 minutes it offers “Check again” on the same payment. Do not prepare another payment and do not send the prize by hand. A manual transfer does not mark the prize as paid. If the page says “Couldn’t confirm the payment” and the reviewer agrees to try again, choose “Review retry” on that same payment under “Recorded payments”, then “Approve in wallet”. Only one attempt can take effect.
 5. Wait until the payment reads “confirmed”. “Submitted” is not proof.
 
 ### Verify and keep the record

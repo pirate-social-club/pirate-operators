@@ -205,12 +205,19 @@ const adapter: WalletSendAdapterV1 = {
   },
   outcome: async (_id, _attempt, result) => {
     const next = readIntent()!;
+    if (localStorage.getItem("fixture_declined")) {
+      next.payment.state = "review_required";
+      next.payment.attempts.at(-1)!.outcome = "cancelled";
+      return save(next);
+    }
     next.payment.state = "submitted";
     next.payment.transactionHash = result.hash ?? null;
     return save(next);
   },
   reconcile: async () => {
+    increment("fixture_reconciles");
     const next = readIntent()!;
+    if (!localStorage.getItem("fixture_settled")) return next;
     next.payment.state = "confirmed";
     return save(next);
   },

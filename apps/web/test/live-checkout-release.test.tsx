@@ -77,6 +77,14 @@ function server(phase: string) {
   return { state, setups };
 }
 
+/** Coming back to the page asks the service at once. */
+async function showAgain() {
+  // Let a look already out come back first.
+  await new Promise(resolve => setTimeout(resolve, 20));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(resolve => setTimeout(resolve, 20));
+}
+
 test("a released order explains itself and returns the host to a new setup", async () => {
   const { state, setups } = server("preparing");
   const page = mount(() => <LiveBroadcastMount csrf={() => "fixture-csrf"}
@@ -88,17 +96,20 @@ test("a released order explains itself and returns the host to a new setup", asy
   await page.press("Create invitation");
   await page.press("Reserve for myself");
 
+  // The purchase is on record, so the page looks by itself. A failed read keeps it.
   state.failed = true;
-  await page.press("Verify purchase");
-  await page.see(() => /couldn’t check the purchase/.test(page.host.textContent!));
+  await page.see(() => /Purchase recorded/.test(page.host.textContent!));
+  await showAgain();
+  expect(title()).toBeNull();
+  expect(page.host.textContent).toMatch(/Purchase recorded|Preparing storage/);
   state.failed = false;
-  await page.press("Verify purchase");
+  await showAgain();
   await page.see(() => /Preparing storage/.test(page.host.textContent!));
   expect(title()).toBeNull();
   expect(page.host.textContent).not.toMatch(released);
 
   state.phase = "released";
-  await page.press("Verify purchase");
+  await showAgain();
   await page.see(title);
   expect(page.host.textContent).toMatch(released);
   expect(page.host.textContent).not.toMatch(/Payment confirmed/);
@@ -115,9 +126,9 @@ test("a sponsor sees why a released purchase cannot be used and is not asked to 
   const session = { csrf: "fixture-csrf", mossAddress: payer } as unknown as CommunitySessionView;
   const page = mount(() => <LivePaymentPage route={location.hash} community={community} session={session}
     signIn={() => {}} leave={() => {}} />);
-  await page.see(() => /Purchase recorded/.test(page.host.textContent!));
+  await page.see(() => /Preparing storage/.test(page.host.textContent!));
   state.phase = "released";
-  await page.press("Verify purchase");
+  await showAgain();
   await page.see(() => released.test(page.host.textContent!));
   dispose!();
   // The public link explains the same thing before anyone verifies again.
