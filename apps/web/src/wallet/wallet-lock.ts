@@ -1,4 +1,6 @@
 const name = "pirate.wallet-account/1";
+/** The wallet could not be opened, so nothing was sent. The text says why. */
+export class RewardWalletNotReadyError extends Error {}
 /**
  * One origin has one connected wallet account, shared by every tab. A payment
  * holds the wallet alone from its account check until the wallet replies. All
@@ -16,7 +18,7 @@ export async function holdWallet<T>(
     { mode, ifAvailable: true },
     async (lock) => {
       if (!lock)
-        throw Error("Your wallet is already open. Finish there, then try again.");
+        throw new RewardWalletNotReadyError("Your wallet is already open. Finish there, then try again.");
       return work();
     },
   );

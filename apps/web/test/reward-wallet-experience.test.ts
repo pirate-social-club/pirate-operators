@@ -325,6 +325,41 @@ test("hosted navigation still refuses another account or network and preserves c
   );
   assert.equal(calls, 1);
 });
+// Ways another account can get under an open send:
+// 1. It changed after connecting: the send leaves from an account nobody chose.
+// 2. It changed while the wallet was open: the answer, or its hash, is shown as
+//    this account's, or the send is called not sent.
+// 3. The account cannot be read afterwards: a yes is still not proven.
+test("a hosted send never speaks for another account", async () => {
+  const hash = "0x" + "aa".repeat(32);
+  const visit = async (before: string, after: string | null, answer: unknown) => {
+    let sent = 0;
+    const moss: RewardMoss = {
+      initialise: async () => {},
+      connect: async () => ({ address: sender, network: "testnet" }),
+      status: async () => {
+        const address = sent ? after : before;
+        if (address === null) throw Error("no answer");
+        return { status: "connected", address, network: "testnet" };
+      },
+      open: async () => {},
+      callContract: async () => {},
+      send: async () => {
+        sent++;
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+    };
+    const result = await sendHostedReward(view, locking(), async () => moss).catch((error: Error) => error.message);
+    return { sent, result };
+  };
+  const approved = { status: "approved", receipt: { chainId: 6343, transactionHash: hash } };
+  assert.deepEqual(await visit(recipient, recipient, approved), { sent: 0, result: `Open account ${sender} in your wallet.` });
+  for (const answer of [approved, { status: "cancelled" }, Error("lost")])
+    assert.deepEqual(await visit(sender, recipient, answer), { sent: 1, result: { outcome: "unknown", accountChanged: true } });
+  assert.deepEqual((await visit(sender, null, approved)).result, { outcome: "unknown", hash });
+  assert.deepEqual((await visit(sender, sender, approved)).result, { outcome: "approved", hash });
+});
 test("closing hosted Send during connection prevents a later wallet Send request", async () => {
   const controller = new AbortController();
   let finish!: () => void,

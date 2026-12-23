@@ -27,7 +27,11 @@ export const mega = {
     };
   },
   async status() {
-    return { status: "connected", address, network: "testnet" };
+    return {
+      status: "connected",
+      address: localStorage.getItem("fixture_wallet_account") ?? address,
+      network: localStorage.getItem("fixture_wallet_network") ?? "testnet",
+    };
   },
   async open() {
     increment("fixture_history");

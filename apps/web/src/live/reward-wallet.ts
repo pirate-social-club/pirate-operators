@@ -5,7 +5,8 @@ import type {
 
 import { guardedRewardCall } from "../../../../packages/rewards/guard-call.ts";
 import { parseRewardTransactionResult } from "../../../../packages/rewards/transaction-result.ts";
-import { holdWallet } from "../wallet/wallet-lock.ts";
+import { holdWallet, RewardWalletNotReadyError } from "../wallet/wallet-lock.ts";
+export { RewardWalletNotReadyError };
 export interface RewardWalletOutcome {
   outcome: "approved" | "cancelled" | "error" | "unknown";
   hash?: string;
@@ -42,8 +43,6 @@ async function wallet() {
   return (await import("@megaeth-labs/wallet-sdk")).mega;
 }
 /** Raised only while connecting, before any payment attempt is dispatched. */
-/** The wallet could not be opened, so nothing was sent. The text says why. */
-export class RewardWalletNotReadyError extends Error {}
 export class RewardWalletAccountError extends RewardWalletNotReadyError {
   constructor(expected: string) {
     super(

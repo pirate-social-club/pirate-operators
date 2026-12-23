@@ -36,7 +36,7 @@ import {
 import { checkRecipient } from "./winnings-send-model.ts";
 import { sameSendQuote, sendUnsettled } from "../quoted-send.ts";
 import type { WalletSendQuoteV1 } from "../contracts.ts";
-import type { RewardWalletOutcome } from "../../live/reward-wallet.ts";
+import type { HostedSendOutcome } from "../hosted-send.ts";
 import { checkUntilAnswered, type Checking } from "../../../../../packages/page/check-until-answered.ts";
 export type { WalletSponsoredSendDependencies } from "../sponsored-send-ports.ts";
 type Sender = Readonly<{ address: string }>;
@@ -162,7 +162,7 @@ function SponsoredSendSheet(
   const USDC = network.token;
   const DECIMALS = network.decimals;
   const [quote, setQuote] = createSignal<WalletSendQuoteV1>();
-  const [hostedOutcome, setHostedOutcome] = createSignal<RewardWalletOutcome>();
+  const [hostedOutcome, setHostedOutcome] = createSignal<HostedSendOutcome>();
   /** The wallet has been asked in this sheet, and may send from then on. */
   const [hostedAsked, setHostedAsked] = createSignal(false);
   const [earlierSend, setEarlierSend] = createSignal(dependencies.hosted?.asked() ?? null);
@@ -1116,7 +1116,9 @@ function SponsoredSendSheet(
               <Show when={dependencies.hosted}>
                 <Type role="status">
                   {!submitting()
-                    ? "Check your wallet for sends you approved."
+                    ? hostedOutcome()?.accountChanged
+                      ? "The account in your wallet changed. Check both accounts for this send."
+                      : "Check your wallet for sends you approved."
                     : hostedAsked()
                       ? "Your wallet may still send after you close this."
                       : "Opening your wallet."}

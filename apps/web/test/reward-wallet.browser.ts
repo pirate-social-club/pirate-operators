@@ -433,6 +433,35 @@ test("an answer that comes after closing clears the reminder and reads the balan
   await expect(dialog.getByText(/You asked your wallet to send/)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+test("another tab cannot use the wallet under an open send, and a switched account is named", async ({ page, context }) => {
+  const errors = await fixture(page);
+  const second = await context.newPage();
+  await fixture(second);
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  const other = second.getByRole("dialog", { name: "Send test USDm" });
+  await page.evaluate(() => localStorage.setItem("fixture_sdk_status", "late"));
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
+  await expect(dialog.getByText("Your wallet may still send after you close this.")).toBeVisible();
+  // The wallet's history opens the wallet too, as a sign-in would.
+  await second.getByRole("button", { name: "Send", exact: true }).click();
+  await other.getByRole("button", { name: "Next", exact: true }).click();
+  await other.getByRole("button", { name: "Open wallet history", exact: true }).click();
+  await expect(other.getByText("Your wallet is already open. Finish there, then try again.")).toBeVisible();
+  expect(await count(page, "fixture_history")).toBe(0);
+  await page.evaluate(() => {
+    localStorage.setItem("fixture_wallet_account", `0x${"22".repeat(20)}`);
+    (window as unknown as { answerSend(): void }).answerSend();
+  });
+  await expect(dialog.getByText("The account in your wallet changed. Check both accounts for this send.")).toBeVisible();
+  await expect(dialog.getByText(/Transaction to check/)).toHaveCount(0);
+  await expect(dialog.getByText(/not sent|nothing was sent/i)).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Close", exact: true }).first().click();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(dialog.getByText(/^You asked your wallet to send at/)).toBeVisible();
+  expect(errors).toEqual([]);
+});
 test("same-account refresh updates the balance on the same hub", async ({
   page,
 }) => {
