@@ -294,9 +294,9 @@ h = Machine("a-example", "0" * 64)
 h.state, h.work = base / "s", base / "w"
 steps = h.state / "steps.json"
 h.done = json.loads(steps.read_bytes()) if steps.exists() else {"place": {"root": str(base / "release")}, "verify": {"imageId": "i"},
-    "measure": [], "window": {"issuedAt": 1, "expiresAt": 2 ** 52}, **({"names": o["names"]} if o["names"] else {})}
+    "measure": [], "window": {"issuedAt": 1, "expiresAt": 4102444800000}, **({"names": o["names"]} if o["names"] else {})}
 h.facts = {"origin": "https://${hostname}", "serverIpv4": "${serverIpv4}", "communityId": "0x" + "b" * 64, "telegram": None,
-           "nextGeneration": 2, "priorExpiresAt": 2 ** 52, "names": {"hns": False, "ens": False, **o["has"]}}
+           "nextGeneration": 2, "priorExpiresAt": 4102444800000, "names": {"hns": False, "ens": False, **o["has"]}}
 a = Approved(h, base)
 try:
     chosen = a.names(o["ask"])

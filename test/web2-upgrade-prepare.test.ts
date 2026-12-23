@@ -3327,7 +3327,8 @@ describe("Web2 owner upgrade approval", () => {
     const site = async (options: SyntheticFixtureOptions = {}) => {
       const fx = await createSyntheticFixture({ publicPorts: true, ...options });
       t.after(() => fx.cleanup());
-      const { approval: _approval, primaryBuild, pairedBuild: _paired, ...rest } = fx.config;
+      // As community-upgrade writes it: a shipped release and no list of signing admissions.
+      const { approval: _approval, primaryBuild, pairedBuild: _paired, signingAdmissionsFile: _admissions, ...rest } = fx.config;
       const shipped = await shipRelease(join(fx.root, "shipment"), {
         ...primaryBuild, sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
         root: fx.candidateReleaseRoot, fileModesDigest: fx.approvalBody.fileModesDigest, lockfiles: fx.approvalBody.lockfiles,
