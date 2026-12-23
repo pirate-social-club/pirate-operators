@@ -3587,6 +3587,31 @@ describe("Web2 owner upgrade approval", () => {
     const mirror = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
     const mirrored = describeNext((n) => { n.graph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([mirror]) }); });
     assert.equal(textOf(mirrored, "Mirrors"), `none → ${mirror}`);
+    // An upgrade that brings a new page for the ENS name, with a full list.
+    const list = (n: any, pages: string[]) => {
+      n.graph.applicationBindings = [...n.graph.applicationBindings.filter((row: any) => row.name !== "COMMUNITY_MIRRORS_JSON"),
+        { name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(pages) }];
+    };
+    const describePage = (before: string | undefined, after: string | undefined, pages: [string[], string[]]) => {
+      const old: any = structuredClone(prior);
+      if (before) old.ensMirrorAdmissionSha256 = before;
+      list(old, pages[0]);
+      let next: any;
+      describeNext((n) => { next = structuredClone(n); });
+      if (after) next.ensMirrorAdmissionSha256 = after;
+      list(next, pages[1]);
+      return describeUpgrade({ prior: old, next, priorRelease, nextRelease, priorMigrationPlan: priorPlan, nextMigrationPlan: nextPlan });
+    };
+    const paged = describePage("1".repeat(64), "2".repeat(64), [[INSTALLED_PAGE, OTHER_PAGE], [OTHER_PAGE, PUBLISHED_PAGE]]);
+    assert.match(textOf(paged, "ENS name")!, /keeps showing the old page until the owner publishes the new one\.$/);
+    assert.equal(textOf(paged, "Copy no longer listed"), `The site no longer lists this copy: ${INSTALLED_PAGE}. ` +
+      "Visitors can still open it while it is stored, but the site does not maintain it any more.");
+    assert(paged.details.some((row) => row.label === "ENS page record" && row.text.endsWith("2".repeat(64))));
+    const firstPage = describePage(undefined, "2".repeat(64), [[OTHER_PAGE], [OTHER_PAGE, PUBLISHED_PAGE]]);
+    assert.match(textOf(firstPage, "ENS name")!, /^Adds a page for an ENS name\./);
+    assert.equal(textOf(firstPage, "Copy no longer listed"), undefined);
+    for (const after of [undefined, "2".repeat(63), "G".repeat(64)])
+      assert.throws(() => describePage("1".repeat(64), after, [[], []]), refusal("unexplained_change", "ensMirrorAdmissionSha256"), String(after));
     const started = describeNext((n) => { n.target.containers[0].argv.push("--verbose"); });
     assert.match(textOf(started, "Start command")!, / → .* --verbose$/);
     const folder = describeNext((n) => { n.graph.stateRoots.telegram = "/srv/telegram"; n.target.containers[0].roles.push("telegram"); });
