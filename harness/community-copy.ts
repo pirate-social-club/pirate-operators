@@ -8,7 +8,7 @@
  * See docs/self-hosting/community-copy.md. */
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, rmSync } from "node:fs";
 import { link, mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,24 +23,44 @@ class Refused extends Error {
 function check(ok: unknown, code: string, detail?: Record<string, unknown>): asserts ok { if (!ok) throw new Refused(code, detail); }
 
 /** Root finds the installation from its unit, takes the lock of setup and upgrades,
- * and hands over to the service account. Only root can read setup's own record,
- * so that one file goes in as standard input. */
-export const SERVER_SCRIPT = `set -euo pipefail
-site=$1 key=$2 unit=/etc/systemd/system/pirate-web2-$1.service setup=/var/lib/pirate-web2-setup/$1
-stop() { printf '{"error":"%s"}\\n' "$1" >&2; exit 1; }
+ * and hands over to the service account, which never gets that lock. Root reads
+ * only files that root owns: the unit and setup's own record, which goes in as
+ * standard input. An unfinished upgrade has a unit that ends for good if it meets
+ * this lock, so it is looked for before the lock is taken, and again after. */
+export const SERVER_SCRIPT = String.raw`set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+cd /
+stop() { printf '{"error":"%s"}\n' "$1" >&2; exit 1; }
+site=$1 key=$2
+[[ $site =~ ^[a-z0-9][a-z0-9-]{0,99}$ && $key =~ ^[A-Za-z0-9_-]+$ ]] || stop copy_arguments_invalid
+unit=/etc/systemd/system/pirate-web2-$site.service setup=/var/lib/pirate-web2-setup/$site
+boot=community-upgrade-$site.service
 [ "$(id -u)" = 0 ] || stop run_as_root
+roots() { [ ! -L "$1" ] && [ "$2" "$1" ] && [ "$(stat -c %u -- "$1")" = 0 ]; }
 [ -f "$unit" ] && [ -f "$setup/lock" ] && [ -f "$setup/steps.json" ] || stop site_not_found
+roots "$setup" -d && roots "$unit" -f && roots "$setup/lock" -f && roots "$setup/steps.json" -f || stop root_files_unsafe
+[ "$(stat -c %s -- "$setup/steps.json")" -le 16777216 ] || stop setup_record_too_large
+finished() {
+  local path
+  for path in "/etc/systemd/system/$boot" "/etc/systemd/system/multi-user.target.wants/$boot"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then stop upgrade_unfinished; fi
+  done
+}
+finished
 exec 9<"$setup/lock"
 flock -n 9 || stop setup_or_upgrade_running
-service=$(sed -n 's|^ExecStart=.*/web2-service-boot\\.ts \\(/[^ ]*\\)$|\\1|p' "$unit")
+finished
+found=$(sed -n 's|^ExecStart=\(/[^ ]*\)/toolchain/node --import [^ ]* \1/source/deploy/linux/web2-service-boot\.ts \(/[^ ]*\)$|\1 \2|p' "$unit")
 user=$(sed -n 's/^User=//p' "$unit")
-[ -n "$service" ] && [ -n "$user" ] || stop installed_unit_unknown
-as_service() { setpriv --reuid "$user" --regid "$(id -g "$user")" --clear-groups env -i HOME=/ PATH=/usr/bin:/bin "$@"; }
-cd /
-release=$(as_service /usr/bin/python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["body"]["root"])' "$service" </dev/null) || stop site_configuration_unreadable
+[[ $found =~ ^[^[:space:]]+\ [^[:space:]]+$ && $user =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || stop installed_unit_unknown
+read -r release service <<<"$found"
+uid=$(id -u -- "$user") gid=$(id -g -- "$user")
+[ "$uid" != 0 ] || stop installed_unit_unknown
+as_service() { setpriv --reuid "$uid" --regid "$gid" --clear-groups env -i HOME=/ PATH=/usr/bin:/bin "$@" 9<&-; }
 program=$release/source/deploy/linux/web2-community-copy-cli.ts
-as_service test -f "$program" || stop version_cannot_copy
-as_service nice -n 10 "$release/toolchain/node" --import "$release/toolchain/node_modules/tsx/dist/loader.mjs" "$program" \\
+as_service test -f "$program" </dev/null || stop version_cannot_copy
+as_service nice -n 10 "$release/toolchain/node" --import "$release/toolchain/node_modules/tsx/dist/loader.mjs" "$program" \
   "$site" "$service" "/var/lib/pirate-web2-keys/$site" "$setup" "$key" <"$setup/steps.json"
 `;
 
@@ -52,6 +72,7 @@ export async function createKey(file: string) {
     next: "Move the private key away from this machine and keep it twice. Without it every copy is worthless." };
 }
 
+const SIGNALS = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
 const PARTIAL = /^\..+\.partial$/;
 
 export async function pull(input: { server: string; site: string; publicKeyFile: string; folder: string; ssh?: string }): Promise<Record<string, unknown>> {
@@ -69,7 +90,7 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
     "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=15", "-oServerAliveCountMax=8", "--", server,
     `sudo -n bash -s -- ${site} ${publicKeyArgument(publicKey)}`], { stdio: ["pipe", "pipe", "pipe"] });
   try {
-    let said = "", header: CopyHeader | undefined, bytes = 0;
+    let said = "", header: CopyHeader | undefined, bytes = 0, end = Buffer.alloc(0);
     child.stderr.on("data", (part: Buffer) => { said = (said + part).slice(-(16 * 1024 ** 2)); });
     child.stdin.on("error", () => {}); // The exit code tells.
     child.stdin.end(SERVER_SCRIPT);
@@ -77,7 +98,7 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
     exit.catch(() => {});
     let incomplete: unknown;
     try {
-      for await (const part of wholeCopy(child.stdout, value => { header = value; })) { await file.writeFile(part); bytes += part.length; }
+      for await (const part of wholeCopy(child.stdout, value => { header = value; })) { await file.writeFile(part); bytes += part.length; end = Buffer.from(part.subarray(-32)); }
     } catch (error) { incomplete = error; child.kill(); child.stdout.resume(); }
     const code = await exit;
     let answer: Record<string, unknown> = {};
@@ -87,6 +108,8 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
     if (/^E[A-Z0-9]+$/.test((incomplete as NodeJS.ErrnoException | undefined)?.code ?? "")) throw incomplete;
     check(!incomplete && code === 0 && answer.status === "copied" && header, "copy_incomplete", { server: said.trim().slice(-500) });
     check(header.site === site && header.recipient === recipientOf(publicKey), "copy_not_the_one_asked_for");
+    // The digest is the end of the stream. The server told both on the other channel.
+    check(answer.sha256 === end.toString("hex") && answer.bytes === bytes && answer.createdAt === header.createdAt, "copy_not_what_the_server_sent");
     await file.sync();
     const name = `${site}-${header.createdAt.replace(/\.\d+Z$/, "Z").replaceAll(":", "-")}.copy`;
     // Only a whole copy gets this name, and an existing file is never replaced.
@@ -101,25 +124,36 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
   }
 }
 
-/** Decrypts a copy into a new folder and checks each database in it. */
+/** Decrypts a copy into a new folder and checks each database in it. The folder
+ * stays only if all of the copy was right. */
 export async function openCopy(input: { copy: string; privateKeyFile: string; folder: string }) {
   const folder = resolve(input.folder), key = await readFile(input.privateKeyFile);
   await mkdir(folder, { mode: 0o700 });
-  let files = 0, databases = 0;
-  for await (const { path, content } of copyFiles(input.copy, key)) {
-    check(path.split("/").every(part => part && part !== "." && part !== ".." && !part.includes("\0")), "copy_path_invalid");
-    const target = join(folder, path);
-    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    const file = await open(target, "wx", 0o600);
-    try { for await (const part of content) await file.writeFile(part); await file.sync(); } finally { await file.close(); }
-    files++;
-    if (!/\.(sqlite3?|db)$/.test(path)) continue;
-    const db = new DatabaseSync(target, { readOnly: true });
-    try { check((db.prepare("PRAGMA integrity_check(1)").get() as { integrity_check?: string }).integrity_check === "ok", "copy_database_damaged", { path }); }
-    finally { db.close(); }
-    databases++;
+  const stopped = () => { rmSync(folder, { recursive: true, force: true }); process.exit(1); };
+  for (const signal of SIGNALS) process.once(signal, stopped);
+  let files = 0, databases = 0, header: CopyHeader | undefined;
+  try {
+    for await (const { path, content } of copyFiles(input.copy, key, value => { header = value; })) {
+      check(path.split("/").every(part => part && part !== "." && part !== ".." && !part.includes("\0")), "copy_path_invalid");
+      const target = join(folder, path);
+      await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      const file = await open(target, "wx", 0o600);
+      try { for await (const part of content) await file.writeFile(part); await file.sync(); } finally { await file.close(); }
+      files++;
+      if (!/\.(sqlite3?|db)$/.test(path)) continue;
+      const db = new DatabaseSync(target, { readOnly: true });
+      try { check((db.prepare("PRAGMA integrity_check(1)").get() as { integrity_check?: string }).integrity_check === "ok", "copy_database_damaged", { path }); }
+      finally { db.close(); }
+      databases++;
+    }
+  } catch (error) {
+    await rm(folder, { recursive: true, force: true });
+    throw error;
+  } finally {
+    key.fill(0);
+    for (const signal of SIGNALS) process.off(signal, stopped);
   }
-  return { status: "opened", folder, files, databases };
+  return { status: "opened", site: header!.site, createdAt: header!.createdAt, folder, files, databases };
 }
 
 const COMMANDS: Record<string, [options: string[], run: (o: Record<string, string>) => Promise<unknown>]> = {

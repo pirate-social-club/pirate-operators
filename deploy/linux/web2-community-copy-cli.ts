@@ -4,11 +4,10 @@
  * Standard output is the encrypted copy. The result, or the refusal, is one line
  * of JSON on standard error. Standard input is setup's `steps.json`, which only
  * root can read. */
-import { rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
-import { CopyRefused, copyWork, writeCommunityCopy } from "./community-copy.ts";
+import { CopyRefused, copyWork, removeCopyWork, writeCommunityCopy } from "./community-copy.ts";
 import { policyFiles } from "./community-copy-files.ts";
 import { readPublicKey, SITE } from "./community-copy-format.ts";
 import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
@@ -30,8 +29,7 @@ async function main([site = "", service = "", keys = "", setup = "", publicKey =
 
   // A signal ends this process without its `finally` blocks.
   for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) process.on(signal, () => {
-    rmSync(join(state, copyWork()), { recursive: true, force: true });
-    process.exit(1);
+    void removeCopyWork(join(state, copyWork())).finally(() => process.exit(1));
   });
   return writeCommunityCopy({ site, publicKey: readPublicKey(publicKey), out: process.stdout, state, keys, setup, steps,
     policy: policyFiles(policy) });

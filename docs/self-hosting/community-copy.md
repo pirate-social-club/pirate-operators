@@ -23,15 +23,21 @@ node harness/community-copy.ts pull --server ADMIN@SERVER --site SITE \
 
 It asks no questions, so a daily timer can run it. For that, the SSH key of the timer and `sudo` on the server must work without a password. Such an SSH key gives full control of the server, so protect the machine as you protect the server. The server's host key must already be known. The server needs a release that contains this command, or it answers `version_cannot_copy`.
 
-A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at which it began, in UTC. It gets that name only after all of it arrived, its checksum was right and the server reported success. Anything else is removed, and the command ends with code 1. A file that ends in `.partial` is never a copy. One can stay when you stop the command, and a run on a later day removes it. Let the timer tell you when the command fails, because a failed copy leaves only the older ones.
+A finished copy is one file, `SITE-2026-12-24T05-40-12Z.copy`, with the time at which it began, in UTC. It gets that name only after all of it arrived, its checksum was right and its length and checksum were the ones that the server reported. Anything else is removed, and the command ends with code 1. A file that ends in `.partial` is never a copy. One can stay when you stop the command, and a run on a later day removes it. Let the timer tell you when the command fails, because a failed copy leaves only the older ones.
 
 The command never removes an old copy. Do that yourself, and watch the room on this machine: each copy contains all media.
 
 ## What it needs and does on the server
 
-The databases are copied to the server's disk first, one file each, then sent and removed. They are readable there meanwhile, in a private folder. If the server loses power or the copy is killed, that folder stays until the site starts again or the next copy begins. The command checks before it writes anything that this leaves 2 GiB free, and otherwise refuses with `copy_space_insufficient`. Media is sent from where it lies and needs no room, whatever its size. An upgrade or setup cannot run at the same time as a copy.
+The databases are copied to the server's disk first, one file each, then sent and removed. They are readable there meanwhile, in a private folder. If the server loses power or the copy is killed, that folder stays until the site starts again or the next copy begins. The command checks before it writes anything that this leaves 2 GiB free, and otherwise refuses with `copy_space_insufficient`. Media is sent from where it lies and needs no room, whatever its size. An upgrade or setup cannot run at the same time as a copy, and while an upgrade or a restore is unfinished the command refuses with `upgrade_unfinished` or `copy_upgrade_unfinished`. Finish it first, then pull again.
 
-The databases are copied within moments of each other, but not at one instant. Media that the site deletes during the copy can be missing while its record is still there.
+Media goes first, while the site runs. Then all databases are copied as they are at one moment, with the media that was added since, so a record and its media belong together. The date in the name is when the command began, so with much media the databases are newer than it.
+
+Three limits are accepted:
+
+- A copy has no signature of its sender. Whoever can write to the folder with the copies, and has the `.pub` file, can put a false copy in its place.
+- An older copy can be put in the place of a newer one. `open` shows the site and the date that are inside the copy, so compare them with the name.
+- A `.partial` file can stay when the command is killed.
 
 ## What is left out
 
@@ -53,4 +59,4 @@ Do this once with the first copy, and again now and then, on a machine that may 
 node harness/community-copy.ts open --copy FILE --private-key community-copy-key --to NEW_FOLDER
 ```
 
-It decrypts everything, checks each database and refuses a copy that was changed or cut. Delete `NEW_FOLDER` afterwards.
+It shows the site and the date of the copy, decrypts everything, checks each database and the checksum, and refuses a copy that was changed or cut. If it fails, it removes `NEW_FOLDER`. Otherwise delete that folder yourself afterwards.

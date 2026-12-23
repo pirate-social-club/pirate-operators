@@ -22,11 +22,10 @@ export const FILES: Record<CopyRoot, RegExp[]> = {
     // Keys that host setup makes once. swarm-auth.txt is a token.
     each("inputs/", "(publisher|operator|live-feed|drawing)\\.hex|readback\\.key|server\\.(key|crt)|upstream-ca\\.crt|probe-plan\\.json"),
     each("plans/", `web2-(original|original-native|launch|start-intent|binding-intent|bound-runtime|upgrade|upgrade-(completed|predecessor-${HEX}|` +
-      "journal|staged|bound-runtime|admission|prior-admission|prior-launch)|restore-(completed|journal)|" +
+      "staged|bound-runtime|admission|prior-admission|prior-launch)|restore-completed|" +
       "(publishing|private-practice)-activation-(applied|restart)|renewal-(promotion|cutover))\\.json|web2-upgrade-prior-ingress\\.caddyfile"),
     each(`plans/renewal-archives/${HEX}/`, "web2-renewal-promotion\\.json|(previous|successor)/(managed|web2-(signing-[a-z]+|renewal-[a-z0-9-]+))\\.json"),
     each("admission/", "web2-(host-admission|publishing-activation|private-practice-activation)\\.json"),
-    each("maintenance/", "maintenance-guard\\.json"),
     each("provision/", `commitment\\.json|provision-receipt-${HEX}\\.json|bee-client-pack\\.json|` +
       "attempts/[\\w-]+/(attempt|(request|start|end|signed)-[a-z-]+)\\.json"),
     each("service/", "web2-(local-installation|runtime-profile)\\.json"),

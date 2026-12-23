@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { createWriteStream } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { Miniflare } from "miniflare";
-import { clearCopyWork } from "../deploy/linux/community-copy.ts";
+import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
+import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { createKey, openCopy, pull } from "../harness/community-copy.ts";
 
@@ -66,6 +68,7 @@ const site = (state: string) => new Miniflare({
       const url = new URL(request.url), n = Number(url.searchParams.get("n"));
       if (url.pathname === "/begin") {
         await env.DB.batch(["CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
+          "CREATE TABLE media(key TEXT PRIMARY KEY, sha TEXT)",
           "CREATE TABLE debits(id INTEGER PRIMARY KEY AUTOINCREMENT, credit INTEGER)"].map(sql => env.DB.prepare(sql)));
         for (let i = 0; i < 16; i++) await env.DB.batch([
           env.DB.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO credits(filler) SELECT randomblob(4096) FROM n"),
@@ -73,6 +76,7 @@ const site = (state: string) => new Miniflare({
         await env.DB.batch(["CREATE TABLE community_sessions(session_hash TEXT PRIMARY KEY, csrf_token TEXT)",
           "CREATE TABLE login_challenges(challenge_id TEXT PRIMARY KEY, message TEXT)",
           "INSERT INTO community_sessions VALUES('one','${MARKER}')", "INSERT INTO login_challenges VALUES('one','${MARKER}')"].map(sql => env.DB.prepare(sql)));
+        if (url.searchParams.has("empty")) return new Response("done");
         const upload = await env.MEDIA.createMultipartUpload("large"), part = new Uint8Array(5 * 1024 ** 2).fill(7);
         await upload.complete([await upload.uploadPart(1, part), await upload.uploadPart(2, new Uint8Array(1000).fill(8))]);
       }
@@ -80,17 +84,21 @@ const site = (state: string) => new Miniflare({
         env.DB.prepare("INSERT INTO credits(filler) VALUES(randomblob(4096))"),
         env.DB.prepare("INSERT INTO debits(credit) SELECT max(id) FROM credits")]);
       if (url.pathname === "/media") {
-        const bytes = crypto.getRandomValues(new Uint8Array(20000));
-        await env.MEDIA.put("song-" + n % 40, bytes, { customMetadata: { sha: await sha(bytes) } });
-        if (n % 3 === 0) await env.MEDIA.delete("song-" + (n + 20) % 40);
+        // As the site does: a row always has its object, first written and last removed.
+        const bytes = crypto.getRandomValues(new Uint8Array(20000)), hash = await sha(bytes);
+        await env.MEDIA.put("song-" + n, bytes, { customMetadata: { sha: hash } });
+        await env.DB.prepare("INSERT INTO media VALUES(?,?)").bind("song-" + n, hash).run();
+        await env.DB.prepare("DELETE FROM media WHERE key=?").bind("song-" + (n - 20)).run();
+        await env.MEDIA.delete("song-" + (n - 20));
       }
       if (url.pathname === "/check") {
         const objects = [];
         for (const { key } of (await env.MEDIA.list()).objects) {
           const found = await env.MEDIA.get(key), bytes = await found.arrayBuffer();
-          objects.push({ key, size: bytes.byteLength, right: key === "large" || await sha(bytes) === found.customMetadata.sha });
+          objects.push({ key, sha: found.customMetadata?.sha, size: bytes.byteLength, right: key === "large" || await sha(bytes) === found.customMetadata.sha });
         }
-        return Response.json({ objects, ...await env.DB.prepare(
+        const { results: media } = await env.DB.prepare("SELECT key, sha FROM media").all();
+        return Response.json({ objects, media, ...await env.DB.prepare(
           "SELECT (SELECT count(*) FROM credits) AS credits, (SELECT max(id) FROM credits) AS last, (SELECT count(*) FROM debits) AS debits, " +
           "(SELECT count(*) FROM debits JOIN credits ON credits.id=debits.credit) AS pairs, " +
           "(SELECT count(*) FROM community_sessions)+(SELECT count(*) FROM login_challenges) AS signedIn").first() });
@@ -150,7 +158,9 @@ ${line}
   assert.deepEqual(await leftovers(), [], "nothing stays on the server");
 
   const opened = join(folder, "opened");
-  await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
+  const about = await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
+  assert.equal(about.site, SITE);
+  assert.equal(`${SITE}-${about.createdAt.slice(0, 19).replaceAll(":", "-")}Z.copy`, basename(done.copy));
   for (const [path, text] of Object.entries(KEPT)) assert.equal(await readFile(join(opened, path), "utf8"), text);
   assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
   // Neither a token, nor an unknown file, nor a session is in it, under any name,
@@ -164,13 +174,17 @@ ${line}
   const returned = site(join(opened, "state"));
   t.after(() => returned.dispose());
   const found = JSON.parse(await call(returned, "/check")) as
-    { objects: { key: string; size: number; right: boolean }[]; credits: number; last: number; debits: number; pairs: number; signedIn: number };
+    { objects: { key: string; sha?: string; size: number; right: boolean }[]; media: { key: string; sha: string }[]; credits: number; last: number; debits: number; pairs: number; signedIn: number };
   assert.equal(found.signedIn, 0);
   assert.equal(found.credits, found.last);
   assert.equal(found.debits, found.credits);
   assert.equal(found.pairs, found.credits);
   assert(found.credits >= 8000 + before && found.credits <= 8000 + written, `${found.credits} rows, ${before} to ${written} written`);
   assert(found.objects.length > 10 && found.objects.every(row => row.right), JSON.stringify(found.objects.filter(row => !row.right)));
+  // The database and the media are of one moment: each row still has its object.
+  const kept = new Map(found.objects.map(row => [row.key, row.sha]));
+  assert(found.media.length > 10);
+  assert.deepEqual(found.media.filter(row => kept.get(row.key) !== row.sha), []);
   assert.equal(found.objects.find(row => row.key === "large")!.size, 5 * 1024 ** 2 + 1000);
 
   // Nothing that failed or is cut off gets a name, and the good copy stays.
@@ -180,11 +194,21 @@ ${line}
     ["ssh-cut", "copy 2>/dev/null | head -c 3000000", "copy_incomplete"],
     ["ssh-lost", "copy; exit 255", "copy_incomplete"],
     ["ssh-full", "copy 1000000000", "copy_space_insufficient"],
+    // What arrived is not what the server says it sent.
+    ["ssh-other", `copy 2> >(sed 's/"bytes":/"bytes":1/' >&2)`, "copy_not_what_the_server_sent"],
   ];
   for (const [name, line, code] of failing) {
     await assert.rejects(run(await ssh(name, line)), (error: Error) => error.message === code, name);
     assert.deepEqual(await readdir(copies), names, name);
     assert.deepEqual(await leftovers(), [], name);
+  }
+
+  // No copy while an upgrade or a restore is unfinished.
+  for (const name of ["state/plans/web2-upgrade-journal.json", "state/plans/web2-restore-journal.json",
+    "state/maintenance/maintenance-guard.json", "state/control/active-web2-service.json"]) {
+    await put(folder, { [name]: "{\"ownerKind\":\"web2-upgrade-cli\"}" });
+    await assert.rejects(run(await ssh("ssh-good", "copy")), /copy_upgrade_unfinished/, name);
+    await rm(join(folder, name));
   }
 
   // The policy names a key that is in none of the folders.
@@ -210,6 +234,59 @@ ${line}
   await assert.rejects(openCopy({ copy: bad, privateKeyFile: privateKey, folder: join(folder, "bad-2") }), /copy_incomplete/);
   const other = await createKey(join(folder, "other-key"));
   await assert.rejects(openCopy({ copy: done.copy, privateKeyFile: other.privateKey, folder: join(folder, "bad-3") }), /copy_made_for_another_key/);
+  // Only the digest at the end is wrong, or something follows it.
+  const digest = Buffer.from(bytes);
+  digest[digest.length - 1]! ^= 1;
+  for (const [name, content] of [["bad-4", digest], ["bad-5", Buffer.concat([bytes, Buffer.of(0)])]] as const) {
+    await writeFile(bad, content);
+    await assert.rejects(openCopy({ copy: bad, privateKeyFile: privateKey, folder: join(folder, name) }), /copy_incomplete/);
+  }
+  assert.deepEqual((await readdir(folder)).filter(name => /^bad-/.test(name)), [], "no keys stay where opening failed");
+});
+
+/** Copies the folders in this process, and opens the copy. */
+async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: number; free: number }>) {
+  const { privateKey, publicKey } = await createKey(join(folder, "copy-key")), copy = join(folder, "a.copy"), opened = join(folder, "opened");
+  await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
+    state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
+    policy: { keys: [], tokens: [] }, readSpace });
+  await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+  return opened;
+}
+
+for (const upload of [false, true]) test(`a community without media can be copied${upload ? ", also when its first upload comes meanwhile" : ""}`, { timeout: 120_000 }, async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await put(folder, KEPT);
+  const live = site(join(folder, "state"));
+  t.after(() => live.dispose());
+  await call(live, "/begin?empty");
+  // The free room is asked for after the first look at the folders.
+  let uploads = 0;
+  const opened = await copyAndOpen(folder, async () => {
+    if (upload && !uploads++) await call(live, "/media?n=1");
+    return { device: 1, free: 2 ** 50 };
+  });
+  const returned = site(join(opened, "state"));
+  t.after(() => returned.dispose());
+  const found = JSON.parse(await call(returned, "/check")) as { objects: { key: string; right: boolean }[]; credits: number };
+  assert.equal(found.credits, 8000);
+  assert.deepEqual(found.objects.map(row => [row.key, row.right]), upload ? [["song-1", true]] : []);
+});
+
+test("a copy of any length opens, also one that ends exactly with a frame", async t => {
+  const folder = await mkdtemp(join(tmpdir(), "community-copy-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const { privateKey, publicKey } = await createKey(join(folder, "key"));
+  const FRAME = 1024 ** 2, around = 4 + JSON.stringify({ path: "file", size: FRAME }).length + 4 + JSON.stringify({ end: true }).length;
+  for (const total of [FRAME - 1, FRAME, FRAME + 1, FRAME + around, 2 * FRAME - 1, 2 * FRAME, 2 * FRAME + 1]) {
+    const copy = join(folder, `${total}.copy`), opened = join(folder, String(total)), out = createWriteStream(copy);
+    const body = Buffer.alloc(total - around, total % 251), writer = copyWriter(out, SITE, readPublicKey(await readFile(publicKey)));
+    await writer.file("file", body.length, [body]);
+    await writer.finish({});
+    await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+    assert(body.equals(await readFile(join(opened, "file"))), String(total));
+  }
 });
 
 test("the server's script finds the installation, takes its lock and works as the service account", {
@@ -247,8 +324,10 @@ test("the server's script finds the installation, takes its lock and works as th
   await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain/node_modules/tsx/dist"));
   await mkdir(join(release, "source"));
   await mkdir(join(folder, "units"));
-  await writeFile(join(folder, "units", `pirate-web2-${SITE}.service`),
-    `[Service]\nUser=${user}\nExecStart=${release}/toolchain/node --import x ${release}/source/deploy/linux/web2-service-boot.ts ${service}\n`);
+  const unit = join(folder, "units", `pirate-web2-${SITE}.service`);
+  const unitText = (name: string) => (
+    `[Service]\nUser=${name}\nExecStart=${release}/toolchain/node --import x ${release}/source/deploy/linux/web2-service-boot.ts ${service}\n`);
+  await writeFile(unit, unitText(user));
   // /run can forbid programs.
   const programs = await mkdtemp(join(tmpdir(), "community-copy-ssh-")), ssh = join(programs, "ssh");
   t.after(() => rm(programs, { recursive: true, force: true }));
@@ -278,6 +357,22 @@ exec unshare --mount bash -ec '
     "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again" });
 
   await assert.rejects(run("another-example"), /site_not_found/);
+  // Its boot unit ends for good if it meets the lock, so the copy keeps away, and
+  // says so before it says that the lock is taken.
+  const boot = join(folder, "units", `community-upgrade-${SITE}.service`);
+  await writeFile(boot, "");
+  await assert.rejects(run(), /upgrade_unfinished/);
+  await rm(boot);
+  // The program never runs as root, and root reads no file of the service account.
+  for (const text of [unitText("root"), unitText(user) + `User=${user}\n`]) {
+    await writeFile(unit, text);
+    await assert.rejects(run(), /installed_unit_unknown/);
+  }
+  await writeFile(unit, unitText(user));
+  const steps = join(folder, "setup", SITE, "steps.json");
+  await chown(steps, owner.uid, owner.gid);
+  await assert.rejects(run(), /root_files_unsafe/);
+  await chown(steps, 0, 0);
   const lock = join(folder, "setup", SITE, "lock");
   const held = execFileSync("bash", ["-c", `exec 9<"$1"; flock -n 9; (sleep 30) >/dev/null 2>&1 & echo $!`, "-", lock], { encoding: "utf8" }).trim();
   try { await assert.rejects(run(), /setup_or_upgrade_running/); } finally { process.kill(Number(held)); }

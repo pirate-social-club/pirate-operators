@@ -74,10 +74,11 @@ export function copyWriter(out: Writable, site: string, publicKey: KeyObject, no
   async function put(part: Buffer) {
     // A copy, because the caller may use its buffer again.
     pending.push(Buffer.from(part)); held += part.length;
-    if (held < FRAME) return;
+    // A full frame waits, because it can be the last one, which has its own mark.
+    if (held <= FRAME) return;
     const all = Buffer.concat(pending);
     let at = 0;
-    for (; all.length - at >= FRAME; at += FRAME) await frame(all.subarray(at, at + FRAME), false);
+    for (; all.length - at > FRAME; at += FRAME) await frame(all.subarray(at, at + FRAME), false);
     pending = [Buffer.from(all.subarray(at))]; held = all.length - at;
   }
   const record = (value: unknown) => {
@@ -143,10 +144,11 @@ export async function* wholeCopy(source: AsyncIterable<Buffer>, header: (value: 
 }
 
 /** Decrypts a copy and gives its files in order. Nothing is given that was not
- * authenticated, and it fails unless the last frame and the end mark are there. */
-export async function* copyFiles(file: string, privateKeyPem: Buffer): AsyncGenerator<{ path: string; size: number; content: AsyncGenerator<Buffer> }> {
+ * authenticated, and it fails unless the last frame, the end mark and the digest
+ * are there and nothing follows. `about` runs before the first file. */
+export async function* copyFiles(file: string, privateKeyPem: Buffer, about: (header: CopyHeader) => void): AsyncGenerator<{ path: string; size: number; content: AsyncGenerator<Buffer> }> {
   const privateKey = rsa(createPrivateKey(privateKeyPem));
-  const source = createReadStream(file)[Symbol.asyncIterator]();
+  const source = wholeCopy(createReadStream(file), about);
   let have: Buffer = Buffer.alloc(0);
   async function need(size: number) {
     if (have.length < size) {
@@ -163,57 +165,65 @@ export async function* copyFiles(file: string, privateKeyPem: Buffer): AsyncGene
     have = have.subarray(size);
     return part;
   }
-  let found = copyHeader(have);
-  while (!found) {
-    const { value, done } = await source.next();
-    assert(!done, "copy_incomplete");
-    have = Buffer.concat([have, value as Buffer]);
-    found = copyHeader(have);
-  }
-  const { header, length } = found;
-  assert(header.recipient === recipientOf(createPublicKey(privateKey)), "copy_made_for_another_key");
-  const aad = sha256(await need(length));
-  const key = privateDecrypt({ key: privateKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, Buffer.from(header.wrappedKey, "base64"));
-  assert(key.length === 32, "copy_format_invalid");
-
-  let index = 0, ended = false, plain: Buffer = Buffer.alloc(0);
-  async function frame() {
-    assert(!ended, "copy_format_invalid");
-    const mark = (await need(1))[0]!, size = (await need(4)).readUInt32BE();
-    assert(mark <= 1 && size <= FRAME, "copy_format_invalid");
-    const sealed = await need(size + TAG);
-    ended = mark === 1;
-    const cipher = createDecipheriv("aes-256-gcm", key, nonce(index++, ended), { authTagLength: TAG });
-    cipher.setAAD(aad); cipher.setAuthTag(sealed.subarray(size));
-    let opened: Buffer;
-    try { opened = Buffer.concat([cipher.update(sealed.subarray(0, size)), cipher.final()]); }
-    catch { throw new Error("copy_changed"); }
-    plain = Buffer.concat([plain, opened]);
-  }
-  async function take(size: number) {
-    while (plain.length < size) await frame();
-    const part = plain.subarray(0, size);
-    plain = plain.subarray(size);
-    return part;
-  }
-  async function* content(size: number) {
-    for (let left = size; left > 0;) {
-      if (!plain.length) await frame();
-      const part = await take(Math.min(left, plain.length));
-      left -= part.length;
-      yield part;
+  let key: Buffer | undefined;
+  try {
+    let found = copyHeader(have);
+    while (!found) {
+      const { value, done } = await source.next();
+      assert(!done, "copy_incomplete");
+      have = Buffer.concat([have, value as Buffer]);
+      found = copyHeader(have);
     }
+    const { header, length } = found;
+    assert(header.recipient === recipientOf(createPublicKey(privateKey)), "copy_made_for_another_key");
+    const aad = sha256(await need(length));
+    key = privateDecrypt({ key: privateKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, Buffer.from(header.wrappedKey, "base64"));
+    assert(key.length === 32, "copy_format_invalid");
+
+    let index = 0, ended = false, plain: Buffer = Buffer.alloc(0);
+    async function frame() {
+      assert(!ended, "copy_format_invalid");
+      const mark = (await need(1))[0]!, size = (await need(4)).readUInt32BE();
+      assert(mark <= 1 && size <= FRAME, "copy_format_invalid");
+      const sealed = await need(size + TAG);
+      ended = mark === 1;
+      const cipher = createDecipheriv("aes-256-gcm", key!, nonce(index++, ended), { authTagLength: TAG });
+      cipher.setAAD(aad); cipher.setAuthTag(sealed.subarray(size));
+      let opened: Buffer;
+      try { opened = Buffer.concat([cipher.update(sealed.subarray(0, size)), cipher.final()]); }
+      catch { throw new Error("copy_changed"); }
+      plain = Buffer.concat([plain, opened]);
+    }
+    async function take(size: number) {
+      while (plain.length < size) await frame();
+      const part = plain.subarray(0, size);
+      plain = plain.subarray(size);
+      return part;
+    }
+    async function* content(size: number) {
+      for (let left = size; left > 0;) {
+        if (!plain.length) await frame();
+        const part = await take(Math.min(left, plain.length));
+        left -= part.length;
+        yield part;
+      }
+    }
+    for (;;) {
+      const size = (await take(4)).readUInt32BE();
+      assert(size <= MAX_LINE, "copy_format_invalid");
+      const row = JSON.parse((await take(size)).toString()) as { path?: string; size?: number; end?: true };
+      if (row.end) break;
+      assert(typeof row.path === "string" && Number.isSafeInteger(row.size) && row.size! >= 0, "copy_format_invalid");
+      const body = content(row.size!);
+      yield { path: row.path, size: row.size!, content: body };
+      for await (const _ of body); // Whatever the caller did not read.
+    }
+    assert(ended && !plain.length, "copy_format_invalid");
+    // `wholeCopy` compares the digest when the source ends.
+    await need(DIGEST);
+    assert(!have.length && (await source.next()).done, "copy_incomplete");
+  } finally {
+    key?.fill(0);
+    await source.return(undefined);
   }
-  for (;;) {
-    const size = (await take(4)).readUInt32BE();
-    assert(size <= MAX_LINE, "copy_format_invalid");
-    const row = JSON.parse((await take(size)).toString()) as { path?: string; size?: number; end?: true };
-    if (row.end) break;
-    assert(typeof row.path === "string" && Number.isSafeInteger(row.size) && row.size! >= 0, "copy_format_invalid");
-    const body = content(row.size!);
-    yield { path: row.path, size: row.size!, content: body };
-    for await (const _ of body); // Whatever the caller did not read.
-  }
-  assert(ended && !plain.length, "copy_format_invalid");
-  key.fill(0);
 }
