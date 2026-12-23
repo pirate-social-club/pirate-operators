@@ -3111,6 +3111,18 @@ test(
     const fence = join(h.planDir, "web2-private-practice-activation-restart.json");
     const intent = await readFile(fence, "utf8");
     await reopen();
+    // The chain changes after the start. The wait asks only this server, so the
+    // full check that follows it has to refuse, and nothing is attested.
+    const resumed = service.resumeOriginal();
+    resumed.catch(() => {});
+    while ((await h.docker.readState()).startCount === before.startCount)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    offline.register(false);
+    await assert.rejects(resumed);
+    await absent("publishing");
+    await absent("private-practice");
+    offline.register();
+    await reopen();
     await service.resumeOriginal();
     assert.equal((await service.status(h.selection)).state, "running");
     const after = await h.docker.readState();
