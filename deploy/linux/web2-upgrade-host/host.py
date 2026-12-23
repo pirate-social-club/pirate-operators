@@ -351,12 +351,13 @@ class Host(Machine):
 
     def arm(self):
         """Only what the owner has signed goes on, so it never opens a page. Exit 1
-        and 4 mean that the old site runs."""
+        and 4 mean that the old site runs. Every other end is tried again without a
+        limit, because a network or a chain can be away for longer than any."""
         unit = self.boot_unit()
         write(SYSTEM / unit, "\n".join([
             "[Unit]", f"Description=Finish the interrupted community upgrade ({self.id})",
             "Wants=network-online.target", "After=network-online.target docker.service",
-            "StartLimitIntervalSec=2h", "StartLimitBurst=6", "",
+            "StartLimitIntervalSec=0", "",
             "[Service]", "Type=simple", f"ExecStart={shlex.join([*self.command, '--continue'])}",
             "Restart=on-failure", "RestartSec=60", "RestartPreventExitStatus=1", "SuccessExitStatus=4", "",
             "[Install]", "WantedBy=multi-user.target", ""]), 0o644)

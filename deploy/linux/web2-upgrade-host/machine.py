@@ -114,6 +114,11 @@ class Machine:
             raise Stop(reason) from None
         kept.append(fd)
 
+    def unlock(self):
+        for kept in (self.locks, self.private):
+            while kept:
+                os.close(kept.pop())
+
     def save(self, name, value):
         self.done[name] = value
         write(self.state / "steps.json", json.dumps(self.done))

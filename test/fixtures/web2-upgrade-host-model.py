@@ -51,6 +51,7 @@ class Server:
         self.on, self.boot, self.journal, self.moving = {WEB, AGENT}, 1, None, None
         self.phases, self.fail_at, self.always, self.cut, self.after = phases, fail_at, always, cut, after
         self.count, self.trace, self.lock, self.armed = 0, [], "service", False
+        self.locks, self.private, self.locked = [], [], 0
         self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2, "service": "/service.json"}, "/", Path("/")
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
@@ -83,7 +84,8 @@ class Server:
             self.lock = "service"
 
     # What the command uses of Host.
-    def open(self): pass
+    def open(self): self.locked = 1
+    def unlock(self): self.locked = 0
     def clear_copies(self): pass
     def drop_stop_rule(self, unit): pass
     def repeat(self): return "the same command"
@@ -627,16 +629,78 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(command(s, "--continue"), 4)
         self.ends(s, 1)
 
-    def test_the_boot_unit_has_a_fixed_number_of_rounds_after_each_start(self):
-        s = Server(fail_at="created", always=True)
+    def boots(self, s, until):
+        """The server restarts and systemd obeys the real unit. `until(clock)` is
+        called before each try. The times of the tries, in seconds."""
+        text = []
+        with (mock.patch.object(host, "write", lambda path, data, mode: text.append(data)), mock.patch.object(host.Host, "systemctl", lambda *_: None),
+              mock.patch.object(host.Host, "sync_enablement", lambda _: None)):
+            host.Host("site", "0" * 64, ["community-upgrade"]).arm()
+        rule = dict(line.split("=", 1) for line in text[0].splitlines() if "=" in line)
+        self.assertEqual(rule["Restart"], "on-failure")
+        window = {"0": 0, "2h": 7200, "10s": 10}[rule.get("StartLimitIntervalSec", "10s")]
+        good = [0, *map(int, rule["SuccessExitStatus"].split())]
+        final = list(map(int, rule["RestartPreventExitStatus"].split()))
+        clock, tries = [0], []
+        def sleep(seconds):
+            self.assertEqual(s.locked, 0, "a person cannot repeat the command while the boot unit waits")
+            clock[0] += seconds
+        s.restart()
+        with mock.patch.object(cli.time, "sleep", sleep):
+            while s.armed and clock[0] < 48 * 3600:
+                if window and len([t for t in tries if t > clock[0] - window]) >= int(rule.get("StartLimitBurst", 5)):
+                    break
+                until(clock[0])
+                tries.append(clock[0])
+                code = command(s, "--continue")
+                if code in good or code in final:
+                    break
+                clock[0] += int(rule["RestartSec"])
+        return tries
+
+    def held(self, **options):
+        s = Server(**options)
+        s.cut, s.after = 1 + next(n for n, name in enumerate(self.trace(**options)) if name == "save held"), True
+        with self.assertRaises(Cut):
+            command(s)
+        s.cut = None
+        return s
+
+    def trace(self, **options):
+        whole = Server(**options)
+        command(whole)
+        return whole.trace
+
+    def test_the_boot_unit_waits_for_a_lock_that_is_taken(self):
+        """A backup or host setup holds it for three hours. The lock is a real one."""
+        for reason in ("setup_or_backup_running", "upgrade_already_running"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as folder:
+                s, path, other = self.held(), Path(folder) / "lock", host.Host("site", "0" * 64)
+                other.lock(path, reason, other.locks)
+                s.open = lambda: host.Machine.lock(s, path, reason, s.locks)
+                s.unlock = lambda: host.Machine.unlock(s)
+                def until(clock):
+                    s.unlock()  # The process of the last try is gone.
+                    if clock >= 3 * 3600:
+                        other.unlock()
+                tries = self.boots(s, until)
+                s.unlock()
+                self.assertGreater(len(tries), 6)
+                self.assertLess(tries[-1], 3 * 3600 + 60)
+                self.ends(s, 2)
+
+    def test_the_boot_unit_outlasts_a_network_that_is_away_for_a_day(self):
+        s = self.held(fail_at="created", always=True)
         s.refuse.add("rollback")
-        self.assertEqual(command(s), 5)
-        self.assertEqual([command(s, "--continue") for _ in range(8)], [5] * 6 + [1] * 2)
-        self.assertTrue(s.armed)
-        s.refuse.clear()
-        with mock.patch.object(cli, "boot_id", lambda: "the next start"):
-            self.assertEqual(command(s, "--continue"), 4)
+        def until(clock):
+            if clock >= 24 * 3600:
+                s.fail_at = None
+                s.refuse.clear()
+        tries = self.boots(s, until)
         self.ends(s, 1)
+        self.assertEqual(tries[1:6], [60, 120, 180, 240, 300], "the first tries follow quickly")
+        self.assertLess(len(tries), 160, "a long failure must not fill the disk with receipts")
+        self.assertLess(tries[-1], 24 * 3600 + 660)
 
     def test_a_restart_never_opens_the_page_or_begins_an_upgrade(self):
         s = Server()

@@ -115,7 +115,7 @@ The new version starts no work of its own before the upgrade is finished: it pos
 
 The warning `public_address_not_reached` means that the site answers on the server, but the server cannot reach it at its public address. That is normal behind some routers. Open the site from another network to be sure.
 
-After each start, the server tries at most six times to finish by itself. Then it waits for you to repeat the command.
+After a restart, the server tries to finish by itself until it succeeds, also when the network, the chain or a lock is away for hours. It waits one minute between two tries, and about ten minutes after six failures. You can repeat the command at any time; `upgrade_already_running` means that a try is at work.
 
 If you finished the upgrade by hand, then began a restore by hand and that was cut, `community-upgrade` ends with 5 and `going_back_incomplete`, because only you may give up what members did since. Finish that restore yourself, then repeat `community-upgrade`:
 

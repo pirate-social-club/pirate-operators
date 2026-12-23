@@ -19,6 +19,8 @@
 //     takes the copy of a process that still reads it, or follows a link.
 // 16. Ctrl-C ends in a traceback, claims that nothing happened while the site is
 //     down, or stops the switch halfway.
+// 17. The boot unit gives up for good over something that passes: a lock that
+//     is taken, or a network that is away for hours.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
