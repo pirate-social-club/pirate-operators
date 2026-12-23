@@ -70,7 +70,7 @@ describe("a live host with a draft", () => {
     await begin(first, "Saved only");
     await attachStems(first);
     await first.tap("Post");
-    await until(() => first.alert().includes("Your files are saved"), "the failed upload");
+    await until(() => first.alert().includes("Couldn’t upload your song."), "the failed upload");
     shut(first);
 
     const second = open();
@@ -78,27 +78,27 @@ describe("a live host with a draft", () => {
     await newPostWithDraft(second);
     second.press("Post a song");
     await until(() => second.title() === "Saved only", "the saved form");
-    expect(second.button("Start again")).toBeDefined();
+    expect(second.button("Edit song")).toBeDefined();
   });
 
-  test("unconfirmed: New post, and Song lands on Check again", async () => {
+  test("unconfirmed: New post, and Song lands on Try again", async () => {
     const { server, open, shut } = setup();
     server.fail("seal", 503);
     const first = open();
     await begin(first, "Unconfirmed");
     await attachStems(first);
     await first.tap("Post");
-    await until(() => first.button("Check again"), "the unconfirmed publish");
+    await until(() => first.button("Try again"), "the unconfirmed publish");
     await first.reopen();
     await newPostWithDraft(first);
     first.press("Post a song");
-    await until(() => first.button("Check again"), "Check again");
+    await until(() => first.button("Try again"), "Try again");
     shut(first);
 
     const second = open();
     await newPostWithDraft(second);
     second.press("Post a song");
-    await until(() => second.button("Check again"), "Check again after a reload");
+    await until(() => second.button("Try again"), "Try again after a reload");
   });
 
   test("sent: the status that arrives late stays behind Song", async () => {

@@ -1,8 +1,9 @@
 import { createEffect, createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
-import type { Hex, TypedDataDefinition } from "viem";
+import type { Address, Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import { checkUntilAnswered, type Checking } from "../../../packages/page/check-until-answered.ts";
-import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
+import type { Web2ActivationBatchData, Web2Wallet } from "../../../deploy/linux/web2-operator-inputs.ts";
+import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import {
   AddCommunityAddressPage,
   CommunityDomainsPage,
@@ -15,14 +16,18 @@ import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
   advancePublishingClockAnchor,
   createPublishingClockAnchor,
-  isExpiredPreparedPublishing,
-  isFuturePreparedPublishing,
+  activationTerms,
   publishingClockNow,
+  publishingOffer,
   publishingReview,
+  publishingTerms,
+  publishingWindow,
   requireCurrentPublishing,
+  requireSameSetup,
+  requireShownTerms,
   type PublishingClockAnchor,
 } from "./web2-publishing-review.ts";
-import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
+import { createWeb2WizardClient, type Web2Action, type Web2Snapshot, type Web2WizardView } from "./web2-api.ts";
 import { clearPendingRequest, pendingRequest, retainPendingRequest } from "./web2-storage.tsx";
 import { createSpeechKey } from "./web2-speech.tsx";
 import type { Web2SpeechOutcome } from "../server/web2-speech-setup.ts";
@@ -49,6 +54,7 @@ import {
   ConnectDomainPage,
   ConnectWalletPage,
   StoragePage,
+  type DnsRecordStatus,
   type DnsRecordView,
 } from "./setup/setup-pages.tsx";
 import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.tsx";
@@ -79,7 +85,7 @@ import {
   shouldExpireSessionLocally,
   type SessionCountdownAnchor,
 } from "./setup/session-status.ts";
-import { PublishingGapPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
+import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { StorageRow } from "./setup/storage-row.tsx";
@@ -129,6 +135,12 @@ class WalletError extends Error {
     super(message);
   }
 }
+const signatureFrom = (result: Awaited<ReturnType<Web2Wallet["signTypedData"]>>): string => {
+  if (result.status === "cancelled") throw new WalletError("not-finished", "Signing cancelled.");
+  if (result.status === "error") throw walletError(result.code);
+  return result.signature;
+};
+
 const walletError = (code: string) =>
   new WalletError(
     code === "web2_wallet_signing_unavailable"
@@ -176,7 +188,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [speechDetour, setSpeechDetour] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
   const [domainError, setDomainError] = createSignal<"invalid" | "other-server">();
-  const [dnsNotice, setDnsNotice] = createSignal<"not-found" | "check-failed">();
+  const [dnsCheckFailed, setDnsCheckFailed] = createSignal(false);
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
@@ -186,7 +198,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
   const [telegramError, setTelegramError] = createSignal<TelegramError | TelegramRefusal>();
-  const [telegramDisconnectError, setTelegramDisconnectError] = createSignal<string>();
+  const [telegramDisconnectFailed, setTelegramDisconnectFailed] = createSignal(false);
   const [ensMirrorOpen, setEnsMirrorOpen] = createSignal(false);
   const [handshakeOpen, setHandshakeOpen] = createSignal(false);
   const [ensPublish, setEnsPublish] = createSignal<EnsPublishState>();
@@ -218,25 +230,28 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const review = createMemo(() => {
     const v = view();
     if (!v || v.publishing?.authorized === true) return;
-    if (v.publishing === null) return "prepare" as const;
+    const terms = publishingTerms(v);
+    if (!terms) return;
     const anchor = publishingAnchor();
     const nowSeconds = anchor ? publishingClockNow(anchor) : Date.now() / 1000;
-    if (isExpiredPreparedPublishing(v, nowSeconds) || expiredGrant() === v.publishing.authorization.expiresAt) {
-      return "expired" as const;
-    }
-    if (isFuturePreparedPublishing(v, nowSeconds)) {
-      return "not-started" as const;
-    }
+    if (expiredGrant() === terms.expiresAt) return "expired" as const;
+    const closed = publishingWindow(v, nowSeconds);
+    if (closed) return closed;
     try {
-      return publishingReview(v, nowSeconds);
+      return v.publishing ? publishingReview(v, nowSeconds) : publishingOffer(v, nowSeconds);
     } catch {
       // An incomplete or inconsistent original cannot be displayed for consent.
     }
     return "unavailable" as const;
   });
+  const shownTerms = () => {
+    const shown = review();
+    return typeof shown === "object" ? shown : undefined;
+  };
   createEffect(
     () => {
-      const end = typeof review() === "object" ? view()?.publishing?.authorization.expiresAt : undefined;
+      const v = view();
+      const end = v && typeof review() === "object" ? publishingTerms(v)?.expiresAt : undefined;
       return end ? { end, anchor: publishingAnchor() } : undefined;
     },
     (active) => {
@@ -302,11 +317,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
   const registrationConsumed = () => operations("registration")[0]?.state === "consumed";
 
-  type PublishingGuard = Parameters<typeof createWeb2SigningWindow>[0]["publishing"];
-  const wallet = (publishing?: PublishingGuard) => {
+  const wallet = () => {
     const signingOrigin = view()?.signingOrigin;
     if (!signingOrigin) throw new WalletError("signing-unavailable", "web2_wallet_signing_unavailable");
-    return createWeb2SigningWindow({ signingOrigin, publishing });
+    return createWeb2SigningWindow({ signingOrigin });
   };
   async function checkSigningPreflight() {
     const current = snapshot();
@@ -512,15 +526,122 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     },
   );
 
-  async function sign(data: unknown, requestDigest = hashJson(data), publishing?: PublishingGuard): Promise<string> {
-    const result = await wallet(publishing).signTypedData({
+  async function sign(data: unknown): Promise<string> {
+    return signatureFrom(await wallet().signTypedData({
       expectedController: view()!.selection!.controller,
-      requestDigest: requestDigest as `0x${string}`,
+      requestDigest: hashJson(data) as Hex,
       data: data as TypedDataDefinition,
+    }));
+  }
+  /** Approval 3. Nothing is sent before the owner presses Approve. The press
+   * reserves the signing window, fixes the limits unless another tab already
+   * did, and stops before the signature if they are not the ones shown here. */
+  async function approvePublishing(shown: Web2WizardView, terms: OwnerBudgetGrant): Promise<Web2Snapshot> {
+    let session = sessionAnchor();
+    let clockAnchor = publishingAnchor();
+    let approved = shown.publishing ? shown : undefined;
+    // Another tab can finish this approval first. Then there is nothing left to sign here.
+    let done: Web2Snapshot | undefined;
+    const requireOpen = (current: Web2Snapshot) => {
+      if (!current.view.publishing?.authorized) return current;
+      done = current;
+      throw Error("web2_owner_review_changed");
+    };
+    const now = () => (clockAnchor ? publishingClockNow(clockAnchor) : Date.now() / 1000);
+    const checkCurrent = () => {
+      if (session && remainingSessionSeconds(session) === 0)
+        throw Object.assign(Error("Setup session expired. Reload the page."), { status: 403 });
+      if (now() < terms.validFrom || now() >= terms.expiresAt || expiredGrant() === terms.expiresAt)
+        throw Error("web2_owner_review_changed");
+    };
+    const keep = (current: Web2Snapshot) => {
+      if (current.sessionRemainingSeconds !== undefined) session = createSessionAnchor(current.sessionRemainingSeconds);
+      if (current.serverTimeSeconds !== undefined)
+        clockAnchor = clockAnchor
+          ? advancePublishingClockAnchor(clockAnchor, current.serverTimeSeconds)
+          : createPublishingClockAnchor(current.serverTimeSeconds);
+      checkCurrent();
+      return current;
+    };
+    const read = async () => keep(await api.state());
+    /** Waits for another tab's request to end. */
+    const settled = async () => {
+      let current = await read();
+      for (let turn = 0; current.view.busy && !current.view.publishing?.authorized && turn < 180; turn++) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        current = await read();
+      }
+      return current;
+    };
+    const prepareOnce = async (open: () => boolean) => {
+      let current = requireOpen(await settled());
+      requireSameSetup(shown, current.view);
+      requireShownTerms(terms, current.view);
+      if (current.view.publishing === null) {
+        // Closing the window takes the approval back, so nothing new is saved for it.
+        if (!open()) throw new WalletError("not-finished", "Signing cancelled.");
+        try {
+          current = keep(await api.send(
+            "publishing-prepare", { ownerWallet: shown.selection!.controller, rolesReviewed: true }, current,
+          ));
+        } catch (error) {
+          if ((error as { code?: string }).code !== "web2_revision_changed") throw error;
+          current = requireOpen(await settled());
+          if (current.view.publishing === null) throw error;
+        }
+        requireSameSetup(shown, current.view);
+        requireShownTerms(terms, current.view);
+      }
+      publishingReview(current.view, now());
+      setSnapshot(current);
+      return current.view;
+    };
+    checkCurrent();
+    let preparing: Promise<Web2WizardView> | undefined;
+    const result = await wallet().signPublishing({
+      checkCurrent,
+      async prepare(open) {
+        if (approved) requireCurrentPublishing(approved, requireOpen(await read()).view, now());
+        else approved = await (preparing = prepareOnce(open));
+        const { typedData, requestDigest } = approved.publishing!;
+        return {
+          data: typedData as unknown as TypedDataDefinition,
+          requestDigest: requestDigest as Hex,
+          expectedController: approved.selection!.controller as Address,
+        };
+      },
+    }).catch((error) => {
+      if (!done) throw error;
     });
-    if (result.status === "cancelled") throw new WalletError("not-finished", "Signing cancelled.");
-    if (result.status === "error") throw walletError(result.code);
-    return result.signature;
+    if (result?.status === "cancelled") {
+      // The server may still be preparing, for this tab or another. The page stays
+      // on Approve until that has ended, so it never waits without a check.
+      const changed = await preparing?.then(() => undefined, (error: unknown) =>
+        error instanceof Error && error.message === "web2_owner_review_changed" ? error : undefined);
+      if (!done) {
+        if (changed) throw changed;
+        let current: Web2Snapshot | undefined;
+        for (let lost = 0; !current || (current.view.busy && !current.view.publishing?.authorized); ) {
+          if (current || lost) await new Promise((resolve) => setTimeout(resolve, 1_000));
+          try {
+            current = await api.state();
+            lost = 0;
+          } catch (error) {
+            // One dropped read says nothing about the preparation.
+            if (isWeb2SessionEnded(error) || ++lost === 5) throw error;
+          }
+        }
+        if (current.view.publishing?.authorized) return current;
+      }
+    }
+    if (done) return done;
+    const signature = signatureFrom(result!);
+    const current = await read();
+    if (current.view.publishing?.authorized) return current;
+    requireCurrentPublishing(approved!, current.view, now());
+    return api.send("publishing-authorize", {
+      signature, requestDigest: approved!.publishing!.requestDigest, reviewed: true,
+    }, current);
   }
   async function executeActivationBatch(
     data: Web2ActivationBatchData,
@@ -583,7 +704,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   function go(next: Screen) {
     setFailure(null);
     setDomainError(undefined);
-    setDnsNotice(undefined);
+    setDnsCheckFailed(false);
     if (addressDraft() && !supportedDraft()) {
       setAddressDraft(undefined);
       if (next === "wallet" || next === "speech") next = "addresses";
@@ -630,6 +751,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   // Full names only: the zone apex is not known (a host may sit several
   // labels below it, or in a delegated zone), so no name is shortened.
   const fullName = (name: string) => name.replace(/\.$/, "");
+  const TXT_STATUSES: Partial<Record<string, DnsRecordStatus>> = {
+    verified: "found",
+    unanswered: "not-found",
+    mismatch: "mismatch",
+    expired: "changed",
+  };
   const records = (): DnsRecordView[] => {
     const d = dns();
     if (!d?.challenge) return [];
@@ -638,7 +765,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         type: "TXT",
         name: fullName(d.challenge.txtName),
         value: d.challenge.value,
-        error: d.control === "mismatch" ? "mismatch" : d.control === "expired" ? "changed" : undefined,
+        status: TXT_STATUSES[d.control],
       },
     ];
     if (d.serverIpv4)
@@ -646,8 +773,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         type: "A",
         name: fullName(hostname()),
         value: d.serverIpv4,
-        error:
-          d.routing === "answers" && !d.routingAddresses.includes(d.serverIpv4) ? "points-elsewhere" : undefined,
+        status:
+          d.routing === "answers"
+            ? d.routingAddresses.includes(d.serverIpv4) ? "found" : "points-elsewhere"
+            : d.routing === "absent" ? "not-found" : undefined,
       });
     return list;
   };
@@ -659,14 +788,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     if (await perform(() => send("dns-select", { name: communityName(), hostname: next }))) go("records");
   }
   async function checkDomain() {
-    setDnsNotice(undefined);
+    setDnsCheckFailed(false);
     if (!(await perform(() => send("dns-check")))) return;
     const control = dns()?.control;
     if (control === "verified") {
       setAddressDraft(undefined);
       go("addresses");
-    } else if (control === "unanswered") setDnsNotice("not-found");
-    else if (control === "unavailable") setDnsNotice("check-failed");
+    } else setDnsCheckFailed(control === "unavailable");
   }
   async function removeDomain() {
     const challenge = dns()?.challenge?.value;
@@ -702,6 +830,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       resetAttempts();
       setFailure(null);
       setStorageDetour(false);
+      // A name waiting for storage can be published with the new key.
+      if (ensMirrorOpen()) openEns();
     } else
       go(
         afterStorage({
@@ -1139,18 +1269,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const tg = telegram();
     if (!tg || (tg.state !== "connected" && tg.state !== "disconnecting")) return;
     setTelegramError(undefined);
-    setTelegramDisconnectError(undefined);
+    setTelegramDisconnectFailed(false);
     const outcome = await telegramAct("telegram-disconnect", { baseGeneration: tg.generation });
-    if (!outcome) {
-      setTelegramDisconnectError("Couldn’t disconnect from Telegram. Try again.");
-      return;
-    }
-    if (outcome.state === "unconfirmed") {
-      setTelegramDisconnectError(
-        outcome.action === "telegram-disconnect" && outcome.custodyMissing
-          ? "Local Telegram delivery is off, but the saved bot token file is missing on this server so the webhook couldn’t be deleted automatically. Restore it to retry, or revoke the bot in @BotFather."
-          : "Couldn’t disconnect from Telegram. Try again.",
-      );
+    if (!outcome || outcome.state === "unconfirmed") {
+      setTelegramDisconnectFailed(true);
       return;
     }
     if (outcome.state === "disconnected") {
@@ -1159,7 +1281,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setTelegramReplacing(false);
       setTelegramToken("");
       setTelegramError(undefined);
-      setTelegramDisconnectError(undefined);
+      setTelegramDisconnectFailed(false);
       setTelegramScreen("live");
     }
   }
@@ -1352,6 +1474,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         expired?: boolean;
       }
     | { page: "publishing-gap" }
+    | { page: "publishing-stopped"; kind: "expired" | "unavailable" }
     | { page: "cant-continue" }
     | { page: "live"; origin: string };
   const stage = (): Stage => {
@@ -1576,55 +1699,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     if (topups.some((op) => op.state === "dispatched"))
       return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
     // Registration is recorded and nothing is pending, so the owner may leave.
-    if (!publishing && v.publishingDelivery === "waiting") return { page: "publishing-gap" };
-    if (!publishing) {
-      const controller = v.selection!.controller;
-      return {
-        page: "approve",
-        kind: "publish",
-        approve: () => send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true }),
-      };
+    if (!publishing?.authorized) {
+      const shown = review();
+      if ((!publishing && v.publishingDelivery === "waiting") || shown === "not-started") return { page: "publishing-gap" };
+      if (shown === "expired" || shown === "unavailable") return { page: "publishing-stopped", kind: shown };
+      // This server has no publishing to turn on.
+      const terms = publishingTerms(v);
+      if (!publishing && !terms) return { page: "cant-continue" };
+      return { page: "approve", kind: "publish", approve: () => approvePublishing(v, terms!) };
     }
-    if (!publishing.authorized)
-      return {
-        page: "approve",
-        kind: "publish",
-        approve: async () => {
-          const { validFrom, expiresAt } = publishing.authorization;
-          let session = sessionAnchor();
-          let clockAnchor = publishingAnchor();
-          const currentNow = () => (clockAnchor ? publishingClockNow(clockAnchor) : Date.now() / 1000);
-          const checkCurrent = () => {
-            if (session && remainingSessionSeconds(session) === 0)
-              throw Object.assign(Error("Setup session expired. Reload the page."), { status: 403 });
-            const now = currentNow();
-            if (now < validFrom || now >= expiresAt || expiredGrant() === expiresAt)
-              throw Error("web2_owner_review_changed");
-          };
-          const fresh = async () => {
-            const current = await api.state();
-            if (current.sessionRemainingSeconds !== undefined)
-              session = createSessionAnchor(current.sessionRemainingSeconds);
-            if (current.serverTimeSeconds !== undefined) {
-              clockAnchor = clockAnchor
-                ? advancePublishingClockAnchor(clockAnchor, current.serverTimeSeconds)
-                : createPublishingClockAnchor(current.serverTimeSeconds);
-            }
-            checkCurrent();
-            requireCurrentPublishing(v, current.view, currentNow());
-            return current;
-          };
-          checkCurrent();
-          const signature = await sign(publishing.typedData, publishing.requestDigest, {
-            beforeNavigation: async () => { await fresh(); },
-            checkCurrent,
-          });
-          const current = await fresh();
-          return api.send("publishing-authorize", {
-            signature, requestDigest: publishing.requestDigest, reviewed: true,
-          }, current);
-        },
-      };
     if (!publishing.attached) {
       if (!publishing.pending && !publishing.live)
         return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
@@ -1956,7 +2039,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             { label: v.communityAddress.kind === "hns" ? "Verified Handshake TLD" : "Verified ENS name", value: v.communityAddress.name },
             { label: "Sign-in and posting", value: v.selection!.origin },
           ]
-        : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
+        : [{ label: "Home address", value: new URL(v.selection!.origin).host }]),
     ];
     const f = failure();
     if (kind === "register") rows.push({ label: "Connected wallet", value: v.selection!.controller });
@@ -2110,7 +2193,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 <ConnectDomainPage
                   checking={busy()}
                   domain={hostname()}
-                  notice={dnsNotice()}
+                  checkFailed={dnsCheckFailed()}
                   onBack={() => go("add-domain")}
                   onCheck={() => void checkDomain()}
                   records={records()}
@@ -2193,7 +2276,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       approving={busy()}
                       error={error()}
                       kind={s().kind}
-                      publishing={s().kind === "publish" ? review() : undefined}
+                      terms={s().kind === "publish" ? shownTerms() : s().kind === "activate" ? activationTerms(view()!) : undefined}
                       onApprove={approve}
                       rows={approvalRows(s().kind)}
                       total={total()}
@@ -2225,8 +2308,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               );
             }}
           </Match>
+          <Match when={stage().page === "publishing-stopped" && (stage() as Extract<Stage, { page: "publishing-stopped" }>)}>
+            {(s) => (
+              <StatusPage
+                kind={s().kind === "expired" ? "publishing-expired" : "publishing-unavailable"}
+                onAction={() => void perform(() => api.state(), { readOnly: true })}
+              />
+            )}
+          </Match>
           <Match when={stage().page === "publishing-gap"}>
-            <PublishingGapPage reconnecting={reconnecting()} />
+            <PublishingWaitPage reconnecting={reconnecting()} />
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
             {(s) => <WaitPage kind={s().kind} line={s().line} progress={progress(s().kind)} />}
@@ -2312,7 +2403,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       name={name().hostname}
                       onBack={() => setHandshakeOpen(false)}
                       records={name().records}
-                      redirectRunning={name().redirectRunning}
                     />
                   )}
                 </Match>
@@ -2327,9 +2417,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       onBack={() => setEnsMirrorOpen(false)}
                       onCheck={checkEns}
                       onCheckPublish={() => void checkEnsPublish()}
+                      onConnectStorage={openStorageDetour}
+                      onRefresh={() => {
+                        setEnsRefused(undefined);
+                        void ensMirrorAct("ens-refresh", {});
+                      }}
                       onPublish={ens().publishInput ? () => void publishEns() : undefined}
                       publish={ensPublish()}
                       renewal={ens().renewal}
+                      renewalFix={ens().renewalFix}
                       waiting={ensLooking() && ensSeen() === "missing"}
                     />
                   )}
@@ -2387,31 +2483,20 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     <TelegramBotPage
                       deliveryOff={telegram()?.state === "disconnecting"}
                       pending={telegramPending()}
-                      cleanupMessage={
-                        telegram()?.cleanupCustodyMissing
-                          ? "A previous bot’s token file is missing on this server, so its webhook couldn’t be removed automatically. Restore it to retry, or revoke that bot in @BotFather."
-                          : undefined
-                      }
                       cleanupPending={Boolean(telegram()?.cleanupPending)}
-                      disconnectError={
-                        telegramDisconnectError() ??
-                        (telegram()?.state === "disconnecting"
-                          ? telegram()?.cleanupCustodyMissing
-                            ? "Local Telegram delivery is off, but the saved bot token file is missing on this server so the webhook couldn’t be deleted automatically. Restore it to retry, or revoke the bot in @BotFather."
-                            : "Couldn’t disconnect from Telegram. Try again."
-                          : undefined)
-                      }
+                      disconnectFailed={telegramDisconnectFailed() || telegram()?.state === "disconnecting"}
+                      tokenMissing={Boolean(telegram()?.cleanupCustodyMissing)}
                       disconnecting={busy()}
                       onBack={() => {
                         setTelegramReplacing(false);
-                        setTelegramDisconnectError(undefined);
+                        setTelegramDisconnectFailed(false);
                         setTelegramScreen("live");
                       }}
                       onDisconnect={() => void disconnectTelegram()}
                       onReplace={() => {
                         setTelegramToken("");
                         setTelegramError(undefined);
-                        setTelegramDisconnectError(undefined);
+                        setTelegramDisconnectFailed(false);
                         setTelegramReplacing(true);
                         setTelegramScreen("connect");
                       }}

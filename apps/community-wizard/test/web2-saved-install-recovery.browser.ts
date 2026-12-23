@@ -178,7 +178,6 @@ async function prepareGen2InstallApproval(
 
   // Fresh Approval 3 (Turn on publishing), then gen-2 Approval 2 (Install).
   await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15_000 });
-  await page.getByRole("button", { name: "Review limits" }).click();
   await initiateWindow("Approve");
   await expect(heading("Install on this server")).toBeVisible({ timeout: 15_000 });
   const preparedGen2 = await f.state();
@@ -210,9 +209,6 @@ async function prepareGen2SavedInstallDeadline(
   await initiateWindow("Approve");
 
   await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
-  await expect(
-    page.getByText("Your progress is saved.", { exact: true }),
-  ).toBeVisible();
   await expect(
     page.locator('[data-error-code="web2_installation_start_timeout"]'),
   ).toBeVisible();
@@ -425,24 +421,18 @@ test("a publishing action's coded 403 shows its error while the pairing stays ac
 
     await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
     await page.goto(f.origin + "/?setup=linux-web2");
-    await expect(page.getByRole("heading", { name: "Turn on publishing" })).toBeVisible();
-
-    const code = "owner_grant_outside_window";
-    const denial = page.waitForResponse((response) => response.url().endsWith("/api/web2/publishing-prepare"));
-    const stateRead = page.waitForResponse((response) => response.url().endsWith("/api/web2/state") &&
-      response.request().method() === "GET" && response.ok(), { timeout: 5_000 });
-    await page.getByRole("button", { name: "Review limits", exact: true }).click();
-    const [reply] = await Promise.all([
-      denial,
-      stateRead,
-      expect(page.getByRole("heading", { name: "Setup stopped" })).toBeVisible(),
-    ]);
-    expect(reply.status()).toBe(403);
-    await expect(page.locator(`[data-error-code="${code}"]`)).toBeVisible();
-    await expect(page.getByText(
-      "Publishing limits expired. Update the host publishing grant to continue.",
-      { exact: true },
-    )).toBeVisible();
+    // The delivered dates have ended, so nothing can be approved or prepared.
+    await expect(page.getByRole("heading", { name: "Publishing has expired" })).toBeVisible();
+    await expect(page.getByText("Ask your server operator to renew it.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
+    const stateRead = page.waitForResponse((response) => response.url().endsWith("/api/web2/state") && response.ok());
+    await page.getByRole("button", { name: "Check again", exact: true }).click();
+    await stateRead;
+    await expect(page.getByRole("heading", { name: "Publishing has expired" })).toBeVisible();
+    // The server refuses the same dates by itself.
+    await expect(f.send("publishing-prepare", { ownerWallet: f.prepareInput.controller, rolesReviewed: true }))
+      .rejects.toThrow(/owner_grant_outside_window/);
+    expect((await f.state()).publishing).toBeNull();
   } finally {
     await f.close();
     process.chdir(previous);

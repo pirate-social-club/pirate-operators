@@ -72,6 +72,7 @@ const HAZARD_HEADINGS = new Set([
   "Setup session ended",
   "Lost connection to your server",
   "Setup can’t continue",
+  "This server isn’t ready",
 ]);
 
 export async function runWizardDriverFlow(

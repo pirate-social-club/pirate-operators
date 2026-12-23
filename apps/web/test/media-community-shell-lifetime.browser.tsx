@@ -256,7 +256,7 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
         );
       check(
         root.querySelector('[data-posted-song-status="reconciling"]') &&
-          root.textContent?.includes("Publishing your song"),
+          root.textContent?.includes("Posting your song"),
         "paused job is not shown as publishing",
       );
       check(!manual(), "paused job asks the author to check it");

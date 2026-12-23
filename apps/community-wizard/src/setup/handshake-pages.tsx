@@ -47,7 +47,7 @@ export interface HandshakeRecord {
 
 /** The records to copy into the name's DNS settings. Nothing is checked. */
 export function HandshakePage(
-  props: HandshakeNameProps & { records: readonly HandshakeRecord[]; onBack?: () => void },
+  props: Pick<HandshakeNameProps, "name"> & { records: readonly HandshakeRecord[]; onBack?: () => void },
 ) {
   return (
     <SetupShell>
@@ -59,9 +59,6 @@ export function HandshakePage(
           title="Handshake records"
         />
       </div>
-      <Show when={redirectText(props.redirectRunning)}>
-        {(text) => <p class="text-base leading-6 text-muted-foreground">{text()}</p>}
-      </Show>
       <div class="flex flex-col gap-5">
         <For each={props.records}>
           {(record) => (

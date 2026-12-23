@@ -171,10 +171,12 @@ async function signHeldPayment(
     expectedAccountVerified: true,
   });
   // The account can also change while the wallet is open. The transaction may
-  // then have paid from another account, so never call it approved.
+  // then have paid from another account, so never call it approved. A refusal
+  // that names a transaction refuses nothing for certain.
   return {
     outcome:
-      parsed.outcome === "approved" && !(await senderConnected())
+      (parsed.outcome === "approved" && !(await senderConnected())) ||
+      (parsed.outcome === "cancelled" && parsed.hash)
         ? "unknown"
         : parsed.outcome,
     ...(parsed.hash ? { hash: parsed.hash } : {}),

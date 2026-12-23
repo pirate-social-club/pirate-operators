@@ -417,6 +417,7 @@ export function createWalletSendStoryDependencies(
         decimals: 18,
         symbol: "test USDm",
         label: "MegaETH testnet",
+        explorerTransactionUrl: (hash) => `https://testnet-mega.etherscan.io/tx/${hash}`,
         feeDescription:
           "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet.",
       },

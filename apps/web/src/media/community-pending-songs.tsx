@@ -11,7 +11,6 @@ export function CommunityPendingSongs(props: {
     <PendingSongs
       items={props.scope.items()}
       onCheck={props.scope.check}
-      onRetry={props.scope.retry}
       onDismiss={props.scope.dismiss}
       onOpenStatus={(id) => {
         if (props.scope.openStatus(id)) props.onOpenStatus(id);

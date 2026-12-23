@@ -238,8 +238,7 @@ export const NotPosted: Story = {
     const canvas = await post(canvasElement);
     await userEvent.click(await canvas.findByRole("button", { name: "Stop" }));
     release();
-    await expect(await canvas.findByText("Not posted yet.")).toBeVisible();
-    await expect(await canvas.findByRole("button", { name: "Start again" })).toBeEnabled();
+    await expect(await canvas.findByRole("button", { name: "Edit song" })).toBeEnabled();
   },
 };
 
@@ -247,7 +246,7 @@ export const UploadFailed: Story = {
   render: () => <HostPreview prepare={(server) => server.fail("vocals", 503)} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await expect(await canvas.findByText("Couldn’t upload. Your files are saved.")).toBeVisible();
+    await expect(await canvas.findByText("Couldn’t upload your song.")).toBeVisible();
     await expect(await canvas.findByRole("button", { name: "Try again" })).toBeEnabled();
   },
 };
@@ -256,8 +255,10 @@ export const PublishUnconfirmed: Story = {
   render: () => <HostPreview prepare={(server) => server.fail("seal", 503)} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await expect(await canvas.findByRole("button", { name: "Check again" })).toBeVisible();
-    await expect(canvas.queryByRole("button", { name: "Start again" })).toBeNull();
+    await expect(await canvas.findByRole("heading", { name: "Couldn’t confirm your song" })).toBeVisible();
+    await expect(canvas.getByText("Trying again won’t post it twice.")).toBeVisible();
+    await expect(await canvas.findByRole("button", { name: "Try again" })).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: "Edit song" })).toBeNull();
   },
 };
 
@@ -265,7 +266,8 @@ export const Published: Story = {
   render: () => <HostPreview prepare={(server) => { server.state.phase = "published"; }} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await expect(await canvas.findByRole("button", { name: "Post another song" })).toBeVisible();
+    await expect(await canvas.findByRole("link", { name: "View song" })).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Post another song" })).toBeNull();
   },
 };
 
@@ -276,8 +278,8 @@ export const CouldNotProcess: Story = {
   }} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await expect(await canvas.findByRole("heading", { name: "Couldn’t publish this song" })).toBeVisible();
-    await expect(canvas.getByRole("button", { name: "Start again" })).toBeVisible();
+    await expect(await canvas.findByRole("heading", { name: "Couldn’t post this song" })).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Edit song" })).toBeVisible();
   },
 };
 
@@ -286,7 +288,7 @@ export const PausedOnServer: Story = {
   render: () => <HostPreview prepare={(server) => { server.state.phase = "uncertain"; }} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
-    await expect(await canvas.findByRole("heading", { name: "Publishing your song" })).toBeVisible();
+    await expect(await canvas.findByRole("heading", { name: "Posting your song" })).toBeVisible();
     await expect(canvas.queryByRole("button", { name: "Check again" })).toBeNull();
   },
 };

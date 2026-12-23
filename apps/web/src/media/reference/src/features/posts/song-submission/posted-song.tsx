@@ -1,6 +1,6 @@
 /** @jsxImportSource @solidjs/web */
 import type { JSX } from "@solidjs/web";
-import { Match, Show, Switch, createMemo } from "solid-js";
+import { Match, Show, Switch, children, createMemo } from "solid-js";
 
 import {
   Button,
@@ -8,34 +8,32 @@ import {
   IconButton,
   IconCheckCircle,
   IconClock,
-  IconWarningCircle,
   IconX,
-  Spinner,
   Type,
   buttonVariants,
   cn,
 } from "../../../../../../design-system.ts";
+import { StatusGlyph } from "../../../../../../ui/error-state.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 import {
   PendingSongs,
   SONG_PUBLISHING_TEXT,
   SONG_UNREACHABLE_TEXT,
-  SongProgressBar,
   songWaitText,
 } from "./pending-songs.tsx";
 import {
+  SONG_FAILED_HEADING,
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
   SONG_PAUSED_HEADING,
   SONG_PAUSED_TEXT,
   SONG_POSTED_HEADING,
   SONG_POSTED_TEXT,
-  SONG_SAVED_HEADING,
-  SONG_SAVED_TEXT,
+  SONG_UNCONFIRMED_HEADING,
+  SONG_UNKNOWN_END_TEXT,
   songFailureMessage,
   songOnHold,
   songPaused,
-  songPosted,
   songSaved,
 } from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
@@ -77,8 +75,7 @@ export interface PostedSongProps {
   readonly item: SongSubmissionItem;
   readonly onClose: () => void;
   readonly onCheck: (submissionId: string) => void;
-  readonly onRetry: (submissionId: string) => void;
-  /** Drops the saved copy of a finished song, to post again or post another. */
+  /** Drops the saved copy of a finished song, to edit it or post another. */
   readonly onStartAgain?: () => void;
   readonly onRetryOriginal?: (submissionId: string) => void;
   readonly onBindOriginal?: (submissionId: string, link: string) => void;
@@ -99,7 +96,6 @@ export interface PostedSongProps {
  * wording and controls inside this page.
  */
 export function PostedSong(props: PostedSongProps): JSX.Element {
-  const phone = createPhoneLayout();
   const view = () => props.item.view;
   const title = () =>
     props.item.title.trim() === "" ? "Untitled song" : props.item.title;
@@ -116,52 +112,6 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     );
   });
 
-  const header = () => (
-    <header
-      class={
-        phone()
-          ? "sticky top-0 z-20 -mx-4 grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center bg-background px-3 pt-[env(safe-area-inset-top)]"
-          : "-ms-2 flex items-center gap-2"
-      }
-    >
-      <IconButton
-        aria-label="Close song status"
-        data-posted-song-close
-        onClick={() => props.onClose()}
-        type="button"
-        variant="ghost"
-      >
-        <IconX class="size-5" />
-      </IconButton>
-      <Type
-        as="h2"
-        class={phone() ? "text-center" : undefined}
-        variant={phone() ? "h3" : "h2"}
-      >
-        Song
-      </Type>
-    </header>
-  );
-
-  const state = (
-    icon: JSX.Element,
-    heading: string,
-    detail: string,
-    tone: "status" | "alert",
-  ) => (
-    <div class="flex flex-col items-center gap-4 text-center" role={tone}>
-      {icon}
-      <div class="flex flex-col items-center gap-1">
-        <Type as="h3" variant="h3">
-          {heading}
-        </Type>
-        <Type class="text-muted-foreground" variant="body">
-          {detail}
-        </Type>
-      </div>
-    </div>
-  );
-
   const body = () => (
     <Show
       when={drawn()}
@@ -172,7 +122,6 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
             onBindOriginal={props.onBindOriginal}
             onCheck={props.onCheck}
             onDismiss={props.onDismiss}
-            onRetry={props.onRetry}
             onRetryOriginal={props.onRetryOriginal}
           />
         </div>
@@ -180,159 +129,56 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
     >
       <Switch>
         <Match when={view().status === "published"}>
-          {state(
-            <IconCheckCircle aria-hidden="true" class="size-14 text-success" />,
-            SONG_POSTED_HEADING,
-            title(),
-            "status",
-          )}
+          <SongState mark="done" title={SONG_POSTED_HEADING} detail={title()} />
         </Match>
-        <Match when={songPosted(view())}>
-          {state(
-            <IconCheckCircle aria-hidden="true" class="size-14 text-success" />,
-            SONG_POSTED_HEADING,
-            SONG_POSTED_TEXT,
-            "status",
-          )}
-        </Match>
-        <Match when={songSaved(view())}>
-          {state(
-            <IconCheckCircle aria-hidden="true" class="size-14 text-muted-foreground" />,
-            SONG_SAVED_HEADING,
-            SONG_SAVED_TEXT,
-            "status",
-          )}
+        {/* With another song on offer, the feed has not shown this posted one for a minute. */}
+        <Match when={songSaved(view()) || (view().status === "reconciling" && props.onStartAgain)}>
+          <SongState mark="done" title={SONG_POSTED_HEADING} detail={SONG_POSTED_TEXT} />
         </Match>
         <Match when={songPaused(view())}>
-          {state(
-            <IconClock aria-hidden="true" class="size-14 text-muted-foreground" />,
-            SONG_PAUSED_HEADING,
-            SONG_PAUSED_TEXT,
-            "status",
-          )}
+          <SongState mark="paused" title={SONG_PAUSED_HEADING} detail={SONG_PAUSED_TEXT} />
         </Match>
-        <Match when={view().status === "processing_failed" || view().status === "manual_review"}>
-          {state(
-            <IconWarningCircle
-              aria-hidden="true"
-              class="size-14 text-destructive-text"
-            />,
-            songOnHold(view()) ? SONG_ON_HOLD_HEADING : "Couldn’t publish this song",
-            // Without a listed reason nobody knows that nothing was published.
-            songOnHold(view()) ? SONG_ON_HOLD_TEXT : songFailureMessage(view()) ?? title(),
-            "alert",
-          )}
+        <Match when={songOnHold(view()) || view().status === "manual_review"}>
+          <SongState mark="held" title={SONG_ON_HOLD_HEADING} detail={SONG_ON_HOLD_TEXT} />
+        </Match>
+        <Match when={view().status === "processing_failed"}>
+          <Show
+            when={songFailureMessage(view())}
+            fallback={<SongState mark="unknown" title={SONG_UNCONFIRMED_HEADING} detail={SONG_UNKNOWN_END_TEXT} />}
+          >
+            {(reason) => <SongState mark="failed" title={SONG_FAILED_HEADING} detail={reason()} />}
+          </Show>
         </Match>
         <Match when={true}>
-          <div
-            aria-busy="true"
-            class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
-            role="status"
-          >
-            <Spinner class="size-14 text-primary" decorative size="lg" />
-            <div class="flex flex-col items-center gap-1">
-              <Type as="h3" variant="h3">
-                {songWaitText(props.item.view) ?? SONG_PUBLISHING_TEXT}
-              </Type>
-              <Type class="text-muted-foreground" variant="body">
-                {props.item.slow ? SONG_UNREACHABLE_TEXT : "You can leave this page."}
-              </Type>
-            </div>
-            <SongProgressBar class="w-56 max-w-full" view={props.item.view} />
-          </div>
+          <SongState
+            mark="waiting"
+            title={SONG_PUBLISHING_TEXT}
+            detail={props.item.slow ? SONG_UNREACHABLE_TEXT : songWaitText(view()) ?? "You can leave this page."}
+          />
         </Match>
       </Switch>
     </Show>
   );
 
-  const wide = () => (phone() ? "h-12 w-full" : "min-w-40");
   const action = () => {
     const current = view();
-    if (current.status === "published") {
+    if (current.status === "published")
       // A full page load, as the pending card's link does: the post page is
       // server-rendered for its canonical address.
       return (
-        <>
-          <a
-            class={cn(buttonVariants({ size: "lg" }), wide())}
-            href={current.postHref}
-            rel="external"
-          >
-            View song
-          </a>
-          <Show when={props.onStartAgain}>
-            <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="ghost">
-              Post another song
-            </Button>
-          </Show>
-        </>
+        <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={current.postHref} rel="external">
+          View song
+        </a>
       );
-    }
-    if (current.status === "processing_failed" && current.retryable) {
-      return (
-        <>
-          <Button
-            class={wide()}
-            disabled={props.item.rerunning}
-            loading={props.item.rerunning}
-            onClick={() => props.onRetry(props.item.submissionId)}
-            size="lg"
-            type="button"
-          >
-            Try again
-          </Button>
-          <Show when={props.onStartAgain}>
-            <Button
-              class={wide()}
-              disabled={props.item.rerunning}
-              onClick={() => props.onStartAgain?.()}
-              size="lg"
-              type="button"
-              variant="ghost"
-            >
-              Start again
-            </Button>
-          </Show>
-        </>
-      );
-    }
-    // On the chain already: the way on is offered at once.
-    if (songSaved(current) && props.onStartAgain) {
-      return (
-        <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="ghost">
-          Post another song
-        </Button>
-      );
-    }
-    // Published, and the feed has not shown the song for a minute: the host
-    // offers another post so that this one cannot block it.
-    if (current.status === "reconciling" && props.onStartAgain) {
-      return (
-        <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button" variant="outline">
-          Post another song
-        </Button>
-      );
-    }
-    if (
-      (current.status === "processing_failed" || current.status === "manual_review") &&
-      props.onStartAgain
-    ) {
-      // Only a listed reason proves this song can be posted again. Any other
-      // leaves this way out, which empties the form.
-      const again = songFailureMessage(current) !== null;
-      return (
-        <Button
-          class={wide()}
-          onClick={() => props.onStartAgain?.()}
-          size="lg"
-          type="button"
-          variant={again ? "default" : "ghost"}
-        >
-          {again ? "Start again" : "Post another song"}
-        </Button>
-      );
-    }
-    return null;
+    if (!props.onStartAgain || (current.status === "processing" && !songSaved(current))) return null;
+    // Only a listed reason proves this song can be posted again. Any other
+    // leaves this way out, which empties the form.
+    const edit = songFailureMessage(current) !== null;
+    return (
+      <Button class="w-full" onClick={() => props.onStartAgain?.()} size="lg" type="button" variant={edit ? "default" : "outline"}>
+        {edit ? "Edit song" : "Post another song"}
+      </Button>
+    );
   };
 
   return (
@@ -341,34 +187,90 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       data-posted-song={props.item.submissionId}
       data-posted-song-status={view().status}
     >
-      <Show
-        when={phone()}
-        fallback={
-          <Card class="flex min-h-[28rem] w-full flex-col gap-5 p-5 md:p-6">
-            {header()}
-            <div class="flex flex-1 items-center justify-center py-8">
-              {body()}
-            </div>
-            <Show when={action()}>
-              {(button) => <div class="flex flex-col items-center gap-2">{button()}</div>}
-            </Show>
-          </Card>
-        }
-      >
-        <div class="flex min-h-dvh flex-col">
-          {header()}
-          <div class="flex flex-1 items-center justify-center py-8">
-            {body()}
-          </div>
-          <Show when={action()}>
-            {(button) => (
-              <footer class="sticky bottom-0 z-20 -mx-4 flex flex-col gap-2 border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3">
-                {button()}
-              </footer>
-            )}
-          </Show>
-        </div>
-      </Show>
+      <SongStateFrame action={action()} closeLabel="Close song status" onClose={props.onClose}>
+        {body()}
+      </SongStateFrame>
     </div>
+  );
+}
+
+type SongMark = "waiting" | "done" | "paused" | "held" | "unknown" | "failed";
+
+/** One state of a song: a mark, a heading and one line. */
+export function SongState(props: { mark: SongMark; title: string; detail: string }): JSX.Element {
+  const glyph = () =>
+    ({ waiting: "waiting", held: "recoverable", unknown: "uncertain", failed: "failed" } as const)[
+      props.mark as "waiting" | "held" | "unknown" | "failed"
+    ];
+  return (
+    <div
+      aria-busy={props.mark === "waiting" ? "true" : undefined}
+      class="flex max-w-sm flex-col items-center gap-4 px-4 text-center"
+      role={["held", "unknown", "failed"].includes(props.mark) ? "alert" : "status"}
+    >
+      <Switch>
+        <Match when={props.mark === "done"}>
+          <IconCheckCircle aria-hidden="true" class="size-14 text-success" />
+        </Match>
+        <Match when={props.mark === "paused"}>
+          <IconClock aria-hidden="true" class="size-14 text-muted-foreground" />
+        </Match>
+        <Match when={glyph()}>{(kind) => <StatusGlyph kind={kind()} size="page" />}</Match>
+      </Switch>
+      <div class="flex flex-col items-center gap-1">
+        <Type as="h3" variant="h3">{props.title}</Type>
+        <Type class="text-muted-foreground" variant="body">{props.detail}</Type>
+      </div>
+    </div>
+  );
+}
+
+/** The page around a song's state: full screen on a phone, one card of one height on a computer. */
+export function SongStateFrame(props: {
+  closeLabel: string;
+  onClose: () => void;
+  action?: JSX.Element;
+  children: JSX.Element;
+}): JSX.Element {
+  const phone = createPhoneLayout();
+  const body = children(() => props.children);
+  const action = children(() => props.action);
+  const header = () => (
+    <header
+      class={
+        phone()
+          ? "sticky top-0 z-20 -mx-4 grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center bg-background px-3 pt-[env(safe-area-inset-top)]"
+          : "-ms-2 flex items-center gap-2"
+      }
+    >
+      <IconButton aria-label={props.closeLabel} data-posted-song-close onClick={() => props.onClose()} type="button" variant="ghost">
+        <IconX class="size-5" />
+      </IconButton>
+      <Type as="h2" class={phone() ? "text-center" : undefined} variant={phone() ? "h3" : "h2"}>
+        Song
+      </Type>
+    </header>
+  );
+  return (
+    <Show
+      when={phone()}
+      fallback={
+        <Card class="flex min-h-[28rem] w-full flex-col gap-5 p-5 md:p-6">
+          {header()}
+          <div class="flex flex-1 items-center justify-center py-8">{body()}</div>
+          {action()}
+        </Card>
+      }
+    >
+      <div class="flex min-h-dvh flex-col">
+        {header()}
+        <div class="flex flex-1 items-center justify-center py-8">{body()}</div>
+        <Show when={action()}>
+          <footer class="sticky bottom-0 z-20 -mx-4 flex flex-col gap-2 border-t border-border-soft bg-background px-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3">
+            {action()}
+          </footer>
+        </Show>
+      </div>
+    </Show>
   );
 }

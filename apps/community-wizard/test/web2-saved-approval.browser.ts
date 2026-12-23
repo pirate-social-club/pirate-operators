@@ -282,8 +282,10 @@ test("an approved installation reconciles to registration with the provider offl
   ).rejects.toThrow("simulated interruption");
   service.registration = "consumed";
   const chain = rpc({ fault: "offline" });
-  const seen = await load(page, (await open(chain)).setup);
-  await shown(heading(page, "Turn on publishing"));
+  // As on a real host, publishing arrives in a later delivery.
+  const publishingDelivery = async () => "waiting" as const;
+  const seen = await load(page, (await open(chain, pair, { publishingDelivery })).setup);
+  await shown(heading(page, "Waiting for publishing"));
   expect(seen).toEqual({ windows: 0, posts: ["installation-observe", "reconcile"] });
   expect(chain.requests()).toBe(0);
 });

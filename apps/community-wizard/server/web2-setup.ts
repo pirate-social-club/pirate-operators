@@ -73,6 +73,7 @@ import type {
 } from "./web2-dns-setup.ts";
 import type { PublisherProofSigner } from "../../../deploy/linux/web2-operator-inputs.ts";
 import { ownerOnly } from "../../../packages/community/owner-policy.ts";
+import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import {
   createWeb2Journal,
   selectionClearable,
@@ -166,9 +167,11 @@ export interface Web2WizardView {
   } | null;
   publishing: Web2PublishingView;
   /** Whether the operator has delivered publishing to this host. For display
-   * only: preparing publishing still makes every check. Absent where publishing
-   * needs no separate delivery. */
+   * only: preparing publishing still makes every check. */
   publishingDelivery?: "waiting" | "ready";
+  /** The delivered limits and dates, until publishing has been prepared. Nothing
+   * is accepted by reading them. The page compares them with the prepared ones. */
+  publishingTerms?: OwnerBudgetGrant;
   /** Optional post-enrollment Study, Karaoke, and Dance activation state.
    * Null when the host policy has no privatePracticeTemplate. */
   activation: Web2ActivationView | null;
@@ -283,9 +286,9 @@ export interface Web2SetupInputs {
   checkSigningOrigin?: (input: { signingOrigin: string; openerOrigin: string }) => Promise<void>;
   publisherProof?: PublisherProofSigner;
   publishing?: Web2PublishingInputs;
-  /** Read-only check of the operator's delivery. It throws for a delivery that
-   * cannot be authenticated. */
-  publishingDelivery?(): Promise<"waiting" | "ready">;
+  /** Read-only: the limits and dates the operator delivered, or "waiting". It
+   * throws for a delivery that cannot be authenticated. */
+  publishingDelivery?(): Promise<"waiting" | OwnerBudgetGrant>;
   /** Optional CSPRNG pre-assigned community key from the signed host policy. */
   preassignedCommunityKey?: Hex;
   /** Optional on-chain check refusing an already-registered pre-assigned ID. */
@@ -820,9 +823,9 @@ export async function createWeb2Setup(
       return false;
     }
   }
-  let delivery: "waiting" | "ready" = "waiting";
+  let delivery: "waiting" | OwnerBudgetGrant = "waiting";
   let deliveryRefusal: string | undefined;
-  /** Runs before each state read, until publishing has been prepared. */
+  /** Runs before each state read and each action, until publishing has been prepared. */
   async function refreshPublishingDelivery() {
     if (!input.publishingDelivery || publishing.snapshot() !== null) return;
     try {
@@ -875,7 +878,11 @@ export async function createWeb2Setup(
       serverPublisher,
       publishing: publishingView,
       ...(input.publishingDelivery
-        ? { publishingDelivery: publishingView === null ? delivery : ("ready" as const) }
+        ? publishingView !== null
+          ? { publishingDelivery: "ready" as const }
+          : delivery === "waiting"
+            ? { publishingDelivery: delivery }
+            : { publishingDelivery: "ready" as const, publishingTerms: delivery }
         : {}),
       activation: activation.snapshot(),
       mediaStorage: storageCache,
@@ -2024,6 +2031,7 @@ export async function createWeb2Setup(
     publishingAttachment: publishing.attachment,
     send: sendAction,
     async sendWithTime(action: string, value: unknown) {
+      await refreshPublishingDelivery();
       const view = await sendAction(action, value);
       return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },

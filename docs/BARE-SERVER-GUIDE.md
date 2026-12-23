@@ -422,6 +422,8 @@ Setup stops in these cases before the policy is signed. To go on without the nam
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 
+The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
+
 Never use one Filebase bucket for a test server and a live name. The key of a bucket can publish every name in it. A test server needs its own bucket and its own key, as [listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes.
 
 #### Add a name later
@@ -1218,7 +1220,7 @@ Plan and arm only now, when the owner is present for approval 2. The owner may t
    ```
 5. The operator runs `setup`. The owner reviews the installation and approves. The page starts the service, for up to 5½ minutes. The recorded run needed up to 115 seconds.
 6. The page then sends the registration and shows “Registering your community”. It checks every 3 seconds for up to 15 minutes. In this release it moves on when the transaction is included, normally within seconds. On `586a9e81` it waited 8:52 for a safe block. If it shows “Setup stopped”, choose “Try again” once. That follows the same registration for another 15 minutes.
-7. When the page shows “You can leave now”, the owner’s first part is done. The operator closes registration at once.
+7. When the page shows “Waiting for publishing”, the owner’s first part is done. The operator closes registration at once.
 
    ```sh
    node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"
@@ -1229,7 +1231,7 @@ Plan and arm only now, when the owner is present for approval 2. The owner may t
 
 An error from these commands has exit code 2 and can follow a real change. Repeat only the same command with the same values. Never delete the journal, and never arm again after a registration was sent, not even with a new journal. If the page or a command says `install_chain_reorganized`, try once more, then stop and call the reviewer.
 
-The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. Once the page shows “You can leave now”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. The browser stays connected for 30 days. A restart of the setup service ends that at once. Setup stays saved, but the owner then needs a new code from the administrator, and the page says so. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
+The owner now waits while step 9 is done. This took 21 minutes with scripts in the recorded run. By hand, expect 1 to 2 hours, which is an estimate and not a measurement. Once the page shows “Waiting for publishing”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. The browser stays connected for 30 days. A restart of the setup service ends that at once. Setup stays saved, but the owner then needs a new code from the administrator, and the page says so. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
 
 ## Step 9. Deliver publishing in the same session
 
@@ -1537,6 +1539,13 @@ node harness/launch-digest.ts record --file "$RECEIVER" --sha256 "$(sha256sum "$
 
 `MANAGED_INPUTS_FILE` is `service/service-secrets/managed-inputs.json` under the server’s state folder. The administrator prints it with `echo "$STATE/service/service-secrets/managed-inputs.json"`. The reviewer compares every field and approves the `canonicalDigest` as `RECEIVER_COMMITMENT`.
 
+Compare the limits and dates in the packet with the accepted terms before staging. The owner’s one press for approval 3 accepts and signs them. This must print `true`. Otherwise do not stage.
+
+```sh
+jq -e --slurpfile terms "$TERMS" '.record.body.registration.body.grant as $grant |
+  ($grant | {limits, validFrom, expiresAt}) == ($terms[0] | {limits, validFrom, expiresAt})' "$STATE_DIR/sealed.json"
+```
+
 The operator sends `RECEIVER` as `receiver.json` and the packet as `sealed.json`. The administrator stages them.
 
 ```sh
@@ -1546,23 +1555,22 @@ DELIVERY=(--config "$WORK/receiver.json" --commitment "$RECEIVER_COMMITMENT" --p
 release_run web2-managed-delivery-cli.ts --action stage-attended "${DELIVERY[@]}"
 ```
 
-It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to come back to the setup page in the same browser. An open page changes to “Turn on publishing” by itself. Then they choose “Review limits”.
+It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to come back to the setup page in the same browser. An open page changes to “Turn on publishing” by itself. The owner does not press Approve yet.
 
 ## Step 10. Publishing, activation and the permanent site
 
 ### Approval 3, “Turn on publishing”
 
-1. The owner chooses “Review limits” in the same browser. This admits the packet and shows the terms. It approves nothing. The recorded page needed 15 seconds. Wait up to 5 minutes, then look at the page’s message.
-2. When the page shows dates and limits, and before the owner approves, the administrator collects the receipt.
+1. The owner opens “Details” in the same browser. It shows the delivered dates and limits. Opening it saves nothing and approves nothing. The operator runs `setup`, and confirms that dates, songs, pin additions, bytes, recognition requests and fee equal the accepted terms.
+2. The owner chooses Approve once. This admits the packet, checks that its terms are the ones on the page, and opens the wallet to sign. If anything differs, the page stops before the signature.
+3. The administrator collects the receipt.
 
    ```sh
    release_run web2-managed-delivery-cli.ts --action read-attended "${DELIVERY[@]}" > "$OUT/delivery.json"
    jq . "$OUT/delivery.json"
    ```
 
-   `install_receipt_unavailable` means that the page has not admitted the packet. Check the page, wait a minute and try again. On success, `handbackDigest` equals `RECEIVER_COMMITMENT`, and `sealDigest` and `commitment` match. The operator saves the file as `delivery.json`, mode `0600`, in `STATE_DIR`. This is one of three records that belong there.
-
-3. The operator runs `setup`, and confirms that dates, songs, pin additions, bytes, recognition requests and fee equal the accepted terms. The owner chooses Approve.
+   `install_receipt_unavailable` means that the packet is not admitted yet. Check that the owner pressed Approve, wait a minute and try again. On success, `handbackDigest` equals `RECEIVER_COMMITMENT`, and `sealDigest` and `commitment` match. The operator saves the file as `delivery.json`, mode `0600`, in `STATE_DIR`. This is one of three records that belong there.
 
 The page attaches publishing by itself. This took 104 seconds, and the application can restart meanwhile. Then the page shows the fourth approval, and the owner waits again. A site with songs only has no fourth approval and goes to its last page.
 
@@ -1593,7 +1601,7 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
 
 A site with songs only skips this section and continues at [Hand over to the permanent service](#hand-over-to-the-permanent-service).
 
-This approval sends a transaction, so it is more than a signature. It also names the owner’s wallet as the one that decides Dance results, for ten years.
+This approval sends a transaction, so it is more than a signature. It also names the owner’s wallet as the one that decides Dance results, for ten years. The page says so under “Details”.
 
 1. The administrator copies the saved batch.
 
@@ -1721,7 +1729,7 @@ It must report `closed`. Until then no other community can be registered with th
 6. To test a restart, the administrator runs `sudo systemctl restart "$WEB_UNIT"` while nobody is live, and looks at the same post again. The site should answer in about a minute.
 7. Do the reboot check below once, on the first day.
 
-If a song says “Waiting for publishing funds.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
+If a song says “Waiting for funds to post.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
 
 All communities on one recognition service share a queue. A song that waits for its next check lets the others pass, but a song that needs the operator holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
 
@@ -1767,13 +1775,13 @@ Skip this without Live. It covers storage paid for each stream. With storage you
 An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in to the site with the same address. Nobody has shown yet that this works, so try it before you agree on a date.
 
 1. The host signs in with the `hostWallet` account and opens the site’s live page. Under “Set up a live stream”, enter a title and choose “Create invitation”.
-2. A sponsor opens the invitation link, signs in and chooses “Reserve storage”, and the host chooses “Check reservation”. A host who pays chooses “Reserve for myself”.
-3. The host chooses “Show payment link” and sends it to the sponsor, or stays on the page to pay. The quote lasts 10 minutes, so everyone should be present.
-4. The payer chooses “Review wallet order”, compares the payer, storage owner and amount, and chooses “Connect wallet”. Keep the page open and visible.
-5. The payer chooses “Check wallet”, then “Approve xBZZ”. The page waits for the approval by itself and then offers “Buy storage”. Never send tokens to the contract by hand.
-6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Storage is ready.” If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
-7. If a sponsor paid, the host chooses “Verify purchase” on their own page once, and the page then follows the purchase by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
-8. The host chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
+2. A sponsor opens the invitation link, signs in and chooses “Reserve”, and the host chooses “Check reservation”. A host who pays chooses “Reserve for myself”.
+3. The host chooses “Show payment link”, then “Copy payment link”, and sends it to the sponsor, or stays on the page to pay. The quote lasts 10 minutes, so everyone should be present.
+4. The payer opens the link. If the page says “Connect a wallet”, “Wrong account” or “Switch to Gnosis”, the payer puts that right first. The payer then chooses “Pay”. The price is shown rounded up; the wallet shows the exact amount. Keep the page open and visible.
+5. The payer chooses “Approve … xBZZ”. The page waits for the approval by itself and then offers “Pay … xBZZ”. Never send tokens to the contract by hand.
+6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid”. If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
+7. If a sponsor paid, the host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
+8. The host presses the close mark, chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
 If the camera page closes, open Live again at once and choose “Resume live”. The site ends the broadcast about 40 seconds after it last heard from the camera. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).
 
@@ -1802,10 +1810,12 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |
 | “This server is set up for a different wallet.” | Nothing was approved. Choose “Use another wallet” and connect the one under “Wallet to use” |
 | “Lost connection to your server” | Check that the tunnel is open, then choose Reload |
-| “Setup can’t continue” | Trying again does not help. Keep all records and call the operator, who asks the reviewer |
+| “Setup can’t continue” | A transaction failed. Trying again does not help. Keep all records and call the operator, who asks the reviewer |
+| “This server isn’t ready” | The administrator finishes the setup of the server. Then choose Reload |
 | “Install was not confirmed.” or “Your community is not running on this server.” | The administrator runs `systemctl is-active pirate-web2-attended.service "$AGENT_UNIT"`. Both must be `active`. Then choose “Try again” |
-| An error after choosing “Review limits” too early | Nothing was admitted. Finish staging, then try again in the same tab |
-| The tab or tunnel is lost after approval 2 | Run the same `ssh` command with the same port again and open the same address in the same browser. The setup is saved. If the page had not yet shown “You can leave now”, do this at once and tell the operator |
+| “Publishing has expired” | The delivered dates have ended. The operator prepares and stages new terms |
+| “Couldn’t check publishing” | Nothing was approved. Choose “Check again”. If it stays, tell the operator |
+| The tab or tunnel is lost after approval 2 | Run the same `ssh` command with the same port again and open the same address in the same browser. The setup is saved. If the page had not yet shown “Waiting for publishing”, do this at once and tell the operator |
 | “Setup session ended”, or the owner’s browser lost its cookies | Do not start a new session. Call the operator, who decides with the reviewer |
 | The setup service is lost after approval 2 | Do not start a new session. The operator and the reviewer compare the records first. Only the reviewer allows a new start |
 | The key agent stopped | systemd starts it again after 5 seconds, and the running service finds it by itself. Check `systemctl is-active "$AGENT_UNIT"`, then choose “Try again”. Do not restart the setup service for it |

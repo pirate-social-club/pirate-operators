@@ -25,7 +25,6 @@ import { readSongFile } from "./community-song-cover.ts";
 import {
   songFailureSentence,
   songSavedOnServer,
-  songSavedReason,
 } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { mediaClient } from "./client.ts";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
@@ -202,6 +201,7 @@ function CommunityHostView(
     instrumental: r.song().instrumentalAudioUpload!,
     vocals: r.song().vocalAudioUpload!,
     cover: acceptsCover(policy()) ? r.song().coverUpload : null,
+    coverSource: r.song().coverSource,
     // Every song can be used in members' videos and dances; there is no
     // setting to choose. A draft saved before this change keeps its saved
     // terms, because the controller refuses to resume a saved release whose
@@ -355,10 +355,7 @@ function CommunityHostView(
         reason: songFailureSentence(draft.job!.errorCode),
         startAgain,
       };
-    if (onChain())
-      return songSavedReason(draft.job!) === "publication_posted"
-        ? { kind: "saved", posted: true, startAgain }
-        : { kind: "saved", startAgain };
+    if (onChain()) return { kind: "saved", startAgain };
     // The server has it: the song's own screen says where it is.
     if (draft.jobId) return undefined;
     if (draft.pending === "seal") return { kind: "unconfirmed" };
@@ -376,7 +373,7 @@ function CommunityHostView(
       chose = true;
       if (r.record()) {
         r.setError(
-          "Finish your saved song, or start again.",
+          "Finish your saved song, or edit it.",
         );
         return;
       }
@@ -463,7 +460,7 @@ function CommunityHostView(
     }
     if (current) props.onOpenChange(open);
   };
-  // Start again and Post another stay on the form they were pressed on, and a
+  // Edit song and Post another stay on the form they were pressed on, and a
   // song's Status button opens that song.
   const openedAt = untrack(() => r.draftVersion());
   const asked = r.takeStatusRequest();
@@ -477,7 +474,7 @@ function CommunityHostView(
     { ownedWrite: true },
   );
   createEffect(
-    () => !!r.record() || !!r.selectedId(),
+    () => !!r.record() || !!r.selectedId() || r.editing(),
     (restored) => {
       if (restored && !chose) setOnSong(true);
     },

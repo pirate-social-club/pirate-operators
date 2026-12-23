@@ -3055,9 +3055,10 @@ test(
       );
 
       // 8. Complete publishing-attach (controller as owner under D1 — no editable owner).
-      const pubPrepView = ui ? await ui.click("publishing-prepare", "Review limits") : await approvals.preparePublishing();
+      const pubPrepView = ui ? await ui.click("publishing-prepare", "Approve") : await approvals.preparePublishing();
       assert.ok(pubPrepView.publishing?.typedData);
-      if (ui) await ui.click("publishing-authorize", "Approve");
+      // The same press asks for the signature.
+      if (ui) await ui.observed("publishing-authorize");
       else await approvals.authorizePublishing();
       const pubAttachedView = ui ? await ui.observed("publishing-attach") : await runWizard("publishing-attach");
       assert.equal(pubAttachedView.publishing?.attached, true);

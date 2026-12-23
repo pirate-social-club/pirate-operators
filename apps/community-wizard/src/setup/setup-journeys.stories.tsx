@@ -64,8 +64,7 @@ function DomainJourney() {
       fallback={
         <ConnectDomainPage
           domain={domain}
-          records={records}
-          notice={result() === "missing" ? "not-found" : undefined}
+          records={records.map((record) => (result() === "missing" ? { ...record, status: "not-found" as const } : record))}
           onCheck={() => setResult(result() === "initial" ? "missing" : "verified")}
         />
       }
@@ -80,7 +79,7 @@ export const RetryDomainCheck: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(canvas.getByRole("button", { name: "Check" }));
-    await expect(await canvas.findByRole("alert")).toHaveTextContent("Not found yet");
+    await expect((await canvas.findAllByRole("status"))[0]).toHaveTextContent("Not found yet");
     await userEvent.click(canvas.getByRole("button", { name: "Check" }));
     await expect(await canvas.findByRole("heading", { name: "Addresses" })).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Continue" })).toBeEnabled();

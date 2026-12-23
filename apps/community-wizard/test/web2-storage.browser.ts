@@ -143,7 +143,7 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     await steps.getByRole("button", { name: "Storage", exact: true }).click();
     await page.getByLabel("Filebase key").fill("token-refused");
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByText("That key didn’t work. Copy the IPFS RPC API key, not an S3 key.", { exact: true })).toBeVisible();
+    await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
     expect((await f.state()).mediaStorage?.generation).toBe(2);
     // No domain was selected at any point.
     expect((await f.state()).dns?.selection).toBeNull();
