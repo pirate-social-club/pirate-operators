@@ -14,6 +14,7 @@ import { clearLeftKey } from "../harness/launch-key-custody.ts";
 import { runBreak } from "../harness/launch-break.ts";
 import { runSetup } from "../harness/launch-setup.ts";
 import { deployedBindings } from "./fixtures/deployed-worker-bindings.ts";
+import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
 
 // A host may lag the chain, a command may return an ambiguous receipt,
 // or the operator may restart during either review or after dispatch.
@@ -51,21 +52,20 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const save = async (path: string, body: unknown) => {
-    const value = JSON.stringify(body) + "\n";
+    const value = saved(body);
     await writeFile(path, value, { mode: 0o600, flag: "wx" });
     return hash(value);
   };
   const read = async (path: string) => JSON.parse(await readFile(path, "utf8"));
   const id = "0x" + "1".repeat(64), site = "pirate-example", prefix = site + "-publish";
-  const trust = { keyId: "issuer", spki: "fixture" };
-  const now = Date.now(), seconds = Math.floor(now / 1000);
+  const now = Date.now(), inputs = setupInputs(prefix, now, { songs: scenario === "tracks" ? 1 : 0 }), trust = inputs.serviceTrust;
   const delayed = scenario.endsWith("next-day"), tomorrow = scenario.endsWith("-tomorrow");
   if (delayed || tomorrow) t.mock.timers.enable({ apis: ["Date"], now });
-  const config = { app: { origin: "https://community.example" }, controller: "controller", publisher: "publisher", policies: { admission: "owner" } };
+  const config = { app: { origin: "https://community.example" }, controller: "0x" + "3".repeat(40), publisher: "0x" + "4".repeat(40), policies: { admission: "owner" } };
   const input = { plan: { config, uri: "ipfs://fixture" }, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
   const preview = { binding: { hostInstallationId: site, communityId: id, enrollmentId: id, configUri: input.plan.uri, controller: scenario === "owner" ? "other" : config.controller,
-    communityKey: scenario === "setup-community" ? "other" : "key",
+    communityKey: scenario === "setup-community" ? "0x" + "9".repeat(64) : "0x" + "8".repeat(64),
     publisher: scenario === "publisher" ? "other" : config.publisher, origin: scenario === "origin" ? "https://other.example" : config.app.origin } };
   const resealed = ["lost-preparation", "absent-seal", "seal-tomorrow", "paste-tomorrow"].includes(scenario);
   const setup = scenario.startsWith("setup"), work = join(dir, "work");
@@ -86,15 +86,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     tools: scenario === "tested" || scenario === "setup-manifest" ? { ...tools, sourceHead: "a".repeat(40) } : tools,
     release: { schema: "pirate.linux-web2-release-build-manifest/1", profile: "web2-first-song/1", ...release },
     request: { journal: dir, selection: { hostInstallationId: site, trust, preparation: input.plan } },
-    policy: {}, rolePlan: { prefix, projectId: "11111111-1111-1111-1111-111111111111",
-      automationProjectId: "22222222-2222-2222-2222-222222222222" }, identities: {}, serviceTrust: trust, inputsTrust: trust,
+    ...inputs,
     credential: { ref: "service-auth", generation: scenario === "setup-credential" ? 2 : 1, sha256: id },
     services: { recognition: {}, ...(scenario === "songs-only" ? {} : { learning: scenario === "learning" ? {} : { contract: "learning" } }) },
-    binding: { catalogOrigin: "https://catalog.example", projectId: "1", bucketId: "2" }, values: { recognition: { epoch: id, restoreAnchorSha256: id },
-      publishing: { epoch: id, restoreAnchorSha256: id } },
-    terms: { limits: {}, quotas: {}, requestCap: 1, validFrom: seconds - 60, expiresAt: seconds + 86400 * 7 },
-    others: scenario === "others" ? { otherCatalogs: [], more: true } : { otherCatalogs: [] }, catalog: { reads: [{ url: "https://catalog.example/api/buckets/2",
-      capturedAtMs: now, response: { data: { num: scenario === "tracks" ? 1 : 0 } } }] }, workers: {},
+    others: scenario === "others" ? { otherCatalogs: [], more: true } : { otherCatalogs: [] }, workers: {},
   };
   const pins = Object.fromEntries(await Promise.all(Object.entries(files).map(async ([key, value]) => {
     const path = join(dir, key + ".json");
@@ -103,7 +98,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const base = { schema: "pirate.launch-break/1", pins, site, name: site, prefix, review, clientId: "client", operatorProfile: "operator.name+site@example.invalid",
     admin: "fixture", state: "/state", admission: "registration", period: "first",
     publishingOrigin: "https://" + prefix + ".example", rpcOrigin: "https://rpc.example",
-    projectId: "11111111-1111-1111-1111-111111111111", automationProject: "22222222-2222-2222-2222-222222222222",
+    ...projects,
     accountId: "a".repeat(32), cloudTokenId: "b".repeat(32), bootstrapTokenId: "c".repeat(32) };
   const root = join(origin, "publishing-break");
   const fixed = { packageDir: join(root, "package", "deployment"), stateDir: join(root, "state") };
@@ -118,8 +113,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const { review: _review, name: _name, ...common } = base;
   const complete = join(dir, "complete.json");
   const settings = { ...common, schema: "pirate.launch-setup/1", directory: work,
-    approved: { origin: config.app.origin, controller: scenario === "setup-wallet" ? "other" : config.controller,
-      publisher: config.publisher, communityKey: "key" },
+    approved: { origin: config.app.origin, controller: scenario === "setup-wallet" ? "0x" + "9".repeat(40) : config.controller,
+      publisher: config.publisher, communityKey: "0x" + "8".repeat(64) },
     pins: { ...known, complete: { path: complete, sha256: await save(complete, { deployment: "/service", target: {} }) } } };
   const settingsFile = join(dir, "settings.json"), settingsPin = await save(settingsFile, settings);
   let look = join(dir, "look.json");
@@ -336,7 +331,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           if (!await lstat(join(fixed.stateDir, "initialized.json")).catch(() => null)) await save(join(fixed.stateDir, "initialized.json"), {});
           if (scenario === "absent-seal" && events.filter(x => x === "seal").length === 1) throw Error("absent");
           const packet = { commitment, initialized: hashJson({}), record: { body: {
-            schema: "pirate.linux-web2-managed-service-inputs/1", installationId: site, serviceTrust: trust, publisherPolicy: {},
+            schema: "pirate.linux-web2-managed-service-inputs/1", installationId: site, serviceTrust: trust, publisherPolicy: files.policy,
             registration: await read(join(root, "signed-registration.json")), managedProfileHash: scenario === "profile" ? wrong : id, managedProfileGeneration: scenario === "generation" ? 2 : 1 } } };
           if (scenario === "credential") packet.record.body.registration.body.credential.sha256 = wrong;
           if (scenario === "packet-terms") packet.record.body.registration.body.grant.limits = { songs: 9 };
@@ -421,6 +416,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       assert(notices.some(line => line.includes("COULD NOT BE CLOSED")));
     }
     if (setup && scenario !== "setup-open") assert.equal(armed, false);
+    // Named, and before the server or the registration service is asked anything.
+    if (scenario === "setup-manifest") {
+      assert(notices.includes("pins.tools is of another release than pins.release."), notices.join("\n"));
+      assert.deepEqual(events, []);
+    }
     // A run that stops while the service is open closes it on the way out.
     if (scenario === "stopped-open") assert.equal(events.at(-1), "closed");
     return;
@@ -493,7 +493,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     assert.equal(events.filter(x => x === "arm-service").length, 1);
   }
   if (scenario === "setup-changed") {
-    await assert.rejects(runSetup(settingsFile, look, { ...ports, notice() { throw Error("stop"); } }), /stop/);
+    await assert.rejects(runSetup(settingsFile, look, { ...ports, notice(line) { if (line.startsWith("Preparing")) throw Error("stop"); } }), /stop/);
     const changed = join(dir, "changed.json");
     await save(changed, { ...settings, period: "second" });
     await assert.rejects(runSetup(changed, look, ports), /setup_settings_changed/);

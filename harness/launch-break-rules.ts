@@ -1,9 +1,9 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { exact, hashJson, object, bytes32 } from "../packages/community/common.ts";
+import { exact, hashJson, insist, object, bytes32 } from "../packages/community/common.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { alchemyRuntimeBindings } from "./alchemy-runtime-bindings.ts";
-import { check, fresh, type Context } from "./launch-break-inputs.ts";
+import { check, fresh, type BreakPlan, type Context } from "./launch-break-inputs.ts";
 
 type Row = Record<string, unknown>;
 export function comparisons(dir?: string) {
@@ -26,7 +26,8 @@ export function comparisons(dir?: string) {
     const matched = expected !== undefined && found !== undefined && hashJson(expected) === hashJson(found);
     if (!matched && dir) writeFileSync(join(dir, "refusal-" + fresh() + ".json"),
       JSON.stringify({ rows }) + "\n", { mode: 0o600, flag: "wx", flush: true });
-    check(matched);
+    // The field is a name of ours. The file above holds the digests of every part.
+    insist(matched, "break_" + field.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase()) + "_differs", 409);
   }
   return { rows, compare };
 }
@@ -108,6 +109,11 @@ export async function verifySelection(ctx: Pinned, binding: Row, selection: Row,
   const credential = await ctx.source("credential");
   check(credential.ref === "service-auth" && credential.generation === 1);
 }
+
+/** The role plan is for this prefix, these projects and the default Infisical. */
+export const rolesOf = (plan: BreakPlan, roles: Row) => roles.prefix === plan.prefix && roles.projectId === plan.projectId &&
+  roles.automationProjectId === plan.automationProject && (roles.siteUrl ?? "https://app.infisical.com") === "https://app.infisical.com" &&
+  (roles.environment ?? "staging") === "staging";
 
 /** A site with songs only has no learning section, and then no contract to pin. */
 export function learningContract(services: Row): string | undefined {
