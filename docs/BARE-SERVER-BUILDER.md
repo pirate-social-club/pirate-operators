@@ -85,6 +85,8 @@ The build reads a private migration selection file, named by `migrationsFile`. T
 
 Leave out the lines you do not need. Do not set them to `false`.
 
+A site from a build that leaves out any of these lines may never be able to take a public release, because nothing can be added before an installed migration. Keep every line if the site is to follow the public releases.
+
 | Line | Keep it when |
 | --- | --- |
 | `privateDance` | The site has Dance. |
