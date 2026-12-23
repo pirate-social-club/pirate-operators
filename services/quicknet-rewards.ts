@@ -13,6 +13,9 @@ type Input = Pick<Web2SongRewardSourcesBaseInput, "config" | "db" | "profile"> &
   signatureChainId: number;
   reads: PublicReadPorts;
 };
+const refused = async (): Promise<never> => {
+  throw new CommunityError("reward_quicknet_provider_refused", 503);
+};
 export type QuicknetKaraokeReader = (input: Input) => Parameters<typeof quicknetKaraokeClosure>[1];
 
 export function quicknetRewards(
@@ -36,9 +39,6 @@ export function quicknetRewards(
     sign: drawingSigner(profile.drawingWallet, () => input.drawingKey?.()),
     now: input.now,
   }, request);
-  const refused = async (): Promise<never> => {
-    throw new CommunityError("reward_quicknet_provider_refused", 503);
-  };
   return {
     mode: "quicknet-6343",
     resultSources: { accepted: [profile.resultSourceHash], current: profile.resultSourceHash },
@@ -55,6 +55,18 @@ export function quicknetRewards(
       ...(sender ? { drawingSender: sender } : {}),
       verifyRound: quicknetReader(profile, relaySignature(request), request),
     },
+    purchase: refused, winnings: refused, qualifiers: refused,
+  };
+}
+
+/** Checks a settled drawing before its accepted claims are paid. It holds no
+ * drawing source, so it cannot open, close or settle one. `input.config` names
+ * the publisher that closed the drawing. */
+export function settledQuicknetRewards(input: Input, reader: QuicknetKaraokeReader): RewardSources {
+  const closure = quicknetKaraokeClosure(input, reader(input));
+  return {
+    mode: "quicknet-6343",
+    closure: { requires: closure.requires, verify: closure.verify, scan: refused },
     purchase: refused, winnings: refused, qualifiers: refused,
   };
 }
