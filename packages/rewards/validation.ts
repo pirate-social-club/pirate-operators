@@ -50,7 +50,12 @@ export function rewardTime(value: unknown): number {
 // A profile alone cannot authorize a different verifier implementation.
 export const quicknetRuntimePin = "0x3c6fe6443c7bf40a02dbfa9a57140534799d086df5869fdfd2cfce82beac2bca";
 
+/** Every release that runs a drawing must allow this one. */
 export const quicknetRelayOrigin = "https://api.drand.sh";
+/** Public sources of the same chain, in the order they are asked. Setup allows
+ * all of them. On a site that allows only the first, its own egress policy
+ * refuses the others before any connection. */
+export const quicknetRelayOrigins = [quicknetRelayOrigin, "https://api2.drand.sh", "https://api3.drand.sh"];
 
 export function rewardProfile(raw: string): RewardsProfile {
   return parseProfile(raw, false);
