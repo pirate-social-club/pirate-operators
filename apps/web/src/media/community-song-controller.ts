@@ -856,11 +856,18 @@ export class CommunitySongController {
     const draft = this.require();
     if (!draft.jobId || !draft.submissionId)
       throw new Error("Publication job is not confirmed.");
-    const job = await this.http<CommunityJobView>(
+    const answer = await this.http<CommunityJobView>(
       `/api/jobs/${encodeURIComponent(draft.jobId)}`,
       {},
       signal,
     );
+    // The server never takes "posted" back, so neither does this page: a later
+    // answer without it may be an older server's, as during a deployment. Only
+    // that fact is carried over; the rest of the answer counts as it came.
+    const job: CommunityJobView =
+      draft.job?.posted === true && draft.job.jobId === answer.jobId
+        ? { ...answer, posted: true }
+        : answer;
     // A page opened before an update must survive what the server says after it.
     // The job's identity and what may be resumed are held to what this page
     // knows; a phase or a reason it does not know reads as running.

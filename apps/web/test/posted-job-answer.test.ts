@@ -7,7 +7,11 @@
 // - a link is shown before the feed and the proof show the song;
 // - a resume or a second post is offered or sent;
 // - something else than exactly true counts, or an answer without the field
-//   reads differently from before.
+//   reads differently from before where "posted" was never seen;
+// - a later answer without the field, as from an older server during a
+//   deployment, takes "posted" back: a spinner or a failure returns, its
+//   "resumable" is refused or offered, or the saved record loses the fact;
+// - another job inherits it.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { captureCommunityOwner } from "../src/media/community-contracts.ts";
@@ -118,6 +122,40 @@ test("without the field, or with anything but true in it, every answer reads as 
     for (const value of [false, "true", 1, null])
       assert.deepEqual(await read({ posted: value }), before, `${state.phase} with ${JSON.stringify(value)}`);
   }
+});
+
+test("once seen, an answer without the field does not take posted back", async () => {
+  const page = await sent();
+  page.server.state.posted = true;
+  page.answers({ phase: "catalog_confirm", errorCode: "catalog_pending" });
+  assert.deepEqual(await page.controller.observe(), posted);
+  // An older server leaves the field out.
+  page.server.state.posted = false;
+  for (const state of [
+    { phase: "catalog_confirm", errorCode: "catalog_pending" },
+    // The stand-in calls this one resumable, as that server would.
+    { phase: "uncertain", errorCode: null },
+    { phase: "failed", errorCode: "publication_permission_renewed" },
+    { phase: "published", errorCode: null },
+  ]) {
+    page.answers(state);
+    assert.deepEqual(await page.controller.observe(), posted, state.phase);
+    assert.equal(page.draft()?.job?.posted, true, state.phase);
+    await assert.rejects(page.controller.resume(), /cannot be resumed/);
+  }
+  assert.equal(page.server.writes(), page.writes);
+  // The link still waits for the feed and the proof.
+  page.server.state.inFeed = true;
+  assert.equal((await page.controller.observe()).status, "published");
+  // Another job starts without it.
+  await page.controller.close();
+  page.answers({ phase: "catalog_confirm", errorCode: "catalog_pending" });
+  const next = await page.controller.post({
+    title: "Next", lyrics: "Fixture lyrics", language: "en",
+    file: mp3("master"), instrumental: mp3("instrumental"), vocals: mp3("vocals"),
+  });
+  assert.deepEqual(next, { status: "processing", submissionId: "submission-2", phase: "publish" });
+  assert.equal(page.draft()?.job?.posted, undefined);
 });
 
 test("a song posted under an earlier setup keeps its own words", async () => {
