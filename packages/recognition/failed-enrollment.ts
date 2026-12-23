@@ -1,6 +1,7 @@
 // Ends a song whose recording can no longer enter the catalog, so that it stops
-// nobody else's. Only a recording the worker itself has marked failed is ended;
-// a request without an answer is not one. The song's end and the gate are one
+// nobody else's. Only a recording the worker itself has marked failed is ended.
+// A request without an answer becomes one after an hour, and only on a look at
+// which the provider answers and shows no finished file of this recording. The song's end and the gate are one
 // transaction. The provider's file is removed afterwards, by the worker.
 import { canonical, hashJson, hashText, object } from "../community/common.ts";
 import { gateEvent, hasGateHistory, logGateAlert, type RecognitionGateAlertSink } from "./gate-watch.ts";
@@ -11,7 +12,7 @@ import { ENDED_EVENT, endedDisposition, observe, originalCall, rejectedUpload, t
 export const UNCLEAR_FAILURE_ENDS_AFTER_MS = 60 * 60_000;
 /** The next songs wait this long for the removal of an ended song's file. */
 export const REMOVAL_GIVEN_UP_AFTER_MS = 10 * 60_000;
-const FILE_LEFT = "catalog_file_left";
+export const FILE_LEFT = "catalog_file_left";
 
 function failure(o: Observation, now: number): EndedEnrollment | null {
   const { reservation: s, recording: r } = o, last = o.events.at(-1), original = s && originalCall(s, o.call);
@@ -25,6 +26,7 @@ function failure(o: Observation, now: number): EndedEnrollment | null {
   if (reason === "catalog_verification_rejected") return { ...about, reason: "verification_rejected" };
   // The provider's own word about its file, on a look or in its upload answer.
   if (reason === "catalog_processing_failed" || (reason === undefined && file !== undefined)) return { ...about, reason: "processing_failed" };
+  if (reason === "catalog_unanswered") return { ...about, reason };
   if (now - last.created_at < UNCLEAR_FAILURE_ENDS_AFTER_MS) return null;
   return { ...about, reason: reason === "ambiguous_catalog_record" ? "catalog_ambiguous" : "catalog_unclear" };
 }

@@ -18,6 +18,7 @@ import {
 } from "../moderation/provider-http.ts";
 import type { EnrollmentDependencies, Verification } from "./worker.ts";
 import type { Recording, VerifiedPublication } from "./model.ts";
+import { markedRecording } from "./original-identification.ts";
 
 export interface VerificationOptions {
   credentials: AcrCredentials;
@@ -115,6 +116,8 @@ export function verificationFromReceipt(
         "recognition_candidates_invalid",
         503,
       );
+      // An older file of this same recording, left when an earlier song ended.
+      if (kind === "custom_files" && row.acrid !== r.provider_match_id && markedRecording(row, meta) === r.recording_id) continue;
       retained.push({ kind, id: row.acrid });
     }
   }

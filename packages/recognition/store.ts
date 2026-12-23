@@ -27,8 +27,11 @@ import { verificationFromReceipt } from "./verification.ts";
 const QUICK_VERIFICATIONS = 5;
 
 /** A request/worker-local primary session; no global mutable database state. */
+/** A song whose upload or check got no answer ends after this long, on a look
+ * at which the provider answers and shows no finished file. */
+export const UNANSWERED_ENDS_AFTER_MS = 60 * 60_000;
 export class RecognitionStore {
-  private readonly database: D1Database;
+  readonly database: D1Database;
   readonly db: D1DatabaseSession;
   readonly namespace: string;
   readonly now: () => number;
@@ -372,6 +375,23 @@ export class RecognitionStore {
       )
       .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
+  }
+  /** Whether this upload or check was sent an hour ago or more and has no
+   * usable answer. `looked`: nor has the provider's listing been read since. */
+  async unanswered(r: Recording, kind: "upload" | "verification", looked = false) {
+    const at = this.now() - UNANSWERED_ENDS_AFTER_MS,
+      row = await this.database.withSession("first-primary")
+        .prepare(
+          `SELECT e.created_at AS sent,
+          EXISTS(SELECT 1 FROM shared_recognition_events a WHERE a.recording_id=e.recording_id AND a.event_id>e.event_id
+            AND a.kind=? AND json_extract(a.evidence_json,'$.receipt.status') BETWEEN 200 AND 299) AS answered,
+          EXISTS(SELECT 1 FROM shared_recognition_events l WHERE l.recording_id=e.recording_id AND l.kind='receipt:lookup' AND l.created_at>?
+            AND json_extract(l.evidence_json,'$.receipt.status') BETWEEN 200 AND 299) AS seen
+          FROM shared_recognition_events e WHERE e.recording_id=? AND e.kind=? ORDER BY e.event_id DESC LIMIT 1`,
+        )
+        .bind(kind === "upload" ? "receipt:upload" : "receipt:verify", at, r.recording_id, `${kind}_unknown`)
+        .first<{ sent: number; answered: number; seen: number }>();
+    return row !== null && row.sent <= at && row.answered === 0 && !(looked && row.seen === 1);
   }
   async requireClaim(r: Recording) {
     const live = await this.get(r.recording_id);

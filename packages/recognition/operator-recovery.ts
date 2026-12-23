@@ -38,7 +38,7 @@ export interface Observation {
   events: JournalEvent[]; others: number; unsettled: number; revision: number | null;
 }
 export interface EndedEnrollment { reservationId: string; recordingId: string; failedEventId: number; failureSha256: string;
-  reason: "upload_rejected" | "processing_failed" | "verification_rejected" | "catalog_ambiguous" | "catalog_unclear" }
+  reason: "upload_rejected" | "processing_failed" | "verification_rejected" | "catalog_ambiguous" | "catalog_unclear" | "catalog_unanswered" }
 interface UploadEvidence { reservationId: string; recordingId: string; rejected: { eventId: number; evidenceSha256: string }[] }
 
 /** One transaction, so the facts cannot come from different moments. */
@@ -51,8 +51,10 @@ export async function observe(db: D1Database, namespace: string): Promise<Observ
     all(`SELECT * FROM shared_recognition_reservations WHERE reservation_id=${held} AND namespace=?`, 2),
     all(`SELECT * FROM shared_recognition_original_calls WHERE reservation_id=${held}`, 1),
     all(`SELECT * FROM shared_recognition_recordings WHERE recording_id=${recording} AND namespace=?`, 2),
-    // Lookup answers are reads. A confirmed deletion ends an earlier enrollment.
-    all(`SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=${recording} AND kind<>'receipt:lookup'
+    // Lookup answers are reads. A confirmed deletion ends an earlier enrollment,
+    // and what is done about a file it left is no part of a later one.
+    all(`SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=${recording}
+      AND kind NOT IN ('receipt:lookup','receipt:delete','leftover_look','leftover_removed')
       AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=${recording} AND kind='deleted'),0) ORDER BY event_id`, 2),
     all(`SELECT (SELECT count(*) FROM shared_recognition_publications WHERE recording_id=${recording})
       +(SELECT count(*) FROM shared_recognition_reservations WHERE recording_id=${recording} AND reservation_id<>${held} AND state NOT IN ('held','cancelled')) AS n`, 3),

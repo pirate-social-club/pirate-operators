@@ -301,6 +301,13 @@ export class ReservationStore {
     const guard=`EXISTS(SELECT 1 FROM shared_recognition_original_gate g JOIN shared_recognition_catalog_revision c ON c.namespace=g.namespace
       WHERE g.namespace=? AND g.reservation_id=? AND c.revision=?)`;
     await this.database.batch([
+      // The same audio from another creator. It is free once every song that had
+      // it has ended and none was ever public; a public one keeps its place.
+      this.database.prepare(`UPDATE shared_recognition_recordings SET creator_key=? WHERE ?=0 AND recording_id=? AND namespace=? AND creator_key<>?
+        AND audio_sha256=? AND audio_bytes=? AND state='deleted' AND ${guard}
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_publications e WHERE e.recording_id=shared_recognition_recordings.recording_id)
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_reservations e WHERE e.recording_id=shared_recognition_recordings.recording_id AND e.state NOT IN ('held','cancelled'))`)
+        .bind(p.creatorKey,matched?1:0,rid,p.namespace,p.creatorKey,p.audioSha256,p.audioBytes,p.namespace,id,call.catalog_revision),
       this.database.prepare(`INSERT INTO shared_recognition_recordings(recording_id,namespace,creator_key,audio_sha256,audio_bytes,state)
         SELECT ?,?,?,?,?,'pending' WHERE ?=0 AND ${guard} ON CONFLICT DO NOTHING`)
         .bind(rid,p.namespace,p.creatorKey,p.audioSha256,p.audioBytes,matched?1:0,p.namespace,id,call.catalog_revision),

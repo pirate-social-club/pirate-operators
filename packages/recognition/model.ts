@@ -143,7 +143,8 @@ export type CatalogLookup =
   /** `files`: those listed that carry exactly this recording's marker. */
   | { outcome: "ambiguous"; files: CatalogFile[] }
   | { outcome: "retryable" }
-  | { outcome: "exact"; file: CatalogFile };
+  /** `others`: further files listed with exactly this recording's marker. */
+  | { outcome: "exact"; file: CatalogFile; others?: CatalogFile[] };
 export type CatalogUpload =
   | { outcome: "unknown" }
   | { outcome: "rejected" }

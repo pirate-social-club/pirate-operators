@@ -71,7 +71,7 @@ and may submit it again. The service saves the reason with the role `service` in
 Without that table it ends nothing, and the song waits for an operator.
 
 A song that has a recording ends when the worker has marked that recording
-failed. A request without an answer is not a failure and stays a wait.
+failed. A request without an answer is not a failure by itself.
 
 - At once: the provider refused the upload with one of the statuses listed under
   `upload_rejected` below, says that it cannot process the file, or answered the
@@ -79,6 +79,11 @@ failed. A request without an answer is not a failure and stays a wait.
 - After an hour: several files carry the title and it is not clear which one is
   ours, or the upload was answered with another client error, such as 409. Until
   then an operator can read back and adopt.
+- After an hour without an answer to the upload or to the check of the stored
+  file, but only on a look at which the provider answers again and lists no
+  finished file of this recording. While the provider is down no song ends. If a
+  finished file is listed and only its check has no answer, the song keeps the
+  gate: read back and adopt.
 
 If exactly one of several files carries the recording's own marker, the service
 uses that one and nothing ends.
@@ -90,6 +95,14 @@ songs go on, and the operator gets one alert with the status `file_left`. The
 same alert comes when an unclear upload is not listed at the end. Both the
 removed and the left file count for nothing if the provider still hears them, so
 the same song can be posted again.
+
+The service looks for a left file again after 10 minutes, 1 hour, 6 hours, and
+1, 3 and 7 days, and removes what it finds. That is saved as
+`catalog_file_removed` for the same song. The new file of a song that was posted
+again stays.
+
+Once every song with some audio has ended and none was ever public, another
+creator can post that audio. A public song keeps its place.
 
 Every other readable answer, and any other HTTP status such as 401 or 403, may
 be about the service's own access. Such a song keeps the gate for an operator.
@@ -118,7 +131,8 @@ The same alert has three more statuses, which need no resolution:
 - `file_left` with `catalog_file_left`: that song has ended, and a file titled
   `pirate-` and its recording identity may still be at the provider. It holds
   nobody up and its creator is not told. Never remove a file whose recording has
-  been posted again since.
+  been posted again since. The service looks again by itself; act only if no
+  `catalog_file_removed` follows within a week.
 
 Each alert is saved in `shared_recognition_gate_events` before it is written to
 the log, so a lost log line or a restart does not lose it. Nothing sends the
@@ -272,12 +286,10 @@ pending, and nothing is published in either case.
 
 These stay held, and every community waits, until a reviewed repair:
 
-- An upload with no answer and no listed file. The provider has no request
-  identity to ask about and no final answer for a file it never stored, so
-  nothing available here can prove absence.
+- A finished file whose check has no answer, until an operator adopts it.
 - A single file with the title but another marker.
 - A match against a recording the service does not know, or no match for audio
-  that another creator already enrolled.
+  that another creator has public, or had public before.
 - Altered or incomplete saved evidence.
 - A song whose community's authority or connection does not return. It reports
   `automatic`, because the service can finish it as soon as that returns.

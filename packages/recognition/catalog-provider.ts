@@ -140,7 +140,8 @@ export function acrCatalog(
           }
         }),
         known = own.find((file) => file.fileId === r.provider_file_id);
-      if (known) return { outcome: "exact", file: known };
+      if (known)
+        return { outcome: "exact", file: known, others: own.filter((file) => file !== known) };
       if (
         rows.length >= 3 ||
         data.next_page_url ||

@@ -133,6 +133,12 @@ export function lookupRepeat(call:{state:string;receipt_json:string|null;started
     requestId:saved.requestId,bodySha256:saved.bodySha256,body:saved.body.length<=KEPT_BODY&&attempts.filter(a=>a.body!==null).length<KEPT_BODIES?saved.body:null,
     ...(commercialMatch(saved)?{music:true as const}:{})}]};
 }
+/** The recording a heard file was stored for: by our marker, or by its title. */
+export function markedRecording(row:Record<string,unknown>,meta:Record<string,unknown>):string|null {
+  if(typeof meta.recording_id==="string") return meta.recording_id;
+  const title=typeof row.title==="string"?/^pirate-([0-9a-f]{64})$/.exec(row.title):null;
+  return title?`0x${title[1]}`:null;
+}
 /** Only a raw no-match permits a new enrollment. The adapter's video-only
  * fallback is not a no-match here. Validate all rows before using any hit. */
 export function originalMatches(receipt:ProviderResponse) {
@@ -150,7 +156,7 @@ export function originalMatches(receipt:ProviderResponse) {
       insist(typeof row.acrid==='string'&&row.acrid.trim().length>0,"recognition_candidates_invalid",503);
       if(meta.content_type==='video_audio') continue;
       if(kind==="music") music=true;
-      else {privateIds.push(row.acrid);marks.push(meta.recording_id??null);}
+      else {privateIds.push(row.acrid);marks.push(markedRecording(row,meta));}
     }
   }
   insist(music||privateIds.length>0,"recognition_original_ambiguous",409);
@@ -159,17 +165,18 @@ export function originalMatches(receipt:ProviderResponse) {
 /** The private hits that are still a recording of this service. A file that was
  * removed, or was left behind when its song ended, can still be heard for a
  * while. Nothing is published from it, so it stands in nobody's way: neither
- * its author, who posts the song again, nor anybody else. A hit the service
- * does not know at all is kept, and decides nothing. */
+ * its author, who posts the song again, nor anybody else. A second file of a
+ * recording that is ready counts as that recording. A hit the service does not
+ * know at all is kept, and decides nothing. */
 export async function standingHits(db:D1Database,namespace:string,hits:{privateIds:string[];marks:unknown[]}) {
   if(!hits.privateIds.length) return [];
-  const {results}=await db.withSession("first-primary").prepare(`SELECT h.key AS i FROM json_each(?) h WHERE
-      NOT EXISTS(SELECT 1 FROM shared_recognition_recordings r WHERE r.namespace=? AND r.provider_match_id=h.value AND r.state<>'deleted')
-      AND EXISTS(SELECT 1 FROM shared_recognition_recordings r WHERE r.namespace=? AND r.state='deleted'
-        AND (r.provider_match_id=h.value OR r.recording_id=json_extract(?,'$['||h.key||']')))`)
-    .bind(JSON.stringify(hits.privateIds),namespace,namespace,JSON.stringify(hits.marks)).all<{i:number}>();
-  const gone=new Set(results.map(r=>Number(r.i)));
-  return hits.privateIds.filter((_,i)=>!gone.has(i));
+  const {results}=await db.withSession("first-primary").prepare(`SELECT CASE
+        WHEN k.state<>'deleted' THEN h.value WHEN m.state='ready' THEN m.provider_match_id
+        WHEN k.state='deleted' OR m.state='deleted' THEN NULL ELSE h.value END AS id
+      FROM json_each(?1) h LEFT JOIN shared_recognition_recordings k ON k.namespace=?2 AND k.provider_match_id=h.value
+      LEFT JOIN shared_recognition_recordings m ON m.namespace=?2 AND m.recording_id=json_extract(?3,'$['||h.key||']') ORDER BY h.key`)
+    .bind(JSON.stringify(hits.privateIds),namespace,JSON.stringify(hits.marks)).all<{id:string|null}>();
+  return [...new Set(results.flatMap(r=>r.id===null?[]:[r.id]))];
 }
 /** Only one unambiguous private recording can authorize same-creator reuse.
  * The refusal write independently checks every private hit under the gate. */

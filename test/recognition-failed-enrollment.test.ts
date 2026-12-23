@@ -1,11 +1,14 @@
 // How ending a song whose recording has failed could go wrong:
 //  1. the song waits for ever, and so does every other community
-//  2. a request without an answer is taken for a failure
+//  2. a request without an answer is taken for a failure too early
 //  3. the author hears nothing, or cannot post the same song again
 //  4. the song, posted again, is refused as a copy of its own removed file
 //  5. a removal that never succeeds keeps the service closed, or nobody is told
 //  6. a file that is not provably ours is used or removed
-//  7. an older service, which signs only "failed", makes the site give up
+//  7. a song is ended because the provider is down, or in spite of a finished file
+//  8. a file that turns up later stays, or stands in somebody's way
+//  9. a second member with the same audio is stuck, or takes a public song's place
+// 10. an older service, which signs only "failed", makes the site give up
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
@@ -130,16 +133,108 @@ test("a file that cannot be removed is noted for the operator, holds nobody up a
   } finally { await s.f.dispose(); }
 });
 
-test("an upload without an answer stays a wait", { timeout: 120_000 }, async () => {
-  const s = await stallFixture();
+/** The provider's listing, and the check of a stored file, as told. */
+const own = (match: string, title: string) => Response.json({ status: { code: 0 }, metadata: { custom_files: [{ acrid: match, title }] } });
+
+test("an upload without an answer ends its song after an hour, once the provider answers again, and a late file is cleaned up and matches nothing", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
   try {
-    s.upload.push(new Error("simulated lost upload"));
+    let late: Row | undefined;
+    s.upload.push(lands(s, [row => { late = row; }], () => { s.f.files.clear(); return lost(); }));
+    const song = await s.song();
+    await s.f.runShared(song.id);
+    const other = await s.song(1, "distinct");
+    await drive(s.f, song.jobId, 0, 3);
+    s.clock.offset += minutes(55);
+    assert.notEqual((await drive(s.f, song.jobId, 0, 2)).phase, "failed");
+    // The provider is down: nobody can post, and no song ends for it.
+    s.f.flags.outage = true;
+    s.clock.offset += minutes(120);
+    assert.notEqual((await drive(s.f, song.jobId, 0, 3)).phase, "failed");
+    assert.deepEqual([(await recording(s)).state, await s.gate(), await resolved(s)], ["upload_unknown", song.id, []]);
+    s.f.flags.outage = false;
+    await ended(s, song);
+    assert.deepEqual(await resolved(s), [["catalog_unanswered", "service"]]);
+    assert.equal(s.alerts.filter(a => a.status === "file_left").length, 1);
+    // The file turns up now. The next song sounds like it, and is not stopped.
+    s.f.files.set("late", late as never);
+    s.identify.push(own("custom-71", String(late!.title)));
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    s.clock.offset += minutes(11);
+    await s.f.recoverShared();
+    for (let n = 0; n < 12 && s.f.wakes.length; n++) await s.f.deliverShared();
+    assert.deepEqual([s.f.files.has("late"), s.sent.deletes], [false, 1]);
+    assert.ok((await s.read("gate_events")).some(e => e.reason === "catalog_file_removed" && e.holder === song.id));
+    assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
+  } finally { await s.f.dispose(); }
+});
+
+test("a file that turns up after its song was posted again is told apart from the new one and removed", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    let late: Row | undefined;
+    s.upload.push(lands(s, [row => { late = row; }], () => { s.f.files.clear(); return lost(); }));
     const song = await s.song();
     await drive(s.f, song.jobId, 0, 3);
-    s.clock.offset += minutes(180);
-    assert.notEqual((await drive(s.f, song.jobId, 0, 3)).phase, "failed");
-    assert.deepEqual([(await recording(s)).state, (await s.reservation(song.id)).state, await s.gate(), await resolved(s)],
-      ["upload_unknown", "enrollment_pending", song.id, []]);
+    s.clock.offset += minutes(61);
+    await ended(s, song);
+    const again = await s.song();
+    await s.f.runShared(again.id);
+    // Both files of this one recording are heard at the check, then by others.
+    const both = (id: string) => Response.json({ status: { code: 0 }, metadata: { custom_files: [{ acrid: id }, { acrid: "custom-71", title: late!.title }] } });
+    await s.f.runRecording(String((await recording(s)).recording_id));
+    const match = String((await recording(s)).provider_match_id);
+    assert.notEqual(match, "custom-71");
+    s.f.files.set("late", late as never);
+    s.identify.push(both(match));
+    assert.equal((await drive(s.f, again.jobId, 0)).phase, "published");
+    s.identify.push(both(match));
+    const copy = await s.song(1, "alternate");
+    const refused = await drive(s.f, copy.jobId, 1, 6);
+    assert.deepEqual([refused.phase, refused.error_code], ["failed", "recognition_music_match"], "a public song keeps its place");
+    s.clock.offset += minutes(11);
+    await s.f.recoverShared();
+    for (let n = 0; n < 12 && s.f.wakes.length; n++) await s.f.deliverShared();
+    assert.deepEqual([...s.f.files.values()].map(row => row.acr_id), [match]);
+    assert.equal((await recording(s)).state, "ready");
+  } finally { await s.f.dispose(); }
+});
+
+for (const [name, finished] of [["no file", false], ["a finished file", true]] as const)
+  test(`a check without an answer, an hour later and with ${name} listed, ${finished ? "keeps waiting" : "ends its song"}`, { timeout: 300_000 }, async () => {
+    const s = await stallFixture();
+    try {
+      s.identify.push(heard(), new Error("simulated lost check"));
+      const song = await s.song();
+      await drive(s.f, song.jobId, 0, 3);
+      assert.equal((await recording(s)).state, "verification_unknown");
+      if (!finished) s.f.files.clear();
+      s.clock.offset += minutes(55);
+      assert.notEqual((await drive(s.f, song.jobId, 0, 2)).phase, "failed");
+      s.clock.offset += minutes(6);
+      if (!finished) return await ended(s, song);
+      const lookups = s.f.counts.lookups;
+      assert.notEqual((await drive(s.f, song.jobId, 0, 5)).phase, "failed");
+      assert.deepEqual([(await recording(s)).state, s.sent.deletes, s.f.counts.lookups - lookups], ["verification_unknown", 0, 1], "one look an hour");
+    } finally { await s.f.dispose(); }
+  });
+
+test("a second member can post the same audio once the first song has ended without being public", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true });
+  try {
+    s.upload.push(html(422));
+    const first = await s.song();
+    await ended(s, first);
+    const second = await s.song(1);
+    assert.equal(second.intent.audioSha256, first.intent.audioSha256);
+    assert.notEqual(second.intent.creatorKey, first.intent.creatorKey);
+    assert.equal((await drive(s.f, second.jobId, 1)).phase, "published");
+    assert.equal((await s.status(first)).state, "recognition_original_unresolved");
+    // Now it is public, and the first member meets it like any other song.
+    s.identify.push(heard(String((await recording(s)).provider_match_id)));
+    const back = await s.song(), job = await drive(s.f, back.jobId, 0, 6);
+    assert.deepEqual([job.phase, job.error_code], ["failed", "recognition_music_match"]);
+    assert.equal((await recording(s)).creator_key, second.intent.creatorKey);
   } finally { await s.f.dispose(); }
 });
 

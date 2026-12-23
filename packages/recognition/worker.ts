@@ -19,6 +19,7 @@ import {
 import { RecognitionStore } from "./store.ts";
 import {
   endedRecording,
+  FILE_LEFT,
   noteFileLeft,
   REMOVAL_GIVEN_UP_AFTER_MS,
 } from "./failed-enrollment.ts";
@@ -250,6 +251,10 @@ export async function advanceEnrollment(
       file,
     );
   };
+  const unanswered = async () => {
+    r = await store.transition(r!, "failed", { reason: "catalog_unanswered" });
+    return "failed" as const;
+  };
   try {
     signal.throwIfAborted();
     const publication = await store.source(id);
@@ -265,7 +270,7 @@ export async function advanceEnrollment(
       // The note comes first: a stop between the two repeats only the second.
       const leave = async () => {
         await noteFileLeft(store.database, r!.namespace, id, ended!, store.now(), deps.gateAlerts);
-        r = await store.transition(r!, "deleted", { reason: "catalog_file_left" });
+        r = await store.transition(r!, "deleted", { reason: FILE_LEFT, reservationId: ended!.reservationId });
         return "deleted" as const;
       };
       if (ended && store.now() - ended.at >= REMOVAL_GIVEN_UP_AFTER_MS)
@@ -284,9 +289,9 @@ export async function advanceEnrollment(
           return left ? "waiting" : "progress";
         }
         if (ended && found.outcome === "none") {
-          // Not listed an hour after an unclear upload: there may be a file all
-          // the same. After several files were removed, there is none.
-          if (ended.reason === "catalog_unclear") return await leave();
+          // Not listed an hour after an unclear or unanswered upload: a file may
+          // still turn up. After several files were removed, there is none.
+          if (ended.reason === "catalog_unclear" || ended.reason === "catalog_unanswered") return await leave();
           r = await store.transition(r, "deleted", { reason: "catalog_files_removed" });
           return "deleted";
         }
@@ -320,6 +325,8 @@ export async function advanceEnrollment(
         });
         return "failed";
       }
+      if (found.outcome === "none" && r.state === "upload_unknown" && await store.unanswered(r, "upload"))
+        return await unanswered();
       if (found.outcome === "retryable" || r.state === "upload_unknown")
         return "waiting";
       timedEffect = "upload";
@@ -392,6 +399,12 @@ export async function advanceEnrollment(
     if (r.state === "verification_unknown") {
       const retained = await deps.recoverVerification(r);
       if (retained) return await finishVerification(retained);
+      // The listing is read once an hour. A finished file proves nothing about
+      // the check, so then the song keeps waiting.
+      if (!(await store.unanswered(r, "verification", true))) return "waiting";
+      const found = await deps.catalog.find(r, signal, beforeSend("lookup"));
+      if (found.outcome === "none" || (found.outcome === "exact" && found.file.state !== "ready"))
+        return await unanswered();
       return "waiting";
     }
     if (r.state !== "processing") return "waiting";
@@ -406,7 +419,8 @@ export async function advanceEnrollment(
       "recognition_catalog_identity_changed",
       409,
     );
-    if (found.file.state === "processing") return "waiting";
+    if (found.file.state === "processing")
+      return await store.unanswered(r, "upload") ? await unanswered() : "waiting";
     if (found.file.state === "error") {
       r = await store.transition(r, "failed", {
         reason: "catalog_processing_failed",
