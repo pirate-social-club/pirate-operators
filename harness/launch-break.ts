@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { pinnedJSON } from "./launch-cli.ts";
-import { check, evidence, fresh, parsePlan, read, remember, sha, sources, type Ports, type Source } from "./launch-break-inputs.ts";
+import { check, evidence, fresh, parsePlan, read, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
 import { withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { terminal } from "./launch-break-terminal.ts";
 import { comparisons, learningContract, migrations, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
@@ -27,7 +27,11 @@ const sections: Record<string, string> = {
 };
 
 export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string, checkOnly = false) {
-  const io: Ports = { ...ports, async host(p, action, data) {
+  let folder: string | undefined;
+  const io: Ports = { ...ports, command(name, args, capture) {
+    const run = () => ports.command(name, args, capture);
+    return folder ? timed(folder, name + " " + (args[0]?.startsWith("--") ? args[1] : args[0]), run) : run();
+  }, async host(p, action, data) {
     for (let retry = 0; ; retry++) {
       const reply = await ports.host(p, action, data);
       if (reply.connectionLost !== true) return reply;
@@ -59,16 +63,20 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     return;
   }
   await mkdir(dir, { mode: 0o700, recursive: true });
+  folder = dir;
   const path = (name: string) => join(dir, name + ".json");
   await withBreakJournal(dir, pin, async journal => {
+    let closing: Promise<void> | undefined, closeFailed = false, open = false;
     const step: Step = async (name, policy, act, digest, before) => {
       try {
-        await journal(name, policy, async recovering => {
+        // Closing runs beside the other steps. If it failed, no other step starts.
+        check(!closeFailed || name === "disarm");
+        await journal(name, policy, recovering => timed(dir, name, async () => {
           io.notice("Starting " + name + ". See " + (name === "disarm" ? closeRegistration :
             (sections[name] ?? "Initialize and seal") + "."));
           await act(recovering);
           io.notice("Checked " + name + (name === "disarm" ? ". Completed " + closeRegistration : ""));
-        }, digest, before);
+        }), digest, before);
       } catch (error) {
         io.notice("Stop at " + name + ". Preserve the journal. See " +
           (name === "disarm" || name === "registration" ? closeRegistration : (sections[name] ?? "Initialize and seal") + "."));
@@ -78,10 +86,29 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       }
     };
     const look = await recordLook(dir, pin, lookFile, lookPin);
-    const ctx = { plan, io, step, dir, path, source, community, look };
+    const origin = async (action: string) => {
+      await source("request");
+      return io.command("enrollment-origin-cli", [action, pins.request.path, review]);
+    };
+    const exists = async (name: string) => await lstat(path(name)).catch(e => { if (e.code !== "ENOENT") throw e; }) !== undefined;
+    const close = () => closing ??= (async () => {
+      if (await exists("closed")) return;
+      io.notice("Closing the registration service beside the next steps.");
+      const closed = await timed(dir, "closing", () => origin("disarm"));
+      check(closed.review === review && (closed.phase === "contained" || closed.phase === "closed"));
+      await remember(dir, "closed", { review });
+      io.notice("The registration service is closed.");
+    })().catch(error => {
+      closeFailed = true;
+      io.notice("THE REGISTRATION SERVICE COULD NOT BE CLOSED and may still be open. Nothing was handed to the server. See " +
+        closeRegistration);
+      throw error;
+    });
+    const ctx = { plan, io, step, dir, path, source, community, look, close };
     const audit = comparisons(dir);
     io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
     await verifySelection(ctx, binding, selection, audit);
+    try {
     await step("registration", "repeat", async () => {
       for (let n = 0; ; n++) {
         if (n % 60 === 0) io.notice("Registration may be open. " + closeRegistration);
@@ -95,21 +122,19 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         await io.wait(3000);
       }
     }, evidence(path("transaction")));
-    const origin = async (action: string) => {
-      await source("request");
-      return io.command("enrollment-origin-cli", [action, pins.request.path, review]);
-    };
-    await step("disarm", "repeat", async () => {
-      const closed = await origin("disarm");
-      check(closed.review === review && (closed.phase === "contained" || closed.phase === "closed"));
-    });
+    // From here every way out closes the service first.
+    open = true;
     io.notice('Checking inclusion with node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"');
     const tx = (await read(path("transaction"))).hash;
     const observe = async () => {
-      for (let n = 0; n <= 15; n++) {
+      // The service takes one command at a time.
+      if (closing) await closing;
+      for (let n = 0; n <= 90; n++) {
         const row = await origin("observe-inclusion");
-        if (row.error === "registration_inclusion_unconfirmed" && n < 15) {
-          await io.wait(60_000);
+        if (row.error === "registration_inclusion_unconfirmed" && n < 90) {
+          // Do not keep the service open for a slow network.
+          if (n === 9) await close();
+          await io.wait(5_000);
           continue;
         }
         check(row.review === review && row.phase === "included" && typeof row.inclusionFile === "string" &&
@@ -122,15 +147,16 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       throw Error("inclusion_pending");
     };
     await step("inclusion", "repeat", async () => {
-      if (!await lstat(path("first-witness")).catch(e => { if (e.code !== "ENOENT") throw e; }))
-        await createJSON(dir, "first-witness", await observe());
+      if (!await exists("first-witness")) await createJSON(dir, "first-witness", await observe());
     }, evidence(path("first-witness")));
+    // Steps report a failure. The last one waits for the result.
+    close().catch(() => {});
     for (const key of sources) if (key !== "workers") await source(key);
     await step("export", "repeat", async () => {
       const previous = await lstat(path("records")).catch(e => { if (e.code !== "ENOENT") throw e; });
       if (previous) await rename(path("records"), path(fresh() + "-previous-export"));
       let observation = previous ? await observe() : await read(path("first-witness"));
-      for (let n = 0; n < 5; n++) {
+      for (let n = 0; n < 30; n++) {
         const records = await io.host(plan, "records"), input = object(records.input);
         const rpc = new URL(String(object(input.deployment).rpcUrl));
         check(rpc.origin === plan.rpcOrigin && !rpc.username && !rpc.password && !rpc.search && !rpc.hash);
@@ -143,8 +169,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           "--input", inputFile, "--input-sha256", await sha(inputFile),
           "--policy", pins.policy.path, "--policy-sha256", pins.policy.sha256,
           "--observation", witness, "--observation-sha256", await sha(witness), "--output", result]);
-        if (report.error === "registration_export_observation_changed" && n < 4) {
-          await io.wait(60_000);
+        if (report.error === "registration_export_observation_changed" && n < 29) {
+          await io.wait(5_000);
           observation = await observe();
           continue;
         }
@@ -281,6 +307,10 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     }, evidence(path("profile"), path("draft")));
     await privateDirectory(join(dir, "state"));
     await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust) });
+    } finally {
+      // Also after an error. A stopped run must not leave the service open.
+      if (open) await close().catch(() => {});
+    }
   });
 }
 

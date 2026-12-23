@@ -89,7 +89,7 @@ Allow at most 22 hours since inspection when deploying and 24 hours at a write. 
 
 ## During the handoff
 
-The program waits for saved registration from this enrollment. Until containment is confirmed, registration may be open. On interruption see “Approval 2, Install on this server”. Close registration with `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`. Never rearm after a send. Keep all four owner approvals separate. The program never opens an owner session.
+The program waits for saved registration from this enrollment, reads it from the chain and closes the registration service at once. Closing runs beside signing, packaging and the deployment. Nothing is handed to the server before closing is confirmed. If closing fails, no further step starts and the program says “THE REGISTRATION SERVICE COULD NOT BE CLOSED”. If it stops for another reason after the registration, it closes the service before it ends. Until the program reports “The registration service is closed.”, registration may be open. On interruption see “Approval 2, Install on this server”. Close registration with `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`. Never rearm after a send. Keep all four owner approvals separate. The program never opens an owner session.
 
 The operator can create only the exact absent approvals that follow from the reviewed plan. The machine login lists and reads back each value at version one. Without an existing write right, arrange for the administrator to be available before the group starts. Obtain the reviewer’s approval of the printed block digest before pasting. Create only the missing names at the displayed destination. Never import with overwrite enabled. The digest covers the single JSON line without the newline. Do not log the block. The program waits for exact readback. A held request or unclear response requires reconciliation, with no second write. A loss between a clear refusal and saving its record also requires a person.
 
@@ -98,6 +98,8 @@ Recovery alone can need a separate three-hour approval after an uncertain dispat
 The owner may select Review limits. The command saves the delivery receipt and notes if approval 3 already arrived. Compare all displayed limits with accepted terms. Only after authenticated activation does the second group allow attach and health for 24 hours. Less than 16 minutes left stops an action before it starts. Never replace or renew expired approvals.
 
 The program ends before approval 4. Continue at the guide’s batch comparison, or for a site with songs only at “Wait for the network to settle”. Use `registration-input.json` for the registration input. Keep approval 4, the second health check with the same unexpired grant, administrator removal and verification of absence of all five names, handover and opening the site in the guide. Recovery can already be absent.
+
+The duration of every step and command is in `timing.jsonl` in the same folder. It holds names and times only.
 
 ## If a reply is lost
 

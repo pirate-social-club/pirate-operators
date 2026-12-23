@@ -1193,11 +1193,11 @@ Plan and arm only now, when the owner is present for approval 2. The owner may t
      '{deployment: $complete[0].deployment, journal: $journal, target: $complete[0].target,
        selection: {hostInstallationId: $site, trust: $trust[0], hostPolicy: $host[0],
          preparation: ($prep[0] + {noticeSha256: $policy[0].noticeSha256})}}' > "$REQUEST"
-   node harness/launch-safe-block.ts prompt --rpc "$RPC"
+   node harness/launch-safe-block.ts setup --rpc "$RPC"
    node harness/enrollment-origin-cli.ts plan "$REQUEST"
    ```
 
-   Run `plan` only after `prompt_allowed`, because it needs a fresh safe block. It took 51 seconds in the recorded run. The reviewer compares `preview.json` in `ORIGIN_JOURNAL` with the launch record and approves the printed `review` as `REVIEW`.
+   Run `plan` only after `setup_allowed`. On `586a9e81` use `prompt` and wait for `prompt_allowed`, because that release needs a fresh safe block. It took 51 seconds in the recorded run. The reviewer compares `preview.json` in `ORIGIN_JOURNAL` with the launch record and approves the printed `review` as `REVIEW`.
 
 3. The operator arms once. As in step 4, `arm-service` and `disarm` need `TMPDIR` only on `fead22cc`, where they refuse with `operator_environment_required` without it.
 

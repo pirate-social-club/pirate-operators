@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { readFile, realpath } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
@@ -38,9 +38,20 @@ export function lostRead(result: { status: number | null; signal: string | null;
     (result.status === 0 && !result.stdout?.trim() && !result.signal);
 }
 // Never relay a child stream, argv, SDK exception or provider message.
-function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
-  const result = spawnSync(program, args, { input, encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
-    maxBuffer: 16 * 1024 ** 2, cwd: process.cwd() });
+// Not synchronous, because closing the registration runs beside other commands.
+async function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
+  const result = await new Promise<{ status: number | null; signal: string | null; stdout: string; stderr: string; error?: Error }>(done => {
+    const child = execFile(program, args, { encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
+      maxBuffer: 16 * 1024 ** 2, cwd: process.cwd() }, (error, stdout, stderr) => {
+      const status = error ? typeof error.code === "number" ? error.code : null : 0;
+      const timedOut = error?.killed && String(error.code) !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+      done({ status, signal: error?.signal ?? null, stdout, stderr, ...(error && status === null
+        ? { error: timedOut ? Object.assign(Error(), { code: "ETIMEDOUT" }) : error } : {}) });
+    });
+    // A child that ends before it reads its input reports that by its status.
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(input);
+  });
   if (readOnly && lostRead(result))
     return { connectionLost: true };
   insist(!result.error && !result.signal, "break_interrupted");
@@ -203,7 +214,7 @@ umask 077
 test "$SITE" = ${quote(plan.site)}
 test "$STATE" = ${quote(plan.state)}
 ${command}`;
-    const result = invoke("/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+    const result = await invoke("/usr/bin/ssh", ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
       "-oClearAllForwardings=yes", "-oForwardAgent=no", "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3", "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data
         ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "", action !== "stage");

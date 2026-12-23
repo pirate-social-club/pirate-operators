@@ -294,14 +294,19 @@ test("a disarmed registrar can witness inclusion while settlement remains pendin
     assert.equal((await f.post("/status", prepared.auth)).status, 200);
     const [before] = await allOperations(f.db, prepared.e.id);
     assert(before?.state === "dispatched" && before.receipt && before.raw);
-    await assert.rejects(execute("observe-inclusion"), /verified_disarm_required/);
+    // Setup reads the registration while the service is still open, then closes.
+    const open = await execute("observe-inclusion");
+    assert.equal(open.phase, "included");
+    const armedVersion = local.current.versionId;
     assert.equal((await execute("disarm")).phase, "contained");
+    assert.notEqual(local.current.versionId, armedVersion);
     const result = await execute("observe-inclusion");
     assert.equal(result.phase, "included");
     const proof = JSON.parse(await readFile(join(directory, "inclusion.json"), "utf8"));
     assert.equal(proof.transactionHash, before.tx_hash);
     assert.equal(proof.blockHash, JSON.parse(before.receipt).blockHash);
-    assert.equal(proof.disarmedVersionId, local.current.versionId);
+    assert.equal(proof.armedVersionId, armedVersion);
+    assert.equal(result.inclusionFile, open.inclusionFile, "the closed service confirms the same witness");
     assert.equal(proof.safeBlockHash, undefined);
     assert(!JSON.stringify(proof).includes(before.raw));
     assert(!JSON.stringify(result).includes(before.raw));
@@ -321,7 +326,9 @@ test("a disarmed registrar can witness inclusion while settlement remains pendin
     assert.equal((await execute("observe-inclusion")).inclusionFile, "inclusion-2.json");
     const successor = JSON.parse(await readFile(join(directory, "inclusion-2.json"), "utf8"));
     assert.notEqual(successor.blockHash, proof.blockHash);
-    assert.deepEqual({ ...successor, blockHash: proof.blockHash, blockNumber: proof.blockNumber }, proof);
+    assert.equal(successor.disarmedVersionId, local.current.versionId);
+    const { disarmedVersionId: _closed, ...moved_ } = successor, { armedVersionId: _open, ...first_ } = proof;
+    assert.deepEqual({ ...moved_, blockHash: proof.blockHash, blockNumber: proof.blockNumber }, first_);
     assert.equal(await readFile(join(directory, "inclusion.json"), "utf8"), first);
     await f.rpc("anvil_mine", ["0x4"]);
     f.state.heldSafe = undefined;

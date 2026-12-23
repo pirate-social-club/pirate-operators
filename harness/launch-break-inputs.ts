@@ -1,3 +1,4 @@
+import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { bytes32, exact, hashJson, insist, object } from "../packages/community/common.ts";
@@ -72,6 +73,19 @@ export async function remember(dir: string, name: string, data: unknown) {
     check(hashJson(await read(join(dir, name + ".json"))) === hashJson(data));
   }
 }
+/** One line for each finished part, so that a later run can be compared. */
+export async function timed<T>(dir: string, name: string, run: () => Promise<T>): Promise<T> {
+  const startedAtMs = Date.now(), start = performance.now();
+  let ok = false;
+  try {
+    const result = await run();
+    ok = true;
+    return result;
+  } finally {
+    await appendFile(join(dir, "timing.jsonl"),
+      JSON.stringify({ name, startedAtMs, ms: Math.round(performance.now() - start), ok }) + "\n", { mode: 0o600 });
+  }
+}
 export const fresh = () => randomBytes(16).toString("hex");
 export function check(value: unknown): asserts value {
   insist(Boolean(value), "break_unconfirmed");
@@ -81,4 +95,6 @@ export interface Context {
   look: Look;
   plan: BreakPlan; io: Ports; step: Step; dir: string; path(name: string): string;
   source(key: Source): Promise<Row>; community: string;
+  /** Settles when the registration service is closed. Starts the closing once. */
+  close(): Promise<void>;
 }

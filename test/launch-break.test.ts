@@ -21,8 +21,10 @@ const forbidden: Record<string, string> = {
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
   extraBinding: "init", bundle: "init", generation: "stage", credential: "stage", profile: "stage",
   foreign: "attach", signature: "recognition", activation: "attach",
+  "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign",
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
+  "close-slow", "close-lost",
   "lost-registration", "lost-recognition", "lost-seal", "absent-registration", "absent-recognition", "absent-seal",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
@@ -95,6 +97,9 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let commitment = "", seal = "", handback = "", exports = 0, reads = 0;
   let activated = false, losses = 10, pastes = 0, observations = 0;
   let restore: (() => Promise<string>) | undefined;
+  let deployed!: () => void;
+  const deployment = new Promise<void>(resolve => { deployed = resolve; });
+  const notices: string[] = [];
   const output = async (operation: string, file: string, data: unknown) => {
     if (scenario === "absent-" + operation) {
       restore = () => save(file, data);
@@ -107,6 +112,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const ports: Ports = {
     wait: async () => {},
     notice(line) {
+      notices.push(line);
       if (/registration may be open|containment/i.test(line))
         assert(line.includes('node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"'));
       const match = /^(Starting|Checked) ([a-z-]+)/.exec(line);
@@ -177,7 +183,15 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       const action = args.includes("--action") ? get("action") : args[0];
       if (name === "enrollment-origin-cli") {
         events.push(action);
-        if (action === "disarm") return { phase: "contained", review };
+        if (action === "disarm") {
+          // A slow close must not hold up the deployment, only the server.
+          if (scenario === "close-slow" || scenario === "close-refused-late") await deployment;
+          if (scenario.startsWith("close-refused") || scenario === "close-lost" && events.filter(x => x === "disarm").length === 1)
+            throw Error("no answer");
+          events.push("closed");
+          return { phase: "contained", review };
+        }
+        if (scenario === "stopped-open") throw Error("unreadable registration");
         const inclusionFile = ++observations === 1 ? "inclusion.json" : "inclusion-2.json";
         if (!await read(join(dir, inclusionFile)).catch(() => null))
           await save(join(dir, inclusionFile), { transactionHash: id, communityId: id, review, blockHash: observations === 1 ? id : wrong });
@@ -243,6 +257,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       }
       assert.equal(name, "launch-deploy");
       events.push("deploy");
+      deployed();
       const cfg = await read((await read(get("plan"))).config);
       const planDigest = hashJson(cloud), approval = get("approval");
       await save(join(cfg.stateDir, "bootstrap-dispatch.json"), { commitment, approval, planDigest });
@@ -271,6 +286,12 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await assert.rejects(run());
     assert(!events.includes(forbidden[scenario]!));
     if (scenario === "activation") assert.equal(grants.size, 2);
+    if (scenario.startsWith("close-refused")) {
+      assert.equal(events.includes("deploy"), scenario === "close-refused-late");
+      assert(notices.some(line => line.includes("COULD NOT BE CLOSED")));
+    }
+    // A run that stops while the service is open closes it on the way out.
+    if (scenario === "stopped-open") assert.equal(events.at(-1), "closed");
     return;
   }
   if (/^(lost|absent)-/.test(scenario)) {
@@ -298,6 +319,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     look = join(dir, "look-2.json");
     lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
   }
+  if (scenario === "close-lost") {
+    await assert.rejects(run());
+    assert(!events.includes("stage"));
+  }
   if (lost) {
     await assert.rejects(run());
     assert.equal(events.at(-1), "deploy");
@@ -309,8 +334,12 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   assert.equal(exports, 2);
   assert.equal(pastes, scenario === "paste-next-day" ? 2 : 0);
   assert.equal(grants.size, lost ? 5 : 4);
+  assert(events.indexOf("closed") < events.indexOf("stage"));
+  assert.equal(events.filter(x => x === "closed").length, 1);
+  if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
+  if (scenario === "close-slow" || scenario === "close-lost") return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "journal", "init", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
-    ["registration", "disarm", "observe-inclusion", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
+    ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
       "journal", "init", "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
 });

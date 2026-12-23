@@ -77,6 +77,10 @@ test("registration export returns the original bytes and writes nothing on refus
   assert.equal(early.code, 0, early.stderr);
   assert.equal(JSON.parse(early.stdout).safeBlock, undefined);
   assert(BigInt(JSON.parse(early.stdout).includedBlock) >= receipt.blockNumber);
+  const { disarmedVersionId, ...unclosed } = included;
+  assert.equal((await run({ observation: { ...unclosed, armedVersionId: disarmedVersionId }, included: true },
+    "included-open.json")).code, 0);
+  await refuses({ observation: { ...included, armedVersionId: disarmedVersionId }, included: true }, "invalid_fields");
   await refuses({ observation: included }, "invalid_fields");
   await refuses({ observation: { ...included, disarmedVersionId: "" }, included: true },
     "registration_export_observation_changed");
