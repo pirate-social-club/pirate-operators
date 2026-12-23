@@ -3,11 +3,12 @@
  * Until then nothing in this version begins work by itself: what it posted, paid
  * for or deleted would be unknown to that database. The journal survives a power
  * cut and a restart. Its removal is the last step of an upgrade, and the site
- * opens only after it. In every earlier phase only the old version can run, on
- * its own database, and it goes on with its work. */
+ * opens only after it. */
 export interface UpgradeHold { UPGRADE_HOLD?: Fetcher }
 export const UPGRADE_JOURNAL = "web2-upgrade-journal.json";
 const ASK_AGAIN_MS = 2000;
+// Only the old version can run in these, on its own database, so it works on.
+const OLD_VERSION_WORKS = ["starting_predecessor", "prepared", "staged", "stopping", "rolling_back"];
 
 /** Ask at the start of every alarm that begins work. A held alarm asks again. */
 export async function heldForUpgrade(env: UpgradeHold, storage: Pick<DurableObjectStorage, "setAlarm">) {
@@ -18,10 +19,10 @@ export async function heldForUpgrade(env: UpgradeHold, storage: Pick<DurableObje
     if (answer.status === 404) held = false;
     else {
       const { phase } = await answer.json<{ phase?: unknown }>();
-      held = typeof phase !== "string" || phase === "starting" || phase === "completed";
+      held = !OLD_VERSION_WORKS.includes(phase as string);
     }
   } catch {
-    // Only a journal that is certainly gone, or certainly earlier, lets work begin.
+    // Only a journal that is certainly gone, or names such a phase, lets work begin.
   }
   if (held) await storage.setAlarm(Date.now() + ASK_AGAIN_MS);
   return held;

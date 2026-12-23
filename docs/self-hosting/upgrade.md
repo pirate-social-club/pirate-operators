@@ -120,6 +120,8 @@ umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c 
 
 `RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced. If the upgrade itself was never finished, repeat `community-upgrade` after it: it finishes the upgrade or brings the old version back. Until then the new version does no work of its own.
 
+If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have lost its container after the last check. Nobody has reached it yet, so you may go back: run the command above with `--action restore-backup --successor-never-opened`, also if it refuses, then repeat `community-upgrade`. It finishes the way back, or upgrades again.
+
 ## What it does not do
 
 It changes only the version, and adds the names that the owner chose with `--names`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
