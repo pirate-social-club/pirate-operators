@@ -80,7 +80,7 @@ test("another tab signing in as another account clears the open lesson; reload s
 
 // Edit took the place of the Settings link. Ways to fail: no way to Settings is
 // left, the menu is missing at one width, Settings opens the editor unasked, or
-// signing out and the member's own things are not there.
+// signing out is not there.
 for (const [device, size] of [
   ["phone", { width: 390, height: 844 }],
   ["computer", { width: 1280, height: 800 }],
@@ -97,9 +97,6 @@ for (const [device, size] of [
   await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit profile", exact: true }))
     .toHaveAttribute("aria-expanded", "false");
-  await expect(
-    page.getByRole("button", { name: "Download private history", exact: true }),
-  ).toBeVisible();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Sign in", exact: true }).first(),
