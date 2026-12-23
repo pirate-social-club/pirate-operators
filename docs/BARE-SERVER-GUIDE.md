@@ -1654,6 +1654,8 @@ If the configuration changes all the same while a post or a removal is on its wa
 
 If the log says `publication_nonce_fee_too_low`, the network fee is above what that transaction may pay, and nobody can post until it falls. If you cannot wait, change the publisher address in a new configuration. Leave the old address its money until everything it sent is settled.
 
+With Rewards, a new publisher address ends the current prize program. Before you change it, finish every open drawing and let the winners claim: no drawing can be opened, closed or settled afterwards, and no further prize can be claimed. Claims that were accepted before the change are still paid at `/operator/rewards`. Keep the signed Rewards profile as it is in the next release, or those claims cannot be paid. While the operator address or the learning contract differs from before, paying them is refused too, but they are not lost: they can be paid once both are the same as before.
+
 ### Wait for the network to settle
 
 The owner’s work is done, but leave everything running. The operator repeats these about once a minute.
