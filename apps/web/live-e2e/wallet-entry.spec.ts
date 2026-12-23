@@ -134,6 +134,9 @@ test("a visitor can still press Join when nobody can say what the community offe
   await answered;
   const join = page.getByRole("button", { name: "Join", exact: true }).first();
   await expect(join).toBeEnabled();
+  // Signing in opens the wallet; the page itself shows nothing yet.
+  await page.route("https://account.megaeth.com/**", (route) => route.fulfill({ contentType: "text/html", body: "" }));
+  const wallet = page.waitForRequest((request) => new URL(request.url()).host === "account.megaeth.com");
   await join.click();
-  await expect(page.locator("[data-sign-in-state]").first()).toBeVisible();
+  await wallet;
 });
