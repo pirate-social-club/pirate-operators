@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -445,6 +446,26 @@ class Upgrade(unittest.TestCase):
                 signal.signal(signal.SIGINT, before)
             self.assertEqual(os.listdir(folder), [])
 
+    def test_the_first_run_of_a_release_clears_what_another_one_left(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gone = subprocess.Popen(["true"])
+            gone.wait()
+            os.mkdir(f"{folder}/pirate-web2-inspect-{gone.pid}-abc123", 0o700)
+            h = host.Host("site", "b" * 64)
+            h.save = lambda name, value: h.done.__setitem__(name, value)
+            h.installed_facts = lambda _: {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding", "maintenanceDirectory": folder}
+            # Not the /tmp of this computer.
+            h.as_service = lambda args: account.files([args[0], *(path for path in args[1:] if path != "/tmp")])
+            left = []
+            h.check_space = lambda: left.append(os.listdir(folder))
+            h.check_docker = h.check_live = h.check_rewards = lambda: None
+            h.done["release"] = {"root": "/srv/new", "planDirectory": "/binding"}
+            copy = prepare.Copy(h, None)
+            copy.service_file = lambda: "/service.json"
+            with mock.patch.object(account, "UID", os.getuid()):
+                copy.look()
+            self.assertEqual(left, [[]])  # Before the space is counted.
+
     def test_a_changed_site_after_a_fallback_gets_a_new_folder_for_its_signed_records(self):
         """The issuer signs one plan in a folder and refuses every other one there."""
         site = {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding", "nextGeneration": 2, "telegram": None,
@@ -452,7 +473,7 @@ class Upgrade(unittest.TestCase):
         h = host.Host("site", "a" * 64)
         h.save = lambda name, value: h.done.__setitem__(name, value)
         h.installed_facts = lambda _: dict(site)
-        h.check_docker = h.check_space = h.check_live = h.check_rewards = lambda: None
+        h.check_docker = h.check_space = h.check_live = h.check_rewards = h.clear_copies = lambda: None
         h.done.update(release={"root": "/srv/new", "planDirectory": "/binding"}, place={"root": "/srv/new"}, verify={"imageId": "sha256:1"})
         copy, clock, signed = APPROVED(h, None), 1_800_000_000, {}
         copy.service_file = lambda: "/service.json"

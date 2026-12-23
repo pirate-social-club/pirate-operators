@@ -78,14 +78,16 @@ def running(pid):
 
 def clear_copies(folder):
     """Private copies of the database whose process was killed, web2-host-inspect.ts.
-    A copy without a process in its name is from an earlier release."""
+    A copy without a process in its name is from an earlier release. After a restart
+    of the server another process can have the number."""
+    booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
     for path in folder.glob("pirate-web2-inspect-*"):
         try:
             info = path.lstat()
         except FileNotFoundError:
             continue
         named = re.fullmatch(r"pirate-web2-inspect-([1-9][0-9]*)-\w+", path.name)
-        used = running(int(named[1])) if named else time.time() - info.st_mtime < 3600
+        used = info.st_mtime >= booted and running(int(named[1])) if named else time.time() - info.st_mtime < 3600
         if stat.S_ISDIR(info.st_mode) and info.st_uid == UID and not used:
             shutil.rmtree(path, ignore_errors=True)
 
