@@ -61,6 +61,9 @@ export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower fees.";
 
 export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
 
+/** The permission was renewed and an upload is still unclear; the job goes on. */
+export const UPLOAD_CHECK_PROCESSING_TEXT = "Still checking your upload.";
+
 /** What a processing song is waiting for, or null when it is not waiting. */
 export function songWaitText(view: SongSubmissionView): string | null {
   if (view.status !== "processing") return null;
@@ -69,6 +72,8 @@ export function songWaitText(view: SongSubmissionView): string | null {
       return FEE_WAIT_PROCESSING_TEXT;
     case "publication_publisher_balance_low":
       return FUNDS_WAIT_PROCESSING_TEXT;
+    case "publication_upload_unclear":
+      return UPLOAD_CHECK_PROCESSING_TEXT;
     default:
       return null;
   }

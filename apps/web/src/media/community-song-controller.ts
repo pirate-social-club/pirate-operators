@@ -300,6 +300,18 @@ const phases = [
   "failed",
 ];
 
+/** The two codes under which a running job waits on the publishing permission.
+ * The server takes no resume for them, so on "uncertain" it answers resumable
+ * false. */
+function waitsOnPermission(
+  code: string | null,
+): code is "publication_permission_ended" | "publication_upload_unclear" {
+  return (
+    code === "publication_permission_ended" ||
+    code === "publication_upload_unclear"
+  );
+}
+
 /** Decentralized song publication protocol; no legacy form runtime, creator
  * provider or synthesized receipt. */
 export class CommunitySongController {
@@ -866,7 +878,10 @@ export class CommunitySongController {
       job.submissionId !== draft.submissionId ||
       job.postId !== draft.postId ||
       !phases.includes(job.phase) ||
-      job.resumable !== (job.phase === "uncertain" && !songSavedOnServer(job))
+      job.resumable !==
+        (job.phase === "uncertain" &&
+          !songSavedOnServer(job) &&
+          !waitsOnPermission(job.errorCode))
     )
       throw new Error("Job reply changed saved publication authority.");
     await this.save({
@@ -924,6 +939,21 @@ export class CommunitySongController {
         phase: "publish",
         reasonCode: "publication_outdated_posted",
       };
+    // The server says these two on any running phase, "uncertain" included.
+    // Published has returned above, and held and failed are ends.
+    if (
+      waitsOnPermission(job.errorCode) &&
+      !["held", "failed"].includes(job.phase)
+    )
+      return {
+        status: "processing",
+        submissionId: draft.submissionId,
+        phase: ["admission", "catalog_reserve"].includes(job.phase)
+          ? "analysis"
+          : "publish",
+        reasonCode: job.errorCode,
+        ...progress,
+      };
     if (job.phase === "uncertain")
       return {
         status: "reconciling",
@@ -950,9 +980,7 @@ export class CommunitySongController {
         ? { reasonCode: "publication_fee_exceeds_cap" as const }
         : job.errorCode === "publication_publisher_balance_low"
           ? { reasonCode: "publication_publisher_balance_low" as const }
-          : job.errorCode === "publication_permission_ended"
-            ? { reasonCode: "publication_permission_ended" as const }
-            : {}),
+          : {}),
       ...progress,
     };
   }
