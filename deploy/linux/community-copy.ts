@@ -3,27 +3,20 @@
  * databases first need room on the disk, for one copy each. */
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
+import { DATABASES, FILES, leftOutReason, type CopyRoot } from "./community-copy-files.ts";
 import { copyWriter } from "./community-copy-format.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { readFilesystemSpace, UPGRADE_SPACE_RESERVE, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
-/** A folder that only one copy uses. The caller holds the lock of the installation. */
-export const COPY_WORK = "copy-work";
-/** Paths below the state folder that a copy leaves out, and why. A person enters
- * new tokens on a new server, which also shuts the old server out. */
-const LEFT_OUT: [pattern: RegExp, reason: string][] = [
-  [/^wizard\/telegram-bot\/.*\.secret$/, "token"],
-  [/^wizard\/community-(media|speech)-vault$/, "token"],
-  [/^inputs\/swarm-auth\.txt$/, "token"],
-  [/^maintenance\/(backups|restore-preserved)$/, "older database of an upgrade"],
-];
-const OBJECTS = "data/objects";
-const SQLITE = Buffer.from("SQLite format 3\0");
+const WORK = /^copy-work-(\d+)$/;
+const OBJECTS = "data/objects", STEPS = "setup/steps.json";
+/** Holds readable databases while a copy runs. Its name tells whose it is. */
+export const copyWork = () => `copy-work-${process.pid}`;
 const ROUNDS = 20;
 
 export class CopyRefused extends Error {
@@ -34,14 +27,23 @@ export class CopyRefused extends Error {
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const size = (path: string) => lstat(path).then(row => row.size, error => { if (absent(error)) return 0; throw error; });
 
-async function isDatabase(path: string) {
-  // A new store can have an empty main file while its rows are still in its log.
-  if (/\.(sqlite3?|db)$/.test(path)) return true;
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const start = Buffer.alloc(SQLITE.length);
-    return (await file.read(start, 0, start.length, 0)).bytesRead === start.length && start.equals(SQLITE);
-  } finally { await file.close(); }
+/** Removes readable databases that a killed copy left. The site calls it at each
+ * start, also after a power cut. A copy can run at that time, so the folder of a
+ * process that is still a copy stays. */
+export async function clearCopyWork(state: string) {
+  for (const name of await readdir(state)) {
+    const pid = WORK.exec(name)?.[1];
+    if (!pid) continue;
+    const command = await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
+    if (!command.includes("community-copy")) await rm(join(state, name), { recursive: true, force: true });
+  }
+}
+
+/** Nobody stays signed in on a new server. Overwrites the rows in this snapshot. */
+function dropSessions(db: DatabaseSync) {
+  const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
+  db.exec("PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON");
+  for (const table of ["community_sessions", "login_challenges"]) if (has(table)) db.exec(`DELETE FROM ${table}`);
 }
 
 /** SQLite's own online backup, in one step and so under one read lock: writers of
@@ -55,6 +57,7 @@ export async function snapshotDatabase(source: string, target: string) {
     assert((db.prepare("PRAGMA quick_check(1)").get() as { quick_check?: string }).quick_check === "ok", "copy_database_damaged");
     // One file, without a log beside it.
     db.exec("PRAGMA journal_mode=DELETE");
+    dropSessions(db);
   } finally { db.close(); }
 }
 
@@ -89,46 +92,46 @@ function blobIds(index: string) {
 
 export async function writeCommunityCopy(input: {
   site: string; publicKey: KeyObject; out: Writable;
-  /** The folder with `data`, `inputs`, `wizard` and the records. */
-  state: string;
-  /** Other private folders, by their name in the copy. */
-  folders: Record<string, string>;
-  /** Small files that the caller read, by their name in the copy. */
-  extra?: Record<string, Buffer>;
+  /** The installation's folders. community-copy-files.ts names what is taken. */
+  state: string; keys: string; setup: string;
+  /** Files at paths that only the signed policy names. */
+  policy: { keys: string[]; tokens: string[] };
+  /** The setup record that only root can read. */
+  steps: Buffer;
   readSpace?: ReadFilesystemSpace;
 }) {
-  const { state } = input, work = join(state, COPY_WORK);
+  const { state, keys, setup } = input, work = join(state, copyWork());
   await privateDirectory(state);
-  await rm(work, { recursive: true, force: true }); // From a copy that was killed.
+  await privateDirectory(keys);
+  await clearCopyWork(state);
+  const wantedKeys = new Set(input.policy.keys), tokens = new Set(input.policy.tokens);
   const databases: { path: string; name: string }[] = [], files: { path: string; name: string }[] = [], blobFolders: string[] = [];
   const leftOut: { path: string; reason: string }[] = [];
 
-  /** `name` is the folder's name in the copy, `inside` its path below the state folder. */
-  async function visit(folder: string, name: string, inside?: string) {
-    for (const entry of await readdir(folder, { withFileTypes: true })) {
-      const path = join(folder, entry.name), at = `${name}/${entry.name}`;
-      const below = inside === undefined ? undefined : inside + entry.name;
-      const reason = below && LEFT_OUT.find(([pattern]) => pattern.test(below))?.[1];
-      if (reason) leftOut.push({ path: at, reason });
+  async function visit(root: CopyRoot, top: string, inside = "") {
+    for (const entry of await readdir(join(top, inside), { withFileTypes: true })) {
+      const below = inside + entry.name, path = join(top, below), name = `${root}/${below}`;
+      const taken = (patterns: RegExp[]) => patterns.some(pattern => pattern.test(below));
+      const isDatabase = (at: string) => root === "state" && DATABASES.some(pattern => pattern.test(at));
+      const reason = tokens.has(path) ? "token" : leftOutReason(root, below);
+      if (name === STEPS) continue; // The caller read it.
+      if (reason) leftOut.push({ path: name, reason });
       else if (entry.isDirectory()) {
         // The index says which of these belong to an object. See below.
-        if (entry.name === "blobs" && below?.startsWith(OBJECTS + "/")) blobFolders.push(path);
-        else await visit(path, at, below && below + "/");
-      } else if (!entry.isFile()) leftOut.push({ path: at, reason: entry.isSymbolicLink() ? "link" : "socket or device" });
-      else if (/-(wal|shm|journal)$/.test(entry.name)) continue; // Part of the database beside it.
-      else try {
-        (await isDatabase(path) ? databases : files).push({ path, name: at });
-      } catch (error) {
-        if (!absent(error)) throw error;
-        leftOut.push({ path: at, reason: REMOVED });
-      }
+        if (entry.name === "blobs" && name.startsWith(`state/${OBJECTS}/`)) blobFolders.push(path);
+        else await visit(root, top, below + "/");
+      } else if (!entry.isFile()) leftOut.push({ path: name, reason: entry.isSymbolicLink() ? "link" : "socket or device" });
+      else if (isDatabase(below)) databases.push({ path, name });
+      else if (isDatabase(below.replace(/-(wal|shm|journal)$/, ""))) continue; // Part of the database beside it.
+      else if (wantedKeys.delete(path) || taken(FILES[root])) files.push({ path, name });
+      else leftOut.push({ path: name, reason: "unknown" });
     }
   }
-  await visit(state, "state", "");
-  for (const [name, folder] of Object.entries(input.folders)) {
-    await privateDirectory(folder);
-    await visit(folder, name);
-  }
+  await visit("state", state);
+  await visit("keys", keys);
+  await visit("setup", setup);
+  // Without it the copy would look whole and could not bring the community back.
+  for (const path of wantedKeys) throw new CopyRefused("copy_key_outside_folders", { path });
 
   async function room(rows: typeof databases) {
     let needed = UPGRADE_SPACE_RESERVE;
@@ -177,7 +180,7 @@ export async function writeCommunityCopy(input: {
       await add(row.name, copy);
       await rm(copy);
     }
-    for (const [name, body] of Object.entries(input.extra ?? {})) { await writer.file(name, body.length, [body]); count++; }
+    await writer.file(STEPS, input.steps.length, [input.steps]); count++;
     for (const row of files) await addFile(row.name, row.path);
 
     // The store writes an object's bytes before its row, removes them after it and

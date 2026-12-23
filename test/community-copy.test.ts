@@ -1,29 +1,51 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Miniflare } from "miniflare";
+import { clearCopyWork } from "../deploy/linux/community-copy.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { createKey, openCopy, pull } from "../harness/community-copy.ts";
 
 const SITE = "community-example";
 const root = join(import.meta.dirname, "..");
-const TOKENS = {
-  "state/wizard/telegram-bot/bot-token.secret": "11111:telegram-token-marker",
-  "state/wizard/telegram-bot/webhook-secret-g1.secret": "webhook-secret-marker",
-  "state/wizard/community-media-vault/credential.json": "filebase-token-marker",
-  "state/wizard/community-speech-vault/credential.json": "speech-key-marker",
-  "state/inputs/swarm-auth.txt": "swarm-token-marker",
+/** Every one of these holds a marker, and none may be in a copy. */
+const NEVER = {
+  "state/wizard/telegram-bot/bot-token.secret": "token",
+  "state/wizard/telegram-bot/webhook-secret-g1.secret": "token",
+  // Left by a power cut between the write and the rename.
+  "state/wizard/telegram-bot/.bot-token-g2.secret.4711.0a1b2c.tmp": "token",
+  "state/wizard/ens-mirror/filebase-ipns.token": "token",
+  "state/inputs/swarm-auth.txt": "token",
+  // The policy names this one as a token, so its ordinary name does not help it.
+  "state/inputs/drawing.hex": "token",
+  "state/inputs/live-writer-token.txt": "unknown",
+  "state/wizard/new-provider.json": "unknown",
+  "state/plans/web2-new-record.json": "unknown",
+  "keys/roles/new-provider.bin": "unknown",
+  "keys/new-folder/note": "unknown",
+  "setup/public/new-record.json": "unknown",
+};
+const NEVER_FOLDERS = {
+  "state/wizard/community-media-vault": "token",
+  "state/wizard/community-speech-vault": "token",
+  "state/maintenance/backups": "older database",
+  "setup/attended": "work of setup, with the owner's link",
 };
 const KEPT = {
-  "state/inputs/publisher.hex": "publisher-key-marker",
+  "state/installation-owner.json": "{}",
+  "state/inputs/publisher.hex": "publisher-key",
   "state/wizard/telegram-bot/state.json": "{}",
   "state/plans/web2-original.json": "{\"original\":true}",
-  "keys/issuer/issuer-ed25519.pkcs8.der": "issuer-key-marker",
+  "keys/issuer/issuer-ed25519.pkcs8.der": "issuer-key",
+  "keys/gen-2-0123456789abcdef-1798067670/owner-approval.json": "{}",
+  "keys/custom/signing.key": "a key at a path that only the policy names",
+  "setup/public/identities.json": "{}",
 };
+const MARKER = "must-not-be-in-a-copy";
 
 async function put(folder: string, files: Record<string, string>) {
   for (const [path, text] of Object.entries(files)) {
@@ -48,6 +70,9 @@ const site = (state: string) => new Miniflare({
         for (let i = 0; i < 16; i++) await env.DB.batch([
           env.DB.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO credits(filler) SELECT randomblob(4096) FROM n"),
           env.DB.prepare("INSERT INTO debits(credit) SELECT id FROM credits WHERE id NOT IN (SELECT credit FROM debits)")]);
+        await env.DB.batch(["CREATE TABLE community_sessions(session_hash TEXT PRIMARY KEY, csrf_token TEXT)",
+          "CREATE TABLE login_challenges(challenge_id TEXT PRIMARY KEY, message TEXT)",
+          "INSERT INTO community_sessions VALUES('one','${MARKER}')", "INSERT INTO login_challenges VALUES('one','${MARKER}')"].map(sql => env.DB.prepare(sql)));
         const upload = await env.MEDIA.createMultipartUpload("large"), part = new Uint8Array(5 * 1024 ** 2).fill(7);
         await upload.complete([await upload.uploadPart(1, part), await upload.uploadPart(2, new Uint8Array(1000).fill(8))]);
       }
@@ -67,7 +92,8 @@ const site = (state: string) => new Miniflare({
         }
         return Response.json({ objects, ...await env.DB.prepare(
           "SELECT (SELECT count(*) FROM credits) AS credits, (SELECT max(id) FROM credits) AS last, (SELECT count(*) FROM debits) AS debits, " +
-          "(SELECT count(*) FROM debits JOIN credits ON credits.id=debits.credit) AS pairs").first() });
+          "(SELECT count(*) FROM debits JOIN credits ON credits.id=debits.credit) AS pairs, " +
+          "(SELECT count(*) FROM community_sessions)+(SELECT count(*) FROM login_challenges) AS signedIn").first() });
       }
       return new Response("done");
     } }`,
@@ -83,9 +109,9 @@ async function call(running: Miniflare, path: string) {
 test("a copy of a community that never stops writing is whole, private and opens again", { timeout: 300_000 }, async t => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
-  const state = join(folder, "state"), keys = join(folder, "keys"), copies = join(folder, "copies");
-  await put(folder, { ...TOKENS, ...KEPT });
-  await chmod(state, 0o700); await chmod(keys, 0o700);
+  const state = join(folder, "state"), copies = join(folder, "copies");
+  const marked = [...Object.keys(NEVER), ...Object.keys(NEVER_FOLDERS).map(name => name + "/file")];
+  await put(folder, { ...KEPT, ...Object.fromEntries(marked.map(name => [name, MARKER])) });
   const { privateKey, publicKey } = await createKey(join(folder, "copy-key"));
 
   // As SSH, it gets the remote command last: sudo -n bash -s -- SITE KEY
@@ -95,7 +121,7 @@ test("a copy of a community that never stops writing is whole, private and opens
 cat >/dev/null
 set -- \${@: -1}
 site=$6 key=$7
-copy() { "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${state}" "${keys}" "$site" "$key" "$@"; }
+copy() { "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${folder}" "$site" "$key" "$@"; }
 ${line}
 `, { mode: 0o700 });
     return file;
@@ -120,24 +146,26 @@ ${line}
   assert.match(done.copy, new RegExp(`/copies/${SITE}-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}Z\\.copy$`));
   assert.deepEqual(await readdir(copies), [done.copy.slice(copies.length + 1)]);
   assert.equal((await stat(done.copy)).mode & 0o777, 0o600);
-  assert(!(await readdir(state)).includes("copy-work"), "nothing stays on the server");
+  const leftovers = async () => (await readdir(state)).filter(name => name.startsWith("copy-work"));
+  assert.deepEqual(await leftovers(), [], "nothing stays on the server");
 
   const opened = join(folder, "opened");
   await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
   for (const [path, text] of Object.entries(KEPT)) assert.equal(await readFile(join(opened, path), "utf8"), text);
-  // No token is in it, under its own name or another, and the result says so.
-  const marker = "(telegram-token|webhook-secret|filebase-token|speech-key|swarm-token)-marker";
-  const search = spawnSync("grep", ["-rlaE", marker, opened], { encoding: "utf8" });
+  assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
+  // Neither a token, nor an unknown file, nor a session is in it, under any name,
+  // and the result lists each file with its reason.
+  const search = spawnSync("grep", ["-rlaF", MARKER, opened], { encoding: "utf8" });
   assert.equal(search.status, 1, search.stdout + search.stderr);
-  assert.deepEqual(done.leftOut.map(row => row.path).sort(), ["state/inputs/swarm-auth.txt", "state/wizard/community-media-vault",
-    "state/wizard/community-speech-vault", "state/wizard/telegram-bot/bot-token.secret", "state/wizard/telegram-bot/webhook-secret-g1.secret"]);
+  assert.deepEqual(Object.fromEntries(done.leftOut.map(row => [row.path, row.reason])), { ...NEVER, ...NEVER_FOLDERS });
 
   // The runtime starts on the copy. Every transaction in it is whole, none that
   // was finished before the copy is missing, and each object has its own bytes.
   const returned = site(join(opened, "state"));
   t.after(() => returned.dispose());
   const found = JSON.parse(await call(returned, "/check")) as
-    { objects: { key: string; size: number; right: boolean }[]; credits: number; last: number; debits: number; pairs: number };
+    { objects: { key: string; size: number; right: boolean }[]; credits: number; last: number; debits: number; pairs: number; signedIn: number };
+  assert.equal(found.signedIn, 0);
   assert.equal(found.credits, found.last);
   assert.equal(found.debits, found.credits);
   assert.equal(found.pairs, found.credits);
@@ -156,8 +184,21 @@ ${line}
   for (const [name, line, code] of failing) {
     await assert.rejects(run(await ssh(name, line)), (error: Error) => error.message === code, name);
     assert.deepEqual(await readdir(copies), names, name);
-    assert(!(await readdir(state)).includes("copy-work"), name);
+    assert.deepEqual(await leftovers(), [], name);
   }
+
+  // The policy names a key that is in none of the folders.
+  await rm(join(folder, "keys/custom"), { recursive: true });
+  await assert.rejects(run(await ssh("ssh-good", "copy")), /copy_key_outside_folders/);
+
+  // The site's start removes what a killed copy left, and not a copy that runs.
+  const running = spawn("bash", ["-c", "sleep 30; :", "community-copy"], { stdio: "ignore" });
+  try {
+    const mine = `copy-work-${running.pid}`;
+    await put(state, { [`${mine}/0`]: "", "copy-work-999999999/0": "" });
+    await clearCopyWork(state);
+    assert.deepEqual(await leftovers(), [mine]);
+  } finally { running.kill(); }
 
   // One changed bit, a missing end and another key are each noticed.
   const bytes = await readFile(done.copy), bad = join(folder, "bad.copy");
@@ -187,13 +228,19 @@ test("the server's script finds the installation, takes its lock and works as th
   await put(folder, {
     "state/service/web2-local-installation.json": JSON.stringify({ trust, release: signed({ root: release }) }),
     "state/service/service-secrets/backend.json": JSON.stringify({ bindingPolicy: signed({
-      target: { stateRoot: state }, graph: { stateRoots: { database: join(state, "data/db") } } }) }),
+      target: { stateRoot: state }, graph: { stateRoots: { database: join(state, "data/db") }, secretBindings: [
+        { name: "COMMUNITY_PUBLISHER_PRIVATE_KEY", path: join(state, "inputs/publisher.hex") }] },
+      live: { enabled: true, feedKeyFile: join(state, "inputs/feed.key"), nodeAuthTokenFile: join(state, "inputs/writer.txt") } }) }),
+    "state/inputs/feed.key": "feed-key", "state/inputs/writer.txt": MARKER,
     "state/inputs/publisher.hex": "publisher-key-marker",
-    [`keys/${SITE}/issuer/issuer.der`]: "issuer-key-marker",
+    [`keys/${SITE}/issuer/issuer-ed25519.pkcs8.der`]: "issuer-key-marker",
+    [`setup/${SITE}/public/identities.json`]: "{\"hostname\":1}",
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
     [`setup/${SITE}/attended/output`]: "owner-link-marker",
   });
   for (const part of ["state", `keys/${SITE}`]) execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, part)]);
+  execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, "setup", SITE, "public")]);
+  for (const part of ["setup", `setup/${SITE}`]) await chmod(join(folder, part), 0o755);
   await chown(join(folder, "keys"), 0, 0); await chmod(join(folder, "keys"), 0o755);
   await mkdir(join(release, "toolchain/node_modules/tsx"), { recursive: true });
   await symlink(process.execPath, join(release, "toolchain/node"));
@@ -219,13 +266,16 @@ exec unshare --mount bash -ec '
   const { privateKey, publicKey } = await createKey(join(folder, "copy-key"));
   const run = (name = SITE) => pull({ server: "server.example", site: name, publicKeyFile: publicKey, folder: join(folder, "copies"), ssh });
 
-  const done = await run() as { copy: string };
+  const done = await run() as { copy: string; leftOut: { path: string; reason: string }[] };
   const opened = join(folder, "opened");
   await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
-  assert.equal(await readFile(join(opened, "keys/issuer/issuer.der"), "utf8"), "issuer-key-marker");
+  assert.equal(await readFile(join(opened, "keys/issuer/issuer-ed25519.pkcs8.der"), "utf8"), "issuer-key-marker");
   assert.equal(await readFile(join(opened, "state/inputs/publisher.hex"), "utf8"), "publisher-key-marker");
-  assert.equal(execFileSync("tar", ["-xOf", join(opened, "setup.tar"), "./steps.json"], { encoding: "utf8" }), "{\"choices\":1}");
-  assert(!execFileSync("tar", ["-tf", join(opened, "setup.tar")], { encoding: "utf8" }).includes("attended"));
+  assert.equal(await readFile(join(opened, "state/inputs/feed.key"), "utf8"), "feed-key");
+  assert.equal(await readFile(join(opened, "setup/steps.json"), "utf8"), "{\"choices\":1}");
+  assert.equal(await readFile(join(opened, "setup/public/identities.json"), "utf8"), "{\"hostname\":1}");
+  assert.deepEqual(Object.fromEntries(done.leftOut.map(row => [row.path, row.reason])), {
+    "state/inputs/writer.txt": "token", "setup/attended": "work of setup, with the owner's link", "setup/lock": "made again" });
 
   await assert.rejects(run("another-example"), /site_not_found/);
   const lock = join(folder, "setup", SITE, "lock");

@@ -23,13 +23,13 @@ class Refused extends Error {
 function check(ok: unknown, code: string, detail?: Record<string, unknown>): asserts ok { if (!ok) throw new Refused(code, detail); }
 
 /** Root finds the installation from its unit, takes the lock of setup and upgrades,
- * and hands over to the service account. Only root can read the setup records.
- * They go in as one archive, without the downloads and the owner's setup link. */
+ * and hands over to the service account. Only root can read setup's own record,
+ * so that one file goes in as standard input. */
 export const SERVER_SCRIPT = `set -euo pipefail
 site=$1 key=$2 unit=/etc/systemd/system/pirate-web2-$1.service setup=/var/lib/pirate-web2-setup/$1
 stop() { printf '{"error":"%s"}\\n' "$1" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || stop run_as_root
-[ -f "$unit" ] && [ -f "$setup/lock" ] || stop site_not_found
+[ -f "$unit" ] && [ -f "$setup/lock" ] && [ -f "$setup/steps.json" ] || stop site_not_found
 exec 9<"$setup/lock"
 flock -n 9 || stop setup_or_upgrade_running
 service=$(sed -n 's|^ExecStart=.*/web2-service-boot\\.ts \\(/[^ ]*\\)$|\\1|p' "$unit")
@@ -40,9 +40,8 @@ cd /
 release=$(as_service /usr/bin/python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["body"]["root"])' "$service" </dev/null) || stop site_configuration_unreadable
 program=$release/source/deploy/linux/web2-community-copy-cli.ts
 as_service test -f "$program" || stop version_cannot_copy
-tar -C "$setup" --exclude=./inbox --exclude=./attended --exclude=./upgrades --exclude=./lock -cf - . |
-  as_service nice -n 10 "$release/toolchain/node" --import "$release/toolchain/node_modules/tsx/dist/loader.mjs" "$program" \\
-    "$site" "$service" "/var/lib/pirate-web2-keys/$site" "$key"
+as_service nice -n 10 "$release/toolchain/node" --import "$release/toolchain/node_modules/tsx/dist/loader.mjs" "$program" \\
+  "$site" "$service" "/var/lib/pirate-web2-keys/$site" "$setup" "$key" <"$setup/steps.json"
 `;
 
 export async function createKey(file: string) {
@@ -71,7 +70,7 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
     `sudo -n bash -s -- ${site} ${publicKeyArgument(publicKey)}`], { stdio: ["pipe", "pipe", "pipe"] });
   try {
     let said = "", header: CopyHeader | undefined, bytes = 0;
-    child.stderr.on("data", (part: Buffer) => { said = (said + part).slice(-(1024 ** 2)); });
+    child.stderr.on("data", (part: Buffer) => { said = (said + part).slice(-(16 * 1024 ** 2)); });
     child.stdin.on("error", () => {}); // The exit code tells.
     child.stdin.end(SERVER_SCRIPT);
     const exit = new Promise<number | null>((done, fail) => { child.once("error", fail); child.once("close", done); });
