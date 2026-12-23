@@ -1148,29 +1148,14 @@ TEMP_ARGS=(--temp-agent-socket "$TEMP_SOCKET" --temp-agent-pid "$TEMP_PID" --tem
 
 ### Check again with the Wizard
 
-Run this after the owner has saved both provider keys and before Connect wallet. Add `wizard.origin` to `PREFLIGHT`. The check needs the owner’s Wizard cookie, which controls the Wizard for up to 30 days, so treat it like the pairing code. On the owner’s computer, open the browser’s developer tools on the Wizard tab, find the cookie `pirate_operator_session` for `127.0.0.1` and copy its value. Then run this there, with the same `SSH_DESTINATION` as the tunnel, and paste the value when it waits. Nothing is shown.
-
-```sh
-read -rs COOKIE
-printf 'pirate_operator_session=%s' "$COOKIE" | ssh "$SSH_DESTINATION" 'umask 077; cat > "$HOME/wizard-cookie"'
-unset COOKIE
-```
-
-If the owner signed in there with another account than the administrator, the administrator takes the file from that account’s home directory. They move it to the service account and delete the original.
-
-```sh
-COOKIE_FILE="$PRIVATE_DIR/config/wizard-cookie"
-sudo install -m 0600 -o 1000 -g 1000 "$HOME/wizard-cookie" "$COOKIE_FILE"
-rm -- "$HOME/wizard-cookie"
-```
-
-Then the service account runs the check, with the same `COOKIE_FILE`. Every row must pass.
+After the owner saves both provider keys and before Connect wallet, repeat the server checks as the service account. Use the original bundle without `wizard`. Keep the session in the paired browser.
 
 ```sh
 "$NODE" --import "$LOADER" "$LINUX/web2-provisioning-preflight.ts" \
-  --bundle "$PREFLIGHT" --wizard-cookie-file "$COOKIE_FILE"
-rm -- "$COOKIE_FILE"
+  --bundle "$PREFLIGHT" --server-only
 ```
+
+Every server row must pass. The paired service separately requires both latest saved provider observations to be successful and its home directory to match the signed target at this start. It checks before offering approval 1 and again on receipt. Recheck or replace a refused key. Stop for administrator review if the signed home directory cannot be confirmed.
 
 ### Check the drawing key on the server
 

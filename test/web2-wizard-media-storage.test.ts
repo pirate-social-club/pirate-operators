@@ -176,3 +176,54 @@ test(
     }
   },
 );
+
+// A stale tab can hold an earlier challenge. An unavailable speech check
+// retains an older definitive success. A restart can lose HOME evidence.
+test("approval one requires both current observations and this start's HOME on the paired HTTP route", { timeout: 120000 }, async (t) => {
+  const options = { serviceHomeMatched: true };
+  const f = await hostedWizardFixture(options);
+  t.after(() => f.close());
+  const storage = "fixture-storage";
+  const missing = await f.prepareResponse();
+  assert.equal(missing.status, 409);
+  assert.equal(missing.body.code, "web2_storage_check_required");
+  assert.equal(await f.preparationCount(), 0);
+  f.filebase.accepted.set(storage, 1);
+  await f.send("storage-save", {
+    token: storage, requestId: randomBytes(16).toString("hex"), baseGeneration: null,
+  });
+  const ready = await f.prepare();
+  assert(ready.challenge);
+  const proof = { signature: await f.sign(ready.challenge) };
+  const blocked = async (code: string) => {
+    const view = await f.state();
+    assert.equal(view.approvalBlock, code);
+    assert.equal(view.challenge, null);
+    for (const action of ["authorize", "redeem"]) {
+      const reply = await f.post(action, proof);
+      assert.equal(reply.status, 409);
+      assert.equal(reply.body.code, code);
+    }
+    assert.equal((await f.state()).controllerAuthorized, false);
+  };
+
+  f.filebase.accepted.clear();
+  await f.send("storage-check", {});
+  await blocked("web2_storage_check_required");
+  f.filebase.accepted.set(storage, 1);
+  await f.send("storage-check", {});
+  f.elevenlabs.unavailable = true;
+  await f.send("speech-check", {});
+  await blocked("web2_speech_check_required");
+  f.elevenlabs.unavailable = false;
+  await f.send("speech-check", {});
+  options.serviceHomeMatched = false;
+  await f.restart();
+  await blocked("web2_signed_home_required");
+  options.serviceHomeMatched = true;
+  await f.restart();
+  assert.deepEqual((await f.state()).challenge, ready.challenge);
+  const approved = await f.send("authorize", proof);
+  assert.equal(approved.controllerAuthorized, true);
+  assert.equal(await f.preparationCount(), 1);
+});

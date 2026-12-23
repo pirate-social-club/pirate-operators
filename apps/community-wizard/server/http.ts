@@ -368,6 +368,10 @@ function codedAssertionError(error: unknown): string | null {
 }
 
 const web2Corrections: Record<string,string> = {
+  web2_signed_home_required: "Ask the administrator to check the service home directory against the signed installation.",
+  web2_storage_check_required: "Check the saved storage key or replace it before approving.",
+  web2_speech_check_required: "Check the saved speech key or replace it before approving.",
+  web2_speech_credential_required: "Save and verify the speech key before continuing.",
   [STATE_WRITER_CODE]:stateWriterMessage(),
   web2_state_writer_check_unavailable:"Couldn’t check the other containers on this server. Try again.",
   backend_home_changed:"The service on this server is running with a different HOME than its signed settings require. Stop it with the host runbook's stop procedure and correct HOME for the service. After it is started again, reconcile before retrying.",

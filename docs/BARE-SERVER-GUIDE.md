@@ -1056,28 +1056,14 @@ The owner does this in the browser, except where another role is named.
 
    Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload.
 
-8. The administrator repeats the server’s check, now with the Wizard. The owner copies the value of the cookie `pirate_operator_session` for `127.0.0.1` from the browser’s developer tools. It controls the Wizard for up to 30 days, so treat it like the code. The owner runs this on their own computer and pastes the value when it waits. Nothing is shown.
-
-   ```sh
-   read -rs COOKIE
-   printf 'pirate_operator_session=%s' "$COOKIE" | ssh "$SSH_DESTINATION" 'umask 077; cat > "$HOME/wizard-cookie"'
-   unset COOKIE
-   ```
-
-   The administrator runs the rest. `OWNER_HOME` is the home folder of the owner’s login on the server.
+8. Before Connect wallet, the administrator repeats the server checks for lifetimes, signing, enrollment, the chain and DNS. Leave the owner’s session in the paired browser. Never copy or send a session cookie.
 
    ```sh
    . "$HOME/server.env"
-   sudo install -m 0600 -o 1000 -g 1000 "$OWNER_HOME/wizard-cookie" "$WORK/wizard-cookie"
-   sudo rm -- "$OWNER_HOME/wizard-cookie"
-   sudo jq --arg origin "http://127.0.0.1:$FRONT_PORT" '. + {wizard: {origin: $origin}}' "$HOST_FILES/preflight.json" |
-     as_service tee "$WORK/preflight-wizard.json" > /dev/null
-   sudo chmod 0600 "$WORK/preflight-wizard.json"
-   release_run web2-provisioning-preflight.ts --bundle "$WORK/preflight-wizard.json" --wizard-cookie-file "$WORK/wizard-cookie"
-   sudo rm -- "$WORK/wizard-cookie"
+   release_run web2-provisioning-preflight.ts --bundle "$HOST_FILES/preflight.json" --server-only
    ```
 
-   Every row must pass. `WAITING` means that the newest block was too old, so run it again. The recorded check took about 27 seconds.
+   Every server check must pass. For `WAITING`, wait for a fresh block and repeat the check. The paired Wizard checks the saved storage and speech results and the service’s signed home directory before offering approval 1 and again when accepting it. If a provider check failed, check the saved key again or replace it. If the home directory was not verified, stop and have the administrator compare the service configuration with the signed target.
 
 ## Step 8. Approve the installation
 

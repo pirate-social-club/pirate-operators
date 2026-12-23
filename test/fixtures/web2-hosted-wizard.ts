@@ -100,6 +100,7 @@ import type { Web2PublishingAttachment } from "../../deploy/linux/web2-operator-
 
 export async function hostedWizardFixture(
   options: {
+    serviceHomeMatched?: boolean;
     contractController?: boolean;
     sameRecipient?: boolean;
     /** Seed only the service-admitted funding enrollment preparation. The test
@@ -766,6 +767,7 @@ export async function hostedWizardFixture(
     };
     const scriptedPort=options.scriptedInstallation?scripted():undefined;
     const inputs = {
+      get serviceHomeMatched() { return options.serviceHomeMatched; },
       policy,
       ...(options.settlementReadMs ? { settlementReadMs: options.settlementReadMs } : {}),
       ...(options.handshake === undefined ? {} : { handshake: options.handshake }),
@@ -884,6 +886,7 @@ export async function hostedWizardFixture(
           assertHeld: () => current.binding.lease.assertHeld(),
           createRuntime: (authorization) => current.createWizard({
             directory, dist: resolve("apps/community-wizard/dist"), installation, authorization,
+            serviceHomeMatched: options.serviceHomeMatched ?? true,
           }),
         });
         origin = paired.origin;
