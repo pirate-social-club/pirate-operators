@@ -50,6 +50,7 @@ import type { PublicReadPorts } from "./community-public.ts";
 import { publishedKaraoke } from "./karaoke-song.ts";
 import { practiceAuthorization, signInV4 } from "./learning-sign-in.ts";
 import { noteChainWithdrawal } from "./learning-public-results.ts";
+import { songChange } from "./song-changes.ts";
 
 /** The application's Karaoke bindings. Karaoke is off until all are present. */
 export interface KaraokeEnv {
@@ -236,6 +237,60 @@ async function connectionProof(
 }
 
 /**
+ * Persists the signed public result index and lastTicket BEFORE settleTicket
+ * clears state.open, so a failure leaves the ticket open for durable retry.
+ */
+async function settleResult(
+  env: Env,
+  store: KaraokeStore,
+  wallet: Address,
+  postId: Hex,
+  ticketId: Hex,
+  result: Signed<KaraokeResultBody>,
+) {
+  await store.set(
+    `publicKaraokeResult:${wallet.toLowerCase()}:${postId}:${ticketId}`,
+    { postId, result },
+  );
+  await store.set(`lastTicket:${wallet}:${postId}`, ticketId);
+  await settleTicket(env, store, wallet, ticketId, true);
+}
+
+/**
+ * A take left on another song must not keep the learner from this one. Its
+ * ticket is released once it has a result, has expired, or its song was
+ * withdrawn; reading that song again is not needed. A result is kept first.
+ */
+async function releaseOtherSong(
+  ports: KaraokePorts,
+  env: Env,
+  store: KaraokeStore,
+  wallet: Address,
+  songHash: Hex,
+) {
+  const open = (await store.get<WalletState>(`wallet:${wallet}`))?.open;
+  if (!open || open.songHash === songHash) return;
+  const { ticketId } = open,
+    postId = (await store.get<KaraokeManifest>(`manifest:${open.manifestSha256}`))
+      ?.song?.postId,
+    // Without a signed ticket the operator never had this take.
+    ticket = await store.get<Signed<Ticket>>(`ticket:${ticketId}`),
+    expired = (await store.now()) >= open.expiresAt,
+    result = ticket && (await boundResult(env, store, ticket.body));
+  if (result && postId)
+    return settleResult(env, store, wallet, postId, ticketId, result);
+  // Before expiry a signed purchase could still be redeemed. An internal
+  // operator sells none, so only there can a withdrawn song release early.
+  if (
+    expired ||
+    (postId &&
+      env.SERVICE_MODE === "internal" &&
+      (await songChange(ports.db, ports.config.communityId, postId)).withdrawnAt)
+  )
+    await settleTicket(env, store, wallet, ticketId, true);
+}
+
+/**
  * One open ticket per learner; a retry for the same song returns it.
  * `endLessons` closes the account's open Study lessons in the community when
  * a refusal reveals a withdrawal made directly on chain.
@@ -251,8 +306,9 @@ export async function karaokeTicket(
       ports,
       postId,
     ),
-    wallet = learner.wallet as Address,
-    current = await store.get<WalletState>(`wallet:${wallet}`),
+    wallet = learner.wallet as Address;
+  await releaseOtherSong(ports, env, store, wallet, manifest.songHash);
+  const current = await store.get<WalletState>(`wallet:${wallet}`),
     now = await store.now(),
     // A new V4 run binds the learner's sign-in, refused before any ticket or
     // session key while it is being recorded. An open ticket keeps its own.
@@ -566,14 +622,7 @@ export async function karaokeAttempt(
         proof,
       };
     }
-    // Persist the signed public result index and lastTicket BEFORE settleTicket
-    // clears state.open so a failure leaves the ticket open for durable retry.
-    await store.set(
-      `publicKaraokeResult:${wallet.toLowerCase()}:${postId}:${ticketId}`,
-      { postId, result },
-    );
-    await store.set(`lastTicket:${wallet}:${postId}`, ticketId);
-    await settleTicket(env, store, wallet, ticketId, true);
+    await settleResult(env, store, wallet, postId, ticketId, result);
   }
   insist(result, "karaoke_result_pending", 409);
   // Idempotent repair on retry after settlement if the public index entry is absent.
