@@ -225,7 +225,7 @@ async function mountMobileLive(overrides: Partial<LiveBroadcastPorts> = {}, init
   let failUpload!: (error: Error) => void;
   const session: LiveCaptureSession = {
     error: new Promise<void>((_, reject) => { failUpload = reject; }),
-    uploadedPaths: () => [],
+    uploadedPaths: () => ["live.m3u8"],
     bytesUploaded: () => 0,
     encoderStoppedAtMs: () => undefined,
     stop: stopCapture,
@@ -1003,7 +1003,9 @@ test("a stream that was never published ends without a replay or a post", async 
 
 test("a paid stream that was never published starts again with the same storage", async () => {
   const goLive = vi.fn(async () => ({ setup: sampleSetup, broadcast: sampleBroadcast }));
-  const ui = await mountMobileLive({ goLive, endBroadcast: async () => swarmEnd({}) }, sampleSetup);
+  // Ending stopped the first camera, so starting again opens a new one.
+  const openPreview = vi.fn(async () => fakeStream([new FakeTrack("video", "front"), new FakeTrack("audio", "mic")]));
+  const ui = await mountMobileLive({ goLive, openPreview, endBroadcast: async () => swarmEnd({}) }, sampleSetup);
   ui.endButton().click();
   await advance();
   expect(ending(ui.host)).toMatchObject({ success: false, post: null });
@@ -1011,7 +1013,7 @@ test("a paid stream that was never published starts again with the same storage"
   const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
   button("Start again")!.click();
   await advance();
-  expect(ui.openPreview).toHaveBeenCalledTimes(2);
+  expect(openPreview).toHaveBeenCalledTimes(2);
   button("Go live")!.click();
   await advance();
   expect(goLive.mock.calls).toEqual([[sampleSetup.id], [sampleSetup.id]]);

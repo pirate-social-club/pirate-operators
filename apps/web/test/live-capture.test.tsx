@@ -1077,7 +1077,8 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         // A preparing stream can accept End without ever publishing the post.
         return acknowledged || first || reserved || resumed
           ? Response.json({ broadcast: { ...broadcast, state: "ended", replayUntilMs: 72 * 60 * 60 * 1000,
-            publication: acknowledged ? { finalConfirmedAtMs: 1 } : {} } })
+            // End closes a playlist that already reached viewers, even without this page's last upload.
+            publication: acknowledged || !first ? { finalConfirmedAtMs: 1 } : {} } })
           : unavailable();
       }
       throw new Error("unexpected route");

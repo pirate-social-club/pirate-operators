@@ -911,7 +911,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
                     action="View post"
                     href={postHref(state().broadcast)}
                     line={`Watch the replay until ${watchUntil(state().broadcast.replayUntilMs)}.` +
-                      (state().incomplete ? " The end may be missing." : "")}
+                      (state().incomplete ? " The end of the recording may be incomplete." : "")}
                     onClose={props.onClose}
                     phase={phase()}
                     phone={phone()}
