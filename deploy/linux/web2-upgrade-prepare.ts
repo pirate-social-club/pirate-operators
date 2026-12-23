@@ -49,6 +49,11 @@ import {
   type MigrationPlanEntry,
 } from "./web2-append-only-migrations.ts";
 import { verifyAppendOnlySchemaEquivalence } from "./web2-append-only-backup.ts";
+import {
+  listenerFilesMatch,
+  normalizeWeb2BuildInputs,
+  type Web2BuildInputs,
+} from "./web2-build-inputs.ts";
 import { defaultOwnerWindowMs } from "./web2-host-provision.ts";
 import {
   selectWeb2PrivateDance,
@@ -337,28 +342,6 @@ export interface Web2UpgradePrepareOutcome {
     operationConfigFile: string;
     planSummaryFile: string;
   };
-}
-
-interface BuildInputsDocument {
-  sourceHead: string;
-  sourceTree: string;
-  profile?: string;
-  backendModules: Array<{ source: string; output: string; sha256: string }>;
-  toolchainModules: Array<{
-    source: string;
-    output: string;
-    sha256: string;
-    executable?: boolean;
-  }>;
-  wizardFiles: Array<{ source: string; path: string; sha256: string }>;
-  nativeModules: Array<{ source?: string; path?: string; output: string; sha256: string }>;
-  node: { path: string; sha256: string };
-  native: { path: string; sha256: string };
-  schema: { path: string; sha256: string };
-  migrations: Array<{ name: string; sha256: string }>;
-  web2Schema?: Array<{ name: string; sha256: string }>;
-  actorModules: Array<{ source: string; output: string }>;
-  licenses: Array<{ path: string; output: string; sha256: string }>;
 }
 
 interface BuiltArtifactsDocument {
@@ -861,44 +844,6 @@ async function inspectTarArchiveWithoutExtraction(
     files,
     fileModes,
     migrationPlanBytes,
-  };
-}
-
-function normalizeBuildInputs(doc: BuildInputsDocument): Record<string, unknown> {
-  return {
-    sourceHead: doc.sourceHead,
-    sourceTree: doc.sourceTree,
-    profile: doc.profile ?? null,
-    backendModules: doc.backendModules
-      .map((m) => ({ output: m.output, sha256: m.sha256 }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
-    toolchainModules: doc.toolchainModules
-      .map((m) => ({
-        output: m.output,
-        sha256: m.sha256,
-        executable: Boolean(m.executable),
-      }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
-    wizardFiles: doc.wizardFiles
-      .map((w) => ({ path: w.path, sha256: w.sha256 }))
-      .sort((a, b) => a.path.localeCompare(b.path)),
-    nativeModules: doc.nativeModules
-      .map((n) => ({ output: n.output, sha256: n.sha256 }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
-    nodeSha256: doc.node.sha256,
-    nativeSha256: doc.native.sha256,
-    schemaSha256: doc.schema.sha256,
-    migrations: doc.migrations.map((m) => ({ name: m.name, sha256: m.sha256 })),
-    web2Schema: (doc.web2Schema ?? []).map((w) => ({
-      name: w.name,
-      sha256: w.sha256,
-    })),
-    actorModules: doc.actorModules
-      .map((a) => ({ source: a.source, output: a.output }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
-    licenses: doc.licenses
-      .map((l) => ({ output: l.output, sha256: l.sha256 }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
   };
 }
 
@@ -1502,7 +1447,7 @@ async function verifyBuildBundle(
   const rawInventorySha256 = hash(rawBuildInputsBytes);
   const buildInputs = JSON.parse(
     rawBuildInputsBytes.toString("utf8"),
-  ) as BuildInputsDocument;
+  ) as Web2BuildInputs;
   const builtArtifacts = await readPrivateJSON<BuiltArtifactsDocument>(
     builtArtifactsFile,
     MAX_IN_MEMORY_JSON_BYTES,
@@ -1580,6 +1525,11 @@ async function verifyBuildBundle(
     );
   }
   insist(
+    listenerFilesMatch(buildInputs.listenerFiles, archive.files),
+    "web2_prepare_build_inputs_archive_mismatch",
+    409,
+  );
+  insist(
     archive.files["toolchain/node"] === buildInputs.node.sha256 &&
       archive.files["workerd"] === buildInputs.native.sha256 &&
       archive.files["workerd.capnp"] === buildInputs.schema.sha256,
@@ -1618,7 +1568,7 @@ async function verifyBuildBundle(
     409,
   );
 
-  const normalizedBuildInputs = normalizeBuildInputs(buildInputs);
+  const normalizedBuildInputs = normalizeWeb2BuildInputs(buildInputs);
   return {
     canonicalPaths: {
       buildInputsFile: await realpath(buildInputsFile),
@@ -2268,6 +2218,19 @@ export async function prepareWeb2UpgradeCandidate(
         canonicalDigest(paired.builtArtifacts.execution) &&
       canonicalDigest(primary.lockfiles) === canonicalDigest(paired.lockfiles),
     "web2_prepare_paired_build_mismatch",
+    409,
+  );
+
+  // Only a planned upgrade is refused. The way back after a failed switch never
+  // comes here, so it cannot be stopped by this.
+  const hasPage = (files: Readonly<Record<string, string>>) =>
+    Object.keys(files).some((path) => path.startsWith("listener/"));
+  insist(
+    !hasPage(priorBootstrap.files) ||
+      hasPage(primary.archive.files) ||
+      (!Object.hasOwn(backendConfig, "ensMirrorAdmissionFile") &&
+        priorPolicy.ensMirrorAdmissionSha256 === undefined),
+    "web2_prepare_listener_removed",
     409,
   );
 

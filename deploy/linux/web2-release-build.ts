@@ -49,6 +49,11 @@ import {
 } from "./docker-image-identity.ts";
 import { canonicalDigest, readPrivateJSON } from "./installed-records.ts";
 import { installedExecutionPaths } from "./installed-release.ts";
+import {
+  listenerFilesMatch,
+  normalizeWeb2BuildInputs,
+  type Web2BuildInputs,
+} from "./web2-build-inputs.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -223,29 +228,6 @@ export interface Web2ReleaseBuildOutcome {
   };
 }
 
-interface BuildInputsDoc {
-  sourceHead: string;
-  sourceTree: string;
-  profile?: string;
-  backendModules: Array<{ source: string; output: string; sha256: string }>;
-  toolchainModules: Array<{
-    source: string;
-    output: string;
-    sha256: string;
-    executable?: boolean;
-  }>;
-  wizardFiles: Array<{ source: string; path: string; sha256: string }>;
-  listenerFiles?: Array<{ source: string; path: string; sha256: string }>;
-  nativeModules: Array<{ source: string; output: string; sha256: string }>;
-  node: { path: string; sha256: string };
-  native: { path: string; sha256: string };
-  schema: { path: string; sha256: string };
-  migrations: Array<{ name: string; sha256: string }>;
-  web2Schema?: Array<{ name: string; sha256: string }>;
-  actorModules: Array<{ source: string; output: string }>;
-  licenses: Array<{ path: string; output: string; sha256: string }>;
-}
-
 interface BuiltArtifactsDoc {
   releaseSchema: string;
   files: Record<string, string>;
@@ -368,54 +350,6 @@ async function hashSourceLockfiles(sourceRoot: string): Promise<{
     root: await hashRegular("package-lock.json"),
     web: await hashRegular("apps/web/package-lock.json"),
     communityWizard: await hashRegular("apps/community-wizard/package-lock.json"),
-  };
-}
-
-function normalizeBuildInputs(doc: BuildInputsDoc): Record<string, unknown> {
-  // Normalize ONLY actual per-build absolute path fields from build-local-installation.ts:238-255.
-  // actorModules.source is repo-relative and significant, so keep it intact.
-  return {
-    sourceHead: doc.sourceHead,
-    sourceTree: doc.sourceTree,
-    profile: doc.profile ?? null,
-    backendModules: doc.backendModules
-      .map((m) => ({ output: m.output, sha256: m.sha256 }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
-    toolchainModules: doc.toolchainModules
-      .map((m) => ({
-        output: m.output,
-        sha256: m.sha256,
-        executable: Boolean(m.executable),
-      }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
-    wizardFiles: doc.wizardFiles
-      .map((w) => ({ path: w.path, sha256: w.sha256 }))
-      .sort((a, b) => a.path.localeCompare(b.path)),
-    // Absent, not empty, so a release without the page keeps its digest.
-    ...(doc.listenerFiles
-      ? {
-          listenerFiles: doc.listenerFiles
-            .map((l) => ({ path: l.path, sha256: l.sha256 }))
-            .sort((a, b) => a.path.localeCompare(b.path)),
-        }
-      : {}),
-    nativeModules: doc.nativeModules
-      .map((n) => ({ output: n.output, sha256: n.sha256 }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
-    nodeSha256: doc.node.sha256,
-    nativeSha256: doc.native.sha256,
-    schemaSha256: doc.schema.sha256,
-    migrations: doc.migrations.map((m) => ({ name: m.name, sha256: m.sha256 })),
-    web2Schema: (doc.web2Schema ?? []).map((w) => ({
-      name: w.name,
-      sha256: w.sha256,
-    })),
-    actorModules: doc.actorModules
-      .map((a) => ({ source: a.source, output: a.output }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
-    licenses: doc.licenses
-      .map((l) => ({ output: l.output, sha256: l.sha256 }))
-      .sort((a, b) => a.output.localeCompare(b.output)),
   };
 }
 
@@ -1257,7 +1191,7 @@ export async function buildAndVerifyWeb2Release(
   const verifyOneBuild = async (buildDir: string) => {
     const rawInputsBytes = await readPrivateBytes(join(buildDir, "build-inputs.json"));
     const rawInventorySha256 = hash(rawInputsBytes);
-    const buildInputs = JSON.parse(rawInputsBytes.toString("utf8")) as BuildInputsDoc;
+    const buildInputs = JSON.parse(rawInputsBytes.toString("utf8")) as Web2BuildInputs;
     const builtArtifacts = await readPrivateJSON<BuiltArtifactsDoc>(
       join(buildDir, "built-artifacts.json"),
       16 * 1024 ** 2,
@@ -1381,13 +1315,11 @@ export async function buildAndVerifyWeb2Release(
         409,
       );
     }
-    for (const l of buildInputs.listenerFiles ?? []) {
-      insist(
-        onDisk.files["listener/" + l.path] === l.sha256,
-        "web2_release_build_inventory_disk_mismatch",
-        409,
-      );
-    }
+    insist(
+      listenerFilesMatch(buildInputs.listenerFiles, onDisk.files),
+      "web2_release_build_inventory_disk_mismatch",
+      409,
+    );
     insist(
       onDisk.files["toolchain/node"] === buildInputs.node.sha256 &&
         onDisk.files["workerd"] === buildInputs.native.sha256 &&
@@ -1406,7 +1338,7 @@ export async function buildAndVerifyWeb2Release(
     return {
       rawInventorySha256,
       normalizedBuildInputsDigest: canonicalDigest(
-        normalizeBuildInputs(buildInputs),
+        normalizeWeb2BuildInputs(buildInputs),
       ),
       builtArtifacts,
       onDisk,
