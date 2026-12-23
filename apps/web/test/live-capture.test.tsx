@@ -1118,7 +1118,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         const outage = files.length;
         expect(outage).toBeGreaterThan(3);
         expect(files.every(file => file === "init.m4s")).toBe(true);
-        expect(host.textContent).toContain("The live could not be ended safely.");
+        expect(host.textContent).toContain("That didn’t work. Try End live again.");
         expect(ends).toBe(0);
         recovered = true;
         click("End live");
@@ -1156,12 +1156,12 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         await advance(1_500);
         expect(pulses).toEqual([false, false]);
         const changed = mode === "changed during End";
-        expect(host.textContent?.includes("This camera is no longer broadcasting.")).toBe(changed);
+        expect(host.textContent?.includes("This camera stopped broadcasting.")).toBe(changed);
         expect(host.querySelector("[data-live-ended]")).toBeNull();
         release();
         await advance(4_000);
         expect(!!host.querySelector("[data-live-ended]")).toBe(!changed);
-        expect(host.textContent?.includes("This camera is no longer broadcasting.")).toBe(changed);
+        expect(host.textContent?.includes("This camera stopped broadcasting.")).toBe(changed);
         expect([starts, ends, acknowledged]).toEqual([1, 1, 1]);
         expect(pulses).toEqual([false, false]);
         for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
@@ -1171,10 +1171,10 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         const sent = mode === "expiry during End" ? 1 : 0;
         expect(ends).toBe(sent);
         await advance(1_500);
-        expect(host.textContent).toContain("This camera is no longer broadcasting.");
+        expect(host.textContent).toContain("This camera stopped broadcasting.");
         release();
         await advance(4_000);
-        expect(host.textContent).toContain("This camera is no longer broadcasting.");
+        expect(host.textContent).toContain("This camera stopped broadcasting.");
         expect(pulses).toEqual([false, false]);
         for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
         expect(ends).toBe(sent);
@@ -1190,7 +1190,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       if (first || reserved || resumed) {
         expect(ends).toBe(0);
         expect(refused).toBeGreaterThan(3);
-        expect(host.textContent).toContain("The live could not be ended safely.");
+        expect(host.textContent).toContain("That didn’t work. Try End live again.");
         expect(host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!.disabled).toBe(true);
         const before = pulses.length;
         await advance(3_000);
@@ -1220,7 +1220,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       expect(pulses).not.toContain(true);
       if (mode === "expired") {
         expect(pulses).toHaveLength(before + 1);
-        expect(host.textContent).toContain("This camera is no longer broadcasting.");
+        expect(host.textContent).toContain("This camera stopped broadcasting.");
         for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
         return;
       }

@@ -106,7 +106,7 @@ export function createCommunityComposerScope(
           ? null
           : loading()
             ? "Loading composer…"
-            : "Reconnect your private community profile before opening the composer."),
+            : "Sign in again to continue."),
       items: () => runtime()?.items() ?? [],
       count: () => runtime()?.items().length ?? 0,
       viewClosed: () => saved()?.viewClosed(),

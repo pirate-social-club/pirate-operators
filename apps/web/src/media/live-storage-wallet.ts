@@ -19,6 +19,7 @@ export interface WalletOptions {
   readCurrent(signal: AbortSignal): Promise<WalletOrder>;
   current(): boolean;
   visible(): boolean;
+  canSubmit?(): boolean;
   signal: AbortSignal;
 }
 
@@ -116,6 +117,9 @@ export function createLiveStorageWallet(options: WalletOptions) {
       if (signal.aborted) throw new Stop("cancelled");
       if (current() !== true) throw new Stop("stale");
       if (!dispatched && visible() !== true) throw new Stop("hidden");
+      // Verification can pause spending during preflight. Once the wallet
+      // has the request, keep listening for its reply.
+      if (action && !dispatched && options.canSubmit?.() === false) throw new Stop("check_required");
       if (Date.now() >= expiresAtMs) throw new Stop("expired");
       if (timer.signal.aborted || (!dispatched && Date.now() >= deadline))
         throw new Stop(action ? "check_required" : "unavailable");

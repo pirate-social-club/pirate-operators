@@ -62,7 +62,7 @@ test("when the handle service fails, the post goes through without one", async (
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Post", exact: true }).click();
   const required = page.getByRole("dialog", { name: "Choose your handle" });
-  await expect(required.getByText("Couldn't get it right now. Try later from your profile.")).toBeVisible();
+  await expect(required.getByText("Couldn’t get it. Try later from your profile.")).toBeVisible();
   await required.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("main", { name: "Create a post", exact: true })).toBeVisible();
@@ -211,7 +211,7 @@ test("a song posted before the claim sync initially shows the fallback label and
 });
 
 const slowConfirm = "Still confirming your handle…";
-const couldNotGet = "Couldn't get it right now. Try later from your profile.";
+const couldNotGet = "Couldn’t get it. Try later from your profile.";
 
 /** Claims the suggested handle in a service whose chain has not settled it yet. */
 async function slowClaim(page: Page, sheet: Locator) {

@@ -61,7 +61,8 @@ function Home(props: {
 }
 
 const meta = {
-  title: "Community/Screens/Home",
+  id: "community-screens-home",
+  title: "Community/Screens/Video feed",
   tags: ["screen"],
   component: Home,
   args: { client: answering(videos) },
@@ -117,7 +118,7 @@ export const Failed: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      await canvas.findByText("Couldn’t load the feed."),
+      await canvas.findByText("Couldn’t load the feed"),
     ).toBeVisible();
     await expect(
       canvas.getByRole("button", { name: "Try again" }),

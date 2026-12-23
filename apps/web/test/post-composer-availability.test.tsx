@@ -16,7 +16,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const noPosting = "Posting isn’t available right now.";
+const noPosting = "Not available here.";
 const song = (allowed: boolean, chooseFile = vi.fn()) =>
   ({
     owner: { items: () => [] },

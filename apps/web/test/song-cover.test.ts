@@ -179,7 +179,7 @@ test("a chosen picture is redrawn, or refused with the reason", async () => {
     async () => new Blob(),
     async () => new Blob([new Uint8Array(3 * 1024 * 1024)]),
   ])
-    assert.equal(await refusal(file(png), draw), "That image couldn’t be read. Choose another.");
+    assert.equal(await refusal(file(png), draw), "That image didn’t work. Choose another.");
 });
 
 // The real release controller against a service that keeps what it accepts.
@@ -322,7 +322,7 @@ test("a refused cover can be replaced or taken away, and the release goes on", a
     s.service.refuse = () => Response.json({ error: "artwork_type_unsupported" }, { status: 415 });
     await assert.rejects(
       s.open().prepare(release({ cover: cover(1) })),
-      /That cover art wasn’t accepted\. Replace or remove it\./,
+      /That image didn’t work\. Choose another\./,
     );
     const requestId = s.saved()?.requestId;
     s.service.refuse = undefined;
@@ -358,4 +358,13 @@ test("a saved cover that changed on this device is not published", async () => {
   assert.equal(await savedCover(undefined, null), undefined);
   assert.equal(validCover(undefined) && validCover(one), true);
   assert.equal(validCover({ file: {} as File, sha256: "0x", stored: true }), false);
+});
+
+test("a chosen picture that can no longer be read is refused with a reason", async () => {
+  const gone = new File([new Uint8Array(jpeg)], "gone.jpg", { type: "image/jpeg" });
+  gone.slice = () => ({ arrayBuffer: () => Promise.reject(new Error("NotReadableError")) }) as unknown as Blob;
+  await assert.rejects(
+    prepareCover(gone),
+    (failure) => failure instanceof CoverError && failure.message === "That image didn’t work. Choose another.",
+  );
 });

@@ -1,14 +1,7 @@
 import type { Preview } from "storybook-solidjs-vite";
 import { createDecorator } from "storybook-solidjs-vite";
 
-import {
-  UiLocaleProvider,
-  type UiLocaleCode,
-} from "../src/lib/ui-locale.tsx";
-import {
-  resolveLocaleDirection,
-  resolveLocaleLanguageTag,
-} from "../src/lib/ui-locale-core.ts";
+import { directionOf } from "../src/locale.ts";
 
 import "./catalog.css";
 
@@ -20,6 +13,14 @@ import "./catalog.css";
 // system's Foundations, Components and Patterns.
 type ThemeMode = "dark" | "light" | "system";
 type DirectionMode = "auto" | "ltr" | "rtl";
+type StorybookLocale = "en" | "ar" | "zh" | "pseudo";
+
+const STORYBOOK_LANGUAGE_TAG: Record<StorybookLocale, string> = {
+  en: "en",
+  ar: "ar",
+  zh: "zh-CN",
+  pseudo: "en-XA",
+};
 
 // Screens and flows own document structure: a flow is a journey through a
 // route-level view. Parts and the vendored Components and Patterns are
@@ -56,24 +57,20 @@ const withDocumentA11yScope = createDecorator((Story, context) => {
 const withAppDocument = createDecorator((Story, context) => {
   const mode = context.globals.theme as ThemeMode;
   const directionMode = context.globals.direction as DirectionMode;
-  const locale = context.globals.locale as UiLocaleCode;
+  const locale = (context.globals.locale as StorybookLocale | undefined) ?? "en";
   const root = document.documentElement;
   const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
   const useDark = mode === "dark" || (mode === "system" && prefersDark);
   const direction =
-    directionMode === "auto" ? resolveLocaleDirection(locale) : directionMode;
+    directionMode === "auto" ? directionOf(locale) : directionMode;
 
   root.classList.toggle("light", !useDark);
   root.dataset.theme = useDark ? "dark" : "light";
   root.dir = direction;
-  root.lang = resolveLocaleLanguageTag(locale);
+  root.lang = STORYBOOK_LANGUAGE_TAG[locale] ?? "en";
   root.dataset.documentVersion = "2";
 
-  return (
-    <UiLocaleProvider locale={locale}>
-      {Story()}
-    </UiLocaleProvider>
-  );
+  return Story();
 });
 
 const preview: Preview = {

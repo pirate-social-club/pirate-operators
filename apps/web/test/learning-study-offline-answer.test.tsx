@@ -171,11 +171,11 @@ test("an answer that could not be sent while offline leaves the card to try agai
   await vi.waitFor(() => expect(opens).toBe(1));
   await vi.waitFor(() =>
     expect(host.textContent).toContain(
-      "Your answer could not be saved. Try again.",
+      "Couldn’t save. Try again.",
     ),
   );
-  expect(host.textContent).not.toContain("Couldn't get your result");
-  expect(host.textContent).not.toContain("This lesson can't continue");
+  expect(host.textContent).not.toContain("Couldn’t load your result");
+  expect(host.textContent).not.toContain("This lesson ended");
   expect(button(host, "New lesson")).toBeUndefined();
   expect(uploads).toBe(0);
 
@@ -184,7 +184,7 @@ test("an answer that could not be sent while offline leaves the card to try agai
   await press(host, "Stop");
   await vi.waitFor(() => expect(uploads).toBe(1));
   expect(opens).toBe(2);
-  expect(host.textContent).not.toContain("Couldn't get your result");
+  expect(host.textContent).not.toContain("Couldn’t load your result");
   expect(studyAgain).not.toHaveBeenCalled();
 });
 
@@ -260,10 +260,10 @@ test("an answer whose reservation reply was lost, with nothing sent, can be trie
   await vi.waitFor(() => expect(opens).toBe(1));
   await vi.waitFor(() =>
     expect(host.textContent).toContain(
-      "Your answer could not be saved. Try again.",
+      "Couldn’t save. Try again.",
     ),
   );
-  expect(host.textContent).not.toContain("Couldn't get your result");
+  expect(host.textContent).not.toContain("Couldn’t load your result");
   expect(button(host, "New lesson")).toBeUndefined();
   expect(uploads).toBe(0);
 
@@ -271,6 +271,6 @@ test("an answer whose reservation reply was lost, with nothing sent, can be trie
   await press(host, "Stop");
   await vi.waitFor(() => expect(uploads).toBe(1));
   expect(opens).toBe(2);
-  expect(host.textContent).not.toContain("Couldn't get your result");
+  expect(host.textContent).not.toContain("Couldn’t load your result");
   expect(studyAgain).not.toHaveBeenCalled();
 });

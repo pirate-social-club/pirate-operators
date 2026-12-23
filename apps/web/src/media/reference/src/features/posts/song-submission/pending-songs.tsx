@@ -13,6 +13,18 @@ import type {
   SongPublishProgress,
   SongSubmissionView,
 } from "../media-submission/projection.ts";
+import {
+  SONG_ON_HOLD_HEADING,
+  SONG_ON_HOLD_TEXT,
+  SONG_PAUSED_HEADING,
+  SONG_PAUSED_TEXT,
+  SONG_SAVED_HEADING,
+  SONG_SAVED_TEXT,
+  songFailureMessage,
+  songOnHold,
+  songPaused,
+  songSaved,
+} from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
 export interface PendingSongsProps {
@@ -43,24 +55,11 @@ export function pendingSongStatusSelector(submissionId: string): string {
 export const SONG_PUBLISHING_TEXT = "Publishing your song";
 
 /** Reads of the song's state are going unanswered; they repeat by themselves. */
-export const SONG_UNREACHABLE_TEXT = "Can't reach the server. Still trying.";
+export const SONG_UNREACHABLE_TEXT = "Can’t reach the server. Still trying.";
 
-export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower network fees.";
+export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower fees.";
 
 export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
-
-/** Why the audio check ended a song, or null when something else did. */
-export function audioRefusalMessage(view: SongSubmissionView): string | null {
-  if (view.status !== "processing_failed" || view.retryable) return null;
-  switch (view.reasonCode) {
-    case "recognition_music_match":
-      return "The audio matched an existing recording. Nothing was published.";
-    case "recognition_original_unresolved":
-      return "We couldn't check this song's audio. Nothing was published.";
-    default:
-      return null;
-  }
-}
 
 /** What a processing song is waiting for, or null when it is not waiting. */
 export function songWaitText(view: SongSubmissionView): string | null {
@@ -154,17 +153,16 @@ function songTitle(title: string): string {
 function attention(
   view: SongSubmissionView,
 ): { readonly text: string; readonly tone: "status" | "alert" } | null {
+  if (songSaved(view))
+    return { text: `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`, tone: "status" };
+  if (songPaused(view))
+    return { text: `${SONG_PAUSED_HEADING}. ${SONG_PAUSED_TEXT}`, tone: "status" };
   switch (view.status) {
     case "manual_review":
-      // Review is a decision waiting to be made, not the server working: say
-      // so, so the author does not read it as a stuck upload. Which of the
-      // two reasons applies is the server's word, and nothing more is known.
+      // Never reached here: a held song is reported as failed.
       return {
-        text:
-          view.reasonCode === "moderation_unavailable"
-            ? "This song is waiting for review because automatic checks aren't available right now."
-            : "This song is waiting for a moderator's review before it can be published.",
-        tone: "status",
+        text: "This song couldn’t be published.",
+        tone: "alert",
       };
     case "action_required":
       return {
@@ -175,12 +173,14 @@ function attention(
       return {
         text: view.retryable
           ? "Publishing stopped before this song was public."
-          : audioRefusalMessage(view) ?? "This song couldn't be published.",
+          : songOnHold(view)
+            ? `${SONG_ON_HOLD_HEADING}. ${SONG_ON_HOLD_TEXT}`
+            : songFailureMessage(view) ?? "This song couldn’t be published.",
         tone: "alert",
       };
     case "blocked":
       return {
-        text: "This song was blocked by policy and wasn't published.",
+        text: "This song was blocked by policy and wasn’t published.",
         tone: "alert",
       };
     case "abandoned":
@@ -196,8 +196,7 @@ function attention(
 /**
  * The author's own songs that the server has accepted and not yet published,
  * shown at the top of the feed where the song will be. Each shows how far the
- * server is. A wait for a moderator is worded differently from publishing,
- * because it is a different kind of wait.
+ * server is.
  */
 export function PendingSongs(props: PendingSongsProps): JSX.Element {
   return (
@@ -222,7 +221,8 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
           const view = item().view;
           return view.status === "processing_failed" && view.retryable;
         };
-        const publishing = () => songPublishing(item().view);
+        const publishing = () =>
+          songPublishing(item().view) && !songSaved(item().view) && !songPaused(item().view);
         const note = () => attention(item().view);
         const author = () => item().authorHandle ?? "You";
         // The card is named by its title and described by its status, and the
@@ -340,7 +340,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                     }
                     inputmode="url"
                     required
-                    placeholder="Paste the song's link"
+                    placeholder="Paste the song’s link"
                   />
                 </label>
                 <Type variant="caption">

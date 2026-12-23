@@ -1,0 +1,149 @@
+// The "Prove you're human" sheet is display only, so its test covers what a
+// person can notice: the dialog's name, the announced line, the offered actions
+// on each device, where focus goes, Escape, and Arabic.
+import { render } from "@solidjs/web";
+import { createSignal, flush } from "solid-js";
+import { afterEach, expect, test, vi } from "vitest";
+import {
+  VerifySheet,
+  type VerifyDevice,
+  type VerifyState,
+} from "../src/verification/verify-sheet.tsx";
+import type { LocaleCode } from "../src/locale.ts";
+
+let dispose: (() => void) | undefined;
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+});
+
+// The focus trap moves focus after the next paint.
+async function settle() {
+  for (let round = 0; round < 3; round += 1) {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    flush();
+  }
+}
+
+const sheet = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
+const title = () => document.getElementById(sheet().getAttribute("aria-labelledby")!)!.textContent;
+const status = () => sheet().querySelector<HTMLElement>('[role="status"]')!;
+/** The line a person hears: an alert when the check failed. */
+const announced = () => sheet().querySelector<HTMLElement>('[role="alert"]') ?? status();
+const buttons = () => [...sheet().querySelectorAll<HTMLButtonElement>("button")];
+const names = () => buttons().map((button) => button.getAttribute("aria-label") ?? button.textContent!.trim());
+const button = (name: string) => buttons()[names().indexOf(name)]!;
+const code = () => sheet().querySelector("img")?.getAttribute("alt") ?? null;
+
+async function open(device: VerifyDevice, initial: VerifyState = { step: "start" }, locale?: LocaleCode) {
+  const calls = {
+    choose: vi.fn(), openApp: vi.fn(), back: vi.fn(), cancel: vi.fn(), retry: vi.fn(), close: vi.fn(),
+  };
+  const [state, setState] = createSignal<VerifyState>(initial, { ownedWrite: true });
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => (
+    <VerifySheet state={state()} device={device} locale={locale} qrSrc="/code.svg"
+      onChoose={calls.choose} onOpenApp={calls.openApp} onBack={calls.back}
+      onCancel={calls.cancel} onRetry={calls.retry} onClose={calls.close} />
+  ), host);
+  await settle();
+  return {
+    calls,
+    show: async (next: VerifyState) => {
+      setState(next);
+      await settle();
+    },
+  };
+}
+
+const startLine = "You need this to withdraw, vote or comment.";
+const choices = ["Scan your palm", "Scan your passport or ID"];
+const waitingFor = (app: string) => `Waiting for ${app}. Come back here when you're done.`;
+const palmCode = "QR code for the Very app";
+const idCode = "QR code to scan your passport or ID";
+
+test.each<[VerifyDevice, string, VerifyState, string, string[], string | null]>([
+  ["desktop", "start", { step: "start" }, startLine, [...choices, "Close"], null],
+  ["iphone", "start", { step: "start" }, startLine, choices, null],
+  ["android", "start", { step: "start" }, startLine, choices, null],
+  ["desktop", "palm", { step: "scan", method: "palm" }, "Use the Very app.", ["Back", "Close"], palmCode],
+  ["iphone", "palm", { step: "scan", method: "palm" }, "Use the Very app.", ["Open Very", "Back"], null],
+  ["android", "palm", { step: "scan", method: "palm" }, "Use the Very app.", ["Open Very", "Back"], null],
+  ["desktop", "passport or ID", { step: "scan", method: "id" }, "Scan with your phone. Have your passport or ID ready.", ["Back", "Close"], idCode],
+  ["iphone", "passport or ID", { step: "scan", method: "id" }, "Have your passport or ID ready.", ["Continue", "Back"], null],
+  ["android", "passport or ID", { step: "scan", method: "id" }, "Have your passport or ID ready.", ["Open ZKPassport", "Back"], null],
+  ["iphone", "waiting for Very", { step: "waiting", method: "palm" }, waitingFor("Very"), ["Cancel"], null],
+  ["desktop", "waiting for ZKPassport", { step: "waiting", method: "id" }, waitingFor("ZKPassport"), ["Cancel", "Close"], null],
+  ["iphone", "could not check", { step: "unchecked" }, "Couldn't check.", ["Try again", "Back"], null],
+  ["iphone", "expired", { step: "expired" }, "That expired.", ["Try again", "Back"], null],
+  ["iphone", "palm linked", { step: "linked", method: "palm" }, "This palm is already linked to another account.", ["Back", "Close"], null],
+  ["iphone", "ID linked", { step: "linked", method: "id" }, "This ID is already linked to another account.", ["Back", "Close"], null],
+  // One Close on a computer: the X.
+  ["desktop", "palm linked", { step: "linked", method: "palm" }, "This palm is already linked to another account.", ["Back", "Close"], null],
+])("%s %s names the dialog, announces its line and offers its actions", async (device, _label, state, line, actions, qr) => {
+  await open(device, state);
+  expect(title()).toBe("Prove you're human");
+  expect(announced().textContent).toBe(line);
+  expect(names()).toEqual(actions);
+  expect(code()).toBe(qr);
+});
+
+test("each action reports to its own callback", async () => {
+  const ui = await open("iphone");
+  button("Scan your palm").click();
+  button("Scan your passport or ID").click();
+  expect(ui.calls.choose.mock.calls).toEqual([["palm"], ["id"]]);
+  await ui.show({ step: "scan", method: "id" });
+  button("Continue").click();
+  button("Back").click();
+  expect(ui.calls.openApp.mock.calls).toEqual([["id"]]);
+  expect(ui.calls.back).toHaveBeenCalledTimes(1);
+  await ui.show({ step: "waiting", method: "id" });
+  button("Cancel").click();
+  expect(ui.calls.cancel).toHaveBeenCalledTimes(1);
+  await ui.show({ step: "expired" });
+  button("Try again").click();
+  expect(ui.calls.retry).toHaveBeenCalledTimes(1);
+  await ui.show({ step: "linked", method: "palm" });
+  button("Close").click();
+  expect(ui.calls.close).toHaveBeenCalledTimes(1);
+});
+
+test.each<VerifyDevice>(["desktop", "iphone"])("Escape asks to close on %s", async (device) => {
+  const ui = await open(device);
+  document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await settle();
+  expect(ui.calls.close).toHaveBeenCalledTimes(1);
+});
+
+test.each<VerifyDevice>(["desktop", "iphone"])("focus stays in the sheet as steps change on %s", async (device) => {
+  const ui = await open(device);
+  expect(document.activeElement).toBe(button("Scan your palm"));
+  const line = status();
+  await ui.show({ step: "scan", method: "palm" });
+  expect(document.activeElement).toBe(buttons()[0]);
+  await ui.show({ step: "waiting", method: "palm" });
+  expect(document.activeElement).toBe(button("Cancel"));
+  await ui.show({ step: "unchecked" });
+  expect(document.activeElement).toBe(button("Try again"));
+  // A failure is an alert, heard once: the status region goes quiet.
+  expect(announced().getAttribute("role")).toBe("alert");
+  expect(announced().textContent).toBe("Couldn't check.");
+  expect(status().textContent).toBe("");
+  // The same status region carries every other line, so each change is announced.
+  await ui.show({ step: "start" });
+  expect(status()).toBe(line);
+  expect(announced()).toBe(line);
+  expect(line.textContent).toBe(startLine);
+});
+
+test("Arabic reads right to left in Arabic", async () => {
+  const ui = await open("desktop", { step: "start" }, "ar");
+  expect(title()).toBe("أثبت أنك إنسان");
+  expect(announced().closest("[lang]")!.getAttribute("lang")).toBe("ar");
+  expect(sheet().getAttribute("dir")).toBe("rtl");
+  expect(names()).toEqual(["امسح راحة يدك", "امسح جواز سفرك أو هويتك", "إغلاق"]);
+  await ui.show({ step: "waiting", method: "palm" });
+  expect(announced().textContent).toBe("في انتظار Very. عُد إلى هنا عند الانتهاء.");
+});

@@ -50,7 +50,7 @@ export function winningViews(
           ...base,
           status: "Held",
           detail:
-            "This palm scan is linked to another reward account. Your amount stays held; contact support.",
+            "This palm is linked to another account. Your winnings are held. Contact support.",
           canClaim: false,
         },
       ];
@@ -74,7 +74,7 @@ export function winningViews(
           {
             ...base,
             status: "Claimed",
-            detail: "Awaiting payment. Payments are processed daily.",
+            detail: "Waiting to be paid. Payments go out daily.",
             canClaim: false,
           },
         ];

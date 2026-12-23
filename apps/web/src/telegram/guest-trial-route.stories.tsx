@@ -168,8 +168,7 @@ export const RetryStatesPreservePositionAndTakes: Story = {
     );
 
     await submitFixtureRecording(canvas, /mismatch fixture recording/);
-    await expect(await canvas.findByText("Incorrect. Try again.")).toBeInTheDocument();
-    await expect(canvas.getByText("You said “And the night is slow.”")).toBeInTheDocument();
+    await expect(await canvas.findByText("Heard: “And the night is slow.”")).toBeInTheDocument();
     expect(canvas.getAllByText("And the light is low").length).toBeGreaterThan(0);
     expect(canvasElement.querySelector("[data-reference-audio] audio")).toBeInTheDocument();
     expect(promptState(canvasElement)).toEqual({
@@ -213,7 +212,7 @@ export const GradingServiceFailurePreservesSubmission: Story = {
     await chooseMidnightWaves(canvas);
     await submitFixtureRecording(canvas, /correct fixture recording/);
     await expect(
-      await canvas.findByText("The grading service is unavailable. Try again."),
+      await canvas.findByText("That didn’t work. Try again."),
     ).toBeInTheDocument();
     expect(promptState(canvasElement)).toEqual({
       lineIndex: "0",
@@ -286,7 +285,7 @@ export const SongMenuPreservesLessonAndResolvesContext: Story = {
     expect(details).toHaveTextContent("Midnight Waves");
     expect(details.querySelector("audio")).toBeInTheDocument();
     expect(details).not.toHaveTextContent(/reward/i);
-    expect(details).not.toHaveTextContent("Reward information is unavailable.");
+    expect(details).not.toHaveTextContent("Couldn’t load rewards.");
     expect(promptState(canvasElement)).toEqual(before);
   },
 };
@@ -390,7 +389,7 @@ export const ConversationControlsRemainReachable: Story = {
     const canvas = within(canvasElement);
     await chooseMidnightWaves(canvas);
     await submitFixtureRecording(canvas, /mismatch fixture recording/);
-    await expect(await canvas.findByText("Incorrect. Try again.")).toBeInTheDocument();
+    await expect(await canvas.findByText(/^Heard: /)).toBeInTheDocument();
     await userEvent.click(await canvas.findByRole("button", { name: "Menu" }));
     await userEvent.click(
       await canvas.findByRole("button", { name: /\/language\s+Language/ }),
@@ -589,7 +588,7 @@ export const RewardReadFailed: Story = {
       await canvas.findByRole("button", { name: /\/song\s+Full song & details/ }),
     );
     await expect(
-      await canvas.findByText("Reward information is unavailable."),
+      await canvas.findByText("Couldn’t load rewards."),
     ).toBeInTheDocument();
   },
 };
@@ -605,7 +604,7 @@ export const TestnetRewardAndUnavailableLinkingEnding: Story = {
     );
     await expect(
       await canvas.findByText(
-        "Testnet reward. Requires linked Study. Linking is unavailable in this trial.",
+        "Test reward. Requires linked Study. Linking is unavailable in this trial.",
       ),
     ).toBeInTheDocument();
     await finishMidnightLesson(canvas, canvasElement, true);

@@ -312,7 +312,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
       "Harbor Collective",
     );
     expect(resolvedHost.textContent).toContain(
-      "Community posts are temporarily unavailable.",
+      "Couldn’t load posts",
     );
   });
 });

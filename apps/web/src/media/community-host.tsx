@@ -4,14 +4,16 @@ import {
   createSignal,
   onCleanup,
   Show,
+  untrack,
 } from "solid-js";
 import {
   CommunityPostComposer,
   type SongComposerPort,
 } from "./community-post-composer.tsx";
-import { CommunitySongComposer } from "./community-ui/post-composer.tsx";
-import { PendingSongs } from "./reference/src/features/posts/song-submission/pending-songs.tsx";
-import { Button } from "../design-system.ts";
+import {
+  CommunitySongComposer,
+  type SavedSong,
+} from "./community-ui/post-composer.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
@@ -20,8 +22,11 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { readSongFile } from "./community-song-cover.ts";
+import {
+  songFailureSentence,
+  songSavedOnServer,
+} from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { mediaClient } from "./client.ts";
-import { LiveBroadcastMount } from "../live/live-broadcast-mount.tsx";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
 import { communityHttp } from "./community-http.ts";
 import { createCommunityVideoPorts } from "./community-video-ports.ts";
@@ -35,7 +40,7 @@ import type { MediaDanceIntent } from "../../../../packages/community-media/cont
 export type { CommunityHostContext } from "./community-contracts.ts";
 
 export interface ComposerUnavailableState {
-  readonly tone: "blocked" | "retryable";
+  readonly tone: "blocked" | "retryable" | "calm";
   readonly title: string;
   readonly description: string;
   readonly actionLabel?: string;
@@ -53,6 +58,8 @@ interface ViewProps {
     readonly danceIntent?: MediaDanceIntent;
   };
   onMediaPosted?: () => void;
+  /** The live host chose to go live. The owner mounts the broadcast. */
+  onLive?: () => void;
   onOpenChange(open: boolean): void;
   onCloseRefused?: () => void;
   /** Route-level bootstrap or profile failure when the community host is unavailable. */
@@ -91,10 +98,11 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                 fallback={
                   <div class="mx-auto max-w-xl px-5 py-8">
                     <ErrorState
+                      page
                       error
                       headingLevel="h1"
                       tone="blocked"
-                      title="Can’t open composer"
+                      title="Couldn’t load this page"
                       description={scope.status() ?? undefined}
                     />
                   </div>
@@ -103,11 +111,12 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                 {(failure) => (
                   <div class="mx-auto max-w-xl px-5 py-8">
                     <ErrorState
-                      error
+                      page
+                      error={failure().tone !== "calm"}
                       headingLevel="h1"
                       tone={failure().tone}
                       title={failure().title}
-                      description={failure().description}
+                      description={failure().description || undefined}
                       primaryAction={
                         failure().actionLabel && failure().onAction
                           ? {
@@ -135,6 +144,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
             fallback={
               <div class="mx-auto max-w-xl px-5 py-8">
                 <ErrorState
+                  page
                   error
                   headingLevel="h1"
                   tone="blocked"
@@ -152,25 +162,6 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
   );
 }
 
-/** Original card composition; no fake pending counter or public feed receipt.
- * Each action remains owned by the application scope, never by this view. */
-export function CommunityPendingSongs(props: {
-  scope: CommunityComposerScope;
-  onOpenStatus(submissionId: string): void;
-}) {
-  return (
-    <PendingSongs
-      items={props.scope.items()}
-      onCheck={props.scope.check}
-      onRetry={props.scope.retry}
-      onDismiss={props.scope.dismiss}
-      onOpenStatus={(id) => {
-        if (props.scope.openStatus(id)) props.onOpenStatus(id);
-      }}
-    />
-  );
-}
-
 function CommunityHostView(
   props: ViewProps & { runtime: CommunityComposerRuntime },
 ) {
@@ -179,12 +170,16 @@ function CommunityHostView(
   const context = owner.current;
   const lease = r.acquireView();
   onCleanup(lease.close);
+  // Post also waits while a recording chosen on New post is still being read:
+  // its picture and title are not in the song yet. A count, so that the read
+  // which ends first does not end the wait for another.
+  const [reading, setReading] = createSignal(0, { ownedWrite: true });
   const capability = () =>
     r.active()
       ? songCapability(owner.current)
       : {
           allowed: false,
-          reason: "Reconnect your private community profile before continuing.",
+          reason: "Sign in again to continue.",
         };
   const policy = () =>
     r.record()?.body.acceptedPolicy ??
@@ -192,6 +187,22 @@ function CommunityHostView(
       ? owner.current.capabilities.policyVersion
       : context.capabilities.policyVersion);
   const issue = () => (!capability().allowed ? capability().reason : "");
+  /** What the form holds, as the controller takes it. */
+  const input = () => ({
+    title: r.song().title ?? "",
+    lyrics: r.lyrics(),
+    // A saved song keeps the language it was saved with.
+    language: r.record()?.body.language ?? owner.current.language,
+    file: r.song().primaryAudioUpload!,
+    instrumental: r.song().instrumentalAudioUpload!,
+    vocals: r.song().vocalAudioUpload!,
+    cover: acceptsCover(policy()) ? r.song().coverUpload : null,
+    // Every song can be used in members' videos and dances; there is no
+    // setting to choose. A draft saved before this change keeps its saved
+    // terms, because the controller refuses to resume a saved release whose
+    // body would change.
+    allowsDerivatives: r.record()?.body.terms?.allowsDerivatives ?? true,
+  });
   const flow = {
     get prepared() {
       return (
@@ -213,8 +224,13 @@ function CommunityHostView(
     get uploadProgress() {
       return r.uploadProgress();
     },
-    onStopUpload: () => {
-      r.stopUpload();
+    get onStopUpload() {
+      // Once the publish request has left there is nothing to stop.
+      return r.publishing()
+        ? undefined
+        : () => {
+            r.stopUpload();
+          };
     },
     get audioPrepared() {
       return !!r.record()?.master;
@@ -234,20 +250,7 @@ function CommunityHostView(
     prepare: async () => {
       if (!lease.active()) return false;
       try {
-        await r.prepare({
-          title: r.song().title ?? "",
-          lyrics: r.lyrics(),
-          language: owner.current.language,
-          file: r.song().primaryAudioUpload!,
-          instrumental: r.song().instrumentalAudioUpload!,
-          vocals: r.song().vocalAudioUpload!,
-          cover: acceptsCover(policy()) ? r.song().coverUpload : null,
-          // Every song can be used in members' videos and dances; there is
-          // no setting to choose. A draft saved before this change keeps its
-          // saved terms, because the controller refuses to resume a saved
-          // release whose body would change.
-          allowsDerivatives: r.record()?.body.terms?.allowsDerivatives ?? true,
-        });
+        await r.prepare(input());
         return lease.active();
       } catch {
         return false;
@@ -278,106 +281,14 @@ function CommunityHostView(
       if (lease.active()) r.setLyrics(next);
     },
     songFlowRuntime: flow,
-    get initialSongStep() {
-      return flow.prepared ? 2 : 1;
-    },
     get submit() {
       return {
         label: "Post",
-        disabled: r.busy() || !flow.prepared || !!issue(),
+        disabled: r.busy() || !!issue() || reading() > 0,
         loading: r.busy(),
         error: r.error(),
       };
     },
-  };
-  const port: SongComposerPort = {
-    owner: r.observer,
-    get capability() {
-      return capability();
-    },
-    composer,
-    chooseFile: (file) => {
-      if (r.record()) {
-        r.setError(
-          "Continue the saved release before choosing another recording.",
-        );
-        return;
-      }
-      const title = file.name.replace(/\.mp3$/i, "");
-      r.setSong({
-        primaryAudioUpload: file,
-        primaryAudioLabel: file.name,
-        title,
-      });
-      // Then what the recording says about itself, unless the author already
-      // said otherwise.
-      void readSongFile(file)
-        .then((tags) => {
-          const song = r.song();
-          if (
-            !lease.active() ||
-            r.record() ||
-            song.primaryAudioUpload !== file
-          )
-            return;
-          r.setSong({
-            ...song,
-            title: song.title === title ? tags.title : song.title,
-            ...(song.coverSource === "upload"
-              ? {}
-              : {
-                  coverUpload: tags.cover,
-                  coverLabel: tags.cover?.name,
-                  coverSource: tags.cover ? ("embedded" as const) : undefined,
-                }),
-          });
-        })
-        .catch(() => {});
-    },
-    unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
-    publish: r.publish,
-    render: (events) => (
-      <CommunitySongComposer
-        {...composer}
-        onClose={events.close}
-        release={{
-          authorized: () => capability().allowed,
-          policy,
-          language: () =>
-            r.record()?.body.language ??
-            (r.active() ? owner.current.language : context.language),
-          issue,
-        }}
-        submit={{
-          get disabled() {
-            return composer.submit?.disabled || events.busy();
-          },
-          get loading() {
-            return r.busy() || events.busy();
-          },
-          get error() {
-            return events.error() ?? r.error();
-          },
-          label: "Post",
-          onSubmit: events.publish,
-        }}
-      />
-    ),
-  };
-  const [liveOpen, setLiveOpen] = createSignal(false);
-  const liveCsrf = () => {
-    owner.assert();
-    return owner.current.session.csrf;
-  };
-  // Only the community's designated host sees Live; the service enforces it.
-  const liveHost = () => r.active() && owner.current.session.liveHost === true;
-  const close = (open: boolean) => {
-    const current = lease.active();
-    if (!open) {
-      lease.close();
-      if (current) props.onMediaPosted?.();
-    }
-    if (current) props.onOpenChange(open);
   };
   // The job can be published before the feed shows the song. The page still says
   // it is publishing then, so another song is not offered for the first minute.
@@ -400,14 +311,161 @@ function CommunityHostView(
       return () => clearTimeout(timer);
     },
   );
-  const showStartAnother = () =>
-    Boolean(
+  /** The saved copy, when the job has ended one way or the other. */
+  const finished = () => {
+    const saved = r.record();
+    return (
       (!reconciling() || reconcileTimedOut()) &&
-        r.record()?.job &&
-        ["held", "failed", "published"].includes(r.record()!.job!.phase) &&
-        !r.record()?.pending &&
-        capability().allowed,
+      !!saved?.job &&
+      ["held", "failed", "published"].includes(saved.job.phase) &&
+      !saved.pending &&
+      capability().allowed
     );
+  };
+  /** On the chain and not listed yet: the saved copy has nothing left to do. */
+  const onChain = () => {
+    const job = r.record()?.job;
+    return !!job && songSavedOnServer(job) && capability().allowed;
+  };
+  const startAgain = () => {
+    void r.closeSaved().catch(() => {});
+  };
+  /** Where the saved copy stands, for the form's footer. */
+  const saved = (): SavedSong | undefined => {
+    const draft = r.record();
+    if (!draft) return undefined;
+    if (finished())
+      return {
+        kind: "finished",
+        published: draft.job!.phase === "published",
+        held: draft.job!.phase === "held",
+        reason: songFailureSentence(draft.job!.errorCode),
+        startAgain,
+      };
+    if (onChain()) return { kind: "saved", startAgain };
+    // The server has it: the song's own screen says where it is.
+    if (draft.jobId) return undefined;
+    if (draft.pending === "seal") return { kind: "unconfirmed" };
+    return { kind: "unposted", startAgain };
+  };
+  const port: SongComposerPort = {
+    owner: r.observer,
+    get capability() {
+      return capability();
+    },
+    composer,
+    hasSong: () =>
+      !!r.record() || r.drafting() || r.items().some((item) => item.submissionId === r.selectedId()),
+    chooseFile: (file) => {
+      chose = true;
+      if (r.record()) {
+        r.setError(
+          "Finish your saved song, or start again.",
+        );
+        return;
+      }
+      // Choosing the recording again keeps everything else already filled in.
+      const before = r.song(),
+        kept = before.title?.trim(),
+        title = kept ? before.title! : file.name.replace(/\.mp3$/i, "");
+      r.setSong({
+        ...before,
+        primaryAudioUpload: file,
+        primaryAudioLabel: file.name,
+        title,
+        // A cover that came out of the old recording goes with it.
+        ...(before.coverSource === "embedded"
+          ? { coverUpload: null, coverLabel: undefined, coverSource: undefined }
+          : {}),
+      });
+      // Then what the recording says about itself, unless the author already
+      // said otherwise.
+      setReading((count) => count + 1);
+      void readSongFile(file)
+        .then((tags) => {
+          const song = r.song();
+          if (
+            !lease.active() ||
+            r.record() ||
+            song.primaryAudioUpload !== file
+          )
+            return;
+          r.setSong({
+            ...song,
+            title: !kept && song.title === title ? tags.title : song.title,
+            ...(song.coverSource === "upload"
+              ? {}
+              : {
+                  coverUpload: tags.cover,
+                  coverLabel: tags.cover?.name,
+                  coverSource: tags.cover ? ("embedded" as const) : undefined,
+                }),
+          });
+        })
+        .catch(() => {})
+        .finally(() => setReading((count) => count - 1));
+    },
+    unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
+    publish: () => r.post(input()),
+    startAgain: (submissionId) =>
+      (finished() || onChain()) && r.record()?.submissionId === submissionId
+        ? startAgain
+        : undefined,
+    render: (events) => (
+      <CommunitySongComposer
+        {...composer}
+        saved={saved()}
+        onClose={events.close}
+        release={{
+          authorized: () => capability().allowed,
+          policy,
+          issue,
+        }}
+        submit={{
+          get disabled() {
+            return composer.submit?.disabled || events.busy();
+          },
+          get loading() {
+            return r.busy() || events.busy();
+          },
+          get error() {
+            return r.error() ?? events.error();
+          },
+          label: "Post",
+          onSubmit: events.publish,
+        }}
+      />
+    ),
+  };
+  // Only the community's designated host sees Live; the service enforces it.
+  const liveHost = () => r.active() && owner.current.session.liveHost === true;
+  const close = (open: boolean) => {
+    const current = lease.active();
+    if (!open) {
+      lease.close();
+      if (current) props.onMediaPosted?.();
+    }
+    if (current) props.onOpenChange(open);
+  };
+  // Start again and Post another stay on the form they were pressed on, and a
+  // song's Status button opens that song.
+  const openedAt = untrack(() => r.draftVersion());
+  const asked = r.takeStatusRequest();
+  // Otherwise a live host always starts at New post, where Song returns to a
+  // draft. Anyone else finds a draft on the song form. Choosing a recording
+  // here must not remount that form, so only a copy restored from the browser
+  // moves the view afterwards.
+  let chose = false;
+  const [onSong, setOnSong] = createSignal(
+    untrack(() => !!r.record() || !!r.selectedId() || r.drafting()),
+    { ownedWrite: true },
+  );
+  createEffect(
+    () => !!r.record() || !!r.selectedId(),
+    (restored) => {
+      if (restored && !chose) setOnSong(true);
+    },
+  );
   const client = mediaClient(() => {
     owner.assert();
     return owner.current.session.csrf;
@@ -427,69 +485,33 @@ function CommunityHostView(
         }).ports
       : undefined);
   return (
-    <>
-      <Show
-        when={liveOpen()}
-        fallback={
-          <>
-            <Show when={liveHost()}>
-              <div class="mb-4 flex justify-end">
-                <Button
-                  onClick={() => setLiveOpen(true)}
-                  type="button"
-                  variant="outline"
-                >
-                  Live
-                </Button>
-              </div>
-            </Show>
-      <CommunityPostComposer
-        open={props.open}
-        onOpenChange={close}
-        community={context.community}
-        accountId={owner.accountId}
-        client={client}
-        song={port}
-        video={video}
-        initialMode={
-          video && props.initialVideo
-            ? "video"
-            : video && !r.selectedId() && !r.record()
+    <CommunityPostComposer
+      open={props.open}
+      onOpenChange={close}
+      community={context.community}
+      accountId={owner.accountId}
+      client={client}
+      song={port}
+      video={video}
+      onLive={liveHost() ? props.onLive : undefined}
+      initialMode={
+        video && props.initialVideo
+          ? "video"
+          : asked || r.draftVersion() !== openedAt
+            ? "song"
+            : (props.onLive && liveHost()) || (video && !onSong())
               ? "text"
               : "song"
-        }
-        initialVideo={props.initialVideo}
-        isCurrent={lease.active}
-        initialSongSubmissionId={r.selectedId()}
-        draftVersion={r.draftVersion()}
-        onCloseRefused={() => {
-          const current = lease.active();
-          lease.close();
-          if (current) props.onOpenChange(false);
-        }}
-      />
-          </>
-        }
-      >
-        <LiveBroadcastMount
-          host={owner.current.session}
-          onClose={() => setLiveOpen(false)}
-          csrf={liveCsrf}
-        />
-      </Show>
-      <Show when={!liveOpen() && showStartAnother()}>
-        <div class="flex flex-wrap items-center justify-center gap-3 px-4 pb-6 pt-4">
-          <Button
-            disabled={r.busy()}
-            variant="outline"
-            onClick={() => {
-              void r.closeSaved().catch(() => {});
-            }}
-          >
-            Post another song
-          </Button>
-        </div>
-      </Show>
-    </>
+      }
+      initialVideo={props.initialVideo}
+      isCurrent={lease.active}
+      initialSongSubmissionId={r.selectedId()}
+      draftVersion={r.draftVersion()}
+      onCloseRefused={() => {
+        const current = lease.active();
+        lease.close();
+        if (current) props.onOpenChange(false);
+      }}
+    />
   );
 }

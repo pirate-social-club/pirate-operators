@@ -39,4 +39,4 @@ export const isOldPaymentId = (id: string) => tagged(id, 0x5052n);
 export const OLD_PAYMENT_MESSAGE =
   "This payment was prepared before the wallet changed, so the wallet can no longer pay or cancel it. If it was never opened in the wallet, choose Cancel prepared payment and prepare it again.";
 export const PAY_ONCE_MISSING_MESSAGE =
-  "Prize payments are not available in this release.";
+  "Prize payments aren’t available yet.";

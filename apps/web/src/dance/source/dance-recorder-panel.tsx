@@ -27,6 +27,20 @@ import {
 import { OriginalVideoCaptureSurface } from "./video-original-audio-surface.tsx";
 import { VideoCaptureError } from "./platform/capture-failure.ts";
 import { DanceReviewPage } from "./dance-review-page.tsx";
+import { ErrorState } from "../../ui/error-state.tsx";
+
+type DanceFailure = {
+  tone: "recoverable" | "calm";
+  title: string;
+  line: string;
+  action: string;
+};
+const CONNECTION_LOST: DanceFailure = {
+  tone: "recoverable",
+  title: "Connection lost",
+  line: "Reconnect, then try again.",
+  action: "Try again",
+};
 
 /** The browser ran out of space while saving the original. Reads the name off
  * any object: a DOMException from another realm is not always an instance of
@@ -213,37 +227,11 @@ export function DanceRecorderPanel(props: {
       if (value.upload.kind === "original_command_missing")
         return "The original upload details aren’t on this device. No new upload has been started.";
       if (value.upload.kind === "unavailable")
-        return "This recording is unavailable.";
+        return "This isn’t here.";
     }
     const error = state()?.context.error;
     const held = originalHoldCopy(error);
     if (held) return "This recording needs confirmation. Resume to continue.";
-    if (error instanceof VideoCaptureError && error.reason === "camera_denied")
-      return "Camera or microphone access is off. Allow access in your browser, then retry.";
-    if (error instanceof VideoCaptureError && error.reason === "camera_missing")
-      return "No camera or microphone found.";
-    if (error instanceof VideoCaptureError && error.reason === "camera_unavailable")
-      return "Couldn’t start the camera. Close other apps using it, then retry.";
-    if (
-      error instanceof VideoCaptureError &&
-      error.reason === "capability_unavailable"
-    )
-      return "This browser can’t record this dance. Try another browser.";
-    // A take that failed while recording: there is no take, and the cause is
-    // known. The capture layer's own messages are not shown, because some are
-    // written for a chosen file rather than a recording.
-    if (error instanceof VideoCaptureError && error.reason === "encoder_failed")
-      return "The recording stopped. Record again.";
-    if (error instanceof VideoCaptureError && error.reason === "orientation_lost")
-      return "The phone turned while recording. Hold it upright and record again.";
-    if (error instanceof VideoCaptureError && error.reason === "interrupted")
-      return "The recording stopped when you left the page. Record again.";
-    if (error instanceof VideoCaptureError && error.reason === "invalid_media")
-      return "The recording couldn’t be used. Record again.";
-    // Saving a finished take ran out of space. The recorder keeps the take, and
-    // "Resume recording" saves that same take again (dance-recorder.ts recover).
-    if (outOfSpace(error))
-      return "Your phone is out of space. Free up some space, then resume saving.";
     if (isDefiniteCaptureRefusal(error) && error.code === "dance_offer_closed")
       return "Offer closed.";
     if (
@@ -251,14 +239,50 @@ export function DanceRecorderPanel(props: {
       (error.message === "dance_recorder_funded_unavailable" ||
         error.message === "dance_terms_admission_held")
     )
-      return "Recording isn’t available for this dance right now.";
+      return "Not available here.";
     return "Your recording was interrupted. Resume to continue with the saved recording, if one exists.";
   };
+  // Paper Flows/Dance/Take: the failures a dancer can put right carry an amber
+  // mark, the ones they cannot a calm one. The buttons do what they did before.
+  const captureFailure = (error: unknown): DanceFailure | undefined => {
+    if (outOfSpace(error))
+      // The recorder keeps the take, and the button saves that same take again
+      // (dance-recorder.ts recover).
+      return { tone: "recoverable", title: "Phone is out of space", line: "Free some space, then save again.", action: "Save again" };
+    if (!(error instanceof VideoCaptureError)) return;
+    const retake = (title: string, line: string): DanceFailure =>
+      ({ tone: "recoverable", title, line, action: "Record again" });
+    switch (error.reason) {
+      case "camera_denied":
+        return { tone: "recoverable", title: "Camera is off", line: "Allow camera and microphone in your browser.", action: "Try again" };
+      case "camera_missing":
+        return { tone: "calm", title: "No camera found", line: "You need a camera and microphone to dance.", action: "Try again" };
+      case "camera_unavailable":
+        return { tone: "recoverable", title: "Couldn’t start the camera", line: "Close other apps using it.", action: "Try again" };
+      case "capability_unavailable":
+        return { tone: "calm", title: "Can’t record here", line: "Try another browser.", action: "Try again" };
+      // A take that failed while recording: there is no take, and the cause is
+      // known. The capture layer's own messages are not shown, because some are
+      // written for a chosen file rather than a recording.
+      case "encoder_failed": return retake("Recording stopped", "Record again.");
+      case "orientation_lost": return retake("Phone turned", "Hold it upright and record again.");
+      case "interrupted": return retake("Recording stopped", "You left the page. Record again.");
+      case "invalid_media": return retake("Couldn’t use the recording", "Record again.");
+      default: return;
+    }
+  };
+  /** The failure on screen: only where the one button is the retry. */
+  const failure = () => {
+    if (!postingAllowed() || !matches("recovery") || finished() || missingOriginal()) return;
+    const kind = view()?.kind;
+    if (kind === "recovery" || kind === "upload_recovery") return;
+    const error = state()?.context.error;
+    return originalHoldCopy(error) ? undefined : captureFailure(error);
+  };
+  const connectionLost = () => !!state()?.matches({ processing: "interrupted" });
   const status = () => {
-    if (state()?.matches({ processing: "interrupted" }))
-      return "Connection interrupted. Reconnect or return to check again.";
     if (state()?.matches({ processing: "resting" }))
-      return "Your recording is still being prepared. You can leave and return later.";
+      return "Still working. You can leave and come back.";
     if (processing()) return "Your recording is being prepared.";
     if (matches("capturing"))
       return {
@@ -270,7 +294,7 @@ export function DanceRecorderPanel(props: {
     if (matches("resuming")) return "Resuming your upload…";
     if (matches("recovery")) return errorMessage();
     if (matches("paused"))
-      return "Recording paused while this screen is hidden.";
+      return "Keep this screen open while recording.";
     return "Preparing your camera and song…";
   };
   function deny() {
@@ -298,7 +322,7 @@ export function DanceRecorderPanel(props: {
   return (
     <Show
       when={!denied()}
-      fallback={<p role="alert">This recording is not available.</p>}
+      fallback={<p role="alert">This isn’t here.</p>}
     >
       <section
         role={review() ? undefined : "main"}
@@ -319,7 +343,7 @@ export function DanceRecorderPanel(props: {
               <Show when={!camera()}>
                 <h1 class="sr-only">Dance</h1>
                 <MobilePageHeader
-                  title="Dance"
+                  title={options.songLabel || "Dance"}
                   density="compact"
                   onBackClick={back}
                   backAriaLabel="Back to dance"
@@ -346,9 +370,27 @@ export function DanceRecorderPanel(props: {
                         />
                       )}
                     </Show>
-                    <p role="status" aria-live="polite">
-                      {postingAllowed() ? status() : "Recording is available on mobile."}
-                    </p>
+                    <Show
+                      when={failure() ?? (connectionLost() && postingAllowed() ? CONNECTION_LOST : undefined)}
+                      fallback={
+                        <p role="status" aria-live="polite">
+                          {postingAllowed() ? status() : "Recording is available on mobile."}
+                        </p>
+                      }
+                      keyed
+                    >
+                      {(shown) => (
+                        <div class="grid flex-1 place-items-center">
+                          <ErrorState
+                            centered
+                            error
+                            tone={shown.tone}
+                            title={shown.title}
+                            description={shown.line}
+                          />
+                        </div>
+                      )}
+                    </Show>
                     <Show
                       when={
                         processing() &&
@@ -377,7 +419,7 @@ export function DanceRecorderPanel(props: {
                                     dancePostingAllowed() && journey?.send({ type: "RETRY" })
                                   }
                                 >
-                                  Resume recording
+                                  {failure()?.action ?? "Resume recording"}
                                 </Button>
                               </Show>
                             }
@@ -413,7 +455,7 @@ export function DanceRecorderPanel(props: {
                         variant="secondary"
                         onClick={() => journey?.send({ type: "RETRY" })}
                       >
-                        Retry connection
+                        Try again
                       </Button>
                     </Show>
                   </div>

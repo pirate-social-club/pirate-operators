@@ -5,18 +5,15 @@ import { CommunityNavigation } from "./community-navigation.tsx";
 import { ComingSoonRow, IconStorefront } from "./coming-soon.tsx";
 import {
   notificationsNavigation,
-  type CommunityNavigationState,
   type NavigationCommunity,
   type ApplicationNavigationScope,
 } from "./navigation-model.ts";
 
 export interface NavigationDrawerProps {
-  readonly state: CommunityNavigationState;
   readonly scope?: ApplicationNavigationScope;
   readonly communities?: readonly NavigationCommunity[];
   readonly currentPath?: string;
   readonly onNavigate: (href: string) => void;
-  readonly onRetry: () => void;
   readonly notificationsHref?: string;
   /** List the Store as Coming soon until it opens. */
   readonly storeComingSoon?: boolean;
@@ -61,12 +58,10 @@ export function NavigationDrawer(props: NavigationDrawerProps) {
         </a>
       </Show>
       <CommunityNavigation
-        state={props.state}
         scope={props.scope}
         communities={props.communities}
         currentPath={props.currentPath}
         onNavigate={props.onNavigate}
-        onRetry={props.onRetry}
       />
     </nav>
   );

@@ -37,8 +37,10 @@ import {
   terminal,
 } from "../packages/community-media/validation.ts";
 import {
+  earlierPosting,
   finishHideRetirement,
   replaceFailedHide,
+  replaceOutdatedHide,
 } from "./community-video-hide.ts";
 import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
@@ -246,8 +248,24 @@ export async function publishVideo(
   );
   const posting = videoPosting(service, () => record, 1),
     config = posting.config;
-  await current(service, record);
   let journal = record.videoPost;
+  if (
+    journal &&
+    !journal.transactionHash &&
+    journal.configurationRevision < config.configurationRevision
+  ) {
+    // The contract refuses it now, so nothing here may send it. Bytes that may
+    // be out are freeOutdatedNonce's to finish. Without them it simply ends.
+    const signed: DispatchOperation | undefined = journal.operation;
+    insist(!signed || signed.retryAt === null, "video_transaction_pending", 503);
+    await repository.save(record, {
+      state: "expired",
+      erasePending: true,
+      error: "publication_configuration_outdated",
+    });
+    return;
+  }
+  await current(service, record);
   if (!journal?.operation) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(
@@ -303,11 +321,15 @@ export async function publishVideo(
     };
     record = await repository.save(record, { videoPost: journal });
   }
-  const sending = record;
-  const sent = await times.measure("publication", () =>
-    dispatch(service, sending, posting));
-  record = sent.record;
-  journal = { ...record.videoPost!, transactionHash: sent.transactionHash };
+  // freeOutdatedNonce found the receipt of a post signed for an earlier
+  // configuration. It is only checked and shown, never sent.
+  if (!journal.transactionHash) {
+    const sending = record;
+    const sent = await times.measure("publication", () =>
+      dispatch(service, sending, posting));
+    record = sent.record;
+    journal = { ...record.videoPost!, transactionHash: sent.transactionHash };
+  }
   const published = { ...record, videoPost: journal };
   await times.measure("verify", () =>
     verifiedVideo(published, config, video.reads, service.ports.song));
@@ -356,43 +378,6 @@ export async function projectVideoRoutine(
   });
 }
 
-/** The contract accepts only the present configuration revision. A hide signed
- * for another one is bound to fail, so it is neither sent nor paid for. The row
- * keeps erasePending, and the log names it once. */
-async function requireCurrentHide(
-  service: CommunityMedia,
-  record: MediaRecord,
-  posting: PostingPorts,
-) {
-  const journal = record.videoPost!;
-  const { publication } = JSON.parse(journal.hide!.request_json) as {
-    publication: { configurationRevision: number };
-  };
-  const present = posting.config.configurationRevision;
-  if (publication.configurationRevision === present) return;
-  // A node that lags behind can answer with an earlier revision. The hide is
-  // still good then, so this run only waits.
-  insist(
-    publication.configurationRevision < present,
-    "video_configuration_behind",
-    503,
-  );
-  if (typeof journal.hideOutdated !== "number") {
-    await service.ports.repository.save(record, {
-      videoPost: { ...journal, hideOutdated: present },
-    });
-    if (!journal.hideOutdated) console.warn(
-      JSON.stringify({
-        event: "public_video_removal_unfinished",
-        code: "video_hide_outdated",
-        mediaId: record.id,
-        postId: journal.postId,
-      }),
-    );
-  }
-  insist(false, "video_hide_outdated", 409);
-}
-
 /** Withdrawal immediately closes local access. Never broadcast an unseen
  * creation to remove it. Observe any in-flight transaction before hiding. */
 export async function removeVideo(
@@ -420,7 +405,12 @@ export async function removeVideo(
   ]);
   if (!journal.transactionHash && create) {
     const op = operation(create);
-    const createPorts = { ...posting, videoRevision: 1 as const };
+    const createPorts = {
+      ...(journal.configurationRevision < posting.config.configurationRevision
+        ? await earlierPosting(service, op, posting)
+        : posting),
+      videoRevision: 1 as const,
+    };
     if (await closeUnsentVideoCreate(op, createPorts, create.retryAt)) {
       // Keep the original signed identity. Only the dispatch evidence changes.
       const unsent: DispatchOperation = { ...create, retryAt: null };
@@ -457,7 +447,31 @@ export async function removeVideo(
       record = await repository.save(record, { videoPost: journal });
     }
     await finishHideRetirement(record, posting);
-    await requireCurrentHide(service, record, posting);
+    const { publication } = JSON.parse(record.videoPost!.hide!.request_json) as {
+      publication: { configurationRevision: number };
+    };
+    if (publication.configurationRevision !== posting.config.configurationRevision) {
+      const replaced = await replaceOutdatedHide(
+        service,
+        record,
+        operation(record.videoPost!.hide!),
+        posting,
+        (hidden, bytes) =>
+          changePin(service, posting, record.videoPost!, "hidden", hidden, bytes),
+      );
+      record = replaced.record;
+      if (replaced.transactionHash) {
+        insist(
+          removals.every((result) => result.status === "fulfilled"),
+          "video_unpin_pending",
+          503,
+        );
+        const { hideOutdated: _, ...finished } = record.videoPost!;
+        return repository.save(record, { videoPost: { ...finished, removed: true } });
+      }
+      mayReplace = false;
+      await finishHideRetirement(record, posting);
+    }
     try {
       const sent = await dispatch(service, record, posting, () => {
         // The retry marker may commit even if its reply is lost. Only a

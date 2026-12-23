@@ -308,7 +308,7 @@ test("a failed read of a recording that was never submitted is only a failed rea
   window.dispatchEvent(new Event("online"));
 
   await vi.waitFor(() =>
-    expect(host.textContent).toContain("Couldn’t check your recording"),
+    expect(host.textContent).toContain("Couldn’t check your dance"),
   );
   expect(host.textContent).not.toContain("needs confirmation");
   expect(button("Resume submission")).toBeUndefined();
@@ -317,7 +317,7 @@ test("a failed read of a recording that was never submitted is only a failed rea
   fixture.ports.media.status = status;
   window.dispatchEvent(new Event("online"));
   await vi.waitFor(() =>
-    expect(host.textContent).not.toContain("Couldn’t check your recording"),
+    expect(host.textContent).not.toContain("Couldn’t check your dance"),
   );
   expect(button("Submit for review")?.disabled).toBe(false);
 });
@@ -362,11 +362,11 @@ test("a failed first read with nothing submitted offers a check, not a resume", 
   const { host, button } = mount(fixture);
 
   await vi.waitFor(() =>
-    expect(host.textContent).toContain("Couldn’t check your recording"),
+    expect(host.textContent).toContain("Couldn’t check your dance"),
   );
   expect(button("Check again")).toBeDefined();
   expect(button("Resume submission")).toBeUndefined();
-  expect(occurrences(host.textContent, "Couldn’t check your recording")).toBe(1);
+  expect(occurrences(host.textContent, "Couldn’t check your dance")).toBe(1);
 
   fixture.ports.media.status = status;
   button("Check again")!.click();
@@ -397,15 +397,14 @@ test(
     fixture.client.observe = offline;
     const second = mount(fixture);
     await vi.waitFor(() =>
-      expect(second.host.textContent).toContain(
-        "Couldn’t check your recording",
-      ),
+      expect(second.host.textContent).toContain("Couldn’t confirm it was sent"),
     );
-    expect(second.button("Resume submission")).toBeDefined();
+    expect(second.host.textContent).not.toContain("Nothing was lost.");
+    expect(second.button("Continue")).toBeDefined();
 
     fixture.client.submit = submit;
     fixture.client.observe = observe;
-    second.button("Resume submission")!.click();
+    second.button("Continue")!.click();
     await vi.waitFor(() =>
       expect(second.host.textContent).toContain("Submitted"),
     );

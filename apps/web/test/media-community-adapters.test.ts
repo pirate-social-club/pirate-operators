@@ -1041,6 +1041,7 @@ test(
         submissionId,
         reasonCode: phase,
         retryable: false,
+        ...(phase === "held" ? { held: true } : {}),
       });
       await assert.rejects(controller.resume());
     }

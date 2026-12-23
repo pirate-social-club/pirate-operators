@@ -63,7 +63,7 @@ export function walletPortfolioView(
     amountLabel: dollars(summary.earned, view.decimals),
     assetLabel: "test USDm",
     actionLabel: "Claim",
-    supportingLabel: `Pending rewards: ${dollars(summary.pending, view.decimals)}${summary.claimable !== "0" ? ". Verify with a palm scan to claim it." : summary.held !== "0" ? ". Your amount stays held; contact support." : summary.awaiting !== "0" ? ". Awaiting payment." : ""}`,
+    supportingLabel: `Pending rewards: ${dollars(summary.pending, view.decimals)}${summary.claimable !== "0" ? ". Verify with a palm scan to claim it." : summary.held !== "0" ? ". Your winnings are held." : summary.awaiting !== "0" ? ". Waiting to be paid." : ""}`,
   };
   return { wallet, selectedId, sections, balance, rewards, summary };
 }

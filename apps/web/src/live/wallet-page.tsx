@@ -1,8 +1,9 @@
 // The addresses that belong to a member's wallet rather than to the community.
 import type { JSX } from "@solidjs/web";
 import { createMemo, lazy, Show } from "solid-js";
-import { Button, Card, CardContent, Type } from "../design-system.ts";
+import { Type } from "../design-system.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
+import { SignedOut } from "../ui/page-states.tsx";
 
 const LazyRewardWallet = lazy(() => import("./rewards.tsx"), {
   export: "LiveRewardWallet",
@@ -26,7 +27,8 @@ export interface WalletPageProps {
   readonly rewards: boolean | null;
   /** False until the community has answered, or could not. */
   readonly rewardsReady: boolean;
-  readonly status: string;
+  /** Unused: a page speaks through its own state. Stories still pass it. */
+  readonly status?: string;
   readonly canSignIn: boolean;
   readonly busy: boolean;
   readonly onSignIn: () => void;
@@ -70,25 +72,11 @@ export function WalletPage(props: WalletPageProps) {
         when={props.session}
         fallback={
           <Notice>
-            <Card>
-              <CardContent class="flex flex-col items-start gap-4 p-6">
-                <Type as="p">Sign in to view your wallet.</Type>
-                <Show when={props.canSignIn}>
-                  <Button
-                    disabled={props.busy}
-                    aria-busy={props.busy ? "true" : undefined}
-                    onClick={() => props.onSignIn()}
-                  >
-                    Sign in
-                  </Button>
-                </Show>
-              </CardContent>
-            </Card>
-            <Show when={props.status}>
-              <Type as="p" role="status">
-                {props.status}
-              </Type>
-            </Show>
+            <SignedOut
+              page="wallet"
+              busy={props.busy}
+              onSignIn={props.canSignIn ? () => props.onSignIn() : undefined}
+            />
           </Notice>
         }
       >

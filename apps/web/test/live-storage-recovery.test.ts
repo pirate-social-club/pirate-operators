@@ -56,6 +56,7 @@ function fixture() {
   const state = {
     allowance: 0n, receipt: null as unknown, chain: "0x64", busy: false, fault: "",
     onRead: () => {},
+    connect: (): Promise<unknown> | unknown => [payer],
     reply: (to: string): unknown => to === token ? approval : purchase,
   };
   const browser: RecoveryBrowser = {
@@ -91,6 +92,7 @@ function fixture() {
       provider: {
         async request({ method, params }) {
           switch (method) {
+            case "eth_requestAccounts": return state.connect();
             case "eth_chainId": return state.chain;
             case "eth_accounts": return [payer];
             case "eth_getCode": return "0x";
@@ -435,4 +437,56 @@ test("a stored purchase receipt is checked and never authorizes another purchase
     assert.equal(records.get(slot), "buy:" + purchase);
     assert.deepEqual(sends, []);
   }
+});
+
+test("connect for a stored purchase allows 60 s for wallet unlock before and after quote expiry", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { tab, state, records, sends } = fixture();
+  records.set(slot, "buy:" + purchase);
+  const delayedConnect = (delayMs: number) => {
+    let asked!: () => void;
+    const walletAsked = new Promise<void>(resolve => { asked = resolve; });
+    state.connect = () => new Promise(resolve => {
+      setTimeout(() => resolve([payer]), delayMs);
+      asked();
+    });
+    return walletAsked;
+  };
+
+  // Before quote expiry: unlocking the wallet after 20 s still connects.
+  const askedBefore = delayedConnect(20_000);
+  const beforeExpiry = tab();
+  const pendingBefore = beforeExpiry.connect();
+  await askedBefore;
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(await pendingBefore, { state: "connected" });
+
+  // After quote expiry: unlocking after 20 s still connects without calling readCurrent.
+  let reads = 0;
+  state.onRead = () => { reads++; };
+  const expiredOrder = review();
+  t.mock.timers.tick(125_000);
+  const askedAfter = delayedConnect(20_000);
+  const afterExpiry = tab(expiredOrder);
+  const pendingAfter = afterExpiry.connect();
+  await askedAfter;
+  t.mock.timers.tick(20_000);
+  assert.deepEqual(await pendingAfter, { state: "connected" });
+  assert.equal(reads, 0);
+
+  // Stays pending just before 60 s, then times out at 60 s as unavailable.
+  let askedStall!: () => void;
+  const walletAskedStall = new Promise<void>(resolve => { askedStall = resolve; });
+  state.connect = () => {
+    askedStall();
+    return new Promise(() => {});
+  };
+  const stalled = tab(expiredOrder).connect();
+  await walletAskedStall;
+  t.mock.timers.tick(59_999);
+  const stillPending = await Promise.race([stalled, Promise.resolve("pending")]);
+  assert.equal(stillPending, "pending");
+  t.mock.timers.tick(1);
+  assert.deepEqual(await stalled, { state: "unavailable" });
+  assert.deepEqual(sends, []);
 });

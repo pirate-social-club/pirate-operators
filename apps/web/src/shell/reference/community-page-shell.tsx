@@ -22,6 +22,7 @@ import {
   createMediaQuery,
 } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import {
   CommunityMoreMenu,
   shareCommunityLink,
@@ -116,19 +117,11 @@ type CommunityTab = "feed" | "songs" | "about";
 const primaryShadowClass = "shadow-sm";
 const formatCount = (value: number) => value.toLocaleString("en-US");
 function FeedPending() {
-  return (
-    <Card>
-      <CardContent class="p-6">
-        <Type aria-live="polite" role="status" variant="body">
-          Loading community posts…
-        </Type>
-      </CardContent>
-    </Card>
-  );
+  return <ListSkeleton tile label="Loading community posts…" rows={3} class="px-5 lg:px-0" />;
 }
 
 const aboutCardClass =
-  "md:rounded-[var(--radius-3xl)] md:shadow-none max-md:rounded-none max-md:border-0 max-md:bg-transparent max-md:shadow-none";
+  "lg:rounded-[var(--radius-3xl)] lg:shadow-none max-lg:rounded-none max-lg:border-0 max-lg:bg-transparent max-lg:shadow-none";
 const aboutHeadingClass = "leading-7 tracking-normal";
 
 function CommunityAbout(props: {
@@ -137,9 +130,9 @@ function CommunityAbout(props: {
 }) {
   const community = () => props.community;
   return (
-    <div class="flex flex-col gap-4 max-md:gap-8">
+    <div class="flex flex-col gap-4 max-lg:gap-8">
       <Card class={aboutCardClass}>
-        <CardContent class="flex flex-col gap-3 p-5 max-md:p-0">
+        <CardContent class="flex flex-col gap-3 p-5 max-lg:p-0">
           <Type class={aboutHeadingClass} variant="h3">
             About
           </Type>
@@ -149,7 +142,7 @@ function CommunityAbout(props: {
       <Show when={props.leaderboard}>{(board) => board()()}</Show>
       <Show when={community().rules?.length}>
         <Card class={aboutCardClass}>
-          <CardContent class="flex flex-col gap-4 p-5 max-md:p-0">
+          <CardContent class="flex flex-col gap-4 p-5 max-lg:p-0">
             <Type class={aboutHeadingClass} variant="h3">
               Rules
             </Type>
@@ -175,7 +168,7 @@ function CommunityAbout(props: {
       </Show>
       <Show when={community().referenceLinks?.length}>
         <Card class={aboutCardClass}>
-          <CardContent class="flex flex-col gap-3 p-5 max-md:p-0">
+          <CardContent class="flex flex-col gap-3 p-5 max-lg:p-0">
             <Type class={aboutHeadingClass} variant="h3">
               Links
             </Type>
@@ -286,20 +279,20 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       community().referenceLinks?.length ||
       props.aboutLeaderboard
     );
-  // About is a tab on a phone and a card beside the feed on desktop, so a
-  // viewer who widens the window on About returns to the feed it sits beside.
-  const desktop = createMediaQuery("(min-width: 768px)");
+  // At md the sidebar already takes 248px. Keep About in a tab until
+  // the feed and the information column both fit at lg.
+  const sideBySide = createMediaQuery("(min-width: 64rem)");
   createEffect(
-    () => desktop() && tab() === "about",
-    (aboutOnDesktop) => {
-      if (aboutOnDesktop) setTab("feed");
+    () => sideBySide() && tab() === "about",
+    (aboutBesideFeed) => {
+      if (aboutBesideFeed) setTab("feed");
     },
   );
   // Reading this is what suspends; a host that passes no feed has its posts
   // already in hand, so nothing waits.
   // Both header slots are this size in every state, so a label change cannot
   // resize them and a viewport change cannot make them wrap.
-  const slotClass = "h-11 w-full min-w-0 md:w-32";
+  const slotClass = "h-11 w-full min-w-0 lg:w-32";
   const settledViewer = () => !props.authorityPending && !props.viewerUnknown;
   const confirmedMember = () =>
     props.onCreatePost !== undefined && settledViewer();
@@ -442,28 +435,25 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
             aria-label="Community feed"
             class="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-5 py-12 md:px-8"
           >
-            <Card>
-              <CardContent class="p-6">
-                <ErrorState
-                  error
-                  headingLevel="h1"
-                  title="Couldn’t load this community"
-                  description={
-                    props.feedErrorDescription ??
-                    "Check your connection or try again in a moment."
-                  }
-                  tone="retryable"
-                  primaryAction={
-                    props.onRetry
-                      ? {
-                          label: "Try again",
-                          onClick: props.onRetry,
-                        }
-                      : undefined
-                  }
-                />
-              </CardContent>
-            </Card>
+            <ErrorState
+              page
+              error
+              headingLevel="h1"
+              title="Couldn’t load this community"
+              description={
+                props.feedErrorDescription ??
+                "Check your connection and try again."
+              }
+              tone="failed"
+              primaryAction={
+                props.onRetry
+                  ? {
+                      label: "Try again",
+                      onClick: props.onRetry,
+                    }
+                  : undefined
+              }
+            />
           </main>
         }
       >
@@ -495,7 +485,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           aria-label="Community overview"
           class="relative bg-background px-5 pb-5 pt-5 md:px-8 md:pb-6 md:pt-6"
         >
-          <div class="md:flex md:items-center md:gap-4">
+          <div class="lg:flex lg:items-center lg:gap-4">
             <div class="min-w-0 md:flex-1">
               {/* The avatar sits below the banner rather than overlapping it, and
                 the title and counts are centered against it. */}
@@ -555,17 +545,9 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                         · {formatCount(community().members!)} members
                       </span>
                     </Show>
-                    <Show when={community().followers !== undefined}>
-                      <span class="hidden md:inline">
-                        {" "}
-                        · {formatCount(community().followers!)} followers
-                      </span>
-                    </Show>
                   </Type>
                 </div>
               </div>
-              {/* The description is the About tab's on a phone and the About
-                card's on desktop; the header carries none. */}
             </div>
             {/* The reserved group keeps its size while authority settles. A
               member gets one useful command spanning the two visitor slots. */}
@@ -577,7 +559,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                 class={
                   props.composer
                     ? "hidden"
-                    : "mt-5 grid h-11 grid-cols-2 gap-3 md:mt-0 md:w-[16.75rem] md:shrink-0"
+                    : "mt-5 grid h-11 grid-cols-2 gap-3 lg:mt-0 lg:w-[16.75rem] lg:shrink-0"
                 }
                 data-community-actions-reserved
                 role="group"
@@ -680,20 +662,18 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
 
       <Show when={!props.composer}>
         <div data-community-tabs>
-          {/* A phone shares the width among three tabs. Desktop keeps Feed and
-            Songs at their own width on the left; About is the card beside
-            the feed there. */}
-          <FlatTabBar class="px-5 md:px-8 [&>div]:gap-0 max-md:[&>div]:flex-1 md:[&>div]:gap-2">
+          {/* When About moves beside the feed, only Feed and Songs remain. */}
+          <FlatTabBar class="px-5 md:px-8 [&>div]:gap-0 max-lg:[&>div]:flex-1 lg:[&>div]:gap-2">
             <FlatTabButton
               active={tab() === "feed"}
-              class="max-md:flex-1 md:px-4"
+              class="max-lg:flex-1 lg:px-4"
               onClick={() => setTab("feed")}
             >
               Feed
             </FlatTabButton>
             <FlatTabButton
               active={tab() === "songs"}
-              class="max-md:flex-1 md:px-4"
+              class="max-lg:flex-1 lg:px-4"
               onClick={() => setTab("songs")}
             >
               Songs
@@ -701,7 +681,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
             <Show when={hasAbout()}>
               <FlatTabButton
                 active={tab() === "about"}
-                class="max-md:flex-1 md:hidden"
+                class="max-lg:flex-1 lg:hidden"
                 onClick={() => setTab("about")}
               >
                 About
@@ -714,16 +694,12 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       <div
         class={
           props.composer
-            ? "grid gap-8 px-4 pb-6 max-md:has-[.live-broadcast-surface]:px-0 max-md:has-[.live-broadcast-surface]:pb-0 md:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
+            ? "grid gap-8 px-4 pb-6 max-md:has-[.live-broadcast-surface]:px-0 max-md:has-[.live-broadcast-surface]:pb-0 lg:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
             : tab() === "about"
-              ? "grid gap-8 px-5 pb-8 pt-5 md:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
-              : "grid gap-8 p-5 md:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
+              ? "grid gap-8 px-5 pb-8 pt-5 lg:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
+              : "grid gap-8 p-5 lg:grid-cols-[minmax(0,1fr)_20rem] md:p-8"
         }
       >
-        {/* About is a view at every width. It used to be a mobile-only tab:
-            at desktop the main column came back through md:block and rendered
-            nothing, so asking for the community's details replaced the feed
-            with a blank column beside an aside that was already there. */}
         <main
           class={!props.composer && tab() === "about" ? "hidden" : "min-w-0"}
           aria-label={props.composer ? "Create a post" : "Community feed"}
@@ -747,27 +723,24 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                         <Show
                           when={feed().kind === "loading"}
                           fallback={
-                            <Card>
-                              <CardContent class="p-6">
-                                <ErrorState
-                                  error
-                                  title="Community posts are temporarily unavailable."
-                                  description={
-                                    props.feedErrorDescription ??
-                                    "Check your connection or try again in a moment."
-                                  }
-                                  tone="retryable"
-                                  primaryAction={
-                                    props.onRetry
-                                      ? {
-                                          label: "Try again",
-                                          onClick: props.onRetry,
-                                        }
-                                      : undefined
-                                  }
-                                />
-                              </CardContent>
-                            </Card>
+                            <ErrorState
+                              page
+                              error
+                              title="Couldn’t load posts"
+                              description={
+                                props.feedErrorDescription ??
+                                "Check your connection and try again."
+                              }
+                              tone="failed"
+                              primaryAction={
+                                props.onRetry
+                                  ? {
+                                      label: "Try again",
+                                      onClick: props.onRetry,
+                                    }
+                                  : undefined
+                              }
+                            />
                           }
                         >
                           <FeedPending />
@@ -782,13 +755,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                           props.feedLead !== undefined
                         }
                         fallback={
-                          <Card>
-                            <CardContent class="p-6">
-                              <Type variant="body">
-                                No posts in this community yet.
-                              </Type>
-                            </CardContent>
-                          </Card>
+                          <ErrorState page tone="calm" title="No posts in this community yet." />
                         }
                       >
                         <div
@@ -812,13 +779,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                     <Show
                       when={songs().length > 0 || hasAgeLocks()}
                       fallback={
-                        <Card>
-                          <CardContent class="p-6">
-                            <Type variant="body">
-                              No songs in this community yet.
-                            </Type>
-                          </CardContent>
-                        </Card>
+                        <ErrorState page tone="calm" title="No songs in this community yet." />
                       }
                     >
                       <div class={communityFeedListClass}>
@@ -834,20 +795,20 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           </Show>
         </main>
 
-        {/* Community information remains beside the main content on desktop. */}
+        {/* Community information occupies the selected tab or the side column. */}
         <aside
           aria-label="Community information"
           class={
             !props.composer && tab() === "about"
-              ? "flex flex-col gap-4 md:col-span-2 md:max-w-3xl"
-              : "max-md:contents md:flex md:min-w-0 md:flex-col md:gap-4"
+              ? "flex flex-col gap-4 lg:col-span-2 lg:max-w-3xl"
+              : "max-lg:contents lg:flex lg:min-w-0 lg:flex-col lg:gap-4"
           }
         >
           <div
             class={
               !props.composer && tab() === "about"
                 ? "contents"
-                : "hidden md:block"
+                : "hidden lg:block"
             }
             data-community-about
           >

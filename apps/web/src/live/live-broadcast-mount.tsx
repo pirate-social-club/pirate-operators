@@ -1,7 +1,8 @@
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
 import { Button, Input } from "../design-system.ts";
-import { LiveBroadcastFlow } from "../media/live-broadcast.tsx";
+import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
+import { TransactionLink } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
 import { CheckoutUnavailable, liveCheckout, reserveWaitEnded, stillSettling, whileSettling } from "./live-checkout.ts";
 import { LiveOrder, ShareLink } from "./live-payment-status.tsx";
@@ -14,11 +15,60 @@ interface HostProps {
 
 export function LiveBroadcastMount(props: HostProps) {
   if (props.host.livePaid === true) return <PaidLiveHost {...props} />;
-  return <LiveBroadcastFlow onClose={props.onClose} ports={browserLivePorts(props.csrf)} />;
+  return <UnpaidLiveHost {...props} />;
+}
+
+function UnpaidLiveHost(props: HostProps) {
+  const lifetime = new AbortController();
+  const [captureNotice, setCaptureNotice] = createSignal("");
+  onCleanup(() => lifetime.abort());
+  void checkBrowserStreamingSupport().then((supported) => {
+    if (!lifetime.signal.aborted && !supported) {
+      setCaptureNotice("This browser may not stream video. Try another browser.");
+    }
+  });
+  return (
+    <LiveBroadcastFlow
+      onClose={props.onClose}
+      ports={browserLivePorts(props.csrf)}
+      setupNotice={captureNotice()}
+    />
+  );
 }
 
 type Reservation = { setup: LiveSetupView; handle?: string };
 type Capture = { setup: LiveSetupView; handle: string; tx: string } | { active: ActiveLiveHost };
+
+// Setup-time streaming check uses browser encoder APIs directly without
+// importing live-capture.ts so a transient load error during setup cannot
+// cache a rejected module import and block Go live later. Never warns a
+// browser that can stream; Go live runs the full recorder check.
+async function checkBrowserStreamingSupport(): Promise<boolean> {
+  if (!globalThis.isSecureContext ||
+      typeof VideoEncoder !== "function" || typeof VideoEncoder.isConfigSupported !== "function" ||
+      typeof AudioEncoder !== "function" || typeof AudioEncoder.isConfigSupported !== "function") {
+    return false;
+  }
+  try {
+    const videoConfigs: VideoEncoderConfig[] = [
+      { codec: "avc1.42e01e", width: 640, height: 480, bitrate: 1_100_000, bitrateMode: "constant", latencyMode: "realtime" },
+      { codec: "avc1.42e01f", width: 1280, height: 720, bitrate: 1_100_000, bitrateMode: "constant", latencyMode: "realtime" },
+      { codec: "avc1.42e028", width: 1920, height: 1080, bitrate: 1_100_000, bitrateMode: "constant", latencyMode: "realtime" },
+    ];
+    const audioConfigs: AudioEncoderConfig[] = [
+      { codec: "opus", numberOfChannels: 1, sampleRate: 48_000, bitrate: 96_000 },
+      { codec: "opus", numberOfChannels: 2, sampleRate: 48_000, bitrate: 96_000 },
+    ];
+    const [videoResults, audioResults] = await Promise.all([
+      Promise.all(videoConfigs.map(config => VideoEncoder.isConfigSupported(config).catch(() => ({ supported: false })))),
+      Promise.all(audioConfigs.map(config => AudioEncoder.isConfigSupported(config).catch(() => ({ supported: false })))),
+    ]);
+    return videoResults.some(result => result.supported === true) &&
+      audioResults.some(result => result.supported === true);
+  } catch {
+    return true;
+  }
+}
 
 function PaidLiveHost(props: HostProps) {
   const lifetime = new AbortController();
@@ -30,10 +80,10 @@ function PaidLiveHost(props: HostProps) {
   const client = liveCheckout(currentToken, lifetime.signal);
   const ports = browserLivePorts(currentToken);
   const [title, setTitle] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
   const [waiting, setWaiting] = createSignal("");
-  const [notice, setNotice] = createSignal("");
+  const [releaseNotice, setReleaseNotice] = createSignal("");
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
   const [reservation, setReservation] = createSignal<Reservation>();
@@ -45,6 +95,9 @@ function PaidLiveHost(props: HostProps) {
     if (busy()) return;
     setBusy(true);
     setProblem("");
+    await run(action);
+  }
+  async function run(action: () => Promise<void>) {
     try { await action(); }
     catch (error) {
       if (!lifetime.signal.aborted) setProblem(stillSettling(error) ? reserveWaitEnded
@@ -82,12 +135,21 @@ function PaidLiveHost(props: HostProps) {
     }
     setLoaded(true);
   }
-  onSettled(() => { void perform(() => recover(true)); });
+  onSettled(() => { void run(() => recover(true)); });
   function renew() {
-    setNotice("Your earlier storage no longer covers a full replay, so it was set aside. The payment stays on record.");
+    setReleaseNotice("Your storage no longer covers a replay. Your payment is still recorded.");
     void perform(() => recover());
   }
 
+  // A host may reserve on one device and broadcast on another. This check
+  // never asks for camera access, imports no capture module, and must not
+  // block an existing reservation. Go live runs the full recorder check.
+  const [captureNotice, setCaptureNotice] = createSignal("");
+  void checkBrowserStreamingSupport().then(supported => {
+    if (!lifetime.signal.aborted && !supported) {
+      setCaptureNotice("This browser may not stream video. Check the device you’ll stream from before paying.");
+    }
+  });
   async function create() {
     const text = title().trim();
     if (!text) return;
@@ -95,7 +157,7 @@ function PaidLiveHost(props: HostProps) {
     const created = await client.create(creation.requestId, text);
     currentToken();
     setInvitation(created.invitation);
-    setNotice("");
+    setReleaseNotice("");
   }
   async function issue(setup: LiveSetupView) {
     const handle = await client.paymentLink(setup, true);
@@ -107,15 +169,25 @@ function PaidLiveHost(props: HostProps) {
     // for this setup even if the preview has been open for several minutes.
     const setup = "setup" in allowed ? allowed.setup : undefined;
     return <LiveBroadcastFlow onClose={props.onClose} initialSetup={setup}
+      purchaseLink={"setup" in allowed ? () => <TransactionLink label="Purchase" hash={allowed.tx} /> : undefined}
       resumeHost={"active" in allowed ? allowed.active : undefined}
       ports={{
         ...ports,
         createSetup: async () => { throw new CheckoutUnavailable(); },
         async goLive(id) {
           if (!("setup" in allowed) || allowed.setup.id !== id) throw new CheckoutUnavailable();
-          const result = await client.confirm(allowed.handle, allowed.tx);
-          if (result.phase !== "ready") throw new CheckoutUnavailable();
-          currentToken();
+          try {
+            const result = await client.confirm(allowed.handle, allowed.tx);
+            currentToken();
+            if (result.phase === "released") {
+              setCapture(undefined);
+              renew();
+              throw new LiveStorageCheckFailed();
+            }
+            if (result.phase !== "ready") throw new CheckoutUnavailable();
+          } catch {
+            throw new LiveStorageCheckFailed();
+          }
           return ports.goLive(id);
         },
       }} />;
@@ -132,6 +204,7 @@ function PaidLiveHost(props: HostProps) {
           <p role="status">Checking for an existing stream…</p>
         </Show>
       }>
+        <Show when={captureNotice()}><p role="status">{captureNotice()}</p></Show>
         <Show when={reservation()} keyed fallback={
           <Show when={invitation()} keyed fallback={
             <>
@@ -172,7 +245,7 @@ function PaidLiveHost(props: HostProps) {
         </Show>
       </Show>
       <Show when={waiting()}><p role="status">{waiting()} Nothing is reserved yet.</p></Show>
-      <Show when={notice()}><p role="status">{notice()}</p></Show>
+      <Show when={releaseNotice()}><p role="status">{releaseNotice()}</p></Show>
       <Show when={problem()}><p role="alert">{problem()}</p></Show>
     </section>
   }>{camera}</Show>;

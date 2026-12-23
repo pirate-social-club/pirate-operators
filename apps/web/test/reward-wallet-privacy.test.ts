@@ -194,7 +194,7 @@ test("ordinary 503 keeps the existing decoded retry path and is not an auth verd
   t.mock.method(globalThis, "fetch", async () =>
     Response.json({ error: "temporarily_unavailable" }, { status: 503 }),
   );
-  await assert.rejects(get("/api/rewards/wallet"), /temporarily unavailable/);
+  await assert.rejects(get("/api/rewards/wallet"), /Couldn’t load the community/);
   await assert.rejects(
     post("/api/rewards/credits/credit_0001/claim", {}, "session-a"),
     (error: unknown) =>

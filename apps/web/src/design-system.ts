@@ -55,6 +55,7 @@ export {
   IconDotsThree,
   IconFileText,
   IconFire,
+  IconGearSix,
   IconGift,
   IconHouse,
   IconImage,
@@ -67,10 +68,10 @@ export {
   IconMicrophoneStage,
   IconMusicNote,
   IconPause,
-  IconPlay,
   IconPlaylist,
   IconPlus,
   IconShareNetwork,
+  IconShield,
   IconStop,
   IconTrash,
   IconUploadSimple,
@@ -79,6 +80,9 @@ export {
   IconWarningCircle,
   IconX,
 } from "@/components/media/icons";
+import { IconPlay as KitIconPlay } from "@/components/media/icons";
+import { filledByDefault } from "./ui/icon-play.tsx";
+export const IconPlay = filledByDefault(KitIconPlay);
 export { MediaControlButton } from "@/components/media/media-control-button/media-control-button";
 export { Scrubber } from "@/components/media/scrubber/scrubber";
 export {
@@ -97,6 +101,7 @@ export {
   TokenUSDT,
 } from "@/components/media/web3-icons";
 
+export { Skeleton } from "@/components/feedback/skeleton/skeleton";
 export { Spinner } from "@/components/feedback/spinner/spinner";
 export {
   DropdownMenu,
@@ -144,3 +149,7 @@ export { MobilePageHeader } from "@/patterns/navigation/mobile-page-header/mobil
 
 export { cn } from "@/lib/cn";
 export { createMediaQuery } from "@/lib/media-query";
+
+export { VotePill } from "@/patterns/engagement/vote-pill/vote-pill";
+export { CommentPill } from "@/patterns/engagement/comment-pill/comment-pill";
+export { RewardPill } from "@/patterns/engagement/reward-pill/reward-pill";

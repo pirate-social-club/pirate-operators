@@ -297,14 +297,14 @@ export async function runCommunityHostBrowserCase(root: HTMLElement) {
         );
         check(
           !(root.textContent ?? "").includes(
-            "Reconnect your private community profile",
+            "Sign in again to continue.",
           ),
           "Transient reload flashed reconnect copy while loading",
         );
         setLoading(false);
         await until(() =>
           (root.textContent ?? "").includes(
-            "Reconnect your private community profile before opening the composer.",
+            "Sign in again to continue.",
           ),
         );
         setCtx(restored);
@@ -315,7 +315,7 @@ export async function runCommunityHostBrowserCase(root: HTMLElement) {
         await until(() => !loadingScope.loading());
         check(
           (root.textContent ?? "").includes(
-            "Reconnect your private community profile",
+            "Sign in again to continue.",
           ),
           "Explicit invalidation was masked as loading",
         );

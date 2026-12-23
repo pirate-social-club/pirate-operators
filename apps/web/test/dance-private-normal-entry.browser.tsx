@@ -321,7 +321,7 @@ export async function runDancePrivateNormalEntryBrowserCase(
       await settle(
         () =>
           host.textContent?.includes(
-            "Dance is unavailable in this community.",
+            "Not available here.",
           ) === true,
         "Malformed capability did not refuse normal entry",
       );
@@ -497,7 +497,7 @@ export async function runDancePrivateNormalEntryBrowserCase(
         await settle(
           () =>
             host.textContent?.includes(
-              "Dance is unavailable in this community.",
+              "Not available here.",
             ) === true,
           "Removed profile retained its private view",
         );

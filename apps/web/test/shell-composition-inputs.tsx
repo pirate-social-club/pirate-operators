@@ -12,6 +12,7 @@ import { CommunityPages } from "../src/shell/community-pages.tsx";
 import { projectSongPosts } from "../src/shell/decentralized-adapter.ts";
 import type { ShellIntegrations } from "../src/shell/interfaces.ts";
 import type { ProfileActivityDependencies } from "../src/shell/reference/profile-activity.tsx";
+import type { PostComment, SongEarnActivity } from "./song-engagement.tsx";
 import type { AppView } from "../src/shell/routing.ts";
 
 export const shellCompositionCases = [
@@ -58,7 +59,7 @@ const feed: CommunityFeed = {
       language: "en",
       rating: "general",
     },
-    audioUrl: `/fixture-audio/${id}.wav`,
+    audioUrl: "/storybook/silence.wav",
     postUrl: `/posts/${id}`,
     transactionHash: "offline-fixture-receipt",
     lyricsText: "Fixture lyric line",
@@ -81,7 +82,7 @@ const longTitleFeed: CommunityFeed = {
         declarationSource: "operator_declared",
         automatedContent: "deferred",
       },
-      audioUrl: "/fixture-audio/long-song-1.wav",
+      audioUrl: "/storybook/silence.wav",
       postUrl: "/#song-long-song-1",
       transactionHash: "offline-fixture-receipt",
       lyricsText:
@@ -225,7 +226,7 @@ export function ShellCompositionPreview(props: {
           }
           feedErrorMessage={
             props.scenario === "community-initial-error"
-              ? "The community is temporarily unavailable. Please try again."
+              ? "Couldn’t load the community."
               : null
           }
           study={!songOnlyWeb2()}
@@ -279,5 +280,47 @@ export function fixtureProfileActivityPage(cursor: string | null) {
       },
     ],
     next_cursor: cursor === null ? "fixture-page-2" : null,
+  };
+}
+
+// Paper Parts/Rewards/SongEarnSheet (node DG9-0) fixtures.
+export function songEarnActivities(songId: string): readonly SongEarnActivity[] {
+  return [
+    {
+      kind: "study",
+      label: "Study",
+      href: `/study/${songId}`,
+      rewards: [
+        { label: "$1M lottery", kind: "lottery" },
+        { label: "10 $COOL", kind: "token" },
+      ],
+    },
+    {
+      kind: "karaoke",
+      label: "Karaoke",
+      href: `/karaoke/${songId}`,
+      rewards: [
+        { label: "$1M lottery", kind: "lottery" },
+        { label: "5 USDC", kind: "usdc" },
+        { label: "10 $COOL", kind: "token" },
+      ],
+    },
+    {
+      kind: "dance",
+      label: "Dance",
+      href: `/dance/harbor/songs/${songId}`,
+      rewards: [{ label: "10 $COOL", kind: "token" }],
+    },
+  ];
+}
+
+export function songPostComment(title: string): PostComment {
+  return {
+    id: "comment-wavemaker",
+    authorHandle: "wavemaker",
+    authorPersonaId: "wavemaker",
+    ageLabel: "1h",
+    body: title === "Signal at Dawn" ? "That opening sounds like sunrise." : `${title}, every morning this week.`,
+    voteCount: 6,
   };
 }

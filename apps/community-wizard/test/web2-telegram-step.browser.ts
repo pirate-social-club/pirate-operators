@@ -188,7 +188,7 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toHaveCount(0);
       await expect(button("Skip")).toBeVisible();
       await expect(button("Back")).toHaveCount(0);
-      await expect(page.getByText(/without a Pirate account/)).toBeVisible();
+      await expect(page.getByText("Create a bot with BotFather and paste its token here.")).toBeVisible();
       const profile = page.getByRole("region", { name: "Community profile" });
       await expect(profile).toContainText((await f.state()).selection!.name);
       // A missing avatar stylesheet collapses the initials to a border.

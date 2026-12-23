@@ -21,6 +21,7 @@ export function ProfileCompositionInput(props: {
     | "loading"
     | "settings"
     | "settings-unavailable";
+  canGetHandle?: boolean;
 }) {
   const [action, setAction] = createSignal("");
   const communityId = "0x" + "1".repeat(64),
@@ -103,6 +104,7 @@ export function ProfileCompositionInput(props: {
     },
     canSignIn: true,
     canSignOut: props.scenario !== "signed-out",
+    canGetHandle: props.canGetHandle,
   };
   return (
     <div data-profile-fixture={props.scenario} data-last-action={action()}>

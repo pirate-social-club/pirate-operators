@@ -44,10 +44,10 @@ export function RewardPaymentPanel(props: {
       });
       setNotice(
         result.outcome === "cancelled"
-          ? "Wallet approval declined. Review this same payment to retry, or cancel it through the wallet."
+          ? "You declined in your wallet. Review to try again."
           : result.outcome === "approved"
-            ? "Checking the payment on chain."
-            : "Wallet response is uncertain. Check this payment, retry it, or cancel it through the wallet.",
+            ? "Checking the payment."
+            : "Can’t tell if it was sent. Check your wallet before paying again.",
       );
     } catch (error) {
       keepReview = error instanceof RewardWalletAccountError;
@@ -95,7 +95,7 @@ export function RewardPaymentPanel(props: {
               <Type as="p">
                 {selected().action === "pay"
                   ? "The wallet asks to allow this exact amount and to pay it. This payment can pay only once, even if you repeat it."
-                  : "This stops the payment for good. Its unpaid credits return to the queue after the cancellation is confirmed on chain."}
+                  : "This stops the payment for good. Its unpaid credits return to the queue after the cancellation is confirmed."}
               </Type>
               <details>
                 <summary>Payment details</summary>
@@ -188,7 +188,7 @@ export function RewardPaymentPanel(props: {
                     onClick={() => props.onSelect({ payment, action: "pay" })}
                   >
                     {payment.everDispatched
-                      ? "Review guarded retry"
+                      ? "Review retry"
                       : "Review payment"}
                   </Button>
                   <Show

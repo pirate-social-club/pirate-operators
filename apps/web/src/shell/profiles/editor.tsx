@@ -160,7 +160,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
     const controller = props.integration.controller();
     if (!controller || controller.hasPending) {
       setValidationError(
-        "A previous profile save is still pending confirmation.",
+        "Still working. You can leave and come back.",
       );
       return;
     }
@@ -178,7 +178,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       checkSavedRevision(previousRevision);
     } catch {
       if (active) {
-        setValidationError("Profile could not be saved right now.");
+        setValidationError("Couldn’t save. Try again.");
       }
     }
   };
@@ -274,8 +274,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       <Show when={unknownOutcome()}>
         <div class="flex flex-col gap-3">
           <Type role="alert" class="text-destructive-text">
-            Your previous save could not be confirmed. Check save status before
-            making more changes.
+            Couldn’t confirm it. Check save status before making more changes.
           </Type>
           <div>
             <Button
@@ -293,8 +292,7 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       <Show when={conflictOutcome()}>
         <div class="flex flex-col gap-3">
           <Type role="alert" class="text-destructive-text">
-            Your profile changed or the update was rejected. Reload your profile
-            to continue.
+            This changed. Reload to continue.
           </Type>
           <div>
             <Button

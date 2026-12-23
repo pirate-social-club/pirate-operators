@@ -268,7 +268,7 @@ test("one enrollment sponsors repeated terminal publications and history export"
           return "pending";
         if (
           state === "confirming" &&
-          words === "Publication is awaiting confirmation." &&
+          words === "Still working." &&
           check
         )
           return "confirming";
@@ -491,7 +491,7 @@ test("persistent missing feedback stops after one automatic recovery and can ret
     .toBe(2);
   await page.waitForTimeout(500);
   await page.clock.fastForward(11000);
-  await expect(page.getByRole("alert")).toHaveText("Scoring stopped", {
+  await expect(page.getByRole("alert")).toHaveText("Scoring stopped. Start again.", {
     timeout: 35000,
   });
   await expect(
@@ -720,7 +720,7 @@ test("a rejected ready cursor leaves a visible retry instead of a permanent star
   await openPublishedKaraoke(page);
   await page.getByRole("button", { name: "Start", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await expect(page.getByRole("alert")).toHaveText("Couldn't connect scoring", {
+  await expect(page.getByRole("alert")).toHaveText("That didn’t work. Try again.", {
     timeout: 20000,
   });
   await expect(

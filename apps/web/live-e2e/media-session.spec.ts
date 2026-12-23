@@ -78,8 +78,14 @@ async function retained(page: Page, accountId: string) {
 }
 
 for (const width of [1440, 390])
-  for (const status of [401, 403]) {
-    test(`actual App global Retry masks a ${status} session before its body at ${width}px`, async ({
+  for (const status of [401, 403, "invalid reservation", "save refused"] as const) {
+    if (width === 1440 && typeof status === "string") continue;
+    const title = status === "save refused"
+      ? "a failed browser save stops a release before a reservation"
+      : status === "invalid reservation"
+        ? "an unreadable song reservation keeps the saved release without reporting internal errors"
+        : `actual App global Retry masks a ${status} session before its body at ${width}px`;
+    test(title, async ({
       page,
     }) => {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
@@ -157,6 +163,8 @@ for (const width of [1440, 390])
             study: false,
             policyVersion: OWNER_RELEASE_POLICY,
           });
+        if (path === "/api/live/posts")
+          return json({ schema: "pirate.community-live-posts/1", communityId, livePosts: [] });
         if (path === "/api/feed") {
           if (signed && !failedPublicRead) {
             failedPublicRead = true;
@@ -210,6 +218,7 @@ for (const width of [1440, 390])
               key: request.headers()["idempotency-key"],
               body: request.postDataJSON(),
             });
+            if (status === "invalid reservation") return json({submissionId: "invalid"});
             return json({ error: "release_processing_unavailable" }, 503);
           }
           return json({ uploads: [] });
@@ -218,26 +227,12 @@ for (const width of [1440, 390])
       });
       try {
         await page.goto(origin + "/#/publish");
-        if (width === 390) {
-          // The 2026-11-21 owner ruling keeps the mobile banner to one
-          // trailing control; the mobile sign-in path runs through the
-          // footer profile tab to the account page, then back to publish.
-          await page
-            .getByRole("navigation", { name: "Primary navigation" })
-            .getByRole("button", { name: "Profile", exact: true })
-            .click();
-          await page
-            .getByRole("button", { name: "Sign in", exact: true })
-            .first()
-            .click();
-          await page.goto(origin + "/#/publish");
-        } else {
-          await page
-            .getByRole("button", { name: "Sign in", exact: true })
-            .first()
-            .click();
-        }
-        const retry = page.locator(".live-status.live-error + button");
+        // A signed-out publish page asks for sign-in itself, at every width.
+        await page
+          .getByRole("button", { name: "Sign in", exact: true })
+          .first()
+          .click();
+        const retry = page.locator("[data-refresh-notice] button");
         await expect(retry).toHaveText("Try again");
         await expect(retry).toBeEnabled();
         await expect(
@@ -261,8 +256,31 @@ for (const width of [1440, 390])
         // Song goes straight to Review: this one Next starts the upload.
         await expect(page.getByRole("checkbox")).toHaveCount(0);
         await expect(page.getByRole("radio", { name: /^(General|18\+)$/ })).toHaveCount(0);
-        await page.getByRole("button", { name: "Next", exact: true }).click();
+        if (status === "save refused") {
+          await page.evaluate(() => {
+            const put = IDBObjectStore.prototype.put;
+            IDBObjectStore.prototype.put = function (value, key) {
+              if (this.name === "records" && this.transaction.db.name === "pirate-community-composer-v1")
+                throw new DOMException("Storage full", "QuotaExceededError");
+              return put.call(this, value, key);
+            };
+          });
+        }
+        await page.getByRole("button", { name: "Post", exact: true }).click();
+        if (status === "save refused") {
+          await expect(page.getByText(/Couldn’t save this song in your browser/)).toBeVisible();
+          expect(reservations).toHaveLength(0);
+          expect(errors).toEqual([]);
+          return;
+        }
         await expect.poll(() => reservations.length).toBe(1);
+        if (status === "invalid reservation") {
+          await expect(page.getByText("Couldn’t upload. Your files are saved.")).toBeVisible();
+          await expect(page.locator("body")).not.toContainText("Reservation reply identity");
+          expect((await retained(page, accountId)).accountId).toBe(accountId);
+          expect(errors).toEqual([]);
+          return;
+        }
         await expect(
           page.getByText(
             "Posting is unavailable right now. Your song is saved. Try again.",
@@ -291,17 +309,10 @@ for (const width of [1440, 390])
           .poll(() => page.evaluate(() => window.__ownerSessionCase.headers))
           .toBe(1);
         await expect(page.locator('input[type="checkbox"]')).toHaveCount(0);
-        if (width === 390) {
-          // The masked denial restores the anonymous chrome; on mobile the
-          // sign-in path is the footer profile tab.
-          await expect(
-            page.getByRole("button", { name: "Profile", exact: true }).first(),
-          ).toBeVisible();
-        } else {
-          await expect(
-            page.getByRole("button", { name: "Sign in", exact: true }).first(),
-          ).toBeVisible();
-        }
+        // The masked denial reads as signed out, and the page offers the way back.
+        await expect(
+          page.getByRole("button", { name: "Sign in", exact: true }).first(),
+        ).toBeVisible();
         expect(
           await page.evaluate(() => window.__ownerSessionCase.bodyReads),
         ).toBe(0);

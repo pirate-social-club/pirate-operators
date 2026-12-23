@@ -37,7 +37,7 @@ export const Pending: Story = {
 };
 export const AwaitingConfirmation: Story = {
   args: { publication: { state: "published", confirmed: false } },
-  play: offersCheck("Publication is awaiting confirmation.", true),
+  play: offersCheck("Still working.", true),
 };
 export const Published: Story = {
   args: { publication: { state: "published", confirmed: true } },
@@ -53,12 +53,12 @@ export const PrivateBeingChecked: Story = {
 };
 export const CouldNotPublish: Story = {
   args: { publication: { state: "failed" } },
-  play: offersCheck("Your result is saved but could not be published.", false),
+  play: offersCheck("Saved, but not published.", false),
 };
 export const CheckFailed: Story = {
   args: {
     publication: { state: "pending" },
-    error: "Couldn't check right now.",
+    error: "Couldn’t load your result.",
   },
   play: async (context) => {
     await offersCheck("Your result is saved but not published yet.", true)(
@@ -66,6 +66,6 @@ export const CheckFailed: Story = {
     );
     await expect(
       within(context.canvasElement).getByRole("alert"),
-    ).toHaveTextContent("Couldn't check right now.");
+    ).toHaveTextContent("Couldn’t load your result.");
   },
 };

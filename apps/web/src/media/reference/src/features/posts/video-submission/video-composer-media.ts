@@ -1,3 +1,4 @@
+import { ShownError } from "../../../../../../ui/readable-error.ts";
 import {
   VIDEO_DURATION_TIMEOUT_MS,
   withVideoPreparationDeadline,
@@ -83,7 +84,10 @@ export interface ComposerMediaOptions {
   ) => Promise<GuidedTakeAlignment>;
   readonly inspectFile?: (
     file: File,
-    options?: { readonly maxDurationSeconds?: number },
+    options?: {
+      readonly maxDurationSeconds?: number;
+      readonly canRecord?: boolean;
+    },
   ) => Promise<File>;
   readonly measureDuration?: (file: File) => Promise<number | null>;
   readonly onGuideTiming?: (timing: { readonly startDelayMs: number }) => void;
@@ -282,7 +286,7 @@ export class VideoComposerMedia {
         }
       }
     } catch {
-      throw new Error(
+      throw new ShownError(
         "This song won’t play. Try again or choose another song.",
       );
     }
@@ -296,7 +300,7 @@ export class VideoComposerMedia {
     try {
       source = await this.options.prepareGuideSource(guide.songPostId, signal);
     } catch {
-      throw new Error(
+      throw new ShownError(
         "The song didn't finish loading, so recording didn't start. Check your connection and try again.",
       );
     }
@@ -309,7 +313,7 @@ export class VideoComposerMedia {
       audio = this.createGuide(source.url);
     } catch {
       source.release();
-      throw new Error(
+      throw new ShownError(
         "The song didn't finish loading, so recording didn't start. Check your connection and try again.",
       );
     }
@@ -335,7 +339,7 @@ export class VideoComposerMedia {
           reject(
             signal.aborted
               ? aborted()
-              : new Error(
+              : new ShownError(
                   "The song didn't finish loading, so recording didn't start. Check your connection and try again.",
                 ),
           );
@@ -525,7 +529,7 @@ export class VideoComposerMedia {
     this.session = null;
     this.stopGuide();
     if (!current)
-      throw new Error("The recording couldn’t finish. Record again.");
+      throw new ShownError("The recording couldn’t finish. Record again.");
     let cancelled = false;
     const cancel = () => {
       if (cancelled) return;
@@ -608,13 +612,16 @@ export class VideoComposerMedia {
     );
   }
 
-  async inspectFile(file: File, signal: AbortSignal) {
+  async inspectFile(file: File, signal: AbortSignal, canRecord?: boolean) {
     await this.cancelCapture();
     this.closePreview();
     const inspect =
       this.options.inspectFile ??
       (await import("./capture.ts")).inspectVideoFile;
-    const accepted = await inspect(file, { maxDurationSeconds: 15 });
+    const accepted = await inspect(file, {
+      maxDurationSeconds: 15,
+      canRecord,
+    });
     if (signal.aborted || this.disposed) throw aborted();
     const durationMs = await this.measureDuration(accepted, signal);
     if (signal.aborted || this.disposed) throw aborted();

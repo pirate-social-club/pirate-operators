@@ -197,12 +197,12 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     if (props.centeredStatus) return props.centeredStatus;
     if (audioPaused())
       return {
-        title: "Audio paused",
+        title: "Playback stopped",
         tone: "resumable",
         error: false,
       };
     if (playbackIssue() && !props.playbackInterrupted && props.singingStatus === "active")
-      return { title: "Couldn't play audio", tone: "retryable", error: true };
+      return { title: "Couldn’t play audio", tone: "retryable", error: true };
     if (
       props.startError &&
       (props.singingStatus === undefined || props.singingStatus === "idle" || props.singingStatus === "error")

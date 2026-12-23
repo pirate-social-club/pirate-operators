@@ -110,7 +110,7 @@ test("a wrong account names the From account and keeps the undispatched review o
   const view = await operator({ address: other, network: "testnet" });
   view.button("Approve in wallet")!.click();
   await vi.waitFor(() =>
-    expect(view.status()).toContain(`From account ${sender}`),
+    expect(view.status()).toContain(`Open account ${sender}`),
   );
   expect(view.status()).not.toContain(other);
   await vi.waitFor(() =>
@@ -131,7 +131,7 @@ test("a wrong account names the From account and keeps the undispatched review o
     expect(view.button("Approve in wallet")).toBeUndefined(),
   );
   expect(view.callContract).toHaveBeenCalledTimes(1);
-  expect(view.status()).not.toContain("From account");
+  expect(view.status()).not.toContain("Open account ");
 });
 
 test("a wrong network is not reported as a wrong account and still closes the review", async () => {

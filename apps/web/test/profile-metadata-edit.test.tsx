@@ -295,7 +295,7 @@ describe("Profile metadata editing and publicMedia=false boundary", () => {
     expect(editor.querySelectorAll('input[type="file"]')).toHaveLength(0);
     expect(editor.querySelector('input[name="avatarRef"]')).toBeNull();
     expect(editor.querySelector('input[name="coverRef"]')).toBeNull();
-    expect(editor.textContent).toMatch(/avatar and cover.*unavailable/i);
+    expect(editor.textContent).toMatch(/avatar and cover\s*not available here\./i);
 
     const nameInput = editor.querySelector<HTMLInputElement>("#profile-display-name")!;
     const bioInput = editor.querySelector<HTMLTextAreaElement>("#profile-bio")!;

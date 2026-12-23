@@ -10,10 +10,8 @@ import {
   createCommunityComposerScope,
   type CommunityComposerScope,
 } from "../src/media/community-composer-scope.ts";
-import {
-  CommunityComposerHost,
-  CommunityPendingSongs,
-} from "../src/media/community-host.tsx";
+import { CommunityComposerHost } from "../src/media/community-host.tsx";
+import { CommunityPendingSongs } from "../src/media/community-pending-songs.tsx";
 import { captureCommunityOwner } from "../src/media/community-contracts.ts";
 import {
   CommunitySongController,

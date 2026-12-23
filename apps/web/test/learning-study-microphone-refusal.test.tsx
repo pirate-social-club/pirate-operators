@@ -2,8 +2,8 @@
 // browser's getUserMedia and MediaRecorder are stand-ins. No device is used.
 //
 // When the browser refuses the microphone, or has none, the card must print
-// the app's own wording ("Microphone access is blocked", "No microphone
-// found", "Couldn't start audio capture") instead of raw browser exception
+// the app's own wording ("Microphone is off. Allow it, then try again.", "No microphone
+// found", "Couldn’t use the microphone. Try again.") instead of raw browser exception
 // text.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -81,11 +81,11 @@ async function recordWith(error: DOMException) {
 }
 
 test.each([
-  ["NotAllowedError", "Permission denied", "Microphone access is blocked"],
-  ["SecurityError", "The operation is insecure.", "Microphone access is blocked"],
+  ["NotAllowedError", "Permission denied", "Microphone is off. Allow it, then try again."],
+  ["SecurityError", "The operation is insecure.", "Microphone is off. Allow it, then try again."],
   ["NotFoundError", "Requested device not found", "No microphone found"],
   ["OverconstrainedError", "Constraints cannot be satisfied", "No microphone found"],
-  ["NotReadableError", "Could not start audio source", "Couldn't start audio capture"],
+  ["NotReadableError", "Could not start audio source", "Couldn’t use the microphone. Try again."],
 ])(
   "a %s from the browser is shown in the app's own words",
   async (name, browserText, shown) => {

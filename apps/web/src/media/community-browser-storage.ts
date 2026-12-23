@@ -25,7 +25,58 @@ export function browserStoragePlatform(): BrowserStoragePlatform {
     );
   return { indexedDB: globalThis.indexedDB, locks: globalThis.navigator.locks };
 }
-class UnsupportedFileWrite extends Error {}
+export class ReleaseChanged extends Error {}
+export class UnsupportedFileWrite extends Error {}
+export type StoredFileBytes = {
+  encoding: "bytes/1";
+  bytes: ArrayBuffer;
+  name: string;
+  type: string;
+  lastModified: number;
+};
+
+export function isStoredFileBytes(
+  value: unknown,
+  maxBytes: number,
+): value is StoredFileBytes {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as StoredFileBytes).encoding === "bytes/1" &&
+    (value as StoredFileBytes).bytes instanceof ArrayBuffer &&
+    Number.isSafeInteger((value as StoredFileBytes).bytes.byteLength) &&
+    (value as StoredFileBytes).bytes.byteLength > 0 &&
+    (value as StoredFileBytes).bytes.byteLength <= maxBytes &&
+    typeof (value as StoredFileBytes).name === "string" &&
+    typeof (value as StoredFileBytes).type === "string" &&
+    Number.isSafeInteger((value as StoredFileBytes).lastModified)
+  );
+}
+
+export async function encodeStoredFile(file: File): Promise<StoredFileBytes> {
+  return {
+    encoding: "bytes/1",
+    bytes: await file.arrayBuffer(),
+    name: file.name,
+    type: file.type,
+    lastModified: file.lastModified,
+  };
+}
+
+export function decodeStoredFile(value: File | StoredFileBytes): File {
+  if (value instanceof File) return value;
+  return new File([value.bytes], value.name, {
+    type: value.type,
+    lastModified: value.lastModified,
+  });
+}
+
+function containsFile(value: unknown, depth = 0): boolean {
+  if (value instanceof File) return true;
+  if (depth >= 3 || typeof value !== "object" || value === null) return false;
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return false;
+  return Object.values(value).some((entry) => containsFile(entry, depth + 1));
+}
 const DATABASE = "pirate-community-composer-v1";
 interface Cell<T> {
   revision: number;
@@ -145,10 +196,8 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
             );
             put.onerror = () => {
               fileWriteFailed =
-                options.kind === "media" &&
-                value !== null &&
-                "file" in value &&
-                value.file instanceof File &&
+                (options.kind === "media" || options.kind === "song") &&
+                containsFile(value) &&
                 put.error?.name === "UnknownError";
               // Let IndexedDB abort the transaction before trying bytes.
             };
@@ -164,7 +213,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           const message = "Release could not be saved.";
           reject(
             conflict
-              ? new Error("Saved release changed in another context.")
+              ? new ReleaseChanged("Saved release changed in another context.")
               : fileWriteFailed
                 ? new UnsupportedFileWrite(message)
                 : new Error(message),
@@ -206,14 +255,9 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
 const boundedVideoSize = (bytes: number) =>
   Number.isSafeInteger(bytes) && bytes > 0 && bytes <= 32 * 1024 * 1024;
 
-type StoredVideo = {
-  encoding: "bytes/1";
-  bytes: ArrayBuffer;
-  name: string;
-  type: string;
-  lastModified: number;
+type StoredAttempt = Omit<MediaAttempt, "file"> & {
+  file: File | StoredFileBytes;
 };
-type StoredAttempt = Omit<MediaAttempt, "file"> & { file: File | StoredVideo };
 
 export function createBrowserMediaStorage(
   options: Omit<
@@ -255,10 +299,7 @@ export function createBrowserMediaStorage(
       useBytes = true;
       return {
         ...value,
-        file: new File([file.bytes], file.name, {
-          type: file.type,
-          lastModified: file.lastModified,
-        }),
+        file: decodeStoredFile(file),
       };
     },
     async save(value) {
@@ -279,13 +320,7 @@ export function createBrowserMediaStorage(
       const { file } = value;
       await store.save({
         ...value,
-        file: {
-          encoding: "bytes/1",
-          bytes: await file.arrayBuffer(),
-          name: file.name,
-          type: file.type,
-          lastModified: file.lastModified,
-        },
+        file: await encodeStoredFile(file),
       });
       useBytes = true;
     },

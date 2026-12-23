@@ -28,7 +28,7 @@ const heading = studyHeading;
 const lessonParam = (page: Page) =>
   new URL(page.url()).searchParams.get("lesson");
 const changed =
-  "You are signed in with a different account. Reload to continue.";
+  "This changed. Reload to continue.";
 
 test("another tab signing in as another account clears the open lesson; reload shows only that account's own lesson", async ({
   page,
@@ -149,10 +149,7 @@ test("a temporary sign-out response keeps the current lesson and its link", asyn
   state.signedInAs(null);
   await page.reload();
   await expect(
-    page.getByRole("button", { name: "Sign in", exact: true }).first(),
-  ).toBeVisible();
-  await expect(
-    studyOverlay(page).getByRole("heading", {
+    studyOverlay(page).getByRole("button", {
       name: "Sign in to study",
       exact: true,
     }),
@@ -172,7 +169,7 @@ test("a temporary sign-out response keeps the current lesson and its link", asyn
   state.signedInAs(null);
   await page.reload();
   await expect(
-    studyOverlay(page).getByRole("heading", {
+    studyOverlay(page).getByRole("button", {
       name: "Sign in to study",
       exact: true,
     }),
@@ -211,9 +208,9 @@ test("an unavailable session holds a linked lesson until Retry or reload confirm
     await page.reload();
     const retry = page.getByRole("button", { name: /^try again$/i });
     await expect(retry).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Couldn’t open Study" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Couldn’t load this song" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Sign in to study" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Sign in to study" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Record", exact: true })).toHaveCount(0);
     await expect(page).toHaveURL(link);
     expect(privateReads).toBe(previousReads);
@@ -275,7 +272,7 @@ test("saved history after exit refuses a late response from the prior private ac
   state.releaseHistory();
   await (await response).finished();
   await expect(page.getByRole("alert")).toHaveText(
-    "Private history could not be downloaded. Try again.",
+    "That didn’t work. Try again.",
   );
   expect(downloads).toBe(0);
   await expect(

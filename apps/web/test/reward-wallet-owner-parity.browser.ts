@@ -80,7 +80,7 @@ test("source lost reservation response signs nothing, retains the original recor
   await dialog
     .getByRole("button", { name: "Authorize send", exact: true })
     .click();
-  await expect(dialog.getByText(/Nothing was signed/)).toBeVisible();
+  await expect(dialog.getByText(/Nothing new was signed/)).toBeVisible();
   await expect(
     dialog.getByText("Recorded amount: 0.001 test USDm"),
   ).toBeVisible();
@@ -124,7 +124,7 @@ for (const scenario of ["changed", "wrong-chain"]) {
     await dialog
       .getByRole("button", { name: "Authorize send", exact: true })
       .click();
-    await expect(dialog.getByText(/Nothing was signed/)).toBeVisible();
+    await expect(dialog.getByText(/Nothing new was signed/)).toBeVisible();
     const calls = await snapshot(page);
     expect(calls.reserve).toBe(1);
     expect(calls.approve).toBe(0);

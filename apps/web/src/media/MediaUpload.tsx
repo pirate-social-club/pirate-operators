@@ -21,6 +21,7 @@ import {
   MobilePageHeader,
   Spinner,
 } from "../design-system.ts";
+import { readableError, ShownError } from "../ui/readable-error.ts";
 
 export interface MediaUploadProps {
   client: MediaClient;
@@ -109,11 +110,7 @@ export function MediaUpload(props: MediaUploadProps) {
       await action();
     } catch (value) {
       if (!disposed)
-        setError(
-          value instanceof Error
-            ? value.message
-            : "Your request could not be confirmed. Resume it without making a new submission.",
-        );
+        setError(readableError(value, "Your request could not be confirmed. Resume it without making a new submission."));
     } finally {
       if (!disposed) setBusy(false);
     }
@@ -121,13 +118,13 @@ export function MediaUpload(props: MediaUploadProps) {
   async function upload(chosen: File | null = file()) {
     if (!chosen) return;
     if (!props.capability.allowed)
-      throw Error(
+      throw new ShownError(
         privateTake()
           ? "Recording isn’t available for this dance right now."
           : "Public posting is unavailable in this community.",
       );
     if (chosen.size > 32 * 1024 * 1024)
-      throw Error(mediaErrorText("media_too_large"));
+      throw new ShownError(mediaErrorText("media_too_large"));
     const recordingSha256 = Array.from(
       new Uint8Array(
         await crypto.subtle.digest("SHA-256", await chosen.arrayBuffer()),

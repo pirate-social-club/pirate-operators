@@ -190,7 +190,7 @@ export async function runDanceProductionNormalEntryBrowserCase(host: HTMLElement
     // This invokes the existing render(() => <App/>) with NO integrations prop.
     app = await import("../src/live/entry.tsx");
     if (options.invalid) {
-      await settle(() => host.textContent?.includes("This dance link is invalid.") === true,
+      await settle(() => host.textContent?.includes("This isn’t here.") === true,
         "Malformed route did not render a refusal");
       ensure(!requests.some(r => r.path.startsWith("/api/dance/") || r.path.startsWith("/api/media/")),
         "Malformed route constructed private Dance services");

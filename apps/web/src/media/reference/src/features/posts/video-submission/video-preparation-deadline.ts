@@ -1,3 +1,4 @@
+import { ShownError } from "../../../../../../ui/readable-error.ts";
 /** Local media preparation only; upload/provider commands have their own lifecycle. */
 export const VIDEO_CAPTURE_START_TIMEOUT_MS = 5_000;
 export const VIDEO_CAPTURE_START_TIMEOUT_NOTICE =
@@ -8,7 +9,7 @@ export const VIDEO_FINALIZATION_TIMEOUT_MS = 30_000;
 export const VIDEO_PREPARATION_TIMEOUT_NOTICE =
   "The recording couldn’t finish. Record again.";
 
-export class VideoPreparationDeadlineError extends Error {
+export class VideoPreparationDeadlineError extends ShownError {
   constructor() {
     super(VIDEO_PREPARATION_TIMEOUT_NOTICE);
     this.name = "VideoPreparationDeadlineError";

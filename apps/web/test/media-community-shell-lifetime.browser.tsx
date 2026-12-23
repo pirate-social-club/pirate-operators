@@ -3,10 +3,8 @@
 // explicit protocol simulation. No remote provider, wallet or public chain.
 import { render } from "@solidjs/web";
 import { createSignal, Show } from "solid-js";
-import {
-  CommunityComposerHost,
-  CommunityPendingSongs,
-} from "../src/media/community-host.tsx";
+import { CommunityComposerHost } from "../src/media/community-host.tsx";
+import { CommunityPendingSongs } from "../src/media/community-pending-songs.tsx";
 import {
   createCommunityComposerScope,
   type CommunityComposerScope,
@@ -424,19 +422,19 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
       });
       runtime.setLyrics(f.input.lyrics);
       await settle();
-      const next = () =>
+      const post = () =>
         Array.from(root.querySelectorAll("button")).find(
-          (button) => button.textContent?.trim() === "Next",
+          (button) => button.textContent?.trim() === "Post",
         );
-      check(next(), "source Song Next missing");
-      next()!.click();
+      check(post(), "source Song Post missing");
+      post()!.click();
       await settle();
       check(
         !root.querySelector('[aria-label="Declared release rating"]') &&
           !root.querySelector('input[type="radio"][value="general"]'),
         "unexpected release rating selector",
       );
-      // Song's Next starts the upload; there is no release-settings step.
+      // Post starts the upload; there is no release-settings step.
       await until(() => gate.entered.done);
       await until(() => runtime.record()?.pending === "audio");
       const original = runtime.record()!;
@@ -477,7 +475,7 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
         "explicit continuation changed UUID/body or retransmitted committed master",
       );
       results.push(
-        "actual source Song Next preparation/history disposal pauses ignored PUT, retains intent/Files, reconciles reads only; explicit continuation uses same UUID/body and remaining stems",
+        "actual source Song Post/history disposal pauses ignored PUT, retains intent/Files, reconciles reads only; explicit continuation uses same UUID/body and remaining stems",
       );
     } finally {
       gate.release.resolve();
@@ -507,7 +505,7 @@ export async function runCommunityShellLifetimeBrowserCases(root: HTMLElement) {
       await until(() => entered.done);
       await settle();
       check(
-        root.textContent?.includes("cannot safely save your release"),
+        root.textContent?.includes("can’t save your song"),
         "native unsupported state missing",
       );
       check(

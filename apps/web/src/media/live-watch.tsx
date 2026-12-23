@@ -2,6 +2,15 @@ import { publicReport } from "../../../../packages/community/public-report.ts";
 import Hls from "hls.js";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { Button, IconArrowLeft, Type } from "../design-system.ts";
+import {
+  liveStatusLocale,
+  liveStatusLocaleAttrs,
+} from "../live-status-locale.ts";
+import {
+  liveWatchStatusMessage,
+  type LiveWatchStatusKey,
+} from "./live-watch-locale.ts";
+import type { LocaleCode } from "../locale.ts";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
 
@@ -17,40 +26,102 @@ export function LiveWatchPage(props: {
   readonly postId?: string;
   readonly slug?: string;
   readonly onBack?: () => void;
+  readonly locale?: LocaleCode;
 }) {
+  const locale = props.locale ?? liveStatusLocale();
+  const statusAttrs = liveStatusLocaleAttrs(locale);
+  const t = (key: LiveWatchStatusKey) => liveWatchStatusMessage(locale, key);
   const openedAtMs = Date.now();
   const [broadcast, setBroadcast] = createSignal<PublicLiveBroadcastView | null>(null);
   const [state, setState] = createSignal<"loading" | "ready" | "unavailable" | "expired" | "preparing">("loading");
   const [measurements, setMeasurements] = createSignal<WatchMeasurements>({ stalls: 0 });
   const [muted, setMuted] = createSignal(true);
   let video: HTMLVideoElement | undefined;
+  let retryButton: HTMLElement | undefined;
   let hls: Hls | undefined;
+  let clearNative: (() => void) | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let frameCallback = 0;
   let attachAttempt = 0;
+  let playbackFailures = 0;
+  let nextAutoReattachAtMs = 0;
+  let focusRetryOnUnavailable = false;
+  let viewerPaused = false;
+  let pausedAtMs = Number.NEGATIVE_INFINITY;
   let attachedPostId = "";
   let disposed = false;
   let reading = false;
+  let retryRequested = false;
 
-  const readBroadcast = async (initial = false) => {
-    if (reading) return;
+  const notePlaybackFailure = () => {
+    if (disposed) return;
+    playbackFailures += 1;
+    // Keep the first automatic reattach on the next 2 s metadata poll, then
+    // back off to 10 s and 30 s until a picture arrives or Try again runs.
+    const delayMs =
+      playbackFailures === 1 ? 0 : playbackFailures === 2 ? 10_000 : 30_000;
+    nextAutoReattachAtMs = delayMs > 0 ? Date.now() + delayMs : 0;
+    setState("unavailable");
+  };
+
+  const readCurrent = () => props.slug
+    ? readPublicLivePostBySlug(props.slug)
+    : readPublicLiveBroadcast(props.postId!);
+
+  const readBroadcast = async (explicit = false) => {
+    if (reading) {
+      if (explicit) retryRequested = true;
+      return;
+    }
     reading = true;
     try {
-      const current = props.slug
-        ? await readPublicLivePostBySlug(props.slug)
-        : await readPublicLiveBroadcast(props.postId!);
+      const current = await readCurrent();
       if (disposed) return;
+      retryRequested = false;
+      const previousPostId = broadcast()?.postId;
+      if (previousPostId && previousPostId !== current.postId) {
+        playbackFailures = 0;
+        nextAutoReattachAtMs = 0;
+        attachAttempt = 0;
+        focusRetryOnUnavailable = false;
+        viewerPaused = false;
+      }
       setBroadcast(current);
-      setState(
+      const nextState =
         current.state === "ended" && Date.now() >= current.replayUntilMs
           ? "expired"
-          : current.replayPending ? "preparing" : "ready",
-      );
+          : current.replayPending ? "preparing" : "ready";
+      if (
+        nextState === "ready" &&
+        !explicit &&
+        state() === "unavailable" &&
+        Date.now() < nextAutoReattachAtMs
+      ) {
+        return;
+      }
+      if (nextState === "expired" || nextState === "preparing") {
+        focusRetryOnUnavailable = false;
+      }
+      setState(nextState);
     } catch {
-      if (initial && !disposed) setState("unavailable");
+      if (explicit && !disposed) setState("unavailable");
     } finally {
       reading = false;
+      if (retryRequested && !disposed) {
+        retryRequested = false;
+        void readBroadcast(true);
+      }
     }
+  };
+  const retry = () => {
+    if (disposed) return;
+    attachAttempt = 0;
+    playbackFailures = 0;
+    nextAutoReattachAtMs = 0;
+    focusRetryOnUnavailable = true;
+    viewerPaused = false;
+    setState("loading");
+    void readBroadcast(true);
   };
   void readBroadcast(true);
   const metadataTimer = setInterval(() => void readBroadcast(), 2_000);
@@ -84,8 +155,13 @@ export function LiveWatchPage(props: {
     const nowMs = Date.now();
     const current = measurements();
     const next: { firstPictureMs?: number; cameraDelayMs?: number } = {};
-    if (current.firstPictureMs === undefined && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)
-      next.firstPictureMs = nowMs - openedAtMs;
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      playbackFailures = 0;
+      nextAutoReattachAtMs = 0;
+      focusRetryOnUnavailable = false;
+      if (current.firstPictureMs === undefined)
+        next.firstPictureMs = nowMs - openedAtMs;
+    }
     const playingDate = hls?.playingDate;
     if (playingDate) next.cameraDelayMs = Math.max(0, nowMs - playingDate.getTime());
     if (Object.keys(next).length) publishMeasurements(next);
@@ -96,10 +172,65 @@ export function LiveWatchPage(props: {
       });
     }
   };
+  const farBehind = (media: HTMLVideoElement) => {
+    if (hls) {
+      const details = hls.latestLevelDetails;
+      return !!details && details.edge - media.currentTime > hls.maxLatency;
+    }
+    const seekable = media.seekable;
+    return !seekable || seekable.length === 0 ||
+      seekable.end(seekable.length - 1) - media.currentTime >= 20;
+  };
+  // Never backwards: a viewer already past the rejoin point stays where they are.
+  const moveTowardLive = (media: HTMLVideoElement) => {
+    if (hls) {
+      const sync = hls.liveSyncPosition;
+      if (sync != null && Number.isFinite(sync) && sync > media.currentTime) media.currentTime = sync;
+      return;
+    }
+    const seekable = media.seekable;
+    if (!seekable || seekable.length === 0) {
+      media.load();
+      void media.play().catch(() => undefined);
+      return;
+    }
+    const last = seekable.length - 1;
+    // Stop short of the end: playback at the very edge runs dry.
+    const target = Math.max(seekable.start(last), seekable.end(last) - 12);
+    if (Number.isFinite(target) && target > media.currentTime) media.currentTime = target;
+  };
+  // Timers are throttled or frozen while a page is hidden, so the broadcast may
+  // have ended since the last read. Ask again before moving: a finished
+  // recording must not be skipped to its last seconds.
+  const rejoinLive = async (media: HTMLVideoElement, player: Hls | undefined) => {
+    const current = await readCurrent().catch(() => broadcast());
+    if (current?.state !== "live" || current.postId !== attachedPostId) return;
+    if (disposed || video !== media || hls !== player || viewerPaused || media.ended ||
+        document.visibilityState !== "visible") return;
+    moveTowardLive(media);
+  };
+  // A phone stops or stalls a live picture while the page is hidden. Rejoin on
+  // return, unless the viewer paused it.
+  const onVisibilityChange = () => {
+    if (disposed || !video) return;
+    if (document.visibilityState === "hidden") {
+      // A phone can send "pause" just before it hides the page.
+      if (performance.now() - pausedAtMs <= 1_000) viewerPaused = false;
+      return;
+    }
+    if (state() !== "ready" || broadcast()?.state !== "live" || viewerPaused || video.ended) return;
+    if (!video.paused && !farBehind(video)) return;
+    // Resume where the viewer is at once, and move only after a fresh read.
+    void video.play().catch(() => undefined);
+    void rejoinLive(video, hls);
+  };
   const clearPlayer = () => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     if (video && "cancelVideoFrameCallback" in video && frameCallback)
       video.cancelVideoFrameCallback(frameCallback);
     frameCallback = 0;
+    clearNative?.();
+    clearNative = undefined;
     hls?.destroy();
     hls = undefined;
   };
@@ -109,6 +240,7 @@ export function LiveWatchPage(props: {
     clearTimeout(retryTimer);
     clearPlayer();
     attachAttempt += 1;
+    document.addEventListener("visibilitychange", onVisibilityChange);
     const source = `/api/public/live/${current.postId}/${current.playlistPath}`;
     if (Hls.isSupported()) {
       const player = new Hls({
@@ -146,7 +278,7 @@ export function LiveWatchPage(props: {
           return;
         }
         publishMeasurements({ playbackError: [data.type, data.details, data.error?.message].filter(Boolean).join(":") });
-        if (data.fatal && !disposed) setState("unavailable");
+        if (data.fatal && !disposed) notePlaybackFailure();
       });
       // hls.js 1.7.4 can merge a small gap behind the playhead and then
       // wait forever for that range before issuing EOS. Preserve normal gap
@@ -233,12 +365,24 @@ export function LiveWatchPage(props: {
       return;
     }
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.src = source;
-      void video.play().catch(() => undefined);
-      video.addEventListener("loadeddata", () => measureFrame(), { once: true });
+      const media = video;
+      const onLoadedData = () => measureFrame();
+      const onNativeError = () => {
+        if (disposed || video !== media) return;
+        publishMeasurements({ playbackError: "nativeHlsError" });
+        notePlaybackFailure();
+      };
+      media.addEventListener("loadeddata", onLoadedData, { once: true });
+      media.addEventListener("error", onNativeError);
+      clearNative = () => {
+        media.removeEventListener("loadeddata", onLoadedData);
+        media.removeEventListener("error", onNativeError);
+      };
+      media.src = source;
+      void media.play().catch(() => undefined);
       return;
     }
-    setState("unavailable");
+    notePlaybackFailure();
   };
   createEffect(
     () => [broadcast(), state()] as const,
@@ -251,6 +395,16 @@ export function LiveWatchPage(props: {
         attachedPostId = current.postId;
         attach(current);
       }
+      if (currentState === "unavailable" && focusRetryOnUnavailable && retryButton) {
+        focusRetryOnUnavailable = false;
+        const button = retryButton;
+        queueMicrotask(() => {
+          const active = document.activeElement;
+          if (!disposed && button.isConnected && (active === null || active === document.body)) {
+            button.focus();
+          }
+        });
+      }
     },
   );
   onCleanup(() => {
@@ -261,8 +415,8 @@ export function LiveWatchPage(props: {
   });
   const waitingCopy = (current: PublicLiveBroadcastView) =>
     current.state === "live"
-      ? "Preparing live video"
-      : "Preparing recording";
+      ? t("preparingVideo")
+      : t("preparingRecording");
   return (
     <main
       class="fixed inset-0 z-50 grid grid-rows-[auto_minmax(0,1fr)] bg-black text-white"
@@ -290,7 +444,14 @@ export function LiveWatchPage(props: {
         </div>
         <Show when={broadcast()?.state === "live"}>
           <div class="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-sm">
-            <Show when={!broadcast()?.interrupted} fallback={<span role="status">Live interrupted</span>}>
+            <Show
+              when={!broadcast()?.interrupted}
+              fallback={
+                <span role="status" lang={statusAttrs.lang} dir={statusAttrs.dir}>
+                  {t("interrupted")}
+                </span>
+              }
+            >
               <span class="size-2 rounded-full bg-red-500" aria-hidden="true" /> Live
             </Show>
           </div>
@@ -309,20 +470,60 @@ export function LiveWatchPage(props: {
           <section class="grid place-items-center p-6 text-center">
             <div class="grid max-w-sm justify-items-center gap-4">
               <Show when={state() === "loading"}>
-                <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
-                <Type as="p" variant="body">Loading live post</Type>
+                <div
+                  role="status"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-4"
+                >
+                  <span class="size-10 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
+                  <Type as="p" class="text-white" variant="body">{t("loadingPost")}</Type>
+                </div>
               </Show>
               <Show when={state() === "preparing"}>
-                <Type as="h2" variant="h2">Live ended</Type>
-                <Type as="p" variant="body">The replay is not ready yet.</Type>
+                <div
+                  role="status"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-4"
+                >
+                  <Type as="h2" class="text-white" variant="h2">{t("ended")}</Type>
+                  <Type as="p" class="text-white" variant="body">{t("replayNotReady")}</Type>
+                </div>
               </Show>
               <Show when={state() === "expired"}>
-                <Type as="h2" variant="h2">Replay unavailable</Type>
-                <Type as="p" variant="caption">This replay is no longer offered. Copies viewers already made are not controlled by the community.</Type>
+                <div
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-2"
+                >
+                  <Type as="h2" class="text-white" variant="h2">{t("replayUnavailable")}</Type>
+                  <Type as="p" class="text-white/80" variant="caption">{t("replayEnded")}</Type>
+                </div>
               </Show>
               <Show when={state() === "unavailable"}>
-                <Type as="h2" variant="h2">Live post unavailable</Type>
-                <Type as="p" variant="caption">This post could not be loaded here.</Type>
+                <div
+                  role="alert"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-2"
+                >
+                  <Type as="h2" class="text-white" variant="h2">{t("postUnavailable")}</Type>
+                  <Type as="p" class="text-white/80" variant="caption">{t("postLoadFailed")}</Type>
+                </div>
+                <Button
+                  class="border-white/30 bg-white/10 text-white hover:bg-white/20"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  onClick={retry}
+                  ref={(element) => {
+                    retryButton = element;
+                  }}
+                  type="button"
+                  variant="outline"
+                >
+                  {t("tryAgain")}
+                </Button>
               </Show>
             </div>
           </section>
@@ -341,8 +542,17 @@ export function LiveWatchPage(props: {
                 element.addEventListener("waiting", () =>
                   publishMeasurements({ stalls: measurements().stalls + 1 })
                 );
-                element.addEventListener("pause", () => { startupPlayback = false; });
-                element.addEventListener("playing", () => { startupPlayback = false; });
+                element.addEventListener("pause", () => {
+                  startupPlayback = false;
+                  if (document.visibilityState === "hidden") return;
+                  viewerPaused = true;
+                  pausedAtMs = performance.now();
+                });
+                element.addEventListener("play", () => { viewerPaused = false; });
+                element.addEventListener("playing", () => {
+                  startupPlayback = false;
+                  viewerPaused = false;
+                });
                 for (const event of ["loadeddata", "canplay", "playing", "timeupdate"])
                   element.addEventListener(event, () => {
                     ensurePlayback();
@@ -352,7 +562,12 @@ export function LiveWatchPage(props: {
             />
             <div class="pointer-events-none absolute inset-x-0 top-0 grid place-items-center p-8">
               <Show when={measurements().firstPictureMs === undefined}>
-                <div class="grid justify-items-center gap-3 rounded-2xl bg-black/55 p-5 text-center backdrop-blur">
+                <div
+                  role="status"
+                  lang={statusAttrs.lang}
+                  dir={statusAttrs.dir}
+                  class="grid justify-items-center gap-3 rounded-2xl bg-black/55 p-5 text-center backdrop-blur"
+                >
                   <span class="size-8 animate-spin rounded-full border-2 border-white/20 border-t-white" aria-hidden="true" />
                   <Type as="p" class="text-white" variant="body">{waitingCopy(current())}</Type>
                 </div>
@@ -362,7 +577,9 @@ export function LiveWatchPage(props: {
               <Button
                 class="rounded-full bg-black/60 text-white hover:bg-black/80"
                 onClick={() => {
-                  setMuted(!muted());
+                  const nextMuted = !muted();
+                  if (video) video.muted = nextMuted;
+                  setMuted(nextMuted);
                   void video?.play().catch(() => undefined);
                 }}
                 type="button"

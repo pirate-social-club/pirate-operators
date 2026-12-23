@@ -107,7 +107,7 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
   expect(await count(page, "fixture_intents")).toBe(1);
   await page.evaluate(() => localStorage.setItem("fixture_verified", "true"));
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -115,7 +115,7 @@ test("palm return resumes the same intent and source WalletWinnings claims the c
   expect(await count(page, "fixture_intents")).toBe(1);
   await page.reload();
   await expect(
-    page.getByText("Awaiting payment. Payments are processed daily.", {
+    page.getByText("Waiting to be paid. Payments go out daily.", {
       exact: true,
     }),
   ).toBeVisible();
@@ -162,7 +162,7 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
     .getByRole("button", { name: "Continue in wallet", exact: true })
     .click();
   await expect(
-    dialog.getByText(/Check your wallet history for any Send/),
+    dialog.getByText(/Check your wallet for sends you approved/),
   ).toBeVisible();
   // The status surface is conservative while the SDK chunk is still loading.
   // Observe this explicit dispatch before testing reload/replay behavior.
@@ -318,7 +318,7 @@ test("lost prepare response recovers the server intent before any fresh details 
   await dialog
     .getByRole("button", { name: "Authorize send", exact: true })
     .click();
-  await expect(dialog.getByText(/Nothing was signed/)).toBeVisible();
+  await expect(dialog.getByText(/Nothing new was signed/)).toBeVisible();
   expect(await count(page, "fixture_prepares")).toBe(1);
   await expect(
     dialog.getByRole("button", { name: "Max", exact: true }),
