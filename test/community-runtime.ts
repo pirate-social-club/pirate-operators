@@ -120,6 +120,8 @@ export async function applyCatalogObligations(db: D1Database) {
 /** The installed tables that hold the application's original and its sign-ins,
  * without the checks that native-business.sql makes before it creates them. */
 export async function applyNativeBusiness(db: D1Database) {
+  // A sign-in's record may refer to uploaded media.
+  await apply(db, "0015_community_media.sql");
   const sql = await readFile(new URL("../packages/community/native-business.sql", import.meta.url), "utf8");
   await runRetainedBatch(
     db,
