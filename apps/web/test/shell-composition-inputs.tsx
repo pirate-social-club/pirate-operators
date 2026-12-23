@@ -23,6 +23,7 @@ export const shellCompositionCases = [
   "community-song",
   "community-long-title",
   "community-publisher",
+  "community-live",
   "song-detail",
   "song-detail-rewards",
   "song-detail-rewards-visitor",
@@ -231,7 +232,8 @@ export function ShellCompositionPreview(props: {
           }
           study={!songOnlyWeb2()}
           karaoke={!songOnlyWeb2()}
-          publisher={props.scenario === "community-publisher"}
+          publisher={props.scenario === "community-publisher" || props.scenario === "community-live"}
+          hostLive={props.scenario === "community-live" ? () => record("resume") : undefined}
           canSignIn
           rewards={props.scenario.startsWith("song-detail-rewards")}
           offers={
