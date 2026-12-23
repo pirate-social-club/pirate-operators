@@ -126,7 +126,13 @@ export async function verifySelection(ctx: Context, binding: Row, selection: Row
     catalog.access.every(role => typeof role === "string" && /^[a-z_]+$/.test(role)) &&
     catalog.maxAgeMs === 900000 && catalog.writer === p.prefix + "-recognition");
   compare("binding", "seal", catalog.binding, "signed-binding-input", await source("binding"));
-  compare("bindingDigest", "seal", catalog.bindingDigest, "catalog", hashJson(await source("binding")));
+  compare("bindingDigest", "seal", catalog.bindingDigest, "binding-file", hashJson(await source("binding")));
+  const observed = (await source("catalog")).reads;
+  check(Array.isArray(observed));
+  const row = object(observed.find(item => object(item).url === object(catalog.binding).catalogOrigin +
+    "/api/buckets/" + object(catalog.binding).bucketId));
+  compare("empty", "seal", { tracks: catalog.tracks, seenAtMs: catalog.seenAtMs }, "bucket-capture",
+    { tracks: object(object(row.response).data).num, seenAtMs: row.capturedAtMs });
   exact(object(catalog.others), ["otherCatalogs"]);
   compare("others", "seal", catalog.others, "other-catalogs", await source("others"));
 }
@@ -136,6 +142,8 @@ export function verifyHost(ctx: Context, records: Row, binding: Row, selection: 
   const body = ctx.io.hostPlan(object(records.original), object(object(r.fixed).hostTrust));
   const input = object(records.input), draft = object(body.draft), enrollmentId = bytes32(binding.enrollmentId);
   const planId = "web2-" + enrollmentId.slice(2);
+  audit.compare("hostRelease", "seal", { artifact: release.artifactDigest, source: release.sourceDigest },
+    "signed-host-plan", { artifact: body.releaseArtifactDigest, source: body.releaseSourceDigest });
   check(body.schema === "pirate.linux-web2-install-plan/1" && body.installationId === p.site && body.generation === 1 &&
     body.releaseArtifactDigest === release.artifactDigest && body.releaseSourceDigest === release.sourceDigest &&
     body.planId === planId && draft.name === r.name && draft.origin === r.origin &&

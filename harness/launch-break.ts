@@ -1,5 +1,5 @@
 // Operator entry point for the attended handoff after arming. No owner actions.
-import { mkdir } from "node:fs/promises";
+import { mkdir, rename, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
@@ -7,9 +7,20 @@ import { pinnedJSON } from "./launch-cli.ts";
 import { check, evidence, fresh, parsePlan, read, remember, sha, sources, type Ports, type Source } from "./launch-break-inputs.ts";
 import { withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { terminal } from "./launch-break-terminal.ts";
+import { comparisons, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
+import { recordLook } from "./launch-break-approvals.ts";
 import { deliver } from "./launch-break-delivery.ts";
 
-export async function runBreak(file: string, pin: string, io: Ports) {
+export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string) {
+  const io: Ports = { ...ports, async host(p, action, data) {
+    for (let retry = 0; ; retry++) {
+      const reply = await ports.host(p, action, data);
+      if (reply.connectionLost !== true) return reply;
+      check(action !== "stage" && retry < 10);
+      ports.notice("Host read interrupted. Retrying. If registration is open follow guide 1164.");
+      await ports.wait(3000);
+    }
+  } };
   io.notice("Registration may be open. On interruption check containment immediately (guide 1164).");
   const plan = parsePlan(await pinnedJSON(file, pin)), { pins, site, review } = plan;
   const source = (key: Source) => pinnedJSON(pins[key].path, pins[key].sha256);
@@ -25,17 +36,17 @@ export async function runBreak(file: string, pin: string, io: Ports) {
   const lines: Record<string, number> = {
     registration: 1161, disarm: 1164, inclusion: 1165, export: 1194,
     "registration-input": 1207, "sign-registration": 1236, "recognition-input": 1246, "sign-recognition": 1261,
-    package: 1285, inventory: 1338, plan: 1373, review: 1394, deploy: 1399,
+    "package-id": 1285, "inventory-to-dispatch": 1338, deployment: 1402, package: 1285, inventory: 1338, plan: 1373, review: 1394, deploy: 1399,
     recover: 1440, databases: 1446, init: 1453, seal: 1454, receiver: 1466, "receiver-review": 1475,
     stage: 1483, receipt: 1496, activation: 1508, attach: 1522, health: 1523,
   };
   await withBreakJournal(dir, pin, async journal => {
-    const step: Step = async (name, policy, act, digest) => {
+    const step: Step = async (name, policy, act, digest, before) => {
       try {
         await journal(name, policy, async recovering => {
           io.notice("Guide " + (lines[name] ?? 1426) + " " + name);
           await act(recovering);
-        }, digest);
+        }, digest, before);
       } catch (error) {
         io.notice("Stop at guide " + (lines[name] ?? 1426) + ". Preserve the journal and review " + name + ".");
         if (name.startsWith("approval-"))
@@ -43,16 +54,22 @@ export async function runBreak(file: string, pin: string, io: Ports) {
         throw error;
       }
     };
-    const ctx = { plan, io, step, dir, path, source, community };
+    const look = await recordLook(dir, pin, lookFile, lookPin);
+    const ctx = { plan, io, step, dir, path, source, community, look };
+    const audit = comparisons();
+    const rules = plan.rules;
+    io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
+    await verifySelection(ctx, binding, selection, audit);
     await step("registration", "repeat", async () => {
-      for (let n = 0; n < 301; n++) {
+      for (let n = 0; ; n++) {
+        if (n % 60 === 0) io.notice('Registration may be open. For emergency containment use clean_env node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW" (guide 1164).');
         const current = await io.host(plan, "registration");
         if (current.state === "consumed") {
           check(current.enrollmentId === binding.enrollmentId);
           await remember(dir, "transaction", { hash: bytes32(current.transactionHash) });
           return;
         }
-        check(current.state === "waiting" && n < 300);
+        check(current.state === "waiting");
         await io.wait(3000);
       }
     }, evidence(path("transaction")));
@@ -108,6 +125,8 @@ export async function runBreak(file: string, pin: string, io: Ports) {
       }
     }, evidence(path("records")));
     const records = await read(path("records")), input = object(records.input), install = object(records.plan);
+    const host = verifyHost(ctx, records, binding, selection, audit);
+    check(object(records.registrationOriginal).transactionHash === tx);
     await remember(dir, "registration-input", input);
 
     const config = object(object(input.plan).config), { controller, publisher } = config;
@@ -130,8 +149,8 @@ export async function runBreak(file: string, pin: string, io: Ports) {
         reply.commandProcesses === "stopped" && reply.digest === hashJson(await read(output)));
     };
     const signed = path("signed-registration"), body = path("recognition");
-    await step("registration-input", "once", async () => {
-      await createJSON(dir, "registration", {
+    await step("registration-input", "repeat", async () => {
+      await remember(dir, "registration", {
         schema: "pirate.managed-registration-input/1", admissionReference: plan.admission, deployment: input.deployment,
         scope: { enrollmentId: binding.enrollmentId, hostInstallationId: site, controller, ownerWallet: controller,
           policy: object(config.policies).admission, publisher },
@@ -140,26 +159,45 @@ export async function runBreak(file: string, pin: string, io: Ports) {
         moderation: { budgetPeriod: plan.period, requestCap: terms.requestCap },
       });
     }, evidence(path("registration")));
-    await step("sign-registration", "once", async () => {
+    await step("sign-registration", "recover", async uncertain => {
+      const expected = { schema: "pirate.managed-registration-input/1", admissionReference: plan.admission,
+        deployment: object(host.draft).deployment, scope: { enrollmentId: binding.enrollmentId, hostInstallationId: plan.site,
+          controller: rules.owner, ownerWallet: rules.owner, policy: rules.policy, publisher: rules.publisher },
+        grant: { limits: terms.limits, validFrom: terms.validFrom, expiresAt: terms.expiresAt },
+        configurationSha256: hashJson(object(selection.preparation).config), registrationOriginal: records.registrationOriginal,
+        custody: { keyReference: "publisher", generation: 1 }, credential: object(rules.receiver).credential,
+        moderation: { budgetPeriod: plan.period, requestCap: terms.requestCap } };
+      audit.compare("registration", "seal+host+terms+export", expected, "issuer-input", await read(path("registration")));
+      windowOpen(terms);
       const comparison = await io.command("launch-terms", ["registration", ...termsArgs,
         "--registration", path("registration"), "--registration-sha256", await sha(path("registration"))]);
       check(comparison.ok === true && comparison.termsDigest === hashJson(terms));
-      await sign("registration", ["--input", path("registration")]);
+      await remember(dir, "registration-comparisons", { rows: audit.rows });
+      if (!uncertain) await sign("registration", ["--input", path("registration")]);
+      else io.notice("Do not sign again. Check issuer key cleanup and verify the saved output.");
+      const output = await read(signed);
+      const verified = await io.command("managed-registration-cli", ["verify", "--record", signed, "--trust", trust]);
+      check(verified.ok === true && verified.command === "verify" && verified.communityId === community &&
+        verified.recordDigest === hashJson(output) &&
+        hashJson(output.body) === hashJson(io.registration(expected, await source("serviceTrust"))));
     }, evidence(signed));
     const registration = await read(signed), services = await source("services"), values = await source("values");
     const catalog = await source("binding"), recognition = object(values.recognition);
-    await step("recognition-input", "once", async () => {
-      const verified = await io.command("managed-registration-cli", ["verify", "--record", signed, "--trust", trust]);
-      check(verified.ok === true && verified.command === "verify" && verified.communityId === community &&
-        verified.recordDigest === hashJson(registration));
-      await createJSON(dir, "recognition", { schema: "pirate.shared-recognition-service/1", profile: services.recognition,
+    await step("recognition-input", "repeat", async () => {
+      await remember(dir, "recognition", { schema: "pirate.shared-recognition-service/1", profile: services.recognition,
         binding: catalog, journal: { epoch: recognition.epoch, restoreAnchorSha256: recognition.restoreAnchorSha256 },
         quotas: terms.quotas, communities: [registration] });
     }, evidence(body));
     const proof = { trust: hashJson(await source("serviceTrust")), registration: hashJson(registration),
       binding: hashJson(catalog), body: hashJson(await read(body)) };
     const record = path("signed-recognition");
-    await step("sign-recognition", "once", async () => {
+    await step("sign-recognition", "recover", async uncertain => {
+      const approved = { schema: "pirate.shared-recognition-service/1", profile: services.recognition,
+        binding: object(rules.catalog).binding, journal: { epoch: recognition.epoch,
+          restoreAnchorSha256: recognition.restoreAnchorSha256 }, quotas: terms.quotas, communities: [registration] };
+      check(hashJson(approved) === proof.body && hashJson(object(rules.fixed).serviceTrust) === proof.trust &&
+        proof.binding === object(rules.catalog).bindingDigest);
+      windowOpen(terms);
       const compared = await io.command("launch-terms", ["recognition", ...termsArgs, "--configuration", body,
         "--configuration-sha256", await sha(body)]);
       check(compared.ok === true && compared.termsDigest === hashJson(terms));
@@ -168,19 +206,28 @@ export async function runBreak(file: string, pin: string, io: Ports) {
         check(digest.ok === true && digest.canonicalDigest === Object.values(proof)[index]);
       }
       io.notice("Recognition digests (guide 1258) " + JSON.stringify(proof));
-      await sign("recognition", ["--trust-digest", proof.trust, "--registration", signed,
+      if (!uncertain) await sign("recognition", ["--trust-digest", proof.trust, "--registration", signed,
         "--registration-digest", proof.registration, "--body", body, "--body-digest", proof.body.slice(2),
         "--binding-digest", proof.binding, "--community", community, "--project-id", String(catalog.projectId),
         "--bucket-id", String(catalog.bucketId)]);
-    }, evidence(record));
-    await step("package", "once", async () => {
+      else io.notice("Do not sign again. Check recognition key cleanup and verify the saved output.");
       const recognition = await read(record);
       const verified = await io.command("launch-recognition-check", ["--record", record, "--record-digest", hashJson(recognition),
         "--trust", trust, "--trust-digest", proof.trust, "--body-digest", proof.body.slice(2)]);
       check(verified.ok === true && verified.recordDigest === hashJson(recognition));
+      check(hashJson(recognition.body) === proof.body);
+    }, evidence(record));
+    await step("package-id", "repeat", async () => {
+      if (!await lstat(path("package-id")).catch(error => { if (error.code !== "ENOENT") throw error; }))
+        await createJSON(dir, "package-id", { id: "0x" + fresh() + fresh() });
+    }, evidence(path("package-id")));
+    const planId = bytes32((await read(path("package-id"))).id);
+    await step("package", "repeat", async () => {
+      const recognition = await read(record);
       const publishing = object(values.publishing);
-      await createJSON(dir, "package", { directory: join(dir, "package"), inputs: {
-        prefix: plan.prefix, planId: "0x" + fresh() + fresh(),
+      const key = "build-" + fresh(), directory = join(dir, key);
+      await createJSON(dir, key, { directory, inputs: {
+        prefix: plan.prefix, planId,
         publishing: { schema: "pirate.managed-publishing-service/1", origin: plan.publishingOrigin,
           journal: { epoch: publishing.epoch, restoreAnchorSha256: publishing.restoreAnchorSha256 }, registrations: [registration],
           disabledAdmissionReferences: [], privatePracticeTargets: { [community]: object(services.learning).contract } },
@@ -188,16 +235,33 @@ export async function runBreak(file: string, pin: string, io: Ports) {
         admissionWindowRotationMigrationName: "0006_managed_publishing_admission_window_rotation.sql",
         recognitionMigrationName: "0001_shared_recognition.sql", recognitionOperationsMigrationName: "0002_recognition_operations.sql",
       } });
-      const pkg = await io.command("managed-install-cli", ["--action", "package", "--config", path("package"),
-        "--workers", pins.workers.path, "--workers-sha256", pins.workers.sha256]);
-      check(pkg.action === "package" && pkg.registrationDigest === proof.registration && pkg.bindingDigest === proof.binding);
-      await createJSON(dir, "profile", { profileHash: bytes32(pkg.profileHash) });
-      await createJSON(dir, "install-original", records.original);
+      const expected = { prefix: plan.prefix, planId, publishing: {
+        schema: "pirate.managed-publishing-service/1", origin: plan.publishingOrigin,
+        journal: { epoch: publishing.epoch, restoreAnchorSha256: publishing.restoreAnchorSha256 },
+        registrations: [registration], disabledAdmissionReferences: [], privatePracticeTargets: { [community]: rules.learning } },
+        recognition, trust: object(rules.fixed).serviceTrust, ...object(rules.migrations) };
+      const build = comparisons();
+      build.compare("package", "seal+journal+verified-signatures", { directory, inputs: expected }, "build-input", await read(path(key)));
+      await remember(dir, key + "-checked", { rows: build.rows });
+      const dest = join(dir, "package");
+      if (!await lstat(dest).catch(error => { if (error.code !== "ENOENT") throw error; })) {
+        const pkg = await io.command("managed-install-cli", ["--action", "package", "--config", path(key),
+          "--workers", pins.workers.path, "--workers-sha256", pins.workers.sha256]);
+        check(pkg.action === "package" && pkg.registrationDigest === proof.registration && pkg.bindingDigest === proof.binding);
+        await createJSON(directory, "build", { profileHash: bytes32(pkg.profileHash) });
+        await rename(directory, dest);
+      }
+      const { profileHash } = await read(join(dest, "build.json"));
+      const loaded = await io.package(plan, join(dest, "deployment"), expected, bytes32(profileHash));
+      build.compare("inputs", "seal+journal+verified-signatures", expected, "loaded-package", loaded.inputs);
+      await remember(dir, key + "-verified", { rows: build.rows });
+      await remember(dir, "profile", { profileHash, bundles: loaded.bundles });
+      await remember(dir, "install-original", records.original);
       const draft = await io.command("launch-digest", ["draft", "--file", path("install-original"),
         "--sha256", await sha(path("install-original")), "--plan-id", String(install.planId), "--plan-digest", String(install.planDigest)]);
       check(draft.ok === true);
-      await createJSON(dir, "draft", { draftDigest: bytes32(draft.draftDigest) });
-      await mkdir(join(dir, "state"), { mode: 0o700 });
+      await remember(dir, "draft", { draftDigest: bytes32(draft.draftDigest) });
+      await mkdir(join(dir, "state"), { mode: 0o700, recursive: true });
     }, evidence(path("profile"), path("draft")));
     await privateDirectory(join(dir, "state"));
     await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust) });
@@ -206,11 +270,11 @@ export async function runBreak(file: string, pin: string, io: Ports) {
 
 if (import.meta.main) {
   process.umask(0o077);
-  if (process.argv.length !== 4) {
+  if (process.argv.length !== 6) {
     process.stderr.write('{"error":"break_arguments_required"}\n');
     process.exitCode = 1;
   } else try {
-    await runBreak(process.argv[2]!, process.argv[3]!, terminal);
+    await runBreak(process.argv[2]!, process.argv[3]!, terminal, process.argv[4]!, process.argv[5]!);
   } catch {
     process.stderr.write("Stopped. Keep all records. Check registration containment and the last guide step with the reviewer. Never repeat a send.\n");
     process.exitCode = 1;
