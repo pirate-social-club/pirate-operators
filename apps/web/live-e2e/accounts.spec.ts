@@ -78,6 +78,34 @@ test("another tab signing in as another account clears the open lesson; reload s
   await expectAccount(page, accounts.second, state.privateIds.second);
 });
 
+// Edit took the place of the Settings link. Ways to fail: no way to Settings is
+// left, the menu is missing at one width, Settings opens the editor unasked, or
+// signing out and the member's own things are not there.
+for (const [device, size] of [
+  ["phone", { width: 390, height: 844 }],
+  ["computer", { width: 1280, height: 800 }],
+] as const) test("a member reaches Settings beside Edit from the own profile on a " + device, async ({ page }) => {
+  await page.setViewportSize(size);
+  const state = await serveAccounts(page);
+  state.signedInAs("first");
+  await page.goto(new URL(state.url).origin + "/#/account");
+  await expect(page.getByRole("link", { name: "Edit", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "More profile options", exact: true }).click();
+  await page
+    .getByRole(device === "phone" ? "button" : "menuitem", { name: "Settings", exact: true })
+    .click();
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit profile", exact: true }))
+    .toHaveAttribute("aria-expanded", "false");
+  await expect(
+    page.getByRole("button", { name: "Download private history", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Sign in", exact: true }).first(),
+  ).toBeVisible();
+});
+
 test("signing out and back in resumes the same lesson; signing in as another account never shows it or its download", async ({
   page,
 }) => {
