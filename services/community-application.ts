@@ -50,6 +50,7 @@ import { communityCanonicalFetch } from "./community-canonical.ts";
 import { runningDeliveryConfiguration } from "./running-deliveries.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
+import { communityNotificationsApi } from "./community-notifications.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
 import {
@@ -2079,6 +2080,28 @@ async function communityFetchBusiness(
         profileResponse.headers.set("vary", "Cookie");
       profileResponse.headers.set("server-timing", timing.header());
       return profileResponse;
+    }
+    if (url.pathname === "/api/notifications") {
+      const rewards = () => {
+        try {
+          if (web2) return requirePrivateRewards(env, privatePractice);
+          return env.REWARDS_PROFILE_JSON ? rewardProfile(env.REWARDS_PROFILE_JSON) : null;
+        } catch {
+          return null; // The wallet offers no claims here either.
+        }
+      };
+      const listed = await communityNotificationsApi(request, {
+        db: env.DB,
+        context,
+        rewards: rewards(),
+        dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
+        now: ports.now,
+      });
+      for (const [name, value] of security) listed.headers.set(name, value);
+      listed.headers.set("cache-control", "no-store");
+      listed.headers.set("vary", "Cookie");
+      listed.headers.set("server-timing", timing.header());
+      return listed;
     }
     if (url.pathname === "/api/pirate-names" || url.pathname.startsWith("/api/pirate-names/")) {
       const proxyConfig =

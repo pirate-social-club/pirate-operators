@@ -4,7 +4,7 @@ import { expect, type Page } from "@playwright/test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { CommunityFeed, PublicSongView } from "../src/api-contract.ts";
+import type { CommunityFeed, CommunityNotification, PublicSongView } from "../src/api-contract.ts";
 import type { PirateNameClaimView } from "../src/shell/pirate-names.ts";
 import {
   fixtureClaim, fixtureMine, fixtureQuote, fixtureSuggestion,
@@ -159,6 +159,8 @@ export async function serveCommunity(
     liveInvitation?: string;
     /** Controller on a community with private-v2 Dance configured (display only). */
     danceBootstrap?: boolean;
+    /** What GET /api/notifications lists for the signed-in member. */
+    notifications?: readonly CommunityNotification[];
     /** Dynamic Dance capability returned on GET /api/capabilities (null/undefined = pre-bootstrap). */
     getDanceCapability?: () => Record<string, unknown> | null | undefined;
     /** Optional override for GET /api/capabilities HTTP status/body. */
@@ -408,6 +410,10 @@ export async function serveCommunity(
         ? json({ error: "fixture_feed_unavailable" }, 503)
         : json(feed());
     if (path === "/api/rewards/offers") return json({ offers: [] });
+    if (path === "/api/notifications")
+      return authenticated
+        ? json({ schema: "pirate.community-notifications/1", communityId, items: options.notifications ?? [] })
+        : json({ error: "session_required" }, 401);
     // Membership is independent of the Study/publication behavior under test.
     // Only its authenticated read is simulated; no join or name write is accepted.
     if (path === "/api/community/join") {

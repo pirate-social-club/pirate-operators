@@ -47,8 +47,6 @@ const supportPaths = [
   // is when its line goes.
   "src/verification/verify-sheet.tsx",
   "src/verification/verify-sheet-locale.ts",
-  "src/shell/notifications-content.tsx",
-  "src/shell/install-sheets.tsx",
   // Management is drawn but not mounted, apart from its review queue.
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",

@@ -74,6 +74,7 @@ import {
   STUDY_V5_RESULT_SIGNING_KIND,
   studyV5RewardResultKey,
 } from "../packages/study/private-v5.ts";
+import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
 import { probeWeb2RewardsScope1 } from "../harness/probe-web2-rewards-scope1.ts";
 import {
@@ -2388,6 +2389,28 @@ test(
       );
       assert.equal(fundRes.status, 200, await fundRes.clone().text());
 
+      // Notifications: a member's own prize, from the credit itself, until claimed.
+      const notices = async (user: typeof studyLearner, customEnv = env) => {
+        const response = await authed(user, "/api/notifications", "GET", undefined, customEnv);
+        assert.equal(response.status, 200, await response.clone().text());
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        return ((await response.json()) as CommunityNotifications).items;
+      };
+      assert.equal((await call("/api/notifications", {})).status, 401);
+      const [prize, ...others] = await notices(studyLearner);
+      assert.equal(others.length, 0);
+      assert.ok(prize?.kind === "claim_ready");
+      assert.equal(prize.amountAtomic, "5000000");
+      assert.equal(prize.tokenDecimals, 6);
+      const [otherPrize] = await notices(karaokeLearner);
+      assert.notEqual(otherPrize!.id, prize.id);
+      assert.deepEqual(await notices(operator), []);
+      // Without Rewards there is no claim page to open, so nothing is listed.
+      assert.deepEqual(
+        await notices(studyLearner, { ...env, REWARDS_PROFILE_JSON: undefined }),
+        [],
+      );
+
       const intentRes = await authed(
         studyLearner,
         "/api/rewards/claim-verification-intents",
@@ -2436,6 +2459,9 @@ test(
         ((await claimRes.json()) as { outcome: string }).outcome,
         "accepted",
       );
+      assert.equal(prize.id, credits[0]!.credit_id);
+      assert.deepEqual(await notices(studyLearner), []);
+      assert.deepEqual(await notices(karaokeLearner), [otherPrize]);
 
       // Prepare, dispatch, record, and reconcile MegaETH 6343 guarded payout.
       const payRes = await authed(
