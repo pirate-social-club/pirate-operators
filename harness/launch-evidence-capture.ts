@@ -100,7 +100,9 @@ function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0
   const source: Replies = {
     async take(url, sql) {
       // The time before the request, so a slow reply never looks newer than it is.
-      const capturedAtMs = ports.now();
+      // The entry takes its place now, so reads that run together stay in this order.
+      const read = { url, ...(sql === undefined ? {} : { sql }), capturedAtMs: ports.now() } as Read;
+      reads.push(read);
       let reply: Row;
       try {
         const response = await ports.fetch(url, { headers: { authorization: "Bearer " + token, "content-type": "application/json" },
@@ -113,8 +115,7 @@ function recorder(ports: CapturePorts, name: Parameters<CapturePorts["token"]>[0
       } catch { throw new CommunityError("evidence_capture_provider_refused", 503); }
       const response = catalog ? catalogReply(url, reply, catalog) : cloudflareReply(url, reply, sql);
       insist(!JSON.stringify(response).includes(token), "evidence_capture_has_secret");
-      reads.push({ url, ...(sql === undefined ? {} : { sql }), capturedAtMs, response });
-      return response;
+      return read.response = response;
     },
     finish() {},
   };
@@ -191,11 +192,9 @@ export async function captureNames(account: string, ports = live) {
       "journal_values_readback_incomplete");
     return result;
   };
-  const workers = names(await everyPage(source, base + "/workers/workers"));
-  const queues = names(await everyPage(source, base + "/queues"), "queue_name");
-  const databases = names(await everyPage(source, base + "/d1/database"));
-  const buckets = names(await everyBucket(source, base + "/r2/buckets"));
-  return { workers, queues, databases, buckets };
+  const [workers, queues, databases, buckets] = await Promise.all([everyPage(source, base + "/workers/workers"),
+    everyPage(source, base + "/queues"), everyPage(source, base + "/d1/database"), everyBucket(source, base + "/r2/buckets")]);
+  return { workers: names(workers), queues: names(queues, "queue_name"), databases: names(databases), buckets: names(buckets) };
 }
 
 if (import.meta.main) await report(async () => {

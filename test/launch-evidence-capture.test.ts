@@ -6,6 +6,8 @@
 // 2. It saves or prints a token, the project secret or a Worker's plain variable.
 // 3. It leaves a file behind after a reply that proves nothing.
 // 4. It records a time later than the read, or sends a token to another host.
+// 5. It reads the Workers one after another, or so many at once that Cloudflare refuses,
+//    or goes on after a refusal, or saves reads that ran together under another time.
 import assert from "node:assert/strict";
 import { mkdir, readFile, stat } from "node:fs/promises";
 import test from "node:test";
@@ -20,7 +22,7 @@ const tokens = { CLOUDFLARE_API_TOKEN: "synthetic-cloudflare-token", ACRCLOUD_CA
 const absent = (path: string) => assert.rejects(stat(path), { code: "ENOENT" }, path);
 
 function provider(replies: (url: string, sql?: string) => Read | undefined) {
-  const requests: { url: string; at: number }[] = [];
+  const requests: { url: string; at: number }[] = [], load = { now: 0, most: 0 };
   const ports: CapturePorts = { now: Date.now, token: (name) => tokens[name], async fetch(url, init) {
     const at = Date.now(), cloudflare = url.startsWith("https://api.cloudflare.com/");
     assert.equal((init.headers as Record<string, string>).authorization,
@@ -28,9 +30,13 @@ function provider(replies: (url: string, sql?: string) => Read | undefined) {
     assert.equal(init.redirect, "error");
     const sql = init.method === "POST" ? JSON.parse(init.body as string).sql as string : undefined, reply = replies(url, sql);
     requests.push({ url, at });
+    load.most = Math.max(load.most, ++load.now);
+    // Later requests are answered first, as a real provider may do.
+    await new Promise((done) => setTimeout(done, 6 - requests.length % 6));
+    load.now--;
     return reply ? Response.json(reply.response) : new Response("no such reply", { status: 404 });
   } };
-  return { ports, requests };
+  return { ports, requests, load };
 }
 const saved = async (path: string, requests: { at: number }[]) => {
   const text = await readFile(path, "utf8"), { reads } = JSON.parse(text);
@@ -131,6 +137,7 @@ test("a capture of the catalog and the account follows every page and keeps no s
 
   const inventory = files.path("inventory.json"), cloud = account(full);
   assert.equal((await captureInventory({ ...paths, output: inventory }, cloud.ports)).phase, "deployed");
+  assert(cloud.load.most > 5 && cloud.load.most <= 10, "at once: " + cloud.load.most);
   const pages = (path: string) => cloud.requests.filter((r) => r.url.startsWith(base + path)).map((r) => r.url.split("&page=")[1]);
   assert.deepEqual([pages("/workers/workers?"), pages("/queues?")], [["1", "2", "3"], ["1", "2"]]);
   assert.doesNotMatch((await saved(inventory, cloud.requests)).text, /synthetic-plain-variable|synthetic-extra/);
@@ -181,6 +188,10 @@ test("a capture of the catalog and the account follows every page and keeps no s
   for (const edit of [(read: Read) => { delete read.response.result_info; },
     (read: Read) => { if (read.url.endsWith("&page=2")) read.response.result.pop(); }])
     await refuses("journal_values_readback_incomplete", { ...full, edit });
+  const stopped = account({ ...full, edit(read) { if (read.url.includes("/unrelated-20/settings")) read.response.success = false; } });
+  await assert.rejects(captureInventory({ ...paths, output: refusedFile }, stopped.ports), { message: "journal_values_readback_unconfirmed" });
+  await absent(refusedFile);
+  assert(stopped.requests.length < 50, "requests after a refusal: " + stopped.requests.length);
   await refuses("evidence_capture_has_secret", { ...empty, workers: [tokens.CLOUDFLARE_API_TOKEN] });
 
   for (const [code, { ports }] of [
