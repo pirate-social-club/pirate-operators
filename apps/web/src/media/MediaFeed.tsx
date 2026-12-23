@@ -372,6 +372,8 @@ export function MediaFeed(props: {
     linkSeen = false;
   let root: HTMLElement | undefined;
   let mounted = false;
+  /** Read once: the first video on screen already counts as the one left. */
+  let openAt = untrack(() => props.startAt);
   /** Set while what is on show has not been read again since it was kept. */
   let unread: ReturnType<typeof setTimeout> | undefined;
   let keptUntil = 0;
@@ -573,6 +575,7 @@ export function MediaFeed(props: {
       if (!mounted) return void (mounted = true);
       if (next === prev) return;
       linkSeen = false;
+      openAt = next;
       setActive(undefined);
       reload();
     },
@@ -597,7 +600,7 @@ export function MediaFeed(props: {
   const linkedShown = () => (index(props.linked) >= 0 ? props.linked : undefined);
   /** The linked video stands in for one that is not among the first. */
   const startAt = () =>
-    props.linked && index(props.startAt) < 0 ? linkedShown() : props.startAt;
+    props.linked && index(openAt) < 0 ? linkedShown() : openAt;
   /** Which video the broadcast comes after; none puts it first. It is chosen
    * once, so nobody further down is moved off the video they are watching. */
   const livePlace = createMemo<{ id: string; after?: string } | undefined>(
