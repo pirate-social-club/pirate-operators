@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PublicResultStore } from "../services/public-result-store.ts";
-import { warmAfterFirstAnswer, warmDuring, warmPublicResults } from "../services/public-result-warmup.ts";
+import {
+  warmAfterFirstAnswer,
+  warmBesideOpening,
+  warmDuring,
+  warmPublicResults,
+} from "../services/public-result-warmup.ts";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -170,6 +175,20 @@ test("a warm-up before the registration does not use up the one after it", async
   now += 3_600_000;
   good();
   assert.deepEqual([asked, works.length], [2, 2]);
+});
+
+test("the saved page is opened with the first warm-up only, and does not decide whether that found anything", async () => {
+  for (const open of [async () => "opened", async () => { throw new Error("storage unavailable"); }]) {
+    const order: string[] = [],
+      beside = warmBesideOpening(),
+      run = (good: boolean) => beside(
+        () => { order.push("open"); return open(); },
+        async () => { order.push("warm"); return good; });
+    assert.equal(await run(false), false);
+    assert.equal(await run(true), true);
+    assert.deepEqual(order, ["open", "warm", "warm"]);
+    assert.equal(await beside(async () => "opened", async () => { throw new Error("no answer"); }), false);
+  }
 });
 
 test("while nothing can be proved, one warm-up runs at a time, with a pause after each", async () => {

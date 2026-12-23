@@ -12,9 +12,9 @@ import { heldSongs } from "./public-song-feed.ts";
 
 /** Raise this when a release checks more than the one before it: a state saved
  * under another name is never read. */
-const SCHEMA = "pirate.public-checked-state/1";
+const SCHEMA = "pirate.public-checked-state/2";
 /** The first page of the public feed, as a visitor opens it. */
-const CLIPS = 20;
+export const CLIPS = 20;
 const MAX_BYTES = 8 * 1024 * 1024;
 /** Unchanged content is written again after this long, only for its newer
  * blocks: every write replaces a file that a running backup may be reading. */
@@ -28,7 +28,7 @@ const PATIENCE_MS = 10_000;
 const LOST_MS = 5 * 60_000;
 
 /** JSON has no bigint, so a height is saved as text. */
-interface SavedBlock {
+export interface SavedBlock {
   readonly number: string;
   readonly hash: VideoHead["blockHash"];
 }
@@ -56,6 +56,9 @@ export interface CheckedState {
     readonly title: string;
     readonly published: Published;
     readonly block: SavedBlock;
+    /** When this server last had a proof of it, so that no restart makes a
+     * clip younger that is only carried along. */
+    readonly provedAt: number;
   }[];
 }
 type SavedClip = CheckedState["clips"][number];
@@ -69,9 +72,17 @@ const written = new WeakMap<PublicResultStore, Written>();
 interface Known {
   readonly clip: SavedClip;
   readonly config: string;
-  readonly at: number;
 }
 const proved = new WeakMap<PublicResultStore, ReadonlyMap<string, Known>>();
+/** Lets the first save after a restart carry along what an earlier process has
+ * proved, as its own later saves do, so that it does not write fewer clips.
+ * Returns how to take one out again. */
+export function carryOver(store: PublicResultStore, state: CheckedState) {
+  const config = canonical(state.configuration.value),
+    known = new Map(state.clips.map((clip) => [clip.id, { clip, config }]));
+  if (!proved.has(store)) proved.set(store, known);
+  return (id: string) => { known.delete(id); };
+}
 /** The save that is still running, if any. */
 const running = new WeakMap<PublicResultStore, { readonly since: number }>();
 
@@ -141,8 +152,10 @@ async function save(input: SaveInput, current: () => boolean) {
   };
   if (held === "refused") return remove();
   if (!held?.opening.block || !held.feed.block) return "unchanged" as const;
-  const { opening, feed } = held,
-    config = canonical(opening.config),
+  const { opening, feed } = held;
+  // Opened from this very state. Only a check of this process may replace it.
+  if (opening.opened || feed.opened) return "unchanged" as const;
+  const config = canonical(opening.config),
     songs = await localSongs(db, communityId);
   if (feed.songs !== songs || canonical(feed.config) !== config) return "unchanged" as const;
   const rows = await new MediaRepository(db, communityId).feed(CLIPS),
@@ -158,17 +171,16 @@ async function save(input: SaveInput, current: () => boolean) {
     const proof = clipProofs.get(record.id),
       facts = { record: hashJson(record), song: row(record.publicSong.postId) },
       before = earlier?.get(record.id);
-    if (proof) {
+    if (proof && !proof.opened) {
       if (!proof.published || !proof.block || canonical(proof.config) !== config) continue;
       const { title, published, block } = proof;
       known.set(record.id, {
-        clip: { id: record.id, ...facts, title, published, block: saved(block) },
+        clip: { id: record.id, ...facts, title, published, block: saved(block), provedAt: at },
         config,
-        at,
       });
     } else if (
       before &&
-      at - before.at < CARRY_MS &&
+      Math.abs(at - before.clip.provedAt) < CARRY_MS &&
       before.config === config &&
       before.clip.record === facts.record &&
       before.clip.song === facts.song &&
@@ -194,7 +206,7 @@ async function save(input: SaveInput, current: () => boolean) {
       JSON.stringify([
         config,
         state.songs.posts,
-        state.clips.map(({ block: _, ...clip }) => clip),
+        state.clips.map(({ block: _, provedAt: __, ...clip }) => clip),
       ]),
     ),
     last = written.get(store);
@@ -252,7 +264,8 @@ export async function loadCheckedState(
           isHash(clip.record) &&
           isHash(clip.song) &&
           isHash(clip.published.sha256) &&
-          isBlock(clip.block),
+          isBlock(clip.block) &&
+          Number.isSafeInteger(clip.provedAt),
       )
       ? state
       : undefined;
@@ -274,6 +287,9 @@ export async function fittingState(db: D1Database, state: CheckedState) {
     row = songRows(songs),
     known = new Map(state.clips.map((clip) => [clip.id, clip]));
   return {
+    /** The rows this was compared with. */
+    rows,
+    local: songs,
     songs: state.songs.posts.filter((post) => post.row === row(post.view.manifest.postId)),
     clips: rows.flatMap((record: MediaRecord) => {
       const clip = known.get(record.id);
