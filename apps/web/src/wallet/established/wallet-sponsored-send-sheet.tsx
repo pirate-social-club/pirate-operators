@@ -255,8 +255,9 @@ function SponsoredSendSheet(
     } catch {
       /* A form hint grants no authority. */
     }
-    // The first read may have been too early to see the send.
-    if (hostedOutcome() !== undefined) notification.confirmed?.();
+    // The first read may have been too early to see the send, and a wallet that
+    // never answered may have sent.
+    if (hostedOutcome() !== undefined || hostedAsked()) notification.confirmed?.();
     shutdown();
     props.onClose();
   };

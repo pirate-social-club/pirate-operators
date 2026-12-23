@@ -383,8 +383,10 @@ test("a wallet that never answers can be left, and Send then says it was asked",
   await next.click();
   await go.click();
   await expect(dialog.getByText("Your wallet may still send after you close this.")).toBeVisible();
+  await page.evaluate(() => localStorage.setItem("fixture_balance", "10000000000000000"));
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(dialog).toHaveCount(0);
+  await expect(page.getByText("$0.01", { exact: true }).first()).toBeVisible();
   await send.click();
   await expect(reminder).toBeVisible();
   await page.evaluate(() => {
