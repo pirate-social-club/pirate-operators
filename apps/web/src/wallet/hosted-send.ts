@@ -3,11 +3,10 @@ import { parseRewardTransactionResult } from "../../../../packages/rewards/trans
 import {
   connectRewardWallet,
   RewardWalletAccountError,
-  RewardWalletNotReadyError,
   type RewardMoss,
   type RewardWalletOutcome,
 } from "../live/reward-wallet.ts";
-import { holdWallet } from "./wallet-lock.ts";
+import { holdWallet, WalletBusyError } from "./wallet-lock.ts";
 
 export interface HostedSendOutcome extends RewardWalletOutcome {
   /** The wallet ended on another account, so nobody can say which one sent. */
@@ -43,11 +42,11 @@ export function browserSendLock(): SendLock {
           "pirate.wallet-navigation/1:" + key,
           { ifAvailable: true },
           async (lock) => {
-            if (!lock) throw new RewardWalletNotReadyError("Your wallet is still open for another send.");
+            if (!lock) throw new WalletBusyError();
             return work();
           },
         );
-      if (inFlight.has(key)) throw new RewardWalletNotReadyError("Your wallet is still open for another send.");
+      if (inFlight.has(key)) throw new WalletBusyError();
       inFlight.add(key);
       try {
         return await work();

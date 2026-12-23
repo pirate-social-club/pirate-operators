@@ -192,6 +192,10 @@ function SponsoredSendSheet(
   const [submitting, setSubmitting] = createSignal(false);
   const [error, setError] = createSignal("");
   const [reloadRequired, setReloadRequired] = createSignal(false);
+  /** An earlier send left in this tab still has the wallet. */
+  const [heldHere, setHeldHere] = createSignal(false);
+  const reload = () =>
+    dependencies.reload ? dependencies.reload() : window.location.reload();
   const [returnConflict, setReturnConflict] = createSignal(false);
   let returnChecked = false;
   const [idempotencyKey, setIdempotencyKey] = createSignal(
@@ -268,6 +272,7 @@ function SponsoredSendSheet(
     if (busy() || !alive) return;
     setBusy(true);
     setError("");
+    setHeldHere(false);
     try {
       await operation();
     } catch (cause) {
@@ -276,6 +281,7 @@ function SponsoredSendSheet(
           versionMismatch();
         else if (cause instanceof WalletPortInputError) {
           setError(cause.message);
+          setHeldHere(cause.reload);
           // After a visit to the wallet the form would offer a second send.
           if (hostedOutcome() === undefined) setStep("details");
         } else {
@@ -818,13 +824,7 @@ function SponsoredSendSheet(
               </Type>
             </Show>
             <Show when={reloadRequired()}>
-              <Button
-                onClick={() =>
-                  dependencies.reload
-                    ? dependencies.reload()
-                    : window.location.reload()
-                }
-              >
+              <Button onClick={reload}>
                 Reload wallet
               </Button>
             </Show>
@@ -916,9 +916,16 @@ function SponsoredSendSheet(
                   </Type>
                 </Show>
               </Show>
-              <Button disabled={busy()} onClick={() => void begin()}>
-                Next
-              </Button>
+              <Show
+                when={heldHere()}
+                fallback={
+                  <Button disabled={busy()} onClick={() => void begin()}>
+                    Next
+                  </Button>
+                }
+              >
+                <Button onClick={reload}>Reload</Button>
+              </Show>
               <Show when={dependencies.hosted}>
                 {/* The wallet may never answer. Nothing was asked of it yet. */}
                 <Show

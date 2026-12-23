@@ -58,7 +58,7 @@ import { createLearningActionState } from "./learning-action-owner.ts";
 import { PracticeOpening } from "./practice-opening.tsx";
 import { practiceReadSignal, readBudgetMs } from "./practice-read.ts";
 import { ShownError } from "../ui/readable-error.ts";
-import { holdWallet } from "../wallet/wallet-lock.ts";
+import { holdWallet, WalletBusyError } from "../wallet/wallet-lock.ts";
 import { StudyAuthRequiredState, StudyRouteLoadingState } from "../study/presentation/studying-route-states.tsx";
 import { KaraokeRouteLoadingState } from "../karaoke/route-states.tsx";
 import type { RewardAvailableOffers } from "../../../../packages/rewards/contracts.ts";
@@ -1447,7 +1447,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         pendingSignInLearning = undefined;
         return;
       }
-      setSignInSheet("failed");
+      setSignInSheet(
+        !(failure instanceof WalletBusyError) ? "failed" : failure.here ? "held" : "busy",
+      );
       return;
     } finally {
       if (signInGuard.isActive(attempt)) {

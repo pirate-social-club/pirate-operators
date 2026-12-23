@@ -12,7 +12,7 @@ import {
   sendHostedReward,
 } from "./hosted-send.ts";
 import { askedSend, rememberAskedSend } from "./asked-send.ts";
-import { holdWallet } from "./wallet-lock.ts";
+import { holdWallet, WalletBusyError } from "./wallet-lock.ts";
 import {
   sameSendIntent,
   sameSendQuote,
@@ -92,6 +92,7 @@ export function mossSponsoredSendDependencies(options: {
         error instanceof RewardWalletNotReadyError
           ? error.message
           : "Couldn’t open your wallet. Try again.",
+        error instanceof WalletBusyError && error.here,
       );
     }
   };

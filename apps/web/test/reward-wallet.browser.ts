@@ -389,6 +389,14 @@ test("a wallet that never answers can be left, and Send then says it was asked",
   await expect(page.getByText("$0.01", { exact: true }).first()).toBeVisible();
   await send.click();
   await expect(reminder).toBeVisible();
+  // The silent wallet still has the lock, and only a reload gives it back.
+  await next.click();
+  await expect(dialog.getByRole("alert")).toHaveText("Reload this page to use your wallet again.");
+  await expect(next).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Reload", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await send.click();
+  await expect(reminder).toBeVisible();
   await page.evaluate(() => {
     const key = Object.keys(localStorage).find((name) => name.startsWith("wallet-send-asked:"))!;
     localStorage.setItem(key, String(Date.UTC(2026, 0, 5, 12)));
@@ -448,7 +456,7 @@ test("another tab cannot use the wallet under an open send, and a switched accou
   await second.getByRole("button", { name: "Send", exact: true }).click();
   await other.getByRole("button", { name: "Next", exact: true }).click();
   await other.getByRole("button", { name: "Open wallet history", exact: true }).click();
-  await expect(other.getByText("Your wallet is already open. Finish there, then try again.")).toBeVisible();
+  await expect(other.getByText("Your wallet is busy in another tab.")).toBeVisible();
   expect(await count(page, "fixture_history")).toBe(0);
   await page.evaluate(() => {
     localStorage.setItem("fixture_wallet_account", `0x${"22".repeat(20)}`);

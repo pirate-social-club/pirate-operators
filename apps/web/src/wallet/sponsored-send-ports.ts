@@ -110,4 +110,11 @@ export interface WalletSponsoredSendDependencies {
   reload?: () => void;
 }
 export class WalletPortResponseValidationError extends Error {}
-export class WalletPortInputError extends Error {}
+export class WalletPortInputError extends Error {
+  /** Only a reload of this page helps. */
+  readonly reload: boolean;
+  constructor(message: string, reload = false) {
+    super(message);
+    this.reload = reload;
+  }
+}
