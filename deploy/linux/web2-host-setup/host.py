@@ -1,5 +1,6 @@
 """Every effect on the machine."""
 import errno
+import json
 import os
 from pathlib import Path
 import platform
@@ -9,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 
 from web2_host_setup_base import ID, Stop, require
 
@@ -38,6 +40,13 @@ class Host:
         for tool in ("/usr/bin/openssl", "/usr/bin/tar", "/usr/bin/systemd-run", *self.roots):
             require(os.path.exists(tool), "host_tool_missing", path=tool)
 
+    def resident(self):
+        """The account that already has the service account's user ID, if any."""
+        try:
+            return pwd.getpwuid(ID).pw_name
+        except KeyError:
+            return None
+
     def account(self, name, home):
         self.home = str(home)
         try:
@@ -47,7 +56,7 @@ class Host:
             self.root(["/usr/sbin/useradd", "--uid", str(ID), "--gid", str(ID), "--home-dir", str(home),
                        "--no-create-home", "--shell", "/usr/sbin/nologin", name])
             row = pwd.getpwuid(ID)
-        # Many images already have an account 1000. Name it in the choices.
+        # Many images already have an account 1000. Setup uses it unless the choices name another.
         require(row.pw_name == name and row.pw_gid == ID, "service_user_must_be_uid_1000", existing=row.pw_name)
 
     def space(self, path):
@@ -78,13 +87,15 @@ class Host:
                               cwd="/", env=self.environment(self.home if user else "/root"), umask=0o077 if user else 0o022,
                               **(self.identity() if user else {}))
         if done.returncode not in allow:
-            # Forward only a fixed code. Other output can contain host details.
-            code = re.search(rb'"error":"([a-z][a-z0-9_]{2,96})"', done.stderr or b"")
-            raise Stop("command_failed", command=os.path.basename(next((a for a in argv if a.endswith((".ts", ".py"))), argv[0])),
-                       exit=done.returncode, **({"reason": code[1].decode()} if code else {}))
+            self.refused(next((a for a in argv if a.endswith((".ts", ".py"))), argv[0]), done.returncode, done.stderr or b"")
         if heard is not None:
             heard(done.stderr or b"")
         return done.returncode, (done.stdout or b"").decode()
+
+    def refused(self, command, status, said):
+        # Forward only a fixed code. Other output can contain host details.
+        code = re.search(rb'"error":"([a-z][a-z0-9_]{2,96})"', said)
+        raise Stop("command_failed", command=os.path.basename(command), exit=status, **({"reason": code[1].decode()} if code else {}))
 
     def root(self, argv, **options):
         return self.run(argv, **options)
@@ -92,6 +103,42 @@ class Host:
     def spawn(self, argv):
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd="/",
                                 env=self.environment(self.home), umask=0o077, **self.identity())
+
+    def converse(self, argv):
+        """A program of the service account that answers one line at a time."""
+        return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/",
+                                env=self.environment(self.home), umask=0o077, **self.identity())
+
+    def exchange(self, child, command, args, seconds=900):
+        """Its output and error output for one command, or the same stop as for a command of its own."""
+        late = threading.Event()
+        timer = threading.Timer(seconds, lambda: (late.set(), child.kill()))
+        timer.start()
+        try:
+            child.stdin.write(json.dumps([command, *args]).encode() + b"\n")
+            child.stdin.flush()
+            line = child.stdout.readline()
+        except BrokenPipeError:
+            line = b""
+        finally:
+            timer.cancel()
+        if late.is_set():
+            raise subprocess.TimeoutExpired(command, seconds)
+        if not line.endswith(b"\n"):
+            child.kill()
+            self.refused(command, child.wait(), b"")
+        reply = json.loads(line)
+        if reply["ok"] is not True:
+            self.refused(command, 1, reply["err"].encode())
+        return reply["out"], reply["err"].encode()
+
+    def hang_up(self, child):
+        """It ends when its input ends."""
+        try:
+            child.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
 
     def low_ports_restricted(self):
         return int(Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text()) > 80

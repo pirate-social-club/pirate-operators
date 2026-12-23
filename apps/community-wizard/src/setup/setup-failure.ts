@@ -80,6 +80,11 @@ export function stopsBeforeWallet(error: unknown): boolean {
   return httpStatus(error) === 503 && code === "web2_state_writer_check_unavailable";
 }
 
+/** The service answered that it cannot say now. A read may simply ask again. */
+export function isTemporaryReadFailure(error: unknown): boolean {
+  return httpStatus(error) === 503 && !isWeb2TransportError(error);
+}
+
 /** Expected chain lag leaves the bounded observation's outage budget intact. */
 export function classifyObserveFailure(input: {
   key: string;

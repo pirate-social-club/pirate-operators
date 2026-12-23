@@ -342,7 +342,7 @@ sudo ufw status
 
 If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
 
-Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, note its name. On a fresh Ubuntu server it is often the administrator’s own account. That works, and you name it as `serviceUser` below. If it belongs to something else, use another server.
+Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
 
 Copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
 
@@ -371,14 +371,15 @@ Write `choices.json` beside the program. Set `hostname`, and beside it `hnsHostn
   "communityKey": "<COMMUNITY_KEY>",
   "shipment": { "directory": "/home/<administrator>/shipment", "sha256": "<shipmentSha256>" },
   "features": ["study", "karaoke", "dance"],
-  "installDocker": true,
-  "serviceUser": "pirate"
+  "installDocker": true
 }
 ```
 
+Leave `serviceUser` out. Setup then uses the account that has user ID `1000`, or creates `pirate` if there is none. If you name an account, it must be the one with that ID.
+
 `installDocker` installs Ubuntu’s `docker.io` when Docker is missing. Setup downloads the pinned Caddy 2.11.9 from GitHub and checks it. To use a copy you already have, add its path as `caddy`. Local ports default to `8789` for the Wizard, `8790` behind it and `29443` for the application. Change them with `ports` only if one is in use.
 
-Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. Setup only reads and never holds a package itself. With `installDocker` this normally happens once, right after the installation: run the command, then setup again. Held packages get no security updates on their own, so plan them as [an approved Docker change](../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
+Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. When setup installs Docker itself, it holds the packages it added, normally `docker.io`, `containerd` and `runc`, prints them as `dockerPackagesHeld` and goes on. If Docker was already there, it changes nothing and only refuses. Held packages get no security updates on their own, so plan them as [an approved Docker change](../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
 
 A community with a Handshake or ENS name can add two more fields here. Leave both out otherwise.
 
@@ -968,7 +969,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Send the key again and rerun |
+| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops. Send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |

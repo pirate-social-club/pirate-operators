@@ -235,7 +235,7 @@ test("setup accepts telegram as a choice and makes its state folder only then", 
   const setup = async (features: string[]) => {
     await rm(join(base, "state"), { recursive: true, force: true });
     await writeFile(file, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10",
-      shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) }, features }));
+      shipment: { directory: "/srv/shipment", sha256: "1".repeat(64) }, features, serviceUser: "pirate" }));
     const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
 import importlib.util, json, sys
 from pathlib import Path
@@ -568,8 +568,11 @@ test("setup removes the provider key file on every exit", async t => {
     return { code, killed, output };
   };
   assert.deepEqual(await attempt("finish"), { code: 0, killed: null, output: "" });
-  assert.equal((await attempt("pause")).code, 3);
-  assert.equal((await attempt("refusal")).code, 1);
+  // A run that stops says that the key has to be sent again.
+  const again = { recognitionKey: "Every run removes recognition-key.json, also one that stops. Send the key again, then run setup again." };
+  const paused = await attempt("pause"), refused = await attempt("refusal");
+  assert.deepEqual([paused.code, JSON.parse(paused.output)], [3, { status: "some_pause", ...again }]);
+  assert.deepEqual([refused.code, JSON.parse(refused.output)], [1, { error: "some_refusal", ...again }]);
   assert.deepEqual(await attempt("crash"), { code: 1, killed: null, output: '{"error": "setup_failed", "type": "ValueError"}\n' });
   if (process.getuid!() !== 0) assert.match((await attempt("root")).output, /root_required/); // The unmodified program.
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) for (const way of ["reading", "running"]) {
@@ -639,6 +642,56 @@ except setup.Stop as stop:
   assert.deepEqual(JSON.parse(stdout), { error: "command_failed", command: "python3", exit: 1, reason: "some_fixed_code" });
 });
 
+// The real program up to its first step that needs the shipment. Only the account list is invented.
+const ACCOUNTS = `
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+import pathlib, types
+base, users, made = pathlib.Path(sys.argv[2]), json.loads(sys.argv[3]), []
+class Accounts:
+    def getpwuid(self, number):
+        if number not in users.values(): raise KeyError(number)
+        return types.SimpleNamespace(pw_name=next(name for name in users if users[name] == number), pw_gid=number)
+sys.modules["web2_host_setup_host"].pwd = Accounts()
+class Machine(m.Host):
+    setup = base / "s"
+    def check(self): pass
+    def own(self, path): pass
+    def identity(self): return {}
+    def run(self, argv, **options):
+        made.append(argv[0].split("/")[-1] + " " + argv[-1])
+        if argv[0].endswith("useradd"): users[argv[-1]] = 1000
+        return 0, ""
+class Begins(m.Setup):
+    def space(self): pass
+    def together(self, *names): raise m.Stop("reached_shipment", user=self.fixed["serviceUser"], made=made)
+m.Setup = Begins
+sys.exit(m.main([str(base / "choices.json")], Machine()))
+`;
+
+test("setup uses the account that has user ID 1000, and creates one only if there is none", async t => {
+  const start = async (users: Record<string, number>, named: object = {}, base?: string) => {
+    base ??= await root(t);
+    await writeFile(join(base, "choices.json"), JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example",
+      serverIpv4: "203.0.113.10", shipment: { directory: base, sha256: "0".repeat(64) }, features: [], ...named }));
+    const { stderr } = await run("/usr/bin/python3", ["-I", "-B", "-c", ACCOUNTS, join(linux, "web2-host-setup-cli.py"), base,
+      JSON.stringify(users)]).then(() => assert.fail("it must stop"), (error: { stderr: string }) => error);
+    return JSON.parse(stderr) as object;
+  };
+  const reached = (user: string, ...made: string[]) => ({ error: "reached_shipment", user, made });
+  const wrong = { error: "service_user_must_be_uid_1000", existing: "ubuntu" };
+  assert.deepEqual(await start({ root: 0, ubuntu: 1000 }), reached("ubuntu"));
+  assert.deepEqual(await start({ ubuntu: 1000 }, { serviceUser: "ubuntu" }), reached("ubuntu"));
+  assert.deepEqual(await start({ ubuntu: 1000 }, { serviceUser: "pirate" }), wrong);
+  assert.deepEqual(await start({ "first.last": 1000 }), { error: "choices_service_user_invalid" });
+  assert.deepEqual(await start({}, { serviceUser: null }), { error: "choices_service_user_invalid" });
+  // The next run finds the account that this one made.
+  const base = await root(t);
+  assert.deepEqual(await start({ root: 0 }, {}, base), reached("pirate", "groupadd pirate", "useradd pirate"));
+  assert.deepEqual(await start({ root: 0, pirate: 1000 }, {}, base), reached("pirate"));
+  assert.deepEqual(await start({ root: 0, pirate: 1000 }, { serviceUser: "pirate" }, base), reached("pirate"));
+});
+
 // The real check before setup first uses Docker. The package tools' replies are
 // invented, in their real formats, and the next command shows that it passed.
 const HOLDS = `
@@ -661,7 +714,7 @@ try: getattr(setup, step)()
 except m.Stop as stop: print(json.dumps({"report": stop.report, "seen": seen}))
 `;
 
-test("setup refuses Docker packages that automatic updates could replace, and changes none itself", async () => {
+test("setup refuses Docker packages that automatic updates could replace, and changes none that were there", async () => {
   const packages = (...names: string[]) => [1, names.map(name => name + " installed\n").join("") + "runc not-installed\n"];
   const ubuntu = {
     present: true, "dpkg-query": packages("unattended-upgrades", "docker.io", "containerd"),
@@ -707,6 +760,42 @@ test("setup refuses Docker packages that automatic updates could replace, and ch
     assert.deepEqual(await check(change), passed, JSON.stringify(change));
   // A timer that is disabled but still running can fire once more.
   assert.equal((await check({ "systemctl is-enabled": [1, "disabled\n"] })).error, "docker_packages_not_held");
+});
+
+// Docker is missing at first. The package tools' replies are invented and change with the installation.
+const INSTALLS = `
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+before, seen, held, real = sys.argv[2].split(), [], [], m.os.path.exists
+installed = lambda: any("install" in argv for argv in seen)
+m.os.path.exists = lambda p: installed() if p == "/usr/bin/docker" else p == "/usr/bin/dpkg-query" or real(p)
+class Machine(m.Host):
+    def run(self, argv, **options):
+        seen.append(argv)
+        name, action = argv[0].split("/")[-1], argv[1]
+        if name == "dpkg-query":
+            return 1, "".join(p + " installed\\n" for p in {*before, *(["docker.io", "containerd", "runc"] if installed() else [])})
+        if name == "dpkg": return 0, "docker.io: /usr/bin/docker\\n"
+        if name == "apt-config": return 0, 'APT::Periodic::Unattended-Upgrade "1";\\n'
+        if name == "apt-mark" and action == "hold": held.extend(argv[2:])
+        if name == "apt-mark": return 0, "".join(p + "\\n" for p in held)
+        if name == "systemctl" and action == "enable": raise m.Stop("reached_docker")
+        return 0, "enabled\\n" if action == "is-enabled" else "active\\n" if action == "is-active" else ""
+setup = m.Setup(Machine(), {"hostname": "a.example", "installDocker": True})
+try: setup.engine()
+except m.Stop as stop: print(json.dumps({"report": stop.report, "held": held}))
+`;
+
+test("setup holds the Docker packages it installed, says so, and holds no package that was there before", async () => {
+  const install = async (...before: string[]) => {
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", INSTALLS, join(linux, "web2-host-setup-cli.py"),
+      ["unattended-upgrades", ...before].join(" ")]);
+    return stdout.trim().split("\n").map(row => JSON.parse(row) as object);
+  };
+  const all = ["containerd", "docker.io", "runc"], some = ["docker.io", "runc"];
+  assert.deepEqual(await install(), [{ dockerPackagesHeld: all }, { report: { error: "reached_docker" }, held: all }]);
+  assert.deepEqual(await install("containerd"), [{ dockerPackagesHeld: some }, { held: some,
+    report: { error: "docker_packages_not_held", packages: ["containerd"], remedy: "sudo apt-mark hold containerd" } }]);
 });
 
 test("funding is read from the right chain and never sent", async t => {
