@@ -16,7 +16,7 @@ import {
   syncPublicPosts,
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
-import type { PostsProfile } from "../packages/community/post-chain.ts";
+import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
@@ -105,18 +105,25 @@ export async function publicSongs(
       "posts_not_confirmed",
       503,
     );
+  }
+  const sameSnapshot = async () => {
+    if (!snapshot) return;
     const block = await ports.client.getBlock({ blockNumber: head });
     insist(block.hash === snapshot.blockHash, "video_head_changed", 503);
-  }
-  const records = await indexedPublicPosts(
-    db,
-    ports.client,
-    ports.profile,
-    history,
-    config,
-    head,
-    postId,
-  );
+  };
+  // Asked together. A replaced block is still the first reason to refuse.
+  const [, records] = await together([
+    sameSnapshot(),
+    indexedPublicPosts(
+      db,
+      ports.client,
+      ports.profile,
+      history,
+      config,
+      head,
+      postId,
+    ),
+  ]);
   const visible:typeof records=[];
   for(const record of records) {
     if(record.post.schema==="pirate.community-post/4") {
@@ -130,10 +137,7 @@ export async function publicSongs(
     }
     visible.push(record);
   }
-  if (snapshot) {
-    const block = await ports.client.getBlock({ blockNumber: head });
-    insist(block.hash === snapshot.blockHash, "video_head_changed", 503);
-  }
+  await sameSnapshot();
   return visible;
 }
 type PublicPost = Awaited<ReturnType<typeof publicSongs>>[number]["post"];

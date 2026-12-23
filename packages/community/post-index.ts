@@ -1,11 +1,14 @@
 import { decodeEventLog, type Hex, type PublicClient } from "viem";
 import { canonical, insist, token } from "./common.ts";
+import { proofsAtOnce } from "./chain.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "./ipfs.ts";
 import {
+  checkPostsDeployment,
+  confirmedPostsHeight,
   postsAbi,
   publicationEvent,
-  verifiedPostsHead,
+  together,
   type PostsProfile,
 } from "./post-chain.ts";
 import {
@@ -67,27 +70,33 @@ export async function syncPublicPosts(
   current: CommunityConfig,
   transport?: IpfsTransport,
 ) {
-  const head = await verifiedPostsHead(client, profile, current);
+  const head = await confirmedPostsHeight(client, profile, current);
   let cursor = await loadCursor(db, profile),
     from = cursor ? BigInt(cursor.next_block) : profile.deploymentBlock;
-  if (cursor?.checkpoint_hash) {
-    const checkpoint = await client.getBlock({ blockNumber: from - 1n });
-    insist(
-      checkpoint.hash === cursor.checkpoint_hash,
-      "public_index_checkpoint_changed",
-      503,
-    );
-  }
+  const sameCheckpoint = async (block: bigint, hash: string) => {
+    const checkpoint = await client.getBlock({ blockNumber: block });
+    insist(checkpoint.hash === hash, "public_index_checkpoint_changed", 503);
+  };
+  // The log search waits: a replaced checkpoint must refuse before any search.
+  await together([
+    checkPostsDeployment(client, profile, current, head),
+    cursor?.checkpoint_hash
+      ? sameCheckpoint(from - 1n, cursor.checkpoint_hash)
+      : undefined,
+  ]);
   for (let page = 0; page < 8 && from <= head; page++) {
     const to = from + 9999n < head ? from + 9999n : head;
-    const logs = await client.getLogs({
-      address: profile.address,
-      event: postsAbi[3],
-      args: { communityId: current.communityId },
-      fromBlock: from,
-      toBlock: to,
-      strict: true,
-    });
+    const [logs, checkpoint] = await together([
+      client.getLogs({
+        address: profile.address,
+        event: postsAbi[3],
+        args: { communityId: current.communityId },
+        fromBlock: from,
+        toBlock: to,
+        strict: true,
+      }),
+      client.getBlock({ blockNumber: to }),
+    ]);
     // Video revisions share the contract but never enter the song index.
     const songs = logs.filter((log) => log.args.kind === 0);
     insist(songs.length <= 100, "public_index_page_too_large", 503);
@@ -145,8 +154,7 @@ export async function syncPublicPosts(
           ),
       );
     }
-    const checkpoint = await client.getBlock({ blockNumber: to }),
-      guard = token();
+    const guard = token();
     insist(checkpoint.hash, "public_index_block_unavailable", 503);
     const condition = cursor
       ? "EXISTS(SELECT 1 FROM chain_scan_state WHERE chain_id=? AND contract_address=? AND next_block=? AND checkpoint_hash IS ?)"
@@ -187,13 +195,9 @@ export async function syncPublicPosts(
         "public_index_progress_changed",
         503,
       );
-      const canonicalCheckpoint = await client.getBlock({
-        blockNumber: BigInt(advanced.next_block) - 1n,
-      });
-      insist(
-        canonicalCheckpoint.hash === advanced.checkpoint_hash,
-        "public_index_checkpoint_changed",
-        503,
+      await sameCheckpoint(
+        BigInt(advanced.next_block) - 1n,
+        advanced.checkpoint_hash,
       );
       cursor = advanced;
       from = BigInt(advanced.next_block);
@@ -208,6 +212,8 @@ export async function syncPublicPosts(
   const saved = await loadCursor(db, profile);
   return { caughtUp: !!saved && BigInt(saved.next_block) > head, head };
 }
+/** Songs a batching client proves at once. Each needs three chain reads. */
+const SONG_PROOFS = 16;
 /** Cached bytes remain tied to the current confirmed contract state and their
  * canonical block. Private accounts and processing jobs are not feed sources. */
 export async function indexedPublicPosts(
@@ -228,12 +234,11 @@ export async function indexedPublicPosts(
         ...(postId ? [postId] : []),
         head.toString(),
       )
-      .all<IndexedPost>(),
-    result = [];
-  for (const row of rows.results) {
+      .all<IndexedPost>();
+  const prove = async (row: IndexedPost) => {
     const event = eventFor(row, profile);
     if (quarantined(event, BigInt(row.block_number), history, current))
-      continue;
+      return [];
     const [onchain, block, receipt] = await Promise.all([
       client.readContract({
         address: profile.address,
@@ -295,11 +300,19 @@ export async function indexedPublicPosts(
       (c) => c.configurationRevision === row.configuration_revision,
     );
     insist(config, "publication_configuration_missing", 503);
-    result.push({
+    return [{
       post: validatePostForEvent(JSON.parse(row.manifest_json), event, config),
       transactionHash: row.transaction_hash,
       blockNumber: row.block_number,
-    });
-  }
+    }];
+  };
+  const result: Awaited<ReturnType<typeof prove>> = [];
+  const songProofs = proofsAtOnce(client, SONG_PROOFS);
+  for (let at = 0; at < rows.results.length; at += songProofs)
+    result.push(
+      ...(await together(
+        rows.results.slice(at, at + songProofs).map(prove),
+      )).flat(),
+    );
   return result;
 }

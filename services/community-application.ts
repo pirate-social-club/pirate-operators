@@ -923,7 +923,7 @@ function dependencies(
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
   const client = megaethReadClient((method, ms) =>
-    timing.record(`rpc_${method}`, ms),deployment.rpcUrl
+    timing.record(`rpc_${method}`, ms),deployment.rpcUrl,true
   );
   const content=communityIpfsTransport(deployment);
   const transport = (request: Request) =>
