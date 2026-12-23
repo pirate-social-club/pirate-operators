@@ -337,6 +337,9 @@ test(
       publicationConsent: "pirate.public-video/1",
     });
     assert.equal(adds, 1);
+    // The reply to the first pin was lost. A quick look is asked for, and it
+    // finds that pin instead of adding the file again.
+    assert.equal(wakes.at(-1), 2);
     assert.equal((await f.service.feed()).items.length, 1);
     await f.service.process(record.id);
     assert.equal(adds, 2);
