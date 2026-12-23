@@ -113,7 +113,7 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
       });
     },
     async readBroadcast(id: string): Promise<LiveBroadcastView> {
-      const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}`);
+      const reply = await call<LiveBroadcastReadResponse>(`/api/live/broadcast/${id}`, { signal: AbortSignal.timeout(4_000) });
       return reply.broadcast;
     },
     async uploadFile(id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata): Promise<void> {

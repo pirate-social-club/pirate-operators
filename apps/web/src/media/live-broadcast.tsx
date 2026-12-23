@@ -31,8 +31,18 @@ export class LiveStorageCheckFailed extends Error {}
 type HostPhase =
   | { phase: "preview" | "starting" }
   | { phase: "broadcasting" | "interrupted" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
-  | { phase: "ended"; broadcast: LiveBroadcastView; incomplete: boolean }
+  | { phase: "ended"; broadcast: LiveBroadcastView; incomplete: boolean; replay: Replay }
   | { phase: "blocked"; ending: LiveEndingText };
+
+type Replay = "saved" | "none" | "unknown";
+/** An ended stream may never have been published, so ended alone promises nothing. */
+function replayOf(ended: LiveBroadcastView, uploaded: readonly string[]): Replay {
+  // The service itself keeps a local recording, once it has the playlist.
+  if (ended.mediaTransport !== "swarm") return uploaded.includes("live.m3u8") ? "saved" : "none";
+  // The answer to a repeated End does not say what was published.
+  if (!ended.publication) return "unknown";
+  return ended.publication.finalConfirmedAtMs === undefined ? "none" : "saved";
+}
 
 /** Before the live starts: what stopped it, and what Try again does. */
 type Stall = LiveEndingText & (
@@ -182,7 +192,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setError("This live can’t be resumed. Close the camera.");
       return;
     }
-    if (current !== undefined) setPrevious(current);
+    if (current !== undefined) {
+      setPrevious(current);
+      // A start that failed beside another live says nothing about this one.
+      setStall(stopped => stopped?.retry === "start" && !sameHost(stopped.host, current) ? null : stopped);
+    }
     if (current !== null) refreshTimer = setTimeout(refreshActive, 2_000);
   };
   void refreshActive();
@@ -479,7 +493,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (reason === "live_capture_capability_unavailable") {
           leaveCamera({
             title: "Can’t stream from this browser",
-            line: "Open Live on another device." + (props.initialSetup ? " Don’t pay again." : ""),
+            line: props.initialSetup ? "Open Live on another device with this account. Don’t pay again." : "Open Live on another device.",
           });
           return;
         }
@@ -578,6 +592,21 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     setStream(null);
     void openPreview();
   };
+  const readReplay = (id: string) =>
+    ports.readBroadcast(id).then(read => replayOf(read, []), (): Replay => "unknown");
+  const checkReplay = async (id: string) => {
+    const replay = await readReplay(id);
+    if (!disposed) setHost(state => state.phase === "ended" ? { ...state, replay } : state);
+  };
+  /** Nothing was published, so the same storage can carry a new stream. */
+  const startAgain = () => {
+    setEncoderStoppedAtMs(undefined);
+    setStall(null);
+    setError("");
+    setHost({ phase: "preview" });
+    void openPreview();
+    void refreshActive();
+  };
   const endLive = async () => {
     const state = host();
     if (state.phase !== "broadcasting" && state.phase !== "interrupted") return;
@@ -618,7 +647,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       stopPulses?.();
       stopTracks(stream()?.getTracks() ?? []);
       setStream(null);
-      setHost({ phase: "ended", broadcast: ended, incomplete });
+      let replay = replayOf(ended, session.uploadedPaths());
+      if (replay === "unknown") replay = await readReplay(ended.id);
+      if (disposed) return;
+      setHost({ phase: "ended", broadcast: ended, incomplete, replay });
     } catch (failure) {
       if (disposed || phase() !== "ending") return;
       if (lossOfControl(failure)) return lostCamera(errorCode(failure));
@@ -873,18 +905,43 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         <Match when={ended()}>
           {(state) => (
             <div data-live-ended class="w-full" data-capture-encoder-stopped-at-ms={encoderStoppedAtMs() === undefined ? undefined : String(encoderStoppedAtMs())}>
-              <LiveEnding
-                action="View post"
-                href={postHref(state().broadcast)}
-                line={state().incomplete
-                  ? "The end of the recording may be incomplete."
-                  : `Watch the replay until ${watchUntil(state().broadcast.replayUntilMs)}.`}
-                onClose={props.onClose}
-                phase={phase()}
-                phone={phone()}
-                title="Live ended"
-                tone="done"
-              />
+              <Switch>
+                <Match when={state().replay === "saved"}>
+                  <LiveEnding
+                    action="View post"
+                    href={postHref(state().broadcast)}
+                    line={`Watch the replay until ${watchUntil(state().broadcast.replayUntilMs)}.` +
+                      (state().incomplete ? " The end of the recording may be incomplete." : "")}
+                    onClose={props.onClose}
+                    phase={phase()}
+                    phone={phone()}
+                    title="Live ended"
+                    tone="done"
+                  />
+                </Match>
+                <Match when={state().replay === "none"}>
+                  <LiveEnding
+                    action={props.initialSetup ? "Start again" : "Close"}
+                    line={"No replay was saved." + (props.initialSetup ? " You can use your storage again." : "")}
+                    onAction={props.initialSetup ? startAgain : props.onClose}
+                    onClose={props.onClose}
+                    phase={phase()}
+                    phone={phone()}
+                    title="Live ended"
+                  />
+                </Match>
+                <Match when={state().replay === "unknown"}>
+                  <LiveEnding
+                    action="Check again"
+                    line="Couldn’t check the replay."
+                    onAction={() => void checkReplay(state().broadcast.id)}
+                    onClose={props.onClose}
+                    phase={phase()}
+                    phone={phone()}
+                    title="Live ended"
+                  />
+                </Match>
+              </Switch>
             </div>
           )}
         </Match>
