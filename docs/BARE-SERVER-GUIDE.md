@@ -1829,6 +1829,8 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | What you see | What to do |
 | --- | --- |
 | “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, open the current link again. Once the permanent site runs, the administrator runs [`sudo community-open`](#open-the-setup-page-again) |
+| “That code didn’t work” | Copy the code again from the last line of the file. Ten wrong tries lock the page for 30 minutes |
+| “Code expired” or “Too many tries” | During setup, wait for the next code as in “Open the Wizard”. Once the permanent site runs, the administrator runs [`sudo community-open`](#open-the-setup-page-again) |
 | “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
 | “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
 | “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |

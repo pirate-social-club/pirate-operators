@@ -84,7 +84,19 @@ test("operator saves the media token, loses the reply, and recovers the same gen
     const field = page.getByLabel("Filebase key");
     await expect(field).toHaveAttribute("type", "password");
     await expect(field).toHaveValue("");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Enter a key.", { exact: true })).toBeVisible();
     f.filebase.accepted.set("token-alpha", 3);
+
+    // Filebase does not answer: nothing is saved, and the key stays to try again.
+    f.filebase.unavailable = true;
+    await field.fill("token-alpha");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Couldn’t reach Filebase. Try again.", { exact: true })).toBeVisible();
+    await expect(field).toHaveValue("token-alpha");
+    expect((await f.state()).mediaStorage?.state).toBe("empty");
+    f.filebase.unavailable = false;
+    f.filebase.calls.length = 0;
 
     // Drop the first save reply after the server has committed, and the
     // reconcile that follows it: the browser never sees the outcome.

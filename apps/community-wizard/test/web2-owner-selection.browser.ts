@@ -537,6 +537,9 @@ test("Approval 4 says under Details who decides dance results, and until when", 
         confirmedOnChain: false, pending: false, waitingForSafeBlock: false, live: false, expiresAtSeconds: null, restartElapsedMs: null };
       await route.fulfill({ response, json: body });
     });
+    await page.route("**/api/web2/activation-reconcile", (route) => route.fulfill({
+      status: 409, json: { code: "web2_activation_transaction_required", error: "" },
+    }));
     await page.reload();
     await expect(heading("Turn on Study, Karaoke, and Dance")).toBeVisible({ timeout: 15_000 });
     const details = page.locator("main details");
@@ -550,6 +553,97 @@ test("Approval 4 says under Details who decides dance results, and until when", 
       await page.setViewportSize({ width, height });
       expect(await page.evaluate(setupLayoutProblems, { rail }), `activate-details at ${width}`).toEqual([]);
     }
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("Approval 4 is offered only while the chain has none, and one that took effect is never asked again", async ({ page, context }) => {
+  test.setTimeout(180_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ publishing: true, signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+  try {
+    const { heading, initiateWindow } = await driveToPublishApproval(page, context, f);
+    await initiateWindow("Approve");
+    await expect.poll(async () => (await f.state()).publishing?.live && (await f.state()).publishing?.attached, { timeout: 20_000 }).toBe(true);
+
+    // This fixture has no Dance contract, so approval 4 and the chain's answer
+    // are scripted here. The server's own look has its tests in wizard-durability-w1.
+    const { selection } = await f.state();
+    const batch = batchFor({ controller: selection!.controller.toLowerCase() as `0x${string}`, from: 1_800_000_000n });
+    let prepared = false, active = false, finished = false;
+    const asked: string[] = [];
+    const answer = async () => {
+      const body = await (await context.request.get(f.origin + "/api/web2/state")).json();
+      body.view.activation = { required: true, prepared, requestDigest: prepared ? hashJson(batch) : null,
+        batch: prepared ? batch : null, transactionHash: finished ? "0x" + "a".repeat(64) : null,
+        confirmedOnChain: finished, pending: false, waitingForSafeBlock: false, live: finished,
+        expiresAtSeconds: null, restartElapsedMs: null };
+      return body;
+    };
+    await page.route("**/api/web2/state", async (route) => route.fulfill({ json: await answer() }));
+    await page.route("**/api/web2/activation-*", async (route) => {
+      const action = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      asked.push(action);
+      if (action === "activation-prepare") prepared = true;
+      else if (active) finished = true;
+      else return route.fulfill({ status: 409, json: { code: "web2_activation_transaction_required", error: "" } });
+      await route.fulfill({ json: await answer() });
+    });
+    // The wallet never answers here, so only closing the window ends an approval.
+    await context.route("https://account.megaeth.com/**", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+    const approval = heading("Turn on Study, Karaoke, and Dance");
+    // What follows a finished approval 4.
+    const next = heading("Connect Telegram");
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+
+    // The normal way: preparing has read the chain, so nothing is read again.
+    await page.reload();
+    await expect(approval).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toBeEnabled();
+    expect(asked).toEqual(["activation-prepare"]);
+
+    // A page that opens on a prepared approval looks once, then offers it.
+    await page.reload();
+    await expect(approval).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toBeEnabled();
+    expect(asked).toEqual(["activation-prepare", "activation-reconcile"]);
+
+    // The window closes early and nothing was sent: it can be given again.
+    const closeEarly = async () => {
+      const opening = page.waitForEvent("popup");
+      await approve.click();
+      const popup = await opening;
+      // Closed before its page has loaded, a window here is only missed by the
+      // 10 second limit, which has its own error. So it has the request first.
+      await expect(popup.getByText("Confirm in MOSS…", { exact: true })).toBeVisible();
+      await popup.close();
+    };
+    await closeEarly();
+    await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toBeEnabled();
+    expect(asked).toHaveLength(3);
+
+    // It closes early although the approval was sent: setup finishes with it.
+    active = true;
+    await closeEarly();
+    await expect(next).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toHaveCount(0);
+    expect(asked).toHaveLength(4);
+
+    // The same when the page is opened again before setup knew of it.
+    finished = false;
+    await page.reload();
+    await expect(next).toBeVisible({ timeout: 15_000 });
+    expect(asked.slice(1).every((action) => action === "activation-reconcile")).toBe(true);
+    expect(asked).toHaveLength(5);
+    expect(context.pages()).toHaveLength(1);
+    await skipTelegramStep(page);
+    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.close();

@@ -42,6 +42,7 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await expect(heading("Connect your domain")).toBeVisible();
     const challenge = (await f.state()).dns!.challenge!;
     f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
+    f.dnsAnswers.a.set(f.communityHostname, ["203.0.113.10"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
     await expect(heading("Addresses")).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
@@ -127,6 +128,7 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     await key.fill("sk_fixture_speech_alpha");
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByText("Couldn’t reach ElevenLabs. Try again.", { exact: true })).toBeVisible();
+    await expect(key).toHaveValue("sk_fixture_speech_alpha");
     expect((await f.state()).speechCredential).toEqual({ state: "empty" });
     f.elevenlabs.unavailable = false;
 

@@ -824,6 +824,8 @@ export async function launchWeb2LocalInstallation(
       pairingSecret: secret,
       pairingNonceDirectory: runtime.pairingNonceDirectory,
       ownerLink: () => readOwnerLinkRequest(runtime.installationId),
+      // The attended setup shows its code in a terminal or in its private file.
+      siteRuns: !(process.stdin.isTTY === true && process.stdout.isTTY === true) && !isPrivateOutputFile(1),
       assertHeld: () => inputs.binding.lease.assertHeld(),
       beforeListen: () =>
         installation.resumeOriginal(hadRenewalCutover ? undefined : startupScope),

@@ -10,6 +10,7 @@ import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
 import {
   attachInteractivePairingTerminal,
   OPERATOR_SESSION_TTL_MS,
+  MAX_PAIRING_ATTEMPTS,
   PAIRING_CODE_TTL_MS,
 } from "../deploy/linux/paired-operator-session.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
@@ -390,15 +391,21 @@ test("browser document navigation on expired pairing or session returns clean 40
   });
   t.after(() => paired.close());
 
-  const assertCleanHtml403 = (res: Response, bodyText: string) => {
+  const assertCleanHtml403 = (res: Response, bodyText: string, refused?: string) => {
     assert.equal(res.status, 403);
     assert.equal(res.headers.get("content-type"), "text/html; charset=utf-8");
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.equal(res.headers.get("referrer-policy"), "same-origin");
-    assert.match(bodyText, /Pairing code required/);
-    assert.match(bodyText, /Only one browser can be connected at a time, and a private window counts as another one\./);
-    assert.match(bodyText, /your setup is saved.*you need a new code/);
-    assert.match(bodyText, /<a href="\/">Open pairing page<\/a>/);
+    if (refused) {
+      // The code is what is wrong, so nothing is said about another browser.
+      assert.match(bodyText, new RegExp(`<h1>${refused}</h1>`));
+      assert.doesNotMatch(bodyText, /another browser/);
+    } else {
+      assert.match(bodyText, /Pairing code required/);
+      assert.match(bodyText, /Only one browser can be connected at a time, and a private window counts as another one\./);
+      assert.match(bodyText, /your setup is saved.*you need a new code/);
+    }
+    assert.match(bodyText, refused === "That code didn’t work" ? /<form method="post" action="\/pair">/ : /<a href="\/">Open pairing page<\/a>/);
     assert.equal(bodyText.includes("operator_authorization_required"), false);
     for (const name of res.headers.keys()) {
       assert(
@@ -471,6 +478,21 @@ test("browser document navigation on expired pairing or session returns clean 40
   };
   const encodedInitialCode = new URLSearchParams({ code: initialCode }).toString();
 
+  // A wrong code says so, and the right one can be entered at once. The last
+  // allowed wrong one says that no more are taken.
+  const wrongCode = new URLSearchParams({ code: "wrong" }).toString();
+  const enter = (body: string) => rawRequest("POST", "/pair", { ...navHeaders, Origin: paired.origin }, body);
+  for (let tries = 1; tries < MAX_PAIRING_ATTEMPTS; tries++) {
+    const wrong = await enter(wrongCode);
+    assertCleanHtml403(wrong.res, wrong.text, "That code didn’t work");
+  }
+  const lastTry = await enter(wrongCode);
+  assertCleanHtml403(lastTry.res, lastTry.text, "Too many tries");
+  const lockedOut = await enter(encodedInitialCode);
+  assertCleanHtml403(lockedOut.res, lockedOut.text, "Too many tries");
+  const lockedRoot = await rawRequest("GET", "/", navHeaders);
+  assertCleanHtml403(lockedRoot.res, lockedRoot.text, "Too many tries");
+
   // Expire the initial 30-minute pairing window.
   advance(PAIRING_CODE_TTL_MS);
 
@@ -480,13 +502,13 @@ test("browser document navigation on expired pairing or session returns clean 40
     { ...navHeaders, Origin: paired.origin },
     encodedInitialCode,
   );
-  assertCleanHtml403(expiredPostNav.res, expiredPostNav.text);
+  assertCleanHtml403(expiredPostNav.res, expiredPostNav.text, "Code expired");
 
   const expiredRootNav = await rawRequest("GET", "/", navHeaders);
-  assertCleanHtml403(expiredRootNav.res, expiredRootNav.text);
+  assertCleanHtml403(expiredRootNav.res, expiredRootNav.text, "Code expired");
 
   const expiredSetupNav = await rawRequest("GET", "/?setup=linux-web2", navHeaders);
-  assertCleanHtml403(expiredSetupNav.res, expiredSetupNav.text);
+  assertCleanHtml403(expiredSetupNav.res, expiredSetupNav.text, "Code expired");
 
   // A link clicked on another website is refused with words, and without the form.
   // A cross-site or originless POST /pair must still receive exact JSON 403.
