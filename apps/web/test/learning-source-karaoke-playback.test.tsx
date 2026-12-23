@@ -167,6 +167,26 @@ test("closing leaves at once before singing and asks first during it", async () 
   expect(onExit).toHaveBeenCalledTimes(2);
 });
 
+test("a take that ends behind the stop question does not ask again on the next take", async () => {
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  const { host, setStatus } = mount();
+  const dialog = () => document.body.querySelector('[role="dialog"]');
+  for (const end of ["ended", "error"] as const) {
+    setStatus("active");
+    flush();
+    expect(dialog()).toBeNull();
+    host.querySelector<HTMLButtonElement>('button[aria-label="Exit karaoke"]')!.click();
+    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Stop singing?"));
+    setStatus(end);
+    await vi.waitFor(() => expect(dialog()).toBeNull());
+  }
+  setStatus("active");
+  flush();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(dialog()).toBeNull();
+});
+
 test("keeps route recovery status visible and actionable while a take is active", async () => {
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
