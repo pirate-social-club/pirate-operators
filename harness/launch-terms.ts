@@ -37,12 +37,13 @@ type Terms = Awaited<ReturnType<typeof termsFrom>>["terms"];
 /** Below this the site would stop too early, and nothing raises signed terms. */
 const FEW_SONGS = 1000n;
 /** How many songs each limit is enough for, if songs were all that used it. A
- * song is at most 25 MiB, is stored as three files, is identified once, and
- * needs four recognition requests when nothing has to be repeated. */
+ * song is stored as three files of at most 25 MiB each, uses two song checks
+ * (its identification and the check of its own catalog entry), and four
+ * recognition effects when nothing has to be repeated. */
 export function lowLimits({ limits, quotas }: Terms) {
   const enough: [string, bigint][] = [
     ["songs", BigInt(limits.songs)], ["pinAdds", BigInt(limits.pinAdds) / 3n], ["pinBytes", BigInt(limits.pinBytes) / (25n * 1024n ** 2n)],
-    ["recognitionRequests", BigInt(limits.recognitionRequests)], ["postFeeWei", BigInt(limits.postFeeWei) / OWNER_POST_FEE_WEI],
+    ["recognitionRequests", BigInt(limits.recognitionRequests) / 2n], ["postFeeWei", BigInt(limits.postFeeWei) / OWNER_POST_FEE_WEI],
     ["quotas.service", BigInt(quotas.service) / 4n], ["quotas.community", BigInt(quotas.community) / 4n],
   ];
   return enough.filter(([, songs]) => songs < FEW_SONGS).map(([name, songs]) =>

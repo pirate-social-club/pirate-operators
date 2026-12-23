@@ -933,7 +933,7 @@ Where the example shows a text for `policy`, `recognition` or `source`, put the 
 
 ### Publishing terms
 
-Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The numbers are examples.
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The limits and quotas shown are the largest that are accepted. Keep them: signed terms cannot be raised later, and what protects the money is the small balance of the publisher wallet. The dates are examples. The command warns when a limit is enough for fewer than 1000 songs. [Publishing limits](self-hosting/publishing-limits.md) says what each one counts and what happens at its end.
 
 ```json
 {
@@ -951,8 +951,8 @@ Every site needs these, for step 9. Write them now, as `TERMS`, and have the own
 
 | Field | Meaning |
 | --- | --- |
-| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops, so ten songs in ten years is only an example |
-| `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. The example is 0.01 test ETH for all ten songs together |
+| `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period. At any of these limits publishing stops |
+| `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. A post reserves at most 0.00003 ETH and gets back what it did not cost |
 | `requestCap` | Moderation requests, from `1` to `100` |
 | `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
 

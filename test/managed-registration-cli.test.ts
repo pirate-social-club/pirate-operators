@@ -181,11 +181,12 @@ function makeBaseInput(overrides?: {
         : {}),
       ...(overrides?.expiresAt !== undefined ? { expiresAt: overrides.expiresAt } : {}),
       limits: {
-        songs: overrides?.songs ?? 10,
-        pinAdds: 100,
-        pinBytes: overrides?.pinBytes ?? "1073741824",
-        recognitionRequests: 50,
-        postFeeWei: overrides?.postFeeWei ?? "10000000000000000",
+        // The largest limits that may be signed, as the guide shows them.
+        songs: overrides?.songs ?? 100_000,
+        pinAdds: 1_000_000,
+        pinBytes: overrides?.pinBytes ?? "109951162777600",
+        recognitionRequests: 100_000,
+        postFeeWei: overrides?.postFeeWei ?? "10000000000000000000",
       },
     },
     configurationSha256: hashText("k2-managed-registration-config-1"),

@@ -32,7 +32,7 @@ test("the terms record has one digest and refuses an incomplete or loose record"
   assert.deepEqual(recorded, { ok: true, termsDigest: digest, terms, windowSeconds: 315_360_000 });
   // Every limit of these terms is small, and each is named with the songs it is enough for.
   assert.deepEqual(warnings.map((line: string) => /^(\S+) is enough for about (\d+) songs/.exec(line)?.slice(1)), [["songs", "2"], ["pinAdds", "3"],
-    ["pinBytes", "0"], ["recognitionRequests", "8"], ["postFeeWei", "3"], ["quotas.service", "250"], ["quotas.community", "125"]]);
+    ["pinBytes", "0"], ["recognitionRequests", "4"], ["postFeeWei", "3"], ["quotas.service", "250"], ["quotas.community", "125"]]);
   // People copy the examples, so a site made from one must not stop early.
   for (const [guide, title] of [["docs/BARE-SERVER-GUIDE.md", "### Publishing terms"], ["docs/self-hosting/launch-commands.md", "## Launch terms"]] as const) {
     const example = (await readFile(guide, "utf8")).split(title + "\n")[1]!.split("```json\n")[1]!.split("```")[0]!;
