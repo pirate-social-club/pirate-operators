@@ -1,8 +1,9 @@
 import { createEffect, createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
-import type { Hex, TypedDataDefinition } from "viem";
+import type { Address, Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
 import { checkUntilAnswered, type Checking } from "../../../packages/page/check-until-answered.ts";
-import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
+import type { Web2ActivationBatchData, Web2Wallet } from "../../../deploy/linux/web2-operator-inputs.ts";
+import type { OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import {
   AddCommunityAddressPage,
   CommunityDomainsPage,
@@ -15,11 +16,14 @@ import { createWeb2SigningWindow } from "./web2-signing-window.ts";
 import {
   advancePublishingClockAnchor,
   createPublishingClockAnchor,
-  isExpiredPreparedPublishing,
-  isFuturePreparedPublishing,
   publishingClockNow,
+  publishingOffer,
   publishingReview,
+  publishingTerms,
+  publishingWindow,
   requireCurrentPublishing,
+  requireSameSetup,
+  requireShownTerms,
   type PublishingClockAnchor,
 } from "./web2-publishing-review.ts";
 import { createWeb2WizardClient, type Web2Action, type Web2Snapshot } from "./web2-api.ts";
@@ -130,6 +134,12 @@ class WalletError extends Error {
     super(message);
   }
 }
+const signatureFrom = (result: Awaited<ReturnType<Web2Wallet["signTypedData"]>>): string => {
+  if (result.status === "cancelled") throw new WalletError("not-finished", "Signing cancelled.");
+  if (result.status === "error") throw walletError(result.code);
+  return result.signature;
+};
+
 const walletError = (code: string) =>
   new WalletError(
     code === "web2_wallet_signing_unavailable"
@@ -219,25 +229,28 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const review = createMemo(() => {
     const v = view();
     if (!v || v.publishing?.authorized === true) return;
-    if (v.publishing === null) return "prepare" as const;
+    const terms = publishingTerms(v);
+    if (!terms) return;
     const anchor = publishingAnchor();
     const nowSeconds = anchor ? publishingClockNow(anchor) : Date.now() / 1000;
-    if (isExpiredPreparedPublishing(v, nowSeconds) || expiredGrant() === v.publishing.authorization.expiresAt) {
-      return "expired" as const;
-    }
-    if (isFuturePreparedPublishing(v, nowSeconds)) {
-      return "not-started" as const;
-    }
+    if (expiredGrant() === terms.expiresAt) return "expired" as const;
+    const closed = publishingWindow(v, nowSeconds);
+    if (closed) return closed;
     try {
-      return publishingReview(v, nowSeconds);
+      return v.publishing ? publishingReview(v, nowSeconds) : publishingOffer(v, nowSeconds);
     } catch {
       // An incomplete or inconsistent original cannot be displayed for consent.
     }
     return "unavailable" as const;
   });
+  const shownTerms = () => {
+    const shown = review();
+    return typeof shown === "object" ? shown : undefined;
+  };
   createEffect(
     () => {
-      const end = typeof review() === "object" ? view()?.publishing?.authorization.expiresAt : undefined;
+      const v = view();
+      const end = v && typeof review() === "object" ? publishingTerms(v)?.expiresAt : undefined;
       return end ? { end, anchor: publishingAnchor() } : undefined;
     },
     (active) => {
@@ -303,11 +316,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     view()?.enrollment?.operations.filter((op) => op.kind === kind) ?? [];
   const registrationConsumed = () => operations("registration")[0]?.state === "consumed";
 
-  type PublishingGuard = Parameters<typeof createWeb2SigningWindow>[0]["publishing"];
-  const wallet = (publishing?: PublishingGuard) => {
+  const wallet = () => {
     const signingOrigin = view()?.signingOrigin;
     if (!signingOrigin) throw new WalletError("signing-unavailable", "web2_wallet_signing_unavailable");
-    return createWeb2SigningWindow({ signingOrigin, publishing });
+    return createWeb2SigningWindow({ signingOrigin });
   };
   async function checkSigningPreflight() {
     const current = snapshot();
@@ -513,15 +525,98 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     },
   );
 
-  async function sign(data: unknown, requestDigest = hashJson(data), publishing?: PublishingGuard): Promise<string> {
-    const result = await wallet(publishing).signTypedData({
+  async function sign(data: unknown): Promise<string> {
+    return signatureFrom(await wallet().signTypedData({
       expectedController: view()!.selection!.controller,
-      requestDigest: requestDigest as `0x${string}`,
+      requestDigest: hashJson(data) as Hex,
       data: data as TypedDataDefinition,
+    }));
+  }
+  /** Approval 3. Nothing is sent before the owner presses Approve. The press
+   * reserves the signing window, fixes the limits unless another tab already
+   * did, and stops before the signature if they are not the ones shown here. */
+  async function approvePublishing(shown: Web2WizardView, terms: OwnerBudgetGrant): Promise<Web2Snapshot> {
+    let session = sessionAnchor();
+    let clockAnchor = publishingAnchor();
+    let approved = shown.publishing ? shown : undefined;
+    // Another tab can finish this approval first. Then there is nothing left to sign here.
+    let done: Web2Snapshot | undefined;
+    const requireOpen = (current: Web2Snapshot) => {
+      if (!current.view.publishing?.authorized) return current;
+      done = current;
+      throw Error("web2_owner_review_changed");
+    };
+    const now = () => (clockAnchor ? publishingClockNow(clockAnchor) : Date.now() / 1000);
+    const checkCurrent = () => {
+      if (session && remainingSessionSeconds(session) === 0)
+        throw Object.assign(Error("Setup session expired. Reload the page."), { status: 403 });
+      if (now() < terms.validFrom || now() >= terms.expiresAt || expiredGrant() === terms.expiresAt)
+        throw Error("web2_owner_review_changed");
+    };
+    const keep = (current: Web2Snapshot) => {
+      if (current.sessionRemainingSeconds !== undefined) session = createSessionAnchor(current.sessionRemainingSeconds);
+      if (current.serverTimeSeconds !== undefined)
+        clockAnchor = clockAnchor
+          ? advancePublishingClockAnchor(clockAnchor, current.serverTimeSeconds)
+          : createPublishingClockAnchor(current.serverTimeSeconds);
+      checkCurrent();
+      return current;
+    };
+    const read = async () => keep(await api.state());
+    /** Waits for another tab's request to end. */
+    const settled = async () => {
+      let current = await read();
+      for (let turn = 0; current.view.busy && turn < 180; turn++) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        current = await read();
+      }
+      return current;
+    };
+    const prepareOnce = async () => {
+      let current = requireOpen(await settled());
+      requireSameSetup(shown, current.view);
+      requireShownTerms(terms, current.view);
+      if (current.view.publishing === null) {
+        try {
+          current = keep(await api.send(
+            "publishing-prepare", { ownerWallet: shown.selection!.controller, rolesReviewed: true }, current,
+          ));
+        } catch (error) {
+          if ((error as { code?: string }).code !== "web2_revision_changed") throw error;
+          current = requireOpen(await settled());
+          if (current.view.publishing === null) throw error;
+        }
+        requireSameSetup(shown, current.view);
+        requireShownTerms(terms, current.view);
+      }
+      publishingReview(current.view, now());
+      setSnapshot(current);
+      return current.view;
+    };
+    checkCurrent();
+    const result = await wallet().signPublishing({
+      checkCurrent,
+      async prepare() {
+        if (approved) requireCurrentPublishing(approved, requireOpen(await read()).view, now());
+        else approved = await prepareOnce();
+        const { typedData, requestDigest } = approved.publishing!;
+        return {
+          data: typedData as unknown as TypedDataDefinition,
+          requestDigest: requestDigest as Hex,
+          expectedController: approved.selection!.controller as Address,
+        };
+      },
+    }).catch((error) => {
+      if (!done) throw error;
     });
-    if (result.status === "cancelled") throw new WalletError("not-finished", "Signing cancelled.");
-    if (result.status === "error") throw walletError(result.code);
-    return result.signature;
+    if (done) return done;
+    const signature = signatureFrom(result!);
+    const current = await read();
+    if (current.view.publishing?.authorized) return current;
+    requireCurrentPublishing(approved!, current.view, now());
+    return api.send("publishing-authorize", {
+      signature, requestDigest: approved!.publishing!.requestDigest, reviewed: true,
+    }, current);
   }
   async function executeActivationBatch(
     data: Web2ActivationBatchData,
@@ -1354,6 +1449,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         expired?: boolean;
       }
     | { page: "publishing-gap" }
+    | { page: "publishing-stopped"; kind: "expired" | "unavailable" }
     | { page: "cant-continue" }
     | { page: "live"; origin: string };
   const stage = (): Stage => {
@@ -1578,55 +1674,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     if (topups.some((op) => op.state === "dispatched"))
       return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
     // Registration is recorded and nothing is pending, so the owner may leave.
-    if (!publishing && v.publishingDelivery === "waiting") return { page: "publishing-gap" };
-    if (!publishing) {
-      const controller = v.selection!.controller;
-      return {
-        page: "approve",
-        kind: "publish",
-        approve: () => send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true }),
-      };
+    if (!publishing?.authorized) {
+      const shown = review();
+      if ((!publishing && v.publishingDelivery === "waiting") || shown === "not-started") return { page: "publishing-gap" };
+      if (shown === "expired" || shown === "unavailable") return { page: "publishing-stopped", kind: shown };
+      // This server has no publishing to turn on.
+      const terms = publishingTerms(v);
+      if (!publishing && !terms) return { page: "cant-continue" };
+      return { page: "approve", kind: "publish", approve: () => approvePublishing(v, terms!) };
     }
-    if (!publishing.authorized)
-      return {
-        page: "approve",
-        kind: "publish",
-        approve: async () => {
-          const { validFrom, expiresAt } = publishing.authorization;
-          let session = sessionAnchor();
-          let clockAnchor = publishingAnchor();
-          const currentNow = () => (clockAnchor ? publishingClockNow(clockAnchor) : Date.now() / 1000);
-          const checkCurrent = () => {
-            if (session && remainingSessionSeconds(session) === 0)
-              throw Object.assign(Error("Setup session expired. Reload the page."), { status: 403 });
-            const now = currentNow();
-            if (now < validFrom || now >= expiresAt || expiredGrant() === expiresAt)
-              throw Error("web2_owner_review_changed");
-          };
-          const fresh = async () => {
-            const current = await api.state();
-            if (current.sessionRemainingSeconds !== undefined)
-              session = createSessionAnchor(current.sessionRemainingSeconds);
-            if (current.serverTimeSeconds !== undefined) {
-              clockAnchor = clockAnchor
-                ? advancePublishingClockAnchor(clockAnchor, current.serverTimeSeconds)
-                : createPublishingClockAnchor(current.serverTimeSeconds);
-            }
-            checkCurrent();
-            requireCurrentPublishing(v, current.view, currentNow());
-            return current;
-          };
-          checkCurrent();
-          const signature = await sign(publishing.typedData, publishing.requestDigest, {
-            beforeNavigation: async () => { await fresh(); },
-            checkCurrent,
-          });
-          const current = await fresh();
-          return api.send("publishing-authorize", {
-            signature, requestDigest: publishing.requestDigest, reviewed: true,
-          }, current);
-        },
-      };
     if (!publishing.attached) {
       if (!publishing.pending && !publishing.live)
         return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
@@ -2195,7 +2251,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       approving={busy()}
                       error={error()}
                       kind={s().kind}
-                      publishing={s().kind === "publish" ? review() : undefined}
+                      terms={s().kind === "publish" ? shownTerms() : undefined}
                       onApprove={approve}
                       rows={approvalRows(s().kind)}
                       total={total()}
@@ -2226,6 +2282,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 </Show>
               );
             }}
+          </Match>
+          <Match when={stage().page === "publishing-stopped" && (stage() as Extract<Stage, { page: "publishing-stopped" }>)}>
+            {(s) => (
+              <StatusPage
+                kind={s().kind === "expired" ? "publishing-expired" : "publishing-unavailable"}
+                onAction={() => void perform(() => api.state(), { readOnly: true })}
+              />
+            )}
           </Match>
           <Match when={stage().page === "publishing-gap"}>
             <PublishingWaitPage reconnecting={reconnecting()} />

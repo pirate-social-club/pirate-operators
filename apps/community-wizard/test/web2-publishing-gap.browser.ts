@@ -37,7 +37,7 @@ test("the owner can leave after registration, and the page notices when publishi
     });
     const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
     const text = (value: string) => page.getByText(value, { exact: true });
-    const reviewLimits = page.getByRole("button", { name: "Review limits", exact: true });
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
     const ordinaryTitle = "Set up your community · Pirate";
     const show = (visibility: "hidden" | "visible") =>
       page.evaluate((value) => {
@@ -66,7 +66,7 @@ test("the owner can leave after registration, and the page notices when publishi
     // The registration is recorded and publishing is not delivered.
     await expect(heading("Waiting for publishing")).toBeVisible({ timeout: 15_000 });
     await expect(text("Your server operator turns it on. You can leave this page.")).toBeVisible();
-    await expect(reviewLimits).toHaveCount(0);
+    await expect(approve).toHaveCount(0);
     await expect(page).toHaveTitle(ordinaryTitle);
     for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await page.setViewportSize({ width, height });
@@ -113,12 +113,24 @@ test("the owner can leave after registration, and the page notices when publishi
     await page.getByRole("button", { name: "Reload", exact: true }).click();
     await expect(heading("Waiting for publishing")).toBeVisible();
 
-    // Publishing becomes ready while the page is open.
+    // Delivered publishing that has not started yet is the same wait.
     delivery = "ready";
+    await page.route("**/api/web2/state", async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      body.view.publishingTerms.validFrom = Math.floor(Date.now() / 1000) + 86_400;
+      body.view.publishingTerms.expiresAt = body.view.publishingTerms.validFrom + 3_600;
+      await route.fulfill({ response, json: body });
+    }, { times: 1 });
+    await nextRead(tick);
+    await expect(heading("Waiting for publishing")).toBeVisible();
+    await expect(approve).toHaveCount(0);
+
+    // Publishing becomes ready while the page is open.
     await expect(page).toHaveTitle(ordinaryTitle);
     await nextRead(tick);
     await expect(heading("Turn on publishing")).toBeVisible();
-    await expect(reviewLimits).toBeVisible();
+    await expect(approve).toBeVisible();
     await expect(page).toHaveTitle("Ready for approval 3");
     expect(actions).toBe(0);
     const ready = stateReads;
@@ -129,9 +141,12 @@ test("the owner can leave after registration, and the page notices when publishi
     await page.reload();
     await expect(heading("Turn on publishing")).toBeVisible();
     await expect(page).toHaveTitle(ordinaryTitle);
-    await reviewLimits.click();
-    await expect(page.getByRole("button", { name: "Approve", exact: true })).toBeVisible();
-    expect((await f.state()).publishingDelivery).toBe("ready");
+    await expect(page.locator("main details")).not.toHaveAttribute("open", "");
+    expect(actions).toBe(0);
+    const unprepared = await f.state();
+    expect(unprepared.publishingDelivery).toBe("ready");
+    // Opening the page has prepared nothing.
+    expect(unprepared.publishing).toBeNull();
   } finally {
     await f.close();
     process.chdir(previous);

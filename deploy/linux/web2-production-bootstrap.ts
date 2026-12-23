@@ -34,7 +34,7 @@ import { renewalCutoverPin } from "./web2-renewal-cutover.ts";
 import { resumePublishingBeforeBinding } from "./web2-renewal-boot.ts";
 import { acquireWeb2BootstrapControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
-import { acceptImport, firstImport, publishingDelivery } from "./web2-attended-import.ts";
+import { acceptImport, firstImport, installedPublishingTerms, publishingDelivery } from "./web2-attended-import.ts";
 import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
@@ -1043,13 +1043,9 @@ export async function createProductionWeb2BootstrapInputs(
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
           // Only a first-generation installation receives publishing in a later delivery.
-          ...(policyCustody && bindingPolicy.generation === 1
-            ? {
-                publishingDelivery: () => publishingDelivery({
-                  managedInputsFile: cfg.managedInputsFile, inputsTrust: cfg.managedInputsTrust,
-                }, cfg.installationId),
-              }
-            : {}),
+          publishingDelivery: () => (policyCustody && bindingPolicy.generation === 1 ? publishingDelivery : installedPublishingTerms)({
+            managedInputsFile: cfg.managedInputsFile, inputsTrust: cfg.managedInputsTrust,
+          }, cfg.installationId),
           ...(bindingPolicy.preassignedCommunityKey
             ? { preassignedCommunityKey: bindingPolicy.preassignedCommunityKey }
             : {}),

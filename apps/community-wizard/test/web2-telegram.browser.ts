@@ -158,7 +158,6 @@ test("installed setup requires verified speech key, then paired operator connect
     await expect.poll(async () => (await f.state()).enrollment?.operations.some((op) => op.kind === "registration")).toBe(true);
     await f.mine();
     await expect(heading("Turn on publishing")).toBeVisible();
-    await page.getByRole("button", { name: "Review limits" }).click();
     await initiateWindow("Approve");
 
     // 3. Skipping the Telegram step, the live page shows its row (disconnected).

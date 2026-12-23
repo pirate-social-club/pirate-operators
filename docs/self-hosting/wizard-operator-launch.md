@@ -131,8 +131,7 @@ All answers below are `true` unless another value is shown.
 | `before-install` | `enrollmentArmed`, `enrollmentId` | Approval 1 is done, enrollment is armed for this ID, and a fresh `observe` shows nothing else changed |
 | `before-delivery` | `windowLeftOpen`, `enrollmentClosed` | Approval 2 is done, the registration is safe, and enrollment is disarmed and observed as closed |
 | `pair-again` | The new pairing code, with `--code` | Stopped-host delivery is done, the service has restarted and the forward is open again |
-| `before-publishing` | `deliveryRecorded`, `agentStartedFirst` | Delivery is recorded and the key agent started first. The limits are still closed |
-| `before-publishing-approval` | `termsCompared` | The owner has opened the limits, and the limits and dates on the page match the accepted terms |
+| `before-publishing` | `deliveryRecorded`, `agentStartedFirst`, `termsCompared` | Delivery is recorded, the key agent started first, and the limits and dates under Details match the accepted terms |
 | `before-activation` | `attachPassed`, `healthPassed`, `batchCompared` | Approval 3 is done and the saved batch matches the launch plan |
 | `setup-finished` | `setupFinished`, `walletWindowsClosed` | Approval 4 is done and the page says setup is finished |
 | `confirm-top-up` | `publisherFunded`, `siteStarted` | The publisher is funded and the main unit serves the site. The site tab opens after this |
@@ -183,13 +182,15 @@ The tool accepts the second pairing only when the page opens at Turn on publishi
 
 ## Approval 3
 
-The page shows the limits and dates only after Review limits is clicked, so this approval has two holds.
+The owner presses Approve once. That press fixes the limits and dates and asks the wallet to sign them, so the comparison comes first.
 
-1. Answer `before-publishing`. When it passes, the reviewer may invite the owner to click Review limits, and nothing more. An answer that already contains `termsCompared` is refused.
-2. With the limits open, compare every limit and date on the page with the accepted terms. Then answer `before-publishing-approval`.
+1. Open Details on the page. It shows the limits and dates that were delivered. Opening it saves and sends nothing.
+2. Compare every limit and date with the accepted terms. Then answer `before-publishing`.
 3. When that passes, the reviewer may invite Approval 3.
 
-The tool keeps a digest of the limits, dates and request that were open at step 2. If they differ later, `before-activation` and `setup-finished` refuse with `publishing_terms_changed`.
+`publishing_not_delivered` means that the page does not have the terms yet, and `publishing_not_valid_now` that their dates have not started or have ended.
+
+The page stops before the signature if the saved terms differ from the ones it showed. The tool keeps a digest of the terms at step 2. If the approved limits, dates or request differ from it, `before-activation` and `setup-finished` refuse with `publishing_terms_changed`.
 
 ## Stops that cannot clear
 
@@ -202,9 +203,8 @@ Only `hard_stop` remains in these cases. After `pairing_unconfirmed`, `finish` r
 | Approval 1 is signed, but less than 600 seconds remain | `before-install`, `approval_time_short` |
 | The enrollment is another one than `prepared` accepted, or its approval ends earlier | `before-install`, `identity_mismatch` |
 | The second pairing may have used the code and its outcome is unknown | `finish`, `pairing_unconfirmed` |
-| The limits are opened before the restart | `before-delivery` or `pair-again`, `publishing_too_early` |
-| The limits are opened before `before-publishing` passes | `before-publishing`, `publishing_too_early` |
-| Approval 3 is signed before `before-publishing-approval` passes | `before-publishing-approval`, `setup_not_at_this_step` |
+| Approve is pressed for Approval 3 before the restart | `before-delivery` or `pair-again`, `publishing_too_early` |
+| Approve is pressed for Approval 3 before `before-publishing` passes | `before-publishing`, `publishing_too_early` |
 | Approved terms differ from the compared ones | `before-activation`, `publishing_terms_changed` |
 | The activation is sent before it is cleared | `before-activation`, `setup_not_at_this_step` |
 
