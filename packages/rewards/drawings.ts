@@ -51,7 +51,7 @@ function drawingRound(cutoffAt: number, delayMs: number) {
 
 /** Bind the returned bytes to this nonce and data before they become durable. */
 async function checkSigned(signed: { hash: string; raw: string }, wallet: string, nonce: string, data: string,
-  maxFee = DRAWING_MAX_FEE_PER_GAS) {
+  maxFee: bigint = DRAWING_MAX_FEE_PER_GAS) {
   const code = "reward_drawing_transaction";
   insist(typeof signed?.raw === "string" && /^0x02(?:[0-9a-f]{2}){1,512}$/.test(signed.raw), code, 503);
   const raw = signed.raw as `0x02${string}`;
