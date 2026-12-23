@@ -22,7 +22,7 @@ const CONFIG = "/.well-known/pirate-client.json";
 
 interface Server {
   community: "open" | "not-open" | "broken" | "offline" | "slow";
-  session: "out" | "in" | "pending" | "broken";
+  session: "out" | "in" | "pending" | "broken" | "refused";
   signIn: boolean;
   reads: string[];
   release?: () => void;
@@ -41,6 +41,7 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
     if (server.session === "pending")
       await new Promise<void>((resolve) => { server.release = resolve; });
     if (server.session === "broken") return fail(500, "internal_error");
+    if (server.session === "refused") return fail(403, "session_refused");
     if (server.session !== "in") return fail(401, "session_required");
     return Response.json({ authenticated: true, authorId: "0x" + "3".repeat(64), mossAddress: "0x" + "4".repeat(40),
       csrf: "c", creator: null, pendingConnection: null, publicResults: "on", publisher: false });
@@ -225,6 +226,14 @@ test.each([
   await shows(title);
   expect(marks()).toEqual(["calm"]);
   expect(buttons("Sign in")).toHaveLength(1);
+});
+
+test("a refused session reads as signed out, with a way back in", async () => {
+  await open("/#/account", { session: "refused" });
+  await shows("Sign in to see your profile");
+  expect(marks()).toEqual(["calm"]);
+  expect(buttons("Sign in")).toHaveLength(1);
+  expect(buttons("Try again")).toHaveLength(0);
 });
 
 test("a signed-out visitor still reads the public community", async () => {

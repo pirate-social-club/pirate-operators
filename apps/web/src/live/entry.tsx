@@ -848,8 +848,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (result?.authenticated === true) next = result;
     } catch (failure) {
       const status = failure instanceof CommunityRequestError ? failure.status : 0;
-      confirmedAnonymous = status === 401;
-      unread = status !== 401 && status !== 403;
+      // A refused session is a signed-out one. The refusal is decided from the
+      // headers alone, so the body's code is never read.
+      confirmedAnonymous = status === 401 || status === 403;
+      unread = !confirmedAnonymous;
     } finally {
       clearTimeout(timer);
     }
