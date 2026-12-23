@@ -29,3 +29,23 @@ The payer can still switch accounts inside MOSS and approve from another one.
 `PayOnce` keeps its records for each paying account, so it does not stop that,
 and the page then calls the send unknown. The contract has to name the payer.
 That comes with the new contract, before real money is used.
+
+## The same send in two browsers
+
+The saved send is read again under the wallet lock just before it opens. The
+lock covers the tabs of one browser. Two browsers can still open the same send
+in the same instant. That is closed together with the new contract.
+
+## Before guarded Send is mounted
+
+Guarded Send is not reachable today: nothing passes the send adapter, and the
+live Send opens MOSS itself. Both points need a fix before that changes.
+
+- Try again on the Not sent screen signs the saved quote without showing its
+  fee. A send that another tab prepared opens on that screen, and a declined
+  send can be signed after its quote expired. It has to go through Review, as
+  Send does (`wallet-sponsored-send-sheet.tsx`, `authorize(current())`).
+- A send that was opened in the wallet and closed without an answer never ends.
+  The same holds for one that ended with `error` before the wallet opened.
+  Without a receipt from the contract `reconcile` leaves it open, and the sheet
+  offers only Check again. It needs a way out that cannot pay twice.
