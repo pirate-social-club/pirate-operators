@@ -15,6 +15,8 @@ import { ReservationStore } from "../packages/recognition/reservation-store.ts";
 import { drive } from "./recognition-reservation-helpers.ts";
 import { html, minutes, stallFixture, type StallFixture } from "./recognition-stall-fixture.ts";
 
+/** The owner's permission outlasts every wait here. */
+const DAYS = 3 * 86_400;
 type Song = Awaited<ReturnType<StallFixture["song"]>>;
 type Row = Record<string, unknown>;
 const heard = (id?: string) => Response.json(id ? { status: { code: 0 }, metadata: { custom_files: [{ acrid: id }] } } : { status: { code: 1001 } });
@@ -41,6 +43,11 @@ async function ended(s: StallFixture, song: Song) {
   assert.deepEqual([status.state, status.recordingId, status.recordingState], ["recognition_original_unresolved", null, null]);
   assert.equal(song.app.f.posts.broadcasts(), 0);
 }
+/** The service's own queue, until the ended song's file has had its turn. */
+async function removal(s: StallFixture) {
+  for (let n = 0; n < 12 && s.f.wakes.length && (await recording(s)).state === "failed"; n++) await s.f.deliverShared();
+}
+const errorCode = (job: object) => (job as { error_code?: string | null }).error_code;
 const resolved = async (s: StallFixture) => (await s.read("gate_events")).filter(e => e.kind === "resolved").map(e => [e.reason, e.actor_role]);
 
 for (const [name, reason, deletes, fail] of [
@@ -61,6 +68,7 @@ for (const [name, reason, deletes, fail] of [
     const other = await s.song(1, "distinct");
     await ended(s, song);
     assert.deepEqual(await resolved(s), [[reason, "service"]]);
+    await removal(s);
     const removed = await recording(s);
     assert.deepEqual([removed.state, s.sent.deletes, s.f.files.size], ["deleted", deletes, 0]);
     assert.deepEqual(s.alerts.map(a => [a.status, a.reason]), [["refused", reason]]);
@@ -89,7 +97,7 @@ for (const [name, reason, deletes, left, answer] of [
   ["two files that both carry the marker", "catalog_ambiguous", 2, false, (s: StallFixture) => lands(s, [() => {}, () => {}], lost)],
   ["an upload answered with a conflict", "catalog_unclear", 0, true, () => () => html(409)],
 ] as const) test(`${name} end the song after an hour, not before`, { timeout: 300_000 }, async () => {
-  const s = await stallFixture({ second: true });
+  const s = await stallFixture({ second: true, windowSeconds: DAYS });
   try {
     s.upload.push(answer(s));
     const song = await s.song();
@@ -118,6 +126,7 @@ test("a file that cannot be removed is noted for the operator, holds nobody up a
     await s.f.runShared(song.id);
     const other = await s.song(1, "distinct");
     await ended(s, song);
+    await removal(s);
     assert.equal((await recording(s)).state, "deleting");
     assert.ok(!s.alerts.some(a => a.status === "file_left"));
     s.clock.offset += minutes(11);
@@ -137,7 +146,7 @@ test("a file that cannot be removed is noted for the operator, holds nobody up a
 const own = (match: string, title: string) => Response.json({ status: { code: 0 }, metadata: { custom_files: [{ acrid: match, title }] } });
 
 test("an upload without an answer ends its song after an hour, once the provider answers again, and a late file is cleaned up and matches nothing", { timeout: 300_000 }, async () => {
-  const s = await stallFixture({ second: true });
+  const s = await stallFixture({ second: true, windowSeconds: DAYS });
   try {
     let late: Row | undefined;
     s.upload.push(lands(s, [row => { late = row; }], () => { s.f.files.clear(); return lost(); }));
@@ -170,7 +179,7 @@ test("an upload without an answer ends its song after an hour, once the provider
 });
 
 test("a file that turns up after its song was posted again is told apart from the new one and removed", { timeout: 300_000 }, async () => {
-  const s = await stallFixture({ second: true });
+  const s = await stallFixture({ second: true, windowSeconds: DAYS });
   try {
     let late: Row | undefined;
     s.upload.push(lands(s, [row => { late = row; }], () => { s.f.files.clear(); return lost(); }));
@@ -191,7 +200,7 @@ test("a file that turns up after its song was posted again is told apart from th
     s.identify.push(both(match));
     const copy = await s.song(1, "alternate");
     const refused = await drive(s.f, copy.jobId, 1, 6);
-    assert.deepEqual([refused.phase, refused.error_code], ["failed", "recognition_music_match"], "a public song keeps its place");
+    assert.deepEqual([refused.phase, errorCode(refused)], ["failed", "recognition_music_match"], "a public song keeps its place");
     s.clock.offset += minutes(11);
     await s.f.recoverShared();
     for (let n = 0; n < 12 && s.f.wakes.length; n++) await s.f.deliverShared();
@@ -201,7 +210,7 @@ test("a file that turns up after its song was posted again is told apart from th
 });
 
 test("a check without an answer ends its song after an hour when no file of it is listed", { timeout: 300_000 }, async () => {
-  const s = await stallFixture();
+  const s = await stallFixture({ windowSeconds: DAYS });
   try {
     s.identify.push(heard(), new Error("simulated lost check"));
     const song = await s.song();
@@ -253,7 +262,7 @@ test("a second member can post the same audio once the first song has ended with
     // Now it is public, and the first member meets it like any other song.
     s.identify.push(heard(String((await recording(s)).provider_match_id)));
     const back = await s.song(), job = await drive(s.f, back.jobId, 0, 6);
-    assert.deepEqual([job.phase, job.error_code], ["failed", "recognition_music_match"]);
+    assert.deepEqual([job.phase, errorCode(job)], ["failed", "recognition_music_match"]);
     assert.equal((await recording(s)).creator_key, second.intent.creatorKey);
   } finally { await s.f.dispose(); }
 });
@@ -277,7 +286,7 @@ test("a song the service has cancelled ends on the site and can be posted again"
     await new ReservationStore(s.f.db, s.f.profile.namespace).cancel(song.intent, `0x${"1".repeat(64)}`);
     assert.equal((await s.status(song)).state, "cancelled");
     const job = await drive(s.f, song.jobId, 0, 5);
-    assert.deepEqual([job.phase, job.error_code], ["failed", "recognition_original_unresolved"]);
+    assert.deepEqual([job.phase, errorCode(job)], ["failed", "recognition_original_unresolved"]);
     assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
   } finally { await s.f.dispose(); }
 });

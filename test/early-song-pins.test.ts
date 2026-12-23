@@ -145,7 +145,7 @@ test("a song the recognition service gives up ends on the site and takes its ear
   assert.equal(there(), 3);
   await f.cancelRecognition(jobId);
   const job = await deliver(f, jobId);
-  assert.deepEqual([job.phase, job.error_code], ["failed", "recognition_original_unresolved"]);
+  assert.deepEqual([job.phase, (job as { error_code?: string | null }).error_code], ["failed", "recognition_original_unresolved"]);
   await communityScheduled(f.application.env).catch(() => {});
   assert.equal(there(), 0);
   assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));

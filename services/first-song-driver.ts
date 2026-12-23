@@ -1,3 +1,4 @@
+import { ORIGINAL_UNRESOLVED } from "../packages/recognition/reservation-receipt.ts";
 import { requireAuthorizedOwner, requireOwnerIdentity, type OwnerAuthorization } from "../packages/community/owner-authorization.ts";
 import type { ReservationCondition } from "../packages/community/budgets.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
@@ -578,6 +579,8 @@ export function firstSongDriver(
           const charge = await ports.db.withSession("first-primary").prepare(
             "SELECT request_hash,amount FROM spending_reservations WHERE reservation_id=? AND scope=? AND period=? AND asset=?",
           ).bind(id, key.scope, key.period, key.asset).first<{request_hash: string; amount: string}>();
+          // A song that was cancelled before its lookup was never charged.
+          if (!charge && fresh.kind === "rejected" && fresh.code === ORIGINAL_UNRESOLVED) return;
           insist(charge?.request_hash === fresh.value.intentSha256 && charge?.amount === "1", "reservation_conflict", 409);
           await settleOwnerBudget(ports.db, grant, "recognition_requests", id, "1");
         }
