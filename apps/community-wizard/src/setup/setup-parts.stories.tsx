@@ -28,15 +28,18 @@ export const DnsRecord: Story = {
 };
 export const Approval: Story = { render: () => <ApprovalSummary rows={installRows} /> };
 export const RecoveryAlert: Story = {
-  render: () => <SetupAlert>Not found yet. It can take a few minutes.</SetupAlert>,
+  render: () => <SetupAlert>Couldn’t check right now.</SetupAlert>,
 };
 export const CredentialForm: Story = {
   render: () => (
     <div class="flex max-w-[560px] flex-col gap-5">
       <SetupKeyForm
         title="Connect storage"
-        line="Create a bucket in Filebase. Under Access Keys, copy its IPFS RPC API key."
-        link={{ href: "https://console.filebase.com/keys/api", label: "Open Filebase" }}
+        line={{
+          before: "Create a bucket in ",
+          link: { label: "Filebase", href: "https://console.filebase.com/keys/api" },
+          after: ", then copy its key from Access Keys.",
+        }}
         label="Filebase key"
         value=""
         action="Save"

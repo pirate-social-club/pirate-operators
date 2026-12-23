@@ -300,7 +300,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await page.clock.fastForward(half);
 
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
       await expect(button("Reload")).toBeVisible();
       await expect(sessionBadge).toHaveCount(0);
       expect(observedRequests.length).toBe(requestsBeforeExpiry);

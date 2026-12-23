@@ -115,7 +115,7 @@ test("Approval 1 shows the connected wallet and one click connects another", asy
       if (moment === "clearing") await page.waitForTimeout(300);
       release();
       await expect(heading(page, "Connect your wallet")).toBeVisible();
-      await expect(page.getByText("Approval didn’t finish. Try again.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible();
       expect((await f.read()).request).toBeNull();
       if (moment === "clearing") expect(wallet.calls).toEqual([]);
       await page.unroute(clear);

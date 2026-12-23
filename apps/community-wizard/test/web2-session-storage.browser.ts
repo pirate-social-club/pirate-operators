@@ -248,8 +248,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
 
       // Wait for local expiry without triggering any new network polling.
       await expect(heading("Setup session ended")).toBeVisible({ timeout: 8_000 });
-      await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
-      await expect(page.getByText("You’re signed out of setup. Contact your operator to continue.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
       await expect(page.locator("body")).not.toContainText("private foreground terminal");
       await expect(page.getByRole("button", { name: "Reload", exact: true })).toBeVisible();
       await expect(badge).toHaveCount(0);
@@ -269,7 +268,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       );
       await w.open();
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Your community keeps running.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
     } finally {
       await f.close();
     }

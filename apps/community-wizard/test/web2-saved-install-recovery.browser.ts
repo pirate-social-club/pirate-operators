@@ -211,9 +211,6 @@ async function prepareGen2SavedInstallDeadline(
 
   await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
   await expect(
-    page.getByText("Your progress is saved.", { exact: true }),
-  ).toBeVisible();
-  await expect(
     page.locator('[data-error-code="web2_installation_start_timeout"]'),
   ).toBeVisible();
   await expect(

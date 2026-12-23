@@ -7,7 +7,7 @@ import { Actions, Hint, Step, TextAction } from "./preview-parts.tsx";
 const issues = {
   "telegram-token-rejected": "That token didn’t work. Copy it again.",
   "telegram-not-reached": "Couldn’t reach Telegram. Try again.",
-  "telegram-save-unconfirmed": "Couldn’t confirm the save. Check again.",
+  "telegram-save-unconfirmed": "Couldn’t confirm the save.",
 };
 /** Children sit between the BotFather link and the token, such as the bot's profile. */
 export function LaunchTelegram(
@@ -29,7 +29,7 @@ export function LaunchTelegram(
     <Step
       step="telegram"
       title="Connect Telegram"
-      line="Create a bot with BotFather and paste its token here."
+      line="Create a bot with BotFather, then copy its token."
       back={props.back}
     >
       <a

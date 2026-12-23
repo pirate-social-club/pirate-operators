@@ -4,9 +4,9 @@
 // sheet "Proposed · Connect Telegram". Saving the token is the connection:
 // the server checks it with Telegram, keeps it and sets up delivery.
 import { Show, type ParentProps } from "solid-js";
-import { Button, IconTelegramLogo, buttonVariants, cn } from "../design-system.ts";
+import { Button, IconTelegramLogo } from "../design-system.ts";
 import { CommunityIdentityCard } from "./community-images.tsx";
-import { SetupAlert, SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
+import { SetupHeading, SetupKeyForm, SetupRow, SetupShell } from "./setup-shell.tsx";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
 
 export interface TelegramRowProps {
@@ -52,9 +52,9 @@ const TELEGRAM_ERRORS: Record<TelegramError, string> = {
   empty: "Enter a bot token.",
   rejected: "That token didn’t work. Copy it again.",
   "not-saved": "Not saved. Enter the token again.",
-  unreachable: "Couldn’t reach Telegram. Try again.",
-  unconfirmed: "Token saved. Couldn’t finish connecting. Check again.",
-  unknown: "Couldn’t confirm the save. Check again.",
+  unreachable: "Couldn’t reach Telegram.",
+  unconfirmed: "Token saved. Couldn’t finish connecting.",
+  unknown: "Couldn’t confirm the save.",
 };
 const TELEGRAM_FIELD_ERRORS: TelegramError[] = ["empty", "rejected", "not-saved"];
 
@@ -79,18 +79,25 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
   const pageError = () => (typeof props.error === "string" ? props.error : undefined);
   const message = () => refusal()?.message ?? (pageError() && TELEGRAM_ERRORS[pageError()!]);
   const inField = () => pageError() !== undefined && TELEGRAM_FIELD_ERRORS.includes(pageError()!);
+  /** Only a fresh page shows the bot that is connected now. */
+  const outdated = () => refusal()?.code === "web2_telegram_generation_changed";
   return (
     <SetupShell>
       <SetupKeyForm
-        action={props.confirming ? "Check again" : "Save"}
+        action={
+          outdated() ? "Reload" : props.confirming ? "Check again" : pageError() === "unreachable" ? "Try again" : "Save"
+        }
         busy={props.busy}
-        code={refusal()?.code}
+        code={outdated() ? undefined : refusal()?.code}
         error={inField() ? message() : undefined}
         label="Bot token"
-        line="Create a bot with BotFather and paste its token here."
-        link={{ label: "Open BotFather", href: "https://t.me/BotFather" }}
-        note={inField() ? undefined : message()}
-        onAction={props.onContinue}
+        line={{
+          before: "Create a bot with ",
+          link: BOTFATHER,
+          after: ", then copy its token.",
+        }}
+        note={outdated() ? "The bot was changed in another tab." : inField() ? undefined : message()}
+        onAction={outdated() ? () => window.location.reload() : props.onContinue}
         onBack={props.onBack}
         onInput={props.onInput}
         secondaryAction={props.onSkip ? { label: "Skip", onClick: props.onSkip } : undefined}
@@ -124,65 +131,69 @@ export interface TelegramBotPageProps {
   disconnecting?: boolean;
   deliveryOff?: boolean;
   pending?: boolean;
-  /** Shown when Telegram could not confirm disconnecting; retry stays available. */
-  disconnectError?: string;
+  /** Telegram could not confirm disconnecting; Try again stays available. */
+  disconnectFailed?: boolean;
   /** Shown when a retired bot's webhook deletion still needs confirmation. */
   cleanupPending?: boolean;
-  /** Optional override for the cleanup alert text (for example when token custody is missing). */
-  cleanupMessage?: string;
+  /** The server no longer has the token, so only the owner can revoke the bot. */
+  tokenMissing?: boolean;
   onRetryCleanup?: () => void;
 }
 
-/** The connected bot: try it in Telegram, replace it, or disconnect it. */
+const BOTFATHER = { label: "BotFather", href: "https://t.me/BotFather" };
+
+/** The connected bot: open it in Telegram, replace it, or disconnect it. */
 export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
+  const cleaning = () => !props.disconnectFailed && Boolean(props.cleanupPending);
+  const error = () => {
+    if (props.disconnectFailed)
+      return props.tokenMissing
+        ? { before: `Couldn’t disconnect ${props.username}. Revoke it in `, link: BOTFATHER, after: "." }
+        : `Couldn’t disconnect ${props.username}.`;
+    if (!cleaning()) return undefined;
+    return props.tokenMissing
+      ? { before: "The previous bot is still connected. Revoke it in ", link: BOTFATHER, after: "." }
+      : "The previous bot is still connected.";
+  };
   return (
     <SetupShell>
-      <SetupHeading line={props.username} onBack={props.onBack} title="Telegram" />
+      <SetupHeading
+        error={error()}
+        line={{
+          before: "",
+          link: { label: props.username, href: `https://t.me/${props.username.replace(/^@/, "")}` },
+        }}
+        onBack={props.onBack}
+        title="Telegram"
+      />
       {props.children}
-      <p class="text-base leading-6 text-muted-foreground">
-        {props.deliveryOff
-          ? "Local delivery is off. Finish disconnecting to remove the webhook."
-          : "Send /start to the bot in Telegram to try a song."}
-      </p>
-      <Show when={props.disconnectError}>{(message) => <SetupAlert>{message()}</SetupAlert>}</Show>
-      <Show when={!props.disconnectError && props.cleanupPending}>
-        <SetupAlert>{props.cleanupMessage ?? "Previous bot webhook wasn’t removed yet. Try again."}</SetupAlert>
-      </Show>
       <div class="flex flex-wrap justify-end gap-3 pt-2">
-        <Show when={!props.disconnectError && props.cleanupPending && props.onRetryCleanup}>
-          {(retry) => (
-            <Button
-              class="px-6"
-              loading={props.disconnecting}
-              onClick={retry()}
-              size="lg"
-              variant="outline"
-            >
-              Retry cleanup
-            </Button>
-          )}
+        <Show when={!props.disconnectFailed}>
+          <Button class="px-6" disabled={props.disconnecting} onClick={props.onDisconnect} size="lg" variant="outline">
+            Disconnect
+          </Button>
         </Show>
-        <Button class="px-6" loading={props.disconnecting} onClick={props.onDisconnect} size="lg" variant="outline">
-          Disconnect
-        </Button>
-        <Button
-          class="px-6"
-          disabled={props.disconnecting || Boolean(props.disconnectError) || Boolean(props.cleanupPending)}
-          onClick={props.onReplace}
-          size="lg"
-          variant="outline"
-        >
-          {props.pending ? "Resume Telegram setup" : "Replace"}
-        </Button>
-        <Show when={!props.deliveryOff}>
-          <a
-            class={cn(buttonVariants({ size: "lg" }), "px-6")}
-            href={`https://t.me/${props.username.replace(/^@/, "")}`}
-            rel="noreferrer"
-            target="_blank"
+        <Show when={!cleaning()}>
+          {/* A new bot has to wait until this one is disconnected. */}
+          <Button
+            class="px-6"
+            disabled={props.disconnecting || props.deliveryOff}
+            onClick={props.onReplace}
+            size="lg"
+            variant="outline"
           >
-            Open in Telegram
-          </a>
+            {props.pending ? "Resume Telegram setup" : "Replace"}
+          </Button>
+        </Show>
+        <Show when={props.disconnectFailed || cleaning()}>
+          <Button
+            class="px-7"
+            loading={props.disconnecting}
+            onClick={cleaning() ? props.onRetryCleanup : props.onDisconnect}
+            size="lg"
+          >
+            Try again
+          </Button>
         </Show>
       </div>
     </SetupShell>

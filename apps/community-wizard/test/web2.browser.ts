@@ -117,7 +117,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(field).toHaveAttribute("type", "password");
     await field.fill("token-wrong");
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByText("That key didn’t work. Copy the IPFS RPC API key, not an S3 key.", { exact: true })).toBeVisible();
+    await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
     await shot("key-rejected");
     f.filebase.accepted.set("token-alpha", 3);
     await field.fill("token-alpha");
@@ -149,10 +149,10 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(txtCard.getByRole("button", { name: "Copy value" })).toBeVisible();
     // Nothing published yet, then a wrong value, then the right one.
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(page.getByText("Not found yet. It can take a few minutes.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Not found yet", { exact: true }).first()).toBeVisible();
     f.dnsAnswers.txt.set(challenge.txtName, ["pirate-verify=previous-code"]);
     await page.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(txtCard).toContainText("Doesn’t match. Copy this value again.");
+    await expect(txtCard).toContainText("Doesn’t match");
     await shot("connect-domain-mismatch");
     f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
     f.dnsAnswers.a.set(f.communityHostname, ["203.0.113.10"]);
@@ -201,7 +201,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await shot("connect-wallet");
     await initiateWindow("Connect wallet");
     await expect(heading("Register your community")).toBeVisible();
-    await expect(page.getByText("Approval 1 of 3", { exact: true })).toBeVisible();
+    await expect(page.getByText("1 of 3", { exact: true })).toBeVisible();
     await expect(page.getByText("Registers your community, owned by your wallet.", { exact: true })).toBeVisible();
     await expect(page.getByText("Harbor Nights", { exact: true })).toBeVisible();
     await expect(page.getByRole("checkbox")).toHaveCount(0);
@@ -223,7 +223,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     expect((await page.content()).includes("token-alpha")).toBe(false);
 
     await initiateWindow("Approve");
-    await expect(page.getByText("Approval didn’t finish. Try again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible();
     expect((await f.state()).controllerAuthorized).toBe(false);
     changeAfterSign=true;
     await initiateWindow("Approve");
@@ -235,7 +235,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
 
     // Preparing the install runs on its own; the install approval follows.
     await expect(heading("Install on this server")).toBeVisible();
-    await expect(page.getByText("Approval 2 of 3", { exact: true })).toBeVisible();
+    await expect(page.getByText("2 of 3", { exact: true })).toBeVisible();
     await expect(page.getByText("Installs your community on this server.", { exact: true })).toBeVisible();
     await layout("install-approve");
     await shot("install-approve");
@@ -299,7 +299,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await f.mine();
     await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15000 });
     expect(f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
-    await expect(page.getByText("Approval 3 of 3", { exact: true })).toBeVisible();
+    await expect(page.getByText("3 of 3", { exact: true })).toBeVisible();
     await expect(page.getByText("Lets this server publish your songs.", { exact: true })).toBeVisible();
     await layout("publish-approve");
 
