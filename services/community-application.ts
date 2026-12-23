@@ -190,7 +190,7 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
-import { createPublicResults, publicSongFeed } from "./public-song-feed.ts";
+import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { warmDuring, warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
@@ -2526,17 +2526,23 @@ async function communityFetchBusiness(
     let config: CommunityConfig;
     let songs: Awaited<ReturnType<typeof publicSongFeed>> | undefined;
     try {
-      if (web2 && env.PUBLIC_RESULTS && request.method === "GET" && url.pathname === "/api/feed")
-        songs = await publicSongFeed({
-          store: env.PUBLIC_RESULTS,
-          db: env.DB,
-          communityId: context.communityId,
-          configuration,
-          reads: publicReads,
-          renew: env.PUBLIC_RESULTS_RENEW === true,
-          background: env.LIVE_WAIT_UNTIL ?? (() => {}),
-        });
-      config = songs?.config ?? (await configuration());
+      const kept =
+        web2 && env.PUBLIC_RESULTS && request.method === "GET"
+          ? {
+              store: env.PUBLIC_RESULTS,
+              communityId: context.communityId,
+              configuration,
+              renew: env.PUBLIC_RESULTS_RENEW === true,
+              background: env.LIVE_WAIT_UNTIL ?? (() => {}),
+            }
+          : undefined;
+      if (kept && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
+        songs = await publicSongFeed({ ...kept, db: env.DB, reads: publicReads });
+      config =
+        songs?.config ??
+        (await (kept && url.pathname === "/.well-known/pirate-client.json"
+          ? publicConfiguration(kept)
+          : configuration()));
     } catch (error) {
       // While the installation is only included, give the browser a reason
       // to wait. Never expose a pending configuration or grant any capability.
@@ -2758,7 +2764,7 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
       const [posts, livePosts] = await Promise.all([
-        publicSongViews(env.DB, config, publicReads),
+        songs?.posts ?? publicSongViews(env.DB, config, publicReads),
         // The page opens without it, and its next read of the feed has it.
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
       ]);

@@ -18,6 +18,51 @@ export const createPublicResults = (
     ...(wait ? { wait } : {}),
   });
 
+interface KeptConfiguration {
+  readonly config: CommunityConfig;
+}
+interface ConfigurationInput {
+  store: PublicResultStore;
+  communityId: string;
+  configuration: () => Promise<CommunityConfig>;
+  background: (refresh: Promise<unknown>) => void;
+  /** The scheduler asks, and proves the answer again even if it is fresh. */
+  renew?: boolean;
+}
+const configurationKey = (communityId: string) => `configuration:${communityId}`;
+
+/** Reads the configuration a check opens with, and keeps it for the answers
+ * that need nothing else from the chain. A refusal ends that one as well. */
+async function openingConfiguration(input: ConfigurationInput, check: PublicCheck) {
+  const { store } = input,
+    key = configurationKey(input.communityId);
+  try {
+    const config = await input.configuration();
+    retireOtherConfigurations(store, config, check.startedAt);
+    store.put(key, { config } satisfies KeptConfiguration, check.startedAt);
+    return config;
+  } catch (error) {
+    if (!store.unreachable(error)) store.refuse(key, check.startedAt);
+    throw error;
+  }
+}
+
+/** The configuration for a public answer that shows nothing else from the
+ * chain. Every check of the songs renews it on the way. */
+export async function publicConfiguration(input: ConfigurationInput): Promise<CommunityConfig> {
+  const key = configurationKey(input.communityId),
+    prove = async (check: PublicCheck): Promise<KeptConfiguration> => ({
+      config: await openingConfiguration(input, check),
+    });
+  const { config } = await (input.renew
+    ? input.store.renew(key, prove)
+    : input.store.read(key, prove, input.background)
+  ).catch((error: unknown) => {
+    throw reported(error);
+  });
+  return config;
+}
+
 interface SongFeed {
   readonly config: CommunityConfig;
   readonly posts: Awaited<ReturnType<typeof publicSongViews>>;
@@ -28,24 +73,16 @@ interface SongFeed {
 /** The songs of the public feed. What the chain proved may be reused; the
  * community's own rows and covers are read on every call, and any change to a
  * row ends the reuse at once. The answer is the same for every reader. */
-export async function publicSongFeed(input: {
-  store: PublicResultStore;
-  db: D1Database;
-  communityId: string;
-  configuration: () => Promise<CommunityConfig>;
-  reads: PublicReadPorts;
-  background: (refresh: Promise<unknown>) => void;
-  /** The scheduler asks, and proves the songs again even if they are fresh. */
-  renew?: boolean;
-}) {
+export async function publicSongFeed(
+  input: ConfigurationInput & { db: D1Database; reads: PublicReadPorts },
+) {
   const { store, db, communityId, reads } = input,
     key = `songs:${communityId}`;
   const held = store.peek<SongFeed>(key);
   const current = held !== undefined && held.songs === (await localSongs(db, communityId));
   if (held && !current) store.drop(key);
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
-    const config = await input.configuration();
-    retireOtherConfigurations(store, config, check.startedAt);
+    const config = await openingConfiguration(input, check);
     const { value: posts, songs, settled } = await settledSongs(db, communityId, () =>
       // Covers are the community's own data and are added on every call.
       watched(() => publicSongViews(db, config, { ...reads, artwork: undefined })),
