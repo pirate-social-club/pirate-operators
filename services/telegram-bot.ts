@@ -26,6 +26,7 @@ import {
   type TelegramOutbound,
   type TelegramOutbox,
 } from "./telegram-outbox.ts";
+import { laterToken } from "./telegram-token-change.ts";
 import { telegramScanDue } from "./telegram-store.ts";
 
 export const MAX_UPDATE_TRIES = 5;
@@ -359,6 +360,8 @@ export class TelegramBot {
       return;
     }
     if (receipt.retryAt > grants.now()) return;
+    // The bot has a new token since this object started. Its successor answers.
+    if (laterToken(receipt.update.actor, this.scope)) return;
     const update = receipt.update,
       control =
         update.kind === "callback" ||
@@ -611,6 +614,7 @@ export class TelegramBot {
       grants.store.delete(`job-ready:${id}`);
       return;
     }
+    if (laterToken(job.actor, this.scope)) return;
     if (!sameScope(job.actor, this.scope)) {
       if (job.state === "applied" || job.state === "refused") {
         grants.store.delete(`job-ready:${id}`);

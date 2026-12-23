@@ -1556,6 +1556,160 @@ test("defect 2 regression: same-botId generation rotation preserves update_id de
   );
 });
 
+test("a new token for the same bot keeps the chat, its lesson and an answer already on its way", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pirate-tg-token-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const communityId = ("0x" + "7".repeat(64)) as Hex;
+  const origin = "https://token-community.example";
+  const { parsedLines, makeCatalog } = makeRegressionFixture(communityId, origin);
+  const s = makeAlarmStorage(join(dir, "telegram.sqlite"));
+  t.after(() => s.close());
+  const sent: Array<{ actor: ChatActor; message: TelegramNativeMessage; messageId: number }> = [];
+  let duringSpeech: (() => void) | undefined;
+  let clock = 1_796_600_000_000;
+  const delivery: TelegramDeliveryPort & TelegramVoiceFiles = {
+    async send(who, message) {
+      const messageId = 300 + sent.length + 1;
+      sent.push({ actor: who, message, messageId });
+      return { messageId };
+    },
+    async read(_actor, voice) {
+      return new Request("https://telegram-audio.invalid/answer", {
+        method: "PUT",
+        headers: {
+          "content-type": "audio/ogg",
+          "x-study-duration-ms": String(voice.durationMs),
+        },
+        body: makeOggBytes(voice.fileId),
+      });
+    },
+  };
+  const connect = (generation: number) => {
+    const mount = telegramSignupFreeMount({
+      storage: s.storage,
+      registration: { communityId, botId: BOT_ID, generation, enabled: true },
+      origin,
+      webhookOrigin: origin,
+      webhookSecret: WEBHOOK_SECRET,
+      catalog: makeCatalog(),
+      speech: {
+        admission: new CommunitySpeechAdmission(
+          s.storage,
+          {
+            communityId,
+            keyGeneration: "reg-v1",
+            dailyUnits: 61,
+            websiteStudyReservedUnits: 1,
+            telegramTrialUnits: 60,
+          },
+          () => clock,
+        ),
+        keyGeneration: "reg-v1",
+        transcriber: {
+          providerRetention: "stored",
+          async transcribe(_audio, _type, _language, context) {
+            duringSpeech?.();
+            duringSpeech = undefined;
+            const line = parsedLines.find((item) => item.lineId === context!.lineId)!;
+            return { text: line.text, language: "en" };
+          },
+        },
+      },
+      trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
+      files: delivery,
+      delivery,
+      now: () => clock,
+    });
+    let updates = generation * 100;
+    return {
+      alarm: () => mount.alarm(),
+      async post(payload: Record<string, unknown>) {
+        const id = ++updates;
+        const response = await mount.fetch(
+          new Request(`${origin}/api/telegram/webhook`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+            },
+            body: JSON.stringify({ update_id: id, ...payload }),
+          }),
+        );
+        assert.equal(response.status, 200);
+      },
+    };
+  };
+  const chat = { id: 6002, type: "private" };
+  const from = { id: 6002, is_bot: false };
+  const bot = { id: Number(BOT_ID), is_bot: true };
+  const say = (text: string) => ({ message: { message_id: 1, date: 1796600001, chat, from, text } });
+  const prompts = () =>
+    sent.filter(({ message }) => message.kind === "text" && message.text.startsWith("Say it back:"));
+  const press = (button: { messageId: number; message: TelegramNativeMessage }) => ({
+    callback_query: {
+      id: "press",
+      from,
+      data: button.message.kind === "text" ? button.message.buttons![0]![0]!.data! : "",
+      message: { message_id: button.messageId, date: 1796600002, chat, from: bot },
+    },
+  });
+  const answer = (file: string) => ({
+    message: {
+      message_id: 2,
+      date: 1796600003,
+      chat,
+      from,
+      reply_to_message: { message_id: prompts().at(-1)!.messageId, from: bot },
+      voice: { file_id: file, file_unique_id: file, duration: 2, mime_type: "audio/ogg", file_size: 128 },
+    },
+  });
+  const first = connect(1);
+  await first.post(say("/start"));
+  await first.alarm();
+  const songs = sent.find(({ message }) => message.kind === "text")!;
+  await first.post(press(songs));
+  await first.alarm();
+  assert.equal(prompts().length, 1);
+
+  // Taken in under the old token, answered under the new one.
+  await first.post(answer("before"));
+  const second = connect(2);
+  await second.alarm();
+  assert.equal(prompts().length, 2, "the queued answer brings the next line");
+  assert.equal(sent.at(-1)!.actor.generation, 2);
+
+  // The token changes while the answer is being graded.
+  await second.post(answer("during"));
+  const later: ReturnType<typeof connect>[] = [];
+  duringSpeech = () => {
+    later.push(connect(3));
+  };
+  await second.alarm();
+  clock += 1000;
+  const third = later[0]!;
+  await third.alarm();
+  assert.equal(prompts().length, 3, "the grade is not lost");
+
+  // An old button and command still work, without another /start.
+  await third.post(press(songs));
+  await third.alarm();
+  assert.equal(prompts().length, 4);
+  await third.post(say("/resume"));
+  await third.alarm();
+  assert.equal(prompts().length, 5);
+  assert.ok(
+    !sent.some(
+      ({ message }) =>
+        message.kind === "start-required" ||
+        (message.kind === "text" && message.text.includes("/start")),
+    ),
+  );
+  assert.deepEqual(
+    s.store.entries<number>("trial-quota:").map((row) => row.value),
+    [2],
+  );
+});
+
 test("defect 3 regression: bot rotation retires stale-scope outbox rows and outbox-ready: keys without delivery calls or scan starvation", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "pirate-tg-d3-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

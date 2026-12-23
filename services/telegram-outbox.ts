@@ -13,6 +13,7 @@ import {
   type TelegramNativeMessage,
 } from "../packages/telegram/messages.ts";
 import { TelegramGrants } from "./telegram-grants.ts";
+import { laterToken } from "./telegram-token-change.ts";
 import type { TelegramStudySession } from "../packages/telegram/work.ts";
 import {
   telegramNoticeLocal,
@@ -24,6 +25,8 @@ import type { TelegramGrantCapture } from "../packages/telegram/transitions.ts";
 export interface TelegramOutbound {
   effectId: string;
   actor: ChatActor;
+  /** The connection it was queued under, once a new token has taken it over. */
+  queuedBy?: ChatActor;
   sequence: number;
   payload: TelegramNativeMessage;
   payloadDigest: string;
@@ -132,7 +135,16 @@ export class TelegramOutbox {
         previous = oldKey
           ? this.grants.store.get<TelegramOutbound>(oldKey)
           : undefined;
-      const payloadDigest = digest({ payload, guard: guard ?? null, actor });
+      // The same message queued before a token change is still the same.
+      const generation =
+        previous && laterToken(actor, previous.queuedBy ?? previous.actor)
+          ? (previous.queuedBy ?? previous.actor).generation
+          : actor.generation;
+      const payloadDigest = digest({
+        payload,
+        guard: guard ?? null,
+        actor: { ...actor, generation },
+      });
       if (previous) {
         telegramCheck(
           previous.payloadDigest === payloadDigest,
@@ -389,6 +401,7 @@ export class TelegramOutbox {
         this.grants.store.set(headKey, head + 1);
         continue;
       }
+      if (scope && laterToken(value.actor, scope)) break;
       if (scope && !sameScope(value.actor, scope)) {
         this.grants.store.set(key, { ...value, state: "cancelled" });
         this.grants.store.set(headKey, head + 1);

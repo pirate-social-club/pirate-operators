@@ -4,6 +4,7 @@ import { botFixture } from "./telegram-bot-fixture.ts";
 import { actor } from "./telegram-fixture.ts";
 import { actorKey } from "../packages/telegram/contracts.ts";
 import { TelegramBot } from "../services/telegram-bot.ts";
+import { keepTelegramChats } from "../services/telegram-token-change.ts";
 
 test("start shows songs immediately; one tap starts a native prompt/audio with no account/provider request", async (t) => {
   const f = await botFixture();
@@ -305,4 +306,24 @@ test("a linked member at their own daily limit is told so, without another promp
       text: "You have reached your daily speech practice limit. Try again tomorrow.",
     },
   ]);
+});
+
+test("a reply queued before a token change is neither refused nor doubled when its work runs again", async (t) => {
+  const f = await botFixture();
+  t.after(f.dispose);
+  await f.command("/start");
+  const reply = { kind: "text", text: "Correct" } as const;
+  f.outbox.enqueue(actor, "graded", reply);
+  const next = { ...actor, generation: actor.generation + 1 };
+  f.grants.configure({ ...next, enabled: true });
+  keepTelegramChats(f.store, next, f.now());
+  f.outbox.enqueue(next, "graded", reply);
+  assert.throws(
+    () => f.outbox.enqueue(next, "graded", { kind: "text", text: "Incorrect" }),
+    /telegram_delivery_conflict/,
+  );
+  await f.outbox.drain(next, 20, next);
+  f.outbox.enqueue(next, "graded", reply);
+  await f.outbox.drain(next, 20, next);
+  assert.equal(f.sent.filter((row) => row.effectId === "graded").length, 1);
 });
