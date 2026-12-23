@@ -56,7 +56,7 @@ export interface DanceJournal {
   latest(scope: DanceJournalScope): Promise<DanceJournalEntry | null>;
   acknowledge(scope: DanceJournalScope, commandId?: string): Promise<void>;
   /** This command holds nothing any more. It stays in the history. `again`:
-   * its answer never came, so it is to be sent again. */
+   * no answer came. A choice of who may see a dance is then sent again. */
   putAside?(scope: DanceJournalScope, commandId: string, again?: true): Promise<void>;
   /** Put aside and still to be sent again, oldest first. */
   aside?(scope: DanceJournalScope): Promise<DanceJournalEntry[]>;
@@ -242,7 +242,8 @@ export function danceJournalOperations(
         if (!again) v.again = v.again?.filter((id) => id !== commandId);
         if (!active) return;
         (v.history ??= {})[commandId] = active;
-        if (again) v.again = [...(v.again ?? []), commandId];
+        if (again && /^reviews\/[^/]+\/visibility$/.test(active.path))
+          v.again = [...(v.again ?? []), commandId];
         v.active = null;
       }),
     aside: (s) =>

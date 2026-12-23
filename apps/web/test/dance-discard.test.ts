@@ -16,6 +16,7 @@
 // 12. A reservation is refused for a reason other than time or a closed offer.
 // 13. A choice of who may see a dance is dropped with its lost answer, and the
 //     dance is posted although the member said no. Or it is sent without end.
+// 14. A camera that the member discarded is asked for again behind their back.
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { MediaStatus } from "../../../packages/community-media/contracts.ts";
@@ -247,16 +248,23 @@ for (const end of ["taken", "refused"] as const)
     await settle();
     const lost = sent.length;
     assert.ok(lost > 1);
+    // A review page reads on while it waits, and does not send each time.
+    const waiting = t.x.select(t.x.scopeB).client;
+    for (let read = 0; read < 5; read++) {
+      await waiting.retained!();
+      await settle();
+    }
+    assert.equal(sent.length, lost + 1);
     respond = (commandId) => end === "refused" ? refusedCommand() : Response.json({
       version: "pirate.dance/1", commandId, reviewId: "earlier", revision: 2, state: "awaiting_review", intentId: null,
     });
     // Dance is opened again.
     await t.x.select(t.x.scopeB).client.retained!();
     await settle();
-    assert.equal(sent.length, lost + 1);
+    assert.equal(sent.length, lost + 2);
     await t.x.select(t.x.scopeB).client.retained!();
     await settle();
-    assert.equal(sent.length, lost + 1);
+    assert.equal(sent.length, lost + 2);
     assert.equal(new Set(sent).size, 1);
   });
 
@@ -295,6 +303,11 @@ for (const [status, error, closes] of [
     assert.equal(await discard, "discarded");
     assert.equal((await t.entry()).captureUnknown, false);
     t.x.transport.captureRefusal = null;
+    // Dance is opened again: what was discarded is not asked for once more.
+    const posts = t.x.requests.filter(({ body }) => body).length;
+    await t.x.select(t.x.scopeB).client.retained!();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(t.x.requests.filter(({ body }) => body).length, posts);
     assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
   });
 

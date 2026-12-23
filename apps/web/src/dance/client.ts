@@ -382,17 +382,15 @@ export function createDanceClient(options: {
       recovery = null;
     }));
   }
-  let sendingAside = false;
+  let asideSent: Promise<void> = Promise.resolve(), asideAt = -Infinity;
   /** The same requests as before: the server takes each one once, and refuses
    * one that a later choice has overtaken. */
-  async function sendAside() {
-    if (sendingAside || !journal.aside) return;
-    sendingAside = true;
-    try {
-      for (const entry of await journal.aside(scope))
+  function sendAside() {
+    asideAt = performance.now();
+    asideSent = asideSent.then(async () => {
+      for (const entry of (await journal.aside?.(scope)) ?? [])
         await send(entry).catch(() => { /* Unanswered, it waits for the next time. */ });
-    } catch { /* Then the journal could not be read. */ }
-    finally { sendingAside = false; }
+    }).catch(() => { /* Then the journal could not be read. */ });
   }
   async function mutate<T>(
     subject: string,
@@ -622,7 +620,8 @@ export function createDanceClient(options: {
     recover,
     retained: async () => {
       current();
-      void sendAside();
+      // A page that waits for a review reads this every two seconds.
+      if (performance.now() - asideAt > 30_000) sendAside();
       const result =
         (await journal.active(scope)) ?? (await journal.latest(scope));
       current();
@@ -638,7 +637,7 @@ export function createDanceClient(options: {
       current();
       await journal.putAside?.(scope, commandId, true);
       current();
-      void sendAside();
+      sendAside();
     },
     resetDefiniteCapture: async (captureId, settled) => {
       current();
