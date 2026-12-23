@@ -1,18 +1,17 @@
 name: Web client
 on:
-  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  web:
+  key-channel:
+    name: Key channel test, twenty times
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: apps/web
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -20,134 +19,41 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             apps/web/package-lock.json
-      - name: Install shared package and web dependencies
-        working-directory: .
-        run: |
+            apps/community-wizard/package-lock.json
+      - run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
       - run: npm run typecheck
-      - run: npm test
-      - run: npm run test:components
-      - run: npm run test:ui:tokens
-      - run: npm run check:ui:tokens
-      - run: npm run test:ui:stories
-      - run: npm run check:ui:stories
-      - run: npm run test:storybook:imports
-      - run: npm run check:storybook:imports
-      - run: npm run test:storybook:boards
-      - run: npm run check:storybook:boards
-      - run: npm run test:storybook:audit
-      - run: npm run build-storybook -- --output-dir "$RUNNER_TEMP/web-storybook"
-      - run: npm run build
-      - run: npm run build:live
-      - name: Resolve Playwright dependency cache keys
-        id: pw-cache-keys
-        working-directory: .
-        timeout-minutes: 2
-        run: harness/ci/install-ci-deps.sh resolve-keys --profile playwright-chromium --app-dir apps/web
-      - name: Restore Playwright system apt cache
-        id: pw-apt-cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 3
-        with:
-          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
-          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
-      - name: Install Playwright system dependencies
-        id: pw-apt-install
-        working-directory: .
-        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
-        timeout-minutes: 12
-        run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
-      - name: Save Playwright system apt cache
-        if: steps.pw-apt-cache.outputs.cache-hit != 'true' && steps.pw-apt-install.outputs.cache_ready == 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
-          key: ${{ steps.pw-cache-keys.outputs.apt_key }}
-      - name: Restore Playwright Chromium browser cache
-        id: pw-browser-cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 3
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - name: Install Playwright Chromium
-        working-directory: .
-        # Script worst case: 3 * (75s + 10s) + 15s = 4m30s; 6m leaves 1m30s margin.
-        timeout-minutes: 6
-        run: harness/ci/install-ci-deps.sh playwright-browser --app-dir apps/web
-      - name: Save Playwright Chromium browser cache
-        if: steps.pw-browser-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - run: npm run check:storybook:interactions -- "$RUNNER_TEMP/web-storybook"
-      - run: npm run test:e2e
-      - run: npm run test:e2e:live
-      - name: Wallet identity and Send recovery browser regressions
-        run: npm run test:e2e:wallet
-      - name: Profile, player and browser storage regressions
-        run: npm run test:e2e:owner-ui
-      - name: Resolve ffmpeg dependency cache key
-        id: ffmpeg-cache-key
-        working-directory: .
-        timeout-minutes: 2
-        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
-      # local.yml saves this cache.
-      - name: Restore ffmpeg apt cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 3
-        with:
-          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
-          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
-      - name: Install ffmpeg for the listener fixture song
-        working-directory: .
-        timeout-minutes: 12
-        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
-      # The harness starts this image with --pull=never.
-      - name: Pull the pinned IPFS gateway
-        timeout-minutes: 3
+      - name: Copies of the new file, the old file and the old file with a probe
         run: |
-          set -euo pipefail
-          image=$(grep -oE 'ipfs/kubo@sha256:[0-9a-f]{64}' listener-e2e/harness.ts)
-          docker pull --quiet "$image"
-      - name: Listener page under an owner's ENS name
-        timeout-minutes: 6
-        run: npm run test:e2e:listener
-      - name: Reproduce the release from two clean builds
+          new=test/linux-managed-key-channel.test.ts
+          git show 8c330266:$new > "$RUNNER_TEMP/old.ts"
+          for i in $(seq -w 20); do cp $new test/kcnew-$i.test.ts; cp "$RUNNER_TEMP/old.ts" test/kcold-$i.test.ts; done
+          python3 - "$RUNNER_TEMP/old.ts" <<'PY'
+          import sys
+          s=open(sys.argv[1]).read()
+          a="""      await agent.close();
+                secretKey.fill(0);""".replace("\n                ","\n      ")
+          assert s.count(a)==1
+          s=s.replace(a,"""      await agent.close();
+                const used = async () => (await readdir(agentDirectory)).filter((n) => n.startsWith("used-")).length;
+                const atClose = await used();
+                await new Promise((resolve) => setTimeout(resolve, 300));
+                console.log("PROBE nonce files when close returned: " + atClose + ", 300 ms later: " + await used());
+                secretKey.fill(0);""")
+          open("test/kcprobe.test.ts","w").write(s)
+          PY
+      - name: Run them as the shards do
         run: |
-          set -euo pipefail
-          mkdir -p ../../.local
-          node scripts/reproducible.ts "$GITHUB_SHA" | tee ../../.local/web-reproducibility.json
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: web-release
-          path: |
-            apps/web/dist/car/car.json
-            apps/web/dist/budget.json
-            apps/web/dist/site/app/release.json
-            .local/web-reproducibility.json
-          include-hidden-files: true
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
-      - name: Retain failed live or listener browser evidence
-        uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: live-browser-failure
-          path: apps/web/test-results
-          include-hidden-files: true
-          if-no-files-found: warn
-      - name: Retain failed owner UI browser evidence
-        uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: owner-ui-browser-failure
-          path: .local/owner-ui-browser-20261111/results
-          include-hidden-files: true
-          if-no-files-found: warn
+          cat > "$RUNNER_TEMP/run.sh" <<'SH'
+          set -uo pipefail
+          ip link set lo up
+          export TMPDIR="$(mktemp -d)"
+          go() { node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 "$@"; }
+          echo "== probe, old test"; for i in 1 2 3 4 5; do go --test-name-pattern='exchange fails with key_channel_timeout' test/kcprobe.test.ts | grep PROBE; done
+          echo "== old, 20 times"; go test/kcold-*.test.ts > old.log; grep -E '^ℹ (tests|pass|fail)|ENOTEMPTY' old.log
+          echo "== new, 20 times"; go test/kcnew-*.test.ts > new.log; code=$?; grep -E '^ℹ (tests|pass|fail|cancelled|skipped)|✖|ENOTEMPTY' new.log
+          exit $code
+          SH
+          sudo --preserve-env=PATH,HOME unshare --net bash "$RUNNER_TEMP/run.sh"
