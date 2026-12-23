@@ -6,7 +6,7 @@ import type {
   RewardVerificationProvider,
   VerificationIntent,
 } from "./contracts.ts";
-import { PAYMENT_ACTION, RewardStore, type CreditRow } from "./store.ts";
+import { PAYMENT_ACTION, RewardStore, WON_WITH, type CreditRow } from "./store.ts";
 import {
   isRewardCreditExpired,
   REWARD_CLAIM_EXPIRY_MS,
@@ -46,7 +46,7 @@ export class RewardClaims {
   private async owned(principal: RewardPrincipal, id: string) {
     const row = await this.store
       .statement(
-        `SELECT c.*,p.state AS payment_state,${PAYMENT_ACTION},o.${this.store.claimStartColumn} AS claim_start_at FROM reward_credits c JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id LEFT JOIN reward_payments p ON p.payment_id=c.payment_id WHERE c.program_id=? AND c.credit_id=? AND c.account_id=? AND c.wallet=?`,
+        `SELECT c.*,p.state AS payment_state,${PAYMENT_ACTION},${WON_WITH},o.${this.store.claimStartColumn} AS claim_start_at FROM reward_credits c JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id LEFT JOIN reward_payments p ON p.payment_id=c.payment_id WHERE c.program_id=? AND c.credit_id=? AND c.account_id=? AND c.wallet=?`,
         this.store.program,
         rewardId(id),
         principal.accountId,

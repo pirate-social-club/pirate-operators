@@ -13,6 +13,7 @@ import {
 } from "../packages/community/common.ts";
 import type {
   RewardChain,
+  RewardCredit,
   RewardOfferInput,
   RewardSources,
   RewardVerificationProvider,
@@ -105,6 +106,15 @@ export async function rewardsCommunityApi(
   const reply = (value: unknown) => Response.json(value, { headers });
   const get = () => insist(request.method === "GET", "method_not_allowed", 405),
     post = () => insist(request.method === "POST", "method_not_allowed", 405);
+  // A win is worth showing without its song when the songs cannot be read.
+  const titled = async (credits: RewardCredit[]): Promise<RewardCredit[]> => {
+    if (!credits.length) return credits;
+    const songs = await (ports.songs?.() ?? Promise.resolve([])).catch(() => []);
+    return credits.map((credit) => ({
+      ...credit,
+      song_title: songs.find((s) => s.songKey === credit.song_key)?.title ?? null,
+    }));
+  };
   const isOperator = principal.wallet === ports.profile.operatorWallet;
   if (path === "/api/rewards/offers") {
     get();
@@ -180,7 +190,7 @@ export async function rewardsCommunityApi(
     return reply({
       object: "reward_credit_list",
       accountId: principal.accountId,
-      items: items.map((r) => store.creditView(r, now)),
+      items: await titled(items.map((r) => store.creditView(r, now))),
       next_cursor: rows.length > limit ? items.at(-1)!.credit_id : null,
     });
   }
@@ -189,7 +199,8 @@ export async function rewardsCommunityApi(
   );
   if (claim) {
     post();
-    return reply(await claims.claim(principal, claim[1]));
+    const result = await claims.claim(principal, claim[1]);
+    return reply({ ...result, credit: (await titled([result.credit]))[0]! });
   }
   if (path === "/api/rewards/claim-verification-intents") {
     post();

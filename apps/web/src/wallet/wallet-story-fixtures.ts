@@ -93,6 +93,8 @@ const megapotDrawings: RewardWalletView["drawings"] = [
 const unclaimedCredit: RewardCredit = {
   credit_id: "credit-story-unclaimed",
   offer_id: "offer-settled-1",
+  song_title: "Harbor Lights",
+  won_at: Date.UTC(2026, 9, 9, 18, 0, 0),
   account_id: accountId,
   chain_id: 6343,
   token_address: token,
@@ -123,6 +125,8 @@ const claimableCredits: RewardCredit[] = [
   {
     credit_id: "credit-story-awaiting",
     offer_id: "offer-settled-2",
+    song_title: "Midnight Waves",
+    won_at: Date.UTC(2026, 9, 9, 18, 0, 0),
     account_id: accountId,
     chain_id: 6343,
     token_address: token,
@@ -135,6 +139,8 @@ const claimableCredits: RewardCredit[] = [
   {
     credit_id: "credit-story-paid",
     offer_id: "offer-settled-3",
+    song_title: "Harbor Lights",
+    won_at: Date.UTC(2026, 9, 8, 18, 0, 0),
     account_id: accountId,
     chain_id: 6343,
     token_address: token,
@@ -147,6 +153,8 @@ const claimableCredits: RewardCredit[] = [
   {
     credit_id: "credit-story-conflict",
     offer_id: "offer-settled-4",
+    song_title: "Night Ferry",
+    won_at: Date.UTC(2026, 9, 7, 18, 0, 0),
     account_id: accountId,
     chain_id: 6343,
     token_address: token,
