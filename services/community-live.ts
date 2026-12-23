@@ -141,6 +141,32 @@ async function storedPaymentLink(
   return current?.handle === handle ? current.link : null;
 }
 
+// A start that never reached viewers leaves its paid storage usable.
+async function orderStarted(db: D1Database, communityId: string, setupId: string) {
+  const row = await broadcastAuthorityBySetup(db, communityId, setupId);
+  return !!row && row.admissionState !== "unpublished";
+}
+// Free the setup and its purchase from a start that failed before viewers could
+// see it. Keep the row and its journal under a retired setup ID. A worker still
+// holding the old binding can no longer spend the storage.
+async function retireFailedStart(db: D1Database, { admissionState, revision, broadcast }: BroadcastAuthority) {
+  const capture = broadcast.hostCapture, now = Date.now();
+  if (admissionState !== "unpublished" &&
+      !(admissionState === "preparing" && capture && captureExpired(capture, now))) return false;
+  const setupId = `${broadcast.setupId}:retired:${broadcast.id}`;
+  const { paidAdmission: _paidAdmission, ...rest } = broadcast;
+  const retired: StoredLiveBroadcast = { ...rest, setupId, state: "ended", endedAtMs: broadcast.endedAtMs ?? now, updatedAtMs: now };
+  // A confirmed playlist can still be admitted by recovery, so leave that start alone.
+  await db.prepare(
+    `UPDATE live_broadcasts SET setup_id=?, broadcast_json=?, admission_state='unpublished', revision=revision+1, updated_at_ms=?
+     WHERE community_id=? AND broadcast_id=? AND revision=? AND (admission_state='unpublished'
+       OR (admission_state='preparing' AND NOT EXISTS (SELECT 1 FROM live_swarm_publication_events e
+         WHERE e.community_id=live_broadcasts.community_id AND e.broadcast_id=live_broadcasts.broadcast_id
+           AND e.kind='playlist' AND e.status='confirmed')))`,
+  ).bind(setupId, JSON.stringify(retired), now, broadcast.communityId, broadcast.id, revision).run();
+  return true;
+}
+
 // A paid order which can no longer carry a replay stops blocking the next one.
 // Keep its ledger row and transaction, and record the reading that released it.
 // Only this server writes these records, once, after a conclusive fresh reading.
@@ -164,8 +190,7 @@ async function releaseOrder(
   env: LiveEnv, link: { communityId: string; setupId: string; order: string }, tx: string, short: LiveOrderShortfall,
 ) {
   const { communityId, setupId, order } = link;
-  // A started broadcast already consumed its order.
-  if (await broadcastAuthorityBySetup(env.DB, communityId, setupId)) return false;
+  if (await orderStarted(env.DB, communityId, setupId)) return false;
   const record: OrderRelease = { schema: RELEASE_VERSION, communityId, setupId, order, tx, ...short };
   await env.MEDIA.put(releaseKey(communityId, order), JSON.stringify(record), {
     onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" },
@@ -182,7 +207,7 @@ async function releasedOrders(
   const { results } = await env.DB.prepare(`SELECT o.setup_id, o.nonce, o.tx FROM live_paid_orders o
     WHERE o.community_id=? AND o.account_id=? AND o.host_wallet=? AND o.owner=? AND o.tx IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
-        WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)`)
+        WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`)
     .bind(communityId, accountId, hostWallet, owner)
     .all<{ setup_id: string; nonce: string; tx: string }>();
   async function released(row: typeof results[number]) {
@@ -229,7 +254,8 @@ async function latePayment(
 
 // The authenticated binding is the only selector. A pinned purchase survives
 // quote expiry, but a released order or a setup already used for a broadcast
-// cannot be selected.
+// cannot be selected. A start whose page went away before viewers saw it is not
+// a use, even before recovery has ended it.
 async function currentReservedSetup(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
   reader?: LiveStartAdmission,
@@ -243,9 +269,11 @@ async function currentReservedSetup(
         AND (o.tx IS NOT NULL OR o.expires_ms>?)
         AND NOT (o.tx IS NOT NULL AND o.nonce IN (SELECT value FROM json_each(?)))
         AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
-          WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)
+          WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND (b.admission_state IN ('live','ended')
+            OR (b.admission_state='preparing' AND
+              COALESCE(json_extract(b.broadcast_json,'$.hostCapture.lastAtMs'),0)+${LIVE_SILENCE_MS + LIVE_GRACE_MS}>?)))
       ORDER BY (o.tx IS NULL), o.height, o.log_index, o.setup_id
-      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now(), released)
+      LIMIT 1`).bind(communityId, accountId, hostWallet, owner, now(), released, Date.now())
       .first<{setup_id: string; nonce: string; tx: string | null}>();
   }
   const row = await next();
@@ -1115,7 +1143,7 @@ export async function communityLiveApi(
         // A released order cannot start. A broadcast that already started with
         // it keeps its own retries.
         if (p && await releasedOrder(env.MEDIA, context.communityId, id, p.order, p.tx) &&
-          !await broadcastAuthorityBySetup(env.DB, context.communityId, id)) return null;
+          !await orderStarted(env.DB, context.communityId, id)) return null;
         if (p) validThrough = Math.min(p.verifiedAt + 60_000, p.observedAt + 60_000, p.fundedUntilMs - 1);
         return p;
       },
@@ -1143,7 +1171,10 @@ export async function communityLiveApi(
     const current = setupView(stored, nowMs);
     const authorityTable = await liveBroadcastTableExists(env.DB);
     if (authorityTable) {
-      const existingAuthority = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
+      let existingAuthority = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
+      // Read again after retiring it. A simultaneous start may have won.
+      if (existingAuthority && paid && await retireFailedStart(env.DB, existingAuthority))
+        existingAuthority = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
       if (existingAuthority) return reply({ setup: current, broadcast: checkExisting(existingAuthority.broadcast) });
     } else {
       insist(!paid, "live_admission_migration_required", 503);

@@ -621,6 +621,17 @@ export async function checkPaidOrders(
       (await db.prepare("SELECT COUNT(*) AS n FROM live_broadcasts WHERE setup_id=?").bind(id).first())?.n;
     assert.equal(await count(), 0);
     finalized = 20;
+    // A start that fails before viewers see it does not use up the storage.
+    const failed = await post(go, host);
+    assert.equal(failed.status, 201);
+    const failedId = ((await failed.json()) as { broadcast: { id: string } }).broadcast.id;
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    const beside = await post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
+      ...(await quote(scope)), order: hash("d"), expiresAtMs: now + 300_000,
+    }));
+    assert.equal(beside.status, 409);
+    assert.equal((await post("/api/live/broadcast/" + failedId + "/end", host, "{}")).status, 200);
+    await checkExclusive();
     const previous = observed.length;
     assert.equal((await post(go, sponsor)).status, 404);
     assert.equal(observed.length, previous);
@@ -631,6 +642,7 @@ export async function checkPaidOrders(
     const result = (await started.json()) as { broadcast: { id: string; postId: string } };
     assert.deepEqual(observed.slice(previous), [tx, tx]);
     assert.ok(result.broadcast.id);
+    assert.notEqual(result.broadcast.id, failedId);
     for (const value of [tx, hash("5"), payer, owner, "paidAdmission"]) {
       assert.ok(!JSON.stringify(result).includes(value));
     }

@@ -101,7 +101,8 @@ function orderStore(db: D1Database, owner: string, now = Date.now) {
           AND (o.tx IS NOT NULL OR o.expires_ms>?)
           AND NOT (o.tx IS NOT NULL AND o.nonce IN (SELECT value FROM json_each(?)))
           AND NOT EXISTS (SELECT 1 FROM live_broadcasts started
-            WHERE started.community_id=o.community_id AND started.setup_id=o.setup_id)
+            WHERE started.community_id=o.community_id AND started.setup_id=o.setup_id
+              AND started.admission_state IN ('live','ended'))
       )`,
       )
       .bind(

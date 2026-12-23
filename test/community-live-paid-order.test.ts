@@ -223,8 +223,8 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
   assert.equal(setup.status,201);
   binding.setupId=(await setup.json() as {setup:{id:string}}).setup.id;
   const paidAdmission=await checkedPurchase(receipt,binding,Date.now);
-  const go=()=>communityLiveApi(new Request(context.origin+"/api/live/setup/"+binding.setupId+"/go-live",{
-    method:"POST",headers:{...headers,"x-live-capture":capture},
+  const go=(epoch=capture)=>communityLiveApi(new Request(context.origin+"/api/live/setup/"+binding.setupId+"/go-live",{
+    method:"POST",headers:{...headers,"x-live-capture":epoch},
   }),env,context,reply,authority(worker()),Date.now,receipt);
   const created=await go();
   assert.ok(created);
@@ -312,7 +312,7 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
     const cold=createSwarmLiveTransport(db,media,config,{recoverOnStart:false,releaseRecoveredLease:true});
     try { await cold.recover(); } finally { cold.close(); }
   }
-  return {recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
+  return {go,recoverScheduled,installed,route,bee,db,media,view,scope,capture,transport,worker,put,play,state,journal,drain,gate,interrupt};
 }
 const errorCode = (code:string) => (error:unknown) => (error as {code?:string})?.code===code;
 const uri = (content:string) => origin+"/bzz/"+sha(bytes(content))+"/";
@@ -484,6 +484,40 @@ async function crossing(t:TestContext) {
   assert.equal((await f.state()).admission,"live");
   assert.deepEqual(f.bee.history,[render(manifest(1))]);
   return f;
+}
+
+for (const failure of ["capture error","upload before the page closed","page closed"] as const) {
+  test("paid failed start: storage starts again after "+failure,async t=>{
+    const f=await start(t);
+    if(failure!=="capture error") {
+      await f.put("init.m4s");
+      await f.drain();
+    }
+    if(failure==="page closed") {
+      // Still preparing. The page is gone and no recovery has run yet.
+      await assert.rejects(f.go(crypto.randomUUID()),errorCode("live_capture_changed"));
+      await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) "+
+        "WHERE community_id=? AND broadcast_id=?").bind(Date.now()-41_000,...f.scope).run();
+    } else assert.equal((await f.route("/end","{}",f.worker(),f.capture)).broadcast?.state,"ended");
+    const captures=[crypto.randomUUID(),crypto.randomUUID()];
+    const results=await Promise.allSettled(captures.map(id=>f.go(id)));
+    const won=results.filter(r=>r.status==="fulfilled");
+    assert.equal(won.length,1,"exactly one new start may use the storage");
+    const response=won[0]!.value!;
+    assert.equal(response.status,201);
+    const {broadcast}=await response.json() as {broadcast:LiveBroadcastView};
+    assert.notEqual(broadcast.id,f.view.id);
+    const rows=(await f.db.prepare("SELECT broadcast_id AS id,admission_state AS state,"+
+      "json_type(broadcast_json,'$.paidAdmission') AS paid FROM live_broadcasts ORDER BY created_at_ms,broadcast_id")
+      .all<{id:string;state:string;paid:string|null}>()).results;
+    assert.equal(rows.length,2);
+    assert.deepEqual({...rows.find(row=>row.id===f.view.id)},{id:f.view.id,state:"unpublished",paid:null});
+    assert.deepEqual({...rows.find(row=>row.id===broadcast.id)},{id:broadcast.id,state:"preparing",paid:"object"});
+    // The first page can no longer add to the storage.
+    const posts=f.bee.started.length;
+    await assert.rejects(f.put(segment(1)),errorCode("live_purchase_required"));
+    assert.equal(f.bee.started.length,posts);
+  });
 }
 
 test("paid interruption: one Resume revision wins, old capture fenced, joined tail is immutable",async t=>{
