@@ -75,7 +75,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   const path = (name: string) => join(dir, name + ".json");
   await withBreakJournal(dir, pin, async journal => {
     let open = false;
-    const step: Step = async (name, policy, act, digest, before) => {
+    const steps = (journal: Step): Step => async (name, policy, act, digest, before) => {
       try {
         // Closing runs beside the other steps. If it failed, no other step starts.
         check(!service.failed || name === "disarm");
@@ -93,6 +93,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         throw error;
       }
     };
+    const step = steps(journal);
     // The last signing command may have been killed, also in a step that is done.
     const leftKey = async () => {
       const found = await ports.leftKey(), at = "/dev/shm/pirate-launch-signing";
@@ -107,7 +108,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     await leftKey().catch(() => {});
     const look = await recordLook(dir, rightsPin, lookFile, lookPin);
     const exists = async (name: string) => await lstat(path(name)).catch(e => { if (e.code !== "ENOENT") throw e; }) !== undefined;
-    const ctx = { plan, io, step, dir, path, source, community, look, close };
+    const ctx = { plan, io, step, steps, dir, path, source, community, look, close };
     const audit = comparisons(dir);
     io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
     await verifySelection(ctx, binding, selection, audit);

@@ -46,7 +46,8 @@ export async function earlyEvidence(ctx: Context): Promise<Early | null> {
   } catch { return null; }
 }
 
-export async function dispatch(ctx: Context, records: Records) {
+/** `sending` is called with the commitment just before the deployment starts. */
+export async function dispatch(ctx: Context, records: Records, sending: (commitment: string) => void) {
   const { plan: p, path, dir, source, step, io } = ctx;
   const { site: installationId, prefix, accountId, projectId, automationProject, bootstrapTokenId, cloudTokenId } = p;
   const { proof, install, reference, tx, hostTrust } = records;
@@ -160,6 +161,7 @@ export async function dispatch(ctx: Context, records: Records) {
       });
       await run("deploy", "once", async () => {
         io.notice("Deploy once. Running launch-deploy.");
+        sending(commitment);
         const reply = await io.command("launch-deploy", ["--plan", file, "--approval", approval, "--commitment", commitment]);
         check(reply.action === "deploy" && reply.commitment === commitment && reply.planDigest === planDigest &&
           reply.approval === approval);

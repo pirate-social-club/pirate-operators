@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hash } from "../deploy/linux/backend-state.ts";
+import { createJSON, hash } from "../deploy/linux/backend-state.ts";
 import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import type { Ports } from "../harness/launch-break-inputs.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
@@ -33,7 +33,11 @@ import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
 // recorded or before the seal is saved, where it must be repeated, or after it,
 // where it must never be. The empty catalog and the Workers are read while the
 // program signs: that must not hold up the signing, a refused read must be made
-// again, and one that has become old must not be used. The next start may come a day later, when the approvals
+// again, and one that has become old must not be used. The approvals for sealing
+// are written while the deployment runs: the deployment must not wait for them; if
+// they fail, the deployment must still be recorded and never repeated; if the
+// deployment fails, the program must end although nobody saved them; and a
+// deployment refused before it was sent must leave none behind. The next start may come a day later, when the approvals
 // have ended. The killed command may have left the signing key in memory.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
@@ -46,6 +50,7 @@ const forbidden: Record<string, string> = {
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old",
+  "approvals-beside", "approvals-refused", "approvals-unsent", "paste-lost",
   "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
@@ -140,8 +145,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let restore: (() => Promise<string>) | undefined;
   let deployed!: () => void;
   const deployment = new Promise<void>(resolve => { deployed = resolve; });
-  let signed!: () => void, captures = 0;
-  const signatures = new Promise<void>(resolve => { signed = resolve; });
+  let signed!: () => void, approved!: () => void, captures = 0, refusals = 0, sends = 0;
+  const signatures = new Promise<void>(resolve => { signed = resolve; }), approvals = new Promise<void>(resolve => { approved = resolve; });
   const notices: string[] = [];
   let armed = scenario === "setup-open", late = ["setup-late", "setup-offline", "setup-cut"].includes(scenario), asked = 0;
   // The registration of the fixture service, and what the server knows of it.
@@ -159,7 +164,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const interruptions = new Set<string>();
   const ports: Ports = {
     wait: async ms => {
-      if (!timedOut) return;
+      if (!timedOut) return new Promise(done => setImmediate(done));
       t.mock.timers.tick(ms);
       // Files are still written at real speed.
       await new Promise(done => setTimeout(done, 1));
@@ -189,8 +194,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     },
     paste(_, values, digest) {
       assert(scenario.startsWith("paste-"));
+      // Nobody is there to save them.
+      if (scenario === "paste-lost" && sends === 1 && !refusals) return;
       assert.equal(digest, hash(JSON.stringify(values)));
-      assert.equal(activated, pastes++ === (tomorrow ? 2 : 1));
+      assert.equal(activated, pastes++ === (scenario === "paste-lost" || tomorrow ? 2 : 1));
       for (const [key, value] of Object.entries(values)) {
         assert(!grants.has(key) || tomorrow && pastes === 2);
         grants.set(key, value);
@@ -229,10 +236,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         // The value is saved, only the answer is lost.
         throw Error("lost");
       },
-      has: async at => grants.has(at.secretName),
+      has: async at => {
+        if (scenario === "approvals-refused" && sends && !refusals++) throw Error("refused");
+        return grants.has(at.secretName);
+      },
       read: async at => ({ value: grants.get(at.secretName)!, version: versions.get(at.secretName) ?? 1 }),
       create: async (at, value) => { if (/ATTACH|HEALTH/.test(at.secretName)) assert(activated);
-        assert(!grants.has(at.secretName)); grants.set(at.secretName, value); },
+        assert(!grants.has(at.secretName)); grants.set(at.secretName, value); if (/SEAL/.test(at.secretName)) approved(); },
     }),
     host: async (_, action, data) => {
       if (action === "registration" && losses-- > 0) return { connectionLost: true };
@@ -397,11 +407,14 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       deployed();
       const cfg = await read((await read(get("plan"))).config);
       const planDigest = hashJson(cloud), approval = get("approval");
-      await save(join(cfg.stateDir, "bootstrap-dispatch.json"), { commitment, approval, planDigest });
+      if (++sends === 1 && scenario === "approvals-unsent") throw Error("refused");
+      // Whole at once, as launch-deploy.ts writes it: another part of the program waits for this file.
+      await createJSON(cfg.stateDir, "bootstrap-dispatch", { commitment, approval, planDigest });
+      if (scenario === "approvals-beside") await approvals;
       await save(join(cfg.stateDir, "deployment-verified.json"), { profileHash: id, planDigest,
         publishingWorker: { name: prefix, bindings: scenario === "extraBinding" ? [...deployedBindings.publishing, "OTHER"] : deployedBindings.publishing, bundleSha256: scenario === "bundle" ? wrong : id },
         recognitionWorker: { name: prefix + "-recognition", bindings: scenario === "extraRuntimeBinding" ? [...deployedBindings.recognition, "ALCHEMY_UNKNOWN"].sort() : deployedBindings.recognition, bundleSha256: id } });
-      if (lost) throw Error("lost");
+      if (lost || scenario === "paste-lost") throw Error("lost");
       return { action: "deploy", commitment, approval, planDigest };
     },
   };
@@ -516,6 +529,16 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await assert.rejects(run());
     assert(!events.includes("stage"));
   }
+  if (scenario === "approvals-refused" || scenario === "approvals-unsent") {
+    await assert.rejects(run());
+    assert.equal(grants.size, 0);
+    assert.equal(await lstat(join(fixed.stateDir, "deployment-verified.json")).then(() => true, () => false), scenario === "approvals-refused");
+  }
+  if (scenario === "paste-lost") {
+    await assert.rejects(run());
+    assert.equal(grants.size, 0);
+    refusals++;
+  }
   if (lost) {
     await assert.rejects(run());
     // Closing runs beside the deployment and may finish on either side of it.
@@ -532,11 +555,12 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   assert.deepEqual(events, before);
   assert.equal(exports, scenario === "close-slow" ? 1 : 2);
   if (scenario === "normal" || scenario.startsWith("evidence-")) assert.equal(captures, /refused|old/.test(scenario) ? 2 : 1);
-  assert.equal(pastes, scenario === "paste-next-day" ? 2 : scenario === "paste-tomorrow" ? 3 : 0);
+  assert.equal(sends, scenario === "approvals-unsent" ? 2 : 1);
+  assert.equal(pastes, scenario === "paste-lost" ? 3 : scenario === "paste-next-day" ? 2 : scenario === "paste-tomorrow" ? 3 : 0);
   // A finished seal asks for no new approval. An unfinished one gets both.
   for (const part of ["INIT", "SEAL"]) assert.equal(versions.get("MANAGED_ACCESS_APPROVAL_" + part) ?? 1,
     ["seal-tomorrow", "paste-tomorrow"].includes(scenario) ? 2 : 1);
-  assert.equal(grants.size, lost ? 5 : 4);
+  assert.equal(grants.size, lost || scenario === "paste-lost" ? 5 : 4);
   assert(events.indexOf("closed") < events.indexOf("stage"));
   assert.equal(events.filter(x => x === "seal").length, resealed ? 2 : 1);
   assert.equal(events.filter(x => x === "closed").length,
@@ -546,6 +570,6 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
-    ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
+    ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(scenario === "approvals-unsent" ? ["deploy"] : []), ...(lost || scenario === "paste-lost" ? ["recover"] : []),
       ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
 });

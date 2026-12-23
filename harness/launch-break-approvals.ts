@@ -61,9 +61,9 @@ export const recognizeDenial = (send: PostOnce): PostOnce => async (...args) => 
   if (response.status === 403) throw new Denied();
   return response;
 };
-type Group = "recover" | "initial" | "finish";
+export type Group = "recover" | "initial" | "finish";
 type Request = {
-  dir: string; step: Step; group: Group; recovered?: boolean; access: Look;
+  dir: string; step: Step; group: Group; access: Look;
   target: { accountId: string; prefix: string; profileHash: string; packageDir: string; bindingDigest: string };
   projectId: string; cloudTokenId: string; commitment: string;
   store(): Promise<RoleStore & { replace(at: RoleLocation, value: string): Promise<void> }>; wait(ms: number): Promise<void>;
@@ -80,7 +80,8 @@ export async function ensureApprovals(req: Request) {
   const start = "approval-window-" + group, file = join(dir, start + ".json");
   await step(start, "repeat", async () => {
     const session = await store();
-    const absent = group === "finish" ? keys : req.recovered ? [1, 2, 3, 4] : [0, 1, 2, 3, 4];
+    // The initial approvals come first. The others find those two already saved.
+    const absent = group === "finish" ? keys : group === "recover" ? [0, 3, 4] : [0, 1, 2, 3, 4];
     for (const i of absent) check(!await session.has(at(i)));
     if (!(await readdir(dir)).includes(start + ".json")) await createJSON(dir, start, { stamp: Date.now() });
   }, evidence(file), async () => freshLook(access));
