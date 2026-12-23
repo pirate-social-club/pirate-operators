@@ -870,6 +870,7 @@ export class CommunitySongController {
       job.submissionId !== draft.submissionId ||
       job.postId !== draft.postId ||
       typeof job.phase !== "string" ||
+      !job.phase.trim() ||
       (job.resumable !== false &&
         !(
           job.resumable === true &&
