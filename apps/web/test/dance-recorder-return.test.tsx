@@ -17,6 +17,8 @@
 // 5. From a review of #118: the network comes back while the phone is still
 //    locked. The reconnect handler resumes the journey as if the dancer had
 //    returned, and preparation reopens the camera behind a hidden tab.
+// 6. The dancer closes the camera without a take and opens the dance again.
+//    The panel says a recording was interrupted, though there never was one.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DanceRecorderPanel } from "../src/dance/source/dance-recorder-panel.tsx";
@@ -203,6 +205,20 @@ test("leaving on the camera screen and returning shows the camera again", async 
   expect(button("Resume recording")).toBeUndefined();
   // One reservation, reused when returning to the camera before any take.
   expect(fixture.calls.filter((call) => call === "capture")).toHaveLength(1);
+});
+
+test("closing the camera without a take and opening the dance again shows the camera", async () => {
+  const fixture = freshSource();
+  const first = mount(fixture);
+  await vi.waitFor(() => expect(first.state()).toBe("camera"));
+  first.button("Close video capture")!.click();
+  await vi.waitFor(() => expect(fixture.calls).toContain("reset"));
+  disposers.splice(0).forEach((dispose) => dispose());
+
+  const again = mount(fixture);
+  await vi.waitFor(() => expect(again.state()).toBe("camera"));
+  expect(again.host.textContent).not.toContain("interrupted");
+  expect(again.button("Record again")).toBeUndefined();
 });
 
 async function mountOnReview() {

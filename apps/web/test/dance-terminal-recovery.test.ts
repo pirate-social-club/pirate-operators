@@ -10,12 +10,14 @@ import {
 import { createDanceReviewController } from "../src/dance/source/dance-review-controller.ts";
 import { createDancePreparationController } from "../src/dance/source/dance-preparation-controller.ts";
 import { danceTargetKey } from "../src/dance/source/ports.ts";
+import { createDanceRecorder } from "../src/dance/source/dance-recorder.ts";
 import { decodeJourney } from "../src/dance/source/journey-store.ts";
 import {
   scope,
   consent,
   captureFixture,
   hash,
+  simulatedRecordingStorage,
 } from "./dance-source-fixtures.ts";
 import {
   simulatedTerminalJourney,
@@ -210,6 +212,52 @@ for (const mode of [
       true,
     );
   });
+
+// Ways an unused camera can hold a dancer on one song:
+// 1. Back on the camera screen keeps the reservation, and every other song is
+//    refused until a reviewer decides about a take that does not exist.
+// 2. The page is closed instead, so nothing ever cancels that reservation.
+// 3. A fix goes too far and drops a camera that is open in another tab, or a
+//    take that was uploaded or sent.
+test("closing the camera without a take leaves every song free", async () => {
+  const x = simulatedTerminalJourney(),
+    a = x.select(scope),
+    unused = () => { throw Error("unexpected"); };
+  await createDancePreparationController(a).start(consent.termsHash, signal());
+  await createDanceRecorder({
+    ...a,
+    storage: simulatedRecordingStorage().storage,
+    claimCapture: unused,
+    openCamera: unused,
+    prepareGuide: unused,
+    capture: unused,
+  }).cancelBeforeTake(signal());
+  assert.equal((await createDancePreparationController(a).prepare(consent.termsHash, signal())).kind, "objectives");
+  const b = await createDancePreparationController(x.select(x.scopeB)).start(consent.termsHash, signal());
+  assert.equal(b.session?.session_id, x.cB.captureId);
+});
+
+test("a camera left without a take holds another song only while it can still be used", async () => {
+  const x = simulatedTerminalJourney();
+  await createDancePreparationController(x.select(scope)).start(consent.termsHash, signal());
+  x.cB.expiresAtMs = x.cA.expiresAtMs + 60_000;
+  const b = createDancePreparationController(x.select(x.scopeB));
+  await assert.rejects(b.start(consent.termsHash, signal()), /other_original_pending/);
+  x.clock(x.cA.expiresAtMs);
+  assert.equal((await b.start(consent.termsHash, signal())).session?.session_id, x.cB.captureId);
+});
+
+test("an uploaded take of another song is never put away by a new one", async () => {
+  const x = simulatedTerminalJourney();
+  await x.prepareTake();
+  x.clock(x.cA.expiresAtMs);
+  x.cB.expiresAtMs = x.cA.expiresAtMs + 60_000;
+  await assert.rejects(
+    createDancePreparationController(x.select(x.scopeB)).start(consent.termsHash, signal()),
+    /other_original_pending/,
+  );
+  assert.ok((await x.f.journey.store.read(scope, () => {})).upload);
+});
 
 test("A complete -> B complete -> return A cleans A only; next deliberate start must freshly verify B", async () => {
   const x = simulatedTerminalJourney(),

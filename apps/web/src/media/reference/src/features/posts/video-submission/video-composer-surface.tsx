@@ -68,7 +68,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     uploadUnconfirmed,
     completedUpload,
     uploading,
-    stopped,
+    canStartOver,
     stopUpload,
     statusText,
     posted,
@@ -444,7 +444,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                           ? "Start over"
                           : "Try again"}
                     </Button>
-                    <Show when={stopped()}>
+                    <Show when={canStartOver()}>
                       <Button
                         class="w-full"
                         variant="ghost"

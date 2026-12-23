@@ -366,6 +366,65 @@ export const UploadStopped: Story = {
   },
 };
 
+/** The member or the community has as many videos as fit. */
+function NoRoomPost() {
+  let saved: MediaAttempt | null = null;
+  let refused = false;
+  return (
+    <VideoPost
+      ports={{
+        ...ports(),
+        storage: {
+          exclusive: (work) => work(),
+          load: async () =>
+            (saved ??= { ...(await savedTake()), status: null, pending: "reserve", commandDispatched: true }),
+          save: async (record) => {
+            saved = record;
+          },
+          remove: async () => {
+            saved = null;
+          },
+        },
+      }}
+      client={mediaClient(
+        () => "story",
+        async (_input, init) => {
+          if (init?.method === "PUT") return new Promise<Response>(() => {});
+          const full = !refused;
+          refused = true;
+          return Response.json(full ? { error: "media_capacity_full" } : UPLOADING, { status: full ? 429 : 200 });
+        },
+      )}
+    />
+  );
+}
+
+export const NoRoom: Story = {
+  name: "No room for another video",
+  ...phone,
+  render: () => <NoRoomPost />,
+  play: async ({ canvasElement }) => {
+    await waitFor(() =>
+      expect(within(canvasElement).getByRole("alert")).toHaveTextContent(
+        "There’s no room for another video. Remove one in Settings, or try later.",
+      ),
+    );
+    await button(canvasElement, "Start over");
+    await expect(within(canvasElement).queryByText(/Couldn’t confirm/)).toBeNull();
+  },
+};
+
+/** Once there is room, the same video goes up. */
+export const NoRoomTriedAgain: Story = {
+  ...NoRoom,
+  name: "No room, then sent again",
+  play: async (context) => {
+    await NoRoom.play!(context);
+    await userEvent.click(await button(context.canvasElement, "Try again"));
+    await expect(await within(context.canvasElement).findByRole("heading", { name: "Uploading" })).toBeInTheDocument();
+  },
+};
+
 /** Uploaded while the community's permission to post had run out. */
 export const UploadedPostingPaused: Story = {
   name: "Uploaded, posting paused",
