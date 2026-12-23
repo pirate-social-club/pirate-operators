@@ -40,7 +40,12 @@ export async function communityMediaApi(
         "media_origin_forbidden",
         403,
       );
-    if (url.pathname === "/api/media/feed" && request.method === "GET")
+    if (url.pathname === "/api/media/feed" && request.method === "GET") {
+      const video = url.searchParams.get("video");
+      if (video !== null) {
+        requireMedia(/^[a-f0-9-]{36}$/.test(video), "media_not_found", 404);
+        return Response.json(await service.linkedVideo(video), { headers });
+      }
       return Response.json(
         await service.feed(
           Number(url.searchParams.get("limit") ?? 20),
@@ -49,6 +54,7 @@ export async function communityMediaApi(
         ),
         { headers },
       );
+    }
     const actor = await auth.actor(request, write);
     // A page may still be open for the account that signed in before. Told so, it
     // does not take another member's "not found" for its own.

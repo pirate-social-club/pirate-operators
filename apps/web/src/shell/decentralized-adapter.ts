@@ -15,7 +15,7 @@ const publicProfilePath = (value?: string) => {
     : undefined;
 };
 
-type AuthorJoin = {
+export type AuthorJoin = {
   readonly handle?: string;
   readonly avatarSrc?: string;
   readonly href?: string;
