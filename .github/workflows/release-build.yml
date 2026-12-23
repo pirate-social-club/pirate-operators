@@ -31,9 +31,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ env.COMMIT }}
-          path: |
-            /artifacts/offer/
-            /artifacts/SHA256SUMS
+          path: /artifacts/offer/
           compression-level: 1
           retention-days: 7
           if-no-files-found: error

@@ -116,5 +116,7 @@ jq -n --arg head "$commit" --arg tree "$tree" --arg manifest "$(digest "$manifes
 offline node deploy/linux/web2-release-shipment.ts --config /tmp/inputs/pack.json | tee /artifacts/pack.json
 offline /usr/bin/python3 -I -B /artifacts/offer/web2-release-shipment-cli.py verify /artifacts/offer "$(jq -er .shipmentSha256 /artifacts/pack.json)"
 cd /artifacts/offer
-sha256sum -- * | tee /artifacts/SHA256SUMS
+sha256sum -- *
+# It covers the other five files, so the download needs no further list.
+echo "Release digest: $(jq -er .shipmentSha256 /artifacts/pack.json)" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 say "done"
