@@ -949,7 +949,7 @@ test("a video finished in another tab is posted once, whatever this tab presses"
       const path = String(url), method = init?.method ?? "GET";
       const says = ({ id, state }: { id: string; state: string }) =>
         Response.json(status(state as MediaStatus["state"], {
-          id, canRetry: state === "failed", ...(state === "expired" ? { received: false } : {}),
+          id, canRetry: state === "failed", ...(state === "expired" ? { posted: false } : {}),
         }));
       if (path.includes("/capability"))
         return Response.json({
@@ -1004,7 +1004,7 @@ test("a video finished in another tab is posted once, whatever this tab presses"
       });
 
   await t.test("sent again under a new request in both tabs", async () => {
-    const f = await tabs({ ...base, status: status("expired", { received: false }) });
+    const f = await tabs({ ...base, status: status("expired", { posted: false }) });
     await f.second.restore();
     await f.second.submit();
     await f.second.openNew();
