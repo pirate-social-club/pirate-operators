@@ -18,12 +18,12 @@ import test from "node:test";
 import { hashText } from "../packages/community/common.ts";
 import { acceptedIntent } from "../packages/recognition/intent.ts";
 import { inspectRecognition, resolveRecognition } from "../packages/recognition/operator-recovery.ts";
-import { lookupRepeat } from "../packages/recognition/original-identification.ts";
+import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat } from "../packages/recognition/original-identification.ts";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
 import type { ProviderDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import { providerDeadlineTimer } from "../packages/moderation/provider-http.ts";
 import { drive } from "./recognition-reservation-helpers.ts";
-import { assertHeld, html, minutes, stallFixture } from "./recognition-stall-fixture.ts";
+import { html, minutes, stallFixture } from "./recognition-stall-fixture.ts";
 
 const attempts = (call: Record<string, unknown> | undefined) =>
   (JSON.parse(String(call!.receipt_json)).attempts ?? []) as Array<{ status: number; body: string; bodySha256: string }>;
@@ -34,8 +34,8 @@ test("a provider outage in one community delays, but does not block, every commu
     s.identify.push(new Response("busy", { status: 503 }));
     const first = await s.song(0), other = await s.song(1, "distinct");
     await s.f.runShared(first.id);
-    await s.f.runShared(other.id);
-    assertHeld(await s.gate(), first.id);
+    // Changed: a song that only waits no longer keeps the gate from the others.
+    assert.equal(await s.gate(), null);
     const charges = (await s.read("quota_charges")).filter(c => c.operation_id !== undefined);
     const operation = (await s.call(first.id))!.operation_id;
     assert.equal(s.sent.identifies, 1);
@@ -79,32 +79,41 @@ for (const [name, answer] of [
   } finally { await s.f.dispose(); }
 });
 
-test("repeats stop after five and keep the gate, every answer and the original charges", { timeout: 60_000 }, async () => {
-  const s = await stallFixture();
+// Changed: the lookups go on for a day instead of half an hour, and then the
+// service ends the song, where it used to keep the gate until an operator came.
+test("repeats follow their schedule for a day, then the song ends with every answer and the original charges", { timeout: 180_000 }, async () => {
+  const s = await stallFixture({ windowSeconds: 3 * 86_400 });
   try {
-    for (let i = 0; i < 20; i++) s.identify.push(new Response(`busy ${i}`, { status: 500 + i }));
+    const waits = LOOKUP_REPEAT_DELAYS_MS;
+    assert.deepEqual(waits.slice(0, 7).map(ms => ms / minutes(1)), [1, 2, 4, 8, 16, 30, 60]);
+    assert.ok(Math.abs(waits.reduce((sum, ms) => sum + ms, 0) - minutes(24 * 60)) <= minutes(5));
+    for (let i = 0; i <= waits.length + 3; i++) s.identify.push(new Response(`busy ${i}`, { status: 500 + i }));
     const song = await s.song();
     await s.f.runShared(song.id);
     const charges = await s.read("quota_charges");
-    for (const [i, wait] of [1, 2, 4, 8, 16].entries()) {
-      s.clock.offset += minutes(wait) - 20_000;
+    for (const [i, wait] of waits.entries()) {
+      s.clock.offset += wait - 20_000;
       await s.f.runShared(song.id);
-      assert.equal(s.sent.identifies, i + 1, `repeat ${i + 1} waits ${wait} minutes`);
+      assert.equal(s.sent.identifies, i + 1, `repeat ${i + 1} waits ${wait / minutes(1)} minutes`);
       s.clock.offset += 20_000;
       await s.f.runShared(song.id);
       assert.equal(s.sent.identifies, i + 2);
+      assert.equal(await s.gate(), null);
     }
-    const call = await s.call(song.id);
+    const call = await s.call(song.id), asked = waits.length + 1;
+    // The run that saves the last answer sends nothing more; the next one ends it.
+    await s.f.runShared(song.id);
+    assert.equal((await s.reservation(song.id)).state, "held");
     s.clock.offset += minutes(120);
     s.f.restart();
     for (let i = 0; i < 3; i++) await s.f.runShared(song.id);
-    assert.equal(s.sent.identifies, 6);
+    assert.equal(s.sent.identifies, asked);
     assert.deepEqual(await s.call(song.id), call);
-    assert.deepEqual(attempts(call).map(a => a.status), [500, 501, 502, 503, 504]);
-    assert.equal(JSON.parse(String(call!.receipt_json)).status, 505);
+    assert.deepEqual(attempts(call).map(a => a.status), waits.map((_, i) => 500 + i));
+    assert.deepEqual(attempts(call).map(a => a.bodySha256), waits.map((_, i) => hashText(`busy ${i}`)));
+    assert.equal(JSON.parse(String(call!.receipt_json)).status, 500 + waits.length);
     assert.deepEqual(await s.read("quota_charges"), charges);
-    assertHeld(await s.gate(), song.id);
-    assert.equal(s.failures.at(-1)!.code, "recognition_original_unavailable", "the exhausted lookup stays visible to operators");
+    assert.deepEqual(s.alerts.map(a => [a.status, a.reason, a.reservationId]), [["refused", "identification_unavailable", song.id]]);
   } finally { await s.f.dispose(); }
 });
 
@@ -132,7 +141,8 @@ test("one repeat is sent however many workers run, and a lost one is never sent 
     const call = await s.call(song.id);
     assert.equal(call!.state, "unknown");
     assert.deepEqual(attempts(call).map(a => a.status), [503]);
-    assertHeld(await s.gate(), song.id);
+    // Changed: after ten minutes without an answer the service ends the song.
+    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["held", null]);
   } finally { await s.f.dispose(); }
 });
 
@@ -186,7 +196,8 @@ for (const [name, answer, forge] of [
 test("the song at the gate is woken even when many earlier-sorted songs wait", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    s.identify.push(html(503));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
+    s.identify.push(html(403));
     const song = await s.song();
     await s.f.runShared(song.id);
     const store = new ReservationStore(s.f.db, s.f.profile.namespace);

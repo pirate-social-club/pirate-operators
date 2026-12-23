@@ -77,14 +77,25 @@ export interface SupersededAnswer {
   /** Null when too large to keep; the hash remains. */
   body:string|null;
 }
-const KEPT_BODY=16*1024;
-/** Waits before each repeat. Their number is the bound on repeats. */
-export const LOOKUP_REPEAT_DELAYS_MS:readonly number[]=[60_000,120_000,240_000,480_000,960_000];
+const KEPT_BODY=16*1024, KEPT_BODIES=5;
+/** Waits before each repeat: quickly at first, then hourly, for a day in all.
+ * Their number is the bound on repeats. */
+export const LOOKUP_REPEAT_DELAYS_MS:readonly number[]=[1,2,4,8,16,30,...Array<number>(23).fill(60)].map(m=>m*60_000);
 export function supersededAnswers(saved:unknown):SupersededAnswer[] {
   const attempts=object(saved).attempts;
   if(attempts===undefined) return [];
   insist(Array.isArray(attempts),"recognition_original_receipt_conflict",409);
   return attempts as SupersededAnswer[];
+}
+/** When this song was first looked up. A repeat overwrites started_at. */
+export function firstLookupAt(call:{receipt_json:string|null;started_at:number}) {
+  return (call.receipt_json===null?undefined:supersededAnswers(JSON.parse(call.receipt_json))[0]?.startedAt)??call.started_at;
+}
+/** A usable success that says the audio has no fingerprint. The same audio gives
+ * the same answer. Other definite answers may be about our own access. */
+export function withoutFingerprint(receipt:ProviderResponse) {
+  return receipt.status>=200 && receipt.status<300 && identificationAnswer(receipt)==="inconclusive" &&
+    object(object(providerJson(receipt)).status).code===2004;
 }
 export type LookupRepeat = { kind:"none" | "exhausted" } | { kind:"waiting"; at:number } | { kind:"due"; at:number; attempts:SupersededAnswer[] };
 /** A match or no-match describes the catalog it was asked about. Once the catalog
@@ -104,7 +115,7 @@ export function lookupRepeat(call:{state:string;receipt_json:string|null;started
   const at=call.started_at+delay;
   if(now<at) return {kind:"waiting",at};
   return {kind:"due",at,attempts:[...attempts,{startedAt:call.started_at,status:saved.status,contentType:saved.contentType,
-    requestId:saved.requestId,bodySha256:saved.bodySha256,body:saved.body.length<=KEPT_BODY?saved.body:null}]};
+    requestId:saved.requestId,bodySha256:saved.bodySha256,body:saved.body.length<=KEPT_BODY&&attempts.filter(a=>a.body!==null).length<KEPT_BODIES?saved.body:null}]};
 }
 /** Only a raw no-match permits a new enrollment. The adapter's video-only
  * fallback is not a no-match here. Validate all rows before using any hit. */

@@ -1,6 +1,7 @@
 import { canonical, hashJson, hashText, insist } from "../community/common.ts";
-import { originalMatches, supersededAnswers, type SupersededAnswer } from "./original-identification.ts";
+import { identificationAnswer, originalMatches, supersededAnswers, type SupersededAnswer } from "./original-identification.ts";
 import { gateEvent, hasGateHistory } from "./gate-watch.ts";
+import type { ProviderResponse } from "../moderation/provider-http.ts";
 import { operatorResolved } from "./operator-recovery.ts";
 import { ORIGINAL_UNRESOLVED } from "./reservation-receipt.ts";
 import { associationId, recordingId, verifiedPublication, type VerifiedPublication } from "./model.ts";
@@ -63,28 +64,45 @@ export class ReservationStore {
     return this.database.withSession("first-primary").prepare("SELECT * FROM shared_recognition_original_calls WHERE reservation_id=?")
       .bind(id).first<OriginalCall>();
   }
-  /** Namespace fence + both non-resetting charges are one transaction. The
-   * provider intent is journaled separately by dispatch() at the send boundary,
-   * so a failure before it sends nothing and leaves the reservation queued:
-   * the next run repeats begin() under the same operation, fence and charges. */
+  /** The gate as one song may take it: its own, or free while no recording is
+   * unfinished. Binds namespace, reservation, namespace. */
+  private static readonly open=`EXISTS(SELECT 1 FROM shared_recognition_original_gate g WHERE g.namespace=? AND (g.reservation_id=?
+    OR ((g.reservation_id IS NULL OR EXISTS(SELECT 1 FROM shared_recognition_reservations old WHERE old.reservation_id=g.reservation_id AND old.state='cancelled'))
+      AND NOT EXISTS(SELECT 1 FROM shared_recognition_recordings q WHERE q.namespace=? AND q.state NOT IN ('ready','deleted')))))`;
+  /** Takes the gate in the transaction that journals a send, and only there.
+   * A song that cannot send must never hold it. */
+  private take(id: string, condition: string, binds: unknown[]) {
+    return this.database.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=? WHERE namespace=? AND ${ReservationStore.open} AND ${condition}`)
+      .bind(id,this.namespace,this.namespace,id,this.namespace,...binds);
+  }
+  /** Gives the gate up where `condition` proves that this song only waits. */
+  private give(id: string, condition: string, binds: unknown[]) {
+    return this.database.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=NULL WHERE namespace=? AND reservation_id=? AND ${condition}`)
+      .bind(this.namespace,id,...binds);
+  }
+  /** A look only: dispatching decides again. It spares a song that cannot be
+   * next the sample, the checks and the authorization. */
+  async requireOpen(id: string) {
+    const row=await this.database.withSession("first-primary").prepare(`SELECT ${ReservationStore.open} AS open`).bind(this.namespace,id,this.namespace).first<{open:number}>();
+    insist(row?.open===1,"recognition_catalog_pending",409);
+  }
+  /** Both non-resetting charges, made while the gate is open to this song. The
+   * gate itself is taken by dispatch() at the send boundary, so a failure before
+   * it sends nothing, holds nobody up and leaves the reservation queued: the next
+   * run repeats begin() under the same operation and charges. */
   async begin(p: AcceptedIntent, limits: {service: number; community: number}) {
     const id=reservationId(p), operation=originalOperationId(id),
       scopes=[`recognition:${p.namespace}:original`, `recognition:${p.namespace}:${p.communityId}:original`],
       request=hashJson({intent:hashJson(p),operation});
     await this.database.batch([
       ...scopes.map((scope,i)=>this.database.prepare("INSERT INTO shared_recognition_quota_limits(scope,ceiling) VALUES(?,?) ON CONFLICT DO NOTHING").bind(scope,i===0?limits.service:limits.community)),
-      this.database.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=? WHERE namespace=? AND (reservation_id IS NULL
-        OR EXISTS(SELECT 1 FROM shared_recognition_reservations old WHERE old.reservation_id=shared_recognition_original_gate.reservation_id AND old.state='cancelled'))
-        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued')
-        AND NOT EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE namespace=? AND state NOT IN ('ready','deleted'))`).bind(id,this.namespace,id,this.namespace),
       ...scopes.map(scope=>this.database.prepare(`INSERT INTO shared_recognition_quota_charges(operation_id,scope)
-        SELECT ?,? WHERE EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?) ON CONFLICT DO NOTHING`).bind(operation,scope,this.namespace,id)),
+        SELECT ?,? WHERE ${ReservationStore.open} AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued') ON CONFLICT DO NOTHING`)
+        .bind(operation,scope,this.namespace,id,this.namespace,id)),
     ]);
     const ceilings=await this.database.withSession("first-primary").prepare("SELECT scope,ceiling FROM shared_recognition_quota_limits WHERE scope IN (?,?)").bind(...scopes).all<{scope:string;ceiling:number}>();
     insist(scopes.every((s,i)=>ceilings.results.find(r=>r.scope===s)?.ceiling===(i===0?limits.service:limits.community)),"recognition_quota_changed",409);
-    const gate=await this.database.withSession("first-primary").prepare("SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?")
-      .bind(this.namespace).first<{reservation_id:string|null}>();
-    insist(gate?.reservation_id===id,"recognition_catalog_pending",409);
+    await this.requireOpen(id);
     return {operation_id:operation,request_sha256:request};
   }
   /** A candidate only. Recheck the same facts atomically when yielding. */
@@ -117,12 +135,14 @@ export class ReservationStore {
       .bind(this.namespace,id,id,this.namespace,p.communityId,hashJson(p),canonical(p),id).run();
     return result.meta.changes===1;
   }
-  /** The last step before the provider request: journal the call as unknown and
-   * move the reservation out of queued, under the fence this reservation holds.
+  /** The last step before the provider request: take the gate, journal the call
+   * as unknown and move the reservation out of queued, in one transaction.
    * Only one run can insert it; any other run stops here without sending. From
    * this point an unanswered request is unknown and recovers only from a receipt. */
   async dispatch(id: string, operation: string, request: string, now: number) {
     const results=await this.database.batch([
+      this.take(id,`EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued')
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?)`,[id,id]),
       this.database.prepare(`INSERT INTO shared_recognition_original_calls(operation_id,reservation_id,request_sha256,catalog_revision,state,started_at)
         SELECT ?,?,?,revision,'unknown',? FROM shared_recognition_catalog_revision c WHERE namespace=?
         AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
@@ -131,32 +151,46 @@ export class ReservationStore {
       this.database.prepare(`UPDATE shared_recognition_reservations SET state='identification_unknown' WHERE reservation_id=? AND state='queued'
         AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=?)`).bind(id,id,operation),
     ]);
-    insist(results[0]!.meta.changes===1,"recognition_original_journal_changed",409);
+    insist(results[1]!.meta.changes===1,(await this.call(id))?"recognition_original_journal_changed":"recognition_catalog_pending",409);
   }
   /** Undoes dispatch() only for a request that provably never reached the
-   * transport: the unanswered call of this operation goes, and the reservation
-   * returns to queued under the fence and charges it still holds. Anything
-   * else leaves the call journaled. */
+   * transport: the unanswered call of this operation and the gate go, and the
+   * reservation returns to queued with its charges. Anything else leaves the
+   * call journaled. */
   async release(id: string, operation: string) {
     await this.database.batch([
       this.database.prepare(`DELETE FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='unknown' AND receipt_json IS NULL`)
         .bind(id,operation),
       this.database.prepare(`UPDATE shared_recognition_reservations SET state='queued' WHERE reservation_id=? AND state='identification_unknown'
         AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?)`).bind(id,id),
+      this.give(id,`EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued')
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?)`,[id,id]),
     ]);
     insist(!(await this.call(id)),"recognition_original_release_unresolved",409);
   }
-  /** Saves the one outstanding answer. Answers superseded by a repeat are
+  /** A song that only waits for its next lookup gives up the gate. Its saved
+   * answer decides nothing, so no later write can rest on it: a repeat takes the
+   * gate again and is judged against the catalog as it is then. */
+  async yieldWaiting(id: string, call: OriginalCall) {
+    await this.give(id,`EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=? AND started_at=?)
+      AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown' AND recording_id IS NULL)`,
+      [id,call.operation_id,call.receipt_json,call.started_at,id]).run();
+  }
+  /** Saves the one outstanding answer, and gives up the gate with it when the
+   * answer says nothing about the song. Answers superseded by a repeat are
    * already in the pending row and stay beside the new one. Saving the same
    * answer again changes nothing. A song an operator refused accepts nothing
    * more: its late reply is noted once, by hash, and is not an error. */
   async received(id: string, operation: string, receipt: object, now = Date.now()) {
     const call=await this.call(id), prior=call?.receipt_json??null, attempts=supersededAnswers(prior===null?{}:JSON.parse(prior)),
       json=canonical({...receipt,...(attempts.length?{attempts}:{})});
-    await this.database.prepare(`UPDATE shared_recognition_original_calls SET state='received',receipt_json=?
+    const save=this.database.prepare(`UPDATE shared_recognition_original_calls SET state='received',receipt_json=?
       WHERE reservation_id=? AND operation_id=? AND state='unknown' AND receipt_json IS ?
         AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown')`)
-      .bind(json,id,operation,prior,id).run();
+      .bind(json,id,operation,prior,id);
+    await this.database.batch([save,...(identificationAnswer(receipt as ProviderResponse)==="transient"
+      ?[this.give(id,`EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=?)
+        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown' AND recording_id IS NULL)`,[id,operation,json,id])]:[])]);
     const after=await this.call(id);
     if(after?.receipt_json===json) return;
     const row=await this.database.withSession("first-primary").prepare("SELECT * FROM shared_recognition_reservations WHERE reservation_id=? AND namespace=?")
@@ -167,7 +201,7 @@ export class ReservationStore {
     await gateEvent(this.database,{namespace:this.namespace,holder:id,kind:"late_answer",reason:"identification",actorRole:"service",evidenceSha256:hashText(json),at:now}).run();
   }
   /** Journals one repeat of a lookup whose saved answer said nothing about the
-   * song, under the fence, operation and charges it already holds. The exact
+   * song, under its first operation and charges, and takes the gate with it. The exact
    * earlier answer is the compare-and-set token, so one worker can send it. The
    * call is unknown until answered; the earlier answers stay in it. The new
    * answer is judged against the catalog as it is now. */
@@ -175,20 +209,29 @@ export class ReservationStore {
     const pending=canonical({attempts}), prior=call.receipt_json!;
     return {
       dispatching: async()=>{
-        const result=await this.database.prepare(`UPDATE shared_recognition_original_calls SET state='unknown',receipt_json=?,started_at=?,
+        const results=await this.database.batch([
+          this.take(id,`EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=? AND started_at=?)
+            AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown' AND recording_id IS NULL)`,
+            [id,call.operation_id,prior,call.started_at,id]),
+          this.database.prepare(`UPDATE shared_recognition_original_calls SET state='unknown',receipt_json=?,started_at=?,
           catalog_revision=(SELECT revision FROM shared_recognition_catalog_revision WHERE namespace=?)
           WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=? AND started_at=?
           AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
           AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown')
           AND NOT EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE namespace=? AND state NOT IN ('ready','deleted'))`)
-          .bind(pending,now,this.namespace,id,call.operation_id,prior,call.started_at,this.namespace,id,id,this.namespace).run();
-        insist(result.meta.changes===1,"recognition_original_journal_changed",409);
+          .bind(pending,now,this.namespace,id,call.operation_id,prior,call.started_at,this.namespace,id,id,this.namespace),
+        ]);
+        insist(results[1]!.meta.changes===1,"recognition_original_journal_changed",409);
       },
       /** Only for a repeat that provably never reached the transport. */
       release: async()=>{
-        const result=await this.database.prepare(`UPDATE shared_recognition_original_calls SET state='received',receipt_json=?,started_at=?,catalog_revision=?
-          WHERE reservation_id=? AND operation_id=? AND state='unknown' AND receipt_json=? AND started_at=?`).bind(prior,call.started_at,call.catalog_revision,id,call.operation_id,pending,now).run();
-        insist(result.meta.changes===1,"recognition_original_release_unresolved",409);
+        const results=await this.database.batch([
+          this.database.prepare(`UPDATE shared_recognition_original_calls SET state='received',receipt_json=?,started_at=?,catalog_revision=?
+          WHERE reservation_id=? AND operation_id=? AND state='unknown' AND receipt_json=? AND started_at=?`).bind(prior,call.started_at,call.catalog_revision,id,call.operation_id,pending,now),
+          this.give(id,`EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=? AND started_at=?)`,
+            [id,call.operation_id,prior,call.started_at]),
+        ]);
+        insist(results[0]!.meta.changes===1,"recognition_original_release_unresolved",409);
       },
     };
   }

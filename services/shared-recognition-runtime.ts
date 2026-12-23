@@ -21,7 +21,7 @@ import type { Recording, VerifiedPublication } from "../packages/recognition/mod
 import type { EnrollmentResult } from "../packages/recognition/worker.ts";
 import { sharedRecognitionService } from "./shared-recognition.ts";
 import { recognitionFailureEvent, reportRecognitionFailure, type RecognitionFailureSink, type RecognitionReservationTimingSink, type RecognitionTimingSink } from "../packages/recognition/failure-diagnostics.ts";
-import { watchGate, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
+import { watchGate, watchWaiting, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
 import { atStage } from "../packages/moderation/failure-stage.ts";
 import { quickCheckDelay, type RecognitionWake } from "../packages/recognition/wake.ts";
 
@@ -239,7 +239,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       recoverVerification:async r=>{const receipt=await store().verificationReceipt(r);return receipt?verificationFromReceipt(r,receipt):null;},
       authorizeEffect:authorizeEffectWith(community)},
     reservations:{db:inputs.db,profile,signer:inputs.signer,now,loadAuthority,beginAttempt:beginReservationAttempt,diagnostics:inputs.diagnostics,
-      timingDiagnostics:inputs.reservationTimingDiagnostics,requestBudgetMs:inputs.reservationRequestBudgetMs,
+      timingDiagnostics:inputs.reservationTimingDiagnostics,gateAlerts:inputs.gateAlerts,requestBudgetMs:inputs.reservationRequestBudgetMs,
       verifyIntent:async(a,jobId)=>{const s=await community(a.communityId).read(jobId);
         // Keyed by the owner record's content hash, so the dates cannot differ between reads.
         ownerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);return s.intent;},
@@ -308,9 +308,12 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       // Looking first keeps a queue outage from hiding a held gate, and a
       // failed look never keeps the waiting songs from being woken.
       const started=now();
-      try {await watchGate(inputs.db,profile.namespace,started,inputs.gateAlerts);}
-      catch(error) {
-        reportRecognitionFailure(inputs.diagnostics,()=>recognitionFailureEvent({event:'recognition_queue_failure',stage:'gate_watch'},error,now()-started));
+      // Two looks, so that a failure of one does not silence the other.
+      for(const look of [watchGate,watchWaiting]) {
+        try {await look(inputs.db,profile.namespace,started,inputs.gateAlerts);}
+        catch(error) {
+          reportRecognitionFailure(inputs.diagnostics,()=>recognitionFailureEvent({event:'recognition_queue_failure',stage:'gate_watch'},error,now()-started));
+        }
       }
       return service.recover();
     },

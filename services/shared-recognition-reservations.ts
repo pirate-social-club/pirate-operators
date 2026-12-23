@@ -1,11 +1,13 @@
 import type { PrivateKeyAccount } from "viem/accounts";
-import { canonical, CommunityError, exact, hashJson, insist, integer, jsonBody, object, text } from "../packages/community/common.ts";
+import { canonical, CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, object, text } from "../packages/community/common.ts";
 import { authorizeRecognitionRequest, recognitionAuthority, type RecognitionAuthority, type RecognitionAction } from "../packages/recognition/authorization.ts";
 import { acceptedIntent, recognitionProfile, reservationId, type AcceptedIntent, type PostingBinding, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
 import { ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt } from "../packages/recognition/reservation-receipt.ts";
-import { lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
+import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
+import { ABANDONED_AFTER_MS, refuseUnresolved, UNANSWERED_AFTER_MS } from "../packages/recognition/operator-recovery.ts";
+import { logGateAlert, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
 import type { VerifiedPublication } from "../packages/recognition/model.ts";
 import { noteRecognitionFailure, recognitionFailureEvent, recognitionReservationTimingEvent, reportRecognitionFailure, reportRecognitionReservationTiming, type RecognitionFailureSink, type RecognitionFailureStage, type RecognitionReservationTimingSink } from "../packages/recognition/failure-diagnostics.ts";
 import type { CanonicalAttemptObserver } from "../packages/recognition/canonical-community.ts";
@@ -48,7 +50,13 @@ export interface SharedReservationPorts {
   diagnostics?:RecognitionFailureSink;
   /** Allowlisted per-request timing events; defaults to one JSON line on console.info. */
   timingDiagnostics?:RecognitionReservationTimingSink;
+  /** One redacted line for each song the service ends by itself. */
+  gateAlerts?:RecognitionGateAlertSink;
 }
+/** Songs woken each minute, and how many of them may be repeated lookups. A
+ * repeat that is stopped before sending stays due, so one community must not
+ * fill the minute with them. */
+const WOKEN=20, WOKEN_REPEATS=5, WOKEN_REPEATS_PER_COMMUNITY=2;
 export const reservationActions:ReadonlyMap<string,RecognitionAction>=new Map<string,RecognitionAction>([
   ["/v1/reservations", "intent_reserve"],
   ["/v1/reservations/status", "intent_status"],
@@ -71,6 +79,14 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     insist(canonical(acceptedIntent(await ports.verifyIntent(a,p.jobId)))===canonical(p),"recognition_intent_changed",403);
     insist(canonical(await authority(a.communityId))===canonical(a),"recognition_pairing_changed",403);
   };
+  /** Ends the song if its lookup can no longer be finished. */
+  const refused=async(s:ReservationStore,r:ReservationSnapshot)=>{
+    const done=await refuseUnresolved(ports.db,r,await s.call(r.reservation_id),r.catalog_revision,now());
+    if(!done) return false;
+    try {(ports.gateAlerts??logGateAlert)({event:"recognition_gate_alert",reservationId:r.reservation_id,status:"refused",reason:done.reason,heldMs:done.ageMs});}
+    catch { /* The saved refusal stands without its log line. */ }
+    return true;
+  };
   const run=async(id:string,claimedCommunity?:string)=>{
     // Coarse stage for diagnostics only; the identification adapter marks its
     // finer stages (freshness through receipt_persistence) on the error itself.
@@ -83,6 +99,16 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     insist(r,"recognition_reservation_not_found",404);
     if(r.state==='held') return 'held';
     const p=acceptedIntent(JSON.parse(r.intent_json));
+    // What this database alone decides comes first: a community that cannot be
+    // reached, or an ended permission, must hold up nobody else.
+    if(r.state==='queued') await s.yieldUndispatched(p);
+    else if(r.state==='identification_unknown') {
+      if(await refused(s,r)) return 'held';
+      const saved=await s.call(id),again=saved?lookupRepeat(saved,now(),r.catalog_revision):null;
+      if(saved&&again&&again.kind!=='none') await s.yieldWaiting(id,saved);
+      if(again?.kind==='waiting') return "catalog_pending";
+      if(again?.kind==='due') await s.requireOpen(id);
+    }
     const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
     const a=attempt?validateAuthority(attempt.authority):await authority(community);
     const verifyIntentAndAuthority=async()=>{
@@ -132,6 +158,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // operation. After it, only a failure to arm the deadline (before the
         // transport call) releases the journal; anything else stays unknown.
         await (attempt?.original??ports.original).identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt,now()),async()=>{
+          // Accepted gap: if the permission is replaced between this check and
+          // dispatch() while the gate is free, this song can still send its one
+          // lookup. It is read-only, already charged to this song, never sent
+          // twice, and publishing needs a valid permission of its own.
           await verifyIntentAndAuthority();
           insist(!(await s.call(id)),"recognition_original_journal_changed",409);
         },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now()),release:()=>s.release(id,start.operation_id)});
@@ -152,6 +182,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         call=await s.call(id);
         insist(call,"recognition_original_journal_changed",409);
       }
+      if(await refused(s,(await s.snapshot(id,community))??r)) return 'held';
       stage='journal_recovery';
       if(call.state==='unknown') {
         const recovered=await (attempt?.original??ports.original).recover(call.operation_id);
@@ -354,12 +385,33 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       }
     },
     async recover() {
-      // The song at the gate comes first: every other one waits for it.
-      const rows=await ports.db.withSession('first-primary').prepare(`SELECT reservation_id FROM shared_recognition_reservations WHERE namespace=?
-        AND state IN ('queued','identification_unknown','enrollment_pending')
-        ORDER BY reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?) DESC,reservation_id LIMIT 20`)
-        .bind(profile.namespace,profile.namespace).all<{reservation_id:string}>();
-      for(const r of rows.results) await ports.wake(r.reservation_id);
+      // The song at the gate comes first: every other one waits for it. Then
+      // songs that end, a few repeats that are due, and all others. Each list
+      // starts at another place every minute, so none is passed over for good.
+      const at=now(),start=hashText(`recognition-wake:${Math.floor(at/60_000)}`),primary=ports.db.withSession('first-primary');
+      const lookups=await primary.prepare(`SELECT r.reservation_id AS id,r.community_id AS community,c.state,c.started_at,
+          COALESCE(CASE WHEN json_valid(c.receipt_json) THEN json_array_length(c.receipt_json,'$.attempts') END,0) AS repeats,
+          COALESCE(CASE WHEN json_valid(c.receipt_json) THEN json_extract(c.receipt_json,'$.attempts[0].startedAt') END,c.started_at) AS since
+        FROM shared_recognition_reservations r JOIN shared_recognition_original_calls c ON c.reservation_id=r.reservation_id
+        WHERE r.namespace=? AND r.state='identification_unknown' ORDER BY r.reservation_id>=? DESC,r.reservation_id LIMIT 500`)
+        .bind(profile.namespace,start).all<{id:string;community:string;state:string;started_at:number;repeats:number;since:number}>();
+      const others=await primary.prepare(`SELECT reservation_id AS id,reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?) AS holds
+        FROM shared_recognition_reservations WHERE namespace=? AND (state IN ('queued','enrollment_pending')
+          OR (state='identification_unknown' AND reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?)))
+        ORDER BY holds DESC,state='enrollment_pending' DESC,reservation_id>=? DESC,reservation_id LIMIT ${WOKEN}`)
+        .bind(profile.namespace,profile.namespace,profile.namespace,start).all<{id:string;holds:number}>();
+      const ending:string[]=[],due:string[]=[],perCommunity=new Map<string,number>();
+      for(const c of lookups.results) {
+        const delay=LOOKUP_REPEAT_DELAYS_MS[c.repeats];
+        if(c.state==='unknown'?at-c.started_at>=UNANSWERED_AFTER_MS:delay===undefined||at-c.since>=ABANDONED_AFTER_MS) ending.push(c.id);
+        else if(c.state==='received'&&at-c.started_at>=delay!&&due.length<WOKEN_REPEATS) {
+          const n=perCommunity.get(c.community)??0;
+          if(n<WOKEN_REPEATS_PER_COMMUNITY) {due.push(c.id);perCommunity.set(c.community,n+1);}
+        }
+      }
+      const holder=others.results.filter(r=>r.holds===1).map(r=>r.id);
+      const order=new Set([...holder,...ending.slice(0,WOKEN_REPEATS),...due,...others.results.map(r=>r.id)]);
+      for(const id of [...order].slice(0,WOKEN)) await ports.wake(id);
     },
   };
 }

@@ -1,13 +1,14 @@
-// Operator resolution of the one song holding a shared recognition gate.
+// Refusal of a song whose identification cannot be finished: by an operator for
+// the one holding a shared recognition gate, or by the service for its own cases.
 // Inspection only reads. Resolution refuses that song and opens the gate, and
 // only when the journal proves the provider catalog was not changed. It sends
 // nothing, and it keeps every answer and charge.
 import { canonical, hashJson, hashText, insist, object } from "../community/common.ts";
 import type { ProviderResponse } from "../moderation/provider-http.ts";
-import { gateEvent, recordedEvent, requireGateHistory } from "./gate-watch.ts";
+import { gateEvent, hasGateHistory, recordedEvent, requireGateHistory } from "./gate-watch.ts";
 import { acceptedIntent, originalOperationId, reservationId } from "./intent.ts";
 import type { Recording } from "./model.ts";
-import { identificationAnswer, lookupRepeat, outdatedAnswer } from "./original-identification.ts";
+import { firstLookupAt, identificationAnswer, lookupRepeat, outdatedAnswer, withoutFingerprint } from "./original-identification.ts";
 import { ORIGINAL_UNRESOLVED } from "./reservation-receipt.ts";
 import type { OriginalCall, Reservation } from "./reservation-store.ts";
 
@@ -15,6 +16,9 @@ import type { OriginalCall, Reservation } from "./reservation-store.ts";
 export const UNANSWERED_AFTER_MS = 10 * 60_000;
 /** Longer than the whole repeat schedule: the service is no longer repeating. */
 export const UNAVAILABLE_AFTER_MS = 60 * 60_000;
+/** A lookup that is stopped before it is sent never counts as a repeat, so a
+ * song whose permission ended or whose community is gone ends here instead. */
+export const ABANDONED_AFTER_MS = 7 * 24 * 60 * 60_000;
 const REJECTED_UPLOAD_EVENT = "recovery:upload_rejected";
 
 export type ResolvableReason = "identification_inconclusive" | "identification_unavailable" | "identification_unanswered" | "identification_superseded" | "upload_rejected";
@@ -168,7 +172,47 @@ const supersededDisposition = (call: OriginalCall) => hashJson({ reason: "recogn
 const uploadDisposition = (call: OriginalCall, upload: UploadEvidence) =>
   hashJson({ reason: "recognition_upload_rejected", request: call.request_sha256, answer: saved(call), upload });
 
-/** Whether a held reservation was ended by an operator resolution. Rebuilt from
+/** Why the service itself may end a song that has no recording, or null. An
+ * identification changes nothing at the provider, so nothing stays uncertain.
+ * Answers about our own access, altered answers and usable ones are not here. */
+export function serviceRefusal(call: OriginalCall, revision: number, now: number): ResolvableReason | null {
+  if (call.state === "unknown") return now - call.started_at >= UNANSWERED_AFTER_MS ? "identification_unanswered" : null;
+  if (!call.receipt_json) return null;
+  const receipt = JSON.parse(call.receipt_json) as ProviderResponse, answer = identificationAnswer(receipt);
+  if (answer === "inconclusive") return withoutFingerprint(receipt) ? "identification_inconclusive" : null;
+  const repeat = lookupRepeat(call, now, revision);
+  if (repeat.kind === "none" || (repeat.kind !== "exhausted" && now - firstLookupAt(call) < ABANDONED_AFTER_MS)) return null;
+  return answer === "transient" ? "identification_unavailable" : "identification_superseded";
+}
+export interface ServiceRefusal { reason: ResolvableReason; ageMs: number }
+/** Ends such a song from this database alone, so an unreachable community or an
+ * ended permission cannot keep it. Sends nothing, keeps every answer and charge,
+ * and gives up the gate if the song has it. Changes nothing when anything moved,
+ * or while the history that must record it is missing. */
+export async function refuseUnresolved(db: D1Database, r: Reservation, call: OriginalCall | null, revision: number, now: number): Promise<ServiceRefusal | null> {
+  if (r.state !== "identification_unknown" || r.recording_id !== null || r.disposition_sha256 !== null) return null;
+  const original = originalCall(r, call);
+  if (!original) return null;
+  const c = original.call, reason = serviceRefusal(c, revision, now);
+  if (reason === null || !await hasGateHistory(db)) return null;
+  const id = r.reservation_id, ageMs = now - firstLookupAt(c),
+    disposition = reason === "identification_superseded" ? supersededDisposition(c) : identificationDisposition(c),
+    ended = "EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='held' AND disposition_sha256=?)";
+  const results = await db.batch([
+    db.prepare(`UPDATE shared_recognition_reservations SET state='held',disposition_sha256=?
+      WHERE reservation_id=? AND namespace=? AND intent_json=? AND state='identification_unknown' AND recording_id IS NULL
+      AND disposition_sha256 IS NULL AND posting_json IS NULL AND publication_json IS NULL
+      AND EXISTS(SELECT 1 FROM shared_recognition_original_calls c WHERE c.reservation_id=? AND c.operation_id=? AND c.request_sha256=?
+        AND c.state=? AND c.started_at=? AND c.catalog_revision=? AND c.receipt_json IS ?)`)
+      .bind(disposition, id, r.namespace, r.intent_json, id, c.operation_id, c.request_sha256, c.state, c.started_at, c.catalog_revision, c.receipt_json),
+    gateEvent(db, { namespace: r.namespace, holder: id, kind: "resolved", reason, actorRole: "service", evidenceSha256: disposition, at: now }, ended, [id, disposition]),
+    db.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=NULL WHERE namespace=? AND reservation_id=? AND ${ended}`)
+      .bind(r.namespace, id, id, disposition),
+  ]);
+  return results[0]!.meta.changes === 1 ? { reason, ageMs } : null;
+}
+
+/** Whether a held reservation was ended by such a refusal. Rebuilt from
  * the journal, never inferred from the hold alone. */
 export async function operatorResolved(db: D1Database, r: Reservation, call: OriginalCall | null): Promise<boolean> {
   if (r.state !== "held" || !r.disposition_sha256) return false;
