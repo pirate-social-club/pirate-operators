@@ -49,7 +49,7 @@ function isAbortError(error: unknown): boolean {
 /** What a tool says when the machine, not the file, stopped it. It then ends
  * with an exit code of its own, as for a file that it cannot read. */
 const MACHINE_FAULT =
-  /No space left on device|Disk quota exceeded|Cannot allocate memory|Too many open files|Input\/output error|Resource temporarily unavailable|Permission denied|Read-only file system/i;
+  /No space left on device|Disk quota exceeded|Cannot allocate memory|malloc of size \d+ failed|Too many open files|Input\/output error|Resource temporarily unavailable|Permission denied|Read-only file system/i;
 /** Why ffmpeg or ffprobe failed. The recording is blamed only when the tool ran
  * to its own end and the machine was not the reason: its author is then told to
  * choose another, and loses this one. */
@@ -60,7 +60,8 @@ function toolFailure(error: unknown): MediaError {
   // 255 is how ffmpeg ends after SIGTERM, 137 how a shell reports SIGKILL.
   if (signal || code === 255 || code === 137)
     return new MediaError("media_renderer_interrupted", 503);
-  return typeof code === "number" && !MACHINE_FAULT.test(String(stderr ?? ""))
+  // 126 and 127: it could not start, or did not find its libraries.
+  return typeof code === "number" && code !== 126 && code !== 127 && !MACHINE_FAULT.test(String(stderr ?? ""))
     ? new MediaError("media_video_invalid", 422)
     : new MediaError("media_processing_failed", 503);
 }
