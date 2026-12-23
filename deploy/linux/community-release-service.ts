@@ -56,7 +56,11 @@ export interface CommunityReleaseInputs {
  * The sealed source, grant and publisher are selected by the installed host. */
 export function communityReleaseService(input: CommunityReleaseInputs) {
   const d = input.deployment;
+  // Only this installed service and only while the pin that fetched the
+  // sealed bytes is active. Never share a signed reply or a readiness proof.
+  const audio = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
   return async (request: Request): Promise<Response> => {
+    let forgetAudio: (() => void) | undefined;
     const startedAt = Date.now();
     let action: CommunityPinTimingEvent["action"] = "release_pin";
     let attachmentMs = 0;
@@ -251,6 +255,29 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
         currentConfiguration: scopedConfiguration,
         source: "community-pinner",
       });
+      if (action === "release_pin") {
+        const download = source.audio;
+        source.audio = (intent, signal) => {
+          if (signal || forgetAudio || !("schema" in intent)) return download(intent, signal);
+          // Both requests independently read the sealed intent. It commits
+          // to the job, object version, size and digest. Each consumer still
+          // checks its own bytes and proves authority before buying its pin.
+          const key = hashJson({ attachment: attachment.digest, config: openingConfig, intent });
+          const existing = audio.get(key);
+          if (existing) {
+            audio.delete(key);
+            return existing;
+          }
+          const bytes = download(intent);
+          audio.set(key, bytes);
+          const forget = () => {
+            if (audio.get(key) === bytes) audio.delete(key);
+          };
+          forgetAudio = forget;
+          bytes.catch(forget);
+          return bytes;
+        };
+      }
       const releaseStarted = Date.now();
       const response = await input.pins.release(
         request,
@@ -321,6 +348,8 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
           headers: { "cache-control": "no-store" },
         },
       );
+    } finally {
+      forgetAudio?.();
     }
   };
 }

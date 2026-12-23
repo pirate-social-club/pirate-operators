@@ -80,6 +80,7 @@ function assertAllowlistedPinTiming(
 }
 
 async function communityPinHarness(options?: {
+  beforeFirstGrantCheck?: () => Promise<void>;
   addDelayMs?: number;
   dropNextAddReply?: () => boolean;
   pinataDelayMs?: number;
@@ -450,6 +451,7 @@ async function communityPinHarness(options?: {
     managedGrant: {
       reconcile: async (d) => {
         counts.pinnerGrantReconcile++;
+        if (counts.pinnerGrantReconcile === 1) await options?.beforeFirstGrantCheck?.();
         if (options?.grantReconcileDelayMs) {
           await new Promise((resolve) => setTimeout(resolve, options.grantReconcileDelayMs));
         }
@@ -1036,6 +1038,35 @@ test("N1 regression: 200 replay with multiple intermediate config reads still en
   assert.equal(stable.status, 200);
   assert.equal(configReads, 3);
   assert.equal(replayTimings.at(-1)?.outcome, "ok");
+});
+
+test("an overlapping manifest downloads no second audio but proves its own readiness and grant", { timeout: 120000 }, async (t) => {
+  // Hold the audio just before purchase. There is no confirmed pin yet.
+  let besideAudio: () => Promise<void>;
+  const h = await communityPinHarness({ beforeFirstGrantCheck: () => besideAudio() });
+  t.after(() => h.dispose());
+  const pin = (role: string) => managedRequest(h.client, "/v1/owner-releases/pin",
+    "release_pin", { context: h.input.context, role });
+  besideAudio = async () => {
+    assert.equal(h.getAdds(), 0);
+    assert.equal((await pin("post_manifest")).status, 200);
+    assert.equal(h.getAdds(), 1);
+  };
+  h.reset();
+  assert.equal((await pin("audio")).status, 200);
+  assert.equal(h.getAdds(), 2);
+  assert.equal(h.counts.canonicalCalls, 7, "two reads and one ready per file, one audio in total");
+  assert.equal(h.counts.workerStatusCalls, 2);
+  assert.equal(h.counts.pinnerGrantReconcile, 2);
+  const [[, manifest], [cid]] = [...h.getPins()] as [[string, Uint8Array], [string, Uint8Array]];
+  const post = JSON.parse(new TextDecoder().decode(manifest));
+  assert.equal(post.media.find((file: { role: string }) => file.role === "audio").uri, "ipfs://" + cid);
+
+  h.reset();
+  besideAudio = async () => {};
+  assert.equal((await pin("audio")).status, 200);
+  assert.equal(h.counts.canonicalCalls, 4, "a later request downloads its own audio");
+  assert.equal(h.getAdds(), 2, "no second purchase");
 });
 
 test("all three release_pin roles remove redundant audio/read/ready calls while preserving pre-pin freshness, replay receipt verification, and lost-reply idempotency", { timeout: 120000 }, async (t) => {
