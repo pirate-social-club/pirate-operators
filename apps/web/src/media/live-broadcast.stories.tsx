@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, waitFor, within } from "storybook/test";
+import { Toaster } from "../design-system.ts";
 import { TransactionLink } from "./live-storage-payment.tsx";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "./live-broadcast.tsx";
 import type { LiveBroadcastView, LivePublicationView, LiveSetupView } from "../../../../packages/community/live.ts";
@@ -67,11 +68,10 @@ function ports(): LiveBroadcastPorts {
       cancel: async () => undefined,
       replaceVideoTrack: async () => undefined,
     }),
-    copyAddress: async () => true,
   };
 }
 
-type Failure = "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
+type Failure = "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
 function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
@@ -84,6 +84,10 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
         ports={{
           ...ports(),
           ...(props.failure === "camera" ? { openPreview: () => Promise.reject(new Error("NotAllowedError")) } : {}),
+          ...(props.failure === "switch" ? { openPreview: async (options) => {
+            if (options?.facingMode === "environment") throw new Error("NotReadableError");
+            return fixtureStream();
+          } } : {}),
           ...(props.failure === "start" ? { goLive: () => Promise.reject(new Error("unavailable")) } : {}),
           ...(props.failure === "no-replay" ? {
             endBroadcast: async () => ({ ...broadcast, state: "ended" as const, publication: publication(false) }),
@@ -101,6 +105,7 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
             if (props.failure === "ended") throw new Error("live_broadcast_ended");
           },
         }} />
+      <Toaster />
     </main>
   );
 }
@@ -111,6 +116,13 @@ const goLive = async (canvasElement: HTMLElement) => {
   await userEvent.click(canvas.getByRole("button", { name: "Go live" }));
   await canvas.findByText("You are live");
   return canvas;
+};
+
+/** The close mark asks first. */
+const endLive = async (canvas: ReturnType<typeof within>) => {
+  await userEvent.click(canvas.getByRole("button", { name: "Close live setup" }));
+  const dialog = within(await within(document.body).findByRole("dialog", { name: "End live?" }));
+  await userEvent.click(dialog.getByRole("button", { name: "End live" }));
 };
 
 const meta = {
@@ -162,7 +174,10 @@ export const MobileLive: Story = {
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
-    await expect(canvas.getByRole("button", { name: "End live" })).toBeTruthy();
+    // Only the picture, the close mark, the microphone and, on a phone, the camera switch.
+    await expect(canvas.getAllByRole("button").map(button => button.getAttribute("aria-label"))
+      .filter(label => label !== "Flip camera")).toEqual(["Close live setup", "Turn microphone off"]);
+    await expect(canvas.queryByText(/post link/i)).toBeNull();
   },
 };
 export const DesktopLive: Story = {
@@ -177,7 +192,7 @@ export const MobileEnded: Story = {
   globals: { viewport: { value: "livePhone" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: "End live" }));
+    await endLive(canvas);
     await canvas.findByText("Live ended");
   },
 };
@@ -186,7 +201,7 @@ export const DesktopEnded: Story = {
   globals: { viewport: { value: "liveDesktop" } },
   play: async ({ canvasElement }) => {
     const canvas = await goLive(canvasElement);
-    await userEvent.click(canvas.getByRole("button", { name: "End live" }));
+    await endLive(canvas);
     await canvas.findByText("Live ended");
   },
 };
@@ -199,7 +214,8 @@ export const NoReplay: Story = {
     const start = await canvas.findByRole("button", { name: "Go live" });
     await waitFor(() => expect(start).toBeEnabled());
     await userEvent.click(start);
-    await userEvent.click(await canvas.findByRole("button", { name: "End live" }));
+    await canvas.findByText("You are live");
+    await endLive(canvas);
     await canvas.findByText("No replay was saved. You can use your storage again.");
     await expect(canvas.getByRole("button", { name: "Start again" })).toBeEnabled();
     await expect(canvas.queryByRole("link", { name: "View post" })).toBeNull();
@@ -235,6 +251,27 @@ export const LiveStopped: Story = {
 };
 export const LiveStoppedDesktop: Story = { ...LiveStopped, name: "Live stopped desktop", globals: { viewport: { value: "liveDesktop" } } };
 
+/** The live goes on, so a failed switch is one line over the picture. */
+const switchFails = (wanted: "camera" | "microphone"): Story["play"] => async ({ canvasElement }) => {
+  const canvas = within(canvasElement);
+  const start = await canvas.findByRole("button", { name: "Go live" });
+  await waitFor(() => expect(start).toBeEnabled());
+  await userEvent.click(start);
+  await canvas.findByText("You are live");
+  // A computer has no camera switch.
+  const flip = wanted === "camera" ? canvas.queryByRole("button", { name: "Flip camera" }) : null;
+  const device = flip ? "camera" : "microphone";
+  await userEvent.click(flip ?? canvas.getByRole("button", { name: "Turn microphone off" }));
+  await expect(await canvas.findByText(`Couldn’t switch ${device}`)).toBeVisible();
+  await expect(canvas.getByText("You are live")).toBeInTheDocument();
+};
+export const SwitchFailed: Story = {
+  name: "Couldn’t switch camera", globals: { viewport: { value: "livePhone" } }, args: { failure: "switch" }, play: switchFails("camera"),
+};
+export const MicrophoneFailed: Story = {
+  name: "Couldn’t switch microphone desktop", globals: { viewport: { value: "liveDesktop" } }, args: { failure: "switch" },
+  play: switchFails("microphone"),
+};
 export const Reconnecting: Story = {
   name: "Reconnecting", globals: { viewport: { value: "livePhone" } }, args: { failure: "reconnecting" },
   play: async ({ canvasElement }) => {
