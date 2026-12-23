@@ -6,7 +6,7 @@ import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { pinnedJSON } from "./launch-cli.ts";
 import { check, evidence, fresh, parsePlan, read, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
 import { withBreakJournal, type Step } from "./launch-break-journal.ts";
-import { terminal } from "./launch-break-terminal.ts";
+import { endLogins, terminal } from "./launch-break-terminal.ts";
 import { comparisons, learningContract, migrations, rolesOf, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { registrationWindow, type RegistrationWindow } from "./launch-registration-window.ts";
@@ -345,5 +345,5 @@ if (import.meta.main) {
     process.stderr.write(checkOnly ? "Check failed. Do not arm. Verify the SSH alias, server.env and saved state.\n" :
       "Stopped. Keep all records. Review the last step. Never repeat a send. " + closeRegistration + "\n");
     process.exitCode = 1;
-  }
+  } finally { endLogins(); }
 }

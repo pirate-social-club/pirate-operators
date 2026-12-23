@@ -9,7 +9,7 @@ import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { bytes32, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { closeRegistration, runBreak } from "./launch-break.ts";
 import { check, read, remember, sha, timed, type Ports } from "./launch-break-inputs.ts";
-import { terminal } from "./launch-break-terminal.ts";
+import { endLogins, terminal } from "./launch-break-terminal.ts";
 import { CLOSE_AFTER_MS, GUARD_AFTER_MS, originCommands, registrationWindow } from "./launch-registration-window.ts";
 import { comparisons, verifySelection } from "./launch-break-rules.ts";
 import { fixedCode, pinnedJSON } from "./launch-cli.ts";
@@ -184,5 +184,5 @@ if (import.meta.main) {
     process.stderr.write(JSON.stringify({ error: code }) + "\n" + (endings[code] ??
       "Stopped. Keep all records. Registration is closed, unless a line above says that it could not be closed. Start the same command again to continue. It never repeats a registration, a signature or a deployment.") + "\n");
     process.exitCode = 1;
-  }
+  } finally { endLogins(); }
 }
