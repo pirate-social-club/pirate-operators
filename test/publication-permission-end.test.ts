@@ -1,43 +1,19 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { canonical, CommunityError, hashJson } from "../packages/community/common.ts";
-import { loadJob as storedJob, type ExternalOperation, type PublicationJob } from "../packages/community/publication-store.ts";
-import { ownerGrantDigest, validateOwnerGrant } from "../packages/release/owner-grant.ts";
+import type { ExternalOperation } from "../packages/community/publication-store.ts";
 import { recoverCommunityJobs, runCommunityJob } from "../services/community-jobs.ts";
 import { permissionGate, watchPermission } from "../services/publication-permission-gate.ts";
 import type { PublicationDriver } from "../packages/community/publication.ts";
-import { ownerController } from "./fixtures/recognition-community.ts";
 import { reservationFixture } from "./recognition-reservation-fixture.ts";
 import { submit } from "./recognition-reservation-helpers.ts";
+import {
+  endPermission, laterRound, loadJob, losePins, openUpload, operations, renewPermission, round, songAt, waitingSong, waitingStates,
+  type Fixture,
+} from "./publication-permission-helpers.ts";
 
-type Fixture = Awaited<ReturnType<typeof reservationFixture>>;
 const unsignedSteps = ["catalog_reserve", "pin_audio", "pin_manifest", "publication"] as const;
 
-const loadJob = async (db: D1Database, id: string) =>
-  await storedJob(db, id) as PublicationJob & { error_code: string | null };
-
-async function round(f: Fixture, jobId: string) {
-  const app = f.apps[0]!;
-  await f.recoverShared();
-  for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
-  app.f.posts.mine();
-  await app.deliver(jobId);
-  return loadJob(app.f.community.db, jobId);
-}
-/** A refused step keeps its lease until the lease runs out, so a stopped clock
- * would let only the first attempt through. */
-async function laterRound(t: TestContext, f: Fixture, jobId: string) {
-  const { lease_until } = await loadJob(f.apps[0]!.f.community.db, jobId);
-  t.mock.timers.tick(Math.max(60_000, lease_until - Date.now() + 1));
-  return round(f, jobId);
-}
-async function songAt(f: Fixture, step: string) {
-  const { jobId } = await submit(f), db = f.apps[0]!.f.community.db;
-  let job = await loadJob(db, jobId);
-  for (let i = 0; i < 30 && job.phase !== step; i++) job = await round(f, jobId);
-  assert.equal(job.phase, step, "the song reaches the step before its permission ends");
-  return jobId;
-}
 async function attempts(f: Fixture, jobId: string) {
   return (await f.apps[0]!.f.community.db.prepare("SELECT attempts FROM publication_jobs WHERE job_id=?")
     .bind(jobId).first<{ attempts: number }>())!.attempts;
@@ -89,15 +65,6 @@ async function swept(f: Fixture, permitted: boolean) {
     { send: async (message) => { ids.push((message as { jobId: string }).jobId); } }, Date.now(), permitted);
   return ids;
 }
-async function operations(f: Fixture, jobId: string) {
-  return (await f.apps[0]!.f.community.db
-    .prepare("SELECT step,status,prepared_json FROM external_operations WHERE job_id=? ORDER BY step")
-    .bind(jobId).all<{ step: string; status: string; prepared_json: string | null }>()).results;
-}
-/** Every clock on this path is this process's own. None reads the database's. */
-function endPermission(t: TestContext, f: Fixture) {
-  t.mock.timers.enable({ apis: ["Date"], now: (f.apps[0]!.f.grant.expiresAt + 60) * 1000 });
-}
 async function assertWaiting(t: TestContext, f: Fixture, jobId: string, step: string) {
   const app = f.apps[0]!, before = { ...f.counts }, remote = app.f.remoteRequests();
   const tried = await attempts(f, jobId);
@@ -112,37 +79,6 @@ async function assertWaiting(t: TestContext, f: Fixture, jobId: string, step: st
   const rows = await operations(f, jobId);
   assert.deepEqual(rows.filter((row) => row.status === "failed"), [], "no refusal is saved as an outcome");
   assert.equal(rows.find((row) => row.step === "publication")?.prepared_json ?? null, null, "nothing is signed");
-}
-/** The same owner, configuration and publisher under the following window. */
-async function renewPermission(
-  f: Fixture,
-  { validFrom = f.apps[0]!.f.grant.expiresAt, maximumTotalFee }: { validFrom?: number; maximumTotalFee?: string } = {},
-) {
-  const { ports, canonicalPorts, grant, ownerAuthorization } = f.apps[0]!.f;
-  const window = { validFrom, expiresAt: grant.expiresAt + 3600 };
-  const draft = { ...grant, ...window };
-  const next = validateOwnerGrant({ ...draft, sha256: ownerGrantDigest(draft) });
-  const authorization = { ...ownerAuthorization.authorization, ...window };
-  const signed = {
-    authorization,
-    signature: await ownerController.signMessage({ message: { raw: hashJson(authorization) as `0x${string}` } }),
-  };
-  Object.assign(ports.release, { ownerGrant: next, grantHash: next.sha256 });
-  Object.assign(ports.posting, { ownerGrant: next, bounds: {
-    ...ports.posting.bounds,
-    ...(maximumTotalFee ? { maximumTotalFee } : {}),
-    period: `owner-${next.validFrom}-${next.expiresAt}`,
-    expiresAt: next.expiresAt,
-  } });
-  Object.assign(ports, { ownerAuthorization: signed });
-  Object.assign(ports.catalog!, { ownerAuthorization: async () => signed });
-  Object.assign(canonicalPorts, { ownerAuthorization: async () => signed });
-  // The managed service, the pin service, the shared catalogue and the settings
-  // the scheduler reads follow the same renewal.
-  Object.assign(f.apps[0]!.f.managed.config, { ownerGrant: next });
-  Object.assign(f.apps[0]!.f.ownerService, { ownerGrant: next });
-  Object.assign(f.apps[0]!.env, { OWNER_GRANT_JSON: JSON.stringify(next), OWNER_AUTHORIZATION_JSON: JSON.stringify(signed) });
-  f.grants.set(grant.communityId, next);
 }
 
 for (const step of unsignedSteps) {
@@ -511,24 +447,6 @@ test("the watch passes every answer of admission and catalog_confirm on unchange
   }
 });
 
-/** Uploads of this song are lost on the way there, or only their answers are. */
-function losePins(f: Fixture, lost: "request" | "answer") {
-  const { client } = f.apps[0]!.f.ports.release, transport = client.transport!;
-  const state = { losing: true, uploads: 0 };
-  client.transport = async (request) => {
-    if (new URL(request.url).pathname !== "/v1/owner-releases/pin") return transport(request);
-    state.uploads++;
-    if (!state.losing) return transport(request);
-    if (lost === "answer") await transport(request);
-    throw new Error("connection lost");
-  };
-  return state;
-}
-async function openUpload(f: Fixture, jobId: string) {
-  const job = await round(f, jobId), pin = (await operations(f, jobId)).find((row) => row.step === "pin_audio");
-  assert.deepEqual([job.phase, pin?.status], ["uncertain", "uncertain"], "its upload is open");
-}
-
 for (const ended of [true, false]) {
   test(`an open upload the service does not know ${ended ? "waits after the end" : "does not wait while only the service is down"}`, async (t) => {
     const f = await reservationFixture();
@@ -638,3 +556,16 @@ test("the real scheduler wakes a waiting song at once after the renewal and not 
     await f.dispose();
   }
 });
+
+for (const state of waitingStates)
+  test(`the server's own answer for ${state[0]} at ${state[1]} offers no resume`, async (t) => {
+    const f = await reservationFixture();
+    try {
+      const { jobId, answer } = await waitingSong(t, f, state);
+      assert.deepEqual([answer.errorCode, answer.phase, answer.resumable], [...state, false]);
+      if (state[1] === "uncertain") await assertNotResumable(f, jobId, state[0]);
+    } finally {
+      t.mock.timers.reset();
+      await f.dispose();
+    }
+  });

@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
-import { loadJob, type PublicationJob } from "../packages/community/publication-store.ts";
+import { loadJob, type ExternalOperation, type PublicationJob } from "../packages/community/publication-store.ts";
 import { ownerBudgetKey } from "../packages/release/owner-grant.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -268,7 +268,8 @@ for (const step of ["catalog_reserve", "publication"] as const)
     await until(end + 27_000);
     await deliver(f, jobId).catch(() => {});
     const last = await state(f, jobId);
-    t.diagnostic(`${step}: ${JSON.stringify({ first, last, operation: (await f.operations(jobId)).filter((row) => row.step === step)
+    t.diagnostic(`${step}: ${JSON.stringify({ first, last, operation: (await f.operations(jobId) as (ExternalOperation & { error_code: string | null })[])
+      .filter((row) => row.step === step)
       .map(({ status, error_code, prepared_json }) => ({ status, error_code, signed: prepared_json !== null })) })}`);
     assert.deepEqual(f.effects, before, "nothing leaves this server");
     assert.ok(!["failed", "held", "published"].includes(last[0]!));
