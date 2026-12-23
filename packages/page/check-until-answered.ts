@@ -85,7 +85,8 @@ export function checkUntilAnswered(options: {
     else void look();
   };
   page.addEventListener("visibilitychange", shown);
-  void look();
+  // Not in the caller's own turn, which may still be setting things up.
+  queueMicrotask(() => void look());
   return {
     stop,
     again() {

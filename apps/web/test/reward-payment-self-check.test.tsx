@@ -80,8 +80,7 @@ async function mount(patch: Partial<RewardPayment>) {
     ),
     host,
   );
-  await pass(0);
-  await pass(0);
+  for (let turn = 0; turn < 5; turn += 1) await pass(0);
   return {
     calls,
     sign,

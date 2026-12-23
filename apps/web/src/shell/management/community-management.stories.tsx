@@ -451,7 +451,7 @@ export const StillChecking: Story = {
     const page = whole(canvasElement);
     await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
     await expect(await page.findByRole("heading", { name: "Checking this payment" })).toBeVisible();
-    await expect(page.queryByRole("button", { name: /Check|Send again/ })).not.toBeInTheDocument();
+    await expect(page.queryByRole("button", { name: /^(Check|Send) again$/ })).not.toBeInTheDocument();
     await expect(page.getByRole("button", { name: "Cancel payment" })).toBeEnabled();
   },
 };
