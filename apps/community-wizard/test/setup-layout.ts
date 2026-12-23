@@ -2,7 +2,7 @@
 // installed-route browser tests. Evaluated in the page; returns problems.
 // At every width each heading, review value and action must sit inside the
 // viewport with no horizontal scrolling, and review values and record names
-// must not be cut off. From the lg breakpoint (1024 px) the step rail is a 280 px column
+// must not be cut off, unless a tap opens the name. From the lg breakpoint (1024 px) the step rail is a 280 px column
 // beside the page; below it the steps sit above the page.
 export function setupLayoutProblems({ rail }: { rail: boolean }): string[] {
   const width = innerWidth;
@@ -24,9 +24,14 @@ export function setupLayoutProblems({ rail }: { rail: boolean }): string[] {
     inside(dd, "review value");
     if (dd.scrollWidth > dd.clientWidth + 0.5) problems.push(`review value "${name(dd)}" is cut off`);
   }
-  // A long record value has a copy button and may be shortened. A name must be readable.
+  // A long record value has a copy button and may be shortened. A name must be
+  // readable: whole, or shortened in a button that opens it.
   for (const value of scope.querySelectorAll('main section[aria-label$=" record"] [title]'))
-    if (value.previousElementSibling?.textContent === "Name" && value.scrollWidth > value.clientWidth + 0.5)
+    if (
+      value.previousElementSibling?.textContent === "Name" &&
+      !value.matches("button[aria-expanded]") &&
+      (value.scrollWidth > value.clientWidth + 0.5 || value.scrollHeight > value.clientHeight + 1)
+    )
       problems.push(`record name "${name(value)}" is cut off`);
   for (const action of scope.querySelectorAll("main button, main a[href]")) inside(action, "action");
   const nav = scope.querySelector('nav[aria-label="Setup steps"]');
