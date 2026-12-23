@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { createWizardServer } from "../server/http.ts";
@@ -69,6 +70,40 @@ function liveView(handshake: Web2HandshakeView | null): Web2WizardView {
     observation: { planId: "web2-test", planDigest: "a".repeat(64), installationId: "test", state: "running" },
   };
 }
+
+test("Setup shows the community app's typeface from its own server", async ({ page }) => {
+  const server = createWizardServer(
+    undefined,
+    fileURLToPath(new URL("../dist", import.meta.url)),
+    { infisical: false, cloudflare: false },
+    { web2: { snapshot: () => liveView(null) } as never, authorizeWeb2: async () => {} },
+  );
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("server address unavailable");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const fonts: string[] = [];
+    page.on("request", (request) => { if (request.resourceType() === "font") fonts.push(request.url()); });
+    await page.goto(`${origin}/?setup=linux-web2`);
+    const title = heading(page, "Your community is live");
+    await expect(title).toBeVisible();
+    expect(await title.evaluate((node) => getComputedStyle(node).fontFamily)).toMatch(/^"?Inter"?,/);
+    // The page names the font first; only a loaded face proves that it is shown.
+    await expect.poll(() => page.evaluate(() =>
+      [...document.fonts].filter((face) => face.status === "loaded").map((face) => face.family.replaceAll('"', "")),
+    )).toEqual(["Inter"]);
+    expect(fonts).toHaveLength(1);
+    expect(new URL(fonts[0]).origin).toBe(origin);
+    const response = await fetch(fonts[0]);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("font/woff2");
+    const source = await readFile(new URL("../../web/src/styles/fonts/InterVariable.woff2", import.meta.url));
+    expect(Buffer.from(await response.arrayBuffer()).equals(source)).toBe(true);
+  } finally {
+    await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });
+  }
+});
 
 test("Status gives both Handshake records to copy and only the server's own redirect state", async ({ page, context }) => {
   let handshake: Web2HandshakeView | null = { ...NAME, redirectRunning: true };

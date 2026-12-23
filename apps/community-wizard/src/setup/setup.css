@@ -2,6 +2,8 @@
    Tailwind utilities used by src/setup and the kit modules it renders. */
 @layer theme, base, legacy, components, utilities;
 @import "@pirate/web-solid-ui/styles/index.css" source(none);
+/* The community app's Inter, served by the setup server itself. */
+@import "../../../web/src/styles/fonts.css";
 @source "./";
 /* The upgrade approval page lives one folder up. */
 @source "../upgrade-approval.tsx";

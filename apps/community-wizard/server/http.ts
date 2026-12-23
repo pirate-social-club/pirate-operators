@@ -284,11 +284,11 @@ export function createWizardServer(
         res.writeHead(303, { Location: "/?setup=web2-upgrade" }).end();
       else if (path === "/")
         await asset(res, join(dist, "index.html"), "text/html; charset=utf-8");
-      else if (/^\/assets\/[a-zA-Z0-9_.-]+\.(js|css)$/.test(path))
+      else if (/^\/assets\/[a-zA-Z0-9_.-]+\.(js|css|woff2)$/.test(path))
         await asset(
           res,
           join(dist, path.slice(1)),
-          path.endsWith(".js") ? "text/javascript" : "text/css",
+          path.endsWith(".js") ? "text/javascript" : path.endsWith(".woff2") ? "font/woff2" : "text/css",
         );
       else throw new SetupError("Not found.", 404);
     } catch (error) {
