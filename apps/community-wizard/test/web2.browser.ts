@@ -202,6 +202,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await initiateWindow("Connect wallet");
     await expect(heading("Register your community")).toBeVisible();
     await expect(page.getByText("Approval 1 of 3", { exact: true })).toBeVisible();
+    await expect(page.getByText("Registers your community, owned by your wallet.", { exact: true })).toBeVisible();
     await expect(page.getByText("Harbor Nights", { exact: true })).toBeVisible();
     await expect(page.getByRole("checkbox")).toHaveCount(0);
     await layout("register-approve");
@@ -235,6 +236,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     // Preparing the install runs on its own; the install approval follows.
     await expect(heading("Install on this server")).toBeVisible();
     await expect(page.getByText("Approval 2 of 3", { exact: true })).toBeVisible();
+    await expect(page.getByText("Installs your community on this server.", { exact: true })).toBeVisible();
     await layout("install-approve");
     await shot("install-approve");
     const broadcastsBeforeRegistration = f.broadcasts();
@@ -298,6 +300,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15000 });
     expect(f.broadcasts()).toBe(broadcastsBeforeRegistration + 1);
     await expect(page.getByText("Approval 3 of 3", { exact: true })).toBeVisible();
+    await expect(page.getByText("Lets this server publish your songs.", { exact: true })).toBeVisible();
     await layout("publish-approve");
 
     // Storage stays reachable from the step list after enrollment and

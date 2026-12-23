@@ -1,7 +1,7 @@
 // The pages where the owner sees which wallet is connected and can change it.
 import { Show } from "solid-js";
-import { Button } from "../design-system.ts";
-import { APPROVAL_ERRORS, ApprovalSummary, type ApprovalPageProps } from "./setup-pages.tsx";
+import { Button, Type } from "../design-system.ts";
+import { APPROVALS, APPROVAL_ERRORS, ApprovalSummary, type ApprovalPageProps } from "./setup-pages.tsx";
 import { SetupAction, SetupAlert, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 /** Approval 1. The rows include the full address of the connected wallet. */
@@ -16,7 +16,8 @@ export function RegisterApprovalPage(props: {
 }) {
   return (
     <SetupShell step="approve">
-      <SetupHeading line={`Approval 1 of ${props.total}`} title="Register your community" />
+      <SetupHeading line={`Approval 1 of ${props.total}`} title={APPROVALS.register.title} />
+      <Type as="p" variant="body">{APPROVALS.register.effect}</Type>
       <ApprovalSummary rows={props.rows} />
       <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <div class="flex flex-wrap items-end justify-end gap-3">

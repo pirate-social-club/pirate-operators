@@ -2,7 +2,7 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createSignal } from "solid-js";
-import { IconGlobe, cn } from "../design-system.ts";
+import { IconGlobe, Type, cn } from "../design-system.ts";
 import {
   CopyButton,
   SetupAction,
@@ -327,11 +327,28 @@ export function ConnectWalletPage(props: {
   );
 }
 
-const APPROVALS = {
-  register: { title: "Register your community", index: 1 },
-  install: { title: "Install on this server", index: 2 },
-  publish: { title: "Turn on publishing", index: 3 },
-  activate: { title: "Turn on Study, Karaoke, and Dance", index: 4 },
+/** `effect` says in one sentence what the approval permits. */
+export const APPROVALS = {
+  register: {
+    title: "Register your community",
+    index: 1,
+    effect: "Registers your community, owned by your wallet.",
+  },
+  install: {
+    title: "Install on this server",
+    index: 2,
+    effect: "Installs your community on this server.",
+  },
+  publish: {
+    title: "Turn on publishing",
+    index: 3,
+    effect: "Lets this server publish your songs.",
+  },
+  activate: {
+    title: "Turn on Study, Karaoke, and Dance",
+    index: 4,
+    effect: "Lets this server save Study, Karaoke and Dance results.",
+  },
 } as const;
 
 export const APPROVAL_ERRORS = {
@@ -389,6 +406,7 @@ export function ApprovalPage(props: ApprovalPageProps) {
           </>
         }
       >
+        <Type as="p" variant="body">{approval().effect}</Type>
         <Show when={terms()} fallback={<ApprovalSummary rows={props.rows} />}>
           {(review) => (
             <div class="flex flex-col gap-4">
