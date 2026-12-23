@@ -55,6 +55,7 @@ These are testnet research and expanded-release inputs. They establish no live d
 - [Recognition: stalls that remain](recognition-remaining-stalls.md)
 - [Lives that an old page left open](live-without-heartbeats.md)
 - [Early listing and early pins: accepted limits](early-listing-limits.md)
+- [Files left in the recognition catalog](left-catalog-files.md)
 
 These are supporting design inputs, not deployed service commitments.
 

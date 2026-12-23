@@ -1,4 +1,3 @@
-import { cleanLeftover, dueLeftovers } from "../packages/recognition/leftover-files.ts";
 import { sharedReservationService, type SharedReservationPorts } from "./shared-recognition-reservations.ts";
 import {
   bytes32,
@@ -290,12 +289,7 @@ export function sharedRecognitionService(ports: SharedRecognitionPorts) {
     },
     /** `after` names the run a quick re-check follows; any run since retires it. */
     async run(recordingId: string, signal?: AbortSignal, after?: number) {
-      const id = bytes32(recordingId),
-        result = await advanceEnrollment(store(), id, ports.enrollment, signal, after);
-      // Nothing to enroll: an ended song may have left a file with it.
-      return result === "idle" && after === undefined
-        ? cleanLeftover(store(), id, ports.enrollment, signal)
-        : result;
+      return advanceEnrollment(store(), bytes32(recordingId), ports.enrollment, signal, after);
     },
     async runReservation(id:string,communityId?:string) {
       insist(reservations,"recognition_reservations_unconfigured",503);return reservations.run(id,communityId);
@@ -303,8 +297,6 @@ export function sharedRecognitionService(ports: SharedRecognitionPorts) {
     async recover() {
       await reservations?.recover();
       for (const id of await store().due()) await ports.wake(id);
-      const s = store();
-      for (const id of await dueLeftovers(s.database, s.namespace, s.now())) await ports.wake(id);
     },
   };
 }

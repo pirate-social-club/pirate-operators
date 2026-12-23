@@ -9,6 +9,7 @@ import {
   token,
 } from "../community/common.ts";
 import {
+  ACCESS_REFUSALS,
   associationId,
   recordingId,
   verifiedPublication,
@@ -36,6 +37,10 @@ export const CHECK_REPEATS_AFTER_MS = 2 * 60_000;
  * check that was sent at the end of its lease is over by then. */
 export const EARLIER_CHECK_OVER_AFTER_MS = 150_000;
 export const CHECK_REPEATED = "verification_repeated";
+/** The service's access was refused, so nothing was stored. The upload is sent
+ * again after a pause, without an end. */
+export const UPLOAD_REFUSED = "catalog_access_refused";
+const REFUSED_UPLOAD_PAUSE_MS = 10 * 60_000;
 /** For one file in all. The provider may count each repeat. */
 export const CHECK_REPEATS = 12;
 /** The service looks each minute. After a longer gap, such as an outage, nobody
@@ -387,6 +392,21 @@ export class RecognitionStore {
       .bind(token(), now + leaseMs, id, this.namespace, now, after ?? null, after ?? null)
       .first<Recording>();
   }
+  /** Which enrollment of its audio this is. A deletion ends one, so a file with
+   * this number was stored by the song that has the recording now. */
+  async enrollment(id: string): Promise<number> {
+    const row = await this.database.withSession("first-primary")
+      .prepare("SELECT COALESCE(max(event_id),0) AS n FROM shared_recognition_events WHERE recording_id=? AND kind='deleted'")
+      .bind(id).first<{ n: number }>();
+    insist(row, "recognition_enrollment_unavailable", 503);
+    return row.n;
+  }
+  async uploadPaused(r: Recording): Promise<boolean> {
+    return await this.database.withSession("first-primary")
+      .prepare(`SELECT 1 FROM shared_recognition_events WHERE recording_id=? AND kind='pending'
+        AND json_extract(evidence_json,'$.reason')='${UPLOAD_REFUSED}' AND created_at>? LIMIT 1`)
+      .bind(r.recording_id, this.now() - REFUSED_UPLOAD_PAUSE_MS).first() !== null;
+  }
   /** Whether this song's upload was sent an hour ago or more and got no usable
    * answer. An earlier song of the same recording ended with "deleted". */
   async unansweredUpload(r: Recording) {
@@ -426,13 +446,14 @@ export class RecognitionStore {
     const row = await this.database.withSession("first-primary")
       .prepare(
         `WITH since AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1 AND event_id>
-          COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='processing'
-            AND COALESCE(json_extract(evidence_json,'$.reason'),'')<>'${CHECK_REPEATED}'),0))
+          COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='processing'),0))
         SELECT sum(kind='verification_unknown')-sum(kind='verify_released') AS sends,
           max(CASE WHEN kind='verification_unknown' THEN created_at END) AS sent,
           max(CASE WHEN kind='receipt:lookup' AND json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299 THEN created_at END) AS looked,
-          (SELECT count(*) FROM shared_recognition_events WHERE recording_id=?1 AND kind='processing' AND json_extract(evidence_json,'$.reason')='${CHECK_REPEATED}'
-            AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0)) AS repeats
+          (SELECT count(*) FROM shared_recognition_events v WHERE recording_id=?1 AND kind='verification_unknown' AND json_extract(evidence_json,'$.reason')='${CHECK_REPEATED}'
+            AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0)
+            AND NOT EXISTS(SELECT 1 FROM shared_recognition_events x WHERE x.recording_id=?1 AND x.kind='verify_released'
+              AND json_extract(x.evidence_json,'$.attempt')=json_extract(v.evidence_json,'$.attempt'))) AS repeats
         FROM since`,
       )
       .bind(r.recording_id)
@@ -545,9 +566,9 @@ export class RecognitionStore {
   }
   /** The spending identity of one logical upload or verification. It is
    * derived from persisted state, so a new process recovers it before any
-   * charge: it changes only when a response for that effect is retained
+   * charge: it changes only when a response about the song is retained
    * (a new verification after a known inconclusive one) or the source
-   * changes. Proven pre-send failures and released dispatches reuse it. The
+   * changes. An answer about the request or our own access is none. Proven pre-send failures and released dispatches reuse it. The
    * claim attempt stays the fence for transitions and receipts. */
   async effectOperation(
     r: Recording,
@@ -556,7 +577,10 @@ export class RecognitionStore {
   ) {
     const row = await this.db
       .prepare(
-        `SELECT count(*) AS received FROM shared_recognition_events WHERE recording_id=? AND kind=?`,
+        `SELECT count(*) AS received FROM shared_recognition_events WHERE recording_id=? AND kind=? AND ${effect === "upload"
+          ? `json_extract(evidence_json,'$.receipt.status') NOT IN (${ACCESS_REFUSALS.join(",")})`
+          : `json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299 AND CASE WHEN json_valid(json_extract(evidence_json,'$.receipt.body'))
+              THEN json_extract(json_extract(evidence_json,'$.receipt.body'),'$.status.code') IN (0,1001,2004) ELSE 0 END`}`,
       )
       .bind(r.recording_id, `receipt:${effect}`)
       .first<{ received: number }>();
@@ -581,7 +605,7 @@ export class RecognitionStore {
    * prior state afterwards, the dispatch stays unknown. */
   async releaseDispatch(
     r: Recording,
-    prior: "pending" | "processing",
+    prior: "pending" | "processing" | "verification_unknown",
     effect: "upload" | "verify",
     operationId: string,
   ) {
