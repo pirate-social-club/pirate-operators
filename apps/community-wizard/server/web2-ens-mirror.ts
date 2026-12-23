@@ -139,7 +139,8 @@ export type Web2EnsMirrorOutcome =
       checkedAt: number;
     };
 
-interface PersistedEnsMirrorJournal {
+/** What the server recorded about the page under the ENS name. */
+export interface PersistedEnsMirrorJournal {
   schema: "pirate.web2-ens-mirror-original/1";
   revision: number;
   communityId: Hex | null;
@@ -183,9 +184,10 @@ export interface Web2EnsMirrorInputs {
   onEmptyState?: () => void;
 }
 
-const MAX_JOURNAL_BYTES = 65_536;
+export const ENS_MIRROR_JOURNAL = "web2-ens-mirror-original.json";
+export const MAX_JOURNAL_BYTES = 65_536;
 
-function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
+export function validateJournal(raw: unknown): PersistedEnsMirrorJournal {
   const row = object(raw);
   const allowedKeys = [
     "schema",
@@ -333,7 +335,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     "private_web2_ens_mirror_state_required",
     503,
   );
-  const journalPath = join(directory, "web2-ens-mirror-original.json");
+  const journalPath = join(directory, ENS_MIRROR_JOURNAL);
 
   async function persist(next: PersistedEnsMirrorJournal): Promise<void> {
     if (input.lease) await input.lease.assertHeld();

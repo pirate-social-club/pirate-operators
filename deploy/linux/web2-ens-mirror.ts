@@ -5,9 +5,12 @@ import { isAbsolute, join } from "node:path";
 import {
   createOriginMirrorAdmissionVerifier,
   createWeb2EnsMirrorSetup,
+  ENS_MIRROR_JOURNAL,
+  MAX_JOURNAL_BYTES,
   mergePreservedMirrors,
   parseCheckedListenerReceipt,
   validateEnsMirrorConfig,
+  validateJournal,
   type CheckedListenerReceipt,
   type EnsListenerProvider,
   type EnsMirrorRenewalSchedulerOptions,
@@ -157,6 +160,37 @@ export async function readSignedWeb2EnsMirrorAdmission(input: {
     installationId: input.installationId,
     canonicalOrigin: input.canonicalOrigin,
   });
+}
+
+/** The pages that a site with an ENS name still needs in its list: the installed
+ * one and the published one. They differ after an upgrade until the owner
+ * publishes the new page. Without them the server cannot renew the record, and
+ * the page refuses the site. Reads only. */
+export async function ensMirrorPagesInUse(input: {
+  admissionFile: string;
+  expectedSha256?: string;
+  wizardDirectory: string;
+  trust: TrustAnchor;
+  installationId: string;
+  canonicalOrigin: string;
+}): Promise<string[]> {
+  const admission = await readSignedWeb2EnsMirrorAdmission({ ...input, optional: false });
+  const pages = new Set([admission!.receipt.rootCid]);
+  let bytes: Buffer | undefined;
+  try {
+    bytes = await readPrivateBytes(
+      join(input.wizardDirectory, "ens-mirror", ENS_MIRROR_JOURNAL),
+      MAX_JOURNAL_BYTES,
+    );
+  } catch (error) {
+    // Nothing was published yet. Any other fault leaves the page unknown.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (bytes) {
+    const { published } = validateJournal(JSON.parse(bytes.toString("utf8")));
+    if (published) pages.add(published.rootCid);
+  }
+  return [...pages];
 }
 
 /** Reviewed release-binding consumer for COMMUNITY_MIRRORS_JSON. Preserves all

@@ -8,6 +8,16 @@ import { isAbsolute, normalize } from "node:path";
 import { pathToFileURL } from "node:url";
 import { prepareWeb2UpgradeCandidate } from "./web2-upgrade-prepare.ts";
 
+/** Fixed text for the operator, keyed by refusal code. Never add runtime values. */
+export const WEB2_UPGRADE_PREPARE_NEXT: Readonly<Record<string, string>> = {
+  web2_prepare_mirrors_page_missing:
+    "Your mirrors list leaves out the page that is published under the ENS name. Add its CID, or remove mirrors to keep the installed list.",
+  web2_prepare_mirrors_page_unknown:
+    "The server's record of the page under the ENS name cannot be read, so your mirrors list cannot be checked. Remove mirrors to keep the installed list.",
+  web2_prepare_listener_removed:
+    "This site has an ENS name, but the new release has no page for it. Use a release with the ENS page.",
+};
+
 function sanitizeErrorCode(error: unknown): string {
   const message =
     error instanceof Error && typeof error.message === "string"
@@ -47,7 +57,8 @@ export async function runWeb2UpgradePrepareCli(argv: string[]): Promise<number> 
     return 0;
   } catch (error) {
     const code = sanitizeErrorCode(error);
-    process.stderr.write(JSON.stringify({ error: code }) + "\n");
+    const next = WEB2_UPGRADE_PREPARE_NEXT[code];
+    process.stderr.write(JSON.stringify({ error: code, ...(next ? { next } : {}) }) + "\n");
     return 1;
   }
 }

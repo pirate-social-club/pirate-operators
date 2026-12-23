@@ -18,7 +18,7 @@ import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { Readable } from "node:stream";
 import { createGunzip } from "node:zlib";
 import type { Hex } from "viem";
-import { canonical, exact, insist, object } from "../../packages/community/common.ts";
+import { canonical, CommunityError, exact, insist, object } from "../../packages/community/common.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
 import {
   parseInstallationPlanCommitment,
@@ -54,6 +54,7 @@ import {
   normalizeWeb2BuildInputs,
   type Web2BuildInputs,
 } from "./web2-build-inputs.ts";
+import { ensMirrorPagesInUse } from "./web2-ens-mirror.ts";
 import { defaultOwnerWindowMs } from "./web2-host-provision.ts";
 import {
   selectWeb2PrivateDance,
@@ -2267,6 +2268,25 @@ export async function prepareWeb2UpgradeCandidate(
     issuedAt: candidateIssuedAt,
     expiresAt: candidateExpiresAt,
   });
+
+  // An own list replaces the installed one, so it can lose a page in use.
+  if (cfg.candidate.mirrors !== undefined && Object.hasOwn(backendConfig, "ensMirrorAdmissionFile")) {
+    let pages: string[];
+    try {
+      pages = await ensMirrorPagesInUse({
+        admissionFile: String(backendConfig.ensMirrorAdmissionFile),
+        expectedSha256: priorPolicy.ensMirrorAdmissionSha256,
+        wizardDirectory: String(backendConfig.wizardDirectory),
+        trust,
+        installationId: priorPolicy.installationId,
+        canonicalOrigin: priorPolicy.origin,
+      });
+    } catch {
+      throw new CommunityError("web2_prepare_mirrors_page_unknown", 409);
+    }
+    const listed = extractConfiguredMirrors(derived.successorPolicyBody.graph);
+    insist(pages.every((page) => listed.includes(page)), "web2_prepare_mirrors_page_missing", 409);
+  }
 
   insist(
     derived.targetDigest === approval.targetDigest,
