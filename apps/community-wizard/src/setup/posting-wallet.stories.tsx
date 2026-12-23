@@ -33,23 +33,26 @@ export const Fees: Story = { name: "posting-wallet-fees", render: live({ posts: 
 export const FeesWaiting: Story = { name: "posting-wallet-fees-waiting", render: live({ posts: 700, low: false, waitingSongs: 2 }, true) };
 export const Unread: Story = { name: "posting-wallet-unread", render: live(undefined) };
 /** Every row at once: the layout check holds each action on a phone's first screen. */
-export const EveryRow: Story = {
-  name: "posting-wallet-every-row",
-  render: () => (
-    <StatusPage domain={domain} kind="live">
-      <StorageRow media={{ state: "saved", observation: { outcome: "ok", checkedAt: 0, pinCount: 128 } }} />
-      <SpeechRow connected onReplace={() => {}} />
-      <PostingWalletRow
-        wallet={{
-          address: "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
-          network: "MegaETH testnet",
-          balance: { posts: 700, low: false, waitingSongs: 2 },
-          feesTooHigh: true,
-        }}
-      />
-      <TelegramRow pending onAdd={() => {}} />
-      <HandshakeRow name="club.example-name" onOpen={() => {}} redirectRunning />
-      <EnsRow name="example-club-name.eth" onOpen={() => {}} />
-    </StatusPage>
-  ),
+const everyRow = (error?: { message: string; code: string }) => () => (
+  <StatusPage domain={domain} kind="live">
+    <StorageRow error={error} media={{ state: "saved", observation: { outcome: "ok", checkedAt: 0, pinCount: 128 } }} />
+    <SpeechRow connected onReplace={() => {}} />
+    <PostingWalletRow
+      wallet={{
+        address: "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+        network: "MegaETH testnet",
+        balance: { posts: 700, low: false, waitingSongs: 2 },
+        feesTooHigh: true,
+      }}
+    />
+    <TelegramRow pending onAdd={() => {}} />
+    <HandshakeRow name="club.example-name" onOpen={() => {}} redirectRunning />
+    <EnsRow name="example-club-name.eth" onOpen={() => {}} />
+  </StatusPage>
+);
+export const EveryRow: Story = { name: "posting-wallet-every-row", render: everyRow() };
+/** The tallest finish page: the storage check failed as well. */
+export const EveryRowStorageError: Story = {
+  name: "posting-wallet-every-row-storage-error",
+  render: everyRow({ message: "Filebase check failed temporarily.", code: "media_storage_unavailable" }),
 };
