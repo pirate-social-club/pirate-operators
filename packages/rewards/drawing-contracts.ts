@@ -10,6 +10,9 @@ export interface DrawingIntent {
   /** Always required. They must hash to the opening commitment, so the time
    * bounds come from the drawing itself and never from the caller's word. */
   terms: Omit<RewardOfferInput, "purchaseHash">;
+  /** The stored seal or marker, by hash, that these same bytes outbid. Set only
+   * when outpriced says the network cannot include it at its own fee. */
+  replaces?: string;
 }
 /**
  * Two steps, so the caller can store the exact bytes between them. `raw` is a
@@ -19,6 +22,9 @@ export interface DrawingIntent {
 export type DrawingSender = {
   /** Operator estimate only. Never reserves a nonce or opens the key file. */
   remainingDrawings?(): Promise<number>;
+  /** True while the base fee is above what these signed bytes can pay. Refuses
+   * when it is above the highest fee this policy may pay as well. */
+  outpriced?(input: { hash: string; raw: string }): Promise<boolean>;
   prepare(input: DrawingIntent): Promise<{ hash: string; raw: string }>;
   submit(input: { hash: string; raw: string }): Promise<void>;
 };
