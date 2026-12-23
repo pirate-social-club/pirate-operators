@@ -44,7 +44,10 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   enrollmentLeaseMs?:number;wrapProvider?:(provider:ProviderTransport)=>ProviderTransport;
   /** The recognition service's clock in milliseconds; the communities keep real time unless clientNow is set. */
   serviceNow?:()=>number;
-  clientNow?:()=>number}={}) {
+  clientNow?:()=>number;
+  /** How long the grants and the owner's authorization last; one hour unless set. */
+  windowSeconds?:number}={}) {
+  const window=options.windowSeconds===undefined?{}:{grantSeconds:options.windowSeconds,ownerSeconds:options.windowSeconds};
   const hasSecond = options.secondCommunity ?? Boolean(options.secondCreator);
   const mf = new Miniflare({
     modules: true,
@@ -85,6 +88,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   const a = await catalogCommunityFixture(profile, transport, {}, {
     ownerWallet: recognitionOwner.address,
     now: options.clientNow,
+    ...window,
   });
   const communityFixtures = [a];
   if (hasSecond) {
@@ -99,6 +103,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
         origin: "https://second-community.example",
       },
       now: options.clientNow,
+      ...window,
     });
     communityFixtures.push(b);
   }

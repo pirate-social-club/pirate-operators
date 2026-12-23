@@ -85,12 +85,15 @@ export async function catalogCommunityFixture(
   limits: Partial<OwnerBudgetGrant["limits"]> = {},
   {
     grantSeconds = 3600,
+    ownerSeconds = 3600,
     community: identity,
     ownerWallet,
     publisherAccount = baselinePublisher,
     now: clientNow,
   }: {
     grantSeconds?: number;
+    /** How long the owner's publishing authorization lasts. */
+    ownerSeconds?: number;
     /** Another community identity and origin, such as the application's. */
     community?: {
       communityId: string;
@@ -134,7 +137,7 @@ export async function catalogCommunityFixture(
   });
   const [communityResult, managedResult] = await Promise.allSettled([
     communityRuntime(),
-    releaseFixture(1001, false, 3600, false),
+    releaseFixture(1001, false, Math.max(3600, grantSeconds), false),
   ]);
   if (communityResult.status === "rejected") {
     if (managedResult.status === "fulfilled") await managedResult.value.dispose();
@@ -240,7 +243,7 @@ export async function catalogCommunityFixture(
       ownerWallet: session.wallet,
       policy: configuration.policies.admission,
       validFrom: now - 60,
-      expiresAt: now + 3600,
+      expiresAt: now + ownerSeconds,
     };
     const ownerAuthorization = {
       authorization: authorizationBody,

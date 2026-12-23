@@ -186,20 +186,40 @@ test(
     const unknown = await queueFixture();
     const racing = await queueFixture();
     const released = await queueFixture();
+    // Changed: a song now takes the gate only as it sends. These rows are as
+    // version 977a988d leaves them: begun, not sent, and already at the gate.
+    const atGate = (q: typeof main) => q.db
+      .prepare("UPDATE shared_recognition_original_gate SET reservation_id=? WHERE namespace=?")
+      .bind(prior.reservation_id, profile.namespace)
+      .run();
     const begin = async (q: typeof main) => {
       await q.store.accept(old.intent);
-      return q.store.begin(old.intent, quotas);
+      const started = await q.store.begin(old.intent, quotas);
+      await atGate(q);
+      return started;
+    };
+    await atGate(main);
+    /** A was sent exactly this often, and nothing of it is or becomes public. */
+    const priorSent = async (q: typeof main, times: 0 | 1) => {
+      const row = await q.store.snapshot(prior.reservation_id, communityId);
+      assert.equal((await q.store.call(prior.reservation_id)) === null ? 0 : 1, times);
+      assert.equal(row?.state, times === 0 ? "queued" : "identification_unknown");
+      assert.deepEqual([row?.posting_json, row?.publication_json, row?.recording_id], [null, null, null]);
     };
     const dispatch = async (q: typeof main, op: typeof call) =>
       q.store.dispatch(prior.reservation_id, op.operation_id, op.request_sha256, Date.now());
     const stale = await begin(abandoned);
     await begin(unavailable);
     const rival = await begin(contested);
-    await dispatch(unknown, await begin(unknown));
+    const sentOnce = await begin(unknown);
+    await dispatch(unknown, sentOnce);
+    await assert.rejects(dispatch(unknown, sentOnce), /recognition_original_journal_changed/);
+    await priorSent(unknown, 1);
     const contender = await begin(racing);
     const undone = await begin(released);
     await dispatch(released, undone);
     await released.store.release(prior.reservation_id, undone.operation_id);
+    await atGate(released);
     const charges = async (q: typeof main) =>
       (await q.db.prepare("SELECT * FROM shared_recognition_quota_charges ORDER BY scope").all()).results;
     const originalCharges = await charges(main);
@@ -272,10 +292,15 @@ test(
     assert.equal((await charges(main)).length, 4);
 
     assert.deepEqual(await released.wake(old.intent), ["retry"]);
-    await assert.rejects(dispatch(released, undone), /recognition_original_journal_changed/);
     await released.store.accept(fresh.intent);
     assert.deepEqual(await released.wake(fresh.intent), ["ack"]);
     assert.equal(released.sends(), 1);
+    // Changed: B has the gate, so a late send of A is refused as waiting. Before
+    // B, it could send once: see the note beside the last check in the service.
+    await assert.rejects(dispatch(released, undone), /recognition_catalog_pending/);
+    assert.deepEqual(await released.wake(old.intent), ["retry"]);
+    assert.equal(released.sends(), 1, "the one request was B's");
+    await priorSent(released, 0);
 
     // The old wake may have exhausted retries before the new grant was loaded.
     // The first successor song must make progress without that wake.
@@ -283,7 +308,10 @@ test(
     assert.deepEqual(await abandoned.wake(fresh.intent), ["ack"]);
     assert.equal(abandoned.sends(), 1);
     assert.equal((await charges(abandoned)).length, 4);
-    await assert.rejects(dispatch(abandoned, stale), /recognition_original_journal_changed/);
+    // Changed: refused because B has the gate, no longer because A lost it.
+    await assert.rejects(dispatch(abandoned, stale), /recognition_catalog_pending/);
+    assert.equal(abandoned.sends(), 1, "the one request was B's");
+    await priorSent(abandoned, 0);
     assert.equal(await abandoned.store.call(prior.reservation_id), null);
 
     const gate = (q: typeof main) => q.db

@@ -1671,13 +1671,13 @@ A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`
 2. The owner signs in there with the controller wallet. This sign-in is separate from the Wizard. Its first use needs a safe block under 10 minutes old, so try again after a minute if it refuses.
 3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Keep the post’s address.
 4. Open that address in a second browser. Play the song and move to another place in it. The home page alone proves nothing.
-5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check that has no answer is repeated after 1, 2, 4, 8 and 16 minutes. After one hour, tell the operator and do not post again.
+5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check without a usable answer is repeated after 1, 2, 4, 8, 16 and 30 minutes and then hourly, for about a day. After one hour, tell the operator and do not post again.
 6. To test a restart, the administrator runs `sudo systemctl restart "$WEB_UNIT"` while nobody is live, and looks at the same post again. The site should answer in about a minute.
 7. Do the reboot check below once, on the first day.
 
 If a song says “Waiting for publishing funds.”, the operator sends the publisher another 0.01 test ETH. The saved song is tried again by itself. The time was not measured. If it has not moved 15 minutes after the balance shows at the safe block, call the operator.
 
-All communities on one recognition service share a queue, so one unclear song holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
+All communities on one recognition service share a queue. A song that waits for its next check lets the others pass, but a song that needs the operator holds up new songs for all of them. Songs that are already public keep playing. The operator clears it as described in [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check). Its last action, `recognition-adopt`, can cost one paid recognition check each time it is run by hand.
 
 ### Check a reboot
 

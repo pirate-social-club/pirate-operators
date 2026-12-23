@@ -22,7 +22,8 @@ const events = (s: StallFixture) => s.read("gate_events");
 test("a gate held for more than ten minutes raises one redacted alert that survives a restart, then one each hour", { timeout: 120_000 }, async () => {
   const s = await stallFixture({ second: true });
   try {
-    s.identify.push(Response.json({ status: { code: 2004, msg: "private provider text" } }));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
+    s.identify.push(Response.json({ status: { code: 2004, msg: "private provider text" } }, { status: 403 }));
     const song = await s.song(0), other = await s.song(1, "distinct");
     await s.f.runShared(song.id);
     await s.f.runShared(other.id);
@@ -56,7 +57,8 @@ test("a gate held for more than ten minutes raises one redacted alert that survi
 test("the next song at the gate starts its own ten minutes, and an open gate raises nothing", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    s.identify.push(html(503));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
+    s.identify.push(html(403));
     const song = await s.song();
     await s.f.recoverShared();
     s.clock.offset += minutes(20);
@@ -67,14 +69,15 @@ test("the next song at the gate starts its own ten minutes, and an open gate rai
     assert.equal(s.alerts.length, 0);
     s.clock.offset += minutes(11);
     await s.f.recoverShared();
-    assert.deepEqual(s.alerts.map(a => a.reason), ["identification_repeating"]);
+    assert.deepEqual(s.alerts.map(a => a.reason), ["identification_inconclusive"]);
   } finally { await s.f.dispose(); }
 });
 
 test("neither a queue outage nor a missing alert table stops the other half", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    s.identify.push(Response.json({ status: { code: 2004 } }));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
+    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 403 }));
     const song = await s.song();
     await s.f.runShared(song.id);
     await s.f.recoverShared();
