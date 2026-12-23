@@ -3,7 +3,7 @@ import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { publicSongViewsAt, type publicSongViews, type PublicReadPorts } from "./community-public.ts";
 import { chainUnreachable, reported, watched } from "./public-chain-watch.ts";
-import { PublicResultStore, type PublicCheck } from "./public-result-store.ts";
+import { OPENED_AGE_MS, PublicResultStore, type PublicCheck } from "./public-result-store.ts";
 import { retireOtherConfigurations, settledSongs, localSongs } from "./public-result-local.ts";
 
 /** One per process, shared by its requests and its scheduler tick. */
@@ -23,6 +23,8 @@ interface KeptConfiguration {
   readonly config: CommunityConfig;
   /** The Directory block it was read at. */
   readonly block?: VideoHead;
+  /** From a saved state the chain says is unchanged, not from a check here. */
+  readonly opened?: true;
 }
 interface ConfigurationInput {
   store: PublicResultStore;
@@ -74,6 +76,8 @@ interface SongFeed {
   readonly songs: string;
   /** The block they were proved at. */
   readonly block?: VideoHead;
+  /** As for the configuration. */
+  readonly opened?: true;
 }
 const songsKey = (communityId: string) => `songs:${communityId}`;
 
@@ -85,6 +89,19 @@ export function heldSongs(store: PublicResultStore, communityId: string) {
   const opening = store.peek<KeptConfiguration>(keys[0]),
     feed = store.peek<SongFeed>(keys[1]);
   return opening && feed ? { opening, feed } : undefined;
+}
+
+/** Fills the configuration and the songs from a saved state, as of `at`. */
+export function openSongs(
+  store: PublicResultStore,
+  opening: Omit<KeptConfiguration, "opened">,
+  feed: Omit<SongFeed, "opened" | "config">,
+  at: number,
+) {
+  const { config } = opening,
+    verifiedAt = at - OPENED_AGE_MS;
+  store.put(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt);
+  store.put(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt);
 }
 
 /** The songs of the public feed. What the chain proved may be reused; the
