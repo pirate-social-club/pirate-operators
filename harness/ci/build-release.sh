@@ -4,6 +4,7 @@
 #   build-release.sh tools COMMIT     the operator tools archive
 #   build-release.sh check COMMIT     only check that CI passed for it. Needs gh with a token
 #   build-release.sh path COMMIT      only print where the release will be installed
+#   build-release.sh offer COMMIT     make the files of this workflow run a public pre-release
 # --trial after COMMIT skips both checks of the commit and marks every file as not for release.
 # Run from a full checkout. Needs an ordinary user with sudo, Node 24.18.1 first
 # on PATH, Docker with the classic image store, and for `tools` also forge.
@@ -11,15 +12,17 @@
 # can reach built files, so every build uses the same ones.
 set -euo pipefail
 umask 022
-[[ ($# == 2 || ($# == 3 && $3 == --trial)) && $1 =~ ^(release|tools|check|path)$ && $2 =~ ^[0-9a-f]{40}$ ]] || { echo "usage: build-release.sh release|tools|check|path COMMIT [--trial]" >&2; exit 64; }
+[[ ($# == 2 || ($# == 3 && $3 == --trial)) && $1 =~ ^(release|tools|check|path|offer)$ && $2 =~ ^[0-9a-f]{40}$ ]] || { echo "usage: build-release.sh release|tools|check|path|offer COMMIT [--trial]" >&2; exit 64; }
 mode=$1 commit=$2 short=${2:0:8} trial=${3:-}
 # `community-upgrade` accepts a release only here: at least two folders below /srv.
 installed=/srv/pirate/releases/$short
 [[ -z $trial ]] || installed=/srv/pirate/not-for-release/$short
 if [[ $mode == path ]]; then echo "$installed"; exit; fi
+digest() { sha256sum "$1" | cut -d' ' -f1; }
 say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 
 if [[ -n $trial ]]; then
+  [[ $mode != offer ]] || { echo "refused: a trial is never offered" >&2; exit 1; }
   say "TRIAL of $commit, not for release"
 else
   # Only what main itself pointed to, not a commit inside a merged branch.
@@ -42,8 +45,47 @@ if [[ $mode == check ]]; then
   echo "refused: CI did not pass for $commit, nor for a pull request head with the same tree" >&2
   exit 1
 fi
+if [[ $mode == offer ]]; then
+  [[ $RELEASE_DIGEST =~ ^[0-9a-f]{64}$ && $TOOLS_DIGEST =~ ^[0-9a-f]{64}$ ]]
+  tag=release-$commit program=deploy/linux/web2-upgrade-host/download.py
+  # Nothing is ever replaced. An existing tag could also point to another commit.
+  found=0
+  git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null || found=$?
+  [[ $found == 2 ]] || { echo "refused: $tag exists already, or GitHub did not answer" >&2; exit 1; }
+  offer=$(mktemp -d)
+  gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "release-$commit" --dir "$offer/release"
+  gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "operator-tools-$commit" --dir "$offer/tools"
+  say "checking the files as a server does"
+  python3 -I -B "$program" "$commit" "$RELEASE_DIGEST" "$offer/release"
+  jq -e --arg commit "$commit" --arg installed "$installed" \
+    '.sourceHead == $commit and .oci.installedReleasePath == $installed' "$offer/release/release-build-manifest.json"
+  echo "$TOOLS_DIGEST  $offer/tools/operator-tools.tar.gz" | sha256sum --check --strict -
+  jq -e --arg commit "$commit" '.sourceHead == $commit' "$offer/tools/operator-tools.json"
+  cp "$program" "$offer/release-download.py"
+  # Without the digests, because whoever can edit this text can also replace the files.
+  cat >"$offer/notes.md" <<NOTES
+A release for a test network, built from $commit after its checks passed.
+
+Take the release digest from the person who approved this release, never from this page. How to use it: [host setup](https://github.com/$GITHUB_REPOSITORY/blob/$commit/docs/self-hosting/host-setup.md) and [upgrade](https://github.com/$GITHUB_REPOSITORY/blob/$commit/docs/self-hosting/upgrade.md).
+NOTES
+  # gh uploads to a draft and publishes it only when every file is there.
+  gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$commit" --prerelease --latest=false --title "Release $short" \
+    --notes-file "$offer/notes.md" "$offer"/release/{shipment.json,release-primary.tar,image.tar,release-build-manifest.json,bootstrap-body.json,web2-release-shipment-cli.py} \
+    "$offer"/tools/operator-tools.{tar.gz,json} "$offer/release-download.py"
+  say "downloading it again without a token"
+  env -i PATH=/usr/bin:/bin python3 -I -B "$offer/release-download.py" "$commit" "$RELEASE_DIGEST" "$offer/again"
+  say "it can be downloaded"
+  tee -a "$GITHUB_STEP_SUMMARY" <<SUMMARY
+
+Offered as \`$tag\`. Give these to the owner by another route than the page of the release:
+
+- Release digest: \`$RELEASE_DIGEST\`
+- release-download.py: \`$(digest "$offer/release-download.py")\`
+- operator-tools.tar.gz: \`$TOOLS_DIGEST\`
+SUMMARY
+  exit
+fi
 [[ $(id -u) != 0 && ! -e /work && ! -e /artifacts ]] || { echo "needs an ordinary user and no /work or /artifacts" >&2; exit 1; }
-digest() { sha256sum "$1" | cut -d' ' -f1; }
 mark() { [[ -z $trial ]] || echo "A trial build of $commit. Not for release." >/artifacts/offer/NOT-FOR-RELEASE.txt; }
 
 node=$(realpath "$(command -v node)")
@@ -84,6 +126,7 @@ if [[ $mode == tools ]]; then
   mark
   cd /artifacts/offer
   sha256sum -- * | tee SHA256SUMS
+  echo "digest=$(digest operator-tools.tar.gz)" >>"${GITHUB_OUTPUT:-/dev/null}"
   say "done"
   exit
 fi
@@ -158,4 +201,5 @@ sha256sum -- *
 mark
 # It covers the other five files, so the download needs no further list.
 echo "${trial:+NOT FOR RELEASE. }Release digest of $commit: $release" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+echo "digest=$release" >>"${GITHUB_OUTPUT:-/dev/null}"
 say "done"

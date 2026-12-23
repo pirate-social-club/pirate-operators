@@ -386,6 +386,14 @@ export async function projectVideoRoutine(
 
 /** Withdrawal immediately closes local access. Never broadcast an unseen
  * creation to remove it. Observe any in-flight transaction before hiding. */
+/** Nothing is left to do for the post of a withdrawn video. */
+export function videoRemoved({ videoPost: journal }: MediaRecord) {
+  if (!journal) return true;
+  const create: DispatchOperation | undefined = journal.operation,
+    mayHaveSent = create && create.retryAt !== null;
+  return !!journal.removed && (!mayHaveSent || !!journal.hide || !!create.revertedHash);
+}
+
 export async function removeVideo(
   service: CommunityMedia,
   record: MediaRecord,
@@ -394,9 +402,7 @@ export async function removeVideo(
   let journal = record.videoPost;
   if (!journal) return record;
   const create: DispatchOperation | undefined = journal.operation;
-  const mayHaveSent = create && create.retryAt !== null;
-  if (journal.removed && (!mayHaveSent || journal.hide || create.revertedHash))
-    return record;
+  if (videoRemoved(record)) return record;
   requireMedia(video && terminal(record), "media_publication_unavailable", 503);
   // Older sweeps could close erasure on a temporarily absent signed create.
   if (journal.removed) {

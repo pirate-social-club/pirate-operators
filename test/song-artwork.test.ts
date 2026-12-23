@@ -105,6 +105,9 @@ test("an owner's cover is published with its song and only its song", { timeout:
   assert.equal(shown.headers.get("x-content-type-options"), "nosniff");
   // Nothing may keep showing it after the community stops.
   assert.equal(shown.headers.get("cache-control"), "no-store");
+  // The .eth page shows it from another origin, without cookies.
+  assert.equal(shown.headers.get("access-control-allow-origin"), "*");
+  assert.equal(shown.headers.get("access-control-allow-credentials"), null);
   assert.deepEqual(new Uint8Array(await shown.arrayBuffer()), webp);
   const head = await fetch(artworkPath, { method: "HEAD" });
   assert.equal(head.headers.get("content-length"), String(webp.length));

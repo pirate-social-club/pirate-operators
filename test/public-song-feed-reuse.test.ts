@@ -231,7 +231,8 @@ test("a site's first song is in the very next feed once its job is published", {
     const asked: string[] = [];
     await localSongs(new Proxy(db, {
       get: (target, name) => name !== "withSession" ? Reflect.get(target, name)
-        : () => ({ prepare: (sql: string) => { asked.push(sql); return target.prepare(sql); } }),
+        : () => ({ prepare: (sql: string) => { asked.push(sql); return target.prepare(sql); },
+          batch: (statements: D1PreparedStatement[]) => target.batch(statements) }),
     }), communityId);
     assert.equal(asked.length, 2);
     const { results: plan } = await db.prepare("EXPLAIN QUERY PLAN " + asked[1]).bind(communityId).all<{ detail: string }>();

@@ -1,3 +1,4 @@
+import { openingAnswer } from "./capabilities-fixture.ts";
 import {
   fixtureOwner,
   fixtureProfile,
@@ -149,8 +150,8 @@ export async function serveV4(
         communityId: song.communityId,
         name: "V4 Study fixture",
       });
-    if (path === "/api/capabilities")
-      return json({
+    if (path === "/api/capabilities" || path === "/api/capabilities/opening") {
+      const full = {
         schema: "pirate.community-capabilities/1",
         signIn: true,
         creatorConnection: false,
@@ -164,7 +165,9 @@ export async function serveV4(
         },
         study: true,
         policyVersion: "fixture",
-      });
+      };
+      return json(path.endsWith("/opening") ? openingAnswer(full) : full);
+    }
     // Membership is independent of the Study/publication behavior under test.
     // Only its authenticated read is simulated; no join or name is accepted.
     if (path === "/api/community/join") {

@@ -208,7 +208,8 @@ export async function changeRegistrar(change: Change) {
           "unexpected_binding_delta");
         for (const item of app.bindings) {
           const old = service.bindings.find((b: { sid: string }) => b.sid === item.sid);
-          const written = interrupted && old ? "update" : "create";
+          // A repeated repair finds its own worthless value and end time already recorded.
+          const written = !interrupted || !old ? "create" : same(persisted(item.data), old.data) ? "noop" : "update";
           if (item.sid === registrarBinding && bound) {
             const next = app.props.env[registrarBinding];
             insist(item.action === written && R.isRedacted(next) && R.value(next) === env[registrarBinding] &&

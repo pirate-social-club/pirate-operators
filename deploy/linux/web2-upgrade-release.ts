@@ -1,5 +1,5 @@
 /** The release of an upgrade that only changes the version. The operator compared
- * one digest, that of `shipment.json`, with the release page, as for a setup. It
+ * one digest, that of `shipment.json`, with the one that the owner was given, as for a setup. It
  * covers every file here. CI has already built the release twice and compared both
  * builds, so there is no second build and no approval for each server. */
 import { dirname, join } from "node:path";

@@ -1,4 +1,5 @@
 import { render } from "@solidjs/web";
+import { createSignal } from "solid-js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { DanceOwnerReviewSurface } from "../src/dance/reference-owner-surface.tsx";
 import { DanceSongPage } from "../src/dance/source/dance-song-page.tsx";
@@ -182,6 +183,88 @@ test("tapping Do this dance opens the camera directly without a terms step while
       publicityPolicyHash: consent.publicityPolicyHash,
     },
   ]);
+});
+
+// The right to post comes with the full answer, after the page has opened. Ways
+// this can fail: New dance stays hidden, or stays shown once the right has gone;
+// asking again reads the dances again; an open camera is closed or opened twice.
+test("New dance follows the right to post without touching the list or an open camera", async () => {
+  const f = simulatedSource();
+  Object.assign(f.c, captureFixture(Date.now()));
+  f.setStatus(mediaFixture(f.c));
+  f.setReview(reviewFixture(f.c));
+  const recordings = simulatedRecordingStorage();
+  let cameraOpened = 0, cameraStopped = 0, lists = 0, asked = 0;
+  const stream = {
+    getTracks: () => [{ stop: () => { cameraStopped++; } }],
+  } as unknown as MediaStream;
+  const recorder: typeof createDanceRecorder = (options) =>
+    createDanceRecorder({
+      ...options,
+      storage: recordings.storage,
+      claimCapture: async () => ({ assertCurrent: () => {}, release: async () => {} }),
+      openCamera: async () => { cameraOpened++; return stream; },
+      prepareGuide: async ({ context }) => ({
+        sessionId: context.session.session_id,
+        termsHash: context.session.terms_hash,
+        activate: async () => {},
+        start: () => {},
+        dispose: () => {},
+      }),
+    });
+  const [mayPost, setMayPost] = createSignal(false);
+  const host = document.createElement("div");
+  document.body.append(host);
+  disposers.push(render(() => (
+    <DanceSongPage
+      communityId={scope.communityId}
+      songKey={scope.songKey}
+      recorder={recorder}
+      playback={f.ports.playback}
+      account={{ current: () => scope, load: async () => scope, subscribe: () => () => {} }}
+      catalogue={{
+        options: async () => {
+          lists++;
+          return {
+            choices: [{ ...scope, title: "Fixture song", durationMs: f.c.durationSamples / 48,
+              playback: "ready", recordingAllowed: true }],
+            consent, owner: false, cursor: null,
+          };
+        },
+        latest: async () => null,
+      }}
+      source={(selected, terms, current) => ({
+        ...f.ports, scope: selected, consent: terms, currentScope: current, nowMs: Date.now,
+      })}
+      canCreateDance={mayPost() ? async () => { asked++; return true; } : undefined}
+      onCreateDance={mayPost() ? () => {} : undefined}
+      onBack={() => {}}
+      onSignIn={() => {}}
+    />
+  ), host));
+  const newDance = () => host.querySelector("[data-dance-new]");
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+  await vi.waitFor(() => expect(host.querySelector('[aria-label^="Open Dance 1"]')).not.toBeNull());
+  expect(newDance()).toBeNull();
+  setMayPost(true);
+  await vi.waitFor(() => expect(newDance()).not.toBeNull());
+  setMayPost(false);
+  await vi.waitFor(() => expect(newDance()).toBeNull());
+
+  await press(host, "Open Dance 1 · 8.013 s");
+  await press(host, "Do this dance");
+  const camera = await vi.waitFor(() => {
+    const node = host.querySelector('video[aria-label="Camera preview"]');
+    expect(node).not.toBeNull();
+    return node!;
+  }, { timeout: 5000 });
+  const before = asked;
+  setMayPost(true);
+  await vi.waitFor(() => expect(asked).toBeGreaterThan(before));
+  await settle();
+  expect(host.querySelector('video[aria-label="Camera preview"]')).toBe(camera);
+  expect({ cameraOpened, cameraStopped, lists }).toEqual({ cameraOpened: 1, cameraStopped: 0, lists: 1 });
 });
 
 test("owner Dance review keeps What to review and verdict buttons without any confirmation disclaimer", () => {

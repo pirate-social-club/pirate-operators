@@ -38,6 +38,8 @@ function answer(method: string, path: string, body: string, form?: FormData) {
     // An upload leaves every secret bound that it does not name. Alchemy
     // deletes a removed one afterwards, and that makes another version.
     const kept = cloud.bindings.filter(row => row.type === "secret_text" && !metadata.bindings.some((b: { name: string }) => b.name === row.name));
+    const secret = metadata.bindings.find((b: { type: string }) => b.type === "secret_text")?.text;
+    cloud.log.push(secret === undefined ? "upload" : secret === key ? "upload with key" : "upload with worthless value");
     cloud.version++;
     cloud.bindings = [...metadata.bindings, ...kept].map(({ text, ...row }) => row.type === "secret_text" ? row : { ...row, ...(text === undefined ? {} : { text }) });
     cloud.tags = metadata.tags ?? [];
@@ -55,12 +57,12 @@ function answer(method: string, path: string, body: string, form?: FormData) {
     if (path.startsWith(script + "/versions/")) return reply({ id: path.slice((script + "/versions/").length), resources: {} });
     if (path.startsWith(script + "/secrets/") && method === "DELETE") {
       const name = path.slice((script + "/secrets/").length);
+      cloud.log.push("delete");
       cloud.version++;
       cloud.bindings = cloud.bindings.filter(row => row.name !== name);
       return reply({});
     }
   }
-  process.stderr.write("UNKNOWN " + method + " " + path + " " + body.slice(0, 1200) + "\n");
   return reply(10007, 404);
 }
 globalThis.fetch = async (url, init) => {
@@ -68,14 +70,12 @@ globalThis.fetch = async (url, init) => {
   const path = at.pathname.replace("/client/v4/accounts/" + target.accountId, "");
   const multipart = request.headers.get("content-type")?.startsWith("multipart/");
   const form = multipart ? await request.formData() : undefined, body = form ? "" : await request.text();
-  cloud.log.push(request.method + " " + path);
-  process.stderr.write(cloud.log.at(-1) + at.search + (form ? " form " + JSON.stringify(JSON.parse(String(form.get("metadata"))).bindings.map((b: { name: string }) => b.name)) : "") + "\n");
   // The program ends at this request: before it arrives, or after its effect.
-  const at_ = (request.method === "PUT" ? "upload" : request.method === "DELETE" ? "delete" : "");
-  if (cut === "before-" + at_) process.exit(9);
+  const point = request.method === "PUT" ? "upload" : request.method === "DELETE" ? "delete" : "";
+  if (cut === "before-" + point) process.exit(9);
   const response = answer(request.method, path, body, form);
   save();
-  if (cut === "after-" + at_) process.exit(9);
+  if (cut === "after-" + point) process.exit(9);
   return response;
 };
 const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: directory, ALCHEMY_HOME: directory, CI: "true", NO_COLOR: "1", DO_NOT_TRACK: "1",
@@ -107,5 +107,5 @@ if (action === "arm" || action === "disarm") {
   do await changeRegistrar({ directory, pkg, target, access: "fixture-cloudflare-token", clean: { PATH: process.env.PATH!, TMPDIR: process.env.TMPDIR! },
     armed: action === "arm", before: states.at(-1)!, authorize: async () => {}, custody: { state, read: async () => key } });
   while (states.push(await inspect()) < 4 && states.at(-1)!.interrupted);
-  process.stdout.write("RESULT " + JSON.stringify(states) + "\n");
+  writeFileSync(file + ".states", JSON.stringify(states));
 }

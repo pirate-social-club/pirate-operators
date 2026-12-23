@@ -132,10 +132,27 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     } else await remember("registration", { review, ...safe });
     return { ...report(removed ? "closed" : "safe"), pending: state.pending, registration: safe };
   }
+  /** From the start of the change on, the removal may or may not have reached the
+   * service. Only a later look at the service can say that it is closed. */
+  async function remove(serving: WorkerState) {
+    let sent = false;
+    try {
+      await io.change(false, serving, async () => {
+        await check(serving);
+        if (!await read("disarm-intent")) await createJSON(directory, "disarm-intent", { review });
+        sent = true;
+      });
+    } catch (error) {
+      insist(!sent, "disarm_outcome_unknown");
+      throw error;
+    }
+  }
   async function contained(changed: WorkerState): Promise<Report> {
     insist((await read<{ review: string }>("disarm-intent"))?.review === review, "missing_disarm_intent");
     const after = await io.inspect();
-    insist(!after.armed && !after.interrupted && after.versionId !== changed.versionId && after.versionId !== before.versionId,
+    // Unfinished, or the same version with the key. The removal can be repeated.
+    insist(!after.interrupted && canonical(after) !== canonical(changed), "disarm_outcome_unknown");
+    insist(!after.armed && after.versionId !== changed.versionId && after.versionId !== before.versionId,
       "disarm_outcome_unknown_do_not_retry");
     await remember("disarmed", after);
     // Removal succeeded independently of D1/RPC availability. Never reuse
@@ -209,10 +226,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     if (!armed && live.armed) await remember("armed", armed = { versionId: live.versionId, armed: true });
     let state = live;
     for (let n = 0; state.interrupted && n < 2; n++) {
-      await io.change(false, state, async () => {
-        await check(state);
-        if (!await read("disarm-intent")) await createJSON(directory, "disarm-intent", { review });
-      });
+      await remove(state);
       state = await io.inspect();
     }
     return contained(live);
@@ -235,10 +249,7 @@ export async function runOrigin(directory: string, input: unknown, io: OriginPor
     // the service, the same version still serves with the key.
     if (armed && (!closing || canonical(await io.inspect()) === canonical(armed))) {
       await check(armed);
-      await io.change(false, armed, async () => {
-        await check(armed!);
-        if (!closing) await createJSON(directory, "disarm-intent", { review });
-      });
+      await remove(armed);
     }
     return contained(armed ?? before);
   }

@@ -4,7 +4,7 @@ The server release does not contain the commands that run on the operator's mach
 
 ## Use the archive
 
-Get the archive from the release builder with `operator-tools.json`. By another route, get the SHA-256 of the archive. Compare `sourceHead` and `sourceTree` with the same fields in `release-build-manifest.json`. They replace `git rev-parse` and `git status`, because there is no repository to ask.
+Get the archive from the release builder with `operator-tools.json`. By another route, get the SHA-256 of the archive. If the release is public, both files are beside it at `https://github.com/pirate-social-club/pirate-operators/releases/download/release-<commit>/`, and `curl -fLO -C - <address>` downloads one and continues after a broken line. Never take the SHA-256 from that page. Compare `sourceHead` and `sourceTree` with the same fields in `release-build-manifest.json`. They replace `git rev-parse` and `git status`, because there is no repository to ask.
 
 ```sh
 sha256sum operator-tools.tar.gz

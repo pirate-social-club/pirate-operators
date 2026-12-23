@@ -10,7 +10,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { keccak256, type PublicClient } from "viem";
-import { runOrigin, type OriginPorts } from "../harness/enrollment-origin.ts";
+import { runOrigin, type OriginPorts, type WorkerState } from "../harness/enrollment-origin.ts";
 import { canonical, hashJson } from "../packages/community/common.ts";
 import { enrollmentDocument, policyDocument, policyHash } from "../packages/community/hosted-enrollment.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -58,7 +58,9 @@ async function enrollmentService(t: TestContext) {
     offline: false,
     /** A change is sent, has no effect and its reply is lost. */
     lost: false,
-    worker: { versionId: "version-0", armed: false },
+    /** The next change breaks off inside Alchemy, before or after it took effect. */
+    breaks: "" as "" | "before" | "after",
+    worker: { versionId: "version-0", armed: false } as WorkerState,
     changes: [] as boolean[],
   };
   const client = {
@@ -84,6 +86,16 @@ async function enrollmentService(t: TestContext) {
       await authorize();
       world.changes.push(armed);
       if (world.lost) throw Error("reply lost");
+      if (world.breaks) {
+        if (world.breaks === "after") world.worker = { versionId: "version-" + world.changes.length, armed };
+        world.worker = { ...world.worker, interrupted: "broken" };
+        throw Error("broke off");
+      }
+      // The first change after a break puts a worthless value in place of the key.
+      if (_before.interrupted === "broken") {
+        world.worker = { versionId: "version-" + world.changes.length, armed: true, interrupted: "emptied" };
+        return;
+      }
       world.worker = { versionId: "version-" + world.changes.length, armed };
     },
   };
@@ -148,14 +160,24 @@ test("a confirmed registration ends as closed, and contained does not rule one o
   assert.equal((await hidden.run("observe")).phase, "closed", "observe finds the registration afterwards");
 });
 
-test("an unknown outcome never reports disarmed and is never sent twice", async (t) => {
+// A lost opening is never sent twice. A lost removal is: while the same version
+// still serves with the key, repeating it is harmless, and nothing else removes it.
+test("an unknown outcome never reports disarmed, and only a removal is sent again", async (t) => {
   const disarming = await enrollmentService(t);
   await disarming.run("arm-service");
   disarming.world.lost = true;
-  await assert.rejects(disarming.run("disarm"));
-  await assert.rejects(disarming.run("disarm"), { code: "disarm_outcome_unknown_do_not_retry" });
+  for (let n = 0; n < 2; n++) await assert.rejects(disarming.run("disarm"), { code: "disarm_outcome_unknown" });
   assert.equal(disarming.world.worker.armed, true, "the service is still open in this case");
-  assert.deepEqual(disarming.world.changes, [true, false]);
+  assert.deepEqual(disarming.world.changes, [true, false, false]);
+  // Another armed version is not ours to remove.
+  const ours = disarming.world.worker;
+  disarming.world.worker = { versionId: "version-other", armed: true };
+  await assert.rejects(disarming.run("disarm"), { code: "disarm_outcome_unknown_do_not_retry" });
+  assert.equal(disarming.world.changes.length, 3);
+  disarming.world.worker = ours;
+  disarming.world.lost = false;
+  assert.equal((await disarming.run("disarm")).phase, "contained");
+  assert.equal(disarming.world.worker.armed, false);
 
   const arming = await enrollmentService(t);
   arming.world.lost = true;
@@ -163,4 +185,30 @@ test("an unknown outcome never reports disarmed and is never sent twice", async 
   for (const action of ["arm-service", "disarm"])
     await assert.rejects(arming.run(action), { code: "arm_outcome_unknown_do_not_retry" });
   assert.deepEqual(arming.world.changes, [true]);
+});
+
+test("closing goes on after a change that broke off, and opening never does", async (t) => {
+  for (const breaks of ["before", "after"] as const) {
+    const opening = await enrollmentService(t);
+    opening.world.breaks = breaks;
+    await assert.rejects(opening.run("arm-service"));
+    await assert.rejects(opening.run("arm-service"), { code: "arm_outcome_unknown_do_not_retry" });
+    // The first repair breaks off as well.
+    await assert.rejects(opening.run("disarm"), { code: "disarm_outcome_unknown" });
+    opening.world.breaks = "";
+    assert.equal((await opening.run("disarm")).phase, "contained");
+    assert.equal(opening.world.worker.armed, false);
+    assert.equal(opening.world.worker.interrupted, undefined);
+    assert.equal((await opening.run("observe")).phase, "prepared", "the ledger still says what was sent");
+    await assert.rejects(opening.run("arm-service"), { code: "registration_window_closed" });
+
+    const closing = await enrollmentService(t);
+    await closing.run("arm-service");
+    closing.world.breaks = breaks;
+    await assert.rejects(closing.run("disarm"), { code: "disarm_outcome_unknown" });
+    closing.world.breaks = "";
+    closing.world.registered = true;
+    assert.equal((await closing.run("disarm")).phase, "closed");
+    assert.equal(closing.world.worker.armed, false);
+  }
 });

@@ -29,6 +29,7 @@ import {
   canonicalPlaybackAccess,
   canonicalSongHref,
   canonicalSongProofHref,
+  fetchCommunityPicture,
   fetchListenerCommunity,
   parseListenerConfig,
   type ListenerEntranceConfig,
@@ -62,6 +63,8 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     | { readonly kind: "error" }
     | { readonly kind: "ready"; readonly snapshot: ListenerSnapshot }
   >({ kind: "loading" });
+  const [avatarSrc, setAvatarSrc] = createSignal<string>();
+  const [coverFailed, setCoverFailed] = createSignal(false);
 
   let inflight: AbortController | undefined;
   let requestGeneration = 0;
@@ -72,6 +75,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     const controller = new AbortController();
     inflight = controller;
     setState({ kind: "loading" });
+    setCoverFailed(false);
     void fetchListenerCommunity(props.config, undefined, controller.signal)
       .then((snapshot) => {
         if (current !== requestGeneration || controller.signal.aborted) return;
@@ -79,6 +83,15 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
         document.documentElement.lang = snapshot.community.lang;
         document.documentElement.dir = snapshot.community.dir;
         setState({ kind: "ready", snapshot });
+        const { avatarUrl } = snapshot.community;
+        if (avatarUrl)
+          void fetchCommunityPicture(
+            avatarUrl,
+            undefined,
+            controller.signal,
+          ).then((src) => {
+            if (current === requestGeneration) setAvatarSrc(src);
+          });
       })
       .catch(() => {
         if (current !== requestGeneration || controller.signal.aborted) return;
@@ -177,6 +190,8 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
           titleHref={href()}
           nativeNavigation
           detail={props.detail}
+          artworkSrc={props.song.artworkUrl}
+          artworkCrossOrigin="anonymous"
         >
           {/* As high as the player, so nothing jumps and a tap here cannot
               reach the title link that covers the row. */}
@@ -337,11 +352,26 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
               aria-label="Community feed"
             >
               <div
-                class="h-36 bg-linear-120/oklab from-[oklab(27.8%_-0.024_-0.018)] via-[oklab(53.9%_-0.028_0.008)] via-45% to-[oklab(78%_0.0007_0.062)] md:h-56"
+                class="h-36 overflow-hidden bg-linear-120/oklab from-[oklab(27.8%_-0.024_-0.018)] via-[oklab(53.9%_-0.028_0.008)] via-45% to-[oklab(78%_0.0007_0.062)] md:h-56"
                 data-community-banner
-              />
+              >
+                <Show
+                  when={!coverFailed() && snapshot()?.community.coverUrl}
+                >
+                  {(src) => (
+                    <img
+                      alt=""
+                      class="size-full object-cover"
+                      crossorigin="anonymous"
+                      onError={() => setCoverFailed(true)}
+                      src={src()}
+                    />
+                  )}
+                </Show>
+              </div>
               <div class="flex items-center gap-3 border-b border-border-soft p-5 md:gap-4 md:p-8">
                 <CommunityAvatar
+                  avatarSrc={avatarSrc()}
                   class="size-20 shrink-0 text-[calc(24px/0.85)] md:size-24"
                   communityId={communityData().communityId}
                   displayName={communityData().name}
@@ -393,6 +423,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
               title={communityData().name}
               titleActionAriaLabel={`Open ${communityData().name}`}
               titleAvatarFallback={communityData().name}
+              titleAvatarSrc={avatarSrc()}
             />
             <div
               class="hidden h-14 items-center gap-2 md:flex"
@@ -414,6 +445,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                   class="text-xs leading-3"
                   fallback={communityData().name}
                   size="xs"
+                  src={avatarSrc()}
                 />
                 <span class="truncate text-base font-semibold leading-6 text-foreground">
                   {communityData().name}

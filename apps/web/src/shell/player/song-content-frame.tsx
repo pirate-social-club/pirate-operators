@@ -6,6 +6,8 @@ import { IconMusicNote, Type } from "../../design-system.ts";
 export function SongContentFrame(props: {
   title: string;
   artworkSrc?: string;
+  /** For a page on another origin: reads the artwork without cookies. */
+  artworkCrossOrigin?: "anonymous";
   artist?: string;
   titleHref?: string;
   nativeNavigation?: boolean;
@@ -31,6 +33,7 @@ export function SongContentFrame(props: {
                   alt=""
                   aria-hidden="true"
                   class="size-full object-cover"
+                  crossorigin={props.artworkCrossOrigin}
                   loading="lazy"
                   src={source()}
                   onError={() => setFailedArtworkSrc(source())}
