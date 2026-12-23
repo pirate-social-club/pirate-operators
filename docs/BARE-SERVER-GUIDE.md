@@ -165,6 +165,7 @@ Most names in the commands are explained where they first appear. These are not,
 | `SITE`, `SITE_HOSTNAME`, `PUBLISHING_PREFIX`, `SIGNING_ORIGIN` | The values you chose or received, from the tables above |
 | `PUBLISHING_ORIGIN`, `RECOGNITION_ORIGIN` | The two Worker addresses, without a slash at the end |
 | `WORKERS`, `WORKERS_SHA256` | The Worker file and the digest that came by another route |
+| `ACCOUNT_ID` | The 32-character ID of the Cloudflare account |
 | `BOOTSTRAP_TOKEN_ID`, `CLOUD_TOKEN_ID` | The 32-character IDs of the creation token and the automation token |
 | `ADMIN_DESTINATION` | The administrator’s SSH destination, `<user>@<server>` |
 | `COMMITMENT` | The `commitment` that the setup program prints, after the reviewer has approved it |
@@ -331,7 +332,7 @@ Now set `STEP_TERMS` to the Dance terms, `STEP` to `dance`, and run `TERMS_ARGS`
 | `launch_contract_shared_changed`, `launch_contract_fee_oracle_changed` | A shared contract differs from `INPUTS`. Stop and ask the reviewer |
 | Any result of `send` other than `sent` | Final hold. Never send again. Give the output to the reviewer |
 
-Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. It has the Learning address and the whole Dance `source`. A site with Study, Karaoke or Dance needs both contracts, because Study and Karaoke are set up only together with Dance. A site with no activity skips this step.
+Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. It has the Learning address and the whole Dance `source`. A site with Study, Karaoke or Dance needs both contracts, because Study and Karaoke are set up only together with Dance. A site with songs only skips this step, and approval 4 later.
 
 ## Step 3. Prepare the server
 
@@ -1324,10 +1325,10 @@ jq -n --arg directory "$PACKAGE_DIR" --arg prefix "$PUBLISHING_PREFIX" --arg pla
   --slurpfile values "$JOURNAL_VALUES" --slurpfile registration "$SIGNED_REGISTRATION" \
   --slurpfile recognition "$SIGNED_RECOGNITION" --slurpfile trust "$SERVICE_TRUST" \
   '{directory: $directory, inputs: {prefix: $prefix, planId: $plan,
-    publishing: {schema: "pirate.managed-publishing-service/1", origin: $origin,
+    publishing: ({schema: "pirate.managed-publishing-service/1", origin: $origin,
       journal: ($values[0].publishing | {epoch, restoreAnchorSha256}), registrations: [$registration[0]],
-      disabledAdmissionReferences: [],
-      privatePracticeTargets: {($community): $services[0].learning.contract}},
+      disabledAdmissionReferences: []}
+      + (if $services[0] | has("learning") then {privatePracticeTargets: {($community): $services[0].learning.contract}} else {} end)),
     recognition: $recognition[0], trust: $trust[0],
     admissionMigrationName: "0005_managed_publishing_admission.sql",
     admissionWindowRotationMigrationName: "0006_managed_publishing_admission_window_rotation.sql",
@@ -1346,6 +1347,7 @@ Calculate the draft digest, then write `CONFIG`. `STATE_DIR` is a new empty priv
 ```sh
 node harness/launch-digest.ts draft --file "$PLAN_COPY" --sha256 "$PLAN_COPY_SHA256" \
   --plan-id "$(jq -r .planId "$INSTALL_PLAN")" --plan-digest "$(jq -r .planDigest "$INSTALL_PLAN")"
+: "${ACCOUNT_ID:?set it to the Cloudflare account ID}"
 write_config() {
   jq -n --slurpfile report "$PACKAGE_REPORT" --slurpfile service "$SERVICE_TRUST" --slurpfile host "$HOST_TRUST" \
     --slurpfile inputs "$INPUTS_TRUST" --slurpfile policy "$ENROLLMENT_POLICY" --slurpfile plan "$INSTALL_PLAN" \
@@ -1440,6 +1442,8 @@ The recorded deployment took 59 seconds. The command gives up after at most 25 m
 
 ### Initialize and seal
 
+For the [attended handoff](self-hosting/launch-break.md), use its two groups and short lifetimes. Do not mix its commands with the manual path below. Its second health check after approval 4 uses the same health approval. Stop with less than 16 minutes left, including when the owner returns a day later.
+
 These actions go through a launcher that signs in as the machine identity from step 4. Each action needs its own approval, saved in Infisical. The operator and reviewer both print the values. `VALID_HOURS` is 720 here, 30 days, so that one set of approvals serves this step and step 10, also when the owner returns another day. They are deleted at the end of step 10.
 
 ```sh
@@ -1469,7 +1473,7 @@ export INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
 MACHINE_ARGS=(--config "$CONFIG" --commitment "$MANAGED_COMMITMENT" --project "$AUTOMATION_PROJECT")
 ```
 
-Typing the login is the normal way here. `harness/launch-managed-login.ts` can read it from Infisical instead, but only for an installation ID that begins with `pirate-`. [Read the machine login from Infisical](BARE-SERVER-REFERENCE.md#read-the-machine-login-from-infisical) has its rules.
+Typing the login is the normal way here. `harness/launch-managed-login.ts` can read it from Infisical for the installation ID made from the hostname. [Read the machine login from Infisical](BARE-SERVER-REFERENCE.md#read-the-machine-login-from-infisical) has its rules.
 
 Only if the deployment’s reply was lost or unclear, read it back now. This creates nothing.
 
@@ -1538,7 +1542,7 @@ It prints the same seal digest and `"admitted":false`. Allow a few minutes. The 
 
 3. The operator runs `setup`, and confirms that dates, songs, pin additions, bytes, recognition requests and fee equal the accepted terms. The owner chooses Approve.
 
-The page attaches publishing by itself. This took 104 seconds, and the application can restart meanwhile. Then the page shows the fourth approval, and the owner waits again.
+The page attaches publishing by itself. This took 104 seconds, and the application can restart meanwhile. Then the page shows the fourth approval, and the owner waits again. A site with songs only has no fourth approval and goes to its last page.
 
 ### Attach and check health
 
@@ -1561,9 +1565,11 @@ node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT
 )
 ```
 
-Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows the fourth approval, then run `attach` again with a new output name. Both must pass before approval 4. Tell the owner to expect about 10 minutes.
+Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` from `attach` can mean that the page has not finished. Wait until it shows the fourth approval, or on a site with songs only its last page, then run `attach` again with a new output name. Both must pass before approval 4. Tell the owner to expect about 10 minutes.
 
 ### Approval 4, “Turn on Study, Karaoke, and Dance”
+
+A site with songs only skips this section and continues at [Wait for the network to settle](#wait-for-the-network-to-settle).
 
 This approval sends a transaction, so it is more than a signature. It also names the owner’s wallet as the one that decides Dance results, for ten years.
 
@@ -1642,7 +1648,7 @@ node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT
 
 `observe` must report `closed`. The Wizard reads the settlement every 30 seconds, or up to every 10 minutes if the service was unreachable. `health` must pass again, now against a safe block. Use a new output name for each try. Expect 2 to 10 minutes after the activation, and usually less for the registration because it is older. After 20 minutes without `closed`, call the reviewer.
 
-Once both have passed, the machine approvals have done their work. The Infisical administrator deletes these five values from the automation folder, so that they end with setup and not after 30 days: `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
+Once both have passed, the machine approvals have done their work. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
 
 ```sh
 unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
@@ -1655,7 +1661,9 @@ This is the first time the setup service stops. The administrator does this only
 ```sh
 . "$HOME/server.env"
 release_run web2-host-inspect-cli.ts "$INSTALLATION_FILE" > "$OUT/inspect-before-stop.json"
-jq -e '.installation.configurationRevision.activeRevision == 2' "$OUT/inspect-before-stop.json"
+# 2 after approval 4. Set 1 for a site with songs only.
+ACTIVE_REVISION=2
+jq -e --argjson revision "$ACTIVE_REVISION" '.installation.configurationRevision.activeRevision == $revision' "$OUT/inspect-before-stop.json"
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --stop-attended
 ```
 
@@ -1814,7 +1822,7 @@ The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68
 | 9 and 10, later actions | `managed-machine.ts` |  | Yes | `machine_existing_operation_required` |
 | 10, approval 4 | `launch-approval4.ts` |  | Yes | `launch_arguments_invalid` |
 | Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
-| 9 and 10, optional | `launch-managed-login.ts` | Only for an installation ID that begins with `pirate-` | Yes | `managed_login_arguments_refused` |
+| 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | Yes | `managed_login_arguments_refused` |
 
 `operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
 
