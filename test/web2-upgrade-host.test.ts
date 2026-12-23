@@ -9,6 +9,7 @@
 // 7. A repeat takes away the copy of the program that the boot unit needs.
 // 8. A unit differs from the one that the release itself renders.
 // 9. The service account's helper follows a planted link or keeps half a file.
+// 10. The release is built for a folder that the command refuses.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -61,6 +62,29 @@ import units
 a = sys.argv[2:]
 print(json.dumps([units.web_unit(*a), units.web_unit(*a, "991", "site-run"), units.agent_unit(*a)]))`, parts, id, user, root, config]);
   assert.deepEqual(JSON.parse(stdout), expected);
+});
+
+test("the command accepts the folder that the release build chooses", async t => {
+  const base = await folder(t), commit = "0123456789abcdef0123456789abcdef01234567";
+  const chosen = (await run("bash", [join(import.meta.dirname, "../harness/ci/build-release.sh"), "path", commit])).stdout.trim();
+  // The real rule, with its own /srv moved below a temporary folder.
+  const accepts = async (root: string) => JSON.parse((await run(python, ["-I", "-B", "-c", `
+import json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import base, prepare
+moved = lambda path: Path(sys.argv[2]) / Path(path).relative_to("/")
+prepare.SRV, base.UID = moved(base.SRV), os.geteuid()
+copy = prepare.Copy(SimpleNamespace(work=None, done={"verify": {"root": str(moved(sys.argv[3]))}}), None)
+try:
+    copy.parent()
+    print(json.dumps("accepted"))
+except base.Stop as stop:
+    print(json.dumps(str(stop)))`, parts, base, root])).stdout) as string;
+  assert.equal(await accepts(chosen), "accepted");
+  assert.equal((await stat(join(base, dirname(chosen)))).mode & 0o777, 0o700);
+  assert.match(await accepts("/opt/pirate/releases/01234567"), /release_folder_unexpected/);
 });
 
 test("the command takes its program only from the release with this digest", async t => {
