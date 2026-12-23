@@ -49,17 +49,47 @@ export function songOnHold(view: SongSubmissionView): boolean {
 // failed one, so there is nothing to post again.
 export const SONG_SAVED_HEADING = "Your song is saved";
 export const SONG_SAVED_TEXT = "It doesn’t show here yet. You don’t need to post it again.";
+// Where the server says that the publication's receipt is confirmed, the song
+// is posted, whatever its job still has to do. The link is all that is added
+// later, so the heading is the same before and after.
+export const SONG_POSTED_HEADING = "Posted";
+export const SONG_POSTED_TEXT = "It’ll show here soon.";
 const SAVED_CODE = "publication_outdated_posted";
-const ENDED_PHASES = ["published", "held", "failed"];
+const POSTED_CODE = "publication_posted";
+/** The phases this page knows of a job that has not ended. The controller's
+ * list of all phases is built from it, so that a new one is added only here. */
+export const RUNNING_PHASES = [
+  "catalog_reserve", "admission", "pin_audio", "pin_lyrics", "registration",
+  "pin_manifest", "publication", "catalog_confirm", "uncertain",
+];
 
-/** The job's answer that says so. The code comes with whatever phase the job was
- * in, most often catalog_confirm, so only a phase that has ended overrides it. */
-export function songSavedOnServer(job: { readonly phase: string; readonly errorCode: string | null }): boolean {
-  return job.errorCode === SAVED_CODE && !ENDED_PHASES.includes(job.phase);
+/** Why the job's answer says that its song is on the chain and not listed, or
+ * null when it does not. The outdated code is looked at first: it has its own
+ * words, also where the answer says "posted" with it. Without "posted" that code
+ * comes with whatever phase the job was in, most often catalog_confirm, so a
+ * phase that has ended overrides it; a phase this page does not know may be an
+ * end too, so it does not count. */
+export function songSavedReason(job: {
+  readonly phase: string;
+  readonly errorCode: string | null;
+  readonly posted?: true;
+}): typeof SAVED_CODE | typeof POSTED_CODE | null {
+  if (job.errorCode === SAVED_CODE && (job.posted === true || RUNNING_PHASES.includes(job.phase))) return SAVED_CODE;
+  return job.posted === true ? POSTED_CODE : null;
 }
 
+export function songSavedOnServer(job: Parameters<typeof songSavedReason>[0]): boolean {
+  return songSavedReason(job) !== null;
+}
+
+/** On the chain and not listed yet, in either words. */
 export function songSaved(view: SongSubmissionView): boolean {
-  return view.status === "processing" && view.reasonCode === SAVED_CODE;
+  return view.status === "processing" && (view.reasonCode === SAVED_CODE || view.reasonCode === POSTED_CODE);
+}
+
+/** A saved song that the server knows is posted. */
+export function songPosted(view: SongSubmissionView): boolean {
+  return view.status === "processing" && view.reasonCode === POSTED_CODE;
 }
 
 // The community's permission to post ran out while this song was on its way.

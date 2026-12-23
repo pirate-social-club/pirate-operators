@@ -1,0 +1,183 @@
+// What the song page makes of "posted": the publication's receipt is confirmed
+// and the community's list may not carry the song yet. The answers have the
+// server's shape, through the same stand-in service as the composer's tests.
+//
+// Ways this can fail:
+// - a song that is on the chain goes back to a spinner or turns into a failure;
+// - a link is shown before the feed and the proof show the song;
+// - a resume or a second post is offered or sent;
+// - something else than exactly true counts, or an answer without the field
+//   reads differently from before where "posted" was never seen;
+// - a later answer without the field, as from an older server during a
+//   deployment, takes "posted" back: a spinner or a failure returns, its
+//   "resumable" is refused or offered, or the saved record loses the fact;
+// - another job inherits it.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { captureCommunityOwner } from "../src/media/community-contracts.ts";
+import { communityHttp } from "../src/media/community-http.ts";
+import {
+  CommunitySongController,
+  type CommunitySongDraft,
+} from "../src/media/community-song-controller.ts";
+import { hostContext, mp3, service } from "../src/media/community-song.fixtures.ts";
+import { songPosted, songSaved } from "../src/media/reference/src/features/posts/song-submission/song-failure.ts";
+
+const submissionId = "submission-1";
+const posted = { status: "processing", submissionId, phase: "publish", reasonCode: "publication_posted" } as const;
+const saved = { ...posted, reasonCode: "publication_outdated_posted" } as const;
+
+/** Where the job can stand once the receipt is confirmed. */
+const afterReceipt = [
+  { phase: "catalog_confirm", errorCode: "catalog_pending" },
+  { phase: "uncertain", errorCode: null },
+  { phase: "uncertain", errorCode: "a_reason_of_a_later_server" },
+  { phase: "a_phase_of_a_later_server", errorCode: null },
+  { phase: "held", errorCode: null },
+  { phase: "failed", errorCode: "publication_permission_renewed" },
+  { phase: "published", errorCode: "catalog_pending" },
+];
+
+/** The page holding a song that it has just sent. `over` changes the answers
+ * about the job, for what the stand-in does not send by itself. */
+async function sent() {
+  const server = service();
+  const context = hostContext();
+  let over: Record<string, unknown> = {};
+  const transport: typeof fetch = async (url, init) => {
+    const reply = await server.transport(url, init);
+    if (!String(url).startsWith("/api/jobs/") || !reply.ok) return reply;
+    return Response.json({ ...(await reply.json() as object), ...over });
+  };
+  const owner = captureCommunityOwner(() => context);
+  let draft: CommunitySongDraft | null = null;
+  const controller = new CommunitySongController({
+    owner,
+    store: {
+      exclusive: (work) => work(),
+      load: async () => draft,
+      save: async (next) => void (draft = next),
+      remove: async () => void (draft = null),
+    },
+    http: communityHttp(owner, transport),
+  });
+  await controller.post({
+    title: "Posted", lyrics: "Fixture lyrics", language: "en",
+    file: mp3("master"), instrumental: mp3("instrumental"), vocals: mp3("vocals"),
+  });
+  server.state.inFeed = false;
+  return {
+    server, controller, writes: server.writes(), draft: () => draft,
+    answers(next: { phase: string; errorCode: string | null }, more: Record<string, unknown> = {}) {
+      server.state.phase = next.phase;
+      server.state.errorCode = next.errorCode;
+      over = more;
+    },
+  };
+}
+
+test("a posted song that is not listed reads as posted in every phase, with no resume and no second post", async () => {
+  const page = await sent();
+  page.server.state.posted = true;
+  for (const state of afterReceipt) {
+    page.answers(state);
+    const view = await page.controller.observe();
+    // No link: the view carries none before the feed shows the song.
+    assert.deepEqual(view, posted, state.phase);
+    assert.equal(songSaved(view!) && songPosted(view!), true);
+    await assert.rejects(page.controller.resume(), /cannot be resumed/);
+    await assert.rejects(page.controller.discard(), /already sent/);
+    assert.deepEqual(await page.controller.post(), posted, state.phase);
+  }
+  page.answers({ phase: "uncertain", errorCode: null }, { resumable: false });
+  assert.deepEqual(await page.controller.observe(), posted);
+  assert.equal(page.server.writes(), page.writes);
+  assert.equal(page.server.publishes(), 1);
+  assert.ok(page.draft()?.jobId);
+});
+
+test("the link appears once the feed and the proof show the song", async () => {
+  const page = await sent();
+  page.server.state.posted = true;
+  page.answers({ phase: "catalog_confirm", errorCode: "catalog_pending" });
+  assert.deepEqual(await page.controller.observe(), posted);
+  page.answers({ phase: "published", errorCode: null });
+  assert.deepEqual(await page.controller.observe(), posted);
+  page.server.state.inFeed = true;
+  const { postId } = page.server.uploads[0]!;
+  assert.deepEqual(await page.controller.observe(), {
+    status: "published", submissionId, postId, postHref: `/#song-${postId}`,
+  });
+});
+
+test("without the field, or with anything but true in it, every answer reads as before", async () => {
+  for (const state of afterReceipt) {
+    const page = await sent();
+    const read = async (more: Record<string, unknown>) => {
+      page.answers(state, more);
+      return page.controller.observe();
+    };
+    const before = await read({});
+    assert.notDeepEqual(before, posted, state.phase);
+    for (const value of [false, "true", 1, null])
+      assert.deepEqual(await read({ posted: value }), before, `${state.phase} with ${JSON.stringify(value)}`);
+  }
+});
+
+test("once seen, an answer without the field does not take posted back", async () => {
+  const page = await sent();
+  page.server.state.posted = true;
+  page.answers({ phase: "catalog_confirm", errorCode: "catalog_pending" });
+  assert.deepEqual(await page.controller.observe(), posted);
+  // An older server leaves the field out.
+  page.server.state.posted = false;
+  for (const state of [
+    { phase: "catalog_confirm", errorCode: "catalog_pending" },
+    // The stand-in calls this one resumable, as that server would.
+    { phase: "uncertain", errorCode: null },
+    { phase: "failed", errorCode: "publication_permission_renewed" },
+    { phase: "published", errorCode: null },
+  ]) {
+    page.answers(state);
+    assert.deepEqual(await page.controller.observe(), posted, state.phase);
+    assert.equal(page.draft()?.job?.posted, true, state.phase);
+    await assert.rejects(page.controller.resume(), /cannot be resumed/);
+  }
+  assert.equal(page.server.writes(), page.writes);
+  // The link still waits for the feed and the proof.
+  page.server.state.inFeed = true;
+  assert.equal((await page.controller.observe()).status, "published");
+  // Another job starts without it.
+  await page.controller.close();
+  page.answers({ phase: "catalog_confirm", errorCode: "catalog_pending" });
+  const next = await page.controller.post({
+    title: "Next", lyrics: "Fixture lyrics", language: "en",
+    file: mp3("master"), instrumental: mp3("instrumental"), vocals: mp3("vocals"),
+  });
+  assert.deepEqual(next, { status: "processing", submissionId: "submission-2", phase: "publish" });
+  assert.equal(page.draft()?.job?.posted, undefined);
+});
+
+test("a song posted under an earlier setup keeps its own words", async () => {
+  const page = await sent();
+  page.server.state.posted = true;
+  for (const phase of ["catalog_confirm", "published", "failed"]) {
+    page.answers({ phase, errorCode: "publication_outdated_posted" });
+    const view = await page.controller.observe();
+    assert.deepEqual(view, saved, phase);
+    assert.equal(songPosted(view!), false);
+  }
+});
+
+test("a posted song can be left for another: only this browser's copy goes", async () => {
+  for (const state of afterReceipt) {
+    const page = await sent();
+    page.server.state.posted = true;
+    page.answers(state);
+    // The page reads the job before it offers another post.
+    await page.controller.observe();
+    await page.controller.close();
+    assert.equal(page.draft(), null, state.phase);
+    assert.equal(page.server.writes(), page.writes);
+  }
+});

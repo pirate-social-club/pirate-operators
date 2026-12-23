@@ -546,7 +546,7 @@ describe("what the form says and offers", () => {
       server.state.errorCode = null;
       await page.fill("A different song");
       await page.tap("Post");
-      await until(() => page.button("Post another song") && page.text().includes("Published"), "the next song");
+      await until(() => page.button("Post another song") && page.host.querySelector('a[href^="/#song-"]') && page.text().includes("Posted"), "the next song");
       expect(server.publishes()).toBe(2);
       expect(server.jobs()).toBe(2);
     });
@@ -578,7 +578,8 @@ describe("what the form says and offers", () => {
       server.state.phase = "published";
       server.state.errorCode = null;
       window.dispatchEvent(new Event("online"));
-      await until(() => page.text().includes("Published"), "the published song");
+      await until(() => page.host.querySelector('a[href^="/#song-"]'), "the published song");
+      expect(page.text()).toContain("Posted");
       expect(server.publishes()).toBe(1);
     });
 
@@ -601,13 +602,13 @@ describe("what the form says and offers", () => {
       server.state.errorCode = null;
       await page.fill("The next song");
       await page.tap("Post");
-      await until(() => page.button("Post another song") && page.text().includes("Published"), "the next song");
+      await until(() => page.button("Post another song") && page.host.querySelector('a[href^="/#song-"]') && page.text().includes("Posted"), "the next song");
       expect(server.publishes()).toBe(2);
       expect(server.jobs()).toBe(2);
     });
 
   for (const [phase, words] of [
-    ["published", "Published"],
+    ["published", "Posted"],
     ["held", "This song is on hold"],
     ["failed", "Couldn’t publish this song"],
   ] as const)
@@ -621,6 +622,69 @@ describe("what the form says and offers", () => {
       await until(() => page.text().includes(words) && page.button("Post another song"), `the ${phase} song`);
       expect(page.text()).not.toContain("Your song is saved");
     });
+
+  // The receipt is confirmed and the community's list does not carry the song
+  // yet: it reads posted, and only the link is added later.
+  for (const phase of ["catalog_confirm", "uncertain", "published", "failed"] as const)
+    test(`a posted song in the ${phase} phase says Posted, with no link until it is listed`, async () => {
+      const { server, open, shut } = setup();
+      let page = open();
+      await page.fill("Posted early");
+      server.state.phase = phase;
+      server.state.errorCode = phase === "failed" ? "publication_permission_renewed" : null;
+      server.state.posted = true;
+      server.state.inFeed = false;
+      await page.tap("Post");
+      const link = () => page.host.querySelector('a[href^="/#song-"]');
+      const says = async () => {
+        await until(() => page.text().includes("It’ll show here soon.") && page.button("Post another song"), "the posted song");
+        expect(page.text()).toContain("Posted");
+        expect(link()).toBeNull();
+        expect(page.text()).not.toContain("Couldn’t publish");
+        for (const name of ["Start again", "Try again", "Check again", "Post"]) expect(page.button(name)).toBeUndefined();
+        expect(page.host.querySelector('[role="progressbar"]')).toBeNull();
+        expect(page.host.querySelector('[aria-busy="true"]')).toBeNull();
+      };
+      await says();
+      await page.reopen();
+      await says();
+      shut(page);
+      // A new page whose first read is lost says it from the saved copy.
+      server.fail("job", "lose");
+      page = open();
+      await says();
+      server.state.phase = "published";
+      server.state.errorCode = null;
+      server.state.inFeed = true;
+      window.dispatchEvent(new Event("online"));
+      await until(link, "the link");
+      expect(page.text()).toContain("Posted");
+      expect(page.text()).not.toContain("It’ll show here soon.");
+      expect(server.publishes()).toBe(1);
+      expect(server.jobs()).toBe(1);
+    });
+
+  test("Post another song after a posted song starts a new one and leaves the posted one alone", async () => {
+    const { server, store, open } = setup();
+    const page = open();
+    await page.fill("Posted first");
+    server.state.phase = "uncertain";
+    server.state.errorCode = null;
+    server.state.posted = true;
+    await page.tap("Post");
+    await until(() => page.text().includes("It’ll show here soon."), "the posted song");
+    const writes = server.writes();
+    await page.tap("Post another song");
+    await until(() => !store.saved() && page.title() === "", "the empty form");
+    expect(server.writes()).toBe(writes);
+    server.state.posted = false;
+    server.state.phase = "published";
+    await page.fill("The next song");
+    await page.tap("Post");
+    await until(() => page.host.querySelector('a[href^="/#song-"]'), "the next song");
+    expect(server.publishes()).toBe(2);
+    expect(server.jobs()).toBe(2);
+  });
 
   test("a song paused by an ended permission promises nothing and is read until it ends", async () => {
     const { server, store } = setup();

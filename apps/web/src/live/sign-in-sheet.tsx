@@ -64,8 +64,10 @@ export function SignInSheet(props: SignInSheetProps) {
       >
         <Switch>
           <Match when={props.state === "working"}>
+            {/* The same room above the row and down to the links: the window's
+                pt-4 and this pt-4 above, this pb-5 and the links' pt-3 below. */}
             <div
-              class="flex items-center gap-3 py-4"
+              class="flex items-center justify-center gap-3 pb-5 pt-4"
               role="status"
               aria-live="polite"
               aria-busy="true"
