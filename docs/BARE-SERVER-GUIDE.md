@@ -1141,6 +1141,8 @@ Do not reload the tab or send a request twice. From “Connect wallet” the own
 
 ### Prepare registration
 
+[Setup with one start](self-hosting/launch-setup.md) does the operator’s work from here to approval 4 with one command. It has not run on a real server yet. The commands below do the same by hand. Do not mix the two.
+
 The administrator exports two public files before the owner connects, and sends them to the operator.
 
 ```sh

@@ -2,6 +2,8 @@
 
 This is a rehearsal path for the [bare server guide](../BARE-SERVER-GUIDE.md). The guide's restrictions on service keys and recognition signing still apply. The program has no authority to approve for an owner. The operator must already have authority for the existing issuer commands. Never widen a login to get past a refusal.
 
+[Setup with one start](launch-setup.md) runs this handoff and the opening of registration before it. Use this page alone only when registration was opened by hand.
+
 ## Before you start
 
 Use the operator tools of the release you install, unpacked and checked as in step 1 of the guide. The release must contain `harness/launch-break.ts`. An older release has to use the manual commands of step 9.

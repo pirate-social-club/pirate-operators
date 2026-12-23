@@ -9,25 +9,43 @@ import { CommunityError, exact, insist, object, text } from "../packages/communi
 import { runOrigin } from "./enrollment-origin.ts";
 import { withPrivateTemporaryFolder } from "./private-temporary-folder.ts";
 
-async function main(args: string[]) {
-  const [action, request, review] = args;
-  insist(["plan", "arm-service", "observe", "observe-inclusion", "disarm"].includes(action!) && request?.startsWith("/") &&
-    (action === "plan" ? args.length === 2 : args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(review!)),
-    "origin_arguments_invalid");
-  const input = object(await readPrivateJSON(request!));
-  exact(input, ["deployment", "journal", "target", "selection"]);
-  const directory = text(input.deployment), journal = text(input.journal);
+async function locked(directory: string, target: unknown, rebuild: boolean) {
   await privateDirectory(directory);
-  await privateDirectory(journal);
   const handle = await open(directory, constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     try {
       execFileSync("/usr/bin/flock", ["--nonblock", "3"], { stdio: ["ignore", "ignore", "ignore", handle.fd] });
     } catch { throw new CommunityError("enrollment_service_lock_unavailable"); }
     const { originProvider } = await import("./enrollment-origin-provider.ts");
-    const provider = await originProvider(directory, input.target, action === "plan");
-    return await runOrigin(journal, input.selection, provider, action!, review);
-  } finally { await handle.close(); }
+    return { provider: await originProvider(directory, target, rebuild), close: () => handle.close() };
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+async function main(args: string[]) {
+  const [action, request, review] = args;
+  if (action === "ready") {
+    // Before approval 1 there is no registration to follow. Check the package,
+    // the login and the closed service now, so that none of them can fail later.
+    insist(args.length === 2 && request?.startsWith("/"), "origin_arguments_invalid");
+    const input = object(await readPrivateJSON(request!));
+    exact(input, ["deployment", "target"]);
+    const service = await locked(text(input.deployment), input.target, true);
+    try { return { phase: (await service.provider.inspect()).armed ? "armed" : "disarmed" }; }
+    finally { await service.close(); }
+  }
+  insist(["plan", "arm-service", "observe", "observe-inclusion", "disarm"].includes(action!) && request?.startsWith("/") &&
+    (action === "plan" ? args.length === 2 : args.length === 3 && /^0x[a-f0-9]{64}(?![\s\S])/.test(review!)),
+    "origin_arguments_invalid");
+  const input = object(await readPrivateJSON(request!));
+  exact(input, ["deployment", "journal", "target", "selection"]);
+  const directory = text(input.deployment), journal = text(input.journal);
+  await privateDirectory(journal);
+  const service = await locked(directory, input.target, action === "plan");
+  try { return await runOrigin(journal, input.selection, service.provider, action!, review); }
+  finally { await service.close(); }
 }
 
 if (import.meta.main) {

@@ -1,7 +1,7 @@
 // Operator entry point for the attended handoff after arming. No owner actions.
 import { mkdir, rename, lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { bytes32, hashJson, object } from "../packages/community/common.ts";
+import { bytes32, CommunityError, hashJson, object } from "../packages/community/common.ts";
 import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { pinnedJSON } from "./launch-cli.ts";
 import { check, evidence, fresh, parsePlan, read, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
@@ -26,7 +26,8 @@ const sections: Record<string, string> = {
   attach: "Attach and check health", health: "Attach and check health",
 };
 
-export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string, checkOnly = false) {
+export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string,
+  { checkOnly = false, rightsPin = pin, closeAtMs = Infinity }: { checkOnly?: boolean; rightsPin?: string; closeAtMs?: number } = {}) {
   let folder: string | undefined;
   const io: Ports = { ...ports, command(name, args, capture) {
     const run = () => ports.command(name, args, capture);
@@ -52,7 +53,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   const community = bytes32(binding.communityId);
   const dir = join(root, "publishing-break");
   if (checkOnly) {
-    const look = validateLook(await pinnedJSON(lookFile, lookPin), pin, 1, null, 0);
+    const look = validateLook(await pinnedJSON(lookFile, lookPin), rightsPin, 1, null, 0);
     freshLook(look, true);
     for (const key of sources) if (key !== "workers") await source(key);
     await verifySelection({ plan, io, source }, binding, selection, comparisons());
@@ -85,7 +86,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         throw error;
       }
     };
-    const look = await recordLook(dir, pin, lookFile, lookPin);
+    const look = await recordLook(dir, rightsPin, lookFile, lookPin);
     const origin = async (action: string) => {
       await source("request");
       return io.command("enrollment-origin-cli", [action, pins.request.path, review]);
@@ -119,6 +120,17 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           return;
         }
         check(current.state === "waiting");
+        // Once the service has a registration of its own, only its result ends this wait.
+        if (Date.now() >= closeAtMs && current.sent !== true) {
+          await close();
+          const late = await io.host(plan, "registration");
+          if (late.state === "waiting" && late.sent !== true) {
+            const row = await origin("observe");
+            check(row.review === review && (row.phase === "unprepared" || row.phase === "prepared"));
+            throw new CommunityError("setup_window_elapsed", 409);
+          }
+          continue;
+        }
         await io.wait(3000);
       }
     }, evidence(path("transaction")));
@@ -323,7 +335,7 @@ if (import.meta.main) {
     process.stderr.write('{"error":"break_arguments_required"}\n');
     process.exitCode = 1;
   } else try {
-    await runBreak(args[0]!, args[1]!, terminal, args[2]!, args[3]!, checkOnly);
+    await runBreak(args[0]!, args[1]!, terminal, args[2]!, args[3]!, { checkOnly });
   } catch {
     process.stderr.write(checkOnly ? "Check failed. Do not arm. Verify the SSH alias, server.env and saved state.\n" :
       "Stopped. Keep all records. Review the last step. Never repeat a send. " + closeRegistration + "\n");

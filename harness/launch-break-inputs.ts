@@ -22,7 +22,7 @@ export interface BreakPlan {
 }
 export interface Ports {
   command(name: string, args: string[], capture?: BreakPlan): Promise<Row>;
-  host(plan: BreakPlan, action: "registration" | "records" | "stage" | "receipt" | "before-approval" | "activation",
+  host(plan: BreakPlan, action: "approved" | "registration" | "records" | "stage" | "receipt" | "before-approval" | "activation",
     data?: { receiver: Row; packet: Row }): Promise<Row>;
   wait(ms: number): Promise<void>;
   notice(message: string): void;

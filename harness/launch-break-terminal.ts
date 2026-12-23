@@ -69,8 +69,20 @@ const registration = `sudo -n jq -ce '
   elif ($ops | length) != 1 then error("ambiguous")
   elif $ops[0].state == "consumed" then
     {state:"consumed", enrollmentId:$e.enrollmentId, transactionHash:$ops[0].transactionHash}
-  elif (["planned","signed","dispatched"] | index($ops[0].state)) != null then {state:"waiting"}
+  elif (["planned","signed","dispatched"] | index($ops[0].state)) != null then {state:"waiting", sent:true}
   else error("stopped") end' "$STATE/wizard/web2-wizard-original.json"`;
+/** Public values only. The signature is reduced to whether it exists. */
+const approved = `w="$STATE/wizard/web2-wizard-original.json"
+if sudo -n test -f "$w"; then
+  sudo -n jq -cen --slurpfile w "$w" --slurpfile policy "$KEYS/signed/binding-policy.json" --slurpfile steps "$SETUP/steps.json" '
+    if ($w|length)!=1 or ($policy|length)!=1 or ($steps|length)!=1 then error("ambiguous")
+    elif $w[0].controllerSignature == null then {waiting:true}
+    else {name:$w[0].request.name, preparation:($w[0].plan | {profile,config,uri}), hostPolicy:$policy[0],
+      hostTrust:$steps[0].issuer.trust, credential:$steps[0].credential} end'
+else
+  sudo -n test ! -e "$w"
+  printf '%s\\n' '{"waiting":true}'
+fi`;
 const records = `sudo -n jq -cen --slurpfile w "$STATE/wizard/web2-wizard-original.json" \
   --slurpfile original "$STATE/plans/web2-original.json" '
   if ($w|length) == 1 and ($original|length) == 1 then
@@ -180,6 +192,7 @@ export const terminal: Ports = {
     const env = environment();
     let command: string;
     if (action === "registration") command = registration;
+    else if (action === "approved") command = approved;
     else if (action === "records") command = records;
     else if (action === "activation") command = activation;
     else if (action === "before-approval") command = `if sudo -n test -f "$STATE/wizard/web2-signing-accepted.json"; then

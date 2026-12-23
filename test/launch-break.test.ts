@@ -11,20 +11,26 @@ import { SECRET_ROLES } from "../harness/launch-deploy.ts";
 import { resourcesFor, bindings } from "../harness/launch-break-rules.ts";
 import { machinePolicy } from "../harness/launch-break-approvals.ts";
 import { runBreak } from "../harness/launch-break.ts";
+import { runSetup } from "../harness/launch-setup.ts";
 
 // A host may lag the chain, a command may return an ambiguous receipt,
 // or the operator may restart during either review or after dispatch.
 // Use the real file and resume paths.
 // Only the command, provider and terminal boundaries are simulated.
+// The setup scenarios use the single start. There the Wizard may hold another
+// wallet or community than the settings, the settings may change between two
+// starts, the service may already be open, the owner may not come back for
+// approval 2, and the program may stop between any two of its steps.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
   extraBinding: "init", bundle: "init", generation: "stage", credential: "stage", profile: "stage",
   foreign: "attach", signature: "recognition", activation: "attach",
+  "setup-wallet": "plan", "setup-community": "arm-service", "setup-open": "approved",
   "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign",
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
-  "close-slow", "close-lost",
+  "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "lost-registration", "lost-recognition", "lost-seal", "absent-registration", "absent-recognition", "absent-seal",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
@@ -45,8 +51,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const input = { plan: { config, uri: "ipfs://fixture" }, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
   const preview = { binding: { hostInstallationId: site, communityId: id, enrollmentId: id, configUri: input.plan.uri, controller: scenario === "owner" ? "other" : config.controller,
+    communityKey: scenario === "setup-community" ? "other" : "key",
     publisher: scenario === "publisher" ? "other" : config.publisher, origin: scenario === "origin" ? "https://other.example" : config.app.origin } };
-  await save(join(dir, "preview.json"), preview);
+  const setup = scenario.startsWith("setup"), work = join(dir, "work");
+  const attempt = join(work, scenario === "setup-late" ? "attempt-2" : "attempt-1");
+  const origin = setup ? join(attempt, "journal") : dir;
+  if (setup) await mkdir(work, { mode: 0o700 });
+  else await save(join(dir, "preview.json"), preview);
   const review = hashJson(preview);
   const release = { sourceHead: "d".repeat(40), sourceTree: "e".repeat(40),
     artifactDigest: "0x" + "d".repeat(64), sourceDigest: "0x" + "e".repeat(64) };
@@ -78,7 +89,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     publishingOrigin: "https://" + prefix + ".example", rpcOrigin: "https://rpc.example",
     projectId: "11111111-1111-1111-1111-111111111111", automationProject: "22222222-2222-2222-2222-222222222222",
     accountId: "a".repeat(32), cloudTokenId: "b".repeat(32), bootstrapTokenId: "c".repeat(32) };
-  const root = join(dir, "publishing-break");
+  const root = join(origin, "publishing-break");
   const fixed = { packageDir: join(root, "package", "deployment"), stateDir: join(root, "state") };
   const credential = { keyReference: "service-auth", generation: 1, sha256: id };
   const cloud = resourcesFor(prefix), plan = base;
@@ -87,8 +98,16 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   if (scenario === "release") host.releaseSourceDigest = "0x" + "f".repeat(64);
   if (scenario === "configuration") host.draft.configuration = { ...config, policies: { admission: "other" } };
   const path = join(dir, "plan.json"), pin = await save(path, plan);
+  const { request: _request, credential: _credential, ...known } = pins;
+  const { review: _review, name: _name, ...common } = base;
+  const complete = join(dir, "complete.json");
+  const settings = { ...common, schema: "pirate.launch-setup/1", directory: work,
+    approved: { origin: config.app.origin, controller: scenario === "setup-wallet" ? "other" : config.controller,
+      publisher: config.publisher, communityKey: "key" },
+    pins: { ...known, complete: { path: complete, sha256: await save(complete, { deployment: "/service", target: {} }) } } };
+  const settingsFile = join(dir, "settings.json"), settingsPin = await save(settingsFile, settings);
   let look = join(dir, "look.json");
-  const first = { schema: "pirate.launch-rights/1", pin, number: 1,
+  const first = { schema: "pirate.launch-rights/1", pin: setup ? settingsPin : pin, number: 1,
     previous: null, lookedAtMs: scenario === "old-look" ? now - 22 * 3600000 - 60000 : now, machine: { roles: ["read-this-folder"], groupRoles: [], additionalPrivileges: [],
       folderGrants: [], temporary: [] }, canCreate: scenario !== "paste-next-day", role: "administrator" };
   let lookPin = await save(look, first);
@@ -100,6 +119,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let deployed!: () => void;
   const deployment = new Promise<void>(resolve => { deployed = resolve; });
   const notices: string[] = [];
+  let armed = scenario === "setup-open", late = scenario === "setup-late", asked = 0;
   const output = async (operation: string, file: string, data: unknown) => {
     if (scenario === "absent-" + operation) {
       restore = () => save(file, data);
@@ -110,9 +130,16 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   };
   const interruptions = new Set<string>();
   const ports: Ports = {
-    wait: async () => {},
+    wait: async ms => { if (late) t.mock.timers.tick(ms); },
     notice(line) {
       notices.push(line);
+      if (scenario === "setup-interrupted" && /^(Preparing|Prepared|Opening|Registration is open)/.test(line)) {
+        const point = line.split(" ").slice(0, 3).join(" ");
+        if (!interruptions.has(point)) {
+          interruptions.add(point);
+          throw Error("interruption");
+        }
+      }
       if (/registration may be open|containment/i.test(line))
         assert(line.includes('node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"'));
       const match = /^(Starting|Checked) ([a-z-]+)/.exec(line);
@@ -161,6 +188,12 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     }),
     host: async (_, action, data) => {
       if (action === "registration" && losses-- > 0) return { connectionLost: true };
+      if (action === "approved") {
+        if (++asked === 1) return { waiting: true };
+        events.push(action);
+        return { name: site, preparation: input.plan, hostPolicy: {}, hostTrust: trust, credential: files.credential };
+      }
+      if (action === "registration" && late) return { state: "waiting" };
       events.push(action);
       if (action === "registration") return { state: "consumed", enrollmentId: id, transactionHash: id };
       if (action === "records") return { input: { schema: "pirate.public-registration-input/1", ...input },
@@ -183,7 +216,21 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       const action = args.includes("--action") ? get("action") : args[0];
       if (name === "enrollment-origin-cli") {
         events.push(action);
+        if (action === "ready") return { phase: armed ? "armed" : "disarmed" };
+        if (action === "observe") return { phase: "unprepared", review };
+        if (action === "plan") {
+          const request = await read(args[1]!);
+          assert.equal(request.deployment, "/service");
+          if (!await lstat(join(request.journal, "preview.json")).catch(() => null)) await save(join(request.journal, "preview.json"), preview);
+          return { phase: "disarmed", review };
+        }
+        if (action === "arm-service") {
+          assert.equal(args[2], review);
+          armed = true;
+          return { phase: "armed", review };
+        }
         if (action === "disarm") {
+          armed = false;
           // A slow close must not hold up the deployment, only the server.
           if (scenario === "close-slow" || scenario === "close-refused-late") await deployment;
           if (scenario.startsWith("close-refused") || scenario === "close-lost" && events.filter(x => x === "disarm").length === 1)
@@ -193,8 +240,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         }
         if (scenario === "stopped-open") throw Error("unreadable registration");
         const inclusionFile = ++observations === 1 ? "inclusion.json" : "inclusion-2.json";
-        if (!await read(join(dir, inclusionFile)).catch(() => null))
-          await save(join(dir, inclusionFile), { transactionHash: id, communityId: id, review, blockHash: observations === 1 ? id : wrong });
+        if (!await read(join(origin, inclusionFile)).catch(() => null))
+          await save(join(origin, inclusionFile), { transactionHash: id, communityId: id, review, blockHash: observations === 1 ? id : wrong });
         return { phase: "included", review, inclusionFile };
       }
       if (name === "launch-registration-export") {
@@ -268,13 +315,14 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       return { action: "deploy", commitment, approval, planDigest };
     },
   };
-  const run = () => runBreak(path, pin, ports, look, lookPin);
+  const run = () => setup ? runSetup(settingsFile, look, ports) : runBreak(path, pin, ports, look, lookPin);
+  if (late) t.mock.timers.enable({ apis: ["Date"], now });
   if (scenario === "normal") {
     const checks: string[] = [];
     const probe = (state: string) => runBreak(path, pin, { ...ports, host: async (_, action) => {
       checks.push(action);
       return { state };
-    } }, look, lookPin, true);
+    } }, look, lookPin, { checkOnly: true });
     await probe("waiting");
     await assert.rejects(probe("consumed"));
     await assert.rejects(probe("unknown"));
@@ -318,6 +366,30 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     assert.equal(grants.size, delayed ? 2 : 0);
     look = join(dir, "look-2.json");
     lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
+  }
+  if (scenario === "setup-late") {
+    // Nobody gives approval 2. The service closes, and only a new plan opens it again.
+    await assert.rejects(run(), /setup_window_elapsed/);
+    assert.equal(armed, false);
+    assert(Date.now() - now >= 15 * 60_000 && Date.now() - now < 16 * 60_000);
+    assert(!events.includes("sign"));
+    late = false;
+    await run();
+    assert.equal(events.filter(x => x === "arm-service").length, 2);
+    assert.equal(events.filter(x => x === "deploy").length, 1);
+    assert(events.includes("health"));
+    return;
+  }
+  if (scenario === "setup-interrupted") {
+    for (let i = 0; i < 4; i++) await assert.rejects(run(), /interruption/);
+    assert.equal(interruptions.size, 4);
+  }
+  if (scenario === "setup-changed") {
+    await assert.rejects(runSetup(settingsFile, look, { ...ports, notice() { throw Error("stop"); } }), /stop/);
+    const changed = join(dir, "changed.json");
+    await save(changed, { ...settings, period: "second" });
+    await assert.rejects(runSetup(changed, look, ports), /setup_settings_changed/);
+    assert.equal(events.length, 0);
   }
   if (scenario === "close-lost") {
     await assert.rejects(run());
