@@ -7,8 +7,6 @@ import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { StreakCount } from "./streak-count.tsx";
 import {
   Button,
-  Card,
-  CardContent,
   IconCaretRight,
   IconChatCircleDots,
   IconCheck,
@@ -64,7 +62,7 @@ export interface LibrarySong {
 
 export interface YourSongsPageProps {
   songs: readonly LibrarySong[];
-  /** `not-yet-available`: the song-history read has not been released. */
+  /** `not-yet-available`: no song history can be read, so only `trending` shows. */
   state?:
     | "ready"
     | "loading"
@@ -317,21 +315,8 @@ export function YourSongsPage(props: YourSongsPageProps) {
             onSignIn={props.onSignIn ? () => props.onSignIn?.() : undefined}
           />
         </Show>
-        <Show when={props.state === "not-yet-available"}>
-          <Card>
-            <CardContent class="space-y-4 p-6">
-              <Type as="h2" variant="h3">
-                Song history is coming soon
-              </Type>
-              <Type>
-                For now, open a song post and choose Study or Karaoke to
-                practise it.
-              </Type>
-              <Button onClick={() => props.navigate("/")}>
-                Browse For You
-              </Button>
-            </CardContent>
-          </Card>
+        <Show when={props.state === "not-yet-available" && !props.trending?.length}>
+          <ErrorState page tone="calm" title="No songs yet" />
         </Show>
         <Show when={props.state === "unavailable"}>
           <ErrorState

@@ -785,9 +785,8 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await expect(
     page.getByRole("heading", { name: "Your songs", exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("heading", { name: "Song history is coming soon" }),
-  ).toBeVisible();
+  await expect(page.locator('[data-route-path="/songs"]').getByRole("listitem")).toHaveCount(1);
+  await expect(page.getByText(/coming soon/)).toHaveCount(0);
   await page.reload();
   await expect(
     page.getByRole("heading", { name: "Your songs", exact: true }),
