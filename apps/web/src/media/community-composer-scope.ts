@@ -60,16 +60,19 @@ export function createCommunityComposerScope(
         currentRuntime = null;
         setSaved(null);
         if (!disposed && key && key !== blockedAuthority) {
-          // The profile can start reading again in the same flush, which leaves
-          // no account to build from. Throwing here would stop the whole page.
-          // Its new reading brings this effect back.
-          if (communityAuthorityKey(options.current()) !== key) return;
-          blockedAuthority = null;
-          setBlockedKey(null);
           // Solid 2 apply callbacks are not component construction scopes.
-          const next = runWithOwner(applicationOwner, () =>
-            createCommunityComposerRuntime(options),
-          );
+          const next = runWithOwner(applicationOwner, () => {
+            // The profile can start reading again in the flush that offered the
+            // account, which leaves none to build from, and throwing here would
+            // stop the whole page. Look from under the owner, as the build does:
+            // a bare callback still sees the account while that write is on its
+            // way. The write brings this effect back when it lands.
+            if (communityAuthorityKey(options.current()) !== key) return null;
+            blockedAuthority = null;
+            setBlockedKey(null);
+            return createCommunityComposerRuntime(options);
+          });
+          if (!next) return;
           currentRuntime = next;
           setSaved(next);
         }
