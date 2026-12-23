@@ -78,6 +78,7 @@ import {
   type SessionCountdownAnchor,
 } from "./setup/session-status.ts";
 import { PublishingGapPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
+import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { StorageRow } from "./setup/storage-row.tsx";
 import {
@@ -185,6 +186,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [telegramError, setTelegramError] = createSignal<TelegramError | TelegramRefusal>();
   const [telegramDisconnectError, setTelegramDisconnectError] = createSignal<string>();
   const [ensMirrorOpen, setEnsMirrorOpen] = createSignal(false);
+  const [handshakeOpen, setHandshakeOpen] = createSignal(false);
   const [ensPublishError, setEnsPublishError] = createSignal<string>();
   const [telegramCleanupAutoTried, setTelegramCleanupAutoTried] = createSignal(false);
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
@@ -269,6 +271,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   });
   const telegram = () => view()?.telegram ?? null;
   const ensMirror = () => view()?.ensMirror ?? null;
+  const handshake = () => view()?.handshake;
   const supportedNames = () => {
     const v = view();
     const kinds = v?.supportedCommunityAddresses;
@@ -1939,6 +1942,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "addresses"}>
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
+                  handshakeName={handshake() === null ? null : handshake()?.hostname}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go("add-domain")}
                   onContinue={() => void leaveAddresses()}
@@ -2133,6 +2137,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         />
                       )}
                     </Show>
+                    <Show when={handshake()}>
+                      {(name) => (
+                        <HandshakeRow
+                          name={name().hostname}
+                          onOpen={() => setHandshakeOpen(true)}
+                          redirectRunning={name().redirectRunning}
+                        />
+                      )}
+                    </Show>
                     <Show when={ensMirror()}>
                       {(mirror) => (
                         <EnsMirrorRow
@@ -2147,6 +2160,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   </StatusPage>
                 }
               >
+                <Match when={handshakeOpen() && handshake()}>
+                  {(name) => (
+                    <HandshakePage
+                      name={name().hostname}
+                      onBack={() => setHandshakeOpen(false)}
+                      records={name().records}
+                      redirectRunning={name().redirectRunning}
+                    />
+                  )}
+                </Match>
                 <Match when={ensMirrorOpen() && ensMirror()}>
                   {(mirror) => (
                     <EnsMirrorPage

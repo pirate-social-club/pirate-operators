@@ -548,6 +548,8 @@ async function launchPublicIngress(
   return {
     identity,
     terminal,
+    /** The start read the redirect back. Without it, Web2 alone was started. */
+    servesRedirect: () => Boolean(p.hnsRedirect) && child.exitCode === null && child.signalCode === null,
     async stop() {
       // Cleanup reduces our own child's authority even if the operation lease
       // was lost. Captured process identity remains mandatory; no lease release.

@@ -67,6 +67,7 @@ function mountSection(options: {
   const state = {
     items: [...(options.items ?? [video1, video2])],
     feedReads: 0,
+    feedSignals: [] as (AbortSignal | null | undefined)[],
     revokes: [] as { url: string; init?: RequestInit }[],
   };
   const onRevoked = vi.fn();
@@ -77,6 +78,7 @@ function mountSection(options: {
     }
     if (url === "/api/media/feed") {
       state.feedReads++;
+      state.feedSignals.push(init?.signal);
       return Response.json({
         version: MEDIA_VERSION,
         items: state.items,
@@ -324,4 +326,28 @@ test("sign-out discards pending confirmation and aborts an in-flight revoke", as
   ack.resolve(new Response(null, { status: 204 }));
   await new Promise((r) => setTimeout(r, 20));
   expect(onRevoked).not.toHaveBeenCalled();
+});
+
+test("leaving the page ends its list request and what its videos were loading", async () => {
+  const load = vi
+    .spyOn(HTMLMediaElement.prototype, "load")
+    .mockImplementation(() => {});
+  try {
+    const { host, state } = mountSection({ session: null });
+    await vi.waitFor(() => expect(host.querySelectorAll("video")).toHaveLength(2));
+    const videos = [...host.querySelectorAll("video")];
+    expect(videos.map((video) => video.getAttribute("src"))).toEqual([
+      video1.playbackUrl,
+      video2.playbackUrl,
+    ]);
+    expect(state.feedSignals.at(-1)?.aborted).toBe(false);
+    load.mockClear();
+    dispose();
+    // Without its address and a new load, a video goes on downloading.
+    expect(videos.some((video) => video.hasAttribute("src"))).toBe(false);
+    expect(new Set(load.mock.contexts)).toEqual(new Set(videos));
+    expect(state.feedSignals.at(-1)?.aborted).toBe(true);
+  } finally {
+    load.mockRestore();
+  }
 });

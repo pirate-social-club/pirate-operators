@@ -66,6 +66,8 @@ interface Home {
 async function home(options: Home = {}) {
   const clip = await readFile(CLIP);
   const requests: string[] = [];
+  /** Asked for and neither answered nor given up. */
+  const open: string[] = [];
   const revokes: {
     id: string;
     csrf: string | undefined;
@@ -86,6 +88,8 @@ async function home(options: Home = {}) {
     const url = new URL(req.url!, origin);
     const path = url.pathname;
     requests.push(path + url.search);
+    open.push(path);
+    res.on("close", () => open.splice(open.indexOf(path), 1));
     if (options.silent?.has(path)) return;
     if (options.hold?.path === path + url.search) await options.hold.until;
     if (options.down?.has(path) || options.down?.has(path + url.search))
@@ -143,6 +147,7 @@ async function home(options: Home = {}) {
       });
     if (path === "/api/logout") {
       options.signedIn = false;
+      // The real answer: POST /api/logout in services/community-application.ts.
       return json(res, { signedOut: true });
     }
     if (path === "/api/session")
@@ -217,6 +222,7 @@ async function home(options: Home = {}) {
   return {
     origin,
     requests,
+    open,
     revokes,
     /** What the feed answers from now on. */
     pages,
@@ -1004,6 +1010,55 @@ for (const [screen, viewport] of Object.entries(screens)) {
         expect(asked()).toBe(before);
       });
     }
+
+    test("a video that failed is loaded again when the list is renewed", async ({
+      page,
+    }) => {
+      const path = `/api/media/${VIDEOS[0]!.id}/playback`;
+      const options: Home = { down: new Set() };
+      await using site = await home(options);
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await go(page, "#/settings");
+      await expect(videos(page)).toHaveCount(0);
+      let answer!: () => void;
+      options.hold = {
+        path: "/api/media/feed",
+        until: new Promise((done) => (answer = done)),
+      };
+      options.down!.add(path);
+      await go(page, "#/");
+      await expect(post(page, 1).getByText("Playback error")).toBeVisible();
+      options.down!.clear();
+      answer();
+      await plays(page, 1).toBe(true);
+      await expect(post(page, 1).getByText("Playback error")).toHaveCount(0);
+    });
+
+    test("leaving the community's own page ends what its videos were asking for", async ({
+      page,
+    }) => {
+      const paths = VIDEOS.slice(0, 3).map(({ id }) => `/api/media/${id}/playback`);
+      const silent = new Set(paths);
+      await using site = await home({
+        capabilities: { publicVideo: true },
+        silent,
+      });
+      const waiting = (wanted: string[]) =>
+        site.open.filter((path) => wanted.includes(path)).length;
+      await page.goto(`${site.origin}/#/community`);
+      await expect.poll(() => waiting(paths)).toBe(3);
+      await go(page, "#/settings");
+      // Soon: left alone, a browser may drop them by itself much later.
+      await expect.poll(() => waiting(paths), { timeout: 1_500 }).toBe(0);
+
+      // Nor does its list go on.
+      silent.add("/api/media/feed");
+      await go(page, "#/community");
+      await expect.poll(() => waiting(["/api/media/feed"])).toBe(1);
+      await go(page, "#/settings");
+      await expect.poll(() => waiting(["/api/media/feed"])).toBe(0);
+    });
 
     test("a video gone since is taken away as soon as the feed says so", async ({
       page,
