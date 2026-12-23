@@ -1,10 +1,10 @@
+import type { JSX } from "@solidjs/web";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
   Button,
   FormNote,
   IconArrowsClockwise,
   IconMicrophone,
-  IconPlus,
   IconX,
   Input,
   Modal,
@@ -23,6 +23,20 @@ import type {
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 import { LiveUploadRejected } from "./live-client.ts";
+import { acquireScreenWakeLock } from "../wake-lock.ts";
+
+export class LiveStorageCheckFailed extends Error {}
+
+type HostPhase =
+  | { phase: "preview" | "starting" }
+  | { phase: "broadcasting" | "interrupted" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
+  | { phase: "ended"; broadcast: LiveBroadcastView }
+  | { phase: "blocked"; message: string };
+
+function lossOfControl(failure: unknown) {
+  return failure instanceof Error &&
+    ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(failure.message);
+}
 
 export interface LivePreviewOptions {
   readonly facingMode?: "user" | "environment";
@@ -38,6 +52,8 @@ export interface LiveBroadcastPorts {
   readonly heartbeat?: (id: string, failed: boolean) => Promise<void>;
   readonly endBroadcast: (id: string) => Promise<LiveBroadcastView>;
   readonly uploadFile: (id: string, path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
+  /** No camera access for an invitation check. Use the actual tracks at start. */
+  readonly checkCapture?: (stream?: MediaStream) => Promise<void>;
   readonly startCapture: (input: {
     stream: MediaStream;
     singleRendition?: boolean;
@@ -52,8 +68,11 @@ export interface LiveBroadcastFlowProps {
   readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
+  readonly purchaseLink?: () => JSX.Element;
   /** An interrupted paid host can only resume the original post. */
   readonly resumeHost?: ActiveLiveHost;
+  /** Setup-time advisory shown before Go live, such as browser streaming support. */
+  readonly setupNotice?: string;
 }
 
 function requestId() {
@@ -77,9 +96,9 @@ function combineStream(videoTrack: MediaStreamTrack, audioTracks: readonly Media
 }
 
 /** Production host live surface: camera preview with a title, then Go live,
- * live, and ended. Pirate pays for storage, so there is no payment step. A
- * phone uses the composer convention: the camera is the flat full-screen
- * surface and the controls float over it. Desktop uses the centered dialog. */
+ * live, and ended. LiveBroadcastMount handles any required storage checkout
+ * before opening the camera. Controls float over the full-screen camera on
+ * phones. Desktop uses the centered dialog. */
 export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   // Both host mounts can supply a getter. One flow must keep one capture identity.
   const ports = props.ports;
@@ -88,13 +107,34 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
   const [title, setTitle] = createSignal(props.initialSetup?.title ?? "");
   const [setup, setSetup] = createSignal<LiveSetupView | null>(props.initialSetup ?? null);
-  const [broadcast, setBroadcast] = createSignal<LiveBroadcastView | null>(null);
-  const [capture, setCapture] = createSignal<LiveCaptureSession | null>(null);
+  const [host, setHost] = createSignal<HostPhase>({ phase: "preview" });
+  const phase = () => host().phase;
+  const busy = () => phase() === "starting" || phase() === "ending";
+  const broadcast = () => {
+    const state = host();
+    return "broadcast" in state ? state.broadcast : null;
+  };
+  const capture = () => {
+    const state = host();
+    return "session" in state ? state.session : null;
+  };
   const [encoderStoppedAtMs, setEncoderStoppedAtMs] = createSignal<number>();
   const [error, setError] = createSignal("");
   const [confirmEnd, setConfirmEnd] = createSignal(false);
   let closeTrigger: HTMLButtonElement | undefined;
-  const [busy, setBusy] = createSignal(false);
+  function leaveCamera(message: string) {
+    if (disposed || phase() === "blocked") return;
+    stopRefreshing();
+    stopPulses?.();
+    setConfirmEnd(false);
+    stopTracks(stream()?.getTracks() ?? []);
+    setStream(null);
+    void capture()?.cancel().catch(() => undefined);
+    setHost({ phase: "blocked", message });
+  }
+  function lostCamera() {
+    leaveCamera("This camera stopped broadcasting. Close Live to check the stream.");
+  }
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
@@ -120,7 +160,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     if (version !== refreshVersion) return;
     if (props.resumeHost && current !== undefined && current?.id !== props.resumeHost.id) {
       setPrevious({ ...props.resumeHost, interrupted: false });
-      setError("This stream can no longer be resumed. Close the camera and check again.");
+      setError("This live can’t be resumed. Close the camera.");
       return;
     }
     if (current !== undefined) setPrevious(current);
@@ -130,20 +170,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   let stopPulses: (() => void) | undefined;
   let endRequest: Promise<LiveBroadcastView> | undefined;
   let updateMonitoredTracks: ((media: MediaStream) => void) | undefined;
-  const [authorityLost, setAuthorityLost] = createSignal(false);
-  const lostAuthority = (reason: unknown) => reason instanceof Error &&
-    ["live_capture_changed", "live_broadcast_ended", "live_capture_expired"].includes(reason.message);
-  const loseAuthority = () => {
-    if (disposed || authorityLost()) return;
-    setAuthorityLost(true);
-    stopPulses?.();
-    stopTracks(stream()?.getTracks() ?? []);
-    setStream(null);
-    void capture()?.cancel().catch(() => undefined);
-    setConfirmEnd(false);
-    setBusy(false);
-    setError("This camera is no longer broadcasting.");
-  };
+  let reportCameraLoss: (() => void) | undefined;
+  const switchingVideoTracks = new Set<MediaStreamTrack>();
   const monitor = (id: string, session: LiveCaptureSession, initialMedia: MediaStream) => {
     let stopped = false, pending = false;
     const heartbeat = ports.heartbeat;
@@ -160,30 +188,37 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (endRequest && error instanceof Error && error.message === "live_broadcast_ended")
           await endRequest.catch(() => undefined);
         // A transient connection failure gets another tick inside the resume window.
-        if (!stopped && lostAuthority(error)) loseAuthority();
+        if (!stopped && lossOfControl(error)) lostCamera();
       } finally {
         pending = false;
       }
     };
     const timer = heartbeat ? setInterval(() => void pulse(), 3_000) : undefined;
     const reportFailure = () => {
-      if (stopped || disposed) return;
+      if (stopped || disposed || phase() === "ending") return;
       stop();
-      setError("The live upload stopped. End the live and try again.");
-      void heartbeat?.(id, true).catch(() => undefined);
+      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true } : state);
+      setError("The live upload stopped. End the live.");
+      void heartbeat?.(id, true).catch(failure => {
+        if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera();
+      });
+    };
+    const onTrackEnded = (event: Event) => {
+      if (switchingVideoTracks.has(event.currentTarget as MediaStreamTrack)) return;
+      reportFailure();
     };
     const syncTracks = (media: MediaStream) => {
       if (stopped) return;
       const nextTracks = new Set(media.getTracks());
       for (const track of watchedTracks) {
         if (!nextTracks.has(track)) {
-          track.removeEventListener("ended", reportFailure);
+          track.removeEventListener("ended", onTrackEnded);
           watchedTracks.delete(track);
         }
       }
       for (const track of nextTracks) {
         if (!watchedTracks.has(track)) {
-          track.addEventListener("ended", reportFailure);
+          track.addEventListener("ended", onTrackEnded);
           watchedTracks.add(track);
         }
       }
@@ -191,14 +226,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const stop = () => {
       stopped = true;
       clearInterval(timer);
-      for (const track of watchedTracks) track.removeEventListener("ended", reportFailure);
+      for (const track of watchedTracks) track.removeEventListener("ended", onTrackEnded);
       watchedTracks.clear();
       updateMonitoredTracks = undefined;
+      reportCameraLoss = undefined;
     };
     stopPulses = stop;
     updateMonitoredTracks = syncTracks;
+    reportCameraLoss = reportFailure;
     syncTracks(initialMedia);
-    session.error.catch(reportFailure);
+    session.error.catch(failure => {
+      if (disposed || phase() === "ending" || capture() !== session) return;
+      if (lossOfControl(failure)) lostCamera();
+      else reportFailure();
+    });
     if ([...watchedTracks].some(track => track.readyState === "ended")) reportFailure();
     else void pulse();
   };
@@ -206,6 +247,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const setupRequestId = requestId();
 
   void (async () => {
+    // With no camera access the port throws at once, while setup is still being
+    // drawn and state may not be written. Ask a moment later.
+    await Promise.resolve();
+    if (disposed) return;
     try {
       const opened = await ports.openPreview({ facingMode: "user" });
       if (disposed) {
@@ -214,7 +259,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       setStream(opened);
     } catch {
-      if (!disposed) setError("Camera or microphone access is off.");
+      if (!disposed) setError("Camera or microphone is off. Allow it, then try again.");
     }
   })();
   createEffect(stream, (current) => {
@@ -226,6 +271,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       for (const track of current?.getAudioTracks() ?? []) track.enabled = microphone;
     },
   );
+  createEffect(
+    () => phase() === "broadcasting",
+    (broadcasting) => {
+      if (!broadcasting) return;
+      const lock = acquireScreenWakeLock();
+      return () => lock.release();
+    },
+  );
   onCleanup(() => {
     disposed = true;
     stopRefreshing();
@@ -234,16 +287,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     stream()?.getTracks().forEach((track) => track.stop());
   });
 
-  const phase = () => {
-    const current = broadcast();
-    if (current?.state === "live") return "broadcasting" as const;
-    if (current?.state === "ended") return "ended" as const;
-    return "preview" as const;
-  };
   const postHref = (current: LiveBroadcastView) => current.postPath;
   const close = (trigger: HTMLButtonElement) => {
     if (busy()) return;
-    if (broadcast()?.state === "live" && !authorityLost()) {
+    if (broadcast()?.state === "live" && phase() !== "blocked") {
       closeTrigger = trigger;
       setConfirmEnd(true);
       return;
@@ -253,14 +300,16 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const flipCamera = async () => {
     if (flipping() || busy() || !stream() || encoderStoppedAtMs() !== undefined) return;
     const startedPhase = phase();
-    if (startedPhase === "ended") return;
+    if (startedPhase === "ended" || startedPhase === "interrupted") return;
     const startedCapture = capture();
     if (startedCapture && !updateMonitoredTracks) return;
     const previousStream = stream();
+    const previousFacing = facingMode();
+    const previousVideoTracks = previousStream?.getVideoTracks() ?? [];
     const existingAudioTracks = (previousStream?.getAudioTracks() ?? [])
       .filter((track) => track.readyState !== "ended");
     const keepAudio = existingAudioTracks.length > 0;
-    const next = facingMode() === "user" ? "environment" : "user";
+    const next = previousFacing === "user" ? "environment" : "user";
     const flipStillValid = () =>
       !disposed &&
       !busy() &&
@@ -269,67 +318,113 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       capture() === startedCapture &&
       (!startedCapture || Boolean(updateMonitoredTracks));
 
-    setFlipping(true);
-    setError("");
-    try {
-      const opened = await ports.openPreview({ facingMode: next, audio: !keepAudio });
-      if (!opened) throw new Error("No camera stream");
+    type OpenedCamera = {
+      readonly stream: MediaStream;
+      readonly videoTrack: MediaStreamTrack;
+      readonly usedTracks: Set<MediaStreamTrack>;
+    };
+    const openCamera = async (
+      targetFacing: "user" | "environment",
+    ): Promise<OpenedCamera | "aborted" | null> => {
+      let opened: MediaStream | null;
+      try {
+        opened = await ports.openPreview({ facingMode: targetFacing, audio: !keepAudio });
+      } catch {
+        return flipStillValid() ? null : "aborted";
+      }
+      if (!opened) return flipStillValid() ? null : "aborted";
 
       const openedTracks = opened.getTracks();
       const nextVideoTrack = opened.getVideoTracks().find((track) => track.readyState !== "ended");
       if (!nextVideoTrack) {
         stopTracks(openedTracks);
-        throw new Error("No camera video track");
+        return flipStillValid() ? null : "aborted";
       }
-
       if (!flipStillValid()) {
         stopTracks(openedTracks);
-        return;
+        return "aborted";
       }
-
-      const usedNewTracks = new Set<MediaStreamTrack>([nextVideoTrack]);
+      const usedTracks = new Set<MediaStreamTrack>([nextVideoTrack]);
       if (!keepAudio) {
         for (const track of opened.getAudioTracks()) {
-          if (track.readyState !== "ended") usedNewTracks.add(track);
+          if (track.readyState !== "ended") usedTracks.add(track);
         }
       }
       for (const track of openedTracks) {
-        if (!usedNewTracks.has(track)) track.stop();
+        if (!usedTracks.has(track)) track.stop();
       }
+      return { stream: opened, videoTrack: nextVideoTrack, usedTracks };
+    };
 
+    const installCamera = async (
+      candidate: OpenedCamera,
+      nextFacing: "user" | "environment",
+    ): Promise<"installed" | "aborted" | "failed"> => {
       if (startedCapture) {
         try {
-          await startedCapture.replaceVideoTrack(nextVideoTrack);
-        } catch (replaceError) {
-          stopTracks(usedNewTracks);
-          throw replaceError;
+          await startedCapture.replaceVideoTrack(candidate.videoTrack);
+        } catch {
+          stopTracks(candidate.usedTracks);
+          return flipStillValid() ? "failed" : "aborted";
         }
         if (!flipStillValid()) {
-          stopTracks(usedNewTracks);
+          stopTracks(candidate.usedTracks);
+          return "aborted";
+        }
+      }
+      const nextStream = keepAudio
+        ? combineStream(candidate.videoTrack, existingAudioTracks)
+        : candidate.stream;
+      if (startedCapture) updateMonitoredTracks?.(nextStream);
+      setStream(nextStream);
+      setFacingMode(nextFacing);
+      for (const track of previousVideoTracks) {
+        if (track !== candidate.videoTrack) track.stop();
+      }
+      return "installed";
+    };
+
+    for (const track of previousVideoTracks) switchingVideoTracks.add(track);
+    setFlipping(true);
+    setError("");
+    try {
+      let candidate = await openCamera(next);
+      if (candidate === "aborted") return;
+      if (!candidate) {
+        stopTracks(previousVideoTracks);
+        candidate = await openCamera(next);
+        if (candidate === "aborted") return;
+      }
+      if (candidate) {
+        const result = await installCamera(candidate, next);
+        if (result === "installed" || result === "aborted") return;
+      }
+      if (!flipStillValid()) return;
+      if (previousVideoTracks.some((track) => track.readyState !== "ended")) {
+        setError("Couldn’t switch cameras.");
+        return;
+      }
+      const restored = await openCamera(previousFacing);
+      if (restored === "aborted") return;
+      if (restored) {
+        const result = await installCamera(restored, previousFacing);
+        if (result === "aborted") return;
+        if (result === "installed") {
+          setError("Couldn’t switch cameras.");
           return;
         }
       }
-
-      const nextStream = keepAudio
-        ? combineStream(nextVideoTrack, existingAudioTracks)
-        : opened;
-
+      if (!flipStillValid()) return;
       if (startedCapture) {
-        updateMonitoredTracks?.(nextStream);
-      }
-
-      const previousVideoTracks = previousStream?.getVideoTracks() ?? [];
-      setStream(nextStream);
-      setFacingMode(next);
-
-      for (const track of previousVideoTracks) {
-        if (track !== nextVideoTrack) track.stop();
-      }
-    } catch {
-      if (flipStillValid()) {
-        setError("The other camera could not be opened.");
+        reportCameraLoss?.();
+      } else {
+        // Nothing holds the kept microphone once the stream is cleared.
+        stopTracks(existingAudioTracks);
+        setStream(null);
+        setError("Camera or microphone is off. Allow it, then try again.");
       }
     } finally {
+      for (const track of previousVideoTracks) switchingVideoTracks.delete(track);
       setFlipping(false);
     }
   };
@@ -339,103 +434,165 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const goLive = async () => {
     const currentStream = stream();
     const prior = previous();
-    if (busy() || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
+    if (phase() !== "preview" || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
-      setError("Camera or microphone access is off.");
+      setError("Camera or microphone is off. Allow it, then try again.");
       return;
     }
     stopRefreshing();
-    setBusy(true);
+    setHost({ phase: "starting" });
     setError("");
     try {
+      try {
+        if (ports.checkCapture) await ports.checkCapture(currentStream);
+      } catch (failure) {
+        if (disposed) return;
+        const reason = failure instanceof Error ? failure.message : "";
+        if (reason === "live_recorder_load_failed") {
+          leaveCamera("Couldn’t load the recorder. Check your connection, reload this page and reopen Live."
+            + (props.initialSetup ? " Don’t pay again." : ""));
+          return;
+        }
+        if (reason === "live_capture_capability_unavailable") {
+          leaveCamera(props.initialSetup
+            ? "This browser can’t stream video. Open Live on another device with the same account. Don’t pay again."
+            : "This browser can’t stream video. Try another browser.");
+          return;
+        }
+        setHost({ phase: "preview" });
+        setError(reason === "live_capture_requires_camera_and_microphone"
+          ? "The camera or microphone stopped. Close Live and open it again."
+          : "Couldn’t load the recorder. Check your connection and try again.");
+        void refreshActive();
+        return;
+      }
+      if (disposed) return;
       let started: LiveBroadcastView;
       if (prior && ports.resume) {
         started = await ports.resume(prior);
       } else {
         const current = setup() ?? await ports.createSetup({ requestId: setupRequestId, title: title().trim() });
+        if (disposed) return;
         setSetup(current);
         const response = await ports.goLive(current.id);
         setSetup(response.setup);
         started = response.broadcast;
       }
+      // A duplicate start can return the original broadcast even after End.
+      if (started.state !== "live") {
+        leaveCamera(props.initialSetup
+          ? "This stream has ended. Don’t pay again."
+          : "This stream has ended. Close Live to start a new stream.");
+        return;
+      }
       let session: LiveCaptureSession;
+      unacknowledged.clear();
       try {
         session = await ports.startCapture({
           stream: currentStream,
           singleRendition: started.mediaTransport === "swarm",
           upload: async (path, body, metadata) => {
-            if (authorityLost()) throw new Error("live_capture_changed");
+            if (phase() === "blocked") throw new Error("live_capture_changed");
             unacknowledged.add(path);
             await ports.uploadFile(started.id, path, body, metadata);
             unacknowledged.delete(path);
           },
         });
       } catch (captureError) {
-        if (prior) await ports.heartbeat?.(started.id, true).catch(() => undefined);
-        else await ports.endBroadcast(started.id).catch(() => undefined);
-        throw captureError;
+        if (prior) {
+          await ports.heartbeat?.(started.id, true).catch(() => undefined);
+          throw captureError;
+        }
+        const ended = await ports.endBroadcast(started.id).catch(() => undefined);
+        if (disposed) return;
+        // If End was not confirmed, keep this page’s capture ID for retry.
+        if (ended?.state !== "ended") {
+          setHost({ phase: "preview" });
+          setError("Recording couldn’t start. Try again here.");
+          return;
+        }
+        leaveCamera(props.initialSetup
+          ? "Recording couldn’t start. Don’t pay again."
+          : "Recording couldn’t start. Close Live and try again.");
+        return;
       }
       if (disposed) {
         session.error.catch(() => undefined);
         await session.cancel();
         return;
       }
+      setHost({ phase: "broadcasting", broadcast: started, session, incomplete: false });
       monitor(started.id, session, currentStream);
-      setCapture(session);
-      setBroadcast(started);
       props.onGoLive?.(started);
-    } catch {
-      setError(prior ? "Couldn’t resume. Check the other page and try again." : "The live could not be started safely.");
+    } catch (failure) {
+      if (disposed) return;
+      if (!prior && lossOfControl(failure)) {
+        leaveCamera(props.initialSetup
+          ? "This camera can no longer start the stream. Don’t pay again."
+          : "This camera can no longer start the stream. Close Live and try again.");
+        return;
+      }
+      setHost({ phase: "preview" });
+      setError(failure instanceof LiveStorageCheckFailed
+        ? "Couldn’t check the purchase. Nothing started. Try again."
+        : prior ? "Couldn’t resume. Check your other page." : "Couldn’t start the stream. Try again.");
       if (!broadcast()) void refreshActive();
-    } finally {
-      setBusy(false);
     }
   };
   const endLive = async () => {
-    const current = broadcast();
-    if (!current || current.state !== "live" || busy() || authorityLost()) return;
-    setBusy(true);
+    const state = host();
+    if (state.phase !== "broadcasting" && state.phase !== "interrupted") return;
+    const { session, broadcast: current } = state;
+    setHost({ ...state, phase: "ending" });
     setError("");
-    let incomplete = false;
+    let incomplete = state.incomplete;
+    let drainFailed = false;
     try {
-      const activeCapture = capture();
       try {
-        await activeCapture?.stop();
+        await session.stop();
       } catch (reason) {
         // Preserve deliberate End for an ordinary host with an acknowledged
         // prefix and only the closing playlist outstanding. A reserved setup
         // or resume must retain the same post even after a playlist PUT.
         const deliberate = !props.initialSetup && !props.resumeHost &&
           unacknowledged.size === 1 && unacknowledged.has("live.m3u8") &&
-          activeCapture?.uploadedPaths().includes("live.m3u8");
+          session.uploadedPaths().includes("live.m3u8");
         const interrupted = unacknowledged.size > 0 ||
           (reason instanceof Error && reason.message === "live_upload_timeout");
-        if (lostAuthority(reason) ||
-            (interrupted && !deliberate && !(reason instanceof LiveUploadRejected))) throw reason;
+        if (lossOfControl(reason) ||
+            (interrupted && !deliberate && !(reason instanceof LiveUploadRejected))) {
+          drainFailed = true;
+          throw reason;
+        }
         incomplete = true;
       } finally {
-        if (!disposed) setEncoderStoppedAtMs(activeCapture?.encoderStoppedAtMs());
+        if (!disposed) setEncoderStoppedAtMs(session.encoderStoppedAtMs());
       }
-      if (disposed || authorityLost()) return;
+      if (disposed || phase() !== "ending") return;
       // Keep this capture's heartbeat through a retryable End rejection.
       // The monitor still handles source loss and server expiry.
       endRequest = ports.endBroadcast(current.id);
       const ended = await endRequest;
-      if (disposed || authorityLost()) return;
-      if (ended.endReason === "grace_expired") return loseAuthority();
+      if (disposed || phase() !== "ending") return;
+      if (ended.endReason === "grace_expired") return lostCamera();
+      if (ended.state !== "ended") throw new Error("live_end_unconfirmed");
       stopPulses?.();
-      stream()?.getTracks().forEach(track => track.stop());
+      stopTracks(stream()?.getTracks() ?? []);
       setStream(null);
-      setBroadcast(ended);
-      setCapture(null);
+      setHost({ phase: "ended", broadcast: ended });
       if (incomplete) setError("The end of the recording may be incomplete.");
-    } catch (reason) {
-      if (disposed || authorityLost()) return;
-      if (lostAuthority(reason)) return loseAuthority();
-      setError("The live could not be ended safely.");
+    } catch (failure) {
+      if (disposed || phase() !== "ending") return;
+      if (lossOfControl(failure)) return lostCamera();
+      // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
+      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete });
+      setError(
+        drainFailed
+          ? "That didn’t work. Try End live again."
+          : "Couldn’t confirm that the stream ended. Try End live again.",
+      );
     } finally {
       endRequest = undefined;
-      setBusy(false);
     }
   };
 
@@ -443,6 +600,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     video = element;
     element.srcObject = stream();
   };
+  const warning = (message: string) => (
+    <div role="alert" class="grid gap-2">
+      <FormNote tone="warning">{message}</FormNote>
+    </div>
+  );
+  const setupAdvisory = () =>
+    phase() === "preview" && props.setupNotice ? props.setupNotice : "";
   const closeButton = (light = false) => (
     <Button
       aria-label="Close live setup"
@@ -470,7 +634,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     <Button
       aria-label="Flip camera"
       class="size-10 rounded-full p-0 text-white hover:bg-white/10"
-      disabled={flipping() || busy() || !stream() || encoderStoppedAtMs() !== undefined || phase() === "ended"}
+      disabled={flipping() || busy() || !stream() || encoderStoppedAtMs() !== undefined || phase() === "ended" || phase() === "interrupted"}
       onClick={() => void flipCamera()}
       type="button"
       variant="ghost"
@@ -493,24 +657,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       />
     </label>
   );
-  const addCause = () => (
-    <Button
-      aria-label="Add a cause"
-      class="h-12 w-full rounded-xl border-border-soft disabled:opacity-100"
-      disabled
-      leadingIcon={<IconPlus class="size-4" />}
-      title="Cause support is not available in this local slice"
-      type="button"
-      variant="outline"
-    >
-      Add a cause
-    </Button>
-  );
   const goLiveAction = (mobile: boolean) => (
     <Button
       class={mobile ? "h-12 w-full rounded-xl" : "min-w-28"}
-      // Waits for the camera preview: with no payment step, a host can type a
-      // title before the camera has opened.
+      // A host can enter the title while the camera preview is still opening.
       disabled={busy() || flipping() || !stream() || (previous() ? !previous()?.interrupted : !title().trim())}
       loading={busy()}
       onClick={() => void goLive()}
@@ -520,11 +670,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </Button>
   );
   const setupFields = (mobile: boolean) => (
-    <Show when={previous()} fallback={<>{titleField(mobile)}{addCause()}</>}>
+    <Show when={previous()} fallback={titleField(mobile)}>
       {(live) => (
         <div class="grid gap-2" role="status">
           <span class="break-words font-medium">{live().title}</span>
-          <span>{live().interrupted ? "Live interrupted. Resume with this camera." : "Broadcasting on another page."}</span>
+          <span>{live().interrupted ? "Live stopped. Resume with this camera." : "Broadcasting on another page."}</span>
         </div>
       )}
     </Show>
@@ -539,22 +689,24 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   const broadcastingControls = (current: LiveBroadcastView, mobile: boolean) => (
     <section aria-label="Broadcasting" class="grid gap-3" data-live-broadcasting>
-      <div class="flex items-center gap-2">
-        <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
-        <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">You are live</Type>
-      </div>
-      <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
-        Signed-out viewers can watch at this post link while you are live.
-      </Type>
-      <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground">
-        {postHref(current)}
-      </code>
-      <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
-        {copied() ? "Copied" : "Copy post link"}
-      </Button>
+      <Show when={phase() === "broadcasting"}>
+        <div class="flex items-center gap-2">
+          <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
+          <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">You are live</Type>
+        </div>
+        <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
+          Signed-out viewers can watch at this post link while you are live.
+        </Type>
+        <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground">
+          {postHref(current)}
+        </code>
+        <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
+          {copied() ? "Copied" : "Copy post link"}
+        </Button>
+      </Show>
       <Button
         class="h-12 w-full rounded-xl"
-        disabled={busy() || authorityLost()}
+        disabled={busy() || phase() === "blocked"}
         loading={busy()}
         onClick={() => void endLive()}
         type="button"
@@ -603,12 +755,17 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           {micButton(true)}
         </div>
       </header>
-      <Show when={error()}>
-        {(message) => (
-          <div class="absolute inset-x-4 top-20 z-20">
-            <FormNote tone="warning">{message()}</FormNote>
-          </div>
-        )}
+      <Show when={error() || setupAdvisory()}>
+        <div class="absolute inset-x-4 top-32 z-20 grid gap-2 rounded-xl bg-background px-4 py-3">
+          <Show when={setupAdvisory()}>
+            {(message) => (
+              <div role="status" class="grid gap-2">
+                <FormNote tone="warning">{message()}</FormNote>
+              </div>
+            )}
+          </Show>
+          <Show when={error()}>{(message) => warning(message())}</Show>
+        </div>
       </Show>
       <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
         <Show when={!broadcast()} fallback={broadcastControls(true)}>
@@ -636,7 +793,14 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         {closeButton()}
         <Type as="h2" variant="h2">Live</Type>
       </header>
-      <Show when={error()}>{(message) => <FormNote tone="warning">{message()}</FormNote>}</Show>
+      <Show when={setupAdvisory()}>
+        {(message) => (
+          <div role="status" class="grid gap-2">
+            <FormNote tone="warning">{message()}</FormNote>
+          </div>
+        )}
+      </Show>
+      <Show when={error()}>{(message) => warning(message())}</Show>
       <Show
         when={!broadcast()}
         fallback={
@@ -655,10 +819,25 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     </section>
   );
 
+  const blocked = () => {
+    const state = host();
+    return state.phase === "blocked" && state.message;
+  };
   return (
     <>
-      <Show when={phone()} fallback={desktopSurface()}>
-        {mobileSurface()}
+      <Show when={blocked()} fallback={
+        <Show when={phone()} fallback={desktopSurface()}>{mobileSurface()}</Show>
+      }>
+        {message => (
+          <section aria-label="Live" class="mx-auto grid w-full max-w-lg gap-4 rounded-2xl bg-card p-5 text-foreground">
+            <Type as="h2" variant="h2">Live</Type>
+            {warning(message())}
+            {props.purchaseLink?.()}
+            <Button ref={(button: HTMLElement) => queueMicrotask(() => {
+              if (button.isConnected) button.focus();
+            })} onClick={props.onClose} type="button">Close</Button>
+          </section>
+        )}
       </Show>
       <Modal open={confirmEnd()} onOpenChange={setConfirmEnd}>
         <ModalContent

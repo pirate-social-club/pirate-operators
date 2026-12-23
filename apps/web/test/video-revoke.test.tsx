@@ -244,15 +244,15 @@ test("403 csrf_required and non-review 403 while still controller avoid ownershi
   (await findButton("Confirm removal")).click();
   await vi.waitFor(() => {
     const alert = document.querySelector('[role="alert"]');
-    expect(alert?.textContent).toMatch(/session changed/i);
+    expect(alert?.textContent).toMatch(/this changed/i);
     expect(alert?.textContent).not.toMatch(/another member/i);
     expect(alert?.textContent).not.toContain("csrf_required");
   });
   (await findButton("Confirm removal")).click();
   await vi.waitFor(() => {
     const alert = document.querySelector('[role="alert"]');
-    expect(alert?.textContent).toMatch(/couldn.?t remove this video/i);
-    expect(alert?.textContent).not.toMatch(/session changed/i);
+    expect(alert?.textContent).toMatch(/that didn.?t work/i);
+    expect(alert?.textContent).not.toMatch(/this changed/i);
     expect(alert?.textContent).not.toMatch(/another member/i);
     expect(alert?.textContent).not.toContain("media_origin_forbidden");
   });

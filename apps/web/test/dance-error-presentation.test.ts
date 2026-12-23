@@ -6,7 +6,7 @@ import test from "node:test";
 import { danceError } from "../src/dance/presentation.ts";
 
 const waiting =
-  "Waiting for chain confirmation. Retry the same decision in a moment.";
+  "Still working. Try again in a moment.";
 
 for (const code of [
   "dance_chain_time_pending",
@@ -20,6 +20,6 @@ for (const code of [
 test("an unrelated refusal is not presented as a pending confirmation", () => {
   assert.equal(
     danceError(new Error("dance_review_target_mismatch")),
-    "Couldn’t check your recording",
+    "Couldn’t check your recording.",
   );
 });

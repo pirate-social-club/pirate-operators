@@ -134,7 +134,7 @@ export const SayItBackWrongRetryable: Story = {
     docs: {
       description: {
         story:
-          "A retryable miss reports Incorrect and keeps the learner on the same card.",
+          "A retryable miss shows what was heard and keeps the learner on the same card.",
       },
     },
   },
@@ -155,7 +155,7 @@ export const SayItBackWrongSpentWillReturn: Story = {
     docs: {
       description: {
         story:
-          "Paper: a spent miss shows one Incorrect box with what was heard, and waits for Continue. No word diff and no 'comes back later' line.",
+          "Paper: a spent miss shows one box with only what was heard, and waits for Continue. No word diff and no 'comes back later' line.",
       },
     },
   },
@@ -165,10 +165,10 @@ export const SayItBackWrongSpentWillReturn: Story = {
       "[data-study-result='incorrect']",
     );
     if (box === null) throw new Error("Expected the Incorrect box");
-    await expect(within(box).getByText("Incorrect")).toBeVisible();
     await expect(
-      within(box).getByText("You said: “yo no se por que”"),
+      within(box).getByText("Heard: “yo no se por que”"),
     ).toBeVisible();
+    await expect(within(box).queryByText("Incorrect")).toBeNull();
     await expect(
       canvasElement.querySelector("[data-transcript-diff]"),
     ).toBeNull();
@@ -308,7 +308,7 @@ export const MultipleChoiceSubmitError: Story = {
     kind: "multiple_choice",
     attemptNumber: 1,
     exercise: storyMultipleChoiceExercise,
-    submitError: "Couldn't save your answer",
+    submitError: "Couldn’t save. Try again.",
   }),
 };
 

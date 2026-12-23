@@ -11,6 +11,7 @@ import type {
   CommunityUploadView,
   CommunityJobView,
 } from "../api-contract.ts";
+import { ShownError } from "../ui/readable-error.ts";
 import {
   OLD_PAYMENT_MESSAGE,
   PAY_ONCE_MISSING_MESSAGE,
@@ -25,7 +26,7 @@ export type {
 };
 
 /** Status is available at headers; callers must not wait for an auth error body. */
-export class CommunityRequestError extends Error {
+export class CommunityRequestError extends ShownError {
   readonly status: number;
   readonly code: string | undefined;
   constructor(message: string, status: number, code?: string) {
@@ -39,7 +40,7 @@ function rejectAuthentication(response: Response) {
     throw new CommunityRequestError(
       response.status === 401
         ? "Sign in to continue."
-        : "The community is temporarily unavailable. Please try again.",
+        : "Couldn’t load the community.",
       response.status,
     );
 }
@@ -74,12 +75,15 @@ export async function get<T>(
     const error = (await response.json().catch(() => ({}))) as {
       error?: string;
     };
-    throw new Error(
+    // The server's code and status reach the page, which decides what to show.
+    throw new CommunityRequestError(
       error.error === "community_registration_confirming"
-        ? "The network is confirming this community’s registration. Try again shortly."
+        ? "Almost ready. Try again shortly."
         : error.error === "study_account_changed"
           ? messages.study_account_changed
-          : "The community is temporarily unavailable. Please try again.",
+          : "Couldn’t load the community.",
+      response.status,
+      error.error,
     );
   }
   return response.json() as Promise<T>;
@@ -111,7 +115,7 @@ export async function post<T>(
     // The server's code stays available to callers that retry on it.
     throw new CommunityRequestError(
       messages[value.error ?? ""] ??
-        "This step could not complete. Retry the same step.",
+        "That didn’t work. Try again.",
       response.status,
       value.error,
     );
@@ -126,27 +130,27 @@ export async function putAudio(path: string, file: File, csrf: string) {
   });
   const value = (await response.json()) as { error?: string };
   if (!response.ok)
-    throw new Error(
+    throw new ShownError(
       messages[value.error ?? ""] ??
-        "The upload could not complete. Continue with your saved recording.",
+        "The upload didn’t finish. Continue with your saved recording.",
     );
 }
 const WAITING_NETWORK_CONFIRMATION =
-  "Waiting for network confirmation. Your release is saved.";
+  "Still working. Your song is saved.";
 
 const messages: Record<string, string> = {
   web2_safe_block_stale: WAITING_NETWORK_CONFIRMATION,
   web2_waiting_network_confirmation: WAITING_NETWORK_CONFIRMATION,
   study_account_changed:
-    "You are signed in with a different account. Reload to continue.",
+    "You’re signed in to another account. Reload to continue.",
   karaoke_authorization_pending:
-    "Your sign-in is still being confirmed. Try again in a moment.",
+    "Still working. Try again in a moment.",
   karaoke_authorization_required: "Sign out, then sign in again to continue.",
-  public_results_unavailable: "Public results settings are unavailable here.",
+  public_results_unavailable: "Not available here.",
   reward_unmatched_outgoing:
-    "Review the unmatched outgoing transfer before preparing another payment.",
+    "Check the unmatched payment first.",
   reward_audit_catching_up:
-    "Wallet history is still being checked. Refresh the audit, then continue.",
+    "Still checking payments. Refresh, then continue.",
   reward_payout_account_busy:
     "The payout account has an unresolved payment. Check that payment first.",
   reward_payment_old_wallet_check: OLD_PAYMENT_MESSAGE,
@@ -155,70 +159,70 @@ const messages: Record<string, string> = {
     "The verified payout reserve does not cover this payment yet.",
   reward_cost_matches_payment:
     "This transfer belongs to a payment. Reconcile the payment instead of recording a cost.",
-  megapot_drawing_pending: "The drawing has not settled. Keep it pending.",
+  megapot_drawing_pending: "The drawing isn’t finished.",
   megapot_collection_receipt_required:
     "Record the actual winnings collection transaction before crediting this win.",
   reward_sources_not_qualified:
     "The reward source configuration has not been qualified.",
-  study_history_expired: "This private history has expired.",
+  study_history_expired: "This history has expired.",
   sponsor_exhausted:
-    "Sponsored practice is paused because the community allowance is exhausted.",
+    "Sponsored practice is paused.",
   gas_price_above_limit:
-    "Sponsored publication is waiting for the network fee to fall within the community limit.",
+    "Fees are high. Your song is saved.",
   speech_budget_exhausted:
-    "Speech practice has reached today's community limit.",
+    "Practice is used up today. Try again tomorrow.",
   public_result_manifest_unavailable:
-    "This song's public learning material is still being prepared.",
+    "Still working. Try again in a moment.",
   account_activation_not_approved:
-    "This testnet wallet needs operator activation approval before enrollment.",
+    "This wallet needs approval before you can join.",
   enrollment_not_active_yet:
-    "Your enrollment is confirming. Try again in a moment.",
+    "Still working. Try again in a moment.",
   creator_service_unavailable:
-    "The creator wallet service is unavailable. Your progress is saved.",
+    "Posting is unavailable right now. Your song is saved. Try again.",
   release_processing_unavailable:
-    "Release processing is temporarily unavailable. Your saved release stays saved.",
+    "Posting is unavailable right now. Your song is saved. Try again.",
   owner_publication_only: "Only the community owner can release songs here.",
   owner_authorization_outside_window:
-    "Releasing is paused until the operator renews publishing. Your saved release stays saved.",
+    "Posting is paused. Your song is saved.",
   owner_authorization_unavailable:
-    "Release processing is temporarily unavailable. Your saved release stays saved.",
+    "Posting is unavailable right now. Your song is saved. Try again.",
   invalid_login_signature:
-    "Could not verify your sign-in. Please try again.",
+    "Couldn’t sign in. Try again.",
   expired_or_replayed_challenge:
-    "The sign-in request expired. Please sign in again.",
-  csrf_required: "Please reload this page, then try again.",
+    "Couldn’t sign in. Try again.",
+  csrf_required: "This changed. Reload to continue.",
   creator_connection_expired: "Reopen your creator wallet to continue.",
   creator_activation_verification_required:
     "Reopen your saved creator wallet for a fresh check, then continue this release.",
   release_service_unavailable:
-    "Release processing is unavailable. Your recording is saved in this browser.",
+    "Posting is unavailable right now. Your song is saved. Try again.",
   upload_in_progress:
-    "Your earlier upload is still being checked. Wait a few minutes, then continue the saved release.",
+    "Still finishing the last upload. Try again in a few minutes.",
   publication_execution_profile_changed:
-    "The operator configuration changed. Your saved release needs operator review.",
+    "Posting is paused. Your song is saved.",
   submission_profile_changed:
-    "The operator configuration changed. Your saved release needs operator review.",
+    "Posting is paused. Your song is saved.",
 };
 
 const danceSwitchMessages: Record<string, string> = {
   dance_song_selection_forbidden:
     "Only the community controller can change Dance for this song.",
   dance_selection_binding_changed:
-    "Dance selection changed for this song. Reload and try again.",
+    "This changed. Reload to continue.",
   dance_private_session_changed:
-    "Your sign-in changed. Reload and try again.",
+    "This changed. Reload to continue.",
   dance_private_configuration_changed:
-    "The community configuration changed. Reload and try again.",
+    "This changed. Reload to continue.",
   dance_song_not_found:
     "This published song could not be found.",
   dance_song_audio_changed:
-    "This song's audio changed. Reload and try again.",
+    "This changed. Reload to continue.",
   dance_song_audio_unsupported:
-    "This song's audio format is not supported for Dance.",
+    "Dance can’t use this song’s audio.",
   dance_private_v2_runtime_required:
-    "Dance is unavailable in this community right now.",
+    "Not available here.",
   feature_unavailable: "Dance is disabled in this community.",
-  csrf_required: "Please reload this page, then try again.",
+  csrf_required: "This changed. Reload to continue.",
   session_required: "Sign in to continue.",
 };
 
@@ -236,7 +240,7 @@ export async function switchDanceForSong(
 ): Promise<DanceSongSwitchView> {
   if (!/^0x[0-9a-f]{64}$/.test(postId))
     throw new CommunityRequestError(
-      "Invalid song identifier.",
+      "Something went wrong.",
       400,
       "invalid_post_id",
     );

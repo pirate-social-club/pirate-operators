@@ -29,6 +29,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     originalPreview,
     stream,
     viewfinderStalled,
+    fileRefusal,
     bindViewfinder,
     playLive,
     record,
@@ -155,6 +156,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
             <OriginalVideoCaptureSurface
               channel={mobile ? "camera" : "upload"}
               status={captureStatus()}
+              unavailableReason={fileRefusal()}
               songLabel={songLabel()}
               onSongTap={openSongSheet}
               onClose={props.onExit}
@@ -372,7 +374,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           header={
             <MobilePageHeader
               class="relative z-10"
-              title="Upload video"
+              title="Video"
               onBackClick={props.onExit}
             />
           }

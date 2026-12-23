@@ -56,18 +56,18 @@ export function danceStatus(r: AnyDanceReview): { title: string; detail: string 
 export function danceError(e: unknown) {
   const code = e instanceof Error ? e.message : "";
   if (/unknown|journal/.test(code))
-    return "The response couldn’t be confirmed. Resume the original submission or decision before taking another action.";
+    return "Couldn’t confirm it. Check before you try again.";
   if (code === "dance_original_command_recovered")
     return "The original command was recovered. Check its current result before continuing.";
   if (/account_changed|forbidden|unavailable|revoked/.test(code))
-    return "This recording is unavailable with your current access.";
+    return "This recording isn’t available to you.";
   if (
     code === "dance_chain_time_pending" ||
     code === "dance_canonical_tx_pending" ||
     code === "dance_verdict_finality_pending"
   )
-    return "Waiting for chain confirmation. Retry the same decision in a moment.";
+    return "Still working. Try again in a moment.";
   if (/admission_held/.test(code))
-    return "Community Dance admission is still pending.";
-  return "Couldn’t check your recording";
+    return "Still working. Try again in a moment.";
+  return "Couldn’t check your recording.";
 }

@@ -6,6 +6,8 @@
 
 export const rtlLanguages = ["ar", "fa", "he", "ur"] as const;
 export const LANGUAGE_STORAGE_KEY = "pirate.ui-language";
+export type LocaleCode = "en" | "ar";
+export type MessageCatalog<K extends string> = Readonly<Record<K, string>>;
 
 export function directionOf(language: string): "ltr" | "rtl" {
   return (rtlLanguages as readonly string[]).includes(language) ? "rtl" : "ltr";
@@ -23,21 +25,21 @@ const en = {
   signInOn: "Sign in on {host}",
   signInPending: "Sign-in arrives with the community service.",
   signedOut: "Signed out",
-  sessionUnavailable: "Account status unavailable",
+  sessionUnavailable: "Couldn’t load your account",
   reply: "Reply",
   replyOn: "Reply on {host}",
   mirrorNotice: "Read-only copy. Actions open {host}.",
   fixture: "Fixture data",
   updated: "This post changed after this page was published.",
   removed: "This post was removed.",
-  notFound: "Page not found.",
-  unavailable: "This content is unavailable right now.",
+  notFound: "This isn’t here.",
+  unavailable: "Couldn’t load this page.",
   backHome: "Back to the community",
   noscript: "This page needs JavaScript. Published posts work without it.",
 } as const;
 
 export type MessageKey = keyof typeof en;
-type Catalog = Record<MessageKey, string>;
+type Catalog = MessageCatalog<MessageKey>;
 
 const ar: Catalog = {
   home: "الرئيسية",
@@ -51,15 +53,15 @@ const ar: Catalog = {
   signInOn: "تسجيل الدخول على {host}",
   signInPending: "سيتوفر تسجيل الدخول مع خدمة المجتمع.",
   signedOut: "لم يتم تسجيل الدخول",
-  sessionUnavailable: "حالة الحساب غير متاحة",
+  sessionUnavailable: "تعذّر تحميل حسابك",
   reply: "رد",
   replyOn: "الرد على {host}",
   mirrorNotice: "نسخة للقراءة فقط. تفتح الإجراءات {host}.",
   fixture: "بيانات تجريبية",
   updated: "تغيّر هذا المنشور بعد نشر هذه الصفحة.",
   removed: "أُزيل هذا المنشور.",
-  notFound: "الصفحة غير موجودة.",
-  unavailable: "هذا المحتوى غير متاح حاليًا.",
+  notFound: "هذا غير موجود.",
+  unavailable: "تعذّر تحميل هذه الصفحة.",
   backHome: "العودة إلى المجتمع",
   noscript: "تحتاج هذه الصفحة إلى JavaScript. تعمل المنشورات المنشورة بدونه.",
 };
@@ -70,7 +72,7 @@ export function catalogFor(language: string): Catalog {
   return catalogs[language] ?? en;
 }
 
-export function message(catalog: Catalog, key: MessageKey, values: Record<string, string> = {}): string {
+export function message<K extends string>(catalog: MessageCatalog<K>, key: K, values: Record<string, string> = {}): string {
   return catalog[key].replace(/\{(\w+)\}/g, (_, name: string) => values[name] ?? `{${name}}`);
 }
 

@@ -87,13 +87,13 @@ async function expectRecordingOutcomeUnknownWarning(
   canvasElement: HTMLElement,
 ) {
   await expect(
-    await canvas.findByRole("heading", { name: "Couldn't get your result" }),
+    await canvas.findByRole("heading", { name: "Couldn’t load your result" }),
   ).toBeInTheDocument();
   await expect(
-    canvas.getByText("This lesson can't continue. Start a new one."),
+    canvas.getByText("This lesson ended. Start a new one."),
   ).toBeInTheDocument();
   await expect(canvas.getByRole("alert")).toHaveTextContent(
-    "Couldn't get your result",
+    "Couldn’t load your result",
   );
   await expectLearningActivityFrameGeometry(canvasElement);
 }
@@ -134,13 +134,13 @@ async function expectLoadFailureWarning(
   canvasElement: HTMLElement,
 ) {
   await expect(
-    await canvas.findByRole("heading", { name: "Study unavailable" }),
+    await canvas.findByRole("heading", { name: "Couldn’t load this lesson" }),
   ).toBeInTheDocument();
   await expect(
     canvas.getByText("Connection lost while loading the lesson."),
   ).toBeInTheDocument();
   await expect(
-    canvas.getByRole("button", { name: "Try Again" }),
+    canvas.getByRole("button", { name: "Try again" }),
   ).toBeEnabled();
   await expect(
     canvas.getByRole("button", { name: "Go Home" }),
@@ -223,7 +223,7 @@ export const RecordingOutcomeUnknown: Story = {
       await canvas.findByRole("button", { name: "Record" }),
     ).toBeEnabled();
     await expect(
-      canvas.queryByRole("heading", { name: "Couldn't get your result" }),
+      canvas.queryByRole("heading", { name: "Couldn’t load your result" }),
     ).toBeNull();
     await canvas.findByText("Yo no sé por qué te fuiste tan temprano");
   },
@@ -374,12 +374,12 @@ export const LoadFailure: Story = {
     const canvas = within(canvasElement);
     await expectLoadFailureWarning(canvas, canvasElement);
     await userEvent.click(
-      canvas.getByRole("button", { name: "Try Again" }),
+      canvas.getByRole("button", { name: "Try again" }),
     );
     await expect(
       await canvas.findByRole("button", { name: "Record" }),
     ).toBeEnabled();
-    await expect(canvas.queryByText("Study unavailable")).toBeNull();
+    await expect(canvas.queryByText("Couldn’t load this lesson")).toBeNull();
     await canvas.findByText("Yo no sé por qué te fuiste tan temprano");
   },
 };

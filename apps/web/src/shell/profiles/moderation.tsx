@@ -85,7 +85,7 @@ export function ProfileModeration(props: {
 
   function changed() {
     toast.info(
-      "This profile changed. Review the latest images before removing one.",
+      "This changed. Review the latest images before removing one.",
     );
     props.refresh();
   }
@@ -142,7 +142,7 @@ export function ProfileModeration(props: {
       if (signal.aborted) return;
       if (response.status === 401 || response.status === 403) {
         setAllowed(false);
-        toast.error("You no longer have access to remove profile images.");
+        toast.error("You can’t do this.");
         return;
       }
       if (response.status === 409) return changed();
@@ -155,7 +155,7 @@ export function ProfileModeration(props: {
       toast.success(slot === "avatar" ? "Avatar removed." : "Cover removed.");
     } catch {
       if (signal.aborted) return;
-      toast.error("Couldn’t confirm removal. Check the refreshed profile.");
+      toast.error("Couldn’t confirm it. Check the refreshed profile.");
     }
     props.refresh();
   }

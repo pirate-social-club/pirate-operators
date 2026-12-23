@@ -1,18 +1,24 @@
 // Adopted from pirate-web-solid c7cb87835a1858a1955c820b03d566365e6d42db src/features/studying/studying-route-states.tsx; imports and Learning frame ownership changed.
-import { Spinner, Type } from "../../design-system.ts";
+import { Show } from "solid-js";
+import { IconMusicNote, Spinner, Type } from "../../design-system.ts";
 import { ActivityProgressHeader } from "../../ui/activity-progress-header.tsx";
 import { ActivityFooter } from "../../ui/activity-footer.tsx";
 import { LearningActivityFrame } from "../../ui/learning-activity-frame.tsx";
 
-function StudyFrameHeader(props: { onExit?: () => void }) {
+function StudyFrameHeader(props: { onExit?: () => void; exitLabel?: string; heading?: string }) {
   return (
-    <div data-study-header>
+    <div data-study-header class="relative">
       <ActivityProgressHeader
         exitIcon="close"
-        exitLabel="Exit study"
+        exitLabel={props.exitLabel ?? "Exit study"}
         onExit={props.onExit}
         progressTone="success"
       />
+      <Show when={props.heading}>
+        <p class="pointer-events-none absolute inset-x-16 top-1/2 -translate-y-1/2 truncate text-center text-base font-semibold md:hidden">
+          {props.heading}
+        </p>
+      </Show>
     </div>
   );
 }
@@ -58,7 +64,7 @@ export function StudyRouteLoadFailureState(props: StudyRouteLoadFailureStateProp
         <ActivityFooter
           onPrimaryAction={() => props.onRetry?.()}
           onSecondaryAction={() => props.onGoHome?.()}
-          primaryLabel="Try Again"
+          primaryLabel="Try again"
           secondaryLabel="Go Home"
         />
       )}
@@ -68,9 +74,11 @@ export function StudyRouteLoadFailureState(props: StudyRouteLoadFailureStateProp
           <Type as="h1" class="text-xl" variant="h4">
             {props.title}
           </Type>
-          <Type as="p" class="mt-3 text-muted-foreground" variant="body">
-            {props.description}
-          </Type>
+          <Show when={props.description}>
+            <Type as="p" class="mt-3 text-muted-foreground" variant="body">
+              {props.description}
+            </Type>
+          </Show>
         </div>
       </div>
     </LearningActivityFrame>
@@ -79,6 +87,13 @@ export function StudyRouteLoadFailureState(props: StudyRouteLoadFailureStateProp
 
 export interface StudyAuthRequiredStateProps {
   ctaLabel?: string;
+  /** Names the activity in the phone's header. */
+  heading?: string;
+  exitLabel?: string;
+  /** Show the song's picture, or a note where it has none, above the title. */
+  art?: boolean;
+  artworkSrc?: string;
+  busy?: boolean;
   description?: string;
   onConnect?: () => void;
   onConnectIntent?: () => void;
@@ -91,9 +106,10 @@ export function StudyAuthRequiredState(props: StudyAuthRequiredStateProps) {
   return (
     <LearningActivityFrame
       as="section"
-      header={props.onExit ? <StudyFrameHeader onExit={props.onExit} /> : undefined}
+      header={props.onExit ? <StudyFrameHeader onExit={props.onExit} exitLabel={props.exitLabel} heading={props.heading} /> : undefined}
       footer={props.onConnect ? (
         <ActivityFooter
+          primaryLoading={props.busy}
           onPrimaryAction={() => props.onConnect?.()}
           onPrimaryFocus={props.onConnectIntent}
           onPrimaryPointerDown={props.onConnectIntent}
@@ -103,6 +119,18 @@ export function StudyAuthRequiredState(props: StudyAuthRequiredStateProps) {
       ) : undefined}
     >
       <div class="flex flex-1 flex-col items-center justify-center px-5 text-center">
+        <Show when={props.art}>
+          <Show
+            when={props.artworkSrc}
+            fallback={
+              <div aria-hidden="true" class="mb-4 flex size-32 items-center justify-center rounded-xl bg-secondary text-muted-foreground">
+                <IconMusicNote class="size-8" />
+              </div>
+            }
+          >
+            {(src) => <img alt="" src={src()} class="mb-4 size-32 rounded-xl object-cover" />}
+          </Show>
+        </Show>
         <Type as="h1" variant="h4">
           {props.title}
         </Type>

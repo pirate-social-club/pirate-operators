@@ -9,6 +9,7 @@ import {
   Type,
   createMediaQuery,
 } from "../design-system.ts";
+import { CommunityDocuments } from "../ui/community-documents.tsx";
 
 export type SignInSheetState =
   | "choose"
@@ -149,17 +150,7 @@ export function SignInSheet(props: SignInSheetProps) {
         </Switch>
         {/* In every state: the wallet window opens at once, so most people see
             only "Signing in…". Plain links; the signed message is unchanged. */}
-        <nav
-          aria-label="Community documents"
-          class="flex justify-center gap-5 pt-3 text-sm text-muted-foreground"
-        >
-          <a class="underline underline-offset-4" href="/terms" target="_blank" rel="noopener">
-            Terms
-          </a>
-          <a class="underline underline-offset-4" href="/privacy" target="_blank" rel="noopener">
-            Privacy
-          </a>
-        </nav>
+        <CommunityDocuments class="pt-3" />
       </ModalContent>
     </Modal>
   );

@@ -2,6 +2,7 @@ import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import { isServer } from "@solidjs/web";
 import { createActor } from "xstate";
 import type { MediaClient } from "./client.ts";
+import { ShownError } from "../ui/readable-error.ts";
 import {
   MEDIA_VERSION,
   type MediaDanceIntent,
@@ -36,6 +37,7 @@ import {
   clipFitMessage,
   fitClipToExcerpt,
 } from "./reference/src/features/posts/video-submission/clip-duration.ts";
+import { VideoCaptureError } from "./reference/src/features/posts/video-submission/capture-failure.ts";
 
 export interface VideoComposerPorts {
   readonly storage: MediaAttemptStorage;
@@ -116,7 +118,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       signal,
     );
     if (response.song_post_id !== input.body.song_post_id)
-      throw new Error("The song couldn’t be confirmed. Nothing was uploaded.");
+      throw new ShownError("That didn’t work. Nothing was uploaded.");
     if (response.state !== "ready") return response;
     const interval = input.body.interval;
     const policy = {
@@ -159,6 +161,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
   const [stream, setStream] = createSignal<MediaStream | null>(null, {
     ownedWrite: true,
   });
+  // Why the last chosen file was refused, when recording cannot replace it.
+  const [fileRefusal, setFileRefusal] = createSignal("", { ownedWrite: true });
+  let recordingUnavailable = false;
   const [viewfinderStalled, setViewfinderStalled] = createSignal(false);
   let disposed = false;
   let previewEligibility: boolean | undefined;
@@ -227,8 +232,10 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       if (originalPreview()) URL.revokeObjectURL(originalPreview()!);
       setOriginalPreview(URL.createObjectURL(file));
     },
-    onFailure: (reason, issue) =>
-      send({ type: "CAPTURE_FAILURE", reason, issue }),
+    onFailure: (reason, issue) => {
+      if (issue === "capability_unavailable") recordingUnavailable = true;
+      send({ type: "CAPTURE_FAILURE", reason, issue });
+    },
     onLimit: () => send({ type: "CAPTURE_LIMIT" }),
     onInterrupted: () => send({ type: "INTERRUPT" }),
   });
@@ -290,7 +297,15 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       if (mobile) await media.checkPlayback(selection, signal);
     },
     inspectFile: async (file, signal) => {
-      const take = await media.inspectFile(file, signal);
+      setFileRefusal("");
+      // Only offer recording where it works: a phone whose browser can record.
+      const take = await media
+        .inspectFile(file, signal, mobile && !recordingUnavailable)
+        .catch((error: unknown) => {
+          if (!signal.aborted && error instanceof VideoCaptureError)
+            setFileRefusal(error.message);
+          throw error;
+        });
       if (!signal.aborted) showFile(take.file);
       return take;
     },
@@ -317,7 +332,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
             clipProblemFor(context) ||
             context.takeAlignment === "unaligned"
           )
-            throw new Error("Choose a different part of the song.");
+            throw new ShownError("Choose a different part of the song.");
           const resolved = await owner.ports.resolveSong(selection, signal);
           if (
             resolved.version !== "pirate.video-song-resolution/1" ||
@@ -325,7 +340,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
             resolved.audioRevision !== selection.audioRevision ||
             resolved.song.communityId !== owner.communityId
           )
-            throw new Error(
+            throw new ShownError(
               "The song changed. Choose it again before recording.",
             );
           await controller.begin({
@@ -517,6 +532,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     originalPreview,
     stream,
     viewfinderStalled,
+    fileRefusal,
     bindViewfinder,
     playLive,
     record,
@@ -543,7 +559,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     playbackFailed: () => model().playbackFailed,
     panelShown: () => model().issue !== null,
     songActive: () => model().songChoice.kind !== "none",
-    songSheetTitle: () => (selection() ? "Song" : "Choose a song"),
+    // Paper Flows/Posts/Video: Song until one is picked, then Start.
+    songSheetTitle: () => (model().songChoice.kind === "none" ? "Song" : "Start"),
     songLabel: () => selection()?.title,
     approvedSelection: () => approvedFor(model()),
     clipProblem: () => clipProblemFor(model()),
@@ -565,21 +582,25 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
           : record()?.pending
             ? snapshot().matches("submitting")
               ? "Uploading video…"
-              : "This upload couldn’t be confirmed yet. Your video is saved here. Try again to resume the same upload."
+              : "Couldn’t confirm it. Your video is saved here. Try again to resume the same upload."
             : ["withdrawn", "revoked", "expired"].includes(
                   record()?.status?.state ?? "",
                 )
-              ? "This video is no longer available. Start over."
+              ? "This isn’t here. Start over."
               : record()?.status?.state === "failed" &&
                   !record()?.status?.canRetry
-                ? "This video couldn’t be processed. Start over."
+                ? "That video didn’t work. Choose another."
                 : record()?.rejection
-                  ? "This video wasn’t accepted."
+                  ? "That video didn’t work. Choose another."
                   : completedUpload()
-                    ? "Your video has uploaded."
+                    ? // The server holds it until the permission is renewed.
+                      record()?.status?.error === "publication_permission_ended" &&
+                      record()?.status?.state !== "ready"
+                      ? "Posting is paused."
+                      : "Your video has uploaded."
                     : busy()
                       ? "Uploading video…"
-                      : "Your video couldn’t upload. Try again.",
+                      : "That didn’t work. Try again.",
     posted: exit,
     clearPreviewUrls,
     openSongSheet: () => send({ type: "OPEN_SONG" }),

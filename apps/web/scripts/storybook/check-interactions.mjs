@@ -27,19 +27,58 @@ const checks = [
   ["patterns-overlays-actionmenu--open", 1440, "Song actions"],
   ["patterns-overlays-actionmenu--open-accessibility", 1440],
   ["patterns-navigation-sidebar--default", 390],
+  ["shell-parts-navigation--compact-header", 390],
+  ["shell-parts-navigation--phone-header", 390],
+  ["shell-parts-owner-videos--ready-and-withdraw", 390],
+  ["shell-parts-owner-videos--load-failure-recovery", 390],
+  ["shell-parts-owner-videos--withdraw-failure-recovery", 1280],
+  ["shell-parts-owner-videos--session-expired", 390],
+  ["shell-parts-owner-videos--empty", 390],
   ["components-forms-select--interaction", 1440],
   ["components-media-scrubber--default", 1440],
   ["shell-parts-playback-controls--paused", 1440],
+  ["shell-flows-nowplayingbar-planned--browsing", 390],
+  ["shell-flows-nowplayingbar-planned--playback-failure", 1280],
+  ["shell-parts-playback-controls--buffering", 390],
+  ["shell-flows-nowplayingbar-planned--community-feed", 320],
   ["dance-flows-private-review--review-with-sharing-choice", 390],
+  ["community-screens-home-feed--with-songs", 768],
   ["community-screens-song-detail--loading", 1440],
+  ["community-screens-song-detail--app-route", 390],
+  ["community-parts-posts--playback-failure", 1440],
+  ["community-parts-posts--playback-failure-arabic", 390],
+  // Planned discussion and joining use local fixtures.
   ["community-screens-song-detail--signed-in", 390],
+  ["community-screens-song-detail--visitor", 390],
+  ["community-screens-song-detail--join-check", 1280],
   ["community-flows-song-composer--cover-from-audio-file", 390],
   ["community-flows-song-composer--own-cover", 1440],
+  ["wallet-screens-portfolio--claim-failure-retry", 390],
+  ["wallet-screens-portfolio--claim-expired", 1280],
+  ["wallet-screens-portfolio--claim-subject-conflict", 390],
+  ["wallet-screens-portfolio--claim-opening-recovery", 390],
+  ["wallet-screens-portfolio--refresh-failure-recovery", 390],
+  ["wallet-screens-portfolio--unavailable-arabic", 390],
+  ["wallet-flows-send--details-and-review", 1280],
+  ["wallet-flows-send--prepare-failure-recovery", 390],
+  ["wallet-flows-send--unresolved-network-check", 1280],
+  ["wallet-flows-send--authorization-expired", 390],
+  ["wallet-flows-send--palm-required", 390],
+  ["wallet-flows-send--unavailable-reload", 1280],
+  ["live-screens-watch--unavailable", 390],
+  ["live-screens-watch--unavailable-recovery", 390],
+  ["live-screens-watch--unavailable-arabic", 390],
+  ["live-screens-watch--interrupted-arabic", 390],
   ["live-flows-broadcast--mobile-live", 390],
   ["live-flows-broadcast--mobile-ended", 390],
   ["live-flows-broadcast--desktop-preview", 1280],
   ["live-flows-broadcast--desktop-live", 1280],
   ["live-flows-broadcast--desktop-ended", 1280],
+  ["live-flows-storage-payment--submitted-after-reload", 390],
+  ["live-flows-storage-payment--mined-receipt", 390],
+  ["live-flows-storage-payment--reverted-receipt", 390],
+  ["live-flows-storage-payment--reserve-waiting-for-price-update", 390],
+  ["live-flows-storage-payment--released-order", 390],
 ];
 for (const [id] of checks) assert.equal(entries[id]?.type, "story", "Missing story " + id);
 
@@ -84,6 +123,116 @@ async function verifyOverlay(page, name) {
   await expect(page.getByRole("button", { name: "Previous focus" })).toBeFocused();
 }
 
+// The sidebar stays open on tablets. About must leave the full card usable.
+async function verifyCommunityLayout(page) {
+  const first = page.getByRole("article").first();
+  const about = page.getByRole("button", { name: "About", exact: true });
+  const song = first.getByRole("link", { name: "Fixture song a" });
+  await expect(song).toBeVisible();
+  assert(await first.evaluate(card => card.scrollWidth <= card.clientWidth), "Song controls overflow the feed");
+  await about.click();
+  await expect(first).toBeHidden();
+  await expect(page.getByLabel("Community information").getByText("About", { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await expect(song).toBeVisible();
+  await expect(about).toBeHidden();
+  await expect(page.getByLabel("Community information").getByText("About", { exact: true })).toBeVisible();
+}
+
+// Starting a different track must leave the same keyboard control ready to pause it.
+async function verifySongFocus(page) {
+  const bar = page.getByRole("region", { name: "Song player" });
+  await expect(bar.getByRole("slider")).toHaveCount(0);
+  await page.getByRole("button", { name: /Harbor Lights/ }).click();
+  const play = page.getByRole("button", { name: "Play Harbor Lights" });
+  const pause = page.getByRole("button", { name: "Pause Harbor Lights" });
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const media = "**/player-silence.flac";
+  await page.route(media, async route => {
+    await held;
+    await route.continue();
+  });
+  try {
+    const requested = page.waitForRequest(media);
+    await play.press("Enter");
+    await requested;
+    await expect(pause).toBeFocused();
+    await expect(pause).toHaveAttribute("aria-busy", "true");
+    await page.keyboard.press("Space");
+    await expect(play).toBeFocused();
+    await expect(play).toHaveAttribute("aria-busy", "false");
+  } finally {
+    release();
+  }
+  const audio = page.locator("audio");
+  await expect.poll(() => audio.evaluate(el => el.readyState)).toBeGreaterThan(0);
+  await expect(audio).toHaveJSProperty("paused", true);
+  await play.press("Enter");
+  await expect(audio).toHaveJSProperty("paused", false);
+  await expect(pause).toBeFocused();
+}
+
+async function verifyPlayerRecovery(page) {
+  const bar = page.getByRole("region", { name: "Song player" });
+  await bar.getByRole("button", { name: /Retry playback/ }).press("Enter");
+  const pause = bar.getByRole("button", { name: "Pause Signal at Dawn" });
+  await expect(pause).toBeFocused();
+  const audio = page.locator("audio");
+  await expect.poll(() => audio.evaluate(el => el.currentTime)).toBeGreaterThan(41);
+  await pause.press("Space");
+  const slider = bar.getByRole("slider");
+  const rail = await slider.evaluate(el => el.parentElement.firstElementChild.clientHeight);
+  assert(rail > 0, "The visible track must have height inside the hit area");
+  await slider.press("Home");
+  await slider.press("ArrowRight");
+  await expect(audio).toHaveJSProperty("currentTime", 1);
+  await expect(audio).toHaveJSProperty("paused", true);
+  await bar.getByRole("button", { name: "Play Signal at Dawn" }).click();
+  await slider.press("End");
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByRole("main")).toBeFocused();
+}
+
+async function verifyVisitorVote(page) {
+  const votes = page.getByRole("group", { name: "Votes on Harbor Lights" });
+  const up = votes.getByRole("button", { name: "Upvote" });
+  const dialog = page.getByRole("dialog");
+  await up.click();
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await dialog.getByRole("button", { name: "Scan your palm" }).click();
+  await dialog.getByRole("button", { name: "Open Very" }).click();
+  const cancel = dialog.getByRole("button", { name: "Cancel" });
+  await expect(cancel).toBeFocused();
+  await cancel.click();
+  await expect(up).toBeFocused();
+  await expect(votes).toHaveText("18");
+  await up.press("Enter");
+  await dialog.getByRole("button", { name: "Scan your palm" }).click();
+  await dialog.getByRole("button", { name: "Open Very" }).click();
+  await expect(up).toHaveAttribute("aria-pressed", "true");
+  await expect(votes).toHaveText("19");
+  await up.click();
+  await expect(votes).toHaveText("18");
+}
+
+async function verifyJoinToReply(page) {
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Scan your palm" }).click();
+  await expect.poll(() => dialog.getByRole("img").evaluate(img => img.naturalWidth)).toBeGreaterThan(0);
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect(page.getByRole("button", { name: "Join to comment" })).toBeFocused();
+  await page.getByRole("button", { name: "Reply", exact: true }).first().click();
+  await dialog.getByRole("button", { name: "Scan your palm" }).click();
+  const reply = page.getByRole("textbox", { name: "Add a reply" });
+  await expect(reply).toBeFocused();
+  await reply.fill("Thanks for listening.");
+  await page.getByRole("button", { name: "Send reply" }).click();
+  await expect(page.getByText("Thanks for listening.", { exact: true })).toHaveCount(1);
+  await expect(page.getByRole("textbox", { name: "Add a comment" })).toBeFocused();
+  await expect(page.getByRole("button", { name: "Comments, 4" })).toBeVisible();
+}
+
 async function verifySeeking(page) {
   const thumb = page.getByRole("slider", { name: "Track position for Catalog preview" });
   await expect(thumb).toHaveAttribute("aria-valuenow", "30000");
@@ -100,6 +249,22 @@ async function verifySeeking(page) {
   await expect.poll(async () => Number(await thumb.getAttribute("aria-valuenow"))).toBeGreaterThan(31000);
   await thumb.press("Home");
   await expect(thumb).toHaveAttribute("aria-valuenow", "0");
+}
+
+async function verifyPaymentContractBorder(page) {
+  const border = await page.getByText("Payment contract", { exact: true }).evaluate((el) => {
+    const style = getComputedStyle(el.parentElement);
+    return {
+      topWidth: style.borderTopWidth,
+      topStyle: style.borderTopStyle,
+      bottomWidth: style.borderBottomWidth,
+      bottomStyle: style.borderBottomStyle,
+    };
+  });
+  assert.equal(border.topWidth, "1px", "Payment contract top border: " + JSON.stringify(border));
+  assert.equal(border.topStyle, "solid", "Payment contract top border style: " + JSON.stringify(border));
+  assert.equal(border.bottomWidth, "1px", "Payment contract bottom border: " + JSON.stringify(border));
+  assert.equal(border.bottomStyle, "solid", "Payment contract bottom border style: " + JSON.stringify(border));
 }
 
 const server = await preview({
@@ -147,7 +312,19 @@ try {
         assert(ratios.length && Math.min(...ratios) >= 4.5, "Avatar contrast " + JSON.stringify(ratios));
       }
       if (trigger) await verifyOverlay(page, trigger);
+      if (id === "community-screens-home-feed--with-songs") await verifyCommunityLayout(page);
+      if (id === "community-screens-song-detail--visitor") await verifyVisitorVote(page);
+      if (id === "community-screens-song-detail--join-check") await verifyJoinToReply(page);
       if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
+      if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
+      if (id === "shell-flows-nowplayingbar-planned--playback-failure") await verifyPlayerRecovery(page);
+      if (id === "live-flows-storage-payment--submitted-after-reload") await verifyPaymentContractBorder(page);
+      if (id.endsWith("-arabic")) {
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        );
+        assert(!overflow, "Arabic RTL story overflows horizontally: " + id);
+      }
       console.log("Passed", label);
     } catch (error) {
       failures.push(label + ": " + error.message);

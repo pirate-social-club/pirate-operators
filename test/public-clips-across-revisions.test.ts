@@ -11,12 +11,15 @@
 // - a stranger or a former community owner removes one;
 // - a removed clip is still shown because a later step of the removal failed;
 // - that later step is never tried again, or its retry touches any other clip;
+// - a clip whose confirmation got lost is hidden by its deadline although it was posted;
+// - the ordinary worker sends its old bytes, or bytes that were never sent;
+// - one that was refused stays in publishing, keeps its fee or is asked about for ever;
 // - a hide signed for the old revision, which the contract refuses, is sent or paid for.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { encodeFunctionData, type Hex } from "viem";
 import { postsAbi } from "../packages/community/post-chain.ts";
-import { communityScheduled } from "../services/community-application.ts";
+import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
@@ -336,7 +339,7 @@ test("a removal that failed is finished by the schedule after a new revision, an
   assert.deepEqual(await feed(clips), [200, [watched]]);
 });
 
-test("a hide signed before a new revision is never sent again and is named once", { timeout: 180_000 }, async (t) => {
+test("a hide is not touched while the node reports an earlier revision than it was signed for", { timeout: 180_000 }, async (t) => {
   const clips = await publishedClips(1),
     { f, ids, owner: author } = clips,
     id = ids[0]!,
@@ -356,53 +359,215 @@ test("a hide signed before a new revision is never sent again and is named once"
   const signed = await recordOf(clips, id);
   assert.equal(signed.erasePending, true);
   assert.ok(signed.videoPost.hide);
-  assert.equal(signed.videoPost.hideOutdated, undefined);
 
-  await f.chain.nextRevision();
-  // Also the case in which the code knows that it never sent the hide.
-  const { hide } = signed.videoPost;
-  await db
-    .prepare("UPDATE community_media SET body=? WHERE id=?")
-    .bind(JSON.stringify({ ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, retryAt: null } } }), id)
-    .run();
-  // A node behind the chain reports an earlier revision than the signed one.
-  // That proves nothing about the hide, so the run waits and marks nothing.
-  const setHide = async (next: object) => {
-    const row = await recordOf(clips, id);
-    await db
-      .prepare("UPDATE community_media SET body=? WHERE id=?")
-      .bind(JSON.stringify({ ...row, videoPost: { ...row.videoPost, hide: next } }), id)
-      .run();
-  };
-  const request = JSON.parse(hide.request_json),
-    before = f.chain.effects.broadcasts;
+  // That proves nothing about the hide, so the run waits.
+  const { hide } = signed.videoPost,
+    request = JSON.parse(hide.request_json);
   request.publication.configurationRevision = 9;
-  await setHide({ ...hide, retryAt: null, request_json: JSON.stringify(request) });
-  await assert.rejects(communityScheduled(env));
-  assert.equal((await recordOf(clips, id)).videoPost.hideOutdated, undefined);
-  assert.equal(f.chain.effects.broadcasts, before);
-  await setHide({ ...hide, retryAt: null });
-
+  const ahead = { ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, request_json: JSON.stringify(request) } } };
+  await db.prepare("UPDATE community_media SET body=? WHERE id=?").bind(JSON.stringify(ahead), id).run();
   const fees = async () =>
-    (await db.prepare("SELECT * FROM spending_reservations ORDER BY reservation_id").all()).results;
-  const sent = f.chain.effects.broadcasts,
-    paid = await fees(),
-    warn = t.mock.method(console, "warn", () => {});
-  for (let tick = 0; tick < 2; tick++) await assert.rejects(communityScheduled(env));
-  const named = warn.mock.calls
-    .map((call) => String(call.arguments[0]))
-    .filter((line) => line.includes("public_video_removal_unfinished"));
+      (await db.prepare("SELECT * FROM spending_reservations ORDER BY reservation_id").all()).results,
+    sent = f.chain.effects.broadcasts,
+    paid = await fees();
+  await communityScheduled(env);
   assert.equal(f.chain.effects.broadcasts, sent, "no transaction is sent");
-  assert.deepEqual(await fees(), paid, "no fee is held or paid");
-  assert.equal(named.length, 1);
-  assert.equal(JSON.parse(named[0]!).mediaId, id);
+  assert.deepEqual(await fees(), paid);
   const after = await recordOf(clips, id);
   assert.equal(after.erasePending, true);
-  assert.equal(after.videoPost.hideOutdated, 2, "the later revision that was seen");
-  assert.equal(after.videoPost.hide.prepared_json, hide.prepared_json);
+  assert.deepEqual(after.videoPost.hide, ahead.videoPost.hide);
   assert.equal(await env.MEDIA.head(signed.renditionKey), null, "its file is gone all the same");
   assert.deepEqual(await errorOf(await play(clips, id)), removed);
 });
+
+// What became of the hide that was signed before the new revision.
+for (const [fate, sends] of [
+  ["lost on the way", 2], // Its own bytes once more, to use up the nonce, and the new hide.
+  ["never sent", 1],
+  ["arrived but not confirmed", 0],
+] as const)
+  test(`a removal is finished after a new revision when its hide was ${fate}`, { timeout: 240_000 }, async (t) => {
+    const clips = await publishedClips(2),
+      { f, ids, owner: author } = clips,
+      [id, watched] = ids as [string, string],
+      { env, db } = f.application,
+      { communityId, postsContract, publisher } = f.application.configuration();
+    t.after(f.close);
+    env.COMMUNITY_PIN_SERVICE = {
+      async fetch(request: Request) {
+        const body = new Uint8Array(await request.arrayBuffer()),
+          length = new DataView(body.buffer).getUint32(0),
+          { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+        return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
+      },
+    } as unknown as Fetcher;
+    const onChain = (postId: Hex) =>
+      f.chain.client.readContract({
+        address: postsContract, abi: postsAbi, functionName: "getPost", args: [communityId, postId],
+      });
+    const other = await recordOf(clips, watched);
+
+    if (fate !== "arrived but not confirmed") f.chain.dropNextBroadcast();
+    assert.equal((await withdraw(author, id)).status, 200);
+    const signed = await recordOf(clips, id),
+      { hide } = signed.videoPost;
+    assert.equal(signed.erasePending, true);
+    assert.equal(JSON.parse(hide.request_json).publication.configurationRevision, 1);
+    if (fate === "never sent") {
+      // The process ended between signing and the last write before a send.
+      await db.batch([
+        db.prepare("UPDATE community_media SET body=? WHERE id=?")
+          .bind(JSON.stringify({ ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, retryAt: null } } }), id),
+        db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'publisher:%' AND substr(guard_id,-66)=?")
+          .bind(JSON.parse(hide.prepared_json).replay.transactionHash),
+      ]);
+    }
+    if (fate === "arrived but not confirmed") {
+      // Anvil accepts a transaction before its block. The new revision must not overtake it.
+      const { replay } = JSON.parse(hide.prepared_json);
+      assert.equal((await f.chain.client.waitForTransactionReceipt({ hash: replay.transactionHash })).status, "success");
+    }
+    await f.chain.nextRevision();
+
+    const sent = f.chain.effects.broadcasts;
+    let finished = await recordOf(clips, id);
+    for (let run = 0; run < 5 && finished.erasePending; run++) {
+      await assert.rejects(communityScheduled(env), "the policy is still reported");
+      await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+      finished = await recordOf(clips, id);
+    }
+    assert.equal(finished.erasePending, false, "the removal is finished");
+    assert.equal(finished.videoPost.removed, true);
+    const post = await onChain(finished.videoPost.postId);
+    assert.equal(post.revision, 2n);
+    assert.equal(post.configurationRevision, sends ? 2n : 1n);
+    assert.equal(f.chain.effects.broadcasts - sent, sends);
+
+    // No fee stays held, and the next post finds a free nonce.
+    const held = await db
+      .prepare("SELECT count(*) AS n FROM spending_reservations WHERE asset='post_fee_wei' AND status='reserved'")
+      .first<number>("n");
+    assert.equal(held, 0);
+    const next = await f.chain.client.getTransactionCount({ address: publisher, blockTag: "latest" });
+    const claimed = await db
+      .prepare("SELECT count(*) AS n FROM transaction_guards WHERE guard_id GLOB ?")
+      .bind(`publisher:6343:${publisher}:nonce:${next}:*`)
+      .first<number>("n");
+    assert.equal(claimed, 0);
+
+    // A finished removal is left alone, and so is the other clip.
+    await assert.rejects(communityScheduled(env));
+    assert.deepEqual(await recordOf(clips, id), finished);
+    assert.equal(f.chain.effects.broadcasts - sent, sends);
+    assert.deepEqual(await recordOf(clips, watched), other);
+    assert.equal((await onChain(other.videoPost.postId)).revision, 1n);
+  });
+
+// A clip that was on its way when the revision changed, long past its deadline.
+for (const fate of ["posted", "refused", "never sent"] as const)
+  test(`a clip of the earlier revision that was ${fate} comes to its proven end`, { timeout: 240_000 }, async (t) => {
+    const posted = fate === "posted", sends = fate === "refused" ? 1 : 0;
+    const clips = await publishedClips(1),
+      { f, ids } = clips,
+      [id] = ids as [string],
+      { env, db } = f.application;
+    t.after(f.close);
+    t.mock.method(console, "warn", () => {});
+    const waiting: unknown[] = [];
+    env.JOBS = { send: async (job: unknown) => void waiting.push(job) } as unknown as typeof env.JOBS;
+    env.COMMUNITY_PIN_SERVICE = {
+      async fetch(request: Request) {
+        const body = new Uint8Array(await request.arrayBuffer()),
+          length = new DataView(body.buffer).getUint32(0),
+          { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+        if (message.action === "pin")
+          f.chain.contents.set(message.intent.uri.slice(7), body.slice(4 + length));
+        return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
+      },
+    } as unknown as Fetcher;
+    const store = (record: Record<string, unknown>) =>
+      db.prepare("UPDATE community_media SET state=?,expires_at=?,body=? WHERE id=?")
+        .bind(record.state, record.expiresAt, JSON.stringify(record), id).run();
+    const work = async () => {
+      for (const body of waiting.splice(0))
+        await communityQueue({ messages: [{ body, ack() {}, retry() {} }] } as never, env);
+    };
+    const pass = async () => {
+      const failure = await communityScheduled(env).then(() => null, (error: unknown) => error);
+      await work();
+      await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+      return failure;
+    };
+
+    const { videoPost, readyAt, ...ready } = await recordOf(clips, id);
+    await store({ ...ready, state: "publishing" });
+    f.chain.dropNextBroadcast();
+    waiting.push({ kind: "community-media/1", communityId: ready.communityId, mediaId: id });
+    await work();
+    const lost = await recordOf(clips, id);
+    assert.equal(lost.state, "publishing");
+    assert.equal(typeof lost.videoPost.operation.retryAt, "number", "it may have been sent");
+    const { replay } = JSON.parse(lost.videoPost.operation.prepared_json);
+    if (posted) {
+      await f.chain.client.sendRawTransaction({ serializedTransaction: replay.signedTransaction });
+      await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+    }
+    await f.chain.nextRevision();
+    clips.renewPolicy();
+    const late = { ...lost, expiresAt: Date.now() - 1_000 };
+    if (fate === "never sent") {
+      // The process ended between signing and the last write before a send.
+      late.videoPost.operation.retryAt = null;
+      await db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'publisher:%' AND substr(guard_id,-66)=?")
+        .bind(replay.transactionHash).run();
+    }
+    await store(late);
+
+    f.chain.unavailable(true);
+    await assert.rejects(communityScheduled(env));
+    assert.deepEqual(await recordOf(clips, id), late, "a silent chain changes nothing");
+    f.chain.unavailable(false);
+
+    const sent = f.chain.effects.broadcasts;
+    waiting.push({ kind: "community-media/1", communityId: ready.communityId, mediaId: id });
+    await work();
+    assert.equal(f.chain.effects.broadcasts, sent, "the ordinary worker never sends the old bytes");
+    if (fate === "refused") {
+      // The first pass only sends the old bytes. Their receipt is not confirmed.
+      await pass();
+      assert.equal((await recordOf(clips, id)).state, "publishing", "the deadline does not end it");
+    }
+    let after = await recordOf(clips, id);
+    for (let run = 0; run < 5 && !(posted ? after.state === "ready" : after.videoPost.removed); run++) {
+      await pass();
+      after = await recordOf(clips, id);
+      if (posted) assert.notEqual(after.state, "expired");
+    }
+    assert.equal(after.state, posted ? "ready" : "expired");
+    assert.equal(after.videoPost.transactionHash, posted ? replay.transactionHash : undefined);
+    assert.equal(after.videoPost.operation.revertedHash, sends ? replay.transactionHash : undefined);
+    assert.equal(after.videoPost.hide, undefined);
+    assert.equal(f.chain.effects.broadcasts - sent, sends);
+    let cost = "0";
+    if (fate === "never sent")
+      await assert.rejects(f.chain.client.getTransaction({ hash: replay.transactionHash }));
+    else {
+      const receipt = await f.chain.client.getTransactionReceipt({ hash: replay.transactionHash });
+      assert.equal(receipt.status, posted ? "success" : "reverted");
+      cost = (receipt.gasUsed * receipt.effectiveGasPrice).toString();
+    }
+    const fee = await db
+      .prepare("SELECT status,actual FROM spending_reservations WHERE reservation_id=?")
+      .bind(lost.videoPost.operation.operation_id + ":fee").first();
+    assert.deepEqual({ ...fee }, { status: "settled", actual: cost });
+    assert.deepEqual(await feed(clips), [200, posted ? [id] : []]);
+
+    await pass();
+    // Every sweep looks at an ended clip's files again and counts its revision up.
+    const again = await recordOf(clips, id);
+    assert.deepEqual({ ...again, revision: 0 }, { ...after, revision: 0 }, "a second pass changes nothing");
+    assert.equal(f.chain.effects.broadcasts - sent, sends);
+  });
 
 test("after the community changes hands the former owner removes nothing, the new one does", { timeout: 180_000 }, async (t) => {
   const clips = await publishedClips(1),

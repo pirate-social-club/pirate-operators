@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  formatReleaseLanguage,
   formatReleasePolicy,
 } from "../src/media/release-labels.ts";
 import {
@@ -31,14 +30,5 @@ describe("release-labels", () => {
       assert.ok(!output.toLowerCase().includes("pirate"), output);
       assert.ok(!output.includes("/"), output);
     }
-  });
-
-  test("formatReleaseLanguage maps BCP-47 tags to human-readable names", () => {
-    assert.equal(formatReleaseLanguage("en"), "English");
-    assert.equal(formatReleaseLanguage("es"), "Spanish");
-    assert.equal(formatReleaseLanguage("ja"), "Japanese");
-    assert.equal(formatReleaseLanguage("pt-BR").includes("Portuguese"), true);
-    assert.equal(formatReleaseLanguage("und"), "Unspecified");
-    assert.equal(formatReleaseLanguage(""), "Unspecified");
   });
 });

@@ -26,6 +26,7 @@ import {
   insist,
   object,
 } from "../packages/community/common.ts";
+import { POSTED_JOB, isOutdatedPosted } from "../packages/community/outdated-posted.ts";
 import { reportPostTiming, StageTimes, timingCode } from "./post-timing.ts";
 
 // Each catalog poll also rechecks Directory authority, but is never a paid
@@ -321,6 +322,9 @@ async function runLeasedJob(
     // Stale or duplicate wake for an already-superseded job revision.
     return saved.phase;
   }
+  // Only a song that got as far as its publication can have been posted.
+  if (["publication", "catalog_confirm", "uncertain"].includes(saved.phase) && await isOutdatedPosted(ports.db, id))
+    return saved.phase;
   if (saved.phase === "uncertain") {
     const owner = await ports.db
       .prepare("SELECT account_id FROM media_submissions WHERE submission_id=?")
@@ -839,7 +843,7 @@ export async function recoverCommunityJobs(
 ) {
   const rows = await db
     .prepare(
-      "SELECT job_id, revision FROM publication_jobs WHERE (phase IN ('admission','pin_audio','pin_lyrics','registration','pin_manifest','publication','catalog_reserve','catalog_confirm') AND lease_until<=? AND due_at<=?) OR (phase='uncertain' AND due_at<=?) ORDER BY updated_at LIMIT 10",
+      `SELECT job_id, revision FROM publication_jobs WHERE ((phase IN ('admission','pin_audio','pin_lyrics','registration','pin_manifest','publication','catalog_reserve','catalog_confirm') AND lease_until<=? AND due_at<=?) OR (phase='uncertain' AND due_at<=?)) AND NOT ${POSTED_JOB} ORDER BY updated_at LIMIT 10`,
     )
     .bind(now, now, now)
     .all<{ job_id: string; revision: number }>();

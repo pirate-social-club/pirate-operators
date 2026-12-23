@@ -55,6 +55,8 @@ export interface DanceSubmittedReward {
   readonly tone?: "warning" | "success";
 }
 
+const SEND_UNKNOWN = "Your submission needs confirmation. Resume to continue.";
+
 function danceReviewStatusIcon(result: DanceResult): StatusGlyphKind | "clock" {
   if (result.kind === "review" && result.review.canonical?.canonical) {
     return result.review.canonical.verdict === "pass" ? "done" : "failed";
@@ -239,6 +241,9 @@ export function DanceReviewPage(props: {
       void load(false);
     }, 2000);
   }
+  /** This recording's own submission may have gone out. */
+  const sendUnknown = () => resumable() && notice() === SEND_UNKNOWN;
+
   async function load(recover = false) {
     // A write in flight applies its own result; a read must not replace it.
     if (!active || phase() === "anonymous" || write || (!recover && expired()))
@@ -262,7 +267,7 @@ export function DanceReviewPage(props: {
           error: Error("dance_review_original_pending"),
         });
         setNotice(
-          "Your submission needs confirmation. Resume to continue.",
+          SEND_UNKNOWN,
         );
       } else {
         setNotice("");
@@ -289,9 +294,7 @@ export function DanceReviewPage(props: {
         else setPhase("error");
         setNotice(
           error.code === "dance_offer_closed"
-            ? error.keptPrivately === true
-              ? "Offer closed. Your dance was not submitted and stays private."
-              : "Offer closed. Not submitted."
+            ? "Offer closed. Your dance wasn’t submitted."
             : error.keptPrivately === true
               ? "Session finished. Your dance was not submitted and stays private."
               : "This recording session has finished.",
@@ -326,11 +329,11 @@ export function DanceReviewPage(props: {
         setNotice(
           otherOriginal
             ? "This recording needs confirmation. Resume to continue."
-            : "Your submission needs confirmation. Resume to continue.",
+            : SEND_UNKNOWN,
         );
       } else if (view) {
         // Keep what is showing, leave its actions alone and keep asking.
-        setNotice("Couldn’t check your recording");
+        setNotice("Couldn’t check your dance");
         schedule(view);
       } else {
         setResumable(false);
@@ -354,8 +357,8 @@ export function DanceReviewPage(props: {
       journey.send({type:"REVIEW_ERROR",error});
       setNotice(
         !expired() || retainedConfirmed()
-          ? "Your private recording is saved. It couldn’t be closed. Try Keep private again."
-          : "Couldn’t close this recording. Try Keep private again.",
+          ? "Still private. Try Keep private again."
+          : "That didn’t work. Try again.",
       );
     } finally {
       if(write===pending)write=undefined;
@@ -408,9 +411,7 @@ export function DanceReviewPage(props: {
           setRetainedConfirmed(error.keptPrivately === true);
           setNotice(
             error.code === "dance_offer_closed"
-              ? error.keptPrivately === true
-                ? "Offer closed. Your dance was not submitted and stays private."
-                : "Offer closed. Not submitted."
+              ? "Offer closed. Your dance wasn’t submitted."
               : error.keptPrivately === true
                 ? "Session finished. Your dance was not submitted and stays private."
                 : "This recording session has finished.",
@@ -419,13 +420,13 @@ export function DanceReviewPage(props: {
           error instanceof Error &&
           error.message === "publication_choice_closed"
         ) {
-          setNotice("Video visibility can no longer be changed.");
+          setNotice("You can’t do this.");
           if (write === pending) write = undefined;
           void load(false);
         } else
           setNotice(
             (originalHoldCopy(error) ? "This recording needs confirmation. Resume to continue." : null) ??
-              "Your submission needs confirmation. Resume to continue.",
+              SEND_UNKNOWN,
           );
       }
     } finally {
@@ -610,7 +611,7 @@ export function DanceReviewPage(props: {
         }
       >
         <Show when={!fullMedia()}>
-          <DanceStatusHeader onBack={provided.onBack} />
+          <DanceStatusHeader title={phase() === "error" ? props.songLabel : undefined} onBack={provided.onBack} />
         </Show>
         <div class={fullMedia() ? "contents" : "relative flex min-h-0 flex-1 flex-col"}>
           <Show when={phase() === "loading"}>
@@ -657,14 +658,19 @@ export function DanceReviewPage(props: {
                 }
               >
                 <ErrorState
-                  title="Couldn’t check your recording"
-                  description={notice() || undefined}
-                  tone="recoverable"
+                  title={sendUnknown() ? "Couldn’t confirm it was sent" : "Couldn’t check your dance"}
+                  description={
+                    sendUnknown()
+                      ? "Continue to check the same video."
+                      : notice() || "Nothing was lost."
+                  }
+                  tone="uncertain"
                   error
+                  centered
                 />
                 <div class="flex w-full max-w-xs flex-col gap-2">
                   <Button variant={resumable() ? "secondary" : "default"} onClick={() => void load(false)}>Check again</Button>
-                  <Show when={resumable()}><Button onClick={() => void load(true)}>Resume submission</Button></Show>
+                  <Show when={resumable()}><Button onClick={() => void load(true)}>{sendUnknown() ? "Continue" : "Resume submission"}</Button></Show>
                   <Button variant="secondary" onClick={provided.onBack}>Back to dance</Button>
                 </div>
               </Show>
@@ -791,7 +797,7 @@ export function DanceReviewPage(props: {
                     <span class="sr-only">{playing() ? "Pause recording" : "Play recording"}</span>
                   </button>
                 </>}</Show>
-                <Show when={previewStatus() === "unavailable"}><p role="status" class="absolute inset-x-4 top-20 rounded-xl bg-black/70 p-4 text-center text-white">The preview isn’t available. You can retry or go back to your dance.</p></Show>
+                <Show when={previewStatus() === "unavailable"}><p role="status" class="absolute inset-x-4 top-20 rounded-xl bg-black/70 p-4 text-center text-white">Couldn’t load the preview.</p></Show>
               </section>
             </Show>
           </>}</Show>

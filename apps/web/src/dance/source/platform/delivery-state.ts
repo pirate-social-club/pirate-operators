@@ -31,12 +31,12 @@ export function readVideoDelivery(value: unknown): VideoDeliveryState {
 export function videoPlaybackMessage(state: VideoDeliveryState): string {
   return state.playback === "pending"
     ? "Playback is being prepared."
-    : "Playback is unavailable.";
+    : "Not available here.";
 }
 export function videoThumbnailMessage(state: VideoDeliveryState): string {
   return state.thumbnail === "pending"
     ? "Thumbnail is being prepared."
     : state.thumbnail === "ready"
       ? "Thumbnail is ready."
-      : "Thumbnail is unavailable.";
+      : "Not available here.";
 }

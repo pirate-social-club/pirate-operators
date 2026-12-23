@@ -27,7 +27,7 @@ export class StudyAccountChangedError extends Error {
   readonly code = "study_account_changed";
   readonly status = 401;
   constructor() {
-    super("You are signed in with a different account. Reload to continue.");
+    super("This changed. Reload to continue.");
   }
 }
 /** Header authority loss is sufficient to mask. Body classification is a
@@ -44,7 +44,7 @@ export class StudyAuthorityLostError extends Error {
   }>;
   readonly afterAuthMask: () => Promise<"study_account_changed" | undefined>;
   constructor(response: Response, path: string, method: string) {
-    super("Sign in again to continue Study.");
+    super("You were signed out. Sign in again.");
     this.status = response.status as 401 | 403;
     this.evidence = Object.freeze({
       stage: "response_headers",
@@ -156,22 +156,22 @@ export function createStudyClient(
         body.error === "study_lesson_not_found" ||
         body.error === "study_history_expired"
       )
-        throw new StudyLessonNotFoundError("This lesson is unavailable.");
+        throw new StudyLessonNotFoundError("This isn’t here.");
       if (body.error === "study_authorization_pending")
         throw new StudyAuthorizationPendingError(
-          "Your answer could not be saved. Try again.",
+          "Couldn’t save. Try again.",
         );
       throw Object.assign(
         new Error(
           response.status === 401
-            ? "Sign in again to continue Study."
+            ? "You were signed out. Sign in again."
             : body.error === "study_authorization_required"
               ? "Sign out, then sign in again to continue."
               : body.error === "study_speech_retry_later"
-                ? "Speech is busy. Your answer was not counted. Wait a minute, then try again."
+                ? "Wait a minute, then record again."
                 : body.error === "study_recording_too_short"
-                  ? "Record for at least one second, then try again."
-                  : "Your answer could not be saved. Try again.",
+                  ? "Record at least one second."
+                  : "Couldn’t save. Try again.",
         ),
         { status: response.status, code: body.error },
       );
@@ -186,7 +186,7 @@ export function createStudyClient(
         ([key, value]) => lesson.song[key as keyof StudySong] !== value,
       )
     )
-      throw new Error("This lesson is unavailable.");
+      throw new Error("This isn’t here.");
     return lesson;
   }
   let firstPrivateOpen = !!selectedPublication && !!account && !initialLessonId;
@@ -245,7 +245,7 @@ export function createStudyClient(
     // It cannot reinterpret an uncertain old-mode request as a new enrollment,
     // ID or body. Restore the original mode for any necessary exact retry.
     if (!pending.inFlight && !pending.accepted && pending.publication !== selectedMode)
-      throw new Error("Your earlier Study start is still being checked. Try again when its original Study service is available.");
+      throw new Error("Still working. You can leave and come back.");
     if (!pending.inFlight && !pending.accepted) {
       // Install the shared promise before invoking any callback, including a
       // synchronous enrollment adapter that could replace the page owner.
@@ -321,7 +321,7 @@ export function createStudyClient(
       // After a lost response, read back the same lesson whatever its state,
       // so a final answer that completed it still shows its result.
       // With no lesson to read back, report it rather than starting one.
-      if (!lessonId) throw new Error("This lesson is unavailable.");
+      if (!lessonId) throw new Error("This isn’t here.");
       return remember(await call("/" + encodeURIComponent(lessonId)));
     },
     async restart() {

@@ -277,7 +277,7 @@ function DanceOperatorQueueView(props: {
       when={!denied()}
       fallback={
         <main class="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-8" data-dance-owner="denied">
-          <p role="alert">{error() || "This review isn’t available to you."}</p>
+          <p role="alert">{error() || "You can’t do this."}</p>
           <div class="flex flex-wrap gap-3">
             <Button onClick={props.onSignIn}>Sign in</Button>
             <Button variant="secondary" onClick={props.onBack}>
@@ -341,7 +341,7 @@ function DanceOperatorQueueView(props: {
           !!detail() &&
           detail()!.state === "awaiting_review"
         }
-        status={detail() ? "Waiting for review." : ""}
+        status={detail() ? "Waiting for a reviewer." : ""}
         onBack={props.onBack}
         onPreview={play}
         onSelect={select}
@@ -393,7 +393,7 @@ export function DanceProductionPage(props: {
       }).catch(error => {
         if (request.signal.aborted) return;
         if (privateAccessLost(error)) { setDenied(true); setStatus("Sign in to view this dance."); props.onAccessLost(); }
-        else setStatus("This dance could not be loaded. Go back and try again.");
+        else setStatus("Couldn’t load this dance. Go back and try again.");
       });
       return;
     }
@@ -417,7 +417,7 @@ export function DanceProductionPage(props: {
       if (request.signal.aborted) return;
       clear();
       if (privateAccessLost(error)) { setDenied(true); setStatus("Sign in to view your recording."); props.onAccessLost(); }
-      else setStatus("Your recording could not be loaded. Go back and try again.");
+      else setStatus("Couldn’t load your recording. Go back and try again.");
     });
   });
   onCleanup(() => { unsubscribe(); request.abort(); loaded()?.source.dispose?.(); });

@@ -1,14 +1,20 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { onCleanup } from "solid-js";
 import { expect, fn, userEvent, within } from "storybook/test";
+import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { LiveRewardWallet } from "../live/rewards.tsx";
 import { WalletPage, type WalletPageProps } from "../live/wallet-page.tsx";
+import { VerifySheet } from "../verification/verify-sheet.tsx";
+import type { LocaleCode } from "../locale.ts";
 import {
   createWalletStoryData,
   type WalletStoryScenario,
 } from "./wallet-story-fixtures.ts";
 
-function WalletRouteFixture(props: { scenario: WalletStoryScenario }) {
+function WalletRouteFixture(props: {
+  scenario: WalletStoryScenario;
+  locale?: LocaleCode;
+}) {
   const initialUrl =
     typeof location === "undefined"
       ? null
@@ -17,7 +23,7 @@ function WalletRouteFixture(props: { scenario: WalletStoryScenario }) {
     if (
       initialUrl &&
       typeof location !== "undefined" &&
-      location.pathname === "/verify/very"
+      (location.pathname === "/verify/very" || location.pathname === "/wallet")
     ) {
       history.replaceState(null, "", initialUrl);
     }
@@ -28,6 +34,7 @@ function WalletRouteFixture(props: { scenario: WalletStoryScenario }) {
         csrf="catalog-session"
         onExit={fn()}
         data={createWalletStoryData(props.scenario)}
+        locale={props.locale}
       />
     </div>
   );
@@ -55,6 +62,26 @@ type Story = StoryObj<typeof meta>;
 
 export const Ready: Story = {};
 
+// The shared check over the Wallet. The claim and send screens are unchanged.
+export const ProveHumanOverWallet: Story = {
+  name: "Prove you're human over the Wallet (planned)",
+  render: (args) => (
+    <>
+      <WalletRouteFixture {...args} />
+      <VerifySheet
+        state={{ step: "start" }}
+        device={window.matchMedia("(max-width: 767px)").matches ? "iphone" : "desktop"}
+        onChoose={fn()}
+        onOpenApp={fn()}
+        onBack={fn()}
+        onCancel={fn()}
+        onRetry={fn()}
+        onClose={fn()}
+      />
+    </>
+  ),
+};
+
 export const Loading: Story = {
   args: { scenario: "loading" },
   play: async ({ canvasElement }) => {
@@ -72,6 +99,25 @@ export const LoadFailure: Story = {
     ).toHaveTextContent("Your wallets could not be loaded.");
     await expect(
       within(canvasElement).getByRole("button", { name: "Try again" }),
+    ).toBeEnabled();
+  },
+};
+
+export const UnavailableArabic: Story = {
+  args: { scenario: "failure", locale: "ar" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvasElement.ownerDocument.documentElement).toHaveAttribute(
+      "dir",
+      "ltr",
+    );
+    const alert = await canvas.findByRole("alert", {}, { timeout: 15_000 });
+    await expect(alert).toHaveAttribute("lang", "ar");
+    await expect(alert).toHaveAttribute("dir", "rtl");
+    await expect(alert).toHaveTextContent("المحفظة غير متاحة");
+    await expect(alert).toHaveTextContent("تعذّر تحميل محافظك.");
+    await expect(
+      canvas.getByRole("button", { name: "حاول مرة أخرى" }),
     ).toBeEnabled();
   },
 };
@@ -97,10 +143,10 @@ export const MegapotShares: Story = {
       await canvas.findByRole("group", { name: "Pool winnings" }),
     ).toBeVisible();
     await expect(
-      canvas.getByText(/Drawing pending\. A prize is not guaranteed\./),
+      canvas.getByText(/The drawing hasn’t run\. A prize isn’t guaranteed\./),
     ).toBeVisible();
     await expect(
-      canvas.getByText(/Eligibility is still being checked\./),
+      canvas.getByText(/Still checking if you qualify\./),
     ).toBeVisible();
     await expect(
       canvas.getByText(/Lottery winnings recorded\./),
@@ -171,6 +217,94 @@ export const ClaimWaiting: Story = {
     await expect(
       body.getByRole("button", { name: "Cancel" }),
     ).toBeEnabled();
+  },
+};
+
+export const ClaimFailureRetry: Story = {
+  args: { scenario: "claim-retry" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "Couldn’t confirm the claim. Try again.",
+    );
+    await userEvent.click(canvas.getByRole("button", { name: "Claim" }));
+    await expect(
+      await canvas.findByText("Waiting to be paid. Payments go out daily."),
+    ).toBeVisible();
+  },
+};
+
+export const ClaimExpired: Story = {
+  args: { scenario: "claim-expired" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "This reward can no longer be claimed.",
+    );
+    await expect(canvas.queryByRole("button", { name: "Claim" })).toBeNull();
+  },
+};
+
+// A phone waits for this tap. A computer asks for the code on the Claim click.
+async function tapScanPalmOnPhone(canvasElement: HTMLElement) {
+  if (!deviceRunsVerifierApp()) return;
+  const body = within(canvasElement.ownerDocument.body);
+  await userEvent.click(await body.findByRole("button", { name: "Scan palm" }));
+}
+
+export const ClaimSubjectConflict: Story = {
+  args: { scenario: "claim-conflict" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await tapScanPalmOnPhone(canvasElement);
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "This palm is linked to another account. Your winnings are held. Contact support.",
+    );
+    await expect(canvas.getByText("Held")).toBeVisible();
+  },
+};
+
+export const ClaimOpeningRecovery: Story = {
+  args: { scenario: "claim-opening" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole("button", { name: "Claim" }),
+    );
+    await tapScanPalmOnPhone(canvasElement);
+    await expect(await canvas.findByRole("alert")).toHaveTextContent(
+      "Didn’t open. Press Claim again.",
+    );
+    await expect(canvas.getByRole("button", { name: "Claim" })).toBeEnabled();
+  },
+};
+
+export const RefreshFailureRecovery: Story = {
+  args: { scenario: "refresh-failure" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("$12.40")).toBeVisible();
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Refresh balances" }),
+    );
+    const alert = await canvas.findByRole("alert");
+    await expect(alert).toHaveTextContent(
+      "Your wallet could not be refreshed. Check your connection and try again.",
+    );
+    await expect(alert).not.toHaveTextContent("Failed to fetch");
+    await expect(canvas.getByText("$12.40")).toBeVisible();
+    await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
+    await expect(canvas.queryByRole("alert")).toBeNull();
+    await expect(canvas.getByText("$12.40")).toBeVisible();
   },
 };
 

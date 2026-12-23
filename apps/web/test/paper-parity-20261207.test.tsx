@@ -279,7 +279,7 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
     }
   });
 
-  test("renders Profile unavailable with ErrorState recoverable glyph and working Try again", async () => {
+  test("renders a profile that did not load with ErrorState recoverable glyph and working Try again", async () => {
     const host = mount(() => {
       const integration = makeProfileIntegration({ unavailable: true });
       return (
@@ -303,7 +303,7 @@ describe("Paper parity 2026-12-07: Profile (BCR-0/BOB-0) and Settings (EHX-0)", 
     });
 
     const alert = host.querySelector('[role="alert"]');
-    expect(alert?.textContent).toContain("The profile could not be loaded.");
+    expect(alert?.textContent).toContain("Couldn’t load this profile");
     expect(
       host.querySelector('[data-status-glyph="recoverable"]'),
     ).not.toBeNull();
@@ -616,11 +616,9 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
     )!;
     expect(waitingDialog.textContent).toContain("Claim 5.00 test USDm");
     expect(waitingDialog.textContent).toContain(
-      "Waiting for Very. Come back here when you're done.",
+      "Waiting for Very. Come back here when you’re done.",
     );
-    expect(waitingDialog.textContent).toContain(
-      "You'll return to harbor.8s28 and this win.",
-    );
+    expect(waitingDialog.textContent).not.toContain("return to harbor.8s28");
     const panel = waitingDialog.querySelector("[data-very-verifier-panel]");
     expect(panel).not.toBeNull();
     expect(panel!.textContent).toContain("Scan with the Very app");
@@ -861,10 +859,10 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       try {
         const { wallet, requests, sheet } = await heldCode();
         await vi.advanceTimersByTimeAsync(18_000);
-        expect(sheet.textContent).not.toContain("too long");
+        expect(sheet.textContent).not.toContain("Couldn’t load the code");
         expect(requests[0]!.signal?.aborted).toBe(false);
         await vi.advanceTimersByTimeAsync(2_000);
-        expect(sheet.textContent).toContain("The code took too long to load.");
+        expect(sheet.textContent).toContain("Couldn’t load the code. Try again.");
         expect(requests[0]!.signal?.aborted).toBe(true);
         expect(requests).toHaveLength(1);
 
@@ -962,7 +960,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
         poll: () => (expired ? expire() : pendingNativeCode()),
       });
       await press(wallet.host, "Claim");
-      const sheet = await codeSheet("This code expired. Your winnings stay held.");
+      const sheet = await codeSheet("Code expired. Your winnings are held.");
       expect(sheet.querySelector("img")).toBeNull();
       expect(wallet.intent).toHaveBeenCalledTimes(1);
 
@@ -1003,10 +1001,10 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       let expired = true;
       const poll = vi.fn(() => (expired ? expire() : pendingNativeCode()));
       const wallet = nativeWallet({ poll });
-      const sheet = await codeSheet("This code expired. Your winnings stay held.");
+      const sheet = await codeSheet("Code expired. Your winnings are held.");
       expect(poll).toHaveBeenCalledTimes(1);
       expect(wallet.intent).not.toHaveBeenCalled();
-      expect(wallet.host.textContent).not.toContain("no longer available");
+      expect(wallet.host.textContent).not.toContain("can no longer be claimed");
 
       expired = false;
       await press(sheet, "New code");

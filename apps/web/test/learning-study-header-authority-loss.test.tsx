@@ -13,7 +13,7 @@ const walletA = `0x${"a".repeat(40)}`,
 const oldId = "11111111-1111-4111-8111-111111111111";
 const newId = "22222222-2222-4222-8222-222222222222";
 const changed =
-  "You are signed in with a different account. Reload to continue.";
+  "This changed. Reload to continue.";
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   cleanup.splice(0).forEach((dispose) => dispose());
@@ -365,7 +365,7 @@ for (const mode of ["open", "reconcile"] as const)
     expect(api.counts().attempts).toBe(1);
     expect(api.counts().uploads).toBe(mode === "reconcile" ? 1 : 0);
     expect(api.starts).toEqual([]);
-    expect(app.host.textContent).not.toContain("still being checked");
+    expect(app.host.textContent).not.toContain("Still working. Try again in a moment.");
     await vi.waitFor(() => expect(api.readBody).toHaveBeenCalledOnce());
     api.finish();
     await api.consumed;
@@ -420,7 +420,7 @@ test("ordinary503 body latency keeps the actual completed result and original re
   await api.consumed;
   await vi.waitFor(() =>
     expect(app.host.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
-      "A new lesson could not start. Try again.",
+      "That didn’t work. Try again.",
     ),
   );
   expect(app.host.textContent).toContain("3/4");

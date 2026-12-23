@@ -7,7 +7,6 @@ import { Dynamic, type JSX } from "@solidjs/web";
 import { CommunityNavigation } from "./community-navigation.tsx";
 import type {
   ApplicationNavigationScope,
-  CommunityNavigationState,
   NavigationCommunity,
 } from "./navigation-model.ts";
 import { IconPerson, handleInitial } from "./profile-avatar.tsx";
@@ -42,12 +41,10 @@ export interface AppSidebarProps {
   brandLabel?: string;
   homeAriaLabel?: string;
   primaryItems?: readonly SidebarItem[];
-  communityState?: CommunityNavigationState;
   navigationScope?: ApplicationNavigationScope;
   communities?: readonly NavigationCommunity[];
   currentPath?: string;
   onNavigateCommunity?: (href: string) => void;
-  onRetryCommunities?: () => void;
   class?: string;
   collapsed?: boolean;
   mediaAction?: JSX.Element;
@@ -202,19 +199,12 @@ export function AppSidebar(props: AppSidebarProps) {
             </For>
           </div>
         </Show>
-        <Show
-          when={
-            props.navigationScope?.kind === "community" ||
-            (props.communityState && props.communityState.kind !== "hidden")
-          }
-        >
+        <Show when={props.navigationScope?.kind === "community"}>
           <CommunityNavigation
-            state={props.communityState ?? { kind: "hidden" }}
             scope={props.navigationScope}
             communities={props.communities}
             currentPath={props.currentPath}
             onNavigate={(href) => props.onNavigateCommunity?.(href)}
-            onRetry={() => props.onRetryCommunities?.()}
           />
         </Show>
       </nav>

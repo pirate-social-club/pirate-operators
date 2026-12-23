@@ -2,6 +2,22 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { catalogFor, directionOf, localeBootScript, message } from "../src/locale.ts";
+import {
+  liveStatusLocale,
+  liveStatusLocaleAttrs,
+} from "../src/live-status-locale.ts";
+import {
+  playbackStatusCatalog,
+  playbackStatusMessage,
+} from "../src/shell/player/playback-locale.ts";
+import {
+  liveWatchStatusCatalog,
+  liveWatchStatusMessage,
+} from "../src/media/live-watch-locale.ts";
+import {
+  walletStatusCatalog,
+  walletStatusMessage,
+} from "../src/wallet/wallet-status-locale.ts";
 
 function boot(search: string, languages: string[], saved: string | null, storageThrows = false) {
   const stored = new Map<string, string>(saved === null ? [] : [["pirate.ui-language", saved]]);
@@ -38,4 +54,28 @@ test("catalogs and direction", () => {
   assert.equal(directionOf("en"), "ltr");
   assert.equal(message(catalogFor("en"), "signInOn", { host: "a.example" }), "Sign in on a.example");
   assert.equal(catalogFor("xx").home, "Home");
+});
+
+test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
+  assert.equal(liveStatusLocale("?lang=ar"), "ar");
+  assert.equal(liveStatusLocale("?foo=1&lang=AR"), "ar");
+  assert.equal(liveStatusLocale(""), "en");
+  assert.equal(liveStatusLocale("?lang=en"), "en");
+  assert.equal(liveStatusLocale("?lang=ar-EG"), "en");
+  assert.equal(liveStatusLocale("?lang=fr"), "en");
+  assert.deepEqual(liveStatusLocaleAttrs("ar"), { lang: "ar", dir: "rtl" });
+  assert.deepEqual(liveStatusLocaleAttrs("en"), { lang: "en", dir: "ltr" });
+  for (const [en, ar] of [
+    [playbackStatusCatalog("en"), playbackStatusCatalog("ar")],
+    [liveWatchStatusCatalog("en"), liveWatchStatusCatalog("ar")],
+    [walletStatusCatalog("en"), walletStatusCatalog("ar")],
+  ] as const) {
+    for (const key of Object.keys(en)) {
+      const value = (ar as Record<string, string>)[key];
+      assert.ok(value && value.trim().length > 0, `Missing Arabic entry for ${key}`);
+    }
+  }
+  assert.equal(playbackStatusMessage("ar", "accessShort"), "تعذّر التشغيل");
+  assert.equal(liveWatchStatusMessage("en", "tryAgain"), "Try again");
+  assert.equal(walletStatusMessage("ar", "tryAgain"), "حاول مرة أخرى");
 });

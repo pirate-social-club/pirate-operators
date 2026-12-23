@@ -203,7 +203,7 @@ test("a payer review waits for the reserved price and refuses a new one", async 
   expect(ui.text()).toMatch(/updating its storage price/);
   expect(ui.text()).toMatch(/order hasn’t changed/);
   await advance(5_000);
-  expect(ui.text()).toMatch(/price changed after this order was reserved/i);
+  expect(ui.text()).toMatch(/price changed, so this can’t be paid/i);
   expect(ui.text()).toMatch(/new invitation/);
   expect(ui.button("Connect wallet")).toBeUndefined();
   await advance(300_000);
@@ -250,7 +250,7 @@ test("the payer sees the old and new allowance before choosing to change it", as
   // A price update between the review and the click never opens the wallet.
   script[reviewPath] = [wait("price_update")];
   await ui.click("Change approval");
-  await appears(() => ui.text().includes("Swarm prices are updating"), "price notice");
+  await appears(() => ui.text().includes("Prices are updating. Nothing was sent"), "price notice");
   expect(sends).toEqual([]);
   delete script[reviewPath];
   await advance(60_000);

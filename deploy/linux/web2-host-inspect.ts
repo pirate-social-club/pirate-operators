@@ -23,7 +23,7 @@ import {
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../../packages/community/owner-policy.ts";
 import { jobSteps, type PublicationStep } from "../../packages/community/publication-store.ts";
-import { OUTDATED_HIDE, UNFINISHED_PUBLIC_REMOVAL } from "../../packages/community-media/public-removal.ts";
+import { UNFINISHED_PUBLIC_REMOVAL } from "../../packages/community-media/public-removal.ts";
 import {
   privateDirectory,
   processIdentity,
@@ -915,7 +915,6 @@ async function inspectPublications(
   const lowBalanceJobIds = new Set<string>();
   let mediaTableRead = false;
   let pendingRemovals = 0;
-  let outdatedRemovals = 0;
 
   function collectLowBalanceJobs(db: DatabaseSync) {
     const rows = db.prepare(
@@ -1155,12 +1154,9 @@ async function inspectPublications(
       const tables = new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name));
       if (expectedCommunityId !== null && tables.has("community_media")) {
         const row = db.prepare(
-          `SELECT count(CASE WHEN NOT ${OUTDATED_HIDE} THEN 1 END) AS pending,
-             count(CASE WHEN ${OUTDATED_HIDE} THEN 1 END) AS outdated
-           FROM community_media WHERE lower(community_id)=? AND ${UNFINISHED_PUBLIC_REMOVAL}`,
-        ).get(expectedCommunityId) as { pending: number; outdated: number };
+          `SELECT count(*) AS pending FROM community_media WHERE lower(community_id)=? AND ${UNFINISHED_PUBLIC_REMOVAL}`,
+        ).get(expectedCommunityId) as { pending: number };
         pendingRemovals += Number(row.pending);
-        outdatedRemovals += Number(row.outdated);
         mediaTableRead = true;
       }
       if (!tables.has("publication_jobs")) return;
@@ -1200,18 +1196,11 @@ async function inspectPublications(
       explanation: `${pendingRemovals} removal${pendingRemovals === 1 ? "" : "s"} of public videos unfinished. Do not change the configuration.`,
     });
   }
-  if (outdatedRemovals > 0) {
-    explanations.push({
-      stage: "public_removals", field: "community_media", code: "video_hide_outdated",
-      explanation: `${outdatedRemovals} removal${outdatedRemovals === 1 ? "" : "s"} of public videos need a later release to finish.`,
-    });
-  }
   return {
     publications: { databasePresent: dbFiles.length > 0, totalJobs, countsByPhase },
-    // Null means unknown, as below. A removal is in one of the two counts.
+    // Null means unknown, as below.
     publicRemovals: {
       pending: mediaTableRead ? pendingRemovals : null,
-      outdated: mediaTableRead ? outdatedRemovals : null,
     },
     job: foundJob as ReturnType<typeof buildJobView> | null,
     // Null means unknown: no signed community to match, or no job table to read.

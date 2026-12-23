@@ -5,10 +5,12 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
+import { songSavedOnServer } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 export type { SongUploadProgress };
 import {
   CATALOG_RELEASE_POLICY,
+  SONG_BYTES,
   requiresDeclaredRating,
   fileHash,
   mp3Issue,
@@ -22,9 +24,16 @@ import {
 } from "./community-http.ts";
 import {
   createScopedBrowserStorage,
+  decodeStoredFile,
+  encodeStoredFile,
+  isStoredFileBytes,
+  ReleaseChanged,
+  UnsupportedFileWrite,
   type ScopedStorage,
+  type StoredFileBytes,
   type BrowserStoragePlatform,
 } from "./community-browser-storage.ts";
+import { MAX_ARTWORK_BYTES } from "../../../../packages/community/artwork-image.ts";
 
 import {
   savedCover,
@@ -32,6 +41,24 @@ import {
   validCover,
   type SavedCover,
 } from "./community-song-cover.ts";
+
+/** A validation message written for the song form. */
+export class SongFormError extends Error {}
+/** The community is still working on an earlier attempt, or clearing it away. */
+export const STILL_FINISHING = "Still finishing the last upload. Try again in a few minutes.";
+/** The author stopped the post, or left while it was running. Nothing went wrong. */
+export class ReleaseStopped extends Error {
+  constructor() {
+    super("Release paused; continue the same saved release explicitly.");
+  }
+}
+/** The form came from a saved copy that another tab has since finished with.
+ * Posting it again would be a second upload of the same song. */
+export class SavedCopyGone extends SongFormError {
+  constructor() {
+    super("This song was finished in another tab.");
+  }
+}
 
 export interface SongReleaseInput {
   title: string;
@@ -82,11 +109,36 @@ export interface CommunitySongDraft {
   pending: SongCommand | null;
   job?: CommunityJobView;
 }
+type StoredSongCover = Omit<SavedCover, "file"> & {
+  file: File | StoredFileBytes | null;
+};
+type StoredSongDraft = Omit<CommunitySongDraft, "files" | "cover"> & {
+  files: {
+    audio: File | StoredFileBytes;
+    instrumental: File | StoredFileBytes;
+    vocals: File | StoredFileBytes;
+  };
+  cover?: StoredSongCover;
+};
+
+const boundedSongFile = (value: File | StoredFileBytes, maxBytes: number) =>
+  value instanceof File
+    ? Number.isSafeInteger(value.size) && value.size > 0 && value.size <= maxBytes
+    : isStoredFileBytes(value, maxBytes);
+
+const validStoredCover = (cover: StoredSongCover | undefined) =>
+  !cover ||
+  (cover.file === null
+    ? cover.sha256 === null
+    : boundedSongFile(cover.file, MAX_ARTWORK_BYTES) &&
+      typeof cover.sha256 === "string");
+
 export function createBrowserSongStorage(
   owner: CommunityOwner,
   platform?: BrowserStoragePlatform,
-) {
-  return createScopedBrowserStorage<CommunitySongDraft>({
+): ScopedStorage<CommunitySongDraft> {
+  let useBytes = false;
+  const store = createScopedBrowserStorage<StoredSongDraft>({
     accountId: owner.accountId,
     communityId: owner.communityId,
     kind: "song",
@@ -100,12 +152,124 @@ export function createBrowserSongStorage(
           draft.files.audio,
           draft.files.instrumental,
           draft.files.vocals,
-        ].every((file) => file instanceof File) ||
-        !validCover(draft.cover)
+        ].every((file) => boundedSongFile(file, SONG_BYTES)) ||
+        !validStoredCover(draft.cover)
       )
         throw new Error("Saved release File/authority is unavailable.");
     },
   });
+  // Translate only storage failures. Errors from work inside the exclusive
+  // lock may be upload or validation failures and need their own handling.
+  function storageError(failure: unknown, message: string): never {
+    throw new SongFormError(failure instanceof ReleaseChanged
+      ? "This song changed in another tab. Reload to continue."
+      : message);
+  }
+  const decodeDraft = (draft: StoredSongDraft): CommunitySongDraft => {
+    const { cover, ...rest } = draft;
+    const audio = draft.files.audio;
+    const instrumental = draft.files.instrumental;
+    const vocals = draft.files.vocals;
+    const coverFile = cover?.file;
+    if (
+      !(audio instanceof File) ||
+      !(instrumental instanceof File) ||
+      !(vocals instanceof File) ||
+      (coverFile !== undefined && coverFile !== null && !(coverFile instanceof File))
+    ) {
+      useBytes = true;
+    }
+    return {
+      ...rest,
+      files: {
+        audio: decodeStoredFile(audio),
+        instrumental: decodeStoredFile(instrumental),
+        vocals: decodeStoredFile(vocals),
+      },
+      ...(cover
+        ? {
+            cover: {
+              ...cover,
+              file:
+                cover.file === null
+                  ? null
+                  : decodeStoredFile(cover.file),
+            },
+          }
+        : {}),
+    };
+  };
+  const encodeDraft = async (
+    draft: CommunitySongDraft,
+  ): Promise<StoredSongDraft> => {
+    const [audio, instrumental, vocals, coverFile] = await Promise.all([
+      encodeStoredFile(draft.files.audio),
+      encodeStoredFile(draft.files.instrumental),
+      encodeStoredFile(draft.files.vocals),
+      draft.cover?.file ? encodeStoredFile(draft.cover.file) : Promise.resolve(null),
+    ]);
+    return {
+      ...draft,
+      files: { audio, instrumental, vocals },
+      ...(draft.cover
+        ? {
+            cover: {
+              ...draft.cover,
+              file: draft.cover.file ? coverFile : null,
+            },
+          }
+        : {}),
+    };
+  };
+  return {
+    exclusive: store.exclusive,
+    load: () =>
+      store
+        .load()
+        .then((value) => (value ? decodeDraft(value) : null))
+        .catch((failure) =>
+          storageError(
+            failure,
+            "Couldn’t check your saved song. Check browser storage and try again.",
+          ),
+        ),
+    save: async (value: CommunitySongDraft) => {
+      try {
+        if (
+          ![
+            value.files.audio,
+            value.files.instrumental,
+            value.files.vocals,
+          ].every((file) => boundedSongFile(file, SONG_BYTES)) ||
+          !validCover(value.cover) ||
+          (value.cover?.file && !boundedSongFile(value.cover.file, MAX_ARTWORK_BYTES))
+        ) {
+          throw new Error("Saved release File/authority is unavailable.");
+        }
+        if (!useBytes) {
+          try {
+            await store.save(value);
+            return;
+          } catch (error) {
+            if (!(error instanceof UnsupportedFileWrite)) throw error;
+          }
+        }
+        await store.save(await encodeDraft(value));
+        useBytes = true;
+      } catch (failure) {
+        storageError(
+          failure,
+          "Couldn’t save this song in your browser. Check free space and try again.",
+        );
+      }
+    },
+    remove: () =>
+      store
+        .remove()
+        .catch((failure) =>
+          storageError(failure, "Couldn’t remove the saved song. Try again."),
+        ),
+  };
 }
 const id = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9:_-]{1,128}$/.test(value);
@@ -175,10 +339,7 @@ export class CommunitySongController {
   }
   private assertActive() {
     this.owner.assert();
-    if (this.operationGeneration !== this.generation)
-      throw new Error(
-        "Release paused; continue the same saved release explicitly.",
-      );
+    if (this.operationGeneration !== this.generation) throw new ReleaseStopped();
   }
   private require() {
     if (!this.record) throw new Error("No saved release.");
@@ -233,10 +394,10 @@ export class CommunitySongController {
   }
   private async capture(input: SongReleaseInput, rating: "general" | "adult" = "general") {
     if (!songCapability(this.owner.current).allowed)
-      throw new Error(songCapability(this.owner.current).reason);
+      throw new SongFormError(songCapability(this.owner.current).reason);
     for (const file of [input.file, input.instrumental, input.vocals]) {
       const issue = mp3Issue(file);
-      if (issue) throw new Error(issue);
+      if (issue) throw new SongFormError(issue);
     }
     if (
       !input.title.trim() ||
@@ -246,13 +407,13 @@ export class CommunitySongController {
       !/^(und|[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$/.test(input.language) ||
       input.lyrics.split(/\r?\n/).filter((line) => line.trim()).length > 2000
     )
-      throw new Error("Check the title, lyrics and language.");
+      throw new SongFormError("Check the title and lyrics.");
     const policy = this.owner.current.capabilities.policyVersion;
     let terms: { revision: 1; allowsDerivatives: boolean } | undefined;
     if (policy === CATALOG_RELEASE_POLICY) {
       if (typeof input.allowsDerivatives !== "boolean")
-        throw new Error(
-          "Choose whether derivative use is allowed before reserving this release.",
+        throw new SongFormError(
+          "This song’s reuse setting is missing. Start again.",
         );
       terms = { revision: 1, allowsDerivatives: input.allowsDerivatives };
     }
@@ -300,7 +461,13 @@ export class CommunitySongController {
         "Publishing authority or captured release policy changed.",
       );
     await this.save({ ...this.require(), pending: kind });
-    this.assertActive();
+    try {
+      this.assertActive();
+    } catch (error) {
+      // A publish request that was never sent must not be remembered as sent.
+      if (kind === "seal") await this.save({ ...this.require(), pending: null });
+      throw error;
+    }
     const reply = await request();
     await this.save({ ...accept(reply), pending: null }); // Save even a late canonical reply.
     this.assertActive();
@@ -558,81 +725,126 @@ export class CommunitySongController {
         },
       );
     } catch (error) {
+      // The song is sealed or its upload is being removed, so no other cover
+      // would do better. A later try finds out which.
+      if (
+        error instanceof CommunityPortError &&
+        error.status === 409 &&
+        error.code === "artwork_already_final"
+      )
+        throw new SongFormError(STILL_FINISHING);
       // The author can change the cover; trying the same one again cannot work.
       if (
         error instanceof CommunityPortError &&
         [400, 409, 413, 415].includes(error.status)
       )
-        throw new Error("That cover art wasn’t accepted. Replace or remove it.");
+        throw new SongFormError("That image didn’t work. Choose another.");
       throw error;
     } finally {
       this.uploadAbort = undefined;
     }
   }
-  prepare(input?: SongReleaseInput) {
+  /** Save the song in this browser, or check the form against the saved copy. */
+  private async saveInput(input?: SongReleaseInput) {
+    if (!this.record) {
+      if (!input) throw new SongFormError("Add the full song, instrumental and vocals.");
+      const captured = await this.capture(input);
+      const cover = await savedCover(undefined, input.cover);
+      this.assertActive();
+      await this.save({
+        version: "pirate.community-song-draft/1",
+        accountId: this.owner.accountId,
+        communityId: this.owner.communityId,
+        authorId: this.owner.authorId,
+        requestId: crypto.randomUUID(),
+        ...captured,
+        ...(cover ? { cover } : {}),
+        master: false,
+        stems: { instrumental: false, vocals: false },
+        pending: null,
+      });
+    } else if (input) {
+      const next = await this.capture(input, this.record.body.rating);
+      if (
+        next.bodyDigest !== this.record.bodyDigest ||
+        next.hashes.instrumental !== this.record.hashes.instrumental ||
+        next.hashes.vocals !== this.record.hashes.vocals
+      )
+        throw new SongFormError(
+          "Finish your saved song, or start again.",
+        );
+      const cover = await savedCover(this.record.cover, input.cover);
+      if (cover !== this.record.cover && !this.record.jobId)
+        await this.save({ ...this.record, cover });
+    }
+  }
+  /** Run one step that writes. `held` is whether the caller was looking at a
+   * saved copy: if it has gone since, nothing new is started from that form. */
+  private write<T>(work: () => Promise<T>) {
+    const held = this.record !== null;
     return this.exclusive(async () => {
+      if (held && !this.record) throw new SavedCopyGone();
       if (this.record) this.reportUploadProgress(this.record);
       else this.progress({ completedFiles: 0, totalFiles: 3 });
       try {
-        if (!this.record) {
-          if (!input) throw new Error("Choose the recording and stems first.");
-          const captured = await this.capture(input);
-          const cover = await savedCover(undefined, input.cover);
-          this.assertActive();
-          await this.save({
-            version: "pirate.community-song-draft/1",
-            accountId: this.owner.accountId,
-            communityId: this.owner.communityId,
-            authorId: this.owner.authorId,
-            requestId: crypto.randomUUID(),
-            ...captured,
-            ...(cover ? { cover } : {}),
-            master: false,
-            stems: { instrumental: false, vocals: false },
-            pending: null,
-          });
-        } else if (input) {
-          const next = await this.capture(input, this.record.body.rating);
-          if (
-            next.bodyDigest !== this.record.bodyDigest ||
-            next.hashes.instrumental !== this.record.hashes.instrumental ||
-            next.hashes.vocals !== this.record.hashes.vocals
-          )
-            throw new Error(
-              "Finish the saved release before choosing another recording or policy.",
-            );
-          const cover = await savedCover(this.record.cover, input.cover);
-          if (cover !== this.record.cover && !this.record.jobId)
-            await this.save({ ...this.record, cover });
-        }
-        if (this.require().jobId) return this.require();
-        await this.prepareSaved();
-        return this.require();
+        return await work();
       } finally {
         this.progress(null);
       }
     });
   }
+  prepare(input?: SongReleaseInput) {
+    return this.write(async () => {
+      await this.saveInput(input);
+      if (this.require().jobId) return this.require();
+      await this.prepareSaved();
+      return this.require();
+    });
+  }
+  private async publishSaved(onPublishing?: () => void) {
+    await this.prepareSaved();
+    const draft = this.require();
+    if (draft.jobId) return;
+    try {
+      await this.command(
+        "seal",
+        () => {
+          onPublishing?.();
+          return this.http<{ jobId: string; postId: string }>(
+            `/api/uploads/${draft.submissionId}/seal`,
+            jsonWrite({}),
+          );
+        },
+        (reply) => {
+          if (!id(reply.jobId) || reply.postId !== draft.postId)
+            throw new Error("Seal reply changed submission identity.");
+          return { ...this.require(), jobId: reply.jobId };
+        },
+      );
+    } catch (error) {
+      // A refusal that was answered made no job. A lost reply might have.
+      if (
+        error instanceof CommunityPortError &&
+        error.status >= 400 && error.status < 500 && error.status !== 408
+      )
+        await this.save({ ...this.require(), pending: null });
+      throw error;
+    }
+  }
   publish() {
     return this.exclusive(async () => {
       if (!this.record) throw new Error("Prepare the saved release first.");
-      if (!this.require().jobId) {
-        await this.prepareSaved();
-        const draft = this.require();
-        if (!draft.jobId)
-          await this.command(
-            "seal",
-            () =>
-              this.http<{ jobId: string; postId: string }>(
-                `/api/uploads/${draft.submissionId}/seal`,
-                jsonWrite({}),
-              ),
-            (reply) => {
-              if (!id(reply.jobId) || reply.postId !== draft.postId)
-                throw new Error("Seal reply changed submission identity.");
-              return { ...this.require(), jobId: reply.jobId };
-            },
-          );
+      if (!this.require().jobId) await this.publishSaved();
+      return this.observeSaved();
+    });
+  }
+  /** Post: save, upload and publish under one lock, so that a stop at any
+   * point before the publish request leaves the song unpublished. */
+  post(input?: SongReleaseInput, onPublishing?: () => void) {
+    return this.write(async () => {
+      if (!this.record?.jobId) {
+        await this.saveInput(input);
+        await this.publishSaved(onPublishing);
       }
       return this.observeSaved();
     });
@@ -654,7 +866,7 @@ export class CommunitySongController {
       job.submissionId !== draft.submissionId ||
       job.postId !== draft.postId ||
       !phases.includes(job.phase) ||
-      job.resumable !== (job.phase === "uncertain")
+      job.resumable !== (job.phase === "uncertain" && !songSavedOnServer(job))
     )
       throw new Error("Job reply changed saved publication authority.");
     await this.save({
@@ -704,6 +916,14 @@ export class CommunitySongController {
         postHref: `/#song-${draft.postId}`,
       };
     }
+    // Read like a running song, so that it turns published by itself.
+    if (songSavedOnServer(job))
+      return {
+        status: "processing",
+        submissionId: draft.submissionId,
+        phase: "publish",
+        reasonCode: "publication_outdated_posted",
+      };
     if (job.phase === "uncertain")
       return {
         status: "reconciling",
@@ -718,6 +938,7 @@ export class CommunitySongController {
         submissionId: draft.submissionId,
         reasonCode: job.errorCode ?? job.phase,
         retryable: false,
+        ...(job.phase === "held" ? { held: true as const } : {}),
       };
     return {
       status: "processing",
@@ -729,7 +950,9 @@ export class CommunitySongController {
         ? { reasonCode: "publication_fee_exceeds_cap" as const }
         : job.errorCode === "publication_publisher_balance_low"
           ? { reasonCode: "publication_publisher_balance_low" as const }
-          : {}),
+          : job.errorCode === "publication_permission_ended"
+            ? { reasonCode: "publication_permission_ended" as const }
+            : {}),
       ...progress,
     };
   }
@@ -769,15 +992,26 @@ export class CommunitySongController {
       retry: (signal) => this.resume(signal),
     };
   }
+  /** Give up a saved song that was never sent to be published. */
+  discard() {
+    return this.exclusive(async () => {
+      if (!this.record) return;
+      // A publish request whose reply was lost may still post the song.
+      if (this.record.jobId || this.record.pending === "seal")
+        throw new SongFormError("This song was already sent. Check it again.");
+      await this.store.remove();
+      this.record = null;
+      if (this.owner.active() && this.operationGeneration === this.generation)
+        this.changed(null);
+    });
+  }
   close() {
     return this.exclusive(async () => {
       const draft = this.require();
-      if (
-        !draft.jobId ||
-        !draft.job ||
-        !["held", "failed", "published"].includes(draft.job.phase) ||
-        draft.pending
-      )
+      const ended =
+        !!draft.job && ["held", "failed", "published"].includes(draft.job.phase) && !draft.pending;
+      // A song that is already on the chain needs nothing more from this browser.
+      if (!draft.jobId || !draft.job || !(ended || songSavedOnServer(draft.job)))
         throw new Error(
           "The saved release has not reached a known closure point.",
         );

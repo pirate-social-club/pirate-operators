@@ -25,7 +25,7 @@ export default {
     docs: {
       description: {
         component:
-          "Actual source compositions/statechart with simulated decentralized ports and a canvas camera. Owner correction: phone Paper flow; desktop is reference browsing only. Matched captures required at390x844 and1280x800, plus1440 responsive. Tests/renders are UNRUN; no native, provider, persistence, canonical or public-rights acceptance.",
+          "Follow a recording from camera preview through submission on a phone. Desktop users can browse the dance. The examples use a simulated camera and local responses.",
       },
     },
   },

@@ -1,11 +1,13 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { expect, within } from "storybook/test";
 import { ShellCompositionPreview } from "../../test/shell-composition-inputs.tsx";
 
-// Reuses the origin/main Community/Screens/Home feed story structure and
+// Reuses the original community song feed story structure and
 // extends it with loading, error, and long-title first-listen states over the
 // real CommunityAppShell and CommunityPages components.
 const meta = {
-  title: "Community/Screens/Home feed",
+  id: "community-screens-home-feed",
+  title: "Community/Screens/Community song feed",
   tags: ["screen"],
   component: ShellCompositionPreview,
   args: { scenario: "community-song" },
@@ -23,7 +25,15 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-export const WithSongs: Story = {};
+export const WithSongs: Story = {
+  play: async ({ canvasElement }) => {
+    const feed = within(canvasElement);
+    const first = within((await feed.findAllByRole("article"))[0]!);
+    await expect(first.getByRole("link", { name: "Fixture song a" })).toHaveAttribute("href", "/#song-a");
+    await expect(first.getByText(/^User [A-Z0-9]{6}$/)).toBeVisible();
+    await expect(first.queryByRole("group", { name: "Post actions" })).toBeNull();
+  },
+};
 export const LongTitle: Story = { args: { scenario: "community-long-title" } };
 export const Loading: Story = { args: { scenario: "community-loading" } };
 export const InitialLoadUnavailable: Story = {

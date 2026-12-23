@@ -101,10 +101,10 @@ function LockedState(props: { state: Extract<StudyingSurfaceState, { kind: "lock
 
 /**
  * The one result box under a card's content (Paper, Flows/Studying/Session):
- * a coloured border and tint, a check and Correct or a cross and Incorrect,
- * and on a spoken miss what was heard.
+ * a coloured border and tint, with a check and Correct or a cross and
+ * Incorrect. A spoken miss shows only what was heard.
  */
-function StudyResultBox(props: { correct: boolean; heard?: string; label?: string }) {
+function StudyResultBox(props: { correct: boolean; heard?: string }) {
   return (
     <div
       class={cn(
@@ -114,23 +114,31 @@ function StudyResultBox(props: { correct: boolean; heard?: string; label?: strin
       data-study-result={props.correct ? "correct" : "incorrect"}
       role="status"
     >
-      <div class="flex items-center gap-3">
-        <Show when={props.correct} fallback={<IconX aria-hidden="true" class="size-6 shrink-0 text-destructive" />}>
-          <IconCheck aria-hidden="true" class="size-6 shrink-0 text-success" />
-        </Show>
-        <Type
-          as="p"
-          class={cn("text-base font-semibold leading-6", props.correct ? "text-success" : "text-destructive-text")}
-          variant="body-strong"
-        >
-          {props.label ?? (props.correct ? "Correct" : "Incorrect")}
-        </Type>
-      </div>
-      <Show when={props.heard}>
+      <Show
+        when={props.heard}
+        fallback={
+          <div class="flex items-center gap-3">
+            <Show when={props.correct} fallback={<IconX aria-hidden="true" class="size-6 shrink-0 text-destructive" />}>
+              <IconCheck aria-hidden="true" class="size-6 shrink-0 text-success" />
+            </Show>
+            <Type
+              as="p"
+              class={cn("text-base font-semibold leading-6", props.correct ? "text-success" : "text-destructive-text")}
+              variant="body-strong"
+            >
+              {props.correct ? "Correct" : "Incorrect"}
+            </Type>
+          </div>
+        }
+      >
         {heard => (
-          <Type as="p" class="mt-2 text-foreground" data-heard-transcript dir="auto" variant="body">
-            You said: “{heard()}”
-          </Type>
+          <>
+            {/* The colour alone says it was a miss; a screen reader is told. */}
+            <span class="sr-only">Incorrect.</span>
+            <Type as="p" class="text-foreground" data-heard-transcript dir="auto" variant="body">
+              Heard: “{heard()}”
+            </Type>
+          </>
         )}
       </Show>
     </div>
@@ -142,14 +150,10 @@ function SayItBackState(props: { state: Extract<StudyingSurfaceState, { kind: "s
     <div class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 px-4 pb-10 pt-7">
       <StudyPrompt instruction="Say it back:" prompt={props.state.exercise.prompt} />
 
-      {/* A miss reports Incorrect and what was heard; the owner dropped the
-          word diff and the "comes back later" line (Paper, 2026-10-12). */}
+      {/* A miss shows only what was heard; the owner dropped the word diff and
+          the "comes back later" line (Paper, 2026-10-12). */}
       <Show when={props.state.phase === "wrong"}>
-        <StudyResultBox
-          correct={false}
-          heard={props.state.heardTranscript}
-          label={props.state.revealReference ? "Incorrect" : "Incorrect — try again"}
-        />
+        <StudyResultBox correct={false} heard={props.state.heardTranscript} />
       </Show>
       <Show when={props.state.submitError}>
         <Type as="p" class="text-destructive-text" role="alert" variant="caption">

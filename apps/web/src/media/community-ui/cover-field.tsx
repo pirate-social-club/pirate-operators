@@ -9,94 +9,82 @@ import { createObjectUrl } from "../reference/src/features/posts/post-composer/m
 
 export function CoverField(props: {
   file: File | null;
-  /** The picture came out of the recording. */
-  embedded: boolean;
   locked: boolean;
   onChange: (file: File | null) => void;
+  /** A chosen picture is still being made ready; the one before it is still in place. */
+  onPreparing: (preparing: boolean) => void;
 }) {
   const preview = createObjectUrl(() => props.file);
   const [error, setError] = createSignal<string | null>(null);
   let input: HTMLInputElement | undefined;
   let choice = 0;
-  onCleanup(() => choice++);
+  onCleanup(() => {
+    choice++;
+    props.onPreparing(false);
+  });
   async function choose(file: File | undefined) {
     if (!file || props.locked) return;
     const current = ++choice;
     setError(null);
+    props.onPreparing(true);
     try {
       const cover = await prepareCover(file);
       if (current === choice && !props.locked) props.onChange(cover);
     } catch (failure) {
       if (current === choice && failure instanceof CoverError)
         setError(failure.message);
+    } finally {
+      if (current === choice) props.onPreparing(false);
     }
   }
   return (
-    <section>
-      <FieldLabel htmlFor="song-cover" label="Cover art" />
+    <section class="w-[104px] shrink-0">
+      <FieldLabel htmlFor="song-cover" label="Cover" />
       <Show
         when={props.file}
         fallback={
           <button
-            class="flex h-14 w-full cursor-pointer items-center justify-center gap-2 rounded-[var(--radius-lg)] border border-dashed border-input bg-background px-3 text-base text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+            aria-label="Add cover art"
+            class="flex size-[104px] cursor-pointer flex-col items-center justify-center gap-2 rounded-[var(--radius-lg)] border border-dashed border-input bg-background text-base text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             disabled={props.locked}
             onClick={() => input?.click()}
             type="button"
           >
-            <IconImage class="size-5 shrink-0" />
-            <span class="truncate">Add cover art</span>
+            <IconImage aria-hidden="true" class="size-5" />
+            Add
           </button>
         }
       >
-        {(file) => (
-          <div class="flex min-h-16 w-full items-center gap-3 rounded-[var(--radius-lg)] border border-border-soft bg-card px-4 py-3">
+        <div class="relative size-[104px]">
+          <button
+            aria-label="Replace cover art"
+            class="grid size-full cursor-pointer place-items-center overflow-hidden rounded-[var(--radius-lg)] border-0 bg-card p-0 text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+            disabled={props.locked}
+            onClick={() => input?.click()}
+            type="button"
+          >
+            <Show when={preview()} fallback={<IconImage class="size-6" />}>
+              {(url) => (
+                <img alt="" class="size-full object-cover" data-cover-preview src={url()} />
+              )}
+            </Show>
+          </button>
+          <Show when={!props.locked}>
             <button
-              class="flex min-w-0 flex-1 cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-start text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
-              disabled={props.locked}
-              onClick={() => input?.click()}
+              aria-label="Remove cover art"
+              class="absolute bottom-1.5 end-1.5 grid size-8 cursor-pointer place-items-center rounded-full border-0 bg-background/80 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => {
+                choice++;
+                setError(null);
+                props.onPreparing(false);
+                props.onChange(null);
+              }}
               type="button"
             >
-              <span class="grid size-12 shrink-0 place-items-center overflow-hidden rounded-[var(--radius-md)] bg-background text-muted-foreground">
-                <Show when={preview()} fallback={<IconImage class="size-6" />}>
-                  {(url) => (
-                    <img
-                      alt=""
-                      class="size-full object-cover"
-                      data-cover-preview
-                      src={url()}
-                    />
-                  )}
-                </Show>
-              </span>
-              <span class="min-w-0">
-                <Type as="span" class="block truncate" variant="body-strong">
-                  {props.embedded ? "From the audio file" : file().name}
-                </Type>
-                <Type
-                  as="span"
-                  class={props.locked ? "sr-only" : "block truncate text-muted-foreground"}
-                  variant="body"
-                >
-                  Replace<span class="sr-only"> cover art</span>
-                </Type>
-              </span>
+              <IconX class="size-4" />
             </button>
-            <Show when={!props.locked}>
-              <button
-                aria-label="Remove cover art"
-                class="grid size-10 shrink-0 cursor-pointer place-items-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => {
-                  choice++;
-                  setError(null);
-                  props.onChange(null);
-                }}
-                type="button"
-              >
-                <IconX class="size-5" />
-              </button>
-            </Show>
-          </div>
-        )}
+          </Show>
+        </div>
       </Show>
       <Show when={error()}>
         {(message) => (

@@ -201,15 +201,15 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
     expect(abortedReads).toBe(1);
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
-    expect(host.textContent).toContain("Awaiting payment. Payments are processed daily.");
-    expect(host.textContent).not.toContain("Verification is still pending");
+    expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
+    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
 
     // Advancing well past multiple poll intervals must NOT schedule another poll or restore ?claim=.
     await vi.advanceTimersByTimeAsync(12_000);
     expect(pollCalls).toBe(2);
     expect(claimCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
-    expect(host.textContent).not.toContain("Verification is still pending");
+    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
 
     // Full reload at the current URL must keep claim count at 2 (zero extra claim POST).
     while (disposers.length) disposers.pop()!();
@@ -217,7 +217,7 @@ describe("Wallet claim-resume verified poll / refreshWallet abort race", () => {
       <LiveRewardWallet csrf="csrf-race-reload" onExit={() => {}} data={data} />
     ));
     await vi.advanceTimersByTimeAsync(0);
-    expect(reloaded.textContent).toContain("Awaiting payment. Payments are processed daily.");
+    expect(reloaded.textContent).toContain("Waiting to be paid. Payments go out daily.");
     expect(claimCalls).toBe(2);
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
@@ -370,7 +370,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
         claimCalls += 1;
         expired = true;
         throw new CommunityRequestError(
-          "This step could not complete. Retry the same step.",
+          "That didn’t work. Try again.",
           410,
           "reward_credit_expired",
         );
@@ -401,7 +401,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     claimBtn.click();
     await vi.waitFor(() => {
       expect(host.textContent).toContain(
-        "This reward is no longer available to claim.",
+        "This reward can no longer be claimed.",
       );
     });
 
@@ -430,7 +430,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
         intentCalls += 1;
         expired = true;
         throw new CommunityRequestError(
-          "This step could not complete. Retry the same step.",
+          "That didn’t work. Try again.",
           410,
           "reward_credit_expired",
         );
@@ -466,7 +466,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
 
     await vi.waitFor(() => {
       expect(host.textContent).toContain(
-        "This reward is no longer available to claim.",
+        "This reward can no longer be claimed.",
       );
     });
 
@@ -501,7 +501,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
         if (pollCalls >= 2) {
           expired = true;
           throw new CommunityRequestError(
-            "This step could not complete. Retry the same step.",
+            "That didn’t work. Try again.",
             410,
             "reward_credit_expired",
           );
@@ -544,7 +544,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await vi.waitFor(() => {
       expect(host.textContent).toContain(
-        "This reward is no longer available to claim.",
+        "This reward can no longer be claimed.",
       );
     });
 
@@ -553,7 +553,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     expect(location.pathname + location.search).toBe("/wallet");
     expect(host.textContent).not.toContain("0.18 test USDm");
     expect(host.textContent).not.toContain("$0.18");
-    expect(host.textContent).not.toContain("Verification is still pending");
+    expect(host.textContent).not.toContain("Still checking. Your winnings are held.");
     expect(host.textContent).not.toContain("Check palm scan");
 
     // Advance past multiple poll intervals: zero retry requests may be scheduled.
@@ -634,7 +634,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
 
     await vi.waitFor(() => {
       expect(host1.textContent).toContain(
-        "That did not open. Press Claim again in a moment.",
+        "Didn’t open. Press Claim again.",
       );
     });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
@@ -673,7 +673,7 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await vi.waitFor(() => {
       expect(host2.textContent).toContain(
-        "That did not open. Press Claim again in a moment.",
+        "Didn’t open. Press Claim again.",
       );
     });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
@@ -684,5 +684,130 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(intentCalls).toBe(1);
     expect(pollCalls).toBe(2);
+  });
+});
+
+describe("Wallet claimFromRow post-claim refresh failure vs actual claim failure", () => {
+  test("accepted claim followed by dropped refresh updates row to Claimed, shows refresh notice with Try again, and does not claim failure", async () => {
+    let accepted = false;
+    let walletCalls = 0;
+    let claimCalls = 0;
+
+    const data: RewardsData = {
+      wallet: async () => {
+        walletCalls += 1;
+        if (walletCalls === 2) {
+          throw new TypeError("Failed to fetch");
+        }
+        return makeView();
+      },
+      credits: async () => [makeCredit(accepted)],
+      claim: async () => {
+        claimCalls += 1;
+        accepted = true;
+        return { outcome: "accepted", credit: makeCredit(true) };
+      },
+      intent: async () => {
+        throw Error("unused");
+      },
+      poll: async () => {
+        throw Error("unused");
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-claim-refresh-drop" onExit={() => {}} data={data} />
+    ));
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
+    });
+
+    const claimBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Claim",
+    )!;
+    claimBtn.click();
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
+    });
+    expect(claimCalls).toBe(1);
+    expect(
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Claim",
+      ),
+    ).toBeUndefined();
+    expect(host.textContent).not.toContain("Couldn’t confirm the claim");
+    expect(host.textContent).not.toContain("Failed to fetch");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+      "Your wallet could not be refreshed. Check your connection and try again.",
+    );
+
+    const retryBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Try again",
+    )!;
+    expect(retryBtn).toBeDefined();
+    retryBtn.click();
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    });
+    expect(claimCalls).toBe(1);
+    expect(walletCalls).toBe(3);
+    expect(host.textContent).toContain("Waiting to be paid. Payments go out daily.");
+  });
+
+  test("a claim that actually fails still reports Claiming failed and keeps the Claim button", async () => {
+    let claimCalls = 0;
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(false)],
+      claim: async () => {
+        claimCalls += 1;
+        throw new TypeError("Failed to fetch");
+      },
+      intent: async () => {
+        throw Error("unused");
+      },
+      poll: async () => {
+        throw Error("unused");
+      },
+      operator: async () => {
+        throw Error("unused");
+      },
+      operation: async () => {
+        throw Error("unused");
+      },
+    };
+
+    const host = mount(() => (
+      <LiveRewardWallet csrf="csrf-claim-actual-fail" onExit={() => {}} data={data} />
+    ));
+    await vi.waitFor(() => {
+      expect(host.querySelector("[data-wallet-hub]")).not.toBeNull();
+    });
+
+    const claimBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Claim",
+    )!;
+    claimBtn.click();
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+        "Couldn’t confirm the claim. Try again.",
+      );
+    });
+    expect(claimCalls).toBe(1);
+    expect(host.textContent).not.toContain("Waiting to be paid. Payments go out daily.");
+    expect(
+      Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Claim",
+      )?.disabled,
+    ).toBe(false);
   });
 });

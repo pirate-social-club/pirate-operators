@@ -30,7 +30,9 @@ async function storageSlot(identity: string) {
 export async function pendingStoragePurchase(order: string, payer: string) {
   const value = localStorage.getItem(await storageSlot(order + ":" + payer.toLowerCase()));
   if (value === null || /^approve:0x(?!0{64}$)[a-f0-9]{64}$/.test(value)) return;
-  return /^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(value) ? "submitted" : "unknown";
+  if (/^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(value)) return { action: "buy", hash: value.slice(4) } as const;
+  if (value === "buy:?") return { action: "buy", hash: undefined } as const;
+  return { action: "unknown" } as const;
 }
 
 export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryBrowser) {
@@ -62,10 +64,13 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     },
   });
 
-  // The controller checks its own approval. After reload, repeat that read for
-  // the stored hash before showing a buy estimate and again on the buy click.
-  async function receiptBlock(hash: string, deadline: number, action: Action = "approve"): Promise<WalletResult | undefined> {
-    const active = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))]);
+  async function withReader<T>(
+    deadline: number,
+    work: (read: (method: string, params?: string[]) => Promise<unknown>) => Promise<T>,
+  ): Promise<T> {
+    const timer = new AbortController();
+    const active = AbortSignal.any([signal, timer.signal]);
+    const timeout = setTimeout(() => timer.abort(), Math.max(0, deadline - Date.now()));
     function guard() {
       active.throwIfAborted();
       if (options.current() !== true || options.visible() !== true || Date.now() >= deadline)
@@ -83,16 +88,49 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
         guard();
       }
     }
-    if (await read("eth_chainId") !== "0x64") return { state: "chain" };
-    const result = await read("eth_getTransactionReceipt", [hash]);
-    if (result === null) return { state: "pending", action, hash };
-    const r = result as Record<string, unknown>;
-    if (!r || r.transactionHash !== hash || typeof r.from !== "string" || r.from.toLowerCase() !== payer ||
-        typeof r.to !== "string" ||
-        r.to.toLowerCase() !== (action === "approve" ? token : reviewed.funding.contractAddress) ||
-        (r.status !== "0x1" && r.status !== "0x0")) return { state: "unavailable" };
-    if (action === "buy") return { state: r.status === "0x1" ? "purchase_mined" : "purchase_failed", hash };
-    if (r.status !== "0x1") return { state: "approval_failed" };
+    try { return await work(read); }
+    finally { clearTimeout(timeout); }
+  }
+
+  // The controller checks its own approval. After reload, repeat that read for
+  // the stored hash before showing a buy estimate and again on the buy click.
+  async function receiptBlock(hash: string, deadline: number, action: Action = "approve"): Promise<WalletResult | undefined> {
+    return await withReader(deadline, async (read) => {
+      if (await read("eth_chainId") !== "0x64") return { state: "chain" };
+      const result = await read("eth_getTransactionReceipt", [hash]);
+      if (result === null) return { state: "pending", action, hash };
+      const r = result as Record<string, unknown>;
+      if (!r || r.transactionHash !== hash || typeof r.from !== "string" || r.from.toLowerCase() !== payer ||
+          typeof r.to !== "string" ||
+          r.to.toLowerCase() !== (action === "approve" ? token : reviewed.funding.contractAddress) ||
+          (r.status !== "0x1" && r.status !== "0x0")) return { state: "unavailable" };
+      if (action === "buy") return { state: r.status === "0x1" ? "purchase_mined" : "purchase_failed", hash };
+      if (r.status !== "0x1") return { state: "approval_failed" };
+    });
+  }
+
+  async function connectForReceipt(deadline: number): Promise<WalletResult> {
+    try {
+      return await withReader(deadline, async (read) => {
+        const requested = await read("eth_requestAccounts");
+        if (!Array.isArray(requested) || typeof requested[0] !== "string" ||
+            requested[0].toLowerCase() !== payer) return { state: "account" };
+        if (await read("eth_chainId") !== "0x64") return { state: "chain" };
+        const accounts = await read("eth_accounts");
+        if (!Array.isArray(accounts) || typeof accounts[0] !== "string" ||
+            accounts[0].toLowerCase() !== payer) return { state: "account" };
+        if (await read("eth_getCode", [payer, "latest"]) !== "0x") return { state: "not_eoa" };
+        return { state: "connected" };
+      });
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+      if (code === 4001) return { state: "rejected" };
+      if (code === -32002) return { state: "pending" };
+      if (signal.aborted) return { state: "cancelled" };
+      if (options.current() !== true) return { state: "stale" };
+      if (options.visible() !== true) return { state: "hidden" };
+      return { state: "unavailable" };
+    }
   }
 
   async function run(intent: Intent): Promise<WalletResult> {
@@ -103,7 +141,15 @@ export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryB
     checked = undefined;
     let sent: Action | undefined;
     try {
-      if (intent === "connect") return await wallet.connect();
+      if (intent === "connect") {
+        const key = await storageSlot(identity);
+        const store = browser ? browser.localStorage : window.localStorage;
+        const before = store.getItem(key);
+        if (before !== null && /^buy:0x(?!0{64}$)[a-f0-9]{64}$/.test(before)) {
+          return await connectForReceipt(Date.now() + 60_000);
+        }
+        return await wallet.connect();
+      }
       const key = await storageSlot(identity);
       const locks: RecoveryBrowser["locks"] = browser ? browser.locks : navigator.locks;
       return await locks.request(key, { mode: "exclusive", ifAvailable: true }, async (lock): Promise<WalletResult> => {

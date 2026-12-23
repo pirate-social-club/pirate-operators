@@ -8,6 +8,7 @@ import type {
   KaraokeAttemptView,
 } from "../src/karaoke/operator-karaoke-adapter.ts";
 import { KARAOKE_START_UNKNOWN_MESSAGE } from "../src/karaoke/operator-karaoke-adapter.ts";
+import { ShownError } from "../src/ui/readable-error.ts";
 import type {
   UseKaraokeCaptureOptions,
   UseKaraokeCaptureResult,
@@ -240,7 +241,7 @@ test("a pending publication says so plainly, and Check again re-reads the same r
   vi.mocked(service.attempt).mockRejectedValueOnce(new TypeError("Failed to fetch"));
   checkAgain(host)!.click();
   await vi.waitFor(() =>
-    expect(host.textContent).toContain("Couldn't check right now."),
+    expect(host.textContent).toContain("Couldn’t load your result."),
   );
   expect(host.textContent).toContain("Your result is saved but not published yet.");
   vi.mocked(service.attempt).mockResolvedValue(finishedWith({ state: "published" }));
@@ -250,14 +251,14 @@ test("a pending publication says so plainly, and Check again re-reads the same r
   );
   expect(vi.mocked(service.attempt).mock.calls.length).toBe(reads + 2);
   expect(service.ticket).not.toHaveBeenCalled();
-  expect(host.textContent).not.toContain("Couldn't check right now.");
+  expect(host.textContent).not.toContain("Couldn’t load your result.");
   expect(checkAgain(host)).toBeUndefined();
 });
 test.each([
   [{ state: "published" }, "Your result is published.", false],
   [{ state: "published", confirmed: true }, "Your result is published.", false],
-  [{ state: "published", confirmed: false }, "Publication is awaiting confirmation.", true],
-  [{ state: "failed" }, "Your result is saved but could not be published.", false],
+  [{ state: "published", confirmed: false }, "Still working.", true],
+  [{ state: "failed" }, "Saved, but not published.", false],
   // Kept private before anything was sent: the operator never reads it again.
   [{ state: "private", revision: 1, reason: "authorization_withdrawn" }, "Your result is saved but not published.", false],
   // Withheld after a transaction was allocated: re-read from chain, may publish.
@@ -281,7 +282,7 @@ test("recovery refuses another tab's ticket instead of replacing the charged ide
   const { host, capture } = mount(service);
   await start(host);
   await vi.waitFor(() =>
-    expect(host.textContent).toContain("active take changed in another tab"),
+    expect(host.textContent).toContain("This changed. Reload to continue."),
   );
   expect(service.ticket).not.toHaveBeenCalled();
   expect(capture.started).not.toHaveBeenCalled();
@@ -294,7 +295,7 @@ test("a new take consumes the actual flat operator ticket without replacing its 
   await start(host);
   await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
   expect(service.ticket).toHaveBeenCalledOnce();
-  expect(host.textContent).not.toContain("could not be prepared");
+  expect(host.textContent).not.toContain("Couldn’t use the microphone");
 });
 
 test("a scoring-failure retry re-arms playback on the same take and element", async () => {
@@ -309,7 +310,7 @@ test("a scoring-failure retry re-arms playback on the same take and element", as
   capture.fail();
   await vi.waitFor(() =>
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-      "Couldn't connect scoring",
+      "That didn’t work. Try again.",
     ),
   );
   expect(host.textContent).not.toContain("Meet me by the old harbor");
@@ -337,7 +338,7 @@ test("a missing result can be checked again without another ticket or capture", 
   expect(host.textContent).toContain("Checking your result…");
   await vi.advanceTimersByTimeAsync(90_000);
   expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-    "Couldn't get your result",
+    "Couldn’t load your result",
   );
   expect(host.textContent).not.toContain("Great work!");
   vi.mocked(service.attempt).mockResolvedValue(recovered);
@@ -430,7 +431,7 @@ test("an unknown Karaoke start checks itself and centers a safe retry when nothi
   expect(host.textContent).not.toContain("This can take a few seconds.");
   await vi.advanceTimersByTimeAsync(10_000);
   expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-    "Karaoke didn't start",
+    "That didn’t work. Try again.",
   );
   expect(host.textContent).not.toContain("Meet me by the old harbor");
   expect(
@@ -477,7 +478,7 @@ test("an unresolved Karaoke start centers the check failure and Check again rech
   expect(host.textContent).toContain("Starting karaoke…");
   await vi.advanceTimersByTimeAsync(10_000);
   expect(host.querySelector('[role="alert"]')?.textContent).toContain(
-    "Couldn't check if Karaoke started",
+    "Couldn’t confirm it",
   );
   expect(host.textContent).not.toContain("Go back and try again in a minute.");
   expect(host.textContent).not.toContain("Meet me by the old harbor");
@@ -503,7 +504,7 @@ test("an unresolved Karaoke start centers the check failure and Check again rech
 // failure clears the results they were looking at; a retry after the failure
 // is refused or charges nothing new.
 const offline =
-  "This step's outcome could not be confirmed. Check the same step again.";
+  "Couldn’t confirm it. Check before you try again.";
 const singAgain = (host: HTMLElement) =>
   [...host.querySelectorAll("button")].find(
     (node) => node.textContent?.trim() === "Sing again",
@@ -527,7 +528,7 @@ async function mountResults() {
 
 test("a Sing again that fails keeps the results and says why", async () => {
   const { service, host, capture } = await mountResults();
-  vi.mocked(service.ticket).mockRejectedValueOnce(new Error(offline));
+  vi.mocked(service.ticket).mockRejectedValueOnce(new ShownError(offline));
   singAgain(host)!.click();
   await vi.waitFor(() =>
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(
@@ -569,7 +570,7 @@ test("a singer at their own daily limit is told so in plain words", async () => 
   capture.message({ type: "error", code: "speech_member_daily_limit_reached" });
   await vi.waitFor(() =>
     expect(host.textContent).toContain(
-      "You have reached your daily speech practice limit. Try again tomorrow.",
+      "Practice is used up today. Try again tomorrow.",
     ),
   );
   expect(host.textContent).not.toContain("speech_member");
