@@ -566,9 +566,11 @@ export class CommunitySongController {
     // away), and no publish request can have taken it.
     const unfinished =
       !draft.jobId && !row.jobId && ["reserved", "uploading"].includes(row.state);
+    // A job has the recording, whether or not this page knows the job's phase.
     const master =
       !unfinished &&
       (this.require().master ||
+        !!row.jobId ||
         ["uploaded", "sealed", ...phases].includes(row.state));
     const pending =
       (draft.pending === "audio" && master) ||
@@ -872,16 +874,22 @@ export class CommunitySongController {
       {},
       signal,
     );
+    // A page opened before an update must survive what the server says after it.
+    // The job's identity and what may be resumed are held to what this page
+    // knows; a phase or a reason it does not know reads as running.
     if (
       job.schema !== "pirate.publication-job-view/1" ||
       job.jobId !== draft.jobId ||
       job.submissionId !== draft.submissionId ||
       job.postId !== draft.postId ||
-      !phases.includes(job.phase) ||
-      job.resumable !==
-        (job.phase === "uncertain" &&
+      typeof job.phase !== "string" ||
+      (job.resumable !== false &&
+        !(
+          job.resumable === true &&
+          job.phase === "uncertain" &&
           !songSavedOnServer(job) &&
-          !waitsOnPermission(job.errorCode))
+          !waitsOnPermission(job.errorCode)
+        ))
     )
       throw new Error("Job reply changed saved publication authority.");
     await this.save({
@@ -954,7 +962,8 @@ export class CommunitySongController {
         reasonCode: job.errorCode,
         ...progress,
       };
-    if (job.phase === "uncertain")
+    // Without a resume it is only running, whatever the reason.
+    if (job.phase === "uncertain" && job.resumable)
       return {
         status: "reconciling",
         submissionId: draft.submissionId,

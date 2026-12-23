@@ -294,8 +294,8 @@ test("CommunitySongController names a waiting reasonCode on processing status on
     assert.equal(resumes, asked + 1);
   }
 
-  // 8) Answers the server never gives stay errors: a resume offered under either
-  // code, and none offered on "uncertain" without them.
+  // 8) A resume offered under either code stays an error. None offered on
+  // "uncertain" without them is an answer this page does not know: it runs on.
   const changed = /Job reply changed saved publication authority/;
   phase = "uncertain";
   claimed = true;
@@ -305,5 +305,5 @@ test("CommunitySongController names a waiting reasonCode on processing status on
   }
   claimed = false;
   errorCode = null;
-  await assert.rejects(controller.observe(), changed);
+  assert.equal((await controller.observe()).status, "processing");
 });
