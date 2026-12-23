@@ -2,7 +2,7 @@ name: Local acceptance
 # Side branch only, never to be merged: one job for the clip encoder.
 on:
   push:
-    branches: [check/clip-bitrate-20261223]
+    branches: [check/clip-bitrate-2-20261223]
 permissions:
   contents: read
 jobs:
