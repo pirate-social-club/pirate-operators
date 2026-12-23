@@ -56,7 +56,7 @@ test("top-level HTTPS signing window binds source, origin, nonce and separate co
     // verified this is media storage, so the wallet screen is reached through
     // the same normal linear path an operator takes.
     const heading=(name:string)=>page.getByRole("heading",{level:1,name,exact:true});
-    const notFinished=page.getByText("Approval didn’t finish.",{exact:true});
+    const notFinished=page.getByText("Connecting didn’t finish. Try again.",{exact:true});
     // No account is accepted while the page still asks to connect and nothing
     // has been prepared.
     const stillUnconnected=async()=>{await expect(heading("Connect your wallet")).toBeVisible();expect(await f.preparationCount()).toBe(0);};

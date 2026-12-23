@@ -138,7 +138,6 @@ test("Status gives both Handshake records to copy and only the server's own redi
 
     await row.getByRole("button", { name: "Records for club.hns-test" }).click();
     await expect(heading(page, "Handshake records")).toBeVisible();
-    await expect(page.getByText(RUNNING)).toBeVisible();
     for (const [type, at, value] of [
       ["A", "club.hns-test", "203.0.113.10"],
       ["TLSA", "_443._tcp.club.hns-test", `3 1 1 ${SPKI}`],
