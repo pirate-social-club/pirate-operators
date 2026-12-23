@@ -13,6 +13,12 @@ import type {
   SongPublishProgress,
   SongSubmissionView,
 } from "../media-submission/projection.ts";
+import {
+  SONG_ON_HOLD_HEADING,
+  SONG_ON_HOLD_TEXT,
+  songFailureMessage,
+  songOnHold,
+} from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
 export interface PendingSongsProps {
@@ -49,20 +55,7 @@ export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower fees.";
 
 export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
 
-/** Why a song ended unpublished, or null when we have no sentence for it. */
-export function songFailureMessage(view: SongSubmissionView): string | null {
-  if (view.status !== "processing_failed" || view.retryable) return null;
-  switch (view.reasonCode) {
-    case "recognition_music_match":
-      return "The audio matched an existing recording. Nothing was published.";
-    case "recognition_original_unresolved":
-      return "We couldn’t check this song’s audio. Nothing was published.";
-    case "publication_configuration_outdated":
-      return "The community’s settings changed. Nothing was published.";
-    default:
-      return null;
-  }
-}
+export const PERMISSION_WAIT_PROCESSING_TEXT = "Posting is paused in this community.";
 
 /** What a processing song is waiting for, or null when it is not waiting. */
 export function songWaitText(view: SongSubmissionView): string | null {
@@ -72,6 +65,8 @@ export function songWaitText(view: SongSubmissionView): string | null {
       return FEE_WAIT_PROCESSING_TEXT;
     case "publication_publisher_balance_low":
       return FUNDS_WAIT_PROCESSING_TEXT;
+    case "publication_permission_ended":
+      return PERMISSION_WAIT_PROCESSING_TEXT;
     default:
       return null;
   }
@@ -172,7 +167,9 @@ function attention(
       return {
         text: view.retryable
           ? "Publishing stopped before this song was public."
-          : songFailureMessage(view) ?? "This song couldn’t be published.",
+          : songOnHold(view)
+            ? `${SONG_ON_HOLD_HEADING}. ${SONG_ON_HOLD_TEXT}`
+            : songFailureMessage(view) ?? "This song couldn’t be published.",
         tone: "alert",
       };
     case "blocked":

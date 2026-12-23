@@ -1,0 +1,45 @@
+import type { SongSubmissionView } from "../media-submission/projection.ts";
+
+const AUDIO_MATCHED = "The audio matched an existing recording. Nothing was published.";
+const NOT_NOW = "This community can’t publish songs right now. Try again later.";
+
+/**
+ * The reason codes that prove a song was not published and will not be, each
+ * with what to tell its author. Only a song that ended with one of these can be
+ * started again with what was filled in. Any other code, or none, proves
+ * nothing, so that song must not be posted a second time from the form. The
+ * song's views and the composer runtime both read this table, so that the
+ * button and what happens to the form cannot disagree.
+ */
+const LISTED = new Map<string, string>([
+  ["publication_configuration_outdated", "The community’s settings changed. Nothing was published."],
+  ["publication_permission_renewed", "Posting was paused. Nothing was published."],
+  ["owner_budget_window_not_current", NOT_NOW],
+  ["owner_budget_window_overlap", NOT_NOW],
+  ["owner_budget_window_superseded", NOT_NOW],
+  ["owner_budget_limits_changed", NOT_NOW],
+  ["owner_grant_outside_window", NOT_NOW],
+  ["recognition_music_match", AUDIO_MATCHED],
+  ["reference_audio_identified", AUDIO_MATCHED],
+  ["recognition_original_unresolved", "We couldn’t check this song’s audio. Nothing was published."],
+]);
+
+/** The sentence for a listed code, or null. */
+export function songFailureSentence(code: string | null | undefined): string | null {
+  return LISTED.get(code ?? "") ?? null;
+}
+
+/** Why a song ended unpublished, or null when no listed code says so. */
+export function songFailureMessage(view: SongSubmissionView): string | null {
+  if (view.status !== "processing_failed" || view.retryable) return null;
+  return songFailureSentence(view.reasonCode);
+}
+
+export const SONG_ON_HOLD_HEADING = "This song is on hold";
+/** Nothing at the server restarts a held song, so no word about later. */
+export const SONG_ON_HOLD_TEXT = "It hasn’t been published.";
+
+/** The server holds this song, for a reason that does not let it be posted again. */
+export function songOnHold(view: SongSubmissionView): boolean {
+  return view.status === "processing_failed" && view.held === true && songFailureMessage(view) === null;
+}

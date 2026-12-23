@@ -17,6 +17,10 @@ import {
   Type,
 } from "../../design-system.ts";
 import { SongStep, type CommunityReleaseUI } from "./song-step.tsx";
+import {
+  SONG_ON_HOLD_HEADING,
+  SONG_ON_HOLD_TEXT,
+} from "../reference/src/features/posts/song-submission/song-failure.ts";
 import { createPostComposerController } from "../reference/src/features/posts/post-composer/controller.ts";
 import { defaultComposerCopy } from "../reference/src/features/posts/post-composer/copy.ts";
 import type { PostComposerProps } from "../reference/src/features/posts/post-composer/types.ts";
@@ -28,8 +32,15 @@ export type SavedSong =
   | { readonly kind: "unposted"; readonly startAgain: () => void }
   /** The publish request may have arrived and no job is known: it can only be checked. */
   | { readonly kind: "unconfirmed" }
-  /** The job ended and its own screen is not showing. */
-  | { readonly kind: "finished"; readonly published: boolean; readonly startAgain: () => void };
+  /** The job ended and its own screen is not showing. `reason` is the sentence
+   * of a listed code; without one the same song is not posted again. */
+  | {
+      readonly kind: "finished";
+      readonly published: boolean;
+      readonly held: boolean;
+      readonly reason: string | null;
+      readonly startAgain: () => void;
+    };
 
 export interface CommunitySongComposerProps extends PostComposerProps {
   release: CommunityReleaseUI;
@@ -217,7 +228,11 @@ function SongActions(props: {
     const saved = props.saved;
     if (saved?.kind === "unposted") return "Not posted yet.";
     if (saved?.kind === "unconfirmed") return "Couldn’t confirm your song. Your song is saved.";
-    if (saved?.kind === "finished") return saved.published ? "Published." : "Nothing was published.";
+    if (saved?.kind === "finished") {
+      if (saved.published) return "Published.";
+      if (saved.reason) return saved.reason;
+      return saved.held ? `${SONG_ON_HOLD_HEADING}. ${SONG_ON_HOLD_TEXT}` : "Couldn’t publish this song.";
+    }
     return undefined;
   };
   const primary = () => {
@@ -229,6 +244,12 @@ function SongActions(props: {
     const saved = props.saved;
     return saved && saved.kind !== "unconfirmed" ? saved.startAgain : undefined;
   };
+  /** A finished song that did not publish, with a reason that allows another try. */
+  const again = () => {
+    const saved = props.saved;
+    return saved?.kind === "finished" && !saved.published && saved.reason !== null;
+  };
+  const published = () => props.saved?.kind === "finished" && props.saved.published;
   return (
     <div class="flex w-full flex-col gap-3 md:items-end">
       <Show when={props.issue}>
@@ -258,8 +279,9 @@ function SongActions(props: {
               disabled={props.loading}
               onClick={() => startAgain()?.()}
               size="lg"
+              variant={again() || published() ? "default" : "ghost"}
             >
-              {props.saved?.kind === "finished" && props.saved.published ? "Post another song" : "Start again"}
+              {again() ? "Start again" : "Post another song"}
             </Button>
           }
         >

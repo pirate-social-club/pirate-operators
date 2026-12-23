@@ -211,6 +211,7 @@ describe("one Post", () => {
     await until(() => second.title() === "Finished elsewhere", "the saved form");
     await until(() => second.button("Check again") && !second.button("Check again")!.disabled, "the second tab");
     server.state.phase = "failed";
+    server.state.errorCode = "publication_configuration_outdated";
     await first.tap("Check again");
     await until(() => first.posted(), "the posted song");
     await first.tap("Start again");
@@ -437,6 +438,7 @@ describe("what the form says and offers", () => {
     const page = open();
     await page.fill("Would not process");
     server.state.phase = "failed";
+    server.state.errorCode = "recognition_original_unresolved";
     await page.tap("Post");
     await until(() => page.text().includes("Couldn’t publish this song"), "the failure screen");
     await page.tap("Start again");
@@ -481,6 +483,85 @@ describe("what the form says and offers", () => {
       expect(server.publishes()).toBe(2);
       expect(server.jobs()).toBe(2);
     });
+
+  // A listed reason proves the song was not published: it is started again
+  // with what was filled in.
+  for (const [phase, code, words] of [
+    ["held", "owner_budget_limits_changed", "This community can’t publish songs right now. Try again later."],
+    ["failed", "recognition_music_match", "The audio matched an existing recording. Nothing was published."],
+    ["failed", "publication_permission_renewed", "Posting was paused. Nothing was published."],
+  ] as const)
+    test(`a song ${phase} with ${code} can be started again with what was filled in`, async () => {
+      const { server, store, open } = setup();
+      const page = open();
+      await page.fill("Listed reason");
+      server.state.phase = phase;
+      server.state.errorCode = code;
+      await page.tap("Post");
+      await until(() => page.text().includes(words), "the reason");
+      expect(page.text()).toContain("Couldn’t publish this song");
+      expect(page.button("Post another song")).toBeUndefined();
+      await page.tap("Start again");
+      await until(() => !store.saved() && page.button("Post"), "the form again");
+      expect(page.title()).toBe("Listed reason");
+      expect(page.button("Remove audio")).toBeDefined();
+    });
+
+  // Any other reason, or none, proves nothing, so the same song is not offered
+  // a second time. The only way on empties the form.
+  for (const [phase, code] of [
+    ["held", "moderation_held"],
+    ["held", null],
+    ["failed", "a_code_nobody_listed"],
+    ["failed", null],
+  ] as const)
+    test(`a song ${phase} with ${code ?? "no code"} is not posted twice`, async () => {
+      const { server, store, open, shut } = setup();
+      let page = open();
+      await page.fill("Only once");
+      server.state.phase = phase;
+      server.state.errorCode = code;
+      await page.tap("Post");
+      const heading = phase === "held" ? "This song is on hold" : "Couldn’t publish this song";
+      const quiet = async () => {
+        await until(() => page.text().includes(heading) && page.button("Post another song"), "the end");
+        expect(page.text()).not.toContain("Nothing was published");
+        expect(page.button("Start again")).toBeUndefined();
+        expect(page.button("Post")).toBeUndefined();
+      };
+      await quiet();
+      expect(page.text()).toContain(phase === "held" ? "It hasn’t been published." : "Only once");
+      // The form's own footer, once the song's screen is closed.
+      await page.reopen();
+      await quiet();
+      shut(page);
+      page = open();
+      await quiet();
+      expect(server.publishes()).toBe(1);
+      await page.tap("Post another song");
+      await until(() => !store.saved() && page.title() === "", "the empty form");
+      expect(page.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("");
+      expect(page.button("Remove audio")).toBeUndefined();
+      server.state.phase = "published";
+      server.state.errorCode = null;
+      await page.fill("A different song");
+      await page.tap("Post");
+      await until(() => page.button("Post another song") && page.text().includes("Published"), "the next song");
+      expect(server.publishes()).toBe(2);
+      expect(server.jobs()).toBe(2);
+    });
+
+  test("a song waiting for a renewed permission says so and offers no second post", async () => {
+    const { server, open } = setup();
+    const page = open();
+    await page.fill("Waiting");
+    server.state.errorCode = "publication_permission_ended";
+    await page.tap("Post");
+    await until(() => page.text().includes("Posting is paused in this community."), "the wait");
+    expect(page.text()).toContain("You can leave this page.");
+    expect(page.button("Start again")).toBeUndefined();
+    expect(page.button("Post another song")).toBeUndefined();
+  });
 
   for (const [code, words] of [
     ["unfinished_upload_limit", "Too many unfinished songs. Try again tomorrow."],

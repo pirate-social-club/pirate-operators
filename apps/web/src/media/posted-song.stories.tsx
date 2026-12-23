@@ -34,7 +34,7 @@ const baseItem = {
   originalError: null,
 } as const;
 
-function PostedSongScreen(props: { item: SongSubmissionItem }) {
+function PostedSongScreen(props: { item: SongSubmissionItem; startAgain?: boolean }) {
   return (
     <main class="min-h-screen bg-background px-4 text-foreground md:py-8">
       <h1 class="sr-only">Song publication status</h1>
@@ -45,6 +45,7 @@ function PostedSongScreen(props: { item: SongSubmissionItem }) {
           onCheck={fn()}
           onRetry={fn()}
           onDismiss={fn()}
+          onStartAgain={props.startAgain ? fn() : undefined}
         />
       </div>
     </main>
@@ -170,6 +171,7 @@ export const FailedDefinitive: Story = {
 export const FailedSettingsChanged: Story = {
   render: () => (
     <PostedSongScreen
+      startAgain
       item={{
         ...baseItem,
         view: {
@@ -177,6 +179,132 @@ export const FailedSettingsChanged: Story = {
           submissionId: baseItem.submissionId,
           reasonCode: "publication_configuration_outdated",
           retryable: false,
+        },
+      }}
+    />
+  ),
+};
+
+/** Posting was paused until the owner renewed the permission. */
+export const FailedPostingPaused: Story = {
+  render: () => (
+    <PostedSongScreen
+      startAgain
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing_failed",
+          submissionId: baseItem.submissionId,
+          reasonCode: "publication_permission_renewed",
+          retryable: false,
+        },
+      }}
+    />
+  ),
+};
+
+/** The community's publishing permission does not cover the song now. */
+export const FailedCommunityCannotPublish: Story = {
+  render: () => (
+    <PostedSongScreen
+      startAgain
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing_failed",
+          submissionId: baseItem.submissionId,
+          reasonCode: "owner_budget_window_not_current",
+          retryable: false,
+          held: true,
+        },
+      }}
+    />
+  ),
+};
+
+/** The audio check found an existing recording. */
+export const FailedMatchedRecording: Story = {
+  render: () => (
+    <PostedSongScreen
+      startAgain
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing_failed",
+          submissionId: baseItem.submissionId,
+          reasonCode: "recognition_music_match",
+          retryable: false,
+        },
+      }}
+    />
+  ),
+};
+
+/** The audio could not be checked. */
+export const FailedAudioUnchecked: Story = {
+  render: () => (
+    <PostedSongScreen
+      startAgain
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing_failed",
+          submissionId: baseItem.submissionId,
+          reasonCode: "recognition_original_unresolved",
+          retryable: false,
+        },
+      }}
+    />
+  ),
+};
+
+/** The server holds the song for a reason that does not allow a second post. */
+export const OnHold: Story = {
+  render: () => (
+    <PostedSongScreen
+      startAgain
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing_failed",
+          submissionId: baseItem.submissionId,
+          reasonCode: "moderation_held",
+          retryable: false,
+          held: true,
+        },
+      }}
+    />
+  ),
+};
+
+/** Nobody knows whether anything was published, so no claim is made. */
+export const FailedWithoutListedReason: Story = {
+  render: () => (
+    <PostedSongScreen
+      startAgain
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing_failed",
+          submissionId: baseItem.submissionId,
+          reasonCode: "failed",
+          retryable: false,
+        },
+      }}
+    />
+  ),
+};
+
+export const PausedPermission: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "publish",
+          reasonCode: "publication_permission_ended",
         },
       }}
     />

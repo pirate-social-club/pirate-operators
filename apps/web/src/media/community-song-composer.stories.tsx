@@ -270,7 +270,10 @@ export const Published: Story = {
 };
 
 export const CouldNotProcess: Story = {
-  render: () => <HostPreview prepare={(server) => { server.state.phase = "failed"; }} />,
+  render: () => <HostPreview prepare={(server) => {
+    server.state.phase = "failed";
+    server.state.errorCode = "recognition_original_unresolved";
+  }} />,
   play: async ({ canvasElement }) => {
     const canvas = await post(canvasElement);
     await expect(await canvas.findByRole("heading", { name: "Couldn’t publish this song" })).toBeVisible();

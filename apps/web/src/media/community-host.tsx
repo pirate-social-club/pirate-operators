@@ -22,6 +22,7 @@ import {
   type CommunityHostContext,
 } from "./community-contracts.ts";
 import { readSongFile } from "./community-song-cover.ts";
+import { songFailureSentence } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { mediaClient } from "./client.ts";
 import { createBrowserMediaStorage } from "./community-browser-storage.ts";
 import { communityHttp } from "./community-http.ts";
@@ -325,6 +326,8 @@ function CommunityHostView(
       return {
         kind: "finished",
         published: draft.job!.phase === "published",
+        held: draft.job!.phase === "held",
+        reason: songFailureSentence(draft.job!.errorCode),
         startAgain,
       };
     // The server has it: the song's own screen says where it is.

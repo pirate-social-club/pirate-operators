@@ -35,6 +35,7 @@ import type { SongUploadProgress } from "./reference/src/features/posts/post-com
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
+import { songFailureSentence } from "./reference/src/features/posts/song-submission/song-failure.ts";
 
 export interface CommunityRuntimeOptions {
   current(): CommunityHostContext | null;
@@ -551,14 +552,19 @@ export function createCommunityComposerRuntime(
           owner.assert();
           return adopt(c.current!, view);
         }),
-      /** Start again, or post another: drop the saved copy. Only a published
-       * song empties the form; otherwise what was filled in stays. */
+      /** Start again, or post another: drop the saved copy. What was filled in
+       * stays for a song that was never sent, and for one whose reason code
+       * proves it can be posted again. Otherwise the form empties, so that the
+       * same song cannot be published twice. */
       closeSaved: () =>
         run(async () => {
           const c = requireController(),
             id = latest?.submissionId,
             sent = !!latest?.jobId,
-            published = latest?.job?.phase === "published";
+            job = latest?.job,
+            keep =
+              !sent ||
+              (job?.phase !== "published" && songFailureSentence(job?.errorCode) !== null);
           removing = true;
           try {
             if (sent) await c.close();
@@ -572,7 +578,7 @@ export function createCommunityComposerRuntime(
             jobs.delete(id);
           }
           setSelectedId(undefined);
-          if (published) {
+          if (!keep) {
             setSong({});
             setLyrics("");
           }

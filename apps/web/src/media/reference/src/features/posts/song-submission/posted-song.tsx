@@ -16,13 +16,18 @@ import {
 } from "../../../../../../design-system.ts";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 import {
-  songFailureMessage,
   PendingSongs,
   SONG_PUBLISHING_TEXT,
   SONG_UNREACHABLE_TEXT,
   SongProgressBar,
   songWaitText,
 } from "./pending-songs.tsx";
+import {
+  SONG_ON_HOLD_HEADING,
+  SONG_ON_HOLD_TEXT,
+  songFailureMessage,
+  songOnHold,
+} from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
 
 /** The song a page's after-Post state names: who posted it, and which one. */
@@ -96,8 +101,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       status === "uploading" ||
       status === "published" ||
       status === "processing_failed" ||
-      // Never reached here: a held song is reported as failed. Nothing was
-      // published, so it reads the same if it ever arrives.
+      // Never reached here: a held song is reported as failed, marked as held.
       status === "manual_review"
     );
   });
@@ -179,8 +183,9 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               aria-hidden="true"
               class="size-14 text-destructive-text"
             />,
-            "Couldn’t publish this song",
-            songFailureMessage(view()) ?? "Nothing was published.",
+            songOnHold(view()) ? SONG_ON_HOLD_HEADING : "Couldn’t publish this song",
+            // Without a listed reason nobody knows that nothing was published.
+            songOnHold(view()) ? SONG_ON_HOLD_TEXT : songFailureMessage(view()) ?? title(),
             "alert",
           )}
         </Match>
@@ -275,9 +280,18 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
       (current.status === "processing_failed" || current.status === "manual_review") &&
       props.onStartAgain
     ) {
+      // Only a listed reason proves this song can be posted again. Any other
+      // leaves this way out, which empties the form.
+      const again = songFailureMessage(current) !== null;
       return (
-        <Button class={wide()} onClick={() => props.onStartAgain?.()} size="lg" type="button">
-          Start again
+        <Button
+          class={wide()}
+          onClick={() => props.onStartAgain?.()}
+          size="lg"
+          type="button"
+          variant={again ? "default" : "ghost"}
+        >
+          {again ? "Start again" : "Post another song"}
         </Button>
       );
     }

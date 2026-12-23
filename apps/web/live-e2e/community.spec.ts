@@ -494,18 +494,28 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     page.locator('[data-posted-song-status="processing_failed"]'),
   ).toBeVisible();
   await expect(
-    page.getByText("Nothing was published.", { exact: true }),
+    page.getByRole("heading", { name: "This song is on hold", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("It hasn’t been published.", { exact: true }),
   ).toBeVisible();
   expect((await retainedRelease(page, state.accountId))!.job!.errorCode).toBe(
     "fixture_held",
   );
+  // A reason nobody listed: the same song is not offered a second time.
+  await expect(
+    page.getByRole("button", { name: "Start again", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Post another song", exact: true }),
+  ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Check again", exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("link", { name: "View song", exact: true }),
   ).toHaveCount(0);
-  state.phase("failed");
+  state.phase("failed", "recognition_music_match");
   await page.reload();
   await expect(
     page.locator('[data-posted-song-status="processing_failed"]'),
@@ -517,7 +527,7 @@ test("saved binary and release intent survive an interrupted upload and reload; 
     }),
   ).toBeVisible();
   expect((await retainedRelease(page, state.accountId))!.job!.errorCode).toBe(
-    "fixture_rejected",
+    "recognition_music_match",
   );
   await expect(
     page.getByRole("button", { name: "Check again", exact: true }),
