@@ -47,13 +47,13 @@ function phonePlayer(position = 60, edge = 72) {
 // The viewer polls the same metadata endpoint until unmount. Intercept only
 // this fixture's request and restore fetch on story teardown.
 function replay(
-  state: "replay" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
+  state: "replay" | "mic-off" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
 ) {
   return () => {
     const pending = state === "preparing" || state === "recover-preparing";
-    const isInterrupted = state === "interrupted" || state === "reconnecting";
+    const isInterrupted = state === "interrupted" || state === "reconnecting" || state === "mic-off";
     const now = Date.now();
-    const playing = state === "replay";
+    const playing = state === "replay" || state === "mic-off";
     const endedAtMs = now - (pending ? 60_000 : playing ? 3_600_000 : 4 * 86_400_000);
     const broadcast: PublicLiveBroadcastView = isInterrupted
       ? {
@@ -65,6 +65,7 @@ function replay(
           title: "Saturday studio session",
           state: "live",
           interrupted: state === "interrupted",
+          ...(state === "mic-off" ? { micOff: true as const } : {}),
           startedAtMs: now - 10 * 60_000,
           replayUntilMs: now + 72 * 3_600_000,
           playlistPath: "live.m3u8",
@@ -154,6 +155,16 @@ export const Replay: Story = {
     await expect(await canvas.findByText("Replay · 42 minutes")).toBeVisible();
     await expect(canvas.getByText(/^Available until /)).toBeVisible();
     await expect(canvas.queryByText("Preparing recording")).toBeNull();
+  },
+};
+
+/** The silence is meant: the host turned the microphone off. */
+export const MicOff: Story = {
+  beforeEach: replay("mic-off"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("Mic off")).toBeVisible();
+    await expect(canvas.getByText("Live")).toBeVisible();
   },
 };
 
