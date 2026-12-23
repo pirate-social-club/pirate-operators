@@ -404,6 +404,84 @@ test("a hide signed before a new revision is never sent again and is named once"
   assert.deepEqual(await errorOf(await play(clips, id)), removed);
 });
 
+// What became of the hide that was signed before the new revision.
+for (const [fate, sends] of [
+  ["lost on the way", 2], // Its own bytes once more, to use up the nonce, and the new hide.
+  ["never sent", 1],
+  ["arrived but not confirmed", 0],
+] as const)
+  test(`a removal is finished after a new revision when its hide was ${fate}`, { timeout: 240_000 }, async (t) => {
+    const clips = await publishedClips(2),
+      { f, ids, owner: author } = clips,
+      [id, watched] = ids as [string, string],
+      { env, db } = f.application,
+      { communityId, postsContract, publisher } = f.application.configuration();
+    t.after(f.close);
+    env.COMMUNITY_PIN_SERVICE = {
+      async fetch(request: Request) {
+        const body = new Uint8Array(await request.arrayBuffer()),
+          length = new DataView(body.buffer).getUint32(0),
+          { message } = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+        return Response.json(message.action === "pin" ? { retained: message.intent } : { removed: true });
+      },
+    } as unknown as Fetcher;
+    const onChain = (postId: Hex) =>
+      f.chain.client.readContract({
+        address: postsContract, abi: postsAbi, functionName: "getPost", args: [communityId, postId],
+      });
+    const other = await recordOf(clips, watched);
+
+    if (fate !== "arrived but not confirmed") f.chain.dropNextBroadcast();
+    assert.equal((await withdraw(author, id)).status, 200);
+    const signed = await recordOf(clips, id),
+      { hide } = signed.videoPost;
+    assert.equal(signed.erasePending, true);
+    assert.equal(JSON.parse(hide.request_json).publication.configurationRevision, 1);
+    if (fate === "never sent") {
+      // The process ended between signing and the last write before a send.
+      await db.batch([
+        db.prepare("UPDATE community_media SET body=? WHERE id=?")
+          .bind(JSON.stringify({ ...signed, videoPost: { ...signed.videoPost, hide: { ...hide, retryAt: null } } }), id),
+        db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'publisher:%' AND guard_id LIKE ?")
+          .bind("%" + JSON.parse(hide.prepared_json).replay.transactionHash),
+      ]);
+    }
+    await f.chain.nextRevision();
+
+    const sent = f.chain.effects.broadcasts;
+    let finished = await recordOf(clips, id);
+    for (let run = 0; run < 5 && finished.erasePending; run++) {
+      await assert.rejects(communityScheduled(env), "the policy is still reported");
+      await f.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
+      finished = await recordOf(clips, id);
+    }
+    assert.equal(finished.erasePending, false, "the removal is finished");
+    assert.equal(finished.videoPost.removed, true);
+    const post = await onChain(finished.videoPost.postId);
+    assert.equal(post.revision, 2n);
+    assert.equal(post.configurationRevision, sends ? 2n : 1n);
+    assert.equal(f.chain.effects.broadcasts - sent, sends);
+
+    // No fee stays held, and the next post finds a free nonce.
+    const held = await db
+      .prepare("SELECT count(*) AS n FROM spending_reservations WHERE asset='post_fee_wei' AND status='reserved'")
+      .first<number>("n");
+    assert.equal(held, 0);
+    const next = await f.chain.client.getTransactionCount({ address: publisher, blockTag: "latest" });
+    const claimed = await db
+      .prepare("SELECT count(*) AS n FROM transaction_guards WHERE guard_id GLOB ?")
+      .bind(`publisher:6343:${publisher}:nonce:${next}:*`)
+      .first<number>("n");
+    assert.equal(claimed, 0);
+
+    // A finished removal is left alone, and so is the other clip.
+    await assert.rejects(communityScheduled(env));
+    assert.deepEqual(await recordOf(clips, id), finished);
+    assert.equal(f.chain.effects.broadcasts - sent, sends);
+    assert.deepEqual(await recordOf(clips, watched), other);
+    assert.equal((await onChain(other.videoPost.postId)).revision, 1n);
+  });
+
 test("after the community changes hands the former owner removes nothing, the new one does", { timeout: 180_000 }, async (t) => {
   const clips = await publishedClips(1),
     { f, ids } = clips,
