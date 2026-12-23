@@ -1,5 +1,6 @@
 // The video home shows the broadcast that is on now, once, with the card and
-// address the Community feed uses. It never shows an ended one, and a broadcast
+// address the Community feed uses. It shows no ended one, except the replay of
+// one that ended while home was open, in its place. A broadcast
 // that starts must not move a viewer off the video they are watching.
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
@@ -15,6 +16,7 @@ const onAir: PublicLivePostView = {
   postId: `0x${"a".repeat(64)}`,
   slug: "harbor-set-aaaa",
   title: "Harbor set",
+  authorId: `0x${"d".repeat(64)}`,
   state: "live",
   postUrl: "/posts/harbor-set-aaaa/",
   startedAtMs: 1_797_800_000_000,
@@ -95,6 +97,8 @@ async function home(options: {
       communityId={communityId}
       songs={[]}
       livePosts={live()}
+      nameOf={(id) => (id === onAir.authorId ? "harbor" : undefined)}
+      communityName="Harbor Sound"
       activities={() => []}
       navigate={() => {}}
       startAt={options.startAt}
@@ -125,18 +129,28 @@ test("an active broadcast opens home once, at its Community address", async () =
   expect(page.links().map((link) => link.getAttribute("href"))).toEqual([onAir.postUrl]);
   // The whole document changes, as it does from the Community feed.
   expect(page.links()[0]!.rel).toBe("external");
-  expect(page.links()[0]!.textContent).toContain("Live");
+  expect(page.links()[0]!.getAttribute("aria-label")).toBe("Live Harbor set");
+  expect(page.links()[0]!.textContent).toBe("LiveharborHarbor setHarbor Sound");
   // A broadcast is not the video home reopens on.
   expect(page.seen).toEqual([]);
 });
 
-test("home never shows an ended broadcast, and drops one when it ends", async () => {
+test("the replay of a broadcast that ends takes its place, and home opens with no ended one", async () => {
   const page = await home({ live: [ended], videos: 1 });
   expect(page.links()).toEqual([]);
   await page.show([onAir, ended]);
   expect(page.links()).toHaveLength(1);
-  await page.show([{ ...onAir, state: "ended" }, ended]);
+  const over: PublicLivePostView = { ...onAir, state: "ended", endedAtMs: onAir.startedAtMs + 42 * 60_000 };
+  await page.show([{ ...over, replay: "preparing" }, ended]);
+  expect(page.order()).toEqual(["Harbor set", "Track 1"]);
   expect(page.links()).toEqual([]);
+  expect(page.host.textContent).toContain("Preparing the replay");
+  await page.show([over, ended]);
+  expect(page.order()).toEqual(["Harbor set", "Track 1"]);
+  expect(page.links().map((link) => [link.textContent, link.getAttribute("href")]))
+    .toEqual([["Watch replay", onAir.postUrl]]);
+  expect(page.host.textContent).toContain("Replay ready42 minutes");
+  await page.show([{ ...over, replay: "ended" }, ended]);
   expect(page.order()).toEqual(["Track 1"]);
 });
 
