@@ -733,16 +733,21 @@ export async function createWeb2RuntimeBinder(
           ...("activationTransaction" in activePpRev && typeof activePpRev.activationTransaction === "string"
             ? { activationTransaction: bytes32(activePpRev.activationTransaction) } : {}) })
       : authority;
-    const enrollment = await authenticateWeb2InstallEnrollment(
-      { ...effectiveChain, registrationMayMove: registrationRecordedOnInclusion(await originalPlan()) },
-      draft,
-      undefined,
-      acceptedAt,
-    );
+    const registrationMayMove = registrationRecordedOnInclusion(await originalPlan());
     const controller = await createLocalController(policy.target, lease);
+    let enrollment: Awaited<ReturnType<typeof authenticateWeb2InstallEnrollment>>;
     try {
-      // Each Docker command has its own limit; see createLocalController.
-      const host = await controller.inspectHost(signal ?? new AbortController().signal);
+      // The registration and the host do not depend on each other. Both have ended
+      // before either refusal is reported. Each Docker command has its own limit;
+      // see createLocalController.
+      const [chainRead, hostRead] = await Promise.allSettled([
+        authenticateWeb2InstallEnrollment({ ...effectiveChain, registrationMayMove }, draft, undefined, acceptedAt),
+        controller.inspectHost(signal ?? new AbortController().signal),
+      ]);
+      if (chainRead.status === "rejected") throw chainRead.reason;
+      if (hostRead.status === "rejected") throw hostRead.reason;
+      enrollment = chainRead.value;
+      const host = hostRead.value;
       insist(
         host.supported && host.fingerprint === policy.hostFingerprint,
         "web2_binding_host_changed",

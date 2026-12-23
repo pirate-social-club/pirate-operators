@@ -808,7 +808,9 @@ export async function createWeb2Installation(
       }
     }
     let registrationWitness: Hex | undefined;
-    const evidence = await authenticateWeb2InstallEnrollment(
+    // The registration and the host do not depend on each other. Both have ended
+    // before either refusal is reported.
+    const [chainRead, hostRead] = await Promise.allSettled([authenticateWeb2InstallEnrollment(
       { ...effectiveChain, initialSetup,
         registrationMayMove: registrationRecordedOnInclusion(originalPlan) },
       draft,
@@ -818,17 +820,22 @@ export async function createWeb2Installation(
       originalPlan && canonicalDigest(originalPlan.draft) === canonicalDigest(draft)
         ? approvalAcceptedAt(originalPlan)
         : undefined,
-    );
-    const admission = await host();
-    const actual = await controller.inspectHost(serviceStop);
+    ), controller.inspectHost(serviceStop)]);
+    if (chainRead.status === "rejected") throw chainRead.reason;
+    if (hostRead.status === "rejected") throw hostRead.reason;
+    const evidence = chainRead.value,
+      actual = hostRead.value;
     assert(
       actual.supported && actual.fingerprint === selected.hostFingerprint,
       "web2_installed_host_changed",
     );
-    await host();
+    const admission = await host();
     await open();
-    return { evidence, admission, registrationWitness };
+    return { evidence, admission, registrationWitness, host: actual };
   }
+  /** The host as one authority check found it. Pass it on only to a step that
+   * follows at once. */
+  type HostCheck = Awaited<ReturnType<typeof authorize>>["host"];
   async function loadActiveUpgrade(): Promise<{
     record: SignedRecord<Web2InstallPlan>;
     body: Web2InstallPlan;
@@ -1074,12 +1081,13 @@ export async function createWeb2Installation(
   async function observation(
     selection: LinuxWeb2PlanSelection,
     verificationScope = createInstalledArtifactVerificationScope(),
+    checked?: HostCheck,
   ): Promise<LinuxWeb2Observation> {
     const { body, originalBody, selectedBody } = await load(structuredClone(selection));
     const base = { ...selectionFor(selectedBody), installationId: body.installationId };
     try {
-      await authorize(body.draft, body.planId, body.generation, false, verificationScope);
-      const state = await controller.inspect(serviceStop);
+      const state = checked ??
+        (await authorize(body.draft, body.planId, body.generation, false, verificationScope)).host;
       if (!selected.activeUpgrade) {
         const intent = await optionalRecord(
           join(selected.planDirectory, "web2-start-intent.json"),
@@ -1130,8 +1138,13 @@ export async function createWeb2Installation(
       };
     }
   }
-  async function ensurePublicIngress(current: () => Promise<void>) {
+  /** Checks the authority right before a start and once more after it. A caller
+   * whose ingress already runs gets one check. Returns the last one. */
+  async function ensurePublicIngress(current: () => Promise<HostCheck>) {
+    let last: HostCheck | undefined;
+    const check = async () => { last = await current(); };
     if (edge) {
+      await check();
       const actual = await processIdentity(edge.identity.hostPid);
       if (actual === null) edge = undefined;
       else
@@ -1142,17 +1155,18 @@ export async function createWeb2Installation(
     }
     if (!edge) {
       try {
-        edge = await startPublicIngress(ingress, lease, current);
+        edge = await startPublicIngress(ingress, lease, check);
       } catch (error) {
         if (error instanceof IngressStartupFailure) ingressFailure = error;
         throw error;
       }
     }
+    return last;
   }
   async function waitForUpstreamReadiness(
     body: Web2InstallPlan,
     originalBody: Web2InstallPlan,
-    current: () => Promise<void>,
+    current: () => Promise<unknown>,
   ) {
     let ingressWait: CommunityIngressWaitObservation | undefined;
     const probe = await installationProbe(body, originalBody);
@@ -1256,10 +1270,9 @@ export async function createWeb2Installation(
         const owned = structuredClone(selection),
           { body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
-        const current = async () => {
-          await authorize(body.draft, body.planId, body.generation, false, scope);
-        };
-        await current();
+        const current = async () =>
+          (await authorize(body.draft, body.planId, body.generation, false, scope)).host;
+        let checked: HostCheck | undefined = await current();
         let neverStarted = false;
         if (selected.activeUpgrade) {
           await assertNoInProgressWeb2Upgrade(selected.planDirectory);
@@ -1284,7 +1297,7 @@ export async function createWeb2Installation(
           );
           // A completed upgrade must already have its successor container(s) on
           // the host; control-service restart never silently recreates missing resources.
-          const state = await controller.inspect(serviceStop);
+          const state = checked;
           assert(
             state.resources.every((r) => r.actual !== null),
             "original_start_effect_uncertain",
@@ -1319,7 +1332,7 @@ export async function createWeb2Installation(
               "original_start_intent_changed",
             );
             // A lost create reply does not authorize creating/adopting missing resources.
-            const state = await controller.inspect(serviceStop);
+            const state = checked;
             assert(
               state.resources.every((r) => r.actual !== null),
               "original_start_effect_uncertain",
@@ -1327,22 +1340,33 @@ export async function createWeb2Installation(
             neverStarted = state.resources.every((r) => r.actual.State.Status === "created");
           } else {
             await retain(selected.planDirectory, "web2-start-intent", intent);
-            await current();
             await controller.create(unhurried, current);
+            checked = undefined;
           }
         }
         await retainPublicIngress(ingress, lease);
-        await current();
-        if (neverStarted) await checkVacancy?.(body, true);
-        await controller.start(serviceStop, current);
-        const probe = await waitForUpstreamReadiness(body, originalBody, current);
-        await current();
-        await ensurePublicIngress(current);
+        if (neverStarted) {
+          await checkVacancy?.(body, true);
+          checked = undefined;
+        }
+        // Containers that already run are only confirmed here. Starting one
+        // makes a new check first.
+        const running = await controller.start(serviceStop, current, checked);
+        // If nothing had to be started, that check is also the one before the
+        // first question to the application.
+        let justChecked = checked !== undefined && running === checked;
+        const probe = await waitForUpstreamReadiness(body, originalBody, async () => {
+          if (justChecked) justChecked = false;
+          else await current();
+        });
+        checked = await ensurePublicIngress(current);
         // A running reply lets the Wizard register in this same request.
         // An address that stays unavailable gets the ordinary observation.
-        if (neverStarted && !selected.activeUpgrade)
+        if (neverStarted && !selected.activeUpgrade) {
           await waitForFirstPublicAddress(ingress, body.draft.enrollment.communityId, probe);
-        return observation(owned, scope);
+          checked = undefined;
+        }
+        return observation(owned, scope, checked);
       }),
     checkPublishingActivation: (selection, verificationScope) =>
       exclusive(async () => {
@@ -1356,14 +1380,13 @@ export async function createWeb2Installation(
           if (!startIntent) return;
         }
         const probe = await installationProbe(body, originalBody);
-        const { admission } = await authorize(
+        const { admission, host: before } = await authorize(
           body.draft,
           body.planId,
           body.generation,
           false,
           verificationScope,
         );
-        const before = await controller.inspect(serviceStop);
         for (const row of before.resources) {
           insist(
             row.actual !== null &&
@@ -1427,21 +1450,16 @@ export async function createWeb2Installation(
           ? { privatePracticeActivationDigest: companion.digest }
           : {};
         const probe = await installationProbe(body, originalBody);
-        const checkCurrent = async () =>
-          (
-            await authorize(
-              body.draft,
-              body.planId,
-              body.generation,
-              false,
-              scope,
-            )
-          ).admission;
-        const current = async () => {
-          await checkCurrent();
-        };
-        const admission = await checkCurrent();
-        const before = await controller.inspect(serviceStop);
+        const checkCurrent = () =>
+          authorize(
+            body.draft,
+            body.planId,
+            body.generation,
+            false,
+            scope,
+          );
+        const current = async () => (await checkCurrent()).host;
+        const { admission, host: before } = await checkCurrent();
         for (const row of before.resources) {
           insist(
             row.actual !== null &&
@@ -1527,18 +1545,20 @@ export async function createWeb2Installation(
         const assertStopBuffer = async () => {
           const latest = await checkCurrent();
           insist(
-            latest.expiresAt - now() >= fullBufferMs,
+            latest.admission.expiresAt - now() >= fullBufferMs,
             "web2_host_admission_buffer_insufficient",
             409,
           );
+          return latest.host;
         };
         const assertStartBuffer = async () => {
           const latest = await checkCurrent();
           insist(
-            latest.expiresAt - now() >= startBufferMs,
+            latest.admission.expiresAt - now() >= startBufferMs,
             "web2_host_admission_buffer_insufficient",
             409,
           );
+          return latest.host;
         };
         const allStopped = before.resources.every(
           (r) => !r.actual!.State.Running,
@@ -1638,7 +1658,6 @@ export async function createWeb2Installation(
           );
         }
         await waitForUpstreamReadiness(body, originalBody, current);
-        await current();
         await ensurePublicIngress(current);
         if (companion) {
           const practice = companion.body.privatePractice;
@@ -1676,7 +1695,7 @@ export async function createWeb2Installation(
             "web2_activation_companion_changed",
             409,
           );
-        const after = await controller.inspect(serviceStop);
+        const after = await current();
         for (const row of after.resources) {
           insist(
             row.actual !== null &&
@@ -1696,7 +1715,7 @@ export async function createWeb2Installation(
             );
           }
         }
-        const result = await observation(owned, scope);
+        const result = await observation(owned, scope, after);
         insist(
           result.state === "running",
           "web2_publishing_capabilities_inactive",
@@ -1747,14 +1766,13 @@ export async function createWeb2Installation(
           if (!startIntent) return;
         }
         const probe = await installationProbe(body, originalBody);
-        const { admission } = await authorize(
+        const { admission, host: before } = await authorize(
           body.draft,
           body.planId,
           body.generation,
           true,
           verificationScope,
         );
-        const before = await controller.inspect(serviceStop);
         for (const row of before.resources) {
           insist(
             row.actual !== null &&
@@ -1827,21 +1845,16 @@ export async function createWeb2Installation(
           ? { publishingActivationDigest: companion.digest }
           : {};
         const probe = await installationProbe(body, originalBody);
-        const checkCurrent = async () =>
-          (
-            await authorize(
-              body.draft,
-              body.planId,
-              body.generation,
-              false,
-              scope,
-            )
-          ).admission;
-        const current = async () => {
-          await checkCurrent();
-        };
-        const admission = await checkCurrent();
-        const before = await controller.inspect(serviceStop);
+        const checkCurrent = () =>
+          authorize(
+            body.draft,
+            body.planId,
+            body.generation,
+            false,
+            scope,
+          );
+        const current = async () => (await checkCurrent()).host;
+        const { admission, host: before } = await checkCurrent();
         for (const row of before.resources) {
           insist(
             row.actual !== null &&
@@ -1924,18 +1937,20 @@ export async function createWeb2Installation(
         const assertStopBuffer = async () => {
           const latest = await checkCurrent();
           insist(
-            latest.expiresAt - now() >= fullBufferMs,
+            latest.admission.expiresAt - now() >= fullBufferMs,
             "web2_host_admission_buffer_insufficient",
             409,
           );
+          return latest.host;
         };
         const assertStartBuffer = async () => {
           const latest = await checkCurrent();
           insist(
-            latest.expiresAt - now() >= startBufferMs,
+            latest.admission.expiresAt - now() >= startBufferMs,
             "web2_host_admission_buffer_insufficient",
             409,
           );
+          return latest.host;
         };
         const allStopped = before.resources.every(
           (r) => !r.actual!.State.Running,
@@ -2036,7 +2051,6 @@ export async function createWeb2Installation(
           );
         }
         await waitForUpstreamReadiness(body, originalBody, current);
-        await current();
         await ensurePublicIngress(current);
         const pp = signedActivation.body.privatePractice;
         await waitForPrivatePracticeCapabilities(
@@ -2069,7 +2083,7 @@ export async function createWeb2Installation(
             "web2_activation_companion_changed",
             409,
           );
-        const after = await controller.inspect(serviceStop);
+        const after = await current();
         for (const row of after.resources) {
           insist(
             row.actual !== null &&
@@ -2089,7 +2103,7 @@ export async function createWeb2Installation(
             );
           }
         }
-        const result = await observation(owned, scope);
+        const result = await observation(owned, scope, after);
         insist(
           result.state === "running",
           "web2_private_practice_capabilities_inactive",
@@ -2188,17 +2202,17 @@ export async function createWeb2Installation(
         return exclusive(async () => {
           const scope =
             verificationScope ?? createInstalledArtifactVerificationScope();
-          const current = async () => {
-            await authorize(
-              active.draft,
-              active.planId,
-              active.generation,
-              false,
-              scope,
-            );
-          };
-          await current();
-          const state = await controller.inspect(serviceStop);
+          const current = async () =>
+            (
+              await authorize(
+                active.draft,
+                active.planId,
+                active.generation,
+                false,
+                scope,
+              )
+            ).host;
+          const state = await current();
           if (state.resources.every((r) => r.actual?.State.Running)) {
             await ensurePublicIngress(current);
           }
@@ -2231,17 +2245,17 @@ export async function createWeb2Installation(
         return exclusive(async () => {
           const scope =
             verificationScope ?? createInstalledArtifactVerificationScope();
-          const current = async () => {
-            await authorize(
-              active.draft,
-              active.planId,
-              active.generation,
-              false,
-              scope,
-            );
-          };
-          await current();
-          const state = await controller.inspect(serviceStop);
+          const current = async () =>
+            (
+              await authorize(
+                active.draft,
+                active.planId,
+                active.generation,
+                false,
+                scope,
+              )
+            ).host;
+          const state = await current();
           if (state.resources.every((r) => r.actual?.State.Running)) {
             await ensurePublicIngress(current);
           }
