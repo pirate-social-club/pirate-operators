@@ -110,6 +110,9 @@ export interface Web2LocalInstallationConfiguration {
  * offline tool that opens the same inputs refuses any existing lock. */
 export interface Web2BootstrapStart {
   serviceStart: boolean;
+  /** The release files this start has read. The backend's later reads of an
+   * upgrade's records rest on it, and do not read those files again. */
+  verificationScope?: InstalledArtifactVerificationScope;
 }
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
@@ -599,7 +602,10 @@ export async function openWeb2ServiceInputs(
     typeof loaded.createWeb2BootstrapInputs === "function",
     "genuine_web2_installed_backend_required",
   );
-  const start = { serviceStart: guardedPolicyDigest !== undefined };
+  const start: Web2BootstrapStart = {
+    serviceStart: guardedPolicyDigest !== undefined,
+    verificationScope: scope,
+  };
   let inputs: Web2BootstrapInputs;
   if (selectHostedOrigin === undefined) {
     inputs = await loaded.createWeb2BootstrapInputs(backendFile, start);
@@ -789,7 +795,7 @@ export async function launchWeb2LocalInstallation(
     | Awaited<ReturnType<typeof openInstalledCommunityEnsMirror>>
     | undefined;
   try {
-    if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage);
+    if (inputs.communityStorage) storage = await openInstalledCommunityStorage(runtime.wizardDirectory, inputs.binding, inputs.communityStorage, startupScope);
     if (inputs.communitySpeech) {
       speech = await openInstalledCommunitySpeech(
         runtime.wizardDirectory,
