@@ -404,7 +404,7 @@ export interface ApprovalPageProps {
   total?: number;
   /** What this approval covers, in plain words: Community, Address, Server, Publisher, Wallet. */
   rows: { label: string; value: string; detail?: string }[];
-  /** Publishing only: its dates and limits, under a closed Details line. */
+  /** What else the owner gives, with its dates and limits, under a closed Details line. */
   terms?: { window: ApprovalPageProps["rows"]; limits: ApprovalPageProps["rows"] };
   error?: keyof typeof APPROVAL_ERRORS;
   approving?: boolean;
@@ -433,7 +433,7 @@ export function ApprovalPage(props: ApprovalPageProps) {
           <details>
             <summary class="cursor-pointer text-base font-semibold leading-6 text-muted-foreground">Details</summary>
             <div class="pt-2">
-              <ApprovalSummary compact rows={[...props.rows, ...terms().window, ...terms().limits]} />
+              <ApprovalSummary compact rows={[...(props.kind === "publish" ? props.rows : []), ...terms().window, ...terms().limits]} />
             </div>
           </details>
         )}
