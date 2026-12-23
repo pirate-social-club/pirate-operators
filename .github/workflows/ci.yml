@@ -1,9 +1,55 @@
 name: CI
 # Side run only. Never merge this file.
+# Repeats one timing test with this branch and with main 21e0b077, in one job.
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  wizard:
-    uses: ./.github/workflows/community-wizard.yml
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/community-wizard/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            out
+            cache
+          key: forge-build-v1-foundry-v1.9.0-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**', 'test/solidity/**') }}
+      - run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/community-wizard
+      - name: Print the last requests when the test fails
+        run: |
+          f=apps/community-wizard/test/web2-progress.browser.ts
+          sed -i '235s/.*/    ).toBe(true).catch((e: unknown) => { console.log("REQUESTS " + JSON.stringify(trace.slice(-24))); throw e; });/' "$f"
+          sed -n 230,237p "$f"
+      - name: Branch
+        id: branch
+        continue-on-error: true
+        working-directory: apps/community-wizard
+        run: npm run build && npm run test:browser -- test/web2-progress.browser.ts --repeat-each=10
+      - name: Main 21e0b077
+        id: main
+        continue-on-error: true
+        working-directory: apps/community-wizard
+        run: |
+          git checkout 21e0b07709778e9ef122179c999d25ec7666609c -- src server vite.config.ts
+          npm run build && npm run test:browser -- test/web2-progress.browser.ts --repeat-each=10
+      - run: echo "branch=${{ steps.branch.outcome }} main=${{ steps.main.outcome }}"
