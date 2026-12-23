@@ -185,7 +185,7 @@ function twoTabs() {
     save: async (record) => { saved = record; },
     remove: async () => { saved = null; },
   };
-  const host = { online: true, reserved: [] as string[], received: [] as string[] };
+  const host = { online: true, slow: false, reserved: [] as string[], received: [] as string[], withdrawn: [] as string[] };
   const states = new Map<string, string>();
   const transport: typeof fetch = async (input, init) => {
     const path = String(input);
@@ -198,13 +198,20 @@ function twoTabs() {
       if (!states.has(id)) host.reserved.push(id);
       states.set(id, states.get(id) ?? "uploading");
     } else if (!host.online) throw new TypeError("offline");
-    else if (init?.method === "PUT") {
+    else if (init?.method === "DELETE") {
+      host.withdrawn.push(id);
+      states.set(id, "withdrawn");
+    } else if (init?.method === "PUT") {
+      if (host.slow)
+        await new Promise((_resolve, reject) =>
+          init.signal?.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError"))),
+        );
       host.received.push((init.body as File).name);
       states.set(id, "queued");
     }
     return Response.json({ id, state: states.get(id), purpose: "public-feed", canRetry: false, expiresAt: 4_102_444_800_000 });
   };
-  const open = async (fileName: string) => {
+  const mount = () => {
     const left = vi.fn();
     const root = document.createElement("div");
     document.body.append(root);
@@ -255,12 +262,16 @@ function twoTabs() {
       }, { timeout: 5_000 });
       await userEvent.click(found);
     };
+    return { root, left, press };
+  };
+  const open = async (fileName: string) => {
+    const { root, left, press } = mount();
     await press("Next");
     await vi.waitFor(() => expect(root.textContent).toContain("Choose a video"), { timeout: 5_000 });
     await userEvent.upload(root.querySelector<HTMLInputElement>('input[type="file"]')!, new File([fileName], fileName, { type: "video/mp4" }));
-    return { root, left, post: () => press("Post") };
+    return { root, left, press, post: () => press("Post") };
   };
-  return { host, open, saved: () => saved?.file.name };
+  return { host, mount, open, saved: () => saved?.file.name };
 }
 
 test("a video chosen in one tab is the one sent after another tab has posted", async () => {
@@ -301,3 +312,41 @@ test("another tab's unfinished video stays, and the one chosen here waits on its
   await vi.waitFor(() => expect(first.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
   expect(host.received).toEqual(["second.mp4", "first.mp4"]);
 }, 40_000);
+
+test("Start over in one tab leaves a newer video of another tab posted and saved", async () => {
+  const { host, mount, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  host.slow = true;
+  await first.post();
+  await first.press("Stop");
+  await vi.waitFor(() => expect(first.root.textContent).toContain("Stopped. Your video is saved here."), { timeout: 5_000 });
+  host.slow = false;
+  // Another tab finishes that one, and then posts the next.
+  const second = mount();
+  await second.press("Try again");
+  await vi.waitFor(() => expect(second.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  const third = await open("third.mp4");
+  await third.post();
+  await vi.waitFor(() => expect(third.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
+  expect(host.received).toEqual(["first.mp4", "third.mp4"]);
+
+  await first.press("Start over");
+  await vi.waitFor(() =>
+    expect(first.root.querySelector("[data-song-choice-screen]")?.getAttribute("aria-hidden")).toBeNull(),
+    { timeout: 5_000 },
+  );
+  expect(first.root.textContent).not.toContain("Couldn’t start over");
+  expect(host.withdrawn).toEqual([]);
+  expect(saved()).toBe("third.mp4");
+}, 40_000);
+
+test("Start over withdraws the stopped video this tab shows", async () => {
+  const { host, open, saved } = twoTabs();
+  const first = await open("first.mp4");
+  host.slow = true;
+  await first.post();
+  await first.press("Stop");
+  await first.press("Start over");
+  await vi.waitFor(() => expect(saved()).toBeUndefined(), { timeout: 5_000 });
+  expect(host.withdrawn).toEqual(host.reserved);
+}, 30_000);

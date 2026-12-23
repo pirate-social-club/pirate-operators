@@ -137,6 +137,8 @@ export class MediaAttemptController {
   private abort: AbortController | undefined;
   private disposed = false;
   private withdrawalRequested = false;
+  /** The request of the video to withdraw. Unknown before anything was read. */
+  private withdrawalOf: string | undefined;
   private justReserved = false;
   private ownsStorage = false;
   private loaded = false;
@@ -191,7 +193,7 @@ export class MediaAttemptController {
   ) {
     const work = this.writes.then(async () => {
       let record = change(this.record);
-      if (this.withdrawalRequested && !terminal(record.status))
+      if (this.withdrawing(record) && !terminal(record.status))
         record = { ...record, pending: "withdraw" };
       await this.ports.storage.save(record);
       this.record = record;
@@ -199,6 +201,20 @@ export class MediaAttemptController {
     });
     this.writes = work.catch(() => {});
     return work;
+  }
+  /** Whether this very video is the one to withdraw, not a later one stored by
+   * another tab. */
+  private withdrawing(record: MediaAttempt) {
+    return (
+      this.withdrawalRequested &&
+      (this.withdrawalOf === undefined || record.intent.requestId === this.withdrawalOf)
+    );
+  }
+  private forget(active: OperationFence) {
+    this.record = null;
+    this.withdrawalRequested = false;
+    this.withdrawalOf = undefined;
+    if (active.current()) this.ports.onChange?.(null, active.current);
   }
   private require(): MediaAttempt {
     if (!this.record) throw new Error("No retained video attempt");
@@ -224,11 +240,11 @@ export class MediaAttemptController {
     )
       throw new Error("Retained video identity or digest changed");
   }
-  /** `adopt` is false for a new video: what is stored then is another tab's, and
-   * must not become this page's video. */
+  /** What is stored can be another tab's. Unless `adopts` accepts it, it does not
+   * become this page's video. */
   private async exclusive<T>(
     work: (active: OperationFence, stored: MediaAttempt | null) => Promise<T>,
-    adopt = true,
+    adopts: (stored: MediaAttempt | null) => boolean = () => true,
   ): Promise<T> {
     if (this.busy) throw new Error("A video command is already in progress");
     this.busy = true;
@@ -243,9 +259,10 @@ export class MediaAttemptController {
         try {
           const stored = await this.ports.storage.load();
           if (stored) await this.validate(stored);
+          const adopt = adopts(stored);
           if (adopt) this.record = stored;
           this.loaded = true;
-          if (adopt && this.withdrawalRequested && stored && !terminal(stored.status))
+          if (adopt && stored && this.withdrawing(stored) && !terminal(stored.status))
             await this.update(
               (current) => ({ ...current!, pending: "withdraw" }),
               active,
@@ -330,7 +347,7 @@ export class MediaAttemptController {
         ...accepted
       } = current!;
       const pending =
-        (this.withdrawalRequested || accepted.pending === "withdraw") &&
+        (this.withdrawing(accepted) || accepted.pending === "withdraw") &&
         !terminal(status)
           ? "withdraw"
           : null;
@@ -369,7 +386,7 @@ export class MediaAttemptController {
         (current) => ({
           ...current!,
           pending:
-            command === "withdraw" || this.withdrawalRequested
+            command === "withdraw" || this.withdrawing(current!)
               ? "withdraw"
               : hold || uncertain
                 ? command
@@ -378,7 +395,7 @@ export class MediaAttemptController {
             hold ||
             uncertain ||
             command === "withdraw" ||
-            this.withdrawalRequested,
+            this.withdrawing(current!),
           authenticationHold: hold,
           // This names the latest refused wire attempt, never proof that an
           // earlier uncertain reservation did not commit. pending is authoritative.
@@ -602,7 +619,7 @@ export class MediaAttemptController {
       );
       await this.execute("reserve", active);
       this.justReserved = true;
-    }, false);
+    }, () => false);
   }
   submit() {
     return this.exclusive(async (active) => {
@@ -657,9 +674,16 @@ export class MediaAttemptController {
       return this.require().status;
     });
   }
+  /** Accepts only the video this page shows, or any before one was read. */
+  private shown() {
+    const id = this.record?.intent.requestId;
+    return (stored: MediaAttempt | null) => id === undefined || stored?.intent.requestId === id;
+  }
   withdraw() {
     if (this.withdrawal) return this.withdrawal;
     this.withdrawalRequested = true;
+    const isShown = this.shown();
+    this.withdrawalOf = this.record?.intent.requestId;
     const inFlight = this.busy ? this.busyDone : undefined;
     this.pause(); // Abort bytes, invalidate old notifications and later effects.
     const active = this.fence();
@@ -675,7 +699,9 @@ export class MediaAttemptController {
     const work = (async () => {
       await persisted;
       await inFlight;
-      await this.exclusive(async (current) => {
+      await this.exclusive(async (current, stored) => {
+        // Another tab let this one go: it was posted or withdrawn there.
+        if (!isShown(stored)) return this.forget(current);
         this.require();
         if (!terminal(this.record!.status))
           await this.update(
@@ -683,7 +709,7 @@ export class MediaAttemptController {
             current,
           );
         await this.finishWithdrawal(current);
-      });
+      }, isShown);
     })();
     const completion: Promise<void> = work.finally(() => {
       if (this.withdrawal === completion) this.withdrawal = undefined;
@@ -692,7 +718,9 @@ export class MediaAttemptController {
     return completion;
   }
   discard() {
-    return this.exclusive(async (active) => {
+    const isShown = this.shown();
+    return this.exclusive(async (active, stored) => {
+      if (!isShown(stored)) return this.forget(active);
       // Discard never resumes bytes or retries processing as a side effect.
       if (terminal(this.require().status))
         await this.accept(this.require().status!, active);
@@ -712,10 +740,8 @@ export class MediaAttemptController {
         throw new Error("Withdraw the retained video before discarding it");
       active.assert();
       await this.ports.storage.remove();
-      this.record = null;
-      this.withdrawalRequested = false;
-      if (active.current()) this.ports.onChange?.(null, active.current);
-    });
+      this.forget(active);
+    }, isShown);
   }
   async startOver() {
     const record = this.require();
@@ -726,7 +752,7 @@ export class MediaAttemptController {
       record.commandDispatched === false;
     if (!terminal(record.status) && !rejectedBeforeCommit)
       await this.withdraw();
-    await this.discard();
+    if (this.record) await this.discard();
   }
   /** Forget the copy here of a video the host holds. Nothing is sent: a
    * withdrawal would take down the post. */
@@ -736,9 +762,7 @@ export class MediaAttemptController {
         throw new Error("The host does not hold this video");
       active.assert();
       await this.ports.storage.remove();
-      this.record = null;
-      this.withdrawalRequested = false;
-      if (active.current()) this.ports.onChange?.(null, active.current);
+      this.forget(active);
     });
   }
 }
