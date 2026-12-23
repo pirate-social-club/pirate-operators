@@ -18,16 +18,21 @@ test("members read on a configuration proved a moment ago, and write only on a n
     reads = ["/api/session", "/api/capabilities", `/api/media/songs/${song}`];
   let now = Date.now(),
     refreshes: Promise<unknown>[] = [];
-  /** A configuration is proved by the receipts of its events, and nothing else
-   * these routes read asks for one. */
+  /** Each proof of the configuration asks for a safe block and for the receipts
+   * of its events. By itself, the owner's signature here asks only for the
+   * first, and a song's post only for the second. */
   const ask = async (path: string, init: RequestInit = {}) => {
       const start = f.chain.rpcMethods.length,
+        tags = f.chain.blockTags.length,
         response = await f.application.fetch(path, init),
         text = await response.text();
       return {
         status: response.status,
         text,
-        proofs: f.chain.rpcMethods.slice(start).filter((method) => method === "eth_getTransactionReceipt").length,
+        proofs: Math.min(
+          f.chain.rpcMethods.slice(start).filter((method) => method === "eth_getTransactionReceipt").length,
+          f.chain.blockTags.slice(tags).filter((tag) => tag === "safe").length,
+        ),
       };
     },
     read = (path: string, cookie = owner.cookie) => ask(path, { headers: { cookie } }),
