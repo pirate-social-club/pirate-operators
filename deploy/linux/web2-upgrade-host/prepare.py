@@ -168,12 +168,13 @@ class Copy:
             h.save("attempt", h.attempt())
             say(status="last_moment_to_begin_passed", attempt=h.attempt())
         h.facts, h.home = now, now["stateRoot"]
+        h.clear_copies()  # Now the maintenance folder is known, also to the first run of a release.
         release = h.done["release"]
         require(release["root"] != now["priorRoot"], "release_already_installed", next="Nothing to do. The site runs this release.")
         require(release["planDirectory"] == now["bindingDirectory"], "release_plan_directory_changed",
                 installed=now["bindingDirectory"], release=release["planDirectory"])
         h.check_docker()  # Before anyone is asked to sign. Switch checks again.
-        h.check_space()  # The next two copy the database to /tmp.
+        h.check_space()  # The next two copy the database.
         h.check_live()
         h.check_rewards()
 

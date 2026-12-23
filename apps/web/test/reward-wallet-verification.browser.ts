@@ -24,11 +24,15 @@ async function setup(page: Page, mounted = false) {
       .toBe(false);
   return errors;
 }
+async function claimWin(page: Page) {
+  await page.getByRole("button", { name: "Claim", exact: true }).click();
+  const sheet = page.getByRole("dialog");
+  await expect(sheet.getByText(/^Pays to .+’s wallet\.$/)).toBeVisible();
+  await sheet.getByRole("button", { name: "Claim", exact: true }).click();
+}
 async function scheduledPoll(page: Page, mounted = false) {
   if (mounted) {
-    await page
-      .getByRole("button", { name: "Claim", exact: true })
-      .click();
+    await claimWin(page);
   }
   else await page.evaluate(() => window.rewardVerificationFixture.start());
   if (mounted) {

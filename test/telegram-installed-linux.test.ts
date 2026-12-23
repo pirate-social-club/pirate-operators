@@ -1639,26 +1639,28 @@ test("a new token for the same bot keeps the chat, its lesson and an answer alre
       },
     };
   };
-  const chat = { id: 6002, type: "private" };
-  const from = { id: 6002, is_bot: false };
+  let member = 6002;
   const bot = { id: Number(BOT_ID), is_bot: true };
-  const say = (text: string) => ({ message: { message_id: 1, date: 1796600001, chat, from, text } });
+  const who = () => ({
+    chat: { id: member, type: "private" },
+    from: { id: member, is_bot: false },
+  });
+  const say = (text: string) => ({ message: { message_id: 1, date: 1796600001, ...who(), text } });
   const prompts = () =>
-    sent.filter(({ message }) => message.kind === "text" && message.text.startsWith("Say it back:"));
+    sent.filter(({ actor, message }) => actor.userId === String(member) && message.kind === "text" && message.text.startsWith("Say it back:"));
   const press = (button: { messageId: number; message: TelegramNativeMessage }) => ({
     callback_query: {
       id: "press",
-      from,
+      from: who().from,
       data: button.message.kind === "text" ? button.message.buttons![0]![0]!.data! : "",
-      message: { message_id: button.messageId, date: 1796600002, chat, from: bot },
+      message: { message_id: button.messageId, date: 1796600002, chat: who().chat, from: bot },
     },
   });
   const answer = (file: string) => ({
     message: {
       message_id: 2,
       date: 1796600003,
-      chat,
-      from,
+      ...who(),
       reply_to_message: { message_id: prompts().at(-1)!.messageId, from: bot },
       voice: { file_id: file, file_unique_id: file, duration: 2, mime_type: "audio/ogg", file_size: 128 },
     },
@@ -1667,6 +1669,13 @@ test("a new token for the same bot keeps the chat, its lesson and an answer alre
   await first.post(say("/start"));
   await first.alarm();
   const songs = sent.find(({ message }) => message.kind === "text")!;
+  member = 6003;
+  await first.post(say("/start"));
+  await first.alarm();
+  await first.post(press(sent.find(({ actor }) => actor.userId === "6003")!));
+  await first.alarm();
+  assert.equal(prompts().length, 1);
+  member = 6002;
   await first.post(press(songs));
   await first.alarm();
   assert.equal(prompts().length, 1);
@@ -1678,8 +1687,11 @@ test("a new token for the same bot keeps the chat, its lesson and an answer alre
   assert.equal(prompts().length, 2, "the queued answer brings the next line");
   assert.equal(sent.at(-1)!.actor.generation, 2);
 
-  // The token changes while the answer is being graded.
+  // The token changes while the first of two answers is being graded.
   await second.post(answer("during"));
+  member = 6003;
+  await second.post(answer("next in line"));
+  member = 6002;
   const later: ReturnType<typeof connect>[] = [];
   duringSpeech = () => {
     later.push(connect(3));
@@ -1689,6 +1701,9 @@ test("a new token for the same bot keeps the chat, its lesson and an answer alre
   const third = later[0]!;
   await third.alarm();
   assert.equal(prompts().length, 3, "the grade is not lost");
+  member = 6003;
+  assert.equal(prompts().length, 2, "the later member gets an answer too");
+  member = 6002;
 
   // An old button and command still work, without another /start.
   await third.post(press(songs));
@@ -1705,8 +1720,8 @@ test("a new token for the same bot keeps the chat, its lesson and an answer alre
     ),
   );
   assert.deepEqual(
-    s.store.entries<number>("trial-quota:").map((row) => row.value),
-    [2],
+    s.store.entries<number>("trial-quota:").map((row) => row.value).sort(),
+    [1, 2],
   );
 });
 

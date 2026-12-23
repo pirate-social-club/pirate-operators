@@ -300,7 +300,7 @@ test("fresh anonymous browser loads the real client, offers sign-in and preserve
     page.getByRole("button", { name: "Sign in", exact: true }),
   ).toBeEnabled();
   await expect(
-    page.getByText("No posts yet", { exact: true }),
+    page.getByText("No songs yet", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Connect creator wallet" }),
@@ -313,7 +313,7 @@ test("fresh anonymous browser loads the real client, offers sign-in and preserve
     page.getByRole("button", { name: "Sign in", exact: true }),
   ).toBeEnabled();
   await expect(
-    page.getByText("No posts yet", { exact: true }),
+    page.getByText("No songs yet", { exact: true }),
   ).toBeVisible();
   await page.screenshot({
     path: test.info().outputPath("community-client.png"),
@@ -785,9 +785,8 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await expect(
     page.getByRole("heading", { name: "Your songs", exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("heading", { name: "Song history is coming soon" }),
-  ).toBeVisible();
+  await expect(page.locator('[data-route-path="/songs"]').getByRole("listitem")).toHaveCount(1);
+  await expect(page.getByText(/coming soon/)).toHaveCount(0);
   await page.reload();
   await expect(
     page.getByRole("heading", { name: "Your songs", exact: true }),
@@ -817,7 +816,7 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
     page.getByText("No posts yet", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(/followers|following/i)).toHaveCount(0);
-  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await page.getByRole("link", { name: "Edit", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Settings", exact: true }),
   ).toBeVisible();
@@ -1128,7 +1127,7 @@ test("community retry explains connection and response failures without showing 
   await expect(page.getByRole("heading", { name: "Couldn’t load the feed" })).toBeVisible();
   await expect(page.locator("body")).not.toContainText("internal response");
   await retry.click();
-  await expect(page.getByText("No posts yet")).toBeVisible();
+  await expect(page.getByText("No songs yet")).toBeVisible();
 });
 
 test("feed error is not an empty community and retains the source retry control", async ({
@@ -1139,7 +1138,7 @@ test("feed error is not an empty community and retains the source retry control"
   });
   await page.goto(origin);
   await expect(
-    page.getByText("No posts yet", { exact: true }),
+    page.getByText("No songs yet", { exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Try again", exact: true }),
@@ -1147,8 +1146,71 @@ test("feed error is not an empty community and retains the source retry control"
   state.feedOutage(false);
   await page.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(
-    page.getByText("No posts yet", { exact: true }),
+    page.getByText("No songs yet", { exact: true }),
   ).toBeVisible();
+});
+
+test("a failed Join is said beside its button on every tab", async ({ page }) => {
+  await serve(page, true, false, false, "strict-origin", { membership: true, joined: false });
+  await page.route(`${origin}/api/community/join`, (route) =>
+    route.request().method() === "POST"
+      ? route.fulfill({ status: 503, json: { error: "unavailable" } })
+      : route.fallback());
+  await page.goto(`${origin}/#/community`);
+  await page.getByRole("button", { name: /^Join/ }).click();
+  const notice = page.locator("[data-community-action-notice]");
+  await expect(notice).toHaveText("That didn’t work. Try again.");
+  const actions = (await page.getByRole("group", { name: "Community actions" }).boundingBox())!;
+  const said = (await notice.boundingBox())!;
+  expect(said.y - (actions.y + actions.height)).toBeLessThan(16);
+  await page.getByRole("button", { name: "Songs", exact: true }).last().click();
+  await expect(notice).toBeVisible();
+});
+
+test("an empty community that takes videos says it has no songs yet", async ({ page }) => {
+  await serve(page, false, false, false, "strict-origin", { membership: false });
+  let answered = false;
+  await page.route(`${origin}/api/capabilities*`, (route) => route.fulfill({
+    json: {
+      schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false, upload: true,
+      publication: true, policyVersion: policy, rewards: false, study: false, membership: false, publicVideo: true,
+    },
+  }));
+  await page.route(`${origin}/api/media/feed*`, (route) => {
+    answered = true;
+    return route.fulfill({ json: { version: "pirate.community-media/1", items: [], cursor: null } });
+  });
+  await page.goto(`${origin}/#/community`);
+  await expect(page.getByText("No songs yet", { exact: true })).toBeVisible();
+  expect(answered).toBe(true);
+});
+
+test("a feed that cannot be read again stays on screen and says so, until it can", async ({ page }) => {
+  await page.clock.install();
+  const state = await serve(page, false, false, false, "strict-origin", { songs: true, membership: false });
+  let reads = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/feed") reads++;
+  });
+  await page.goto(`${origin}/#/community`);
+  const post = page.locator("[data-community-feed-list] article, article").first();
+  await expect(post).toBeVisible();
+  const notice = page.locator("[data-refresh-notice]");
+  state.feedOutage(true);
+  let before = reads;
+  await page.clock.runFor(17_000);
+  await expect.poll(() => reads).toBeGreaterThan(before);
+  // One missed read is made good by the next, so it is not worth a word.
+  await expect(notice).toHaveCount(0);
+  before = reads;
+  await page.clock.runFor(17_000);
+  await expect.poll(() => reads).toBeGreaterThan(before);
+  await expect(notice).toContainText("Couldn’t refresh");
+  await expect(post).toBeVisible();
+  state.feedOutage(false);
+  await notice.getByRole("button", { name: "Try again" }).click();
+  await expect(notice).toHaveCount(0);
+  await expect(post).toBeVisible();
 });
 
 test("Study opens from Your songs with bare chrome, and resumes the same lesson through back, forward and reload", async ({
@@ -1309,6 +1371,14 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
   await expect(
     page.getByRole("heading", { name: "This post is gone" }),
   ).toBeVisible();
+  // A deleted song keeps a well-formed link, which no longer names its kind.
+  await page.route("**/api/public/live/*", (route) =>
+    route.fulfill({ status: 404, json: { error: "live_broadcast_not_found" } }));
+  await page.goto(new URL(state.url).origin + "/#song-0x" + "de".repeat(32));
+  await expect(
+    page.locator("[data-live-watch]").getByRole("heading", { name: "This post is gone" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
 });
 
 test("intentional owner-profile refusal remains unavailable rather than an invented empty profile", async ({
@@ -1390,7 +1460,7 @@ test("anonymous mobile publish keeps the community sign-in path and no private c
   await page.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.locator("[data-community-page]")).toBeVisible();
   await expect(
-    page.getByText("No posts yet", { exact: true }),
+    page.getByText("No songs yet", { exact: true }),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Profile", exact: true })

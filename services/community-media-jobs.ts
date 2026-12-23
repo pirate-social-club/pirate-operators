@@ -169,10 +169,11 @@ export async function processCommunityMedia(
     const source = await service.ports.bucket.get(record.sourceKey);
     requireMedia(source, "media_source_missing", 422);
     const input = new Uint8Array(await source.arrayBuffer());
+    // It was right when it was stored, so what the author sent is lost here.
     requireMedia(
       input.byteLength === record.sourceBytes &&
         (await sha256(input)) === record.recordingSha256,
-      "media_recording_mismatch",
+      "media_source_missing",
       422,
     );
     const { processor } = service.ports;

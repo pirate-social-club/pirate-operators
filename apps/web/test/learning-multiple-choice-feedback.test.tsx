@@ -239,3 +239,63 @@ test.each(["post", "account", "dispose"] as const)(
     expect(old.submitAttempt).toHaveBeenCalledTimes(1);
   },
 );
+
+// A spoken card, on a computer. It can fail by going on before Correct was
+// seen, by never going on, by a key that acts twice or behind a dialog, or by
+// Enter during Correct starting something on the card that is leaving.
+const spokenLesson = (): StudyingLessonPayload => ({
+  ...lesson(),
+  exercises: [{
+    id: "spoken-a", type: "say_it_back", line_index: 0, presentation_count: 0,
+    prompt_text: "Original private prompt",
+  }],
+});
+const key = (name: string, target: EventTarget = document.body) =>
+  target.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
+
+test("a correct spoken card says so before the next one, and Enter and Escape press its controls", async () => {
+  const api = client(spokenLesson()), onExit = vi.fn();
+  const recorder = {
+    start: vi.fn(async () => {}),
+    stop: vi.fn(async () => ({
+      audio: new Blob(["take"]), contentType: "audio/webm" as const, durationMs: 2_000,
+    })),
+    cancel: vi.fn(),
+  };
+  const { host } = mount(() => (
+    <StudyingRouteView postId="post-a" client={api} feedback={sound()} recorder={recorder} onExit={onExit} />
+  ));
+  await vi.waitFor(() => expect(button(host, "Record")).toBeDefined());
+
+  const dialog = document.createElement("div");
+  dialog.setAttribute("role", "dialog");
+  document.body.append(dialog);
+  key("Enter");
+  key("Escape");
+  dialog.remove();
+  // A button in focus presses itself; the page must not press as well.
+  key("Enter", button(host, "Record")!);
+  expect(recorder.start).not.toHaveBeenCalled();
+  expect(onExit).not.toHaveBeenCalled();
+
+  key("Enter");
+  await vi.waitFor(() => expect(button(host, "Stop")).toBeDefined());
+  expect(recorder.start).toHaveBeenCalledTimes(1);
+  key("Enter");
+  await vi.waitFor(() => expect(api.submitAttempt).toHaveBeenCalledTimes(1));
+
+  vi.useFakeTimers();
+  api.grade.resolve(graded("correct"));
+  await vi.advanceTimersByTimeAsync(500);
+  expect(host.querySelector('[data-study-result="correct"]')?.textContent).toContain("Correct");
+  expect(host.textContent).toContain("Original private prompt");
+  key("Enter");
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(host.textContent).toContain("Server next card");
+  expect(host.querySelector("[data-study-result]")).toBeNull();
+  expect(api.submitAttempt).toHaveBeenCalledTimes(1);
+  expect(recorder.start).toHaveBeenCalledTimes(1);
+
+  key("Escape");
+  expect(onExit).toHaveBeenCalledTimes(1);
+});

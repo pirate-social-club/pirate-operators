@@ -60,7 +60,10 @@ const RPC_TIMEOUT_MS = 5_000;
 const NONZERO_BYTES32_RE = /^0x(?!0{64}$)[0-9a-fA-F]{64}$/;
 const NONZERO_ADDRESS_RE = /^0x(?!0{40}$)[0-9a-fA-F]{40}$/;
 const RPC_UINT256_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
-const LOW_BALANCE_CODE = "publication_publisher_balance_low";
+export const LOW_BALANCE_CODE = "publication_publisher_balance_low";
+/** Unfinished posts that stopped at one code. */
+export const STOPPED_JOBS_SQL = `SELECT job_id, authority_json, updated_at FROM publication_jobs
+       WHERE error_code=? AND phase NOT IN ('published','failed')`;
 /** Its author reads "Posted" and that it will show soon. After this time somebody should look. */
 const UNLISTED_POST_MS = 15 * 60_000;
 const SAFE_CODE_RE = /^[a-z0-9_]{1,100}$/;
@@ -343,8 +346,8 @@ const SIGNALS = ["SIGINT", "SIGTERM"] as const;
 
 /** The name carries the process, so that `community-upgrade` can clear what a
  * kill leaves. A program that handles the signal itself goes on and cleans up. */
-function snapshotFolder() {
-  const folder = mkdtempSync(join(tmpdir(), `pirate-web2-inspect-${process.pid}-`));
+function snapshotFolder(parent: string) {
+  const folder = mkdtempSync(join(parent, `pirate-web2-inspect-${process.pid}-`));
   snapshots.add(folder);
   for (const name of SIGNALS) if (!process.listenerCount(name)) process.on(name, clearSnapshots);
   return folder;
@@ -360,7 +363,7 @@ async function dropSnapshotFolder(folder: string) {
  * through SQLite, and a source that changes while it is copied is refused. */
 export async function withPrivateSqliteSnapshot<T>(
   sourcePath: string, stage: string, field: string, fn: (db: DatabaseSync) => T,
-  afterSnapshotCopyHook?: (sourcePath: string) => Promise<void>,
+  afterSnapshotCopyHook?: (sourcePath: string) => Promise<void>, parent = tmpdir(),
 ): Promise<T> {
   await requirePrivateDir(dirname(sourcePath), stage, field);
   const walPath = sourcePath + "-wal", journalPath = sourcePath + "-journal";
@@ -370,11 +373,11 @@ export async function withPrivateSqliteSnapshot<T>(
   if (beforeJournal && beforeJournal.size > 0n) {
     throw new Web2HostInspectError("unstable_sqlite_snapshot", stage, field, `Active rollback journal present for ${field}.`);
   }
-  const { bavail, bsize } = await statfs(tmpdir(), { bigint: true });
+  const { bavail, bsize } = await statfs(parent, { bigint: true });
   if (beforeMain!.size + (beforeWal?.size ?? 0n) + SNAPSHOT_SPACE_LEFT > bavail * bsize) {
-    throw new Web2HostInspectError("sqlite_snapshot_too_large", stage, field, `No room for a private copy of ${field} in ${tmpdir()}.`);
+    throw new Web2HostInspectError("sqlite_snapshot_too_large", stage, field, `No room for a private copy of ${field} in ${parent}.`);
   }
-  const snapDir = snapshotFolder();
+  const snapDir = snapshotFolder(parent);
   try {
     await chmod(snapDir, 0o700);
     const snapMain = join(snapDir, "snapshot.sqlite");
@@ -973,10 +976,7 @@ async function inspectPublications(
   }
 
   function collectLowBalanceJobs(db: DatabaseSync) {
-    const rows = db.prepare(
-      `SELECT job_id, authority_json, updated_at FROM publication_jobs
-       WHERE error_code=? AND phase NOT IN ('published','failed')`,
-    ).all(LOW_BALANCE_CODE) as Array<{ job_id: string; authority_json: string; updated_at: number }>;
+    const rows = db.prepare(STOPPED_JOBS_SQL).all(LOW_BALANCE_CODE) as Array<{ job_id: string; authority_json: string; updated_at: number }>;
     for (const row of rows) {
       const auth = parseDbJsonObject(row.authority_json, "publisher", "publication_jobs.authority_json");
       if (typeof auth.communityId !== "string" || auth.communityId.toLowerCase() !== expectedCommunityId) continue;

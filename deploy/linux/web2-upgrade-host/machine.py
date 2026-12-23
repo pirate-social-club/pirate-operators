@@ -168,9 +168,9 @@ class Machine:
         return json.loads(out.stdout)
 
     def clear_copies(self):
-        """What a killed look at the database left in /tmp. It would take the space
-        that the next one needs."""
-        self.as_service(["clear_copies", "/tmp"])
+        """What a killed look at the database left. It would take the space that the
+        next one needs. An earlier release or web2-host-inspect.ts leaves it in /tmp."""
+        self.as_service(["clear_copies", "/tmp", *([self.facts["maintenanceDirectory"]] if self.facts else [])])
 
     def docker(self, *args, **options):
         return self.run([DOCKER, "--host", "unix://" + DOCKER_SOCKET, *args], **options)

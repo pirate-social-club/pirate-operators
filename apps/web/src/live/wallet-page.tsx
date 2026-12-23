@@ -33,6 +33,7 @@ export interface WalletPageProps {
   readonly busy: boolean;
   readonly onSignIn: () => void;
   readonly checkSession?: () => Promise<void>;
+  readonly accountInDoubt?: boolean;
 }
 
 /** Holds the page still while its answer, or its code, is on the way. */
@@ -96,7 +97,7 @@ export function WalletPage(props: WalletPageProps) {
             >
               <Show
                 when={rewards()}
-                fallback={<LazyMemberWallet address={props.session?.mossAddress ?? ""} checkSession={props.checkSession} />}
+                fallback={<LazyMemberWallet address={props.session?.mossAddress ?? ""} checkSession={props.checkSession} accountInDoubt={props.accountInDoubt} />}
               >
                 <Show
                   when={operator()}
@@ -106,6 +107,7 @@ export function WalletPage(props: WalletPageProps) {
                         csrf={session}
                         onExit={() => location.assign("/")}
                         checkSession={props.checkSession}
+                        accountInDoubt={props.accountInDoubt}
                       />
                     </div>
                   }

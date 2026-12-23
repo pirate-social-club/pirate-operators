@@ -2305,3 +2305,21 @@ test("a Song winning while Dance signs prevents its send before either transacti
   assert.equal(attempts.length, 1);
   assert.equal(parseTransaction(attempts[0]!).nonce, 4);
 });
+
+test("a video that new community settings overtook says that it was not posted, and goes up anew", async (t) => {
+  const f = await setup(t), id = await f.queue("overtaken"), pin = f.service.ports.video!.pin;
+  f.service.ports.video!.pin = async () => { throw Error("provider away"); };
+  await f.service.process(id).catch(() => {});
+  assert.equal((await f.repository.get(id)).state, "publishing");
+  f.service.ports.video!.pin = pin;
+  const next = { ...f.posting.config, configurationRevision: f.posting.config.configurationRevision + 1 };
+  f.posting.config = next;
+  f.posting.currentConfiguration = async () => next;
+  await f.service.process(id).catch(() => {});
+  const { state, posted } = await f.service.status(id, actor);
+  assert.deepEqual([state, posted, f.sent.length, (await f.logs()).length], ["expired", false, 0, 0]);
+  // One whose time is over after it had arrived makes no such promise.
+  const old = await f.queue("arrived_long_ago");
+  f.setNow((await f.repository.get(old)).expiresAt);
+  assert.deepEqual([(await f.service.status(old, actor)).state, (await f.service.status(old, actor)).posted], ["expired", undefined]);
+});
