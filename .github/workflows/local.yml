@@ -11,7 +11,7 @@ permissions:
   contents: read
 jobs:
   focused:
-    name: Posting step 2, commit 1: types and focused tests
+    name: Posting step 2, commit 1, types and focused tests
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
