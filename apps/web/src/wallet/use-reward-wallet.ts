@@ -175,10 +175,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   const summary = createMemo(() =>
     active() && view() ? rewardSummary(view()!, credits()) : null,
   );
+  // An app that opens covers this page. When the page stays in view, the app
+  // did not open, and the sheet keeps offering it.
+  const covered = () => {
+    if (document.visibilityState === "hidden" && intent() && deviceRunsVerifierApp())
+      setVerifierOpened(true);
+  };
   onCleanup(() => {
     stopped = true;
     invalidateVerification();
     ++busySerial;
+    document.removeEventListener("visibilitychange", covered);
   });
   function active() {
     return (
@@ -728,6 +735,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   );
   let initialized = false;
   onSettled(() => {
+    document.addEventListener("visibilitychange", covered);
     if (initialized) return;
     initialized = true;
     void Promise.resolve().then(() =>

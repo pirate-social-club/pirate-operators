@@ -59,6 +59,8 @@ interface Home {
   /** Never answer these paths. */
   silent?: Set<string>;
   /** Optional handler for POST /api/media/:id/revoke. */
+  /** Where the community takes reports. */
+  reportUrl?: string;
   /** The person may broadcast here. */
   liveHost?: boolean;
   revoke?: (
@@ -125,6 +127,7 @@ async function home(options: Home = {}) {
         communityId: COMMUNITY,
         name: "Harbor Sound",
         description: "",
+        ...(options.reportUrl ? { reportUrl: options.reportUrl } : {}),
         posts: SONGS.map((song, index) => ({
           manifest: {
             schema: "pirate.community-post/4",
@@ -1142,10 +1145,15 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await go(page, "#/");
       await expect.poll(feeds).toBeGreaterThan(before);
       await plays(page, 1).toBe(true);
+      const stale = page.locator("[data-refresh-notice]");
+      await expect(stale).toContainText("Couldn’t refresh");
+      options.down!.clear();
+      await stale.getByRole("button", { name: "Try again" }).click();
+      await expect(stale).toHaveCount(0);
+      await plays(page, 1).toBe(true);
 
       await go(page, "#/community");
       await expect(videos(page)).toHaveCount(0);
-      options.down!.clear();
       options.refused!.add("/api/media/feed");
       before = feeds();
       await go(page, "#/");
@@ -1455,6 +1463,94 @@ for (const [screen, viewport] of Object.entries(screens)) {
       down = false;
       await page.getByRole("button", { name: "Try again", exact: true }).click();
       await expect(page.getByText("No posts yet", { exact: true })).toBeVisible();
+    });
+
+    // Report can fail by showing where nobody takes reports, by naming the
+    // wrong video or song, by opening the page without the address, or by
+    // opening it only after a wait, which Safari blocks.
+    test("Report copies what is reported and opens the community's own page", async ({
+      page,
+    }) => {
+      const reports = "https://reports.example/form";
+      await using site = await home({ reportUrl: reports, capabilities: { publicVideo: true } });
+      const context = page.context();
+      await context.route("https://reports.example/**", (route) =>
+        route.fulfill({ contentType: "text/html", body: "<title>Reports</title>" }),
+      );
+      await context.grantPermissions(["clipboard-read", "clipboard-write"], {
+        origin: site.origin,
+      });
+      const pressed = async (press: () => Promise<void>) => {
+        const opened = context.waitForEvent("page");
+        await press();
+        const tab = await opened;
+        await tab.waitForURL(reports);
+        await tab.close();
+        await page.bringToFront();
+        return page.evaluate(() => navigator.clipboard.readText());
+      };
+
+      // Each opening, and whether the tap was still being handled.
+      await page.addInitScript(() => {
+        const open = window.open.bind(window);
+        window.open = (...args) => {
+          const root = document.documentElement.dataset;
+          root.openedIn = (root.openedIn ?? "") + (window.event?.type ?? "later");
+          return open(...args);
+        };
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await post(page, 1)
+        .getByRole("button", { name: "More options" })
+        .filter({ visible: true })
+        .click();
+      expect(
+        await pressed(() =>
+          page.locator('[data-media-more-row^="report"]').filter({ visible: true }).click(),
+        ),
+      ).toBe(site.origin + VIDEOS[0]!.playbackUrl);
+      // The sheet has closed by now, and has not opened a second page. The
+      // menu of a wide screen closes at once and calls right after.
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await page.waitForTimeout(500);
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-opened-in", screen === "phone" ? "click" : "later",
+      );
+
+      await page.goto(`${site.origin}/#/community`);
+      await page
+        .locator(`[data-community-post="${VIDEOS[1]!.id}"]`)
+        .getByRole("button", { name: "Post options" })
+        .click();
+      expect(
+        await pressed(() => page.getByRole("menuitem", { name: "Report" }).click()),
+      ).toBe(site.origin + VIDEOS[1]!.playbackUrl);
+
+      await page.goto(`${site.origin}/#song-${SONGS[0]!.postId}`);
+      await page.getByRole("button", { name: "Post options" }).filter({ visible: true }).click();
+      expect(
+        await pressed(() => page.getByRole("menuitem", { name: "Report" }).click()),
+      ).toBe(`${site.origin}/#song-${SONGS[0]!.postId}`);
+    });
+
+    test("without a page for reports no menu offers Report", async ({ page }) => {
+      await using site = await home();
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await post(page, 1)
+        .getByRole("button", { name: "More options" })
+        .filter({ visible: true })
+        .click();
+      await expect(
+        page.locator('[data-media-more-row="mute"]').filter({ visible: true }),
+      ).toBeVisible();
+      await expect(page.locator('[data-media-more-row^="report"]')).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await page.goto(`${site.origin}/#song-${SONGS[0]!.postId}`);
+      await page.getByRole("button", { name: "Post options" }).filter({ visible: true }).click();
+      await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toBeVisible();
+      await expect(page.getByRole("menuitem", { name: "Report" })).toHaveCount(0);
     });
 
     test("controller confirms video revoke in Home feed and sees refreshed feed", async ({

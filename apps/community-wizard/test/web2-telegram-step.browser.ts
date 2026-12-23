@@ -525,7 +525,7 @@ test.describe("Telegram step", () => {
       // Changing the bot on a later visit needs no signature either.
       await page.reload();
       await button("Telegram bot @harbornightsbot").click();
-      await expect(page.getByRole("link", { name: "@harbornightsbot" })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Open in Telegram" })).toBeVisible();
       await button("Replace").click();
       f.telegram.setWebhookFailOnce = true;
       await w.save(bot.token);

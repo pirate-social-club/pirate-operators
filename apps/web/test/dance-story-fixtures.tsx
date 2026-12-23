@@ -145,6 +145,7 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
       return view("processing");
     };
     return {
+      flip: async () => camera(),
       prepare: async () => {
         if (props.mode === "saved") {
           await f.seed();

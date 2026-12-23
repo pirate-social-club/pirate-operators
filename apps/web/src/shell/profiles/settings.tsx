@@ -17,6 +17,12 @@ const publicHref = (id: string) => "/#profile-" + id;
 const settingsRowClass =
   "flex min-h-14 w-full items-center justify-between gap-3 py-3 text-start text-base leading-6 text-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50";
 
+let editNext = false;
+/** Edit on a profile: Settings then opens with the editor open, once. */
+export const openEditorNext = () => {
+  editNext = true;
+};
+
 /** Flat settings list matching Paper EHX-0 with only backed host actions. */
 export function CommunityAccountSettings(
   props: CommunityAccountProps & { profile?: boolean },
@@ -24,17 +30,19 @@ export function CommunityAccountSettings(
   const [pending, setPending] = createSignal(false),
     [error, setError] = createSignal("");
   const [pendingAction, setPendingAction] = createSignal("");
-  const [editing, setEditing] = createSignal(false);
+  const [editing, setEditing] = createSignal(editNext && !props.profile);
+  editNext = false;
   let generation = 0,
     active = true;
   createEffect(
     () => props.integration.authorityKey(),
-    () => {
+    (_key, before) => {
       generation++;
       setPending(false);
       setPendingAction("");
       setError("");
-      setEditing(false);
+      // The first run is this page opening, perhaps from Edit.
+      if (before !== undefined) setEditing(false);
     },
   );
   onCleanup(() => {

@@ -209,7 +209,7 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.getByRole("button", { name: "Telegram bot @harborlightsbot", exact: true }).click();
     await expect(heading("Telegram")).toBeVisible();
     await expect(page.getByText("@harborlightsbot", { exact: true })).toBeVisible();
-    await expect(page.getByRole("link", { name: "@harborlightsbot", exact: true })).toHaveAttribute(
+    await expect(page.getByRole("link", { name: "Open in Telegram", exact: true })).toHaveAttribute(
       "href",
       "https://t.me/harborlightsbot",
     );
@@ -292,7 +292,7 @@ test("installed setup requires verified speech key, then paired operator connect
     await page.getByRole("button", { name: "Disconnect", exact: true }).click();
     await expect(page.getByText("Couldn’t disconnect @harbornightsbot.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
-    await expect(page.getByRole("link", { name: "@harbornightsbot" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Open in Telegram" })).toHaveCount(0);
     await checkLayout("telegram-disconnect-error");
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await expect(heading("Your community is live")).toBeVisible();

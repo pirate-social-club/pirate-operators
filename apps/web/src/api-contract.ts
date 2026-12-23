@@ -167,6 +167,8 @@ export interface CommunityFeed {
   communityId: string;
   posts: PublicSongView[];
   livePosts?: PublicLivePostView[];
+  /** The @name of the Telegram bot, only while one is connected. */
+  telegramBot?: string;
 }
 /** Broadcasts alone, as the feed lists them. */
 export interface CommunityLivePosts {

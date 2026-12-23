@@ -25,6 +25,7 @@ export const shellCompositionCases = [
   "community-videos",
   "community-long-title",
   "community-publisher",
+  "community-telegram",
   "community-live",
   "song-detail",
   "song-detail-rewards",
@@ -239,6 +240,7 @@ export function ShellCompositionPreview(props: {
               ? undefined
               : "Songs released by this community."
           }
+          telegramBot={props.scenario === "community-telegram" ? "@harborlightsbot" : undefined}
           communityId={feed.communityId}
           feed={currentFeed()}
           session={session()}

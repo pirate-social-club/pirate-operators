@@ -227,6 +227,12 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
         items: { claim: { payout_status: string } }[];
       }).items[0].claim.payout_status;
     assert.equal(await payout(), "awaiting_payment");
+    // A win names its song and the end of its drawing.
+    const [won] = ((await (await call(0, "/api/rewards/credits")).json()) as {
+      items: { song_title: string | null; won_at: number }[];
+    }).items;
+    assert.equal(won.song_title, "Fixture song");
+    assert.ok(Number.isSafeInteger(won.won_at) && won.won_at > 0);
     const attempt = { action: "pay", attemptId: "attempt_001" };
     assert.equal(
       (await call(0, base + "/dispatch", "POST", attempt)).status,
