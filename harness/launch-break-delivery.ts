@@ -54,18 +54,18 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state("deployment-verified"), path("deployed-comparisons")));
   io.notice("Deployment verified. See Deploy once and revoke the creation token.");
   const guard = await approvals("initial");
+  const exists = (file: string) => lstat(file).then(() => true, e => { if (e.code !== "ENOENT") throw e; return false; });
+  const sealedAlready = () => exists(state("sealed"));
   await step("seal", "recover", async () => {
     windowOpen(await source("terms"));
-    const exists = (file: string) => lstat(file).then(() => true, e => { if (e.code !== "ENOENT") throw e; return false; });
-    const sent = await exists(path("sent-seal"));
-    // The key is used only after the preparation is recorded. Without that
-    // record nothing was sealed, and the preparation continues where it stopped.
-    if (!sent || !await exists(state("initialized")) && !await exists(state("sealed"))) {
-      if (!sent) await createJSON(dir, "sent-seal", { commitment });
+    // Everything before the seal continues where it stopped. The seal is saved
+    // whole or not at all, and signing the same record again gives the same bytes.
+    if (!await sealedAlready()) {
+      if (!await exists(path("sent-seal"))) await createJSON(dir, "sent-seal", { commitment });
       io.notice("Proving that both databases are empty, preparing them and sealing.");
       await machine("init-seal");
     }
-    else io.notice("Do not seal again. Check issuer key cleanup and verify the saved packet.");
+    else io.notice("Already sealed. Verifying the saved packet.");
     const sealed = await read(state("sealed"));
     exact(sealed, ["commitment", "initialized", "record"]);
     check(sealed.commitment === commitment && sealed.initialized === hashJson(await read(state("initialized"))));
@@ -75,6 +75,8 @@ export async function deliver(ctx: Context, records: Records) {
       serviceTrust: await source("serviceTrust"), publisherPolicy: await source("policy"), registration: await read(path("signed-registration")),
       managedProfileHash: profileHash, managedProfileGeneration: 1 }));
   }, evidence(state("initialized"), state("sealed")), async () => {
+    // A finished seal needs no approval any more, however late the program goes on.
+    if (await sealedAlready()) return;
     await guard("init");
     await guard("seal");
   });

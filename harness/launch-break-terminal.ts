@@ -17,6 +17,7 @@ import { bytes32, hashText, hashJson, insist, object } from "../packages/communi
 import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { infisicalRoleStore, postOnce } from "./create-install-roles.ts";
 import { openInfisicalCli } from "./launch-deploy.ts";
+import { clearLeftKey } from "./launch-key-custody.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import { startGuard } from "./launch-registration-guard.ts";
 import { unanswered, unopened } from "./launch-registration-window.ts";
@@ -169,6 +170,7 @@ export const terminal: Ports = {
     }
     return invoke(process.execPath, [join(folder, "harness/" + name + ".ts"), ...args], env);
   },
+  leftKey: () => clearLeftKey(),
   guard(request, review, closeAtMs, log) {
     check(startGuard({ request, review, closeAtMs, log, env: environment() }));
   },
@@ -186,11 +188,14 @@ export const terminal: Ports = {
       INFISICAL_CLIENT_SECRET: await login("INFISICAL_CLIENT_SECRET"),
     } });
     const reader = infisicalRoleStore(machine, plan.automationProject, async () => { throw Error(); }, target);
-    return { has: reader.has, read: reader.read, async create(at, value) {
-      const sdk = await preflightManagedInfisicalGate({
-        env: { ...env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: target.siteUrl },
-      });
-      const writer = infisicalRoleStore(sdk, plan.automationProject, recognizeDenial(postOnce), target);
+    const operator = () => preflightManagedInfisicalGate({
+      env: { ...env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: target.siteUrl },
+    });
+    return { has: reader.has, read: reader.read, async replace({ secretPath, secretName }, secretValue) {
+      await (await operator()).secrets().updateSecret(secretName, { projectId: plan.automationProject,
+        environment: target.environment, secretPath, secretValue });
+    }, async create(at, value) {
+      const writer = infisicalRoleStore(await operator(), plan.automationProject, recognizeDenial(postOnce), target);
       await writer.create(at, value);
     } };
   },

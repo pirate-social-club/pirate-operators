@@ -2,10 +2,10 @@
 // exists as a file only in one fixed folder under /dev/shm, and only while that
 // command runs. Output is one fixed receipt or code. Nothing the command prints
 // is passed on.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { lstat, mkdir, realpath, rmdir, statfs, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath, rmdir, statfs, unlink, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
@@ -69,6 +69,7 @@ const codes = {
   trust: "custody_trust_mismatch",
   output: "custody_output_refused",
   memory: "custody_memory_folder_unavailable",
+  dumps: "custody_core_dumps_not_disabled",
   previous: "custody_previous_files_present",
   key: "custody_key_unavailable",
   mismatch: "custody_key_mismatch",
@@ -264,6 +265,38 @@ async function removeKey(folder: string) {
   return lstat(folder).then(() => false, (error) => error.code === "ENOENT");
 }
 
+/** What a killed run left. The folder is removed only if it is this user's, holds
+ * nothing but the key and no signing process is left that could still need it. */
+export async function clearLeftKey(parent: string = MEMORY): Promise<"none" | "removed" | "in-use" | "unknown"> {
+  const folder = parent + "/" + NAME, found = await lstat(folder).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!found) return "none";
+  const mine = (info: typeof found) => info.uid === process.getuid!() && !(info.mode & 0o077);
+  if (!found.isDirectory() || !mine(found)) return "unknown";
+  for (const name of readdirSync("/proc")) {
+    if (!/^[0-9]+$/.test(name) || Number(name) === process.pid) continue;
+    let line = "";
+    try { line = readFileSync(`/proc/${name}/cmdline`, "utf8"); }
+    catch (error) { if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return "in-use"; }
+    if (line.includes(folder + "/") || line.includes("/launch-key-custody.ts\0")) return "in-use";
+  }
+  for (const name of await readdir(folder)) {
+    const key = await lstat(folder + "/" + name);
+    if (name !== KEY_NAME || !key.isFile() || key.nlink !== 1 || !mine(key)) return "unknown";
+  }
+  return await removeKey(folder) ? "removed" : "unknown";
+}
+
+/** For this process and all that it starts. A crash handler that takes dumps
+ * through a pipe ignores the limit, so the filter leaves it no memory either. */
+const noCoreDumps = () => step(codes.dumps, async () => {
+  execFileSync("/usr/bin/prlimit", ["--pid", String(process.pid), "--core=0:0"], { env: {}, stdio: "ignore" });
+  await writeFile("/proc/self/coredump_filter", "0");
+  insist(/^Max core file size +0 +0 /m.test(readFileSync("/proc/self/limits", "utf8")) &&
+    Number.parseInt(readFileSync("/proc/self/coredump_filter", "utf8"), 16) === 0, codes.dumps);
+});
+
 async function runCustody(argv: readonly string[], env: NodeJS.ProcessEnv, lab: Lab | undefined) {
   insist(lab?.open !== openInfisicalCli, codes.environment);
   const open = lab?.open ?? openInfisicalCli, parent = lab?.parent ?? MEMORY, folder = parent + "/" + NAME;
@@ -280,6 +313,7 @@ async function runCustody(argv: readonly string[], env: NodeJS.ProcessEnv, lab: 
   interrupted.catch(() => {});
 
   await checkParent(parent, lab === undefined || lab.parent === null);
+  await noCoreDumps();
   try { await mkdir(folder, { mode: 0o700 }); }
   catch (error) {
     throw new CommunityError((error as NodeJS.ErrnoException).code === "EEXIST" ? codes.previous : codes.memory, 409);

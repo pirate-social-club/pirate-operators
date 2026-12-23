@@ -2,7 +2,7 @@ import { readdir, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { exact, hashJson, object } from "../packages/community/common.ts";
 import { createJSON, hash, rawDigest } from "../deploy/linux/backend-state.ts";
-import type { RoleStore, PostOnce } from "./create-install-roles.ts";
+import type { RoleLocation, RoleStore, PostOnce } from "./create-install-roles.ts";
 import { check, evidence, read, remember } from "./launch-break-inputs.ts";
 import type { Step } from "./launch-break-journal.ts";
 import { pinnedJSON } from "./launch-cli.ts";
@@ -55,9 +55,6 @@ export async function recordLook(dir: string, pin: string, file: string, digest:
   return look;
 }
 
-export function checkWindow(stamp: number, now = Date.now(), lifetime = 3 * hour) {
-  check(Number.isSafeInteger(stamp) && stamp <= now && stamp + lifetime - now >= 960000);
-}
 export class Denied extends Error {}
 export const recognizeDenial = (send: PostOnce): PostOnce => async (...args) => {
   const response = await send(...args);
@@ -69,7 +66,7 @@ type Request = {
   dir: string; step: Step; group: Group; recovered?: boolean; access: Look;
   target: { accountId: string; prefix: string; profileHash: string; packageDir: string; bindingDigest: string };
   projectId: string; cloudTokenId: string; commitment: string;
-  store(): Promise<RoleStore>; wait(ms: number): Promise<void>;
+  store(): Promise<RoleStore & { replace(at: RoleLocation, value: string): Promise<void> }>; wait(ms: number): Promise<void>;
   paste(values: Record<string, string>, digest: string): void;
 };
 
@@ -87,16 +84,29 @@ export async function ensureApprovals(req: Request) {
     for (const i of absent) check(!await session.has(at(i)));
     if (!(await readdir(dir)).includes(start + ".json")) await createJSON(dir, start, { stamp: Date.now() });
   }, evidence(file), async () => freshLook(access));
-  const stamp = Number((await read(file)).stamp);
-  const guard = async () => checkWindow(stamp, Date.now(), lifetime);
-  const value = (i: number) => JSON.stringify({
+  // An approval ends, so that it is not left valid for good. That must not end
+  // the setup: a later start gets a new window for the same operation, target
+  // and token, and the saved approval gets its new end time.
+  const stamps = [Number((await read(file)).stamp)];
+  const windows = (await readdir(dir)).filter(name => name.startsWith(start + "-"));
+  while (windows.includes(start + "-" + (stamps.length + 1) + ".json"))
+    stamps.push(Number((await read(join(dir, start + "-" + (stamps.length + 1) + ".json"))).stamp));
+  const guard = async () => {
+    const last = stamps.at(-1)!, now = Date.now();
+    check(Number.isSafeInteger(last) && last <= now);
+    if (last + lifetime - now >= 960000) return;
+    await createJSON(dir, start + "-" + (stamps.length + 1), { stamp: now });
+    stamps.push(now);
+  };
+  const value = (i: number, stamp = stamps.at(-1)!) => JSON.stringify({
     scope: "existing-only", commitment, targetDigest: hashJson({ ...target, operation: operations[i] }),
     projectId, cloudTokenId, validUntilMs: stamp + lifetime,
   });
-  async function verify(session: RoleStore, i: number) {
-    const row = await session.read(at(i));
-    check(row.version === 1 && row.value === value(i));
-  }
+  const known = (i: number) => stamps.map(stamp => value(i, stamp));
+  const recorded = (i: number, digest: unknown) => known(i).some(text => hash(text) === digest);
+  type Saved = Awaited<ReturnType<RoleStore["read"]>>;
+  /** Only a new window changes a value, so before one the version is the first. */
+  const ours = (i: number, row: Saved) => check(known(i).includes(row.value) && (row.version === 1 || stamps.length > 1));
   let manual = false;
   const pending: number[] = [];
   for (const i of keys) {
@@ -106,16 +116,16 @@ export async function ensureApprovals(req: Request) {
       const sent = "sent-approval-" + operations[i];
       const exists = (name: string) => lstat(name).catch(e => { if (e.code !== "ENOENT") throw e; return null; });
       if (await exists(outcome)) {
-        check((await read(outcome)).valueHash === hash(value(i)));
+        check(recorded(i, (await read(outcome)).valueHash));
         return;
       }
       const refused = "denied-" + operations[i];
       if (await exists(join(dir, refused + ".json"))) {
-        check((await read(join(dir, refused + ".json"))).valueHash === hash(value(i)) && !await session.has(at(i)));
+        check(recorded(i, (await read(join(dir, refused + ".json"))).valueHash) && !await session.has(at(i)));
         manual = true;
       } else if (await exists(join(dir, sent + ".json"))) {
         // A lost POST or a change held for approval never authorizes a paste.
-        await verify(session, i);
+        ours(i, await session.read(at(i)));
       } else {
         check(!await session.has(at(i)));
         freshLook(access);
@@ -129,7 +139,7 @@ export async function ensureApprovals(req: Request) {
             check(!await session.has(at(i)));
             manual = true;
           }
-          if (!manual) await verify(session, i);
+          if (!manual) ours(i, await session.read(at(i)));
         } else manual = true;
       }
       await remember(dir, key, { manual, valueHash: hash(value(i)) });
@@ -138,17 +148,19 @@ export async function ensureApprovals(req: Request) {
       freshLook(access);
     });
     const result = await read(outcome);
-    check(result.valueHash === hash(value(i)));
+    check(recorded(i, result.valueHash));
     manual = result.manual === true;
     if (manual) pending.push(i);
   }
-  await step("approval-read-" + group, "repeat", async () => {
-    let shown = false, failures = 0;
-    let session: RoleStore | undefined;
+  /** Waits until every approval of the group is saved with the current window. */
+  async function settle() {
+    let shown = "", failures = 0;
+    const tried = new Set<string>();
+    let session: Awaited<ReturnType<Request["store"]>> | undefined;
     for (;;) {
       await guard();
       const block: Record<string, string> = {};
-      const results: Array<Awaited<ReturnType<RoleStore["read"]>> | null> = [];
+      const results: (Saved | null)[] = [];
       try {
         session ??= await store();
         for (const i of keys) results.push(await session.has(at(i)) ? await session.read(at(i)) : null);
@@ -160,27 +172,38 @@ export async function ensureApprovals(req: Request) {
         continue;
       }
       for (const [index, i] of keys.entries()) {
-        const row = results[index];
-        if (row) check(row.version === 1 && row.value === value(i));
-        else {
+        const row = results[index], wanted = value(i);
+        if (row) {
+          ours(i, row);
+          if (row.value === wanted) continue;
+          // Writing the same value twice is harmless, so a lost reply is too.
+          if (access.canCreate && !tried.has(wanted)) {
+            tried.add(wanted);
+            await session.replace(at(i), wanted).catch(() => {});
+            if ((await session.read(at(i)).catch(() => null))?.value === wanted) continue;
+          }
+        } else {
           check(pending.includes(i));
-          block[at(i).secretName] = value(i);
+          freshLook(access);
         }
+        block[at(i).secretName] = wanted;
       }
       if (!Object.keys(block).length) return;
-      freshLook(access);
-      if (!shown) {
-        req.paste(block, hash(JSON.stringify(block)));
-        shown = true;
+      const digest = hash(JSON.stringify(block));
+      if (shown !== digest) {
+        req.paste(block, digest);
+        shown = digest;
       }
       await req.wait(15000);
     }
-  }, undefined, guard);
+  }
+  await step("approval-read-" + group, "repeat", settle, undefined, guard);
   return async (operation: string) => {
     const i = operations.indexOf(operation);
     check(keys.includes(i));
-    await guard();
-    await verify(await store(), i);
-    await guard();
+    await settle();
+    const row = await (await store()).read(at(i));
+    ours(i, row);
+    check(row.value === value(i));
   };
 }
