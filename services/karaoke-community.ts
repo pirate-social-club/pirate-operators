@@ -460,6 +460,7 @@ export async function karaokeAttempt(
       ports.config,
       ports.reads,
       postId,
+      true,
     ),
     ticketId =
       state?.open &&

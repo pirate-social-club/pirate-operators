@@ -51,6 +51,7 @@ import { runningDeliveryConfiguration } from "./running-deliveries.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
+import { songChangeApi } from "./song-changes.ts";
 import {
   parsePirateNamesProxyEnv,
   pirateNamesCommunityProxyApi,
@@ -2143,6 +2144,9 @@ async function communityFetchBusiness(
         ),
         liveHost,
         ...(liveHost && paidLiveSelected(env) ? { livePaid: true } : {}),
+        ...(sessionConfig?.controller.toLowerCase() === session.wallet.toLowerCase()
+          ? { operator: true }
+          : {}),
         danceBootstrap: await sessionDanceBootstrap(
           session.wallet,
           sessionConfig,
@@ -2173,6 +2177,14 @@ async function communityFetchBusiness(
         env.MEDIA,
         context.origin,
       );
+    const songChanged = await songChangeApi(request, {
+      db: env.DB,
+      context,
+      freshController: async () =>
+        checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      now: ports.now,
+    });
+    if (songChanged) return reply(songChanged);
     if (url.pathname === "/api/operator/owner-curated") {
       insist(request.method === "POST" && !url.search, "not_found", 404);
       requestOrigin(request, context.origin);
