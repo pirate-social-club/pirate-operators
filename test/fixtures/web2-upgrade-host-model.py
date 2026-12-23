@@ -41,6 +41,7 @@ class Server:
         self.count, self.trace, self.lock, self.armed = 0, [], "service", False
         self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2}, "/", Path("/")
         self.done["facts"] = self.facts
+        self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
 
     def effect(self, name, change):
@@ -161,6 +162,7 @@ class Server:
             self.effect(action + " ends", finish)
             return True
         assert self.running.get(AGENT) == "agent-2", "only the new agent can sign"
+        assert flags == ("--wait-for-chain-until", "1234567890123"), "the site would stay closed past the signed moment"
         if self.moving:
             return False
         if self.boot == 2:

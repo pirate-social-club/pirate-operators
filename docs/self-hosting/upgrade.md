@@ -42,6 +42,8 @@ The page shows the version and the release digest. Compare both with the release
 
 Sometimes the network has not confirmed a recent state yet. The page and the command then wait up to ten minutes and try again by themselves. If the command still ends with `web2_upgrade_approval_chain_late`, repeat it later. The site keeps running, and the approval stays good.
 
+The upgrade asks the network once more after the site has stopped. If the network is late at that moment, the site stays closed for up to ten minutes more. After that the old version returns, and the owner must approve again.
+
 After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did.
 
 ## If it is interrupted

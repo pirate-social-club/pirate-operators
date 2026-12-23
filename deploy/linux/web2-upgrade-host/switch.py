@@ -144,7 +144,8 @@ class Switch:
             self.replace(self.agent, "new")
             if not self.h.active(self.agent):
                 self.start(self.agent, "new")
-            if self.h.tool("upgrade"):
+            # The tool asks for a recent safe block once more, and may wait for it.
+            if self.h.tool("upgrade", "--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"])):
                 return "forward"
             state = self.h.status()
             if state["state"] == "idle":
