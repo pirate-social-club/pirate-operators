@@ -3,11 +3,12 @@ import { readFile } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { authenticateInstalledWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
+import { observeApproval } from "./managed-install-host.ts";
 import { buildRegistrationFromInput } from "./managed-registration-cli.ts";
 import { loadManagedWeb2Package } from "./managed-web2-operations.ts";
 import { loadWorkerBuild } from "./managed-worker-prebundle.ts";
 import { preparedDeliveryModule } from "./managed-configuration-delivery.ts";
-import { Denied } from "./launch-break-approvals.ts";
+import { recognizeDenial } from "./launch-break-approvals.ts";
 import { check, fresh } from "./launch-break-inputs.ts";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -94,6 +95,12 @@ export const terminal: Ports = {
     return { listSha256, alchemy: hashText(await readFile(root + "apps/managed-moderation/alchemy.run.ts", "utf8")),
       publishing: hashText(workers.publishing), recognition: hashText(workers.recognition) };
   },
+  async activation(config, packet, sealDigest) {
+    const { r } = authenticateInstalledWeb2ManagedServiceInputs(
+      packet.record as Parameters<typeof authenticateInstalledWeb2ManagedServiceInputs>[0],
+      config.inputsTrust as TrustAnchor, String(config.installationId));
+    await observeApproval(config as unknown as Parameters<typeof observeApproval>[0], r, bytes32(sealDigest));
+  },
   registration(input, trust) { return buildRegistrationFromInput(input, trust as unknown as TrustAnchor); },
   hostPlan(record, trust) {
     return object(verifyRecord(record as unknown as SignedRecord<unknown>, trust as unknown as TrustAnchor));
@@ -150,11 +157,7 @@ export const terminal: Ports = {
       const sdk = await preflightManagedInfisicalGate({
         env: { ...env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: target.siteUrl },
       });
-      const writer = infisicalRoleStore(sdk, plan.automationProject, async (...args) => {
-        const response = await postOnce(...args);
-        if (response.status === 403) throw new Denied();
-        return response;
-      }, target);
+      const writer = infisicalRoleStore(sdk, plan.automationProject, recognizeDenial(postOnce), target);
       await writer.create(at, value);
     } };
   },

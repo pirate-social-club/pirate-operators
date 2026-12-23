@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { infisicalRoleStore, type RoleSdk } from "../harness/create-install-roles.ts";
 import { withBreakJournal } from "../harness/launch-break-journal.ts";
-import { ensureApprovals, Denied, checkWindow, machinePolicy, validateLook, freshLook } from "../harness/launch-break-approvals.ts";
+import { ensureApprovals, recognizeDenial, checkWindow, machinePolicy, validateLook, freshLook } from "../harness/launch-break-approvals.ts";
 
 for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field", "extra", "existing",
   "lost", "held", "version", "folder", "changed-scope", "expired"]) {
@@ -15,11 +15,11 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
     const prefix = "pirate-test", projectId = "automation", cloudTokenId = "b".repeat(32);
     const target = { accountId: "a".repeat(32), prefix, profileHash: "fixture", packageDir: dir, bindingDigest: "binding" };
     const policy = machinePolicy(prefix, projectId, cloudTokenId);
-    const access = { lookedAtMs: Date.now(), machineReadOnly: scenario !== "writable-machine",
+    const access = { lookedAtMs: Date.now(), machineReadOnly: true,
       operatorProfile: "operator", separate: true, projectId, canCreate: scenario !== "unproven" };
     if (scenario === "changed-scope") policy.secretPath += "/elsewhere";
     const saved = new Map<string, string>();
-    if (scenario === "existing") saved.set(policy.names[4]!, "exists");
+    if (scenario === "existing") saved.set(policy.names[1]!, "exists");
     let writes = 0, pastes = 0;
     const sdk: RoleSdk = {
       auth: () => ({ getAccessToken: () => "synthetic" }),
@@ -31,21 +31,21 @@ for (const scenario of ["allowed", "unproven", "denied", "partial", "wrong-field
         }),
       }),
     };
-    const store = infisicalRoleStore(sdk, projectId, async (url, _, body) => {
+    const store = infisicalRoleStore(sdk, projectId, recognizeDenial(async (url, _, body) => {
       const key = url.split("/").at(-1)!;
       writes++;
-      if (scenario === "partial" && writes === 2 || ["denied","wrong-field","extra"].includes(scenario)) throw new Denied();
+      if (scenario === "partial" && writes === 2 || ["denied","wrong-field","extra"].includes(scenario)) return { status: 403, body: "" };
       if (scenario === "held") return { status: 200, body: '{"approval":{}}' };
       assert(!saved.has(key));
       saved.set(key, JSON.parse(body).secretValue);
       if (scenario === "lost" && writes === 1) throw Error("lost");
       return { status: 200, body: JSON.stringify({ secret: { secretKey: key, version: 1 } }) };
-    });
+    }));
     const stamp = Date.now();
     const run = () => withBreakJournal(dir, "c".repeat(64), async step => {
       for (const group of ["initial", "finish"] as const) await ensureApprovals({
       group,
-      dir, step, policy, access, target, projectId, cloudTokenId, commitment: "fixture", stamp,
+      dir, step, policy, access, target, projectId, cloudTokenId, commitment: "fixture",
       store: async () => store, wait: async () => { assert(pastes > 0); },
       paste(block) {
         pastes++;

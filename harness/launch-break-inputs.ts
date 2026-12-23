@@ -4,6 +4,7 @@ import { bytes32, exact, hashJson, insist, object } from "../packages/community/
 import { createJSON, hash, rawDigest } from "../deploy/linux/backend-state.ts";
 import { readPrivateBytes, readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import type { RoleStore } from "./create-install-roles.ts";
+import type { Look } from "./launch-break-approvals.ts";
 import type { Step } from "./launch-break-journal.ts";
 
 export const sources = ["request", "policy", "rolePlan", "identities", "serviceTrust", "inputsTrust",
@@ -26,6 +27,7 @@ export interface Ports {
   notice(message: string): void;
   paste(plan: BreakPlan, values: Record<string, string>, digest: string): void;
   release(plan: BreakPlan): Promise<Row>;
+  activation(config: Row, packet: Row, sealDigest: string): Promise<void>;
   registration(input: Row, trust: Row): unknown;
   hostPlan(signed: Row, trust: Row): Row;
   packet(record: Row, trust: Row, site: string): Row;
@@ -74,6 +76,7 @@ export function check(value: unknown): asserts value {
 }
 
 export interface Context {
+  look: Look;
   plan: BreakPlan; io: Ports; step: Step; dir: string; path(name: string): string;
   source(key: Source): Promise<Row>; community: string;
 }
