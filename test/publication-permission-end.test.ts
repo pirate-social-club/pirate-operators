@@ -720,6 +720,35 @@ for (const [decision, renewed] of [["refused", false], ["accepted", false], ["re
 // The recognition service up to 515e6ccd took the one place of all communities
 // before its last checks. A song it could not send kept that place. The service
 // that takes over the same database has to give it back by itself.
+async function leftOver(f: Fixture, jobId: string) {
+  const { reservation_id: old } = await catalogObligation(f.apps[0]!.f.community.db, jobId);
+  const place = async () => (await rows(f.db, "shared_recognition_original_gate"))[0]!.reservation_id;
+  const reservation = async () => (await rows(f.db, "shared_recognition_reservations")).find((row) => row.reservation_id === old)!;
+  const sends = async () => (await rows(f.db, "shared_recognition_original_calls")).filter((row) => row.reservation_id === old);
+  const operation = hashJson({ purpose: "original-identification/1", reservationId: old });
+  const charges = async () => (await rows(f.db, "shared_recognition_quota_charges")).filter((row) => row.operation_id === operation).map((row) => row.scope).sort();
+  // The whole batch of the old begin(), its statements word for word, before the
+  // check that stopped it. 100 and 60 are the limits this service runs with.
+  const { namespace, community_id: community } = await reservation(), scopes = [`recognition:${namespace}:original`, `recognition:${namespace}:${community}:original`];
+  await f.db.batch([
+    ...scopes.map((scope, i) => f.db.prepare("INSERT INTO shared_recognition_quota_limits(scope,ceiling) VALUES(?,?) ON CONFLICT DO NOTHING").bind(scope, i === 0 ? 100 : 60)),
+    f.db.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=? WHERE namespace=? AND (reservation_id IS NULL
+        OR EXISTS(SELECT 1 FROM shared_recognition_reservations old WHERE old.reservation_id=shared_recognition_original_gate.reservation_id AND old.state='cancelled'))
+        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued')
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE namespace=? AND state NOT IN ('ready','deleted'))`).bind(old, namespace, old, namespace),
+    ...scopes.map((scope) => f.db.prepare(`INSERT INTO shared_recognition_quota_charges(operation_id,scope)
+        SELECT ?,? WHERE EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?) ON CONFLICT DO NOTHING`).bind(operation, scope, namespace, old)),
+  ]);
+  const left = await reservation();
+  assert.deepEqual([await place(), left.state, left.recording_id, left.posting_json, left.publication_json, left.disposition_sha256, await sends(), await charges()],
+    [old, "queued", null, null, null, null, [], [...scopes].sort()], "one unsent song holds the place, with both its charges");
+  // Its own wake is long gone, and the new service starts on this database.
+  f.wakes.length = 0;
+  f.restart();
+  const assertUnsent = async () => assert.deepEqual([(await reservation()).state, await sends(), await charges()],
+    ["queued", [], [...scopes].sort()], "nothing was sent for the old song, and it was charged once");
+  return { old, place, assertUnsent };
+}
 for (const community of ["refuses the song", "cannot be reached"] as const) {
   test(`a place left over from the old service is given back when its community ${community}`, async (t) => {
     const failures: RecognitionFailureEvent[] = [];
@@ -727,25 +756,7 @@ for (const community of ["refuses the song", "cannot be reached"] as const) {
     try {
       const [first, second] = f.apps, { jobId } = await submit(f);
       await first!.deliver(jobId);
-      const { reservation_id: old } = await catalogObligation(first!.f.community.db, jobId);
-      const place = async () => (await rows(f.db, "shared_recognition_original_gate"))[0]!.reservation_id;
-      const reservation = async (id: string) =>
-        (await rows(f.db, "shared_recognition_reservations")).find((row) => row.reservation_id === id)!;
-      const sends = async () => (await rows(f.db, "shared_recognition_original_calls")).filter((row) => row.reservation_id === old);
-      // What the old begin() wrote, word for word, before the check that stopped it.
-      const { namespace } = await reservation(old);
-      const taken = await f.db.prepare(`UPDATE shared_recognition_original_gate SET reservation_id=? WHERE namespace=? AND (reservation_id IS NULL
-        OR EXISTS(SELECT 1 FROM shared_recognition_reservations old WHERE old.reservation_id=shared_recognition_original_gate.reservation_id AND old.state='cancelled'))
-        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued')
-        AND NOT EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE namespace=? AND state NOT IN ('ready','deleted'))`)
-        .bind(old, namespace, old, namespace).run();
-      assert.equal(taken.meta.changes, 1);
-      const left = await reservation(old);
-      assert.deepEqual([await place(), left.state, left.recording_id, left.posting_json, left.publication_json, left.disposition_sha256, await sends()],
-        [old, "queued", null, null, null, null, []], "one unsent song holds the place");
-      // Its own wake is long gone, and the new service starts on this database.
-      f.wakes.length = 0;
-      f.restart();
+      const { old, place, assertUnsent } = await leftOver(f, jobId);
       if (community === "refuses the song") {
         // Its permission was replaced; the other community's is still valid.
         t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 180_000 });
@@ -773,7 +784,7 @@ for (const community of ["refuses the song", "cannot be reached"] as const) {
 
       const job = await drive(f, other.jobId, 1);
       assert.equal(job.phase, "published", "the other community's song gets through");
-      assert.deepEqual([(await reservation(old)).state, await sends()], ["queued", []], "nothing was sent for the old song");
+      await assertUnsent();
       assert.notEqual(await place(), old);
     } finally {
       t.mock.timers.reset();
@@ -781,3 +792,39 @@ for (const community of ["refuses the song", "cannot be reached"] as const) {
     }
   });
 }
+
+// The state in which the new service is to be deployed: the permission has run
+// out, nobody has renewed it, and the song is still its community's own.
+test("a place left over from the old service stays free while its permission has run out", async (t) => {
+  let requests = 0;
+  const failures: RecognitionFailureEvent[] = [];
+  const f = await permissionFixture({
+    diagnostics: (event) => { failures.push(event); },
+    wrapProvider: (inner) => ({ request: (request) => { requests++; return inner.request(request); } }),
+  });
+  try {
+    const { jobId } = await submit(f);
+    await f.apps[0]!.deliver(jobId);
+    const { old, place, assertUnsent } = await leftOver(f, jobId);
+    endPermission(t, f);
+    const asked = requests;
+    for (let minute = 1; minute <= 5; minute++) {
+      failures.length = 0;
+      f.wakes.length = 0;
+      await f.recoverShared();
+      const [next] = f.wakes;
+      assert.equal(next?.kind === "reservation" && next.reservationId, old, "the scheduler wakes it");
+      await f.deliverShared();
+      assert.equal(await place(), null, `free after turn ${minute}`);
+      const stopped = failures.find((event) => event.reservationId === old);
+      t.diagnostic(`turn ${minute} stopped by ${stopped?.code} at ${stopped?.stage}`);
+      assert.match(String(stopped?.code), /outside_window$/, "only the end of its permission stops it");
+      await assertUnsent();
+      t.mock.timers.tick(60_000);
+    }
+    assert.equal(requests, asked, "the provider was not asked");
+  } finally {
+    t.mock.timers.reset();
+    await f.dispose();
+  }
+});
