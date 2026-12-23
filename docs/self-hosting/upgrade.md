@@ -109,6 +109,15 @@ The warning `public_address_not_reached` means that the site answers on the serv
 
 After each start, the server tries at most six times to finish by itself. Then it waits for you to repeat the command.
 
+If you finished the upgrade by hand, then began a restore by hand and that was cut, `community-upgrade` ends with 5 and `going_back_incomplete`, because only you may give up what members did since. Finish that restore yourself, then repeat `community-upgrade`:
+
+```sh
+sudo sh -c 'grep -h web2-upgrade-cli.ts /var/lib/pirate-web2-upgrade/SITE/*/receipts.jsonl' | tail -n 1  # shows RELEASE and, after --config, OPERATION
+umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c %g /run/docker.sock)" env -i HOME=/ PATH=/usr/sbin:/usr/bin:/sbin:/bin RELEASE/toolchain/node --import RELEASE/toolchain/node_modules/tsx/dist/loader.mjs RELEASE/source/deploy/linux/web2-upgrade-cli.ts --config OPERATION --action restore-backup
+```
+
+`RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced.
+
 ## What it does not do
 
 It changes only the version, and adds the names that the owner chose with `--names`. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
