@@ -29,7 +29,7 @@ export function FeedWithLivestream(props: {
   readonly children: JSX.Element;
 }) {
   return (
-    <div class={props.onResume ? "relative md:[&_main]:h-[calc(100vh-5.5rem)]" : "relative"}>
+    <div class={props.onResume ? "relative md:[--feed-height:calc(100vh-5.5rem)]" : "relative"}>
       <Show when={props.onResume}>
         <div class="absolute inset-x-4 top-[calc(env(safe-area-inset-top,0px)+4.5rem)] z-30 md:static md:px-6 md:pb-2 md:pt-4">
           <YourLivestream onResume={() => props.onResume?.()} />

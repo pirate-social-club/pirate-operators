@@ -57,6 +57,8 @@ interface Home {
   /** Never answer these paths. */
   silent?: Set<string>;
   /** Optional handler for POST /api/media/:id/revoke. */
+  /** The person may broadcast here. */
+  liveHost?: boolean;
   revoke?: (
     id: string,
     req: http.IncomingMessage,
@@ -161,6 +163,7 @@ async function home(options: Home = {}) {
             pendingConnection: null,
             publicResults: "unavailable",
             publisher: false,
+            ...(options.liveHost ? { liveHost: true } : {}),
           })
         : json(res, { error: "session_required" }, 401);
     if (path === "/api/media/feed") {
@@ -314,6 +317,50 @@ for (const [screen, viewport] of Object.entries(screens)) {
         site.requests.filter((path) => path.startsWith("/api/media/feed")),
       ).toEqual(["/api/media/feed", "/api/media/feed?cursor=1"]);
       expect(errors).toEqual([]);
+    });
+
+    test("the host's livestream bar leaves every action of the video on screen", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        liveHost: true,
+      });
+      await page.route("**/api/live/active", (route) =>
+        route.fulfill({
+          json: {
+            active: { id: "own", title: "Tonight", revision: 1, interrupted: true },
+          },
+        }),
+      );
+      // Also on a low window, where the video is as high as it can be.
+      for (const height of [viewport.height, 680]) {
+        await page.setViewportSize({ width: viewport.width, height });
+        await page.goto(site.origin);
+        const bar = page.getByRole("region", { name: "Your livestream" });
+        await expect(bar).toBeInViewport({ ratio: 0.99 });
+        for (const n of [1, 2]) {
+          if (n > 1) await swipe(page, n);
+          const more = post(page, n)
+            .getByRole("button", { name: "More options" })
+            .filter({ visible: true });
+          for (const action of [
+            more,
+            post(page, n).locator('[data-feed-action="song"]'),
+          ]) {
+            await expect(action).toBeInViewport({ ratio: 0.99 });
+            await action.click({ trial: true });
+          }
+        }
+        expect(
+          await page.evaluate(
+            () => document.documentElement.scrollHeight - innerHeight,
+          ),
+        ).toBe(0);
+        await page.screenshot({
+          path: test.info().outputPath(`home-live-${screen}-${height}.png`),
+        });
+      }
     });
 
     test("a late answer about the community reads no list again, and the video plays on", async ({
