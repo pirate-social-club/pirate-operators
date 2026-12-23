@@ -3659,7 +3659,10 @@ export async function communityScheduled(
   if (isWeb2Deployment(deployment)) {
     const run: ScheduledJobs["run"] = async (job, work, pause, dueAgainMs) =>
       jobs ? jobs.run(job, work, pause, dueAgainMs) : work().then(() => [], (error: unknown) => [error]);
-    const report = (errors: unknown[]) => {
+    const report = (all: unknown[]) => {
+      // One cause, such as a missing table, can stop several jobs. Say it once.
+      const errors = all.filter((error, at) => !(error instanceof Error) || error instanceof AggregateError ||
+        all.findIndex((other) => other instanceof Error && other.message === error.message) === at);
       if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
       if (errors.length) throw errors[0];
     };

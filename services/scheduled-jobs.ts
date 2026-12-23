@@ -41,6 +41,8 @@ function failureCode(error: unknown): string {
   const { code, message, name } = Object(error) as Record<string, unknown>;
   for (const text of [code, message])
     if (typeof text === "string" && /^[a-z][a-z0-9_]{2,79}$/.test(text)) return text;
+  const database = typeof message === "string" && /\bSQLITE_[A-Z_]{2,40}\b/.exec(message);
+  if (database) return database[0];
   return typeof name === "string" && /^[A-Za-z]{1,40}$/.test(name) ? name : "unknown";
 }
 
