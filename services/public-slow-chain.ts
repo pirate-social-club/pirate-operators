@@ -24,11 +24,13 @@ export async function requireOnlySlow(
   policy: Web2EligibilityPolicy,
 ) {
   if (eligibility.status === "available") return;
-  const refuse = (slow: boolean): asserts slow =>
-    insist(slow, "community_authority_unavailable", 503);
-  refuse(eligibility.reason === "safe_block_stale");
+  insist(eligibility.reason === "safe_block_stale", "community_authority_unavailable", 503);
   const latest = await client.getBlock({ blockTag: "latest" });
-  refuse(policy.now() - latest.timestamp <= policy.maxSafeBlockAgeSeconds);
+  insist(
+    policy.now() - latest.timestamp <= policy.maxSafeBlockAgeSeconds,
+    "community_authority_unavailable",
+    503,
+  );
   // One block back, as for every read of posts: not every node has the newest.
   const community = await client.readContract({
     address: profile.directory,
