@@ -11,7 +11,7 @@ import { insist } from "../packages/community/common.ts";
 type Policy = "once" | "repeat" | "recover";
 export type Step = (
   name: string, policy: Policy, act: (recovering: boolean) => Promise<void>,
-  evidence?: () => Promise<string>,
+  evidence?: () => Promise<string>, before?: () => Promise<void>,
 ) => Promise<void>;
 
 export async function withBreakJournal(directory: string, pin: string, run: (step: Step) => Promise<void>) {
@@ -46,10 +46,11 @@ export async function withBreakJournal(directory: string, pin: string, run: (ste
       }
       await transition("break", "start");
       const seen = new Set<string>();
-      await run(async (name, policy, act, evidence) => {
+      await run(async (name, policy, act, evidence, before) => {
         insist(safeId(name) && !seen.has(name), "break_order_invalid");
         seen.add(name);
         const started = cursor < rows.length;
+        if (cursor + 1 >= rows.length) await before?.();
         await transition(name, policy);
         if (cursor === rows.length) {
           insist(!started || policy !== "once", "break_uncertain");

@@ -7,11 +7,12 @@ import type { RoleStore } from "./create-install-roles.ts";
 import type { Step } from "./launch-break-journal.ts";
 
 export const sources = ["request", "policy", "rolePlan", "identities", "serviceTrust", "inputsTrust",
-  "credential", "services", "binding", "values", "terms", "others", "catalog", "workers"] as const;
+  "credential", "services", "binding", "values", "terms", "others", "catalog", "tools", "workers"] as const;
 export type Source = typeof sources[number];
 type Row = Record<string, unknown>;
 export interface BreakPlan {
   schema: string;
+  rules: Row;
   pins: Record<Source, { path: string; sha256: string }>;
   site: string; prefix: string; review: string; admin: string; state: string;
   admission: string; period: string; publishingOrigin: string; rpcOrigin: string;
@@ -23,16 +24,20 @@ export interface Ports {
     data?: { receiver: Row; packet: Row }): Promise<Row>;
   wait(ms: number): Promise<void>;
   notice(message: string): void;
-  approve(label: string, digest: string, review: Row): Promise<string>;
+  paste(plan: BreakPlan, values: Record<string, string>, digest: string): void;
+  release(plan: BreakPlan): Promise<Row>;
+  hostPlan(signed: Row, trust: Row): Row;
+  packet(record: Row, trust: Row, site: string): Row;
+  package(plan: BreakPlan, directory: string, expected: Row, profileHash: string): Promise<Row>;
   approvals(plan: BreakPlan): Promise<RoleStore>;
 }
 
 export function parsePlan(v: Row) {
-  exact(v, ["schema", "pins", "site", "prefix", "review", "admin", "state", "admission", "period",
+  exact(v, ["schema", "pins", "rules", "site", "prefix", "review", "admin", "state", "admission", "period",
     "publishingOrigin", "rpcOrigin", "projectId", "automationProject", "accountId", "cloudTokenId", "bootstrapTokenId"]);
   const p = v as unknown as BreakPlan;
   insist(p.schema === "pirate.launch-break/1" && Object.entries(v).every(([k, x]) =>
-    k === "pins" || typeof x === "string" && x.length && !/[\x00-\x1f]/.test(x)), "break_invalid");
+    k === "pins" || k === "rules" || typeof x === "string" && x.length && !/[\x00-\x1f]/.test(x)), "break_invalid");
   exact(object(p.pins), [...sources]);
   for (const key of sources) {
     const pin = p.pins[key];
