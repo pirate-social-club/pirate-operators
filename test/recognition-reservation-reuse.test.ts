@@ -1046,3 +1046,26 @@ test("a status question makes a song ready only on a live answer", { timeout: 12
   assert.equal((await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"))).status, 200);
   assert.equal((await read()).state, "ready");
 });
+
+test("a recording that becomes ready after a status question makes its song ready at the next scheduler run", { timeout: 120000 }, async (t) => {
+  const h = await reservationHttpHarness({ planning: true });
+  t.after(h.f.dispose);
+  const song = await submit(h.f), id = reservationId(song.intent), store = new ReservationStore(h.f.db, h.f.profile.namespace as `0x${string}`);
+  assert.equal((await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"))).status, 202);
+  await h.f.runShared(id);
+  const read = async () => (await rows(h.f.db, "shared_recognition_reservations"))[0]!, recording = String((await read()).recording_id);
+  const recordingState = async () => (await rows(h.f.db, "shared_recognition_recordings"))[0]!.state;
+  assert.notEqual(await recordingState(), "ready");
+  assert.equal((await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"))).status, 202);
+  for (let n = 0; n < 12 && await recordingState() !== "ready"; n++) await h.f.runRecording(recording);
+  assert.equal(await recordingState(), "ready");
+  assert.equal((await read()).state, "enrollment_pending");
+  assert.equal((await store.snapshot(id, h.communityId))!.recording_state, "ready");
+
+  // The site asks nothing more. Only what the scheduler wakes runs.
+  h.f.wakes.length = 0;
+  await h.f.recoverShared();
+  for (let n = 0; n < 12 && h.f.wakes.length; n++) await h.f.deliverShared();
+  assert.equal((await read()).state, "ready");
+  assert.deepEqual(await gate(h), []);
+});
