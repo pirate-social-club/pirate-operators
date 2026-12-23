@@ -76,6 +76,8 @@ export interface SupersededAnswer {
   startedAt:number; status:number; contentType:string; requestId:string|null; bodySha256:string;
   /** Null when too large to keep; the hash remains. */
   body:string|null;
+  /** Set when this answer matched commercial music, also if its body is gone. */
+  music?:true;
 }
 const KEPT_BODY=16*1024, KEPT_BODIES=5;
 /** Waits before each repeat: quickly at first, then hourly, for a day in all.
@@ -102,6 +104,17 @@ export type LookupRepeat = { kind:"none" | "exhausted" } | { kind:"waiting"; at:
  * has moved, no write accepts it, so only a fresh answer can move the song on. */
 export const outdatedAnswer=(receipt:ProviderResponse,call:{catalog_revision:number},revision:number)=>
   identificationAnswer(receipt)==="conclusive" && call.catalog_revision<revision;
+/** A usable match with commercial music. It does not depend on our catalog. */
+function commercialMatch(receipt:ProviderResponse) {
+  if(identificationAnswer(receipt)!=="conclusive") return false;
+  try {return originalMatches(receipt)?.music===true;} catch {return false;}
+}
+/** Whether an earlier answer for this song matched commercial music. No later
+ * answer takes that back. A private match keeps the rule that only the answer
+ * about the current catalog counts. Rows from before the mark show it by their
+ * body, if that was kept. */
+export const earlierCommercialMatch=(saved:unknown)=>supersededAnswers(saved).some(a=>
+  a.music===true || (a.body!==null && commercialMatch({...a,body:a.body})));
 /** Whether a saved answer lets the same lookup be sent once more: it said nothing
  * about the song, or the catalog has moved to `revision` since. Decided only from
  * the journal, so a restart cannot extend the bound. The caller holds a song that
@@ -115,7 +128,8 @@ export function lookupRepeat(call:{state:string;receipt_json:string|null;started
   const at=call.started_at+delay;
   if(now<at) return {kind:"waiting",at};
   return {kind:"due",at,attempts:[...attempts,{startedAt:call.started_at,status:saved.status,contentType:saved.contentType,
-    requestId:saved.requestId,bodySha256:saved.bodySha256,body:saved.body.length<=KEPT_BODY&&attempts.filter(a=>a.body!==null).length<KEPT_BODIES?saved.body:null}]};
+    requestId:saved.requestId,bodySha256:saved.bodySha256,body:saved.body.length<=KEPT_BODY&&attempts.filter(a=>a.body!==null).length<KEPT_BODIES?saved.body:null,
+    ...(commercialMatch(saved)?{music:true as const}:{})}]};
 }
 /** Only a raw no-match permits a new enrollment. The adapter's video-only
  * fallback is not a no-match here. Validate all rows before using any hit. */
@@ -144,6 +158,7 @@ export function originalMatches(receipt:ProviderResponse) {
  * The refusal write independently checks every private hit under the gate. */
 export async function originalDisposition(store:RecognitionStore,intent:AcceptedIntent,receipt:ProviderResponse) {
   const hits=originalMatches(receipt);
+  if(earlierCommercialMatch(receipt)) return "music_match" as const;
   if(!hits) return null;
   if(!hits.music && hits.privateIds.length===1) {
     const r=await store.matched(hits.privateIds[0]!);
