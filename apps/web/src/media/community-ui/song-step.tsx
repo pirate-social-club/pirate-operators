@@ -39,6 +39,7 @@ export function SongStep(props: {
   runtime?: SongFlowRuntime;
   release?: CommunityReleaseUI;
   onCoverPreparing?: (preparing: boolean) => void;
+  onSongReading?: (reading: boolean) => void;
 }) {
   const controller = props.controller;
   const song = () => controller.song.state;
@@ -62,20 +63,27 @@ export function SongStep(props: {
 
   let fileSelection = 0;
   let live = true;
+  const markReading = (reading: boolean) => {
+    setReadingFile(reading);
+    props.onSongReading?.(reading);
+  };
   onCleanup(() => {
     live = false;
     fileSelection++;
+    props.onSongReading?.(false);
   });
   async function selectFile(file: File | undefined) {
     if (!live || !file || audioLocked()) return;
     const selection = ++fileSelection;
     const issue = publicSongAudioIssue(file);
     if (issue !== null) {
+      // This choice also ends the one still being read.
+      markReading(false);
       setFileError(issue);
       return;
     }
     setFileError(null);
-    setReadingFile(true);
+    markReading(true);
     try {
       const tags = await readSongFile(file);
       if (selection !== fileSelection || audioLocked()) return;
@@ -98,7 +106,7 @@ export function SongStep(props: {
       if (live && selection === fileSelection)
         setFileError("Choose the audio file again.");
     } finally {
-      if (selection === fileSelection) setReadingFile(false);
+      if (selection === fileSelection) markReading(false);
     }
   }
 

@@ -222,6 +222,32 @@ test("Post waits while a newly chosen picture is still being prepared", async ({
   expect(sent).toEqual([900, 600]);
 });
 
+test("Post waits while another recording is being read, and returns when that read fails", async ({ page }) => {
+  await composer(page);
+  const audio = page.getByLabel("Upload audio", { exact: true });
+  await audio.setInputFiles(song("first.mp3", await silence()));
+  await stems(page);
+  await expect(post(page)).toBeEnabled();
+  // Hold the reading of the second recording, then let it fail.
+  await page.evaluate(() => {
+    const held: (() => void)[] = [];
+    const slice = File.prototype.slice;
+    File.prototype.slice = function (this: File, start?: number, end?: number, type?: string) {
+      const part = slice.call(this, start, end, type);
+      if (this.name === "second.mp3")
+        part.arrayBuffer = () =>
+          new Promise((_, reject) => held.push(() => reject(new DOMException("gone", "NotReadableError"))));
+      return part;
+    };
+    (window as unknown as { failRead: () => void }).failRead = () => held.splice(0).forEach((fail) => fail());
+  });
+  await audio.setInputFiles(song("second.mp3", await silence()));
+  await expect(post(page)).toBeDisabled();
+  await page.evaluate(() => (window as unknown as { failRead: () => void }).failRead());
+  await expect(page.getByText("Choose the audio file again.")).toBeVisible();
+  await expect(post(page)).toBeEnabled();
+});
+
 test("a song without a cover is posted without one", async ({ page }) => {
   const state = await composer(page);
   await page.getByLabel("Upload audio", { exact: true }).setInputFiles(song("plain.mp3", await silence()));
