@@ -795,7 +795,9 @@ export async function createWeb2ActivationSetup(
         stable.config.configurationRevision === 1 &&
         canonical(stable.config) === canonical(draft.configuration)) {
       const current = await readAt("latest", true);
-      if (current.eligibility.status === "available" && current.config.configurationRevision === 2 &&
+      // A block ahead of this server's clock is no answer. It is asked again.
+      insist(current.eligibility.status === "available", "web2_activation_directory_unavailable", 503);
+      if (current.config.configurationRevision === 2 &&
           assertDirectoryRevision2(current, options.discover, draft, targets).blockNumber > stable.blockNumber)
         throw new CommunityError("web2_activation_safe_block_pending", 503);
     }

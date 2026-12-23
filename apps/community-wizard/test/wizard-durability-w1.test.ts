@@ -1749,6 +1749,7 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
     directoryProfile;
 
   let registrationMayMove = false;
+  let clock = nowSec;
   const openSetup = (directory = dir) =>
     createWeb2ActivationSetup(directory, {
       activation: {
@@ -1764,7 +1765,7 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
               headers: { "content-type": "application/json" },
             });
           },
-          now: () => nowSec,
+          now: () => clock,
           maxSafeBlockAgeSeconds: 120n,
           deployment: dirDeployment,
           registrar,
@@ -1849,6 +1850,13 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   assert.equal(restarted.snapshot()?.transactionHash, null);
   assert.equal(restarted.snapshot()?.live, false);
 
+  // The newest block is ahead of this server's clock. That is not "none yet",
+  // which would offer the approval once more.
+  clock = actBlockTs - 1n;
+  await assert.rejects(restarted.act("activation-reconcile", {}, draft), {
+    code: "web2_activation_directory_unavailable", status: 503,
+  });
+  clock = nowSec;
   await assert.rejects(restarted.act("activation-reconcile", {}, draft), {
     code: "web2_activation_safe_block_pending", status: 503,
   });
