@@ -94,6 +94,8 @@ export interface TelegramSpeechJob {
   nextAt: number;
   /** Failed downloads of this recording, separate from provider retries. */
   downloads?: number;
+  /** Unanswered calls to the shared speech budget for this recording. */
+  budgetWaits?: number;
   finishedAt: number | null;
   grade: TelegramGrade | null;
   failure: string | null;
@@ -127,6 +129,10 @@ const capacityRefused = (error: unknown) =>
   ].includes(error.message);
 /** Pauses between the tries to fetch one recording from Telegram. */
 const DOWNLOAD_PAUSES_MS = [5_000, 20_000, 60_000, 180_000];
+/** Pauses between the tries to reach the shared speech budget. Together they
+ * outlast a reservation (60 seconds), so one that commits late, after its job
+ * gave up, was never sent and expires by itself. */
+const BUDGET_PAUSES_MS = [0, 0, 5_000, 20_000, 60_000];
 /** Another try cannot help: Telegram refused the file, or it is no voice note. */
 const recordingUnreadable = (error: unknown) =>
   error instanceof TelegramDeliveryError
@@ -299,25 +305,41 @@ export class TelegramTrialSpeech {
       durationMs: job.durationMs,
     };
   }
+  /** The job waiting for its next try, or null once the tries are used up. */
+  private budgetPause(
+    job: TelegramSpeechJob,
+    change: Partial<TelegramSpeechJob> = {},
+  ) {
+    const waits = job.budgetWaits ?? 0,
+      pause = BUDGET_PAUSES_MS[waits];
+    if (pause === undefined) return null;
+    return this.advance(job, {
+      ...change,
+      budgetWaits: waits + 1,
+      nextAt: this.now() + pause,
+    });
+  }
   private async release(job: TelegramSpeechJob) {
     const owner = this.admissionForExisting(job);
     if (!owner) return this.get(job.id);
+    const finish = (resolution?: TelegramSpeechJob["resolution"]) =>
+      this.advance(job, {
+        state: job.releaseTo ?? "cancelled",
+        finishedAt: this.now(),
+        voice: null,
+        resolution,
+      });
+    const later = () => this.budgetPause(job) ?? finish();
     const lookup = await this.readReservation(job);
     if (lookup.state === "unavailable" || lookup.state === "mismatch") {
-      return this.get(job.id);
+      return later();
     }
     if (lookup.state === "absent") {
       // For a remote SPEECH_BUDGET RPC, absence is inconclusive while a reserve
       // RPC may still commit. For the retired synchronous local SQLite ledger
       // in this same DO, a successful get returning null proves no local
       // reservation committed.
-      if (owner.kind !== "legacy") return this.get(job.id);
-      return this.advance(job, {
-        state: job.releaseTo ?? "cancelled",
-        finishedAt: this.now(),
-        voice: null,
-        resolution: undefined,
-      });
+      return owner.kind === "legacy" ? finish() : later();
     }
     const row = lookup.row;
     let evidenceDigest = row.evidenceDigest ?? undefined;
@@ -330,21 +352,16 @@ export class TelegramTrialSpeech {
       try {
         await owner.port.resolve(requestId, "refused", evidenceDigest);
       } catch {
-        return this.get(job.id);
+        return later();
       }
     } else if (row.state !== "refused" && row.state !== "cancelled") {
       // A charged attempted outcome conflicts with unsent evidence. Keep it
       // for reconciliation without issuing a refund or another submission.
-      return this.get(job.id);
+      return later();
     }
-    return this.advance(job, {
-      state: job.releaseTo ?? "cancelled",
-      finishedAt: this.now(),
-      voice: null,
-      resolution: evidenceDigest
-        ? { state: "refused", evidenceDigest }
-        : undefined,
-    });
+    return finish(
+      evidenceDigest ? { state: "refused", evidenceDigest } : undefined,
+    );
   }
   private stopUnsent(
     job: TelegramSpeechJob,
@@ -412,8 +429,10 @@ export class TelegramTrialSpeech {
         resolution.evidenceDigest,
       );
     } catch {
-      // The receiver may have committed. Replay the same outcome and digest.
-      return this.get(job.id);
+      // The receiver may have committed. Replay the same outcome and digest,
+      // then go on: the member's answer does not depend on this receipt.
+      const waiting = this.budgetPause(job);
+      if (waiting) return waiting;
     }
     try {
       await this.permit(job);
@@ -720,10 +739,12 @@ export class TelegramTrialSpeech {
         }
         if (!ownership.owns(job.dispatchToken)) return this.get(id);
         if (!(await this.reservationStatus(job)))
-          return this.advance(job, {
-            state: "uncertain",
-            failure: "speech_pending",
-          });
+          return (
+            this.budgetPause(job, {
+              state: "uncertain",
+              failure: "speech_pending",
+            }) ?? this.stopUnsent(job, "refused", "speech_unavailable")
+          );
       }
       if (!ownership.owns(job.dispatchToken)) return this.get(id);
       await this.permit(job);

@@ -692,3 +692,87 @@ test(
     assert.equal(f.speechCalls(), 0);
   },
 );
+
+/** Runs due work until the job rests, as the bot's alarm does. */
+async function settle(f: Awaited<ReturnType<typeof fixture>>) {
+  let ticks = 0;
+  while (!["applied", "cancelled"].includes(f.current()!.state)) {
+    assert.ok(++ticks <= 10, "the job keeps looping");
+    f.advance(Math.max(1000, f.current()!.nextAt - f.now()));
+    await f.bot.tick();
+  }
+}
+
+test(
+  "a job stopped between its marker and its reservation ends and frees the lesson",
+  withLane5,
+  async (t) => {
+    const f = await fixture(t);
+    // What a crash leaves: the marker is stored, the reservation never was.
+    f.store.set(`speech-job:${f.job.id}`, {
+      ...f.job,
+      state: "dispatching",
+      submissionStarted: false,
+      audioDigest: f.payloadDigest,
+      reservation: { ...f.job.reservation!, started: true },
+    });
+    f.rotate();
+    f.restart();
+    await f.bot.tick();
+    assert.equal(f.current()?.state, "releasing");
+    await settle(f);
+    assert.equal(f.current()?.state, "cancelled");
+    assert.equal(f.actual().get(f.id), null);
+    assert.equal(
+      persisted<number>(
+        f,
+        `trial-quota:${actorKey(actor)}:${f.job.reservedDay}`,
+      ),
+      0,
+    );
+    assert.equal(
+      f.trial.reconcile(
+        persisted<TelegramTrialRecord>(
+          f,
+          `trial:${actorKey(actor)}:${f.job.lessonId}`,
+        ),
+      ).state.currentAttemptId,
+      null,
+    );
+    assert.equal(f.speechCalls(), 0);
+  },
+);
+
+test(
+  "a speech budget that never answers ends the try, tells the member and costs nothing",
+  withLane5,
+  async (t) => {
+    const f = await fixture(t);
+    const down = () => {
+      throw new Error("fixture_budget_down");
+    };
+    const { reserve, get } = f.ports;
+    Object.assign(f.ports, { reserve: down, get: down });
+    await f.bot.tick();
+    await settle(f);
+    assert.equal(f.current()?.state, "applied");
+    assert.equal(f.speechCalls(), 0);
+    assert.equal(
+      persisted<number>(
+        f,
+        `trial-quota:${actorKey(actor)}:${f.job.reservedDay}`,
+      ),
+      0,
+    );
+    assert.ok(
+      f.sent.some(
+        ({ message }) =>
+          message.kind === "text" &&
+          message.text.startsWith("Speech is unavailable."),
+      ),
+    );
+    Object.assign(f.ports, { reserve, get });
+    await f.answer();
+    assert.equal(f.study.session(actor).view.progress.resolved, 1);
+  },
+);
