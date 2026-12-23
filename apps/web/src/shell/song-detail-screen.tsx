@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   Avatar,
@@ -99,7 +99,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
   // Reading a JSX getter twice can create two forms with different focus targets.
   const discussion = createMemo(() => props.discussion);
   const cardActions = createMemo(() => props.cardActions);
-  const [earnOpen, setEarnOpen] = createSignal(false);
+  const [earnOpen, setEarnOpen] = createSignal(false, { ownedWrite: true });
   const [earnTerms, setEarnTerms] = createSignal<SongRewardTerms | null>(null);
   let earnSheetFocusTarget: HTMLDivElement | undefined;
   const setEarnSheet = (open: boolean) => {
@@ -122,6 +122,13 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           : "unavailable";
   const activities = () => props.activities ?? [];
   const earnActivities = () => props.earnActivities ?? [];
+  // The draw can close while its terms are read. Then the list is empty.
+  createEffect(
+    () => earnOpen() && !earnTerms() && earnActivities().length === 0,
+    (empty) => {
+      if (empty) setEarnOpen(false);
+    },
+  );
   const headerMenuActions = () =>
     props.post &&
     !props.loading &&

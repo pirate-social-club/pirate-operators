@@ -360,10 +360,17 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     await expect(draw).not.toContainText("Finish a recorded Karaoke performance");
   }
   await terms.getByRole("button", { name: "Back to rewards", exact: true }).click();
-  await expect(sheet).toBeVisible();
   await expect(draw).toHaveCount(0);
-  await expect(sing).toHaveAttribute("href", "/?sing=" + postId);
-  await sing.click();
+  if (phase === "closed") {
+    // Nothing earns any more, so there is no list to go back to.
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(rewards).toHaveCount(0);
+    await links.getByRole("link", { name: "Karaoke", exact: true }).click();
+  } else {
+    await expect(sheet).toBeVisible();
+    await expect(sing).toHaveAttribute("href", "/?sing=" + postId);
+    await sing.click();
+  }
   await expect(overlay(page).getByRole("button", { name: "Start", exact: true })).toBeEnabled();
   expect(new URL(page.url()).searchParams.get("sing")).toBe(postId);
   await expect(page.getByRole("dialog")).toHaveCount(0);
