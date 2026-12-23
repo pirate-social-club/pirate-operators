@@ -92,6 +92,9 @@ export interface CanonicalCommunity {
     source: CanonicalSource,
     operationId: string,
   ): Promise<RecognitionWindow>;
+  /** Says that recognition of this job has ended, and nothing else: the
+   * community asks for the result itself. Only a remote community needs it. */
+  wake?(jobId: string): Promise<void>;
 }
 export function localCanonicalCommunity(
   ports: CanonicalIntentPorts,

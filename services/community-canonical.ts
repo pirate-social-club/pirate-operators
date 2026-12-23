@@ -36,12 +36,14 @@ function wireSnapshot({ ownerWindow: _ownerWindow, ...snapshot }: CanonicalSnaps
 /** Reverse service protocol. Only the current pinned managed signers may call
  * it. Browser cookies and owner signatures are not service authority.
  * `opening` is the configuration the caller read for this request, or for the
- * running delivery it serves. The closing read below is always a new one. */
+ * running delivery it serves. The closing read below is always a new one.
+ * `wake` queues the next look at a song whose recognition has ended. */
 export async function communityCanonicalFetch(
   request: Request,
   ports: CatalogPublicationPorts,
   sourceRole: "managed" | "community-pinner" = "managed",
   opening?: CommunityConfig,
+  wake?: (jobId: string) => Promise<void>,
 ) {
   const config = opening ?? (await ports.currentConfiguration()),
     url = new URL(request.url);
@@ -184,6 +186,12 @@ export async function communityCanonicalFetch(
     case "ready":
       exact(body, ["intent"]);
       result = await readyEvidence(intent());
+      break;
+    case "wake":
+      exact(body, ["jobId"]);
+      insist(wake, "canonical_action_unavailable", 503);
+      await wake(text(body.jobId, 128));
+      result = { accepted: true };
       break;
   }
   // Nothing leaves on the opening read alone.

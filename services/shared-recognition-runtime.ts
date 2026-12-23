@@ -269,6 +269,17 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       if(attempt!==null&&delaySeconds!==null) await inputs.queue.send({kind:'recording',recordingId,attempt},{delaySeconds});
     }
   };
+  /** Tells the community once that recognition of its song has ended. It carries
+   * no result. It never fails and is not logged beyond a silence: without it, or
+   * with a community that does not know it, the community looks by itself. It
+   * never waits either: one run at a time serves the songs of all communities. */
+  const wakeSite=async(reservationId:string)=>{
+    try {
+      const row=await inputs.db.withSession('first-primary').prepare('SELECT community_id,job_id FROM shared_recognition_reservations WHERE reservation_id=? AND namespace=?')
+        .bind(reservationId,profile.namespace).first<{community_id:string;job_id:string}>();
+      if(row) await community(row.community_id).wake?.(row.job_id);
+    } catch { /* A hint only. */ }
+  };
   return {
     async fetch(request:Request) {
       const started=now();
@@ -284,8 +295,11 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
         const started=now();
         try {
           await atStage('installation',installation);
-          if(message.body.kind==='reservation')await service.runReservation(message.body.reservationId);
-          else {
+          let ended:string|undefined;
+          if(message.body.kind==='reservation') {
+            const {reservationId}=message.body,state=await service.runReservation(reservationId);
+            if(state==='ready'||state==='held') ended=reservationId;
+          } else {
             const {recordingId,attempt}=message.body,result=await service.run(recordingId,undefined,attempt);
             // The run itself is done and durable. A follow-up that cannot be
             // queued is left to the cron rather than repeating the run.
@@ -296,6 +310,8 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
             }
           }
           message.ack();
+          // Only now, so that it can never repeat this run.
+          if(ended!==undefined) await wakeSite(ended);
         } catch(error) {
           const body=message.body;
           reportRecognitionFailure(inputs.diagnostics,()=>recognitionFailureEvent(body.kind==='reservation'

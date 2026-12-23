@@ -869,6 +869,24 @@ async function runLeasedJob(
   return phase;
 }
 
+/** Recognition of this song has ended, so its next look need not wait for its
+ * turn. For a parked song this is the message that is queued already, without the
+ * pause: whichever comes first does the work and the other finds the revision
+ * gone. A look that is due or running may have asked too early. If it parks the
+ * song it adds exactly one revision, and only that one is looked at again. */
+export async function wakeAfterRecognition(db: D1Database, jobs: PublicationWakeQueue, id: string) {
+  const job = await db
+    .withSession("first-primary")
+    .prepare(
+      `SELECT phase,revision FROM publication_jobs WHERE job_id=? AND (phase='catalog_reserve' OR (phase='uncertain'
+         AND error_code='catalog_pending' AND json_extract(progress_json,'$.resumePhase')='catalog_reserve')) AND ${NOT_WAITING}`,
+    )
+    .bind(id)
+    .first<{ phase: string; revision: number }>();
+  if (job?.phase === "uncertain") await jobs.send({ jobId: id, revision: job.revision });
+  else if (job) await jobs.send({ jobId: id, revision: job.revision + 1 }, { delaySeconds: 2 });
+}
+
 export async function recoverCommunityJobs(
   db: D1Database,
   jobs: PublicationWakeQueue,

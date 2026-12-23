@@ -139,6 +139,8 @@ async function snapshot(
 const QUESTION_LIMIT_MS = 10_000;
 const LONG_QUESTION_LIMIT_MS = 30_000;
 const LONG_QUESTIONS: ReadonlySet<CanonicalAction> = new Set(["ready", "audio"]);
+/** One short try: without `wake` the community looks by itself a little later. */
+const HINT_LIMIT_MS = 5_000;
 export interface CanonicalClientInputs {
   source?: "community-pinner";
   signer: Pick<PrivateKeyAccount, "address" | "signTypedData">;
@@ -193,10 +195,11 @@ export function canonicalCommunityClient(
       signal?: AbortSignal,
     ) => {
       const config = await currentConfig(),
-        once = LONG_QUESTIONS.has(action);
+        hint = action === "wake",
+        once = hint || LONG_QUESTIONS.has(action);
       let answer: Awaited<ReturnType<typeof ask>> | undefined;
       for (let attempt = 1; !answer; attempt++) {
-        const limitMs = once || attempt > 1 ? LONG_QUESTION_LIMIT_MS : QUESTION_LIMIT_MS,
+        const limitMs = hint ? HINT_LIMIT_MS : once || attempt > 1 ? LONG_QUESTION_LIMIT_MS : QUESTION_LIMIT_MS,
           limit = AbortSignal.timeout(limitMs), started = Date.now();
         try {
           answer = await ask(config, action, body, AbortSignal.any([limit, ...(signal ? [signal] : [])]));
@@ -414,6 +417,9 @@ export function canonicalCommunityClient(
         exact(data, ["authorized", "validFrom", "expiresAt"]);
         insist(data.authorized === true, "canonical_response_invalid", 503);
         return recognitionWindow(data);
+      },
+      async wake(jobId) {
+        await call("wake", { jobId });
       },
       async ready(p) {
         requireFirstSongRevision(p.publicationRevision);
