@@ -1,5 +1,5 @@
 // Integrated Kubo subdomain gateway + distinct HTTPS communityFetch qualification.
-import { expect, test } from "@playwright/test";
+import { chromium, expect, test } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
@@ -587,7 +587,9 @@ for (const view of ["feed", "song"] as const) {
   });
 }
 
-test("a phone can install the community from its own site, and the ENS page offers no install", async ({ browser }) => {
+test("a phone can install the community from its own site, and the ENS page offers no install", async () => {
+  // Only the full browser checks installability. The headless shell reports no errors for any page.
+  const browser = await chromium.launch({ channel: "chromium" });
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await context.newPage();
   await page.goto(`${harness.canonicalOrigin}/`);
@@ -599,7 +601,9 @@ test("a phone can install the community from its own site, and the ENS page offe
   const manifest = JSON.parse(app.data!);
   const community = await page.evaluate(async () => (await fetch("/api/public/community")).json());
   expect(manifest).toMatchObject({ name: community.name, start_url: "/", scope: "/", display: "standalone" });
-  expect((await devtools.send("Page.getInstallabilityErrors")).installabilityErrors).toEqual([]);
+  // Every test context is a private window, the one thing left to refuse.
+  expect((await devtools.send("Page.getInstallabilityErrors")).installabilityErrors.map((error) => error.errorId))
+    .toEqual(["in-incognito"]);
 
   const apple = await page.locator('link[rel="apple-touch-icon"]').getAttribute("href");
   const icons = [...manifest.icons, { src: apple, sizes: "180x180", type: "image/png" }];
@@ -617,5 +621,5 @@ test("a phone can install the community from its own site, and the ENS page offe
 
   await page.goto(`${harness.mirrorOrigin}/`);
   await expect(page.locator('link[rel="manifest"], link[rel="apple-touch-icon"]')).toHaveCount(0);
-  await context.close();
+  await browser.close();
 });
