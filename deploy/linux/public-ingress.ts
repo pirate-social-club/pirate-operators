@@ -23,11 +23,13 @@ import {
   reportRedirectDisabled, requireSharedPortAccess, sharedRedirectFrom, verifySharedListeners, withoutCapabilities,
 } from "./shared-ingress.ts";
 import {
+  dropUnfinishedName,
   hash,
   privateDirectory,
   processIdentity,
   sameProcess,
   syncDirectory,
+  writePrivateFileOnce,
   type OperationLease,
 } from "./backend-state.ts";
 import {
@@ -284,26 +286,18 @@ export async function retainPublicIngress(
       hash(await readFile(p.upstreamCaFile)) === p.upstreamCaSha256,
     "ingress_upstream_trust_changed",
   );
-  let file;
   try {
-    file = await open(
-      p.configurationFile,
-      constants.O_CREAT |
-        constants.O_EXCL |
-        constants.O_WRONLY |
-        constants.O_NOFOLLOW,
-      0o600,
-    );
+    await writePrivateFileOnce(p.configurationFile, bytes);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const info = await lstat(p.configurationFile);
+    const info = await dropUnfinishedName(p.configurationFile);
     assert(
       info.isFile() &&
         info.nlink === 1 &&
         !(info.mode & 0o077) &&
         info.uid === process.getuid!(),
     );
-    file = await open(
+    const file = await open(
       p.configurationFile,
       constants.O_RDONLY | constants.O_NOFOLLOW,
     );
@@ -317,16 +311,7 @@ export async function retainPublicIngress(
       await file.close();
     }
     await syncDirectory(dirname(p.configurationFile));
-    await lease.assertHeld();
-    return { configurationFile: p.configurationFile, sha256: hash(bytes) };
   }
-  try {
-    await file.writeFile(bytes);
-    await file.sync();
-  } finally {
-    await file.close();
-  }
-  await syncDirectory(dirname(p.configurationFile));
   await lease.assertHeld();
   return { configurationFile: p.configurationFile, sha256: hash(bytes) };
 }

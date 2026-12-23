@@ -88,7 +88,7 @@ function cloudflare(reply: Row) {
 }
 /** Every page of a list. A page without result_info, or whose counts do not
  * agree with the rows that are there, may be cut and is refused. */
-async function everyPage(reply: Replies, url: string) {
+export async function everyPage(reply: Replies, url: string) {
   const all: Row[] = [];
   for (let page = 1, total: unknown; ; page++) {
     const body = await reply.take(`${url}?per_page=100&page=${page}`), found = rows(confirmed(body), "journal_values_readback_unconfirmed");

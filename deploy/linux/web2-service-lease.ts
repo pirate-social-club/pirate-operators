@@ -21,7 +21,7 @@ import {
   type ProcessIdentity,
 } from "./backend-state.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
-import { assertDeadServiceLock, serviceBootId } from "./web2-service-takeover.ts";
+import { assertDeadServiceLock, assertProcessAbsent, serviceBootId } from "./web2-service-takeover.ts";
 
 export interface AcquireWeb2ServiceControlOptions {
   ownerKind?: "web2-upgrade-cli" | "web2-service" | "web2-host-agent" | "web2-offline-tool";
@@ -173,7 +173,7 @@ export async function acquireWeb2ServiceControl(
   assert(holder, "web2_service_holder_unavailable");
   const bootOwner = options?.ownerKind === "web2-service" || options?.ownerKind === "web2-host-agent"
     ? options.ownerKind : undefined;
-  const bootId = bootOwner ? await serviceBootId() : undefined;
+  const bootId = bootOwner || options?.ownerKind === "web2-upgrade-cli" ? await serviceBootId() : undefined;
   const reclaimService = options?.reclaimDeadService;
   assert(!reclaimService || (bootOwner && !options?.reclaimDeadOwnerKind &&
     (bootOwner === "web2-host-agent" || reclaimService.maintenanceDirectory)), "web2_service_control_options_invalid");
@@ -315,6 +315,7 @@ export async function acquireWeb2ServiceControl(
         installationId?: string;
         operationId?: string;
         ownerKind?: string;
+        bootId?: string;
         holder?: ProcessIdentity;
       };
       try {
@@ -342,11 +343,12 @@ export async function acquireWeb2ServiceControl(
           !sameProcess(prior.holder, holder),
           "web2_service_control_owner_still_active",
         );
-        const live = await processIdentity(prior.holder.hostPid);
-        assert(
-          !sameProcess(prior.holder, live),
-          "web2_service_control_owner_still_active",
-        );
+        // Releases before the boot ID left it out. Then only the process counts.
+        if (bootId && prior.bootId && prior.bootId !== bootId) proof = "reboot";
+        else {
+          await assertProcessAbsent(prior.holder);
+          proof = "process-absent";
+        }
       }
       assertMutexHeld();
       const current = await lstat(path);

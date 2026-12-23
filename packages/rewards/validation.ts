@@ -25,13 +25,14 @@ export function rewardId(value: unknown): string {
 }
 export const REWARD_CLAIM_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** A prize held for a palm conflict lapses like one that nobody claimed. */
 export function isRewardCreditExpired(
   claimState: string,
   settledAt: number | null | undefined,
   now: number,
 ): boolean {
   return (
-    claimState === "unclaimed" &&
+    (claimState === "unclaimed" || claimState === "subject_conflict") &&
     typeof settledAt === "number" &&
     Number.isSafeInteger(settledAt) &&
     now >= settledAt + REWARD_CLAIM_EXPIRY_MS

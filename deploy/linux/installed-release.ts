@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import {readFile,lstat,readdir,realpath} from "node:fs/promises";
-import {createReadStream} from "node:fs";
+import {open,readFile,lstat,readdir,realpath} from "node:fs/promises";
 import {join,dirname} from "node:path";
 import {createHash} from "node:crypto";
 import {canonicalDigest,canonicalPublicKeyIdentity,readPrivateJSON,verifyRecord,type SignedRecord,type TrustAnchor} from "./installed-records.ts";
@@ -21,10 +20,18 @@ export interface Web2BootstrapRelease extends Omit<FullRelease,"schema"|"graph"|
   schema:"pirate.linux-web2-bootstrap-release/1";
 }
 const digest=(bytes:Uint8Array)=>createHash("sha256").update(bytes).digest("hex");
-const digestFile=async(path:string,signal?:AbortSignal)=>{
-  const hash=createHash("sha256");
-  for await(const chunk of createReadStream(path,{signal}))hash.update(chunk as Uint8Array);
-  return hash.digest("hex");
+/** The caller owns the buffer and must not share it between concurrent calls.
+ * A new buffer per chunk leaves the startup processes holding that memory. */
+const digestFile=async(path:string,buffer:Uint8Array,signal?:AbortSignal)=>{
+  const hash=createHash("sha256"),file=await open(path,"r");
+  try{
+    for(;;){
+      signal?.throwIfAborted();
+      const {bytesRead}=await file.read(buffer,0,buffer.byteLength,null);
+      if(bytesRead===0)return hash.digest("hex");
+      hash.update(buffer.subarray(0,bytesRead));
+    }
+  }finally{await file.close();}
 };
 export function installedExecutionPaths(release:FullRelease|Web2BootstrapRelease) {
   assert(release.root.startsWith("/") && release.sourceRoot===join(release.root,"source"),"single_installed_source_root_required");
@@ -81,12 +88,13 @@ async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease
   // returning or refusing. There is no cached or skipped verification.
   const entries=Object.entries(release.files);let next=0;
   const verified=await Promise.allSettled(Array.from({length:Math.min(8,entries.length)},async()=>{
+   const buffer=Buffer.allocUnsafeSlow(64*1024); // one per worker, reused for every file it reads
    for(;;){signal?.throwIfAborted();const index=next++;if(index>=entries.length)return;const [path,sha]=entries[index]!;
     assert(!path.startsWith("/") && path.split("/").every(x=>x && x!=="." && x!==".."));
     const file=join(release.root,path),s=await lstat(file);assert(s.isFile() && !s.isSymbolicLink());
     assert.equal(await realpath(file),file,"installed_symlink_ancestor_refused");
     assert(!(s.mode&0o222),"immutable_installed_file_required");
-    assert.equal(await digestFile(file,signal),sha,"complete_release_bytes_changed");
+    assert.equal(await digestFile(file,buffer,signal),sha,"complete_release_bytes_changed");
     filesVerified++;
    }
   }));

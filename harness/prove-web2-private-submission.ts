@@ -1481,7 +1481,7 @@ test(
     await openQueueBtn.waitFor({ state: "visible" });
 
     await openQueueBtn.click();
-    const reviewRecordingBtn = opPage.getByRole("button", { name: "Review recording", exact: true });
+    const reviewRecordingBtn = opPage.locator('[data-dance-owner="queue"] li button').first();
     await reviewRecordingBtn.waitFor({ state: "visible" });
     assert.ok(opPage.url().includes(`/dance/${encodeURIComponent(config.communityId)}/queue`));
 
@@ -1489,11 +1489,14 @@ test(
     await opPage.screenshot({ path: screenshotOpQueue });
 
     await reviewRecordingBtn.click();
-    const previewRecordingBtn = opPage.getByRole("button", { name: "Preview recording", exact: true });
-    await previewRecordingBtn.waitFor({ state: "visible" });
-    // Verdicts are explicitly out of scope for this milestone.
-    assert.equal(await opPage.getByRole("button", { name: "Pass", exact: true }).count(), 0);
-    assert.equal(await opPage.getByRole("button", { name: "Not passed", exact: true }).count(), 0);
+    // The recording and both choices share one screen. This milestone presses neither.
+    await opPage.getByRole("button", { name: "Pass", exact: true }).waitFor({ state: "visible" });
+    await opPage.getByRole("button", { name: "Not passed", exact: true }).waitFor({ state: "visible" });
+    await pollUntil(
+      "captured GET /api/dance/queue/:id response",
+      async () => (observedOperatorDetailRaw.length >= 1 ? true : null),
+      15_000,
+    );
 
     // Verify wire payloads on BOTH operator queue and operator detail omit participant wallet, accountId, and video release choice.
     assert.ok(observedOperatorQueueRaw.length >= 1, "expected captured GET /api/dance/queue response");
@@ -1509,7 +1512,6 @@ test(
     assertBlindJson("GET /api/dance/queue", observedOperatorQueueRaw[0]!);
     assertBlindJson("GET /api/dance/queue/:id", observedOperatorDetailRaw[0]!);
 
-    await previewRecordingBtn.click();
     const operatorPlayback = await pollUntil(
       "Operator decoded private <video> playback (even with Post if it passes OFF)",
       async () => {

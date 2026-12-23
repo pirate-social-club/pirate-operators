@@ -12,9 +12,11 @@
  * 8. A takeover runs while a maintenance guard is present.
  * 9. The installed backend does not pass the service start through, or lets an
  *    offline tool take over.
- * 10. A lost terminal ends the service or its boot wrapper without cleanup, or
+ * 10. The PID of a dead upgrade now belongs to root, whose namespaces nobody
+ *    else can read, and no later upgrade gets the lock.
+ * 11. A lost terminal ends the service or its boot wrapper without cleanup, or
  *    a write to that terminal aborts the cleanup.
- * 11. A full disk refuses the last record of a stopped service, so it keeps the
+ * 12. A full disk refuses the last record of a stopped service, so it keeps the
  *    lock and hangs without serving. Any other failure must still keep the lock.
  *
  * Holders are real processes ended by real signals. A reboot, a foreign
@@ -229,6 +231,27 @@ test("each owner takes over only its own kind", async (t) => {
   await f.refuses({ code: "EEXIST" }, {});
   await f.refuses(NOT_RECLAIMABLE, f.service, "another-installation");
   await (await f.start()).closeControl();
+});
+
+test("an upgrade takes over a dead upgrade's lock although root now has its PID", async (t) => {
+  const upgrade: AcquireWeb2ServiceControlOptions = {
+    ownerKind: "web2-upgrade-cli", reclaimDeadOwnerKind: "web2-upgrade-cli",
+  };
+  const f = await control(t);
+  const owner = await hold(t, f.directory, upgrade);
+  assert(owner.journal, owner.errors());
+  await f.refuses(STILL_ACTIVE, upgrade);
+  await owner.kill();
+  await f.edit((lock) => { lock.holder.hostPid = 1; });
+  await (await acquireWeb2ServiceControl(f.directory, INSTALLATION, upgrade)).closeControl();
+
+  // After a reboot the same PID and start time prove nothing about the owner.
+  await (await hold(t, f.directory, upgrade)).kill();
+  const reused = await processIdentity(process.ppid);
+  await f.edit((lock) => { lock.holder = { ...reused }; });
+  await f.refuses(STILL_ACTIVE, upgrade);
+  await f.edit((lock) => { lock.bootId = OTHER_BOOT; });
+  await (await acquireWeb2ServiceControl(f.directory, INSTALLATION, upgrade)).closeControl();
 });
 
 test("a host agent takes over only an agent's lock and may start under a maintenance guard", async (t) => {

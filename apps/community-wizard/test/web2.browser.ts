@@ -117,7 +117,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(field).toHaveAttribute("type", "password");
     await field.fill("token-wrong");
     await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByText("That key didn’t work. Copy it again.", { exact: true })).toBeVisible();
+    await expect(page.getByText("That key didn’t work. Copy the IPFS RPC API key, not an S3 key.", { exact: true })).toBeVisible();
     await shot("key-rejected");
     f.filebase.accepted.set("token-alpha", 3);
     await field.fill("token-alpha");
