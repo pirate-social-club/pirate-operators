@@ -7,6 +7,10 @@ on:
       commit:
         description: Full merge commit on main. Empty means the newest one.
         required: false
+      trial:
+        description: Build any commit without its checks. The files are marked as not for release.
+        type: boolean
+        default: false
 permissions:
   contents: read
 # One release at a time. A later one waits.
@@ -14,46 +18,63 @@ concurrency:
   group: release-build
 env:
   COMMIT: ${{ inputs.commit || github.sha }}
+  TRIAL: ${{ inputs.trial && '--trial' || '' }}
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: harness/ci/build-release.sh check "$COMMIT" $TRIAL
+        env:
+          GH_TOKEN: ${{ github.token }}
   release:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       # No package cache: another workflow could have written it.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24.18.1"
-      - run: harness/ci/build-release.sh release "$COMMIT"
-      - uses: actions/upload-artifact@v4
+      - run: harness/ci/build-release.sh release "$COMMIT" $TRIAL
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-${{ env.COMMIT }}
+          name: ${{ inputs.trial && 'NOT-FOR-RELEASE-' || '' }}release-${{ env.COMMIT }}
           path: /artifacts/offer/
           compression-level: 1
           retention-days: 7
           if-no-files-found: error
   tools:
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24.18.1"
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.9.0
           cache: false
-      - run: harness/ci/build-release.sh tools "$COMMIT"
-      - uses: actions/upload-artifact@v4
+      - run: harness/ci/build-release.sh tools "$COMMIT" $TRIAL
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: operator-tools-${{ env.COMMIT }}
+          name: ${{ inputs.trial && 'NOT-FOR-RELEASE-' || '' }}operator-tools-${{ env.COMMIT }}
           path: /artifacts/offer/
           compression-level: 0
           retention-days: 7

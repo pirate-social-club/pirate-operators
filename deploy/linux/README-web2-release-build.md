@@ -78,7 +78,7 @@ This never contacts Docker. It hashes every layer and compares the layers, the p
 
 ## Build on GitHub
 
-The `Release build` workflow runs [`harness/ci/build-release.sh`](../../harness/ci/build-release.sh) for one merge commit on main. GitHub's runners use the classic image store, so no external export is needed. It offers the six release files and the operator tools archive for 7 days, and shows the release digest on the page of the run. It has no secrets and signs nothing. Review the digest before use. [Host setup](../../docs/self-hosting/host-setup.md) and the [upgrade](../../docs/self-hosting/upgrade.md) need only the six files and that digest.
+The `Release build` workflow runs [`harness/ci/build-release.sh`](../../harness/ci/build-release.sh) for one merge commit on main, if CI passed for it or for its pull request with the same files. GitHub's runners use the classic image store, so no external export is needed. It offers the six release files and the operator tools archive for 7 days, and shows the release digest on the page of the run. It has no secrets and signs nothing. Review the digest before use. [Host setup](../../docs/self-hosting/host-setup.md) and the [upgrade](../../docs/self-hosting/upgrade.md) need only the six files and that digest.
 
 A rebuild of the same commit gives the same `release-primary.tar`, receiver and operator tools archive. The image records its build time, so `image.tar`, `bootstrap-body.json`, the manifest and `shipment.json` differ in every build. Take all six files from one run. The installed release path is `/srv/pirate/releases/<first 8 digits of the commit>`.
 

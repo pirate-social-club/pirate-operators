@@ -2,21 +2,49 @@
 # Build the release of one commit on a clean GitHub runner. No secrets, no signing.
 #   build-release.sh release COMMIT   the paired build, its image and the shipment
 #   build-release.sh tools COMMIT     the operator tools archive
+#   build-release.sh check COMMIT     only check that CI passed for it. Needs gh with a token
 #   build-release.sh path COMMIT      only print where the release will be installed
+# --trial after COMMIT skips both checks of the commit and marks every file as not for release.
 # Run from a full checkout. Needs an ordinary user with sudo, Node 24.18.1 first
 # on PATH, Docker with the classic image store, and for `tools` also forge.
 # The fixed folders /work and /artifacts must not exist: file paths of the source
 # can reach built files, so every build uses the same ones.
 set -euo pipefail
 umask 022
-[[ $# == 2 && $1 =~ ^(release|tools|path)$ && $2 =~ ^[0-9a-f]{40}$ ]] || { echo "usage: build-release.sh release|tools|path COMMIT" >&2; exit 64; }
-mode=$1 commit=$2 short=${2:0:8}
+[[ ($# == 2 || ($# == 3 && $3 == --trial)) && $1 =~ ^(release|tools|check|path)$ && $2 =~ ^[0-9a-f]{40}$ ]] || { echo "usage: build-release.sh release|tools|check|path COMMIT [--trial]" >&2; exit 64; }
+mode=$1 commit=$2 short=${2:0:8} trial=${3:-}
 # `community-upgrade` accepts a release only here: at least two folders below /srv.
 installed=/srv/pirate/releases/$short
+[[ -z $trial ]] || installed=/srv/pirate/not-for-release/$short
 if [[ $mode == path ]]; then echo "$installed"; exit; fi
-[[ $(id -u) != 0 && ! -e /work && ! -e /artifacts ]] || { echo "needs an ordinary user and no /work or /artifacts" >&2; exit 1; }
 say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
+
+if [[ -n $trial ]]; then
+  say "TRIAL of $commit, not for release"
+else
+  # Only what main itself pointed to, not a commit inside a merged branch.
+  git rev-list --first-parent refs/remotes/origin/main | grep -x "$commit" >/dev/null || { echo "refused: $commit is not a first-parent commit of main" >&2; exit 1; }
+fi
+if [[ $mode == check ]]; then
+  [[ -z $trial ]] || exit 0
+  # The newest result counts, so a rerun that ended green does.
+  ready() {
+    local state
+    state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$1/check-runs?check_name=release-ready&filter=all&per_page=100" \
+      --jq '[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.started_at) | last | .conclusion // "missing"')
+    say "release-ready on $1: $state"
+    [[ $state == success ]]
+  }
+  if ready "$commit"; then exit 0; fi
+  # The run on main may be cancelled when the pull request already tested the same files.
+  head=$(git rev-parse --verify --quiet "$commit^2") || { echo "refused: CI did not pass for $commit" >&2; exit 1; }
+  if git diff --quiet "$head" "$commit" -- && ready "$head"; then exit 0; fi
+  echo "refused: CI did not pass for $commit, nor for a pull request head with the same tree" >&2
+  exit 1
+fi
+[[ $(id -u) != 0 && ! -e /work && ! -e /artifacts ]] || { echo "needs an ordinary user and no /work or /artifacts" >&2; exit 1; }
 digest() { sha256sum "$1" | cut -d' ' -f1; }
+mark() { [[ -z $trial ]] || echo "A trial build of $commit. Not for release." >/artifacts/offer/NOT-FOR-RELEASE.txt; }
 
 node=$(realpath "$(command -v node)")
 [[ $(digest "$node") == f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a ]] || { echo "not the pinned Node 24.18.1" >&2; exit 1; }
@@ -24,7 +52,6 @@ clean=(env -i PATH="$(dirname "$node"):/usr/bin:/bin" HOME="$HOME" TMPDIR=/tmp T
 # No network, and no variable of the job.
 offline() { sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups "${clean[@]}" "$@"; }
 
-git merge-base --is-ancestor "$commit" refs/remotes/origin/main || { echo "$commit is not on main" >&2; exit 1; }
 sudo install -d -m 755 -o "$(id -u)" -g "$(id -g)" /work
 sudo install -d -m 700 -o "$(id -u)" -g "$(id -g)" /artifacts
 git clone --quiet --no-checkout . /work
@@ -50,9 +77,11 @@ if [[ $mode == tools ]]; then
   offline OPERATOR_TOOLS_ARCHIVE=/artifacts/pack/operator-tools.tar.gz node --experimental-transform-types --test \
     --test-reporter=tap test/operator-tools-smoke.test.ts >/artifacts/smoke.tap || { tail -40 /artifacts/smoke.tap; exit 1; }
   # A skipped test also exits 0.
-  grep -qx '# pass 3' /artifacts/smoke.tap && grep -qx '# skipped 0' /artifacts/smoke.tap
+  grep -qx '# pass 3' /artifacts/smoke.tap
+  grep -qx '# skipped 0' /artifacts/smoke.tap
   mkdir /artifacts/offer
   mv /artifacts/pack/operator-tools.json /artifacts/pack/operator-tools.tar.gz /artifacts/offer/
+  mark
   cd /artifacts/offer
   sha256sum -- * | tee SHA256SUMS
   say "done"
@@ -67,8 +96,9 @@ done
 tar -xOf "/tmp/native/cloudflare-workerd-linux-64-$version.tgz" package/bin/workerd >/tmp/inputs/workerd
 tar -xOf "/tmp/native/workerd-$version.tgz" package/workerd.capnp >/tmp/inputs/workerd.capnp
 chmod 500 /tmp/inputs/workerd
+workerd=$(jq -er .nativeWorkerd.sha256 deploy/linux/backend-pins.json)
 schema=07f642c45a85b11b7dcae8699b50fda0a14bcab8a16dea657ec706831c69014d
-printf '%s  /tmp/inputs/workerd\n%s  /tmp/inputs/workerd.capnp\n' "$(jq -er .nativeWorkerd.sha256 deploy/linux/backend-pins.json)" "$schema" | sha256sum --check --strict -
+printf '%s  /tmp/inputs/workerd\n%s  /tmp/inputs/workerd.capnp\n' "$workerd" "$schema" | sha256sum --check --strict -
 base=$(jq -er .imageBase deploy/linux/backend-pins.json)
 docker pull --quiet "$base"
 for folder in . apps/web apps/community-wizard; do
@@ -92,8 +122,9 @@ say "$(wc -l </artifacts/clients-first.sha256) page files, the same in both buil
 echo '[]' >/tmp/inputs/actors.json
 jq -n '{rewards:true,ownerPublishing:true,v4:true,rewardClosure:true,media:true,dance:true,privateDance:true,
   liveSwarm:true,quicknet:true,livePaid:true,drawingSender:true}' >/tmp/inputs/migrations.json
+pid=$(readlink /proc/self/ns/pid)
 jq -n --arg head "$commit" --arg tree "$tree" --arg short "$short" --arg base "$base" --arg installed "$installed" --arg schema "$schema" \
-  --arg pid "$(readlink /proc/self/ns/pid)" --arg workerd "$(jq -er .nativeWorkerd.sha256 deploy/linux/backend-pins.json)" '{
+  --arg pid "$pid" --arg workerd "$workerd" '{
   schema: "pirate.linux-web2-release-build/1",
   build: {sourceRoot: "/work", head: $head, tree: $tree, installationId: ("stage-" + $short), hostPidNamespace: $pid,
     backend: "/work/backend-production-web2.ts", assets: "apps/web/dist/live", wizardDist: "/work/apps/community-wizard/dist",
@@ -113,14 +144,18 @@ say "exporting the image and packing the shipment"
 manifest=/artifacts/result/release-build-manifest.json
 image=$(jq -er .oci.imageId "$manifest")
 docker image save "$image" >/artifacts/image/image.tar
+manifest_sha=$(digest "$manifest")
+image_sha=$(digest /artifacts/image/image.tar)
 receiver=$(digest deploy/linux/web2-release-shipment-cli.py)
-jq -n --arg head "$commit" --arg tree "$tree" --arg manifest "$(digest "$manifest")" --arg image "$(digest /artifacts/image/image.tar)" --arg receiver "$receiver" \
+jq -n --arg head "$commit" --arg tree "$tree" --arg manifest "$manifest_sha" --arg image "$image_sha" --arg receiver "$receiver" \
   '{result: "/artifacts/result", primary: "/artifacts/first", paired: "/artifacts/second", imageTar: "/artifacts/image/image.tar",
     output: "/artifacts/offer", sourceHead: $head, sourceTree: $tree, manifestSha256: $manifest, imageSha256: $image, receiverSha256: $receiver}' >/tmp/inputs/pack.json
 offline node deploy/linux/web2-release-shipment.ts --config /tmp/inputs/pack.json | tee /artifacts/pack.json
-offline /usr/bin/python3 -I -B /artifacts/offer/web2-release-shipment-cli.py verify /artifacts/offer "$(jq -er .shipmentSha256 /artifacts/pack.json)"
+release=$(jq -er .shipmentSha256 /artifacts/pack.json)
+offline /usr/bin/python3 -I -B /artifacts/offer/web2-release-shipment-cli.py verify /artifacts/offer "$release"
 cd /artifacts/offer
 sha256sum -- *
+mark
 # It covers the other five files, so the download needs no further list.
-echo "Release digest: $(jq -er .shipmentSha256 /artifacts/pack.json)" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+echo "${trial:+NOT FOR RELEASE. }Release digest of $commit: $release" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 say "done"
