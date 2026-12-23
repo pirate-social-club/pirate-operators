@@ -66,7 +66,10 @@ export async function deliver(ctx: Context, records: Records) {
       const actual = object(result[key]), signed = object(expected[key]);
       check(actual.epoch === signed.epoch && actual.restoreAnchorSha256 === signed.restoreAnchorSha256);
     }
-    await remember(dir, "journal-check", { publishing: result.publishing, recognition: result.recognition });
+    // Fresh captures have new timestamps and file digests. Keep every
+    // successful proof, and bind the step to the stable signed anchors.
+    await createJSON(dir, id + "-journal", result);
+    await remember(dir, "journal-check", { publishing: expected.publishing, recognition: expected.recognition });
     io.notice("The journal verified both empty databases (guide 1451).");
   }, evidence(path("journal-check")));
 
