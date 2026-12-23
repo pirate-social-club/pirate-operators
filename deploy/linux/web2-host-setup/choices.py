@@ -11,6 +11,7 @@ from web2_host_setup_download import https
 
 FEATURES = ("study", "karaoke", "dance", "live", "rewards", "telegram")
 KEY_FILE = "recognition-key.json"
+KEY_AGAIN = {"recognitionKey": "Every run removes " + KEY_FILE + ", also one that stops. Send the key again, then run setup again."}
 
 
 def closed(value, required, optional=()):
@@ -27,6 +28,11 @@ def absolute(value):
     require(type(value) is str and re.fullmatch(r"/[^\x00-\x1f\x7f,]+", value) and os.path.normpath(value) == value,
             "choices_path_invalid")
     return value
+
+
+def service_user(name):
+    require(type(name) is str and re.fullmatch("[a-z_][a-z0-9_-]{0,31}", name) and name != "root", "choices_service_user_invalid")
+    return name
 
 
 def load_choices(path):
@@ -73,8 +79,8 @@ def load_choices(path):
     for flag in ("drawingSender", "installDocker"):
         require(type(c.setdefault(flag, False)) is bool, "choices_flag_invalid")
     require(not c["drawingSender"] or "rewards" in c["features"], "drawing_sender_requires_rewards")
-    require(re.fullmatch("[a-z_][a-z0-9_-]{0,31}", str(c.setdefault("serviceUser", "pirate")))
-            and c["serviceUser"] != "root", "choices_service_user_invalid")
+    if "serviceUser" in c:
+        service_user(c["serviceUser"])
     if "caddy" in c:
         absolute(c["caddy"])
     if "ensMirrorAdmissionFile" in c:
@@ -107,9 +113,9 @@ def take_key(path, limit=16 * 1024):
         return None
     try:
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o077 and info.st_size <= limit,
-                "recognition_credentials_not_private")
+                "recognition_credentials_not_private", **KEY_AGAIN)
         with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as f:
-            require(os.path.samestat(os.fstat(f.fileno()), info), "recognition_credentials_not_private")
+            require(os.path.samestat(os.fstat(f.fileno()), info), "recognition_credentials_not_private", **KEY_AGAIN)
             return f.read(limit)
     finally:
         try:

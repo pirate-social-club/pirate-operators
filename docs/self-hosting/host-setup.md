@@ -77,7 +77,7 @@ Stop if any of the three digests differs.
 | --- | --- |
 | `shipment.url` | An HTTPS folder with the six files, in place of `directory`. Setup resumes and checks each download |
 | `drawingSender` | `true` creates the separate account that sends drawings. Needs Rewards and a release built with `drawingSender` in its migration selection |
-| `serviceUser` | The service account. Default `pirate`. It must have user and group ID 1000. If the server already has such an account, name it |
+| `serviceUser` | Leave it out. Setup uses the account with user ID 1000, or creates `pirate` if there is none. A named account must have user and group ID 1000 |
 | `recognition` | Paths of the recognition binding and the private key file. See step 5 |
 | `caddy` | Path of the pinned Caddy program. It must be a regular file, not a link. Without it, setup downloads the pinned release from GitHub |
 | `ensName`, `ensKey`, `ensRpcUrl` | The ENS name of the site. Setup makes and signs its page. See [ENS name](../BARE-SERVER-GUIDE.md#ens-name) |
@@ -87,7 +87,7 @@ Stop if any of the three digests differs.
 
 `installDocker` installs the Ubuntu `docker.io` package if Docker is missing. The shipment does not contain Docker, Caddy, OpenSSL or Python.
 
-Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. Setup only reads and never holds a package itself. With `installDocker` this normally happens once, right after the installation: run the command, then setup again. Held packages get no security updates on their own, so plan them as [an approved Docker change](../../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
+Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. When setup installs Docker itself, it holds the packages it added, normally `docker.io`, `containerd` and `runc`, prints them as `dockerPackagesHeld` and goes on. If Docker was already there, it changes nothing and only refuses. Held packages get no security updates on their own, so plan them as [an approved Docker change](../../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
 
 With `hnsHostname`, setup creates a key and a self-signed certificate for that name alone, valid for 30 years, in the `redirect` folder beside the other server keys. It prints `hnsRecords` at `awaiting_services` and again in the review: one `A` record and one `TLSA 3 1 1` record. Publish both in the signed Handshake zone. Setup never contacts that zone. Back up the folder: a new key needs a new TLSA record and a new signed policy.
 
@@ -218,7 +218,7 @@ Setup repeats the check on the server, on the composed file. Add both paths to t
 
 The credentials file must be named `recognition-key.json` and have mode 0600. Setup reads it once at the start of the run and removes it before anything else, so no exit leaves it behind: a finished run, a refusal, a signal or a crash. Keep it in `/dev/shm`, because removing a file does not wipe a disk. Setup passes the key to the check through a pipe and does not copy it.
 
-Create the file immediately before the run that needs it, and again after a refusal. The result is recorded for that composed file, so later runs do not need the key. Setup does not touch the file if it refuses the choices themselves or is killed before it has started. Remove the file yourself then. The output has digests only. `identifyHostChecked` is `false` if `host` was left out.
+Create the file immediately before the run that needs it, and again after a refusal. A run that stops and still needs the key says so in `recognitionKey`. The result is recorded for that composed file, so later runs do not need the key. Setup does not touch the file if it refuses the choices themselves or is killed before it has started. Remove the file yourself then. The output has digests only. `identifyHostChecked` is `false` if `host` was left out.
 
 ## 6. Approve
 
@@ -292,7 +292,7 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `setup_part_changed` | A file in `web2-host-setup` is missing or changed. Nothing ran. Extract the program and the folder again |
 | `setup_program_not_from_this_release` | The program or one of its parts is not the one in this shipment. Extract it again |
 | `disk_space_insufficient` | A filesystem is too small. `filesystems` gives the folders on it, the free and required space, and what is missing. The check runs before Docker, the account or any folder is made, and again when setup continues. Free or add space and run again |
-| `service_user_must_be_uid_1000` | Another account has ID 1000. Name it in `serviceUser` |
+| `service_user_must_be_uid_1000` | `serviceUser` names an account, but `existing` has user ID 1000, or its group ID is not 1000. If the name is wrong, remove `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Setup changes nothing there |
 | `unregistered_state_writer` | A running or stopped container, often from an earlier installation, can write to this community's storage. `containers` gives each name, ID and path. Find out what it belongs to. If it is no longer needed, stop and remove it, then run setup again. Setup removes none. The Wizard makes the same check before each approval |
 | `state_owner_mismatch` | Another installation owns the state folder. Nothing in it was changed. Do not continue this setup |
@@ -304,7 +304,7 @@ Output is one line of JSON. Exit code 3 is a normal pause and 1 is a refusal.
 | `command_failed` | A release command refused. `command` names it and `reason` gives its code |
 | `preflight_refused` | The listed check failed. Correct it and run again |
 | `waiting_for_current_block` | The newest block is too old. Run again later |
-| `awaiting_recognition_check` | Nothing is signed yet, and this run had no key file. Do step 5 |
+| `awaiting_recognition_check` | Nothing is signed yet, and this run had no key file. Every run removes it, also one that stops. Send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256` | The binding has the SHA-256 of the key alone. Make the binding, profile and services file again with `hashJson({ accessKey })` |
 | `host_setup_recognition_access_key_mismatch` | The binding is for another key |
 | `host_setup_recognition_identify_host_mismatch` | The binding is for another provider host |

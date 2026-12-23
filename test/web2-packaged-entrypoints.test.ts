@@ -26,6 +26,7 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
     "deploy/linux/web2-host-inspect-cli.ts",
     "deploy/linux/web2-host-issuer-cli.ts",
     "deploy/linux/web2-host-provision-cli.ts",
+    "deploy/linux/web2-host-session-cli.ts",
     "deploy/linux/web2-host-successor-issuer.ts",
     "deploy/linux/web2-lifetime-preflight.ts",
     "deploy/linux/web2-managed-delivery-cli.ts",

@@ -1,11 +1,14 @@
 // The song feed over the real installed route and a local chain, on a fake
 // clock for the reuse only. Guarded here: a chain read on a warm answer, an
 // answer older than 90 s, one that outlives a local removal, and one that
-// differs between readers.
+// differs between readers, and a new song that a kept answer leaves out.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { LIVE_BROADCAST_VERSION } from "../packages/community/live.ts";
+import { chainUnreachable } from "../services/public-chain-watch.ts";
+import { localSongs } from "../services/public-result-local.ts";
+import { PublicResultStore } from "../services/public-result-store.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -161,5 +164,77 @@ test("the public song feed is reused, refreshed and withdrawn as agreed", { time
     const answer = await feed();
     f.chain.unavailable(false);
     assert.ok(answer.status !== 200 || answer.posts === 0);
+  });
+});
+
+/** Can hand out one answer as if another request's check had just ended. */
+class LateStore extends PublicResultStore {
+  late: unknown;
+  override read<T>(...args: Parameters<PublicResultStore["read"]>) {
+    const late = this.late;
+    this.late = undefined;
+    return (late === undefined ? super.read(...args) : Promise.resolve(late)) as Promise<T>;
+  }
+}
+
+test("a site's first song is in the very next feed once its job is published", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
+  t.after(f.close);
+  const { env, db } = f.application,
+    { communityId } = f.application.configuration(),
+    owner = await f.login(),
+    now = Date.now(),
+    store = new LateStore({ now: () => now, unreachable: chainUnreachable }),
+    refreshes: Promise<unknown>[] = [],
+    feed = async () => {
+      const start = f.chain.rpcMethods.length,
+        response = await f.application.fetch("/api/feed"),
+        { posts } = (await response.json()) as { posts: { manifest: { postId: string } }[] };
+      return { posts: posts.map((post) => post.manifest.postId), chainReads: f.chain.rpcMethods.length - start };
+    };
+  env.PUBLIC_RESULTS = store;
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  assert.deepEqual((await feed()).posts, []);
+  await Promise.all(refreshes);
+  assert.deepEqual(await feed(), { posts: [], chainReads: 0 }, "the empty feed is kept");
+  const empty = store.peek(`songs:${communityId}`);
+  assert.ok(empty);
+
+  const { submissionId } = await f.publish(owner),
+    song = (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?").bind(submissionId).first<{ post_id: string }>())!.post_id;
+  // What makes this hard: nothing has read the chain since, so no song row yet.
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions").first<{ n: number }>())!.n, 0);
+  assert.equal(store.peek(`songs:${communityId}`), empty, "the kept answer is still fresh");
+  assert.deepEqual((await feed()).posts, [song]);
+
+  await t.test("also for a request that is given a check begun before", async () => {
+    await Promise.all(refreshes);
+    store.drop(`songs:${communityId}`); // Only then does it wait for that check.
+    store.late = empty;
+    assert.deepEqual((await feed()).posts, [song]);
+    assert.equal(store.late, undefined, "it was given the older answer first");
+  });
+
+  await t.test("and so is a second song", async () => {
+    await Promise.all(refreshes);
+    assert.deepEqual(await feed(), { posts: [song], chainReads: 0 });
+    const next = await f.publish(owner),
+      second = (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?").bind(next.submissionId).first<{ post_id: string }>())!.post_id;
+    assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions").first<{ n: number }>())!.n, 1);
+    assert.deepEqual((await feed()).posts, [second, song]);
+  });
+
+  await t.test("an unchanged feed still costs no chain read, and two reads of the database by index", async () => {
+    await Promise.all(refreshes);
+    const kept = await feed();
+    assert.deepEqual(await feed(), { posts: kept.posts, chainReads: 0 });
+    const asked: string[] = [];
+    await localSongs(new Proxy(db, {
+      get: (target, name) => name !== "withSession" ? Reflect.get(target, name)
+        : () => ({ prepare: (sql: string) => { asked.push(sql); return target.prepare(sql); } }),
+    }), communityId);
+    assert.equal(asked.length, 2);
+    const { results: plan } = await db.prepare("EXPLAIN QUERY PLAN " + asked[1]).bind(communityId).all<{ detail: string }>();
+    assert.ok(plan.every(({ detail }) => !detail.startsWith("SCAN")), JSON.stringify(plan));
   });
 });

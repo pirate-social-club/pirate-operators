@@ -29,13 +29,13 @@ FOLDER = "web2-host-setup"
 PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
-    "choices": "dd6149c578c9a14b89a3c8d1cbb0f98674e999e1e4d99f60a8a34f820589d74f",
-    "host": "4e1f55084c1d6951b0d45648f9b175bad2169ff6f7ad2f7fef957d176374adfd",
-    "record": "66ba077942460f914445811ed98054b7ffc68aa748dc4735903deb81fca58466",
+    "choices": "ec6109daba6d30248ffd1676c535107b2557afe18a4fd3145257d693cbf674b2",
+    "host": "0ec3e422fd38eafe14f2ecfcefe1335e6a636a8b816475bf812366158f8fcc9c",
+    "record": "852dc0eb3dad5c5c4c37173bed55ec5e75af4539d340ce749e0aebfd4b13ec30",
     "space": "cff3945380a5f263b9c055ab09224b318b17eba7de4663dc9a79814e7a062c9d",
-    "release": "311ab75d437c922523688d5d5361d0e6d8052d46397d916b958761225982f144",
+    "release": "c87fce6d7e1e9eb04866d89c721530af11678289dd4a67ba80c2cc323d3c2653",
     "compose": "30b7598ed0ba3a74f5360e65d96b47c83e0148fb459efa764d2d7b93d457f1d5",
-    "approval": "e31fef4e00cebfe610b5f1f65761e5cb0143f6b7957f5709926775f26a9adb4e",
+    "approval": "eff081d31d6687277ddab153f51bd30c2de980cae6dd03c6193cb8a7837cd53e",
     "units": "ec965a0874dc8e43c92b762034712a58b37ea3470706dc46b3c805eca0750d2f",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
 }
@@ -65,7 +65,7 @@ load(Path(__file__).resolve().parent / FOLDER)
 from web2_host_setup_approval import ApprovalSteps  # noqa: E402
 from web2_host_setup_attended import AttendedSteps  # noqa: E402
 from web2_host_setup_base import Stop, require, sha256  # noqa: E402
-from web2_host_setup_choices import load_choices, pinned, take_key  # noqa: E402
+from web2_host_setup_choices import KEY_AGAIN, load_choices, pinned, service_user, take_key  # noqa: E402
 from web2_host_setup_compose import ComposeSteps  # noqa: E402
 from web2_host_setup_host import Host  # noqa: E402
 from web2_host_setup_release import ReleaseSteps  # noqa: E402
@@ -79,6 +79,8 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
 
     def main(self, stop_attended=False):
         self.h.check()
+        if "serviceUser" not in self.c:
+            self.c["serviceUser"] = service_user(self.h.resident() or "pirate")
         if not stop_attended and not os.path.lexists(self.root / "steps.json"):
             self.space()  # A new setup has changed nothing yet.
         self.directory(self.root, private=False)
@@ -91,6 +93,7 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
             self.recorded(adopt=not stop_attended)
             self.stop_attended() if stop_attended else self.steps()
         finally:
+            self.end_session()
             os.close(lock)
 
     def recorded(self, adopt=True):
@@ -154,10 +157,12 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)
         self.step("ready", self.ready)
+        self.end_session()  # Nothing after setup may rely on its check.
         self.attend()
 
 
 def main(args, host):
+    key = setup = None
     try:
         # Hold signals until the key file is gone. Every later exit, including
         # one that nothing can catch, then finds no key on the disk.
@@ -173,9 +178,13 @@ def main(args, host):
             approve = pinned(args[2])
         else:
             require(len(args) == 1 or stopping, "usage: web2-host-setup-cli.py CHOICES [--approve DIGEST | --stop-attended]")
-        Setup(host, choices, approve, key).main(stopping)
+        setup = Setup(host, choices, approve, key)
+        setup.main(stopping)
         return 0
     except Stop as stop:
+        # The key of this run is gone, and no recorded check makes it unnecessary.
+        if key is not None and not (setup and {"recognition", "signed"} & setup.done.keys()):
+            stop.report.update(KEY_AGAIN)
         print(json.dumps(stop.report), file=sys.stdout if stop.status == 3 else sys.stderr, flush=True)
         return stop.status
     except subprocess.TimeoutExpired:

@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import type { InstalledArtifactVerificationScope } from "./installed-release.ts";
 import {
   emitWeb2HostAgentUnit,
   startWeb2HostAgent,
@@ -78,19 +79,20 @@ async function notifySystemdReadyIfPresent(): Promise<void> {
 
 export async function runWeb2HostAgentCli(
   args: readonly string[],
-  io: { stdout?: (line: string) => void; stderr?: (line: string) => void } = {},
+  io: { stdout?: (line: string) => void; stderr?: (line: string) => void; verificationScope?: InstalledArtifactVerificationScope } = {},
 ) {
   const writeOut = io.stdout ?? ((line: string) => process.stdout.write(line));
   const writeErr = io.stderr ?? ((line: string) => process.stderr.write(line));
   try {
     const parsed = parseWeb2HostAgentArgs(args);
+    const checked = io.verificationScope ? { verificationScope: io.verificationScope } : {};
     if (parsed.action === "emit-unit") {
-      const result = await emitWeb2HostAgentUnit(parsed.configFile);
+      const result = await emitWeb2HostAgentUnit(parsed.configFile, checked);
       writeOut(JSON.stringify(result) + "\n");
       return { ok: true as const, result };
     }
     if (parsed.action === "verify-unit") {
-      const result = await verifyWeb2HostAgentUnitEnabled(parsed.configFile);
+      const result = await verifyWeb2HostAgentUnitEnabled(parsed.configFile, checked);
       writeOut(JSON.stringify(result) + "\n");
       return { ok: true as const, result };
     }

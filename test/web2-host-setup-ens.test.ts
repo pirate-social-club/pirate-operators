@@ -107,7 +107,7 @@ async function site(t: TestContext) {
 test("setup takes an optional absolute admission path and hands exactly that to the composer", async t => {
   const base = await root(t), file = join(base, "choices.json");
   const chosen = { schema: "pirate.web2-host-setup/1", hostname, serverIpv4: "203.0.113.10",
-    shipment: { directory: base, sha256: "0".repeat(64) }, features: [] };
+    shipment: { directory: base, sha256: "0".repeat(64) }, features: [], serviceUser: "pirate" };
   const facts = async (change: object) => {
     await writeFile(file, JSON.stringify({ ...chosen, ...change }));
     return JSON.parse((await run("/usr/bin/python3", ["-I", "-B", "-c", `
@@ -361,7 +361,7 @@ test("both names from one choices file reach one signed policy, and a file swapp
   const ensMirrorAdmissionFile = await admit("admission.json"), approved = await readFile(ensMirrorAdmissionFile);
   await writeFile(at("chosen-services.json"), JSON.stringify({ mirrors: [rootCid] }));
   await writeFile(at("choices.json"), JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname, serverIpv4: "203.0.113.10", features: [],
-    shipment: { directory: at("."), sha256: "0".repeat(64) }, hnsHostname: "club.18p", ensMirrorAdmissionFile,
+    shipment: { directory: at("."), sha256: "0".repeat(64) }, serviceUser: "pirate", hnsHostname: "club.18p", ensMirrorAdmissionFile,
     services: { file: at("chosen-services.json"), sha256: hash(await readFile(at("chosen-services.json"))) } }));
   /** The real choices and compose step. Only the program it starts is replaced. */
   const step = async (done: object = {}) => JSON.parse((await run("/usr/bin/python3", ["-I", "-B", "-c", `
@@ -427,7 +427,7 @@ test("after provisioning, a repeated run keeps the approved files without either
   const choose = async (name: string, services: object, chosen: object = {}) => {
     await writeFile(at(name + "-services.json"), JSON.stringify({ ...await hostServicesFixture(identities.communityId, []), mirrors: [rootCid], ...services }));
     await writeFile(at(name + ".json"), JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname, serverIpv4: "203.0.113.10", features: [],
-      shipment: { directory: at("."), sha256: "0".repeat(64) }, hnsHostname: "club.18p", ensMirrorAdmissionFile,
+      shipment: { directory: at("."), sha256: "0".repeat(64) }, serviceUser: "pirate", hnsHostname: "club.18p", ensMirrorAdmissionFile,
       services: { file: at(name + "-services.json"), sha256: hash(await readFile(at(name + "-services.json"))) }, ...chosen }));
   };
   await choose("choices", {});
