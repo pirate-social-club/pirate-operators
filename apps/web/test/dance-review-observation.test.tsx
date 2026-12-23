@@ -9,15 +9,15 @@
 //    phone. Hiding the tab cancels the request in flight, and the page comes
 //    back asking them to resume a write the service had already accepted.
 // 3. A read fails while a recording that was never submitted is showing. The
-//    page says a submission needs confirmation, offers "Resume submission" and
-//    disables "Submit for review".
+//    page says it could not confirm the send, offers "Continue" and takes
+//    "Submit for review" away.
 // 4. One read fails while the page waits for a verdict. The page stops asking
 //    and the verdict never appears unless the dancer presses a button.
 // 5. The first read fails for a dancer who submitted nothing, and the page
-//    offers "Resume submission" and says the same sentence twice.
+//    offers "Continue" and says the same sentence twice.
 // 6. The opposite mistake: a submission whose answer never arrived must still
-//    offer "Resume submission" after a failed first read, and resuming must
-//    send the original request once.
+//    offer "Continue", at once and after a failed first read, and continuing
+//    must send the original request once.
 // 7. The page is unmounted while the recorder panel that owns the journey
 //    lives on, and the page tells that shared journey access was lost, which
 //    wipes the review and drops the dancer into "interrupted".
@@ -34,6 +34,9 @@ import {
   simulatedCanonicalReview,
   simulatedSource,
 } from "./dance-source-fixtures.ts";
+
+/** The words for a send, or a later change, that got no answer. */
+const UNANSWERED = /needs confirmation|Couldn’t confirm it was sent/;
 
 const disposers: (() => void)[] = [];
 beforeEach(() => {
@@ -137,7 +140,7 @@ test(
       timeout: 6000,
       interval: 100,
     });
-    expect(host.textContent).not.toContain("needs confirmation");
+    expect(host.textContent).not.toMatch(UNANSWERED);
   },
   15000,
 );
@@ -174,8 +177,8 @@ test(
       expect(button("Cancel review")?.disabled).toBe(false),
     );
     expect(host.textContent).toContain("Submitted");
-    expect(host.textContent).not.toContain("needs confirmation");
-    expect(button("Resume submission")).toBeUndefined();
+    expect(host.textContent).not.toMatch(UNANSWERED);
+    expect(button("Resume submission") ?? button("Continue")).toBeUndefined();
     expect(fixture.calls.filter((call) => call === "submit")).toHaveLength(1);
   },
   15000,
@@ -293,7 +296,7 @@ test(
       expect(toggle()?.getAttribute("aria-checked")).toBe("false"),
     );
     expect(updates).toBe(1);
-    expect(host.textContent).not.toContain("needs confirmation");
+    expect(host.textContent).not.toMatch(UNANSWERED);
   },
   15000,
 );
@@ -310,8 +313,8 @@ test("a failed read of a recording that was never submitted is only a failed rea
   await vi.waitFor(() =>
     expect(host.textContent).toContain("Couldn’t check your dance"),
   );
-  expect(host.textContent).not.toContain("needs confirmation");
-  expect(button("Resume submission")).toBeUndefined();
+  expect(host.textContent).not.toMatch(UNANSWERED);
+  expect(button("Resume submission") ?? button("Continue")).toBeUndefined();
   expect(button("Submit for review")?.disabled).toBe(false);
 
   fixture.ports.media.status = status;
@@ -349,8 +352,8 @@ test(
       timeout: 6000,
       interval: 100,
     });
-    expect(host.textContent).not.toContain("needs confirmation");
-    expect(button("Resume submission")).toBeUndefined();
+    expect(host.textContent).not.toMatch(UNANSWERED);
+    expect(button("Resume submission") ?? button("Continue")).toBeUndefined();
   },
   20000,
 );
@@ -365,7 +368,7 @@ test("a failed first read with nothing submitted offers a check, not a resume", 
     expect(host.textContent).toContain("Couldn’t check your dance"),
   );
   expect(button("Check again")).toBeDefined();
-  expect(button("Resume submission")).toBeUndefined();
+  expect(button("Resume submission") ?? button("Continue")).toBeUndefined();
   expect(occurrences(host.textContent, "Couldn’t check your dance")).toBe(1);
 
   fixture.ports.media.status = status;
@@ -388,9 +391,11 @@ test(
     fixture.client.submit = offline;
     first.button("Submit for review")!.click();
     await vi.waitFor(() =>
-      expect(first.button("Resume submission")).toBeDefined(),
+      expect(first.button("Continue")).toBeDefined(),
     );
-    expect(first.host.textContent).toContain("needs confirmation");
+    expect(first.host.textContent).toContain("Couldn’t confirm it was sent");
+    expect(first.button("Submit for review")).toBeUndefined();
+    expect(first.host.querySelector("video")).toBeNull();
     first.unmount();
 
     // The dancer comes back later and the first read fails too.
@@ -408,7 +413,7 @@ test(
     await vi.waitFor(() =>
       expect(second.host.textContent).toContain("Submitted"),
     );
-    expect(second.host.textContent).not.toContain("needs confirmation");
+    expect(second.host.textContent).not.toMatch(UNANSWERED);
     expect(fixture.calls.filter((call) => call === "submit")).toHaveLength(1);
   },
   15000,
