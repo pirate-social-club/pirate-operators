@@ -8,19 +8,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { dirname, isAbsolute, normalize } from "node:path";
-import type { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { privateDirectory } from "./backend-state.ts";
 import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import { readPrivateJSON } from "./installed-records.ts";
 import {
-  createInstalledArtifactVerificationScope,
-  handOverVerifiedArtifacts,
   installedExecutionPaths,
-  VERIFIED_ARTIFACTS_PIPE,
   verifyWeb2BootstrapRelease,
   type InstalledArtifactVerificationScope,
 } from "./installed-release.ts";
+import { createStartHandover } from "./web2-start-handover.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
 
 export interface ResolvedWeb2ServiceBootCommand {
@@ -124,17 +121,13 @@ export async function resolveWeb2ServiceBootCommand(
 export async function runInstalledWeb2Service(
   configurationFile: string,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  const scope = createInstalledArtifactVerificationScope();
-  const cmd = await resolveWeb2ServiceBootCommand(configurationFile, process.env, scope);
+  const handover = createStartHandover();
+  const cmd = await resolveWeb2ServiceBootCommand(configurationFile, process.env, handover.scope);
   const child = spawn(cmd.node, cmd.argv, {
-    env: { ...cmd.env, [VERIFIED_ARTIFACTS_PIPE.variable]: String(VERIFIED_ARTIFACTS_PIPE.fd) },
-    stdio: ["inherit", "inherit", "inherit", "pipe"],
+    env: { ...cmd.env, ...handover.env },
+    stdio: handover.stdio,
   });
-  // The service need not hash every file again: this pipe has no name, so only
-  // this process can tell it what was just checked.
-  const pipe = child.stdio[3] as Writable;
-  pipe.on("error", () => {}); // The service ended early. Its exit is reported below.
-  pipe.end(handOverVerifiedArtifacts(scope));
+  handover.send(child);
   const forward = (sig: NodeJS.Signals) => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill(sig);

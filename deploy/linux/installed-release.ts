@@ -176,8 +176,6 @@ export function createInstalledArtifactVerificationScope():InstalledArtifactVeri
   verifiedArtifactScopes.set(scope,{verified:new Map(),handed:new Map()});
   return scope;
 }
-/** Where the boot selector tells the service it starts which files it checked. */
-export const VERIFIED_ARTIFACTS_PIPE={variable:"PIRATE_WEB2_VERIFIED_PIPE",fd:3} as const;
 /** Only for the process that this one starts next, inside the same start. */
 export const handOverVerifiedArtifacts=(scope:InstalledArtifactVerificationScope)=>JSON.stringify([...scopeOf(scope).verified]);
 export function acceptVerifiedArtifacts(scope:InstalledArtifactVerificationScope,text:string) {

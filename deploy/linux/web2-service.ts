@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { CommunityError, insist } from "../../packages/community/common.ts";
 import { pathToFileURL } from "node:url";
-import { closeSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
+import { fstatSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { relative, isAbsolute, join, dirname } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -17,8 +17,6 @@ import {
   type TrustAnchor,
 } from "./installed-records.ts";
 import {
-  acceptVerifiedArtifacts,
-  VERIFIED_ARTIFACTS_PIPE,
   verifyWeb2BootstrapRelease,
   installedExecutionPaths,
   type Web2BootstrapRelease,
@@ -28,6 +26,7 @@ import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-r
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
+import { acceptStartHandover } from "./web2-start-handover.ts";
 import { assertSharedDirectories } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
@@ -732,22 +731,6 @@ async function assertServiceDockerAccess(
   };
 }
 
-/** Without a selector, or if it ended early, the service checks everything itself. */
-export function acceptBootVerification(scope: InstalledArtifactVerificationScope) {
-  const { variable, fd } = VERIFIED_ARTIFACTS_PIPE;
-  if (process.env[variable] !== String(fd)) return;
-  delete process.env[variable];
-  const info = fstatSync(fd);
-  // Node connects its children with a socket pair. A file is not from the selector.
-  assert(info.isSocket() || info.isFIFO(), "web2_service_boot_pipe_invalid");
-  try {
-    const text = readFileSync(fd, "utf8");
-    if (text) acceptVerifiedArtifacts(scope, text);
-  } finally {
-    closeSync(fd);
-  }
-}
-
 export async function launchWeb2LocalInstallation(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
@@ -756,7 +739,7 @@ export async function launchWeb2LocalInstallation(
 ) {
   const guarded = await assertServiceDockerAccess(config, configurationFile);
   const startupScope = createInstalledArtifactVerificationScope();
-  acceptBootVerification(startupScope);
+  acceptStartHandover(startupScope);
   const { inputs, runtime, execution } = await openWeb2ServiceInputs(
     config,
     configurationFile,
