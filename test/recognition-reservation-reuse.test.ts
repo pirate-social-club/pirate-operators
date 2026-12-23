@@ -459,7 +459,7 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     await h.f.runRecording(String(recording.recording_id));
     await h.f.runRecording(String(recording.recording_id));
 
-    // 4. Ready status: exactly 2 uncached config reads (opening + receipt fence) and 1 host read, the one in the receipt fence.
+    // 4. First ready status: exactly 2 uncached config reads (opening + receipt fence), 2 host reads (down from 14!). It is the one that records "ready".
     h.resetCounters();
     const readyResp = await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"));
     assert.equal(readyResp.status, 200, await readyResp.clone().text());
@@ -468,9 +468,18 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     assert.equal(readyBody.receipt.payload.recordingState, "ready");
     assert.equal(h.configReads, 2);
     assert.equal(h.admissionChecks, 4);
-    assert.deepEqual(h.hostActions, ["read"]);
+    assert.deepEqual(h.hostActions, ["read", "read"]);
     assertAllowlistedReservationTiming(h.timings[0]!);
     assert.equal(h.timings[0]!.configReads, 2);
+    assert.equal(h.timings[0]!.hostCalls, 2);
+
+    // Every later one asks the host once, in the receipt fence.
+    h.resetCounters();
+    const readyAgain = await h.send("/v1/reservations/status", await h.wire(song.jobId, "intent_status"));
+    assert.equal(readyAgain.status, 200, await readyAgain.clone().text());
+    assert.equal(h.configReads, 2);
+    assert.equal(h.admissionChecks, 4);
+    assert.deepEqual(h.hostActions, ["read"]);
     assert.equal(h.timings[0]!.hostCalls, 1);
 
     // Drive community job up to prepared posting (before bind completes on host).

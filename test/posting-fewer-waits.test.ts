@@ -24,8 +24,11 @@ import { rows, submit } from "./recognition-reservation-helpers.ts";
 // outside the delivery that checked it. Real handlers and D1; ACRCloud, IPFS
 // and the chain are simulated.
 
-const silent = (request: Request) => new Promise<Response>((_, reject) =>
-  request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true }));
+/** Never answers. Like a real request, it fails at once if it was given up before it was sent. */
+const silent = (request: Request) => new Promise<Response>((_, reject) => {
+  if (request.signal.aborted) reject(request.signal.reason);
+  request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+});
 interface Wire { payload: { action: string; nonce: string } }
 const wireOf = async (request: Request) => JSON.parse(await request.clone().text()) as Wire;
 
@@ -52,6 +55,15 @@ function site(f: ReservationFixture, transport: (request: Request) => Promise<Re
     client: canonicalCommunityClient({ signer: reservationSigner, currentConfiguration: app.current, transport,
       chain: { client: app.posts.client, posts: { ...app.posts.profile }, ipfs: app.managed.service.pinTransport } }),
   };
+}
+
+/** A song pays for its own lookup and, when it is the first of its recording,
+ * for checking the uploaded one; each has its own operation. */
+async function recognitionCharges(song: Awaited<ReturnType<typeof submit>>) {
+  const { f: app } = song.app, key = ownerBudgetKey(app.grant, "recognition_requests"), id = originalOperationId(reservationId(song.intent));
+  const all = (await rows(app.community.db, "spending_reservations")).filter((row) => row.asset === key.asset && row.scope === key.scope);
+  const charges = (original: boolean) => all.filter((row) => (row.reservation_id === id) === original).map((row) => [row.status, row.actual]);
+  return { original: charges(true), verification: charges(false) };
 }
 
 test("a question that hangs is asked once more with a new signature; any answer, long question or departed caller is not", { timeout: 180000 }, async (t) => {
@@ -99,8 +111,10 @@ test("a question that hangs is asked once more with a new signature; any answer,
 
   start(0);
   const caller = new AbortController(), left = client.audio(song.intent, caller.signal).then(() => null, (error: unknown) => error);
+  while (asked.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
   caller.abort(new Error("caller_left"));
   assert.match(String(await left), /caller_left/);
+  assert.equal(asked.length, 1);
   assert.deepEqual(lines, []);
 });
 
@@ -219,8 +233,8 @@ test("only a community's silence shortens the wait before the next try", { timeo
   assert.deepEqual(waits, [5, 15, 60, 60, 60, 60]);
 });
 
-test("a community silent for three or four minutes costs queue messages at most, not the song", { timeout: 300000 }, async (t) => {
-  for (const [silentFrom, seconds] of [["queued", 180], ["queued", 240], ["enrollment_pending", 240]] as const) await t.test(`${silentFrom}, ${seconds} s`, async (t) => {
+test("a community silent for three to five minutes costs queue messages at most, not the song", { timeout: 300000 }, async (t) => {
+  for (const [silentFrom, seconds] of [["queued", 180], ["queued", 240], ["enrollment_pending", 300]] as const) await t.test(`${silentFrom}, ${seconds} s`, async (t) => {
     const f = await reservationFixture({ diagnostics: () => {} });
     t.after(f.dispose);
     const song = await submit(f), { f: app } = song.app;
@@ -264,14 +278,12 @@ test("a community silent for three or four minutes costs queue messages at most,
       }
     }
     assert.ok(silence, "the song never reached the state under test");
-    if (seconds === 240) assert.ok(dropped > 0, "the silence outlasts a message's four deliveries");
+    if (seconds > 180) assert.ok(dropped > 0, "the silence outlasts a message's four deliveries");
     assert.equal(phase, "published");
     assert.ok(resumed !== undefined && resumed - silence.to <= 60, "work goes on within a minute of the first answer");
     assert.equal(f.counts.uploads, 1);
     assert.equal(app.posts.broadcasts(), 1);
-    const key = ownerBudgetKey(app.grant, "recognition_requests");
-    assert.deepEqual((await rows(app.community.db, "spending_reservations")).filter((row) => row.asset === key.asset && row.scope === key.scope)
-      .map((row) => [row.status, row.actual]), [["settled", "1"]]);
+    assert.deepEqual(await recognitionCharges(song), { original: [["settled", "1"]], verification: [["reserved", null]] });
   });
 });
 
@@ -321,6 +333,5 @@ test("a ready answer stands for its own delivery once; a copy, another delivery 
   assert.equal(await cost(() => driver.validate(operation, structuredClone(answer), job)), 1, "a stored result is not the answer itself");
   assert.equal(await cost(() => firstSongDriver(app.ports).validate(operation, answer, job)), 1, "another delivery");
   await assert.rejects(driver.validate(operation, answer, { ...job, lease_token: "another-lease" }), /publication_lease_lost/);
-  const key = ownerBudgetKey(app.grant, "recognition_requests");
-  assert.deepEqual((await rows(db, "spending_reservations")).filter((row) => row.asset === key.asset).map((row) => [row.status, row.actual]), [["settled", "1"]]);
+  assert.deepEqual(await recognitionCharges(song), { original: [["settled", "1"]], verification: [["reserved", null]] });
 });
