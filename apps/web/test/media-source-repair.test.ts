@@ -514,6 +514,83 @@ test("a full host settles the reservation; the video can be let go or sent again
   assert.equal(store.value()?.pending, "reserve");
 });
 
+// A post the community or the song does not allow. Ways that can strand an
+// author: it reads as a lost sign-in, which no sign-in ends; the video cannot be
+// let go; or posting is allowed again and the same video cannot be sent. No byte
+// leaves before a reservation is answered, so even one whose answer was lost
+// has published nothing.
+test("a refused post is settled, not a lost sign-in", { timeout: 2000 }, async () => {
+  for (const [code, again] of [["media_public_posting_not_permitted", true], ["derivative_video_blocked", false]] as const)
+    for (const commandDispatched of [false, true]) {
+      const store = memory({ ...(await seed("reserve")), commandDispatched, status: null });
+      let allowed = false;
+      const lane = make(store, async (_input, init) =>
+        init?.method === "PUT"
+          ? Response.json(status("processing"))
+          : allowed
+            ? Response.json(status("uploading"))
+            : Response.json({ error: code }, { status: 403 }),
+      );
+      await assert.rejects(lane.restore());
+      assert.equal(store.value()?.authenticationHold, false);
+      assert.equal(store.value()?.pending, null);
+      assert.equal(store.value()?.rejection, code);
+      assert.equal(mediaNeedsStartOver(store.value()), !again);
+      if (again) {
+        await assert.rejects(lane.submit());
+        allowed = true;
+        assert.equal((await lane.submit())?.state, "processing");
+        continue;
+      }
+      await lane.startOver();
+      assert.equal(store.value(), null);
+    }
+});
+
+test("a refused retry keeps the failed video, and letting it go withdraws it from the host", { timeout: 2000 }, async () => {
+  const failed = status("failed", { canRetry: true });
+  const store = memory({ ...(await seed(null, "failed")), status: failed }),
+    order: string[] = [];
+  const lane = make(store, async (_input, init) => {
+    order.push(init?.method ?? "GET");
+    if (init?.method === "POST")
+      return Response.json({ error: "media_public_posting_not_permitted" }, { status: 403 });
+    return Response.json(init?.method === "DELETE" ? status("withdrawn") : failed);
+  });
+  await assert.rejects(lane.submit());
+  assert.equal(store.value()?.authenticationHold, false);
+  assert.equal(mediaNeedsStartOver(store.value()), false);
+  await lane.startOver();
+  assert.equal(store.value(), null);
+  assert.deepEqual(order, ["GET", "POST", "DELETE"]);
+});
+
+test("a failure the same bytes would repeat asks for another video", async () => {
+  const failed = (error: string) => status("failed", { canRetry: true, error });
+  const record = await seed(null, "failed");
+  assert.equal(mediaNeedsStartOver({ ...record, status: failed("media_video_invalid") }), true);
+  assert.equal(mediaNeedsStartOver({ ...record, status: failed("media_render_timeout") }), false);
+});
+
+// The host has the whole video. Forgetting the copy here must send nothing: a
+// request to remove it would take down the post.
+test("a video the host holds is let go here without touching the host", { timeout: 2000 }, async () => {
+  for (const state of ["queued", "processing", "ready"] as const) {
+    const store = memory(await seed(null, state));
+    const lane = make(store, async () => { throw new Error("Nothing may be sent"); });
+    await assert.rejects(lane.restore());
+    await lane.release();
+    assert.equal(store.value(), null);
+  }
+  for (const record of [await seed(null, "failed"), await seed("upload"), await seed("withdraw", "ready")]) {
+    const store = memory(record);
+    const lane = make(store, async () => { throw new Error("offline"); });
+    await assert.rejects(lane.restore());
+    await assert.rejects(lane.release());
+    assert.ok(store.value());
+  }
+});
+
 for (const obsolete of ["pause", "dispose", "account", "community"] as const)
   test(
     `late canonical ready is durable without ${obsolete} host notification`,

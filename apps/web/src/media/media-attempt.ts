@@ -55,10 +55,28 @@ const definitive = (error: unknown) =>
   error.status >= 400 &&
   error.status < 500 &&
   ![401, 403, 408, 409, 429].includes(error.status);
-/** The host answers this only after finding nothing kept for the request, so it
- * settles the reservation, also one whose earlier answer was lost. */
-const noRoom = (error: unknown) =>
-  error instanceof MediaHttpError && error.code === "media_capacity_full";
+/** The community or the song allows no video. No sign-in changes that. */
+const NOT_ALLOWED = new Set([
+  "media_public_posting_not_permitted",
+  "derivative_video_blocked",
+  "media_public_consent_required",
+  "media_wrong_community",
+]);
+/** Refusals that can pass. The video is kept and can be sent again. */
+const MAY_PASS = new Set(["media_capacity_full", "media_public_posting_not_permitted"]);
+/** The same bytes would fail again. */
+const UNFIT = new Set([
+  "media_video_invalid",
+  "media_video_too_short",
+  "media_source_too_short",
+  "media_recording_mismatch",
+]);
+/** These settle a reservation, also one whose earlier answer was lost: the host
+ * is full only after finding nothing kept for the request, and no byte is sent
+ * before a reservation is answered, so nothing can have been posted. */
+const settles = (command: MediaCommand, code: string) =>
+  NOT_ALLOWED.has(code) ||
+  (command === "reserve" && code === "media_capacity_full");
 const terminal = (status: MediaStatus | null) =>
   status && ["withdrawn", "revoked", "expired"].includes(status.state);
 
@@ -85,10 +103,19 @@ interface OperationFence {
   assert(): void;
 }
 
-/** Refused for want of room. The video is kept and can be sent again. */
-export function mediaHasNoRoom(record: MediaAttempt | null): boolean {
+/** Refused for a reason that can pass. The video is kept and can be sent again. */
+export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
   return Boolean(
-    record?.rejection === "media_capacity_full" && !record.pending && !record.status,
+    record?.rejection && MAY_PASS.has(record.rejection) && !record.pending &&
+      (!record.status || record.status.canRetry),
+  );
+}
+/** The host has the whole video, so the author is done here. A later failure is
+ * announced in Notifications. */
+export function mediaHeldByHost(record: MediaAttempt | null): boolean {
+  return Boolean(
+    record && !record.pending &&
+      ["queued", "processing", "ready"].includes(record.status?.state ?? ""),
   );
 }
 /** Presentation projection only; the copied XState chart still owns flow. */
@@ -97,8 +124,9 @@ export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
     record &&
       (record.pending === "withdraw" ||
         terminal(record.status) ||
-        (record.status?.state === "failed" && !record.status.canRetry) ||
-        (record.rejection && !record.pending && !record.authenticationHold && !mediaHasNoRoom(record))),
+        (record.status?.state === "failed" &&
+          (!record.status.canRetry || UNFIT.has(record.status.error ?? ""))) ||
+        (record.rejection && !record.pending && !record.authenticationHold && !mediaMaySendAgain(record))),
   );
 }
 
@@ -330,8 +358,8 @@ export class MediaAttemptController {
     active: OperationFence,
   ) {
     if (!(error instanceof MediaHttpError)) return;
-    const hold = error.status === 401 || error.status === 403;
-    const settled = command === "reserve" && noRoom(error);
+    const settled = settles(command, error.code);
+    const hold = !settled && (error.status === 401 || error.status === 403);
     const uncertain = priorUnknown && !settled;
     if (hold || settled || definitive(error))
       await this.update(
@@ -582,7 +610,7 @@ export class MediaAttemptController {
           const { stopped: _stopped, ...resumed } = current!;
           return resumed;
         }, active);
-      if (mediaHasNoRoom(this.record))
+      if (mediaMaySendAgain(this.record) && !this.record?.status)
         await this.update((current) => {
           const { rejection: _rejection, ...again } = current!;
           return { ...again, pending: "reserve", commandDispatched: false };
@@ -690,16 +718,12 @@ export class MediaAttemptController {
       await this.withdraw();
     await this.discard();
   }
-  /** Clear local retention once the exact ready item is live on the public feed. */
-  completePublished() {
+  /** Forget the copy here of a video the host holds. Nothing is sent: a
+   * withdrawal would take down the post. */
+  release() {
     return this.exclusive(async (active) => {
-      const record = this.require();
-      if (
-        record.pending ||
-        record.authenticationHold ||
-        record.status?.state !== "ready"
-      )
-        throw new Error("Video is not yet confirmed ready");
+      if (!mediaHeldByHost(this.record))
+        throw new Error("The host does not hold this video");
       active.assert();
       await this.ports.storage.remove();
       this.record = null;

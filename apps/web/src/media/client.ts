@@ -38,44 +38,47 @@ export class MediaHttpError extends ShownError {
     this.code = code;
   }
 }
+const messages: Record<string, string> = {
+  derivative_video_blocked:
+    "This song’s owner doesn’t allow videos to be posted to it.",
+  media_public_posting_not_permitted:
+    "Public video posting is not enabled for this account.",
+  media_processor_unavailable:
+    "Your recording is saved. Try again later.",
+  media_processing_failed:
+    "That video didn’t work. Choose another.",
+  media_source_too_short:
+    "The recording must cover the entire selected song segment.",
+  media_video_too_short:
+    "The picture is shorter than your part of the song.",
+  media_commit_outcome_unknown:
+    "Couldn’t confirm it. Check before you try again.",
+  media_private_policy_unconfigured:
+    "Not available here.",
+  media_video_invalid:
+    "Choose an MP4, MOV or WebM video with a valid picture.",
+  media_recording_mismatch:
+    "That file didn’t match. Choose it again.",
+  media_song_revision_changed:
+    "This changed. Reload to continue.",
+  media_account_inactive:
+    "Reconnect your community account before continuing.",
+  media_upload_expired:
+    "The upload expired. Start again with the same recording.",
+  media_too_large: "Choose a video smaller than 32 MiB.",
+  media_retry_unavailable:
+    "That video didn’t work. Choose another.",
+  media_capacity_full:
+    "The community's video storage allowance is full. Withdraw an unused recording or try later.",
+};
 export function mediaErrorText(code: string) {
-  const messages: Record<string, string> = {
-    derivative_video_blocked:
-      "This song’s owner doesn’t allow videos to be posted to it.",
-    media_public_posting_not_permitted:
-      "Public video posting is not enabled for this account.",
-    media_processor_unavailable:
-      "Your recording is saved. Try again later.",
-    media_processing_failed:
-      "That video didn’t work. Choose another.",
-    media_source_too_short:
-      "The recording must cover the entire selected song segment.",
-    media_video_too_short:
-      "The picture must cover the entire selected song segment. A longer audio track does not extend the video.",
-    media_commit_outcome_unknown:
-      "Couldn’t confirm it. Check before you try again.",
-    media_private_policy_unconfigured:
-      "Not available here.",
-    media_video_invalid:
-      "Choose an MP4, MOV or WebM video with a valid picture.",
-    media_recording_mismatch:
-      "That file didn’t match. Choose it again.",
-    media_song_revision_changed:
-      "This changed. Reload to continue.",
-    media_account_inactive:
-      "Reconnect your community account before continuing.",
-    media_upload_expired:
-      "The upload expired. Start again with the same recording.",
-    media_too_large: "Choose a video smaller than 32 MiB.",
-    media_retry_unavailable:
-      "That video didn’t work. Choose another.",
-    media_capacity_full:
-      "The community's video storage allowance is full. Withdraw an unused recording or try later.",
-  };
-  return (
-    messages[code] ??
-    "That didn’t work. Try again."
-  );
+  return messages[code] ?? "That didn’t work. Try again.";
+}
+/** Why a video was refused or failed, or nothing when the code gives no reason. */
+export function mediaReason(code?: string): string | undefined {
+  return code && !["media_processing_failed", "media_retry_unavailable"].includes(code)
+    ? messages[code]
+    : undefined;
 }
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */
 export function mediaClient(

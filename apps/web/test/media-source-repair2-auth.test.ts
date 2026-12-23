@@ -240,7 +240,10 @@ async function flowHarness(
     createVideoComposerMachine,
     VideoComposerMedia,
     MediaAttemptController,
+    mediaHeldByHost,
+    mediaMaySendAgain,
     mediaNeedsStartOver,
+    mediaReason,
     createMediaOwnerLifetime,
     createMemoryExcerptDraftStore,
     clipFitMessage,
@@ -283,7 +286,6 @@ for (const authStatus of [401, 403])
           order: string[] = [];
         let reauthenticated = false,
           stage: "uploading" | "queued" | "processing" | "ready" = "uploading",
-          readyCalls = 0,
           exits = 0;
         const client = mediaClient(
           () => (reauthenticated ? "fresh-session" : "expired-session"),
@@ -325,9 +327,6 @@ for (const authStatus of [401, 403])
           client,
           onExit: () => {
             exits++;
-          },
-          onMediaReady: () => {
-            readyCalls++;
           },
           ports: {
             storage: store.storage,
@@ -399,36 +398,23 @@ for (const authStatus of [401, 403])
           solid.flush();
           assert.equal(store.value()?.intentDigest, record.intentDigest);
           assert.equal(store.value()?.file, record.file);
-          tick();
-          await waitFor(
-            actor,
-            (next) =>
-              next.matches("retained") &&
-              next.context.record?.status?.state === "processing",
-            { timeout: 1000 },
-          );
-          solid.flush();
-          tick();
-          await waitFor(
-            actor,
-            (next) =>
-              next.matches("retained") &&
-              next.context.record?.status?.state === "ready",
-            { timeout: 1000 },
-          );
-          solid.flush();
-          assert.deepEqual(order, [
-            "GET",
-            "PUT",
-            "GET",
-            "GET",
-            "GET",
-            "GET",
-            "GET",
-          ]);
-          assert.equal(readyCalls, 1);
-          assert.equal(exits, 0);
+          // Paper Flows/Posts/Video: once the host has the video the author is
+          // back on the community page. The copy stays for a failure.
+          assert.equal(exits, 1);
           assert.equal(store.value()?.pending, null);
+          dispose?.();
+          solid.flush();
+          // The next New video starts at the song, with that copy let go.
+          flow = mount();
+          solid.flush();
+          await waitFor(actor, (next) => next.matches("choosingSong"), {
+            timeout: 1000,
+          });
+          solid.flush();
+          assert.equal(flow.record(), null);
+          assert.equal(store.value(), null);
+          assert.deepEqual(order, ["GET", "PUT", "GET", "GET", "GET"]);
+          assert.equal(exits, 1);
         } finally {
           dispose?.();
           solid.flush();

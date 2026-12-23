@@ -177,12 +177,12 @@ async function savedTake(): Promise<MediaAttempt> {
   };
 }
 
-function VideoPost(props: { song?: boolean; ports?: VideoComposerPorts; client?: MediaClient }) {
+function VideoPost(props: { song?: boolean; ports?: VideoComposerPorts; client?: MediaClient; onOpenChange?: (open: boolean) => void }) {
   return (
     <main class="mx-auto min-h-screen max-w-2xl bg-background text-foreground">
       <CommunityPostComposer
         open
-        onOpenChange={fn()}
+        onOpenChange={props.onOpenChange ?? fn()}
         community={{ id: COMMUNITY, name: "Harbor Collective" }}
         accountId={ACCOUNT}
         client={
@@ -425,21 +425,104 @@ export const NoRoomTriedAgain: Story = {
   },
 };
 
-/** Uploaded while the community's permission to post had run out. */
-export const UploadedPostingPaused: Story = {
-  name: "Uploaded, posting paused",
-  ...phone,
-  render: () => (
+/** One saved video, and a host that gives these answers in turn. */
+function SavedPost(props: {
+  saved: Partial<MediaAttempt>;
+  answers: readonly { status?: number; body: unknown }[];
+  onOpenChange?: (open: boolean) => void;
+}) {
+  let saved: MediaAttempt | null | undefined;
+  let at = 0;
+  return (
     <VideoPost
-      ports={{ ...ports(), storage: { exclusive: (work) => work(), load: savedTake, save: async () => {}, remove: async () => {} } }}
+      onOpenChange={props.onOpenChange}
+      ports={{
+        ...ports(),
+        storage: {
+          exclusive: (work) => work(),
+          load: async () => (saved === undefined ? (saved = { ...(await savedTake()), ...props.saved }) : saved),
+          save: async (record) => {
+            saved = record;
+          },
+          remove: async () => {
+            saved = null;
+          },
+        },
+      }}
       client={mediaClient(
         () => "story",
-        async () => new Response(JSON.stringify(PAUSED), { headers: { "content-type": "application/json" } }),
+        async () => {
+          const answer = props.answers[Math.min(at++, props.answers.length - 1)]!;
+          return Response.json(answer.body, { status: answer.status ?? 200 });
+        },
       )}
+    />
+  );
+}
+
+/** Once the host has the video, the author is back on the community page. */
+const leave = fn();
+export const UploadedThenLeaves: Story = {
+  name: "Uploaded, then the community page",
+  ...phone,
+  render: () => (
+    <SavedPost
+      saved={{ status: UPLOADING, stopped: true }}
+      answers={[{ body: UPLOADING }, { body: UPLOADING }, { body: { ...UPLOADING, state: "queued" } }]}
+      onOpenChange={leave}
     />
   ),
   play: async ({ canvasElement }) => {
-    await button(canvasElement, "Home");
-    await expect(within(canvasElement).getByText("Posting is paused.")).toBeInTheDocument();
+    leave.mockClear();
+    await userEvent.click(await button(canvasElement, "Try again"));
+    await waitFor(() => expect(leave).toHaveBeenCalledWith(false));
+  },
+};
+
+/** The last video is with the host, here held because posting is paused. It
+ * must not keep the member from starting another. */
+export const NextAfterUpload: Story = {
+  name: "The next video after an upload",
+  ...phone,
+  render: () => <SavedPost saved={{}} answers={[{ body: PAUSED }]} />,
+  play: async ({ canvasElement }) => {
+    await expect(await within(canvasElement).findByText("North Pier")).toBeInTheDocument();
+    await expect(title(canvasElement)).toBe("Song");
+  },
+};
+
+export const SongTakesNoVideos: Story = {
+  name: "The song takes no videos",
+  ...phone,
+  render: () => (
+    <SavedPost
+      saved={{ status: null, pending: "reserve", commandDispatched: false }}
+      answers={[{ status: 403, body: { error: "derivative_video_blocked" } }]}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    await button(canvasElement, "Start over");
+    await expect(within(canvasElement).getByRole("alert")).toHaveTextContent(
+      "This song’s owner doesn’t allow videos to be posted to it.",
+    );
+    await expect(within(canvasElement).queryByRole("button", { name: "Try again" })).toBeNull();
+  },
+};
+
+/** The host says why; the member can choose better. */
+export const FailedWithReason: Story = {
+  name: "Failed, with the reason",
+  ...phone,
+  render: () => (
+    <SavedPost
+      saved={{ status: { ...UPLOADING, state: "failed" } }}
+      answers={[{ body: { ...UPLOADING, state: "failed", canRetry: true, error: "media_video_too_short" } }]}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    await button(canvasElement, "Start over");
+    await expect(
+      within(canvasElement).getByText("The picture is shorter than your part of the song."),
+    ).toBeInTheDocument();
   },
 };

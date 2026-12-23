@@ -21,7 +21,10 @@ const HEADINGS: Record<string, string> = {
   UploadStopped: "Video",
   NoRoom: "Video",
   NoRoomTriedAgain: "Video",
-  UploadedPostingPaused: "Video",
+  UploadedThenLeaves: "Video",
+  NextAfterUpload: "Song",
+  SongTakesNoVideos: "Video",
+  FailedWithReason: "Video",
 };
 
 beforeEach(() => {

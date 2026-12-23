@@ -1,17 +1,17 @@
 import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import { isServer } from "@solidjs/web";
 import { createActor } from "xstate";
-import type { MediaClient } from "./client.ts";
+import { mediaReason, type MediaClient } from "./client.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import {
-  MEDIA_VERSION,
   type MediaDanceIntent,
   type PublishedMediaSong,
   type ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 import {
   MediaAttemptController,
-  mediaHasNoRoom,
+  mediaHeldByHost,
+  mediaMaySendAgain,
   mediaNeedsStartOver,
   type MediaAttemptStorage,
 } from "./media-attempt.ts";
@@ -197,28 +197,6 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     },
     isCurrentOwner: lifetime.current,
   });
-  const publiclyPosted = async () => {
-    const record = controller.current,
-      ready = record?.status?.ready;
-    if (!record || !ready || record.status?.state !== "ready") return false;
-    try {
-      const page = await owner.client.feed();
-      const matches = page.items.filter((item) => item.id === ready.id);
-      const match = matches.length === 1 ? matches[0] : undefined;
-      return (
-        page.version === MEDIA_VERSION &&
-        match !== undefined &&
-        match.songKey === ready.songKey &&
-        match.songRevision === ready.songRevision &&
-        match.title === record.song.title &&
-        match.readyAt === ready.readyAt &&
-        match.durationMs === ready.rendition.durationMs &&
-        match.playbackUrl === `/api/media/${ready.id}/playback`
-      );
-    } catch {
-      return false;
-    }
-  };
   const media = new VideoComposerMedia({
     ...props.ports.device,
     prepareGuideSource: props.ports.prepareGuideSource,
@@ -283,19 +261,15 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       } catch (error) {
         if (!controller.current) throw error;
       }
-      if (
-        controller.current?.status?.state === "ready" &&
-        !controller.current.pending &&
-        !controller.current.authenticationHold &&
-        (await publiclyPosted())
-      ) {
-        await controller.completePublished();
+      // The last video is the host's now, so this one starts at its song.
+      if (mediaHeldByHost(controller.current)) {
+        await controller.release();
         return { record: null, released: true, resume: false };
       }
       const record = controller.current;
       if (!signal.aborted && record) showFile(record.file);
       // Reconciliation retains the same identity; restoring never creates a
-      // new attempt or reports media readiness as public publication.
+      // new attempt.
       return { record, released: false, resume: false };
     },
     checkPlayback: async (selection, signal) => {
@@ -362,12 +336,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         }
         signal.throwIfAborted();
         await controller.submit();
-        // Media readiness alone is not publication. One existing signed-out
-        // feed read must independently echo the exact public media identity
-        // and same-origin playback href before the reference machine exits.
-        const posted = await publiclyPosted();
-        if (posted) await controller.completePublished();
-        return { posted };
+        // Paper Flows/Posts/Video: the author leaves for the community page once
+        // the host has the video. It shows there when ready.
+        return { posted: mediaHeldByHost(controller.current) };
       } finally {
         signal.removeEventListener("abort", abort);
       }
@@ -377,9 +348,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     },
     async refresh() {
       await controller.refresh();
-      const posted = await publiclyPosted();
-      if (posted) await controller.completePublished();
-      return posted;
+      return mediaHeldByHost(controller.current);
     },
     canCapture: (context) =>
       Boolean(props.accountId && props.communityId && approvedFor(context)),
@@ -396,9 +365,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       Boolean(
         !context.record?.authenticationHold &&
           (context.record?.pending ||
-            ["receiving", "queued", "processing", "ready"].includes(
-              context.record?.status?.state ?? "",
-            )),
+            context.record?.status?.state === "receiving" ||
+            mediaHeldByHost(context.record)),
       ),
     onPosted: exit,
     onExit: exit,
@@ -457,10 +425,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       !record()?.stopped &&
       (record()?.pending === "upload" || record()?.status?.state === "uploading"));
   const stopped = () => Boolean(record()?.stopped) && !busy();
-  const noRoom = () => mediaHasNoRoom(record()) && !busy();
+  const failed = () => record()?.status?.state === "failed";
   const completedUpload = () =>
-    ["queued", "processing", "ready"].includes(record()?.status?.state ?? "") &&
-    !record()?.pending;
+    mediaHeldByHost(record()) && !record()?.authenticationHold;
   const playLive = (element: HTMLVideoElement) => {
     const notify = lifetime.capture();
     const source = element.srcObject;
@@ -583,7 +550,9 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     reviewVisible: () => file() !== null && !record(),
     uploadUnconfirmed: () => Boolean(record()?.pending),
     uploading,
-    canStartOver: () => stopped() || noRoom(),
+    canStartOver: () =>
+      !busy() && !mediaNeedsStartOver(record()) &&
+      (stopped() || mediaMaySendAgain(record()) || (failed() && !record()?.pending)),
     // The stop is saved before the status read, so a failed read changes nothing.
     stopUpload: () => void controller.stop().catch(() => {}),
     completedUpload,
@@ -594,7 +563,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
           ? "This video is being withdrawn. Playback is unavailable."
           : stopped()
             ? "Stopped. Your video is saved here."
-          : noRoom()
+          : record()?.rejection === "media_capacity_full" && mediaMaySendAgain(record())
             ? "There’s no room for another video. Remove one in Settings, or try later."
           : record()?.pending
             ? snapshot().matches("submitting")
@@ -604,20 +573,16 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
                   record()?.status?.state ?? "",
                 )
               ? "This isn’t here. Start over."
-              : record()?.status?.state === "failed" &&
-                  !record()?.status?.canRetry
-                ? "That video didn’t work. Choose another."
-                : record()?.rejection
-                  ? "That video didn’t work. Choose another."
-                  : completedUpload()
-                    ? // The server holds it until the permission is renewed.
-                      record()?.status?.error === "publication_permission_ended" &&
-                      record()?.status?.state !== "ready"
-                      ? "Posting is paused."
-                      : "Your video has uploaded."
-                    : busy()
-                      ? "Uploading video…"
-                      : "That didn’t work. Try again.",
+              : failed() || record()?.rejection
+                ? (mediaReason(record()?.rejection ?? record()?.status?.error) ??
+                  (mediaNeedsStartOver(record())
+                    ? "That video didn’t work. Choose another."
+                    : "That didn’t work. Try again."))
+                : completedUpload()
+                  ? "Your video has uploaded."
+                  : busy()
+                    ? "Uploading video…"
+                    : "That didn’t work. Try again.",
     posted: exit,
     clearPreviewUrls,
     openSongSheet: () => send({ type: "OPEN_SONG" }),
