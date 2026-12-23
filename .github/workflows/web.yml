@@ -2,6 +2,8 @@ name: Web client
 on:
   workflow_call:
   workflow_dispatch:
+  push:
+    branches: [check/song-wording-20261224]
 permissions:
   contents: read
 jobs:
