@@ -232,7 +232,8 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
   );
   await expect(viewer.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
 
-  await page.getByRole("button", { name: "End live", exact: true }).click();
+  await page.getByRole("button", { name: "Close live setup" }).click();
+  await page.getByRole("dialog", { name: "End live?" }).getByRole("button", { name: "End live", exact: true }).click();
   await expect(page.locator("[data-live-ended]")).toBeVisible({ timeout: 15_000 });
   expect(broadcast.state).toBe("ended");
   const finalPlaylist = broadcast.files.get("live.m3u8")?.toString("utf8") ?? "";

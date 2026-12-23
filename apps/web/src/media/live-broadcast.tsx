@@ -12,6 +12,8 @@ import {
   ModalDescription,
   ModalHeader,
   ModalTitle,
+  Spinner,
+  toast,
   Type,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
@@ -22,7 +24,7 @@ import type {
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
-import { LiveEnding, lossEnding, type LiveEndingText } from "./live-broadcast-ending.tsx";
+import { endUnfinished, LiveEnding, lossEnding, uploadStopped, type LiveEndingText } from "./live-broadcast-ending.tsx";
 import { LiveUploadRejected } from "./live-client.ts";
 import { acquireScreenWakeLock } from "../wake-lock.ts";
 
@@ -30,7 +32,9 @@ export class LiveStorageCheckFailed extends Error {}
 
 type HostPhase =
   | { phase: "preview" | "starting" }
-  | { phase: "broadcasting" | "interrupted" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
+  | { phase: "broadcasting" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
+  /** No picture goes out any more, and End live has yet to be confirmed. */
+  | { phase: "interrupted"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean; ending: LiveEndingText }
   | { phase: "ended"; broadcast: LiveBroadcastView; incomplete: boolean; replay: Replay }
   | { phase: "blocked"; ending: LiveEndingText };
 
@@ -82,7 +86,6 @@ export interface LiveBroadcastPorts {
     singleRendition?: boolean;
     upload: (path: string, body: ArrayBuffer, metadata?: LiveUploadMetadata) => Promise<void>;
   }) => Promise<LiveCaptureSession>;
-  readonly copyAddress?: (address: string) => Promise<boolean>;
 }
 
 export interface LiveBroadcastFlowProps {
@@ -164,9 +167,34 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   function lostCamera(reason?: string) {
     leaveCamera(lossEnding(reason));
   }
+  /** No page without its picture keeps the camera or the microphone on. */
+  function cameraOff() {
+    stopTracks(stream()?.getTracks() ?? []);
+    setStream(null);
+  }
   const [flipping, setFlipping] = createSignal(false);
-  const [copied, setCopied] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
+  let switchToast: number | undefined;
+  const clearSwitchFailure = () => {
+    if (switchToast !== undefined) toast.dismiss(switchToast);
+    switchToast = undefined;
+    setError((message) => message.startsWith("Couldn’t switch ") ? "" : message);
+  };
+  /** The picture goes on, so this is one line over it until it is closed or
+   * the next try. Before the live, that place holds the title and Go live. */
+  const switchFailed = (device: "camera" | "microphone") => {
+    const message = `Couldn’t switch ${device}`;
+    if (phase() === "broadcasting") switchToast = toast.error(message, { persistent: true });
+    else setError(`${message}.`);
+  };
+  const switchMicrophone = () => {
+    clearSwitchFailure();
+    const current = stream();
+    if (current && !current.getAudioTracks().some((track) => track.readyState !== "ended")) return switchFailed("microphone");
+    setMicOn(!micOn());
+  };
+  /** From the first failed heartbeat until one succeeds. */
+  const [reconnecting, setReconnecting] = createSignal(false);
   let video: HTMLVideoElement | undefined;
   let disposed = false;
   const [previous, setPrevious] = createSignal<ActiveLiveHost | null>(props.resumeHost ?? null);
@@ -214,6 +242,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       pending = true;
       try {
         await heartbeat(id, false);
+        if (!stopped) setReconnecting(false);
       } catch (error) {
         // A heartbeat can see our committed End before its HTTP reply arrives.
         // Let that reply finish first. Capture replacement and expiry still
@@ -221,7 +250,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (endRequest && error instanceof Error && error.message === "live_broadcast_ended")
           await endRequest.catch(() => undefined);
         // A transient connection failure gets another tick inside the resume window.
-        if (!stopped && lossOfControl(error)) lostCamera(errorCode(error));
+        if (stopped) return;
+        if (lossOfControl(error)) lostCamera(errorCode(error));
+        else setReconnecting(true);
       } finally {
         pending = false;
       }
@@ -230,8 +261,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const reportFailure = () => {
       if (stopped || disposed || phase() === "ending") return;
       stop();
-      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true } : state);
-      setError("The live upload stopped. End the live.");
+      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending: uploadStopped } : state);
+      setError("");
+      cameraOff();
       void heartbeat?.(id, true).catch(failure => {
         if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera(errorCode(failure));
       });
@@ -258,6 +290,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     };
     const stop = () => {
       stopped = true;
+      if (!disposed) setReconnecting(false);
       clearInterval(timer);
       for (const track of watchedTracks) track.removeEventListener("ended", onTrackEnded);
       watchedTracks.clear();
@@ -311,7 +344,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     (broadcasting) => {
       if (!broadcasting) return;
       const lock = acquireScreenWakeLock();
-      return () => lock.release();
+      return () => {
+        lock.release();
+        const failure = switchToast;
+        switchToast = undefined;
+        // Leaving the page also comes through here, where state may not be written.
+        if (failure !== undefined) queueMicrotask(() => toast.dismiss(failure));
+      };
     },
   );
   onCleanup(() => {
@@ -422,6 +461,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     for (const track of previousVideoTracks) switchingVideoTracks.add(track);
     setFlipping(true);
     setError("");
+    clearSwitchFailure();
     try {
       let candidate = await openCamera(next);
       if (candidate === "aborted") return;
@@ -436,7 +476,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }
       if (!flipStillValid()) return;
       if (previousVideoTracks.some((track) => track.readyState !== "ended")) {
-        setError("Couldn’t switch cameras.");
+        switchFailed("camera");
         return;
       }
       const restored = await openCamera(previousFacing);
@@ -445,7 +485,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         const result = await installCamera(restored, previousFacing);
         if (result === "aborted") return;
         if (result === "installed") {
-          setError("Couldn’t switch cameras.");
+          switchFailed("camera");
           return;
         }
       }
@@ -617,7 +657,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     let drainFailed = false;
     try {
       try {
-        await session.stop();
+        // The recording closes at once. Only its files still need time, not the camera.
+        const sent = session.stop();
+        cameraOff();
+        await sent;
       } catch (reason) {
         // Preserve deliberate End for an ordinary host with an acknowledged
         // prefix and only the closing playlist outstanding. A reserved setup
@@ -645,8 +688,6 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (ended.endReason === "grace_expired") return lostCamera(ended.endReason);
       if (ended.state !== "ended") throw new Error("live_end_unconfirmed");
       stopPulses?.();
-      stopTracks(stream()?.getTracks() ?? []);
-      setStream(null);
       let replay = replayOf(ended, session.uploadedPaths());
       if (replay === "unknown") replay = await readReplay(ended.id);
       if (disposed) return;
@@ -655,12 +696,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (disposed || phase() !== "ending") return;
       if (lossOfControl(failure)) return lostCamera(errorCode(failure));
       // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
-      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete });
-      setError(
-        drainFailed
-          ? "That didn’t work. Try End live again."
-          : "Couldn’t confirm that the stream ended. Try End live again.",
-      );
+      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(drainFailed) });
     } finally {
       endRequest = undefined;
     }
@@ -692,12 +728,15 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const micButton = (light = false) => (
     <Button
       aria-label={micOn() ? "Turn microphone off" : "Turn microphone on"}
-      class={`size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
-      onClick={() => setMicOn(!micOn())}
+      class={`relative size-10 rounded-full p-0 ${light ? "text-white hover:bg-white/10" : ""}`}
+      onClick={switchMicrophone}
       type="button"
       variant="ghost"
     >
       <IconMicrophone class="size-5" />
+      <Show when={!micOn()}>
+        <span aria-hidden="true" class="absolute h-6 w-0.5 -rotate-45 rounded-full bg-current" />
+      </Show>
     </Button>
   );
   const flipButton = () => (
@@ -749,47 +788,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       )}
     </Show>
   );
-  const copyPostLink = async (current: LiveBroadcastView) => {
-    const href = new URL(postHref(current), location.origin).href;
-    const copiedValue = ports.copyAddress
-      ? await ports.copyAddress(href)
-      : await navigator.clipboard.writeText(href).then(() => true, () => false);
-    setCopied(copiedValue);
-    if (copiedValue) setTimeout(() => !disposed && setCopied(false), 2_000);
-  };
-  const broadcastingControls = (current: LiveBroadcastView, mobile: boolean) => (
-    <section aria-label="Broadcasting" class="grid gap-3" data-live-broadcasting>
-      <Show when={phase() === "broadcasting"}>
-        <div class="flex items-center gap-2">
-          <span class="size-2.5 rounded-full bg-red-500" aria-hidden="true" />
-          <Type as="div" class={mobile ? "text-white" : undefined} variant="body-strong">You are live</Type>
-        </div>
-        <Type as="p" class={mobile ? "text-white/80" : undefined} variant="caption">
-          Signed-out viewers can watch at this post link while you are live.
-        </Type>
-        <code class="break-all rounded-xl border border-border-soft bg-muted p-3 font-mono text-sm text-foreground">
-          {postHref(current)}
-        </code>
-        <Button class="h-12 w-full rounded-xl" onClick={() => void copyPostLink(current)} type="button" variant="outline">
-          {copied() ? "Copied" : "Copy post link"}
-        </Button>
-      </Show>
-      <Button
-        class="h-12 w-full rounded-xl"
-        disabled={busy() || phase() === "blocked"}
-        loading={busy()}
-        onClick={() => void endLive()}
-        type="button"
-      >
-        End live
-      </Button>
-    </section>
+  const reconnectingMark = () => (
+    <Show when={phase() === "broadcasting" && reconnecting()}>
+      <div role="status" class="inline-flex items-center gap-2.5 rounded-full bg-black/60 px-3 py-1.5 text-sm font-semibold leading-5 text-white">
+        <Spinner decorative />
+        Reconnecting
+      </div>
+    </Show>
   );
-  const broadcastControls = (mobile: boolean) => {
-    const current = broadcast();
-    if (!current) return null;
-    return broadcastingControls(current, mobile);
-  };
+  /** The board shows only the picture. A screen reader still hears that it is on. */
+  const liveStatus = () => (
+    <Show when={phase() === "broadcasting"}>
+      <p class="sr-only" data-live-broadcasting role="status">{reconnecting() ? "" : "You are live"}</p>
+    </Show>
+  );
 
   const mobileSurface = () => (
     <section
@@ -803,7 +815,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       <div class="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/20" aria-hidden="true" />
       <header class="absolute inset-x-0 top-0 z-20 grid grid-cols-[3rem_1fr_3rem] items-center px-2 pt-[calc(env(safe-area-inset-top)+1rem)]">
         <div class="justify-self-start self-start">{closeButton(true)}</div>
-        <div />
+        <div class="justify-self-center self-start pt-1">{reconnectingMark()}</div>
         <div class="flex flex-col items-center gap-2 justify-self-end">
           {flipButton()}
           {micButton(true)}
@@ -821,18 +833,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           <Show when={error()}>{(message) => warning(message())}</Show>
         </div>
       </Show>
-      <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
-        <Show when={!broadcast()} fallback={broadcastControls(true)}>
+      {liveStatus()}
+      <Show when={!broadcast()}>
+        <div class="absolute inset-x-0 bottom-0 z-20 grid gap-3 px-4 pb-[calc(env(safe-area-inset-bottom)+2rem)]">
           {setupFields(true)}
           {goLiveAction(true)}
-        </Show>
-      </div>
+        </div>
+      </Show>
     </section>
   );
 
   const desktopCamera = () => (
     <div class="relative aspect-video overflow-hidden rounded-xl bg-neutral-900">
       <video autoplay class="h-full w-full object-cover" muted playsinline ref={setVideoElement} />
+      <div class="absolute left-3 top-4">{reconnectingMark()}</div>
       <div class="absolute right-3 top-3">{micButton(true)}</div>
     </div>
   );
@@ -855,16 +869,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         )}
       </Show>
       <Show when={error()}>{(message) => warning(message())}</Show>
-      <Show
-        when={!broadcast()}
-        fallback={
-          <div class="grid gap-5">
-            {desktopCamera()}
-            {broadcastControls(false)}
-          </div>
-        }
-      >
-        {desktopCamera()}
+      {liveStatus()}
+      {desktopCamera()}
+      <Show when={!broadcast()}>
         {setupFields(false)}
         <div class="flex justify-end border-t border-border-soft pt-4">
           {goLiveAction(false)}
@@ -886,6 +893,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const state = host();
     return state.phase === "blocked" && state.ending;
   };
+  const interrupted = () => {
+    const state = host();
+    return state.phase === "interrupted" && state.ending;
+  };
   const watchUntil = (at: number) => new Date(at).toLocaleString([], {
     day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
   });
@@ -901,6 +912,17 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
               {props.purchaseLink?.()}
             </LiveEnding>
           )}
+        </Match>
+        <Match when={interrupted()}>
+          {(ending) => (
+            <div data-live-broadcasting class="w-full">
+              <LiveEnding {...ending()} action="End live" onAction={() => void endLive()} onClose={close}
+                phase={phase()} phone={phone()} />
+            </div>
+          )}
+        </Match>
+        <Match when={phase() === "ending"}>
+          <LiveEnding line="Keep this page open." onClose={close} phase={phase()} phone={phone()} title="Ending live" tone="wait" />
         </Match>
         <Match when={ended()}>
           {(state) => (

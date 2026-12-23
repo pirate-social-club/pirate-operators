@@ -25,3 +25,11 @@ export const publishTerms = {
     { label: "Post fees", value: "0.01 ETH", detail: "10000000000000000 wei" },
   ],
 };
+export const activateTerms = {
+  window: [
+    { label: "Dance results decided by", value: "Your wallet" },
+    { label: "Starts", value: "2026-12-23 09:00:00 UTC" },
+    { label: "Ends", value: "2036-12-20 09:00:00 UTC" },
+  ],
+  limits: [],
+};

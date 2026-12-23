@@ -1,11 +1,12 @@
-import { formatEther, formatUnits } from "viem";
+import { decodeFunctionData, formatEther, formatUnits, type Address } from "viem";
 import { bytes32, canonical, hashJson, insist, object } from "../../../packages/community/common.ts";
 import { address } from "../../../packages/community/manifest-core.ts";
 import { ownerAuthorizationTypedData } from "../../../packages/community/owner-authorization-typed-data.ts";
+import { danceVerdictsAbi } from "../../../packages/dance-chain/v2/abi.ts";
 import { requireOwnerGrantTime, validateOwnerGrant, type OwnerBudgetGrant } from "../../../packages/release/owner-grant.ts";
 import { monotonicNow } from "./setup/session-status.ts";
 import type { Web2WizardView } from "./web2-api.ts";
-import { signingWire } from "./web2-moss-window.ts";
+import { checkedCommunityActivationBatch, signingWire } from "./web2-moss-window.ts";
 
 const changed = "web2_owner_review_changed";
 // Sub-second truncation on server observedAt plus loopback/network RTT can
@@ -190,6 +191,28 @@ function termRows({ validFrom, expiresAt, limits }: OwnerBudgetGrant) {
       { label: "Post fees", value: `${eth} ETH`, detail: `${limits.postFeeWei} wei` },
     ],
   };
+}
+
+/** What approval 4 also gives, read from the very transaction the owner sends.
+ * A batch that the signing window would refuse shows nothing. */
+export function activationTerms(view: Web2WizardView) {
+  if (!view.activation?.batch || !view.selection) return;
+  try {
+    const { calls } = checkedCommunityActivationBatch(view.activation.batch, view.selection.controller as Address);
+    const call = decodeFunctionData({ abi: danceVerdictsAbi, data: calls[1].data });
+    if (call.functionName !== "configureOwner") return;
+    const { ownerWallet, validFromSeconds, expiresAtSeconds } = call.args[2];
+    return {
+      window: [
+        { label: "Dance results decided by", value: "Your wallet", detail: ownerWallet.toLowerCase() },
+        { label: "Starts", value: utc(Number(validFromSeconds)) },
+        { label: "Ends", value: utc(Number(expiresAtSeconds)) },
+      ],
+      limits: [],
+    };
+  } catch {
+    return;
+  }
 }
 
 /** The setup itself is unchanged, whatever happened to publishing. */
