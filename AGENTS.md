@@ -20,13 +20,15 @@ unselected feature stays off at the server and in the UI. Sign-in is plain and
 origin-bound, separate from consent to publish. Public learning-results routes
 stay off in this profile.
 
-An operator must also be able to bring only HNS or only ENS, under the
+The community's Handshake and `.eth` names launch with v1. A Web2-only operator
+may still run without names, and an operator must be able to bring only HNS or
+only ENS, under the
 [community address requirements](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md#community-address-requirements).
-That is unfinished. Specify how the installed app authenticates its origin
-before enabling either path. Naming work does not block Web2. Every address type
-uses the same on-chain identity, publications and discovery policy, so adding a
-name must not recreate community or content identity. Preserve the frozen
-attachment interface.
+Running without a Web2 hostname is unfinished. Specify how the installed app
+authenticates its origin before enabling either path. Every address type uses
+the same on-chain identity, publications and discovery policy, so adding a name
+must not recreate community or content identity. Preserve the frozen attachment
+interface.
 
 Pirate-hosted enrollment and capped top-ups preserve community publisher and
 controller authority.
