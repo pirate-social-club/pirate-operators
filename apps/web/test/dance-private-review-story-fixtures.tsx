@@ -21,7 +21,11 @@ const fixtureUrl = new URL(
   import.meta.url,
 ).href;
 
-export type PrivateDanceOutcome = "passed_posted" | "passed_private" | "not_passed";
+export type PrivateDanceOutcome =
+  | "passed_posted"
+  | "passed_private"
+  | "not_passed"
+  | "not_reviewed";
 
 const outcomes = {
   passed_posted: {
@@ -36,6 +40,12 @@ const outcomes = {
     releaseState: "private_kept",
   },
   not_passed: {
+    verdict: "not_passed",
+    showPubliclyIfPassed: true,
+    releaseState: "not_applicable",
+  },
+  // Nobody decided it before its deadline; the decision is removed below.
+  not_reviewed: {
     verdict: "not_passed",
     showPubliclyIfPassed: true,
     releaseState: "not_applicable",
@@ -113,6 +123,12 @@ export function PrivateDanceReviewStory() {
 /** The dancer's result for a settled private v2 take. */
 export function PrivateDanceResultStory(props: { outcome: PrivateDanceOutcome }) {
   const settled = privateV2SettledReview(outcomes[props.outcome]);
+  if (props.outcome === "not_reviewed")
+    Object.assign(settled.review, {
+      state: "expired",
+      decision: null,
+      canonical: null,
+    });
   const source = privatePorts(settled, (scope) => emptyJourney(scope));
   return (
     <DanceResultPage
@@ -121,6 +137,7 @@ export function PrivateDanceResultStory(props: { outcome: PrivateDanceOutcome })
       reviewId={settled.review.reviewId}
       onBack={() => {}}
       onManage={() => {}}
+      onTryAgain={() => {}}
       onSignIn={() => {}}
       onAccessLost={() => {}}
     />

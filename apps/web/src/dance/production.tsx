@@ -152,7 +152,9 @@ export function createProductionDanceProducer(input: {
 }
 
 export type DanceProductionRoute =
-  | { kind: "song"; songKey: string }
+  /** `danceId` opens that dance at once; null is the song's own dance. It is
+   * never part of the address, so a reload shows the song's dances. */
+  | { kind: "song"; songKey: string; danceId?: string | null }
   | { kind: "post"; postId: string }
   | { kind: "review" | "result"; reviewId: string }
   | { kind: "queue" };
@@ -171,6 +173,7 @@ export function DanceProductionPage(props: {
   onSignIn(): void;
   onReview(review: AnyDanceReview): void;
   onManage(reviewId: string): void;
+  onTryAgain?(review: AnyDanceReview): void;
   onAccessLost(): void;
 }) {
   const route = props.route;
@@ -309,6 +312,7 @@ export function DanceProductionPage(props: {
     return <Show when={songKey()}
       fallback={waiting()}>
       <DanceSongPage communityId={props.communityId} songKey={songKey()}
+      openDanceId={route.kind === "song" ? route.danceId : undefined}
       account={props.producer.account} catalogue={props.producer.catalogue} playback={props.producer.playback}
       source={props.producer.source}
       canCreateDance={props.onCreateDance ? canCreateDance : undefined}
@@ -321,8 +325,8 @@ export function DanceProductionPage(props: {
   }
   return <Show when={loaded()} fallback={waiting()} keyed>
     {value => route.kind === "result" ? <DanceResultPage source={value.source} songLabel={songLabel()} reviewId={route.reviewId}
-      onBack={props.onBack} onManage={() => props.onManage(route.reviewId)} onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} /> :
-      <DanceReviewPage source={value.source} songLabel={songLabel()} reviewId={route.reviewId} onBack={props.onBack}
+      onBack={props.onBack} onManage={() => props.onManage(route.reviewId)} onTryAgain={props.onTryAgain} onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} /> :
+      <DanceReviewPage source={value.source} songLabel={songLabel()} reviewId={route.reviewId} onBack={props.onBack} onTryAgain={props.onTryAgain}
         onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} />}
   </Show>;
 }
@@ -343,6 +347,7 @@ export function DanceProductionMount(props: {
   onSignIn(): void;
   onReview(review: AnyDanceReview): void;
   onManage(reviewId: string): void;
+  onTryAgain?(review: AnyDanceReview): void;
   onAccessLost(): void;
 }) {
   const snapshot = createMemo(() => {
@@ -360,6 +365,6 @@ export function DanceProductionMount(props: {
       resolveSongPostId={props.resolveSongPostId} onCreateDance={props.onCreateDance}
       onOpenQueue={props.onOpenQueue}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview}
-      onManage={props.onManage} onAccessLost={props.onAccessLost} />;
+      onManage={props.onManage} onTryAgain={props.onTryAgain} onAccessLost={props.onAccessLost} />;
   }}</Show>;
 }

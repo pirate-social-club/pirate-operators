@@ -10,7 +10,9 @@ import {
   selectedDanceCapability,
   type CommunityCapabilities,
 } from "../src/live/api.ts";
-import { scope, hash, consent } from "./dance-source-fixtures.ts";
+import { scope as fixtureScope, hash, consent } from "./dance-source-fixtures.ts";
+import { privateV2SettledReview } from "./dance-private-v2-fixtures.ts";
+import { captureTarget } from "../src/dance/source/ports.ts";
 import { createBrowserDanceJourneyStore } from "../src/dance/source/journey-store.ts";
 import { MAX_MEDIA_BYTES } from "../../../packages/community-media/validation.ts";
 
@@ -19,7 +21,8 @@ export type PrivateDanceEntryScenario =
   | "legacy"
   | "malformed"
   | "denied"
-  | "profile-change";
+  | "profile-change"
+  | "try-again";
 function ensure(value: unknown, message: string): asserts value {
   if (!value) throw Error(message);
 }
@@ -41,16 +44,30 @@ export async function runDancePrivateNormalEntryBrowserCase(
   );
   originalRoot.removeAttribute("id");
   host.id = "app";
+  // A settled take that did not pass, for the dancer who sent it.
+  const settled =
+    scenario === "try-again"
+      ? privateV2SettledReview({
+          verdict: "not_passed",
+          showPubliclyIfPassed: true,
+          releaseState: "not_applicable",
+        }).review
+      : null;
+  const scope = settled
+    ? { ...fixtureScope, ...captureTarget(settled.capture) }
+    : fixtureScope;
   const postId = hash(90),
     authorId = hash(91),
-    privateId = "22222222-2222-4222-8222-222222222222";
+    privateId = settled
+      ? settled.capture.learner.accountId
+      : "22222222-2222-4222-8222-222222222222";
   const target = {
     communityId: scope.communityId,
     songKey: scope.songKey,
     songRevision: scope.songRevision,
     audioSha256: scope.audioSha256,
     reference: scope.reference,
-    offerId: null,
+    offerId: scope.offerId,
   };
   const ownerScope = { ...scope, accountId: privateId };
   const capability = (version: "private" | "legacy" | "malformed") => ({
@@ -87,6 +104,7 @@ export async function runDancePrivateNormalEntryBrowserCase(
   }[] = [];
   const reads: {
     path: string;
+    search?: string;
     signal?: AbortSignal | null;
     release?: (response: Response) => void;
   }[] = [];
@@ -104,6 +122,20 @@ export async function runDancePrivateNormalEntryBrowserCase(
     consent,
     cursor: null,
     choices: [
+      // Another dance comes first, so opening "the first one" is not enough.
+      ...(settled
+        ? [
+            {
+              ...target,
+              reference: { id: hash(77), revision: 1 },
+              offerId: null,
+              durationMs: 8000,
+              title: "Another dance",
+              playback: "ready",
+              recordingAllowed: true,
+            },
+          ]
+        : []),
       {
         ...target,
         durationMs: 8000,
@@ -248,6 +280,7 @@ export async function runDancePrivateNormalEntryBrowserCase(
       );
       const observation: (typeof reads)[number] = {
         path: url.pathname,
+        search: url.search,
         signal: init.signal,
       };
       reads.push(observation);
@@ -269,7 +302,9 @@ export async function runDancePrivateNormalEntryBrowserCase(
         }
         return json(catalogue());
       }
-      if (url.pathname === "/api/dance/latest") return json(null);
+      if (url.pathname === "/api/dance/latest") return json(settled);
+      if (settled && url.pathname === "/api/dance/reviews/" + settled.reviewId)
+        return json(settled);
       if (url.pathname === "/api/dance/reference")
         return json({
           target,
@@ -303,8 +338,43 @@ export async function runDancePrivateNormalEntryBrowserCase(
     disposePage: (() => void) | undefined;
   const session = createDanceSessionOwner();
   try {
-    history.replaceState(null, "", "/?fixture-context=private#song-" + postId);
+    history.replaceState(
+      null,
+      "",
+      settled
+        ? `/dance/${encodeURIComponent(scope.communityId)}/reviews/${settled.reviewId}`
+        : "/?fixture-context=private#song-" + postId,
+    );
     app = await import("../src/live/entry.tsx");
+    if (settled) {
+      await settle(
+        () => !!host.querySelector('[data-dance-result="ready"]'),
+        "The dancer's result did not open",
+      );
+      button("Try again").click();
+      await settle(
+        () => !!host.querySelector('[data-dance-selection="ready"]'),
+        "Try again did not open a dance",
+      );
+      ensure(
+        location.pathname.endsWith("/songs/" + scope.songKey),
+        "Try again did not open the song's dances",
+      );
+      const chosen = reads.filter((r) => r.path === "/api/dance/latest");
+      ensure(
+        chosen.length === 1 &&
+          chosen[0]!.search?.includes(scope.reference!.id) === true,
+        "Try again opened another dance",
+      );
+      ensure(!button("Do this dance").disabled, "The dance cannot be tried");
+      ensure(writes === 0, "Try again sent something by itself");
+      return {
+        scenario,
+        defaultEntry: true,
+        publicReviewCalls,
+        cameraOpened: cameraCalls > 0,
+      };
+    }
     await settle(
       () =>
         !!host.querySelector(

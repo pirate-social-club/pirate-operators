@@ -986,7 +986,7 @@ test(
       .first()
       .getAttribute("datetime");
     const expectedReleasedDetail =
-      "Your dance passed review. Your video was posted to the community feed.";
+      "Your video is posted.";
     await memberPage
       .getByText(expectedReleasedDetail, { exact: true })
       .waitFor({ state: "visible", timeout: 10_000 });

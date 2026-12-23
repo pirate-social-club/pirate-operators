@@ -137,7 +137,7 @@ export const UnknownSubmission = {
     if (!(await frame(root))) return;
     (await button(root, "Record")).click();
     (await button(root, "Submit for review")).click();
-    (await button(root, "Resume submission")).click();
+    (await button(root, "Continue")).click();
     await button(root, "Done");
     if (root.textContent?.includes("Passed"))
       throw new globalThis.Error("An acknowledged submission is not a verdict");
@@ -168,8 +168,6 @@ export const LeftThePage = failed("take_left", ["Record"]);
 export const UnusableRecording = failed("take_unusable", ["Record"]);
 export const OutOfSpace = failed("storage_full", ["Record"]);
 export const ConnectionLost = failed("offline", ["Record"], "Connection lost");
-/** The take stays on screen while the dancer is still here. The drawn screen
- * replaces it only for a dancer who comes back later. */
 export const SubmissionUnconfirmed = {
   render: render("unknown"),
   globals: { viewport: { value: "dancePhone" } },
@@ -177,7 +175,9 @@ export const SubmissionUnconfirmed = {
     if (!(await frame(root))) return;
     (await button(root, "Record")).click();
     (await button(root, "Submit for review")).click();
-    await button(root, "Resume submission");
+    await button(root, "Continue");
+    if (!root.textContent?.includes("Couldn’t confirm it was sent"))
+      throw new globalThis.Error("Expected the unconfirmed send: " + root.textContent);
   },
 };
 export const CheckFailed = {
