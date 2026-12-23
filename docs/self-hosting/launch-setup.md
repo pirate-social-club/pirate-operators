@@ -1,6 +1,6 @@
 # Setup with one start
 
-The operator starts one program when the setup page is open. It does the operator’s part of steps 8 and 9 of the [bare server guide](../BARE-SERVER-GUIDE.md) and ends before approval 4. No second person has to compare digests: the program compares every record itself, and the owner sees the address, the wallet and the limits in the approvals. This path has not run on a real server yet.
+The operator starts one program when the setup page is open. It does the operator’s part of steps 8 and 9 of the [bare server guide](../BARE-SERVER-GUIDE.md) and ends before approval 4. No second person has to compare digests: the program compares every record itself, and the owner sees the address, the wallet and the limits in the approvals. This path has not run on a real server yet. [Timed install](timed-install.md) has every command from an empty server to the open site.
 
 | While the owner | The program |
 | --- | --- |
