@@ -5,6 +5,7 @@
 // nothing, and it keeps every answer and charge.
 import { canonical, hashJson, hashText, insist, object } from "../community/common.ts";
 import type { ProviderResponse } from "../moderation/provider-http.ts";
+import { releaseEnrollment } from "./failed-enrollment.ts";
 import { gateEvent, hasGateHistory, recordedEvent, requireGateHistory } from "./gate-watch.ts";
 import { acceptedIntent, originalOperationId, reservationId } from "./intent.ts";
 import type { Recording } from "./model.ts";
@@ -22,6 +23,8 @@ export const UNAVAILABLE_AFTER_MS = 60 * 60_000;
 /** A lookup that is stopped before it is sent never counts as a repeat, so a
  * song whose permission ended or whose community is gone ends here instead. */
 export const ABANDONED_AFTER_MS = 7 * 24 * 60 * 60_000;
+/** An operator ended a song that the service would keep at the gate. */
+export const OPERATOR_RELEASED = "operator_released";
 const REJECTED_UPLOAD_EVENT = "recovery:upload_rejected";
 /** The service itself ended a song whose recording had failed. */
 export const ENDED_EVENT = "recovery:enrollment_failed";
@@ -30,9 +33,9 @@ export type ResolvableReason = "identification_inconclusive" | "identification_u
 export type BlockedReason = "evidence_invalid" | "match_unresolved" | "catalog_effect_uncertain" | "catalog_unsettled";
 export type RecoveryInspection =
   | { status: "clear" }
-  | { status: "blocked"; reason: BlockedReason; reservationId: string | null; communityId: string | null; evidenceSha256: string }
+  | { status: "blocked"; reason: BlockedReason; reservationId: string | null; communityId: string | null; evidenceSha256: string; releaseSha256?: string }
   | { status: "automatic" | "resolvable"; reason: string; reservationId: string; communityId: string; evidenceSha256: string;
-      operationId: string | null; lastSentAt: number | null; answerStatus: number | null };
+      operationId: string | null; lastSentAt: number | null; answerStatus: number | null; releaseSha256?: string };
 
 export interface JournalEvent { event_id: number; kind: string; evidence_json: string; created_at: number }
 export interface Observation {
@@ -40,7 +43,7 @@ export interface Observation {
   events: JournalEvent[]; others: number; unsettled: number; revision: number | null;
 }
 export interface EndedEnrollment { reservationId: string; recordingId: string; failedEventId: number; failureSha256: string;
-  reason: "upload_rejected" | "processing_failed" | "verification_rejected" | "catalog_ambiguous" | "catalog_unclear" | "catalog_unanswered" }
+  reason: "upload_rejected" | "processing_failed" | "verification_rejected" | "catalog_ambiguous" | "catalog_unclear" | "catalog_unanswered" | typeof OPERATOR_RELEASED }
 interface UploadEvidence { reservationId: string; recordingId: string; rejected: { eventId: number; evidenceSha256: string }[] }
 
 /** One transaction, so the facts cannot come from different moments. */
@@ -162,11 +165,26 @@ export function decide(o: Observation, now: number): Decision {
 const evidenceOf = (o: Observation) => hashJson({ purpose: "recognition-recovery-evidence/1", ...o,
   events: o.events.map(e => ({ eventId: e.event_id, kind: e.kind, createdAt: e.created_at, evidenceSha256: hashText(e.evidence_json) })) });
 
+/** What an operator passes back, in place of the evidence, to end a song that
+ * the service would keep. Null before the song has held the gate for ten
+ * minutes, and for one that may have been posted. It names the song and its
+ * lookup only: the state of a waiting song changes every minute. */
+function releaseOf(o: Observation, now: number): string | null {
+  const { reservation: r, call } = o;
+  if (!r || o.gate !== r.reservation_id || !call || now - call.started_at < UNANSWERED_AFTER_MS || r.posting_json !== null || r.publication_json !== null ||
+    !(r.state === "identification_unknown" ? r.recording_id === null
+      : r.state === "enrollment_pending" && o.recording && ENROLLING.includes(o.recording.state) && originalCall(r, call))) return null;
+  return hashJson({ purpose: "recognition-release/1", reservationId: r.reservation_id, recordingId: r.recording_id, lookup: releasedDisposition(r, call) });
+}
+/** Every state of a recording that is not in the catalog and not being removed. */
+const ENROLLING = ["pending", "upload_unknown", "processing", "verification_unknown", "failed"];
+
 export async function inspectRecognition(db: D1Database, namespace: string, now: number): Promise<RecoveryInspection> {
   const o = await observe(db, namespace);
   if (o.gate === null) return o.unsettled === 0 ? { status: "clear" }
     : { status: "blocked", reason: "catalog_unsettled", reservationId: null, communityId: null, evidenceSha256: evidenceOf(o) };
-  const { status, reason } = decide(o, now), identity = { reservationId: o.gate, evidenceSha256: evidenceOf(o) };
+  const { status, reason } = decide(o, now), release = releaseOf(o, now),
+    identity = { reservationId: o.gate, evidenceSha256: evidenceOf(o), ...(release ? { releaseSha256: release } : {}) };
   if (status === "blocked") return { status, reason: reason as BlockedReason, communityId: o.reservation?.community_id ?? null, ...identity };
   let answerStatus: number | null = null;
   if (o.call?.state === "received") answerStatus = (JSON.parse(o.call.receipt_json!) as ProviderResponse).status;
@@ -179,6 +197,9 @@ const identificationDisposition = (call: OriginalCall) => hashJson({ reason: ORI
 /** The answer was a match or no-match about a catalog that has since moved. */
 const supersededDisposition = (call: OriginalCall) => hashJson({ reason: "recognition_original_superseded", request: call.request_sha256,
   answer: saved(call), catalogRevision: call.catalog_revision });
+/** Rests on the exact saved lookup, also where its answer was altered. */
+const releasedDisposition = (r: Reservation, call: OriginalCall) => hashJson({ reason: OPERATOR_RELEASED, intent: r.intent_sha256,
+  operation: call.operation_id, request: call.request_sha256, answer: call.receipt_json === null ? null : hashText(call.receipt_json) });
 const uploadDisposition = (call: OriginalCall, upload: UploadEvidence) =>
   hashJson({ reason: "recognition_upload_rejected", request: call.request_sha256, answer: saved(call), upload });
 export const endedDisposition = (call: OriginalCall, ended: EndedEnrollment) =>
@@ -228,6 +249,7 @@ export async function refuseUnresolved(db: D1Database, r: Reservation, call: Ori
  * the journal, never inferred from the hold alone. */
 export async function operatorResolved(db: D1Database, r: Reservation, call: OriginalCall | null): Promise<boolean> {
   if (r.state !== "held" || !r.disposition_sha256) return false;
+  if (r.recording_id === null && call && releasedDisposition(r, call) === r.disposition_sha256) return true;
   const original = originalCall(r, call);
   if (!original) return false;
   if (r.recording_id === null) {
@@ -265,11 +287,18 @@ export async function resolveRecognition(db: D1Database, namespace: string,
     insist(earlier, "recognition_recovery_evidence_changed", 409);
     return earlier;
   }
-  insist(evidenceOf(o) === reviewed.evidenceSha256, "recognition_recovery_evidence_changed", 409);
-  const decision = decide(o, now);
+  const released = releaseOf(o, now) === reviewed.evidenceSha256;
+  insist(released || evidenceOf(o) === reviewed.evidenceSha256, "recognition_recovery_evidence_changed", 409);
+  if (released && o.reservation!.state === "enrollment_pending") {
+    const done = await releaseEnrollment(db, namespace, o, now) && await outcome(false);
+    // A worker is at it, or it moved on. Nothing or everything was written.
+    insist(done, "recognition_recovery_evidence_changed", 409);
+    return done;
+  }
+  const decision: Decision = released ? { status: "resolvable", reason: OPERATOR_RELEASED } : decide(o, now);
   insist(decision.status === "resolvable", "recognition_recovery_not_resolvable", 409);
   const r = o.reservation!, call = o.call!, upload = decision.upload,
-    disposition = upload ? uploadDisposition(call, upload)
+    disposition = released ? releasedDisposition(r, call) : upload ? uploadDisposition(call, upload)
       : decision.reason === "identification_superseded" ? supersededDisposition(call) : identificationDisposition(call);
   const gate = "EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)",
     ended = "EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='held' AND disposition_sha256=?)";

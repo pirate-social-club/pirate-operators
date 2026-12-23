@@ -103,7 +103,7 @@ const whole = (value: unknown) => Number.isSafeInteger(value) && (value as numbe
 const orNull = (check: (value: unknown) => boolean) => (value: unknown) => value === null || check(value);
 const reported: Record<string, (value: unknown) => boolean> = {
   status: word, reason: word, finding: word, recordingState: word,
-  reservationId: orNull(digest), communityId: orNull(digest), operationId: orNull(digest), evidenceSha256: digest, dispositionSha256: digest,
+  reservationId: orNull(digest), communityId: orNull(digest), operationId: orNull(digest), evidenceSha256: digest, releaseSha256: digest, dispositionSha256: digest,
   inspectedAt: whole, ranAt: whole, recordedAt: orNull(whole), lastSentAt: orNull(whole), answerStatus: orNull(whole),
   alreadyResolved: value => typeof value === "boolean", alreadyAdopted: value => typeof value === "boolean",
 };

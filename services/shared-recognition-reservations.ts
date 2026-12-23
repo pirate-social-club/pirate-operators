@@ -7,6 +7,7 @@ import { ReservationStore, type ReservationSnapshot } from "../packages/recognit
 import {ENOUGH_HEADER,ENOUGH_IDENTIFIED,ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt} from "../packages/recognition/reservation-receipt.ts";
 import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
 import { ABANDONED_AFTER_MS, refuseUnresolved, UNANSWERED_AFTER_MS } from "../packages/recognition/operator-recovery.ts";
+import { isOfCommunity, ofCommunity } from "../packages/recognition/provider-answers.ts";
 import { endFailedEnrollment } from "../packages/recognition/failed-enrollment.ts";
 import { logGateAlert, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
 import type { VerifiedPublication } from "../packages/recognition/model.ts";
@@ -125,16 +126,18 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       await ports.wakeRecording(r.recording_id!);
       return 'held';
     }
-    const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
-    const a=attempt?validateAuthority(attempt.authority):await authority(community);
-    const verifyIntentAndAuthority=async()=>{
+    const {attempt,a}=await ofCommunity(async()=>{
+      const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
+      return {attempt,a:attempt?validateAuthority(attempt.authority):await authority(community)};
+    });
+    const verifyIntentAndAuthority=()=>ofCommunity(async()=>{
       if(attempt) {
         insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
         await attempt.verifyFreshAuthority();
       } else {
         await fresh(a,p);
       }
-    };
+    });
     // Before the provider: the site proves the intent within its authorization,
     // and the final check asks for it again. The pairing is this service's own.
     const beforeProvider=async(check:'freshness'|'final')=>{
@@ -144,8 +147,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     let refreshedBeforeReady=false;
     // Any other state goes straight to the live question before refreshReady.
     if(r.state==='queued'||r.state==='identification_unknown') {
-      if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
-      else await fresh(a,p);
+      await ofCommunity(async()=>{
+        if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
+        else await fresh(a,p);
+      });
       stage='journal_begin';
       let call=await s.call(id);operationId=call?.operation_id;
       if(!call) {
@@ -228,11 +233,15 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       if(enrolled.recording_state!=='ready') return "catalog_pending";
     }
     stage='ready_refresh';
-    if(attempt && refreshedBeforeReady) await attempt.verifyFreshAuthority();
+    if(attempt && refreshedBeforeReady) await ofCommunity(()=>attempt.verifyFreshAuthority());
     else await verifyIntentAndAuthority();
     const current=await s.refreshReady(id,community);
     return current?.state==='ready'?"ready":"catalog_pending";
-    } catch(error) {noteRecognitionFailure(error,{stage,reservationId:id,operationId});throw error;}
+    } catch(error) {
+      // It must not hold up the others while its community stays away.
+      if(isOfCommunity(error)) await store().yieldAway(id,now()).catch(()=>{});
+      noteRecognitionFailure(error,{stage,reservationId:id,operationId});throw error;
+    }
   };
   return {
     run,

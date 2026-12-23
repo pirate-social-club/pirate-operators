@@ -35,6 +35,8 @@ function musicEvidence(p: AcceptedIntent, call: OriginalCall, earlier: boolean) 
   return {digest:hashJson({reason,request,receipt}),hits};
 }
 
+/** How long an answered lookup keeps the gate for a community that is away. */
+export const COMMUNITY_AWAY_ENDS_AFTER_MS=60*60_000;
 export class ReservationStore {
   readonly database: D1Database;
   readonly namespace: string;
@@ -184,6 +186,27 @@ export class ReservationStore {
     await this.give(id,`EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=? AND started_at=?)
       AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown' AND recording_id IS NULL)`,
       [id,call.operation_id,call.receipt_json,call.started_at,id]).run();
+  }
+  /** The song's own community cannot be asked, or its permission is over. A song
+   * whose recording is ready needs the gate no more. One whose lookup was
+   * answered an hour ago gives it up, and its answer counts as outdated with
+   * that: nothing was sent to the catalog, so it asks again when it can. */
+  async yieldAway(id: string, now: number) {
+    const call=await this.call(id), given: D1PreparedStatement[]=[
+      this.give(id,`EXISTS(SELECT 1 FROM shared_recognition_reservations s JOIN shared_recognition_recordings r ON r.recording_id=s.recording_id
+        WHERE s.reservation_id=? AND s.state='enrollment_pending' AND r.state='ready')`,[id])];
+    if(call?.state==="received" && call.receipt_json && now-call.started_at>=COMMUNITY_AWAY_ENDS_AFTER_MS &&
+      identificationAnswer(JSON.parse(call.receipt_json) as ProviderResponse)==="conclusive") {
+      const own=`EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='identification_unknown' AND recording_id IS NULL)
+        AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=? AND state='received' AND receipt_json=? AND started_at=? AND catalog_revision=?)`,
+        binds=[id,id,call.operation_id,call.receipt_json,call.started_at,call.catalog_revision];
+      given.push(
+        this.database.prepare(`UPDATE shared_recognition_catalog_revision SET revision=revision+1 WHERE namespace=? AND revision=?
+          AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?) AND ${own}`)
+          .bind(this.namespace,call.catalog_revision,this.namespace,id,...binds),
+        this.give(id,`${own} AND EXISTS(SELECT 1 FROM shared_recognition_catalog_revision WHERE namespace=? AND revision>?)`,[...binds,this.namespace,call.catalog_revision]));
+    }
+    await this.database.batch(given);
   }
   /** Saves the one outstanding answer, and gives up the gate with it when the
    * answer says nothing about the song. Answers superseded by a repeat are
