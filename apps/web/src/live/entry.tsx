@@ -183,6 +183,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [communityCover, setCommunityCover] = createSignal<string>(),
     [description, setDescription] = createSignal(""),
     [reportUrl, setReportUrl] = createSignal<string>(),
+    [telegramBot, setTelegramBot] = createSignal<string>(),
     [view, setView] = createSignal(appView(location.hash)),
     [fragment, setFragment] = createSignal(location.hash),
     [dancing, setDancing] = createSignal(initialDance),
@@ -967,6 +968,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     readonly name?: string;
     readonly description?: string;
     readonly reportUrl?: string;
+    readonly telegramBot?: string;
     readonly avatarUrl?: string;
     readonly coverUrl?: string;
     readonly posts?: unknown;
@@ -1243,6 +1245,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setBoot(config);
     setName(community.name);
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
+    setTelegramBot(community.telegramBot);
     setCommunityAvatar(
       community.avatarUrl === "/api/public/community/avatar.jpg" ? community.avatarUrl : undefined,
     );
@@ -2574,6 +2577,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               bannerSrc={communityCover()}
               description={description()}
               reportUrl={reportUrl()}
+              telegramBot={telegramBot()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
               session={session()}

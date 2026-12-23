@@ -170,6 +170,7 @@ import { web2PolicyPage } from "./web2-policy-pages.ts";
 import { learningV3Disclosure } from "./learning-policy-v3.ts";
 import { learningV4Disclosure } from "./learning-policy-v4.ts";
 import { configurationHealth } from "./configuration-health.ts";
+import { publicTelegram } from "../packages/community/public-telegram.ts";
 import { serveInputCapability } from "../packages/community/input-capabilities.ts";
 import { communityReleaseApi } from "./community-release-api.ts";
 import { communityLiveApi, findLiveBroadcastBySlug, isLiveHost, liveHostWallet, liveFeedPosts } from "./community-live.ts";
@@ -1296,6 +1297,19 @@ export async function communityFetch(
 function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeploymentProfile) {
   if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
   return ports.freshConfiguration??ports.configuration;
+}
+/** The name of the bot that is connected now. The page opens without it, so a
+ * slow or missing answer only leaves the link out. */
+async function connectedTelegramBot(env: CommunityEnv) {
+  if (!env.TELEGRAM_SIGNUP_FREE || !env.COMMUNITY_TELEGRAM_SERVICE || env.TELEGRAM_BOT_TOKEN) return {};
+  try {
+    const active = await env.COMMUNITY_TELEGRAM_SERVICE.fetch(
+      new Request("https://telegram.internal/v1/active", { signal: AbortSignal.timeout(1000) }),
+    );
+    return active.ok ? publicTelegram(((await active.json()) as { username?: unknown }).username) : {};
+  } catch {
+    return {};
+  }
 }
 /** The part of /api/capabilities that decides nothing but what a page shows. */
 const openingCapabilitiesPath = "/api/capabilities/opening";
@@ -2852,15 +2866,17 @@ async function communityFetchBusiness(
       return new Response(body, { headers: security });
     }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
-      const [posts, livePosts] = await Promise.all([
+      const [posts, livePosts, telegram] = await Promise.all([
         songs?.posts ?? publicSongViews(env.DB, config, publicReads),
         // The page opens without it, and its next read of the feed has it.
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
+        connectedTelegramBot(env),
       ]);
       return reply({
         communityId: config.communityId,
         name: env.COMMUNITY_NAME,
         ...publicReport(env.PUBLIC_REPORT_URL),
+        ...telegram,
         ...(images?.avatar ? { avatarUrl } : {}),
         ...(images?.cover ? { coverUrl } : {}),
         description: "Songs released by this community.",

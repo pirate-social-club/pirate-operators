@@ -1,4 +1,5 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
+import { publicTelegram } from "../../../../packages/community/public-telegram.ts";
 import { danceRoute, fragmentNavigationHref } from "./routing.ts";
 import { createSignal, For, lazy, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
@@ -50,6 +51,8 @@ export interface CommunityPagesProps {
   name: string;
   description?: string;
   reportUrl?: string;
+  /** The @name of the connected Telegram bot. */
+  telegramBot?: string;
   avatarSrc?: string;
   bannerSrc?: string;
   communityId: string;
@@ -137,12 +140,18 @@ export function CommunityPages(props: CommunityPagesProps) {
         : undefined,
     );
   };
-  const reportLinks = () => {
+  const referenceLinks = () => {
+    const { telegramBot } = publicTelegram(props.telegramBot);
     const { reportUrl } = publicReport(props.reportUrl);
-    return reportUrl ? [{ label: "Report", href: reportUrl, position: 0 }] : undefined;
+    return [
+      ...(telegramBot
+        ? [{ label: "Practice on Telegram", href: `https://t.me/${telegramBot.slice(1)}`, position: 0 }]
+        : []),
+      ...(reportUrl ? [{ label: "Report", href: reportUrl, position: 1 }] : []),
+    ];
   };
   const community = () => ({
-    referenceLinks: reportLinks(),
+    referenceLinks: referenceLinks(),
     id: props.communityId,
     name: props.name,
     avatarSrc: props.avatarSrc,
