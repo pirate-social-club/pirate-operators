@@ -373,6 +373,22 @@ export function startupReads(
   };
 }
 
+/** The installer writes a restart record before it restarts the site for an
+ * approval and a receipt afterwards. Both stay with the installed plan. */
+async function publishingRestartApproved(planDirectory: string) {
+  for (const name of [
+    "web2-publishing-activation-applied.json",
+    "web2-publishing-activation-restart.json",
+  ])
+    try {
+      await readPrivateText(join(planDirectory, name));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  return false;
+}
+
 async function launch(
   configPath: string,
   progress: ReturnType<typeof launchDiagnostics>,
@@ -494,13 +510,24 @@ async function launch(
   progress.step = "private-practice";
   const activePrivatePractice = await readPrivatePracticeActivation();
   let graph = release.graph;
+  // Approval 3 leaves its signed grant beside a running site that still waits
+  // for approval 4. A restart in between must not open posting early. Only the
+  // installer's restart for an approval, or a signed approval 4, may load it.
+  progress.step = "publishing";
+  if (!activePrivatePractice && !(await publishingRestartApproved(release.graph.stateRoots.configuration!)))
+    graph = {
+      ...graph,
+      applicationBindings: graph.applicationBindings.filter(
+        (binding) => binding.name !== "WEB2_PUBLISHING_ACTIVATION_JSON",
+      ),
+    };
   if (activePrivatePractice) {
     const produced = buildWeb2PrivatePracticeFromPolicy(
       deployment,
       release.graph.durableScope,
       activePrivatePractice.privatePractice,
     );
-    graph = applyWeb2PrivatePracticeToGraph(release.graph, produced).graph;
+    graph = applyWeb2PrivatePracticeToGraph(graph, produced).graph;
     if (activePrivatePractice.danceOwnerContextExpiresAtSeconds !== undefined) {
       graph = {
         ...graph,

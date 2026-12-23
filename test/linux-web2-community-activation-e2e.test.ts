@@ -2502,6 +2502,36 @@ test(
       const ingressAuthority = async () => ingressCa ??= await readFile(ingressRoot);
       const callIngress = async (path: string, init: RequestInit = {}) =>
         callHttpsListener(ingressHttpsPort, communityOrigin, await ingressAuthority(), path, init);
+      const startAgain = async () => {
+        await execFileAsync(dockerHarness.docker, [
+          "container",
+          "start",
+          "ignored",
+        ]);
+        // Wait for workerd listener to reopen.
+        const reopenDeadline = Date.now() + 30_000;
+        let reopened = false;
+        while (Date.now() < reopenDeadline) {
+          try {
+            const probe = await callIngress("/api/capabilities");
+            if (probe.status === 200) {
+              reopened = true;
+              break;
+            }
+          } catch {
+            // Listener starting.
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        if (!reopened) {
+          const launchLog = await readFile(
+            dockerHarness.childLogPath,
+            "utf8",
+          ).catch(() => "");
+          console.error("[activation-e2e] reopen full-launch.log:\n" + launchLog);
+        }
+        assert.ok(reopened, "workerd did not reopen after the restart");
+      };
       const enrollmentService = await pairedEnrollment({
         rpc: rpcProxy.url,
         policy: wizardPolicy,
@@ -3078,6 +3108,15 @@ test(
       assert.equal(postPubCaps.publication, false);
       assert.equal(postPubCaps.study, false);
       await assert.rejects(readFile(join(planDir, "web2-publishing-activation-applied.json")), { code: "ENOENT" });
+      // A server restart between the approvals starts the site again with the
+      // signed attachment beside it. It must not open posting before approval 4.
+      assert.ok((await readFile(publishingActivationFile, "utf8")).length > 0);
+      await execFileAsync(dockerHarness.docker, ["container", "stop", "--time", "30", "ignored"]);
+      await startAgain();
+      const betweenCaps = await (await callIngress("/api/capabilities")).json() as Record<string, unknown>;
+      assert.equal(betweenCaps.upload, false, "posting opened before approval 4");
+      assert.equal(betweenCaps.publication, false, "posting opened before approval 4");
+      assert.equal(betweenCaps.study, false);
 
       // 9. Run the post-enrollment Wizard activation step:
       //    activation-prepare -> atomic 2-call batch in ONE tx from the controller contract
@@ -3665,34 +3704,7 @@ test(
           ],
         });
 
-        await execFileAsync(dockerHarness.docker, [
-          "container",
-          "start",
-          "ignored",
-        ]);
-        // Wait for workerd listener to reopen after seed restart.
-        const reopenDeadline = Date.now() + 30_000;
-        let reopened = false;
-        while (Date.now() < reopenDeadline) {
-          try {
-            const probe = await callIngress("/api/capabilities");
-            if (probe.status === 200) {
-              reopened = true;
-              break;
-            }
-          } catch {
-            // Listener starting.
-          }
-          await new Promise((r) => setTimeout(r, 150));
-        }
-        if (!reopened) {
-          const launchLog = await readFile(
-            dockerHarness.childLogPath,
-            "utf8",
-          ).catch(() => "");
-          console.error("[activation-e2e] reopen full-launch.log:\n" + launchLog);
-        }
-        assert.ok(reopened, "rev-2 workerd did not reopen after song seed");
+        await startAgain();
         return { audioPin, lyricsPin };
       };
       const seeded = ui ? null : await seedSong();
