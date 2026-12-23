@@ -27,7 +27,10 @@ import {
   telegramWorkClaim,
 } from "./telegram-work-claim.ts";
 import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
-import { refundUnsentTrialDebit } from "./telegram-trial-quota.ts";
+import {
+  refundTrialDebit,
+  refundUnsentTrialDebit,
+} from "./telegram-trial-quota.ts";
 
 /** Structural lane5 CommunitySpeechAdmission RPC. No legacy global budget
  * fallback is accepted by this adapter. Configure the same key generation as
@@ -188,7 +191,7 @@ export class TelegramTrialSpeech {
   private advance(
     job: TelegramSpeechJob,
     change: Partial<TelegramSpeechJob>,
-    stopUnsent = false,
+    refund?: "if-unsent" | "always",
   ) {
     return this.store.transaction(() => {
       const current = this.get(job.id);
@@ -201,7 +204,8 @@ export class TelegramTrialSpeech {
         current.resolution?.evidenceDigest !== job.resolution?.evidenceDigest
       )
         return current;
-      if (stopUnsent) refundUnsentTrialDebit(this.store, current);
+      if (refund === "always") refundTrialDebit(this.store, current);
+      else if (refund) refundUnsentTrialDebit(this.store, current);
       const next = { ...current, ...change };
       this.store.set("speech-job:" + job.id, next);
       return next;
@@ -383,7 +387,7 @@ export class TelegramTrialSpeech {
             failure,
             finishedAt: this.now(),
           },
-      true,
+      "if-unsent",
     );
     return next.state === "releasing" ? this.release(next) : next;
   }
@@ -503,7 +507,7 @@ export class TelegramTrialSpeech {
         : null,
       failure: assessed ? null : receipt.error,
       retryOnRefusal,
-    });
+    }, assessed || retryOnRefusal ? undefined : "always");
     return next.state === "settling" ? this.settle(next) : next;
   }
   private async recover(job: TelegramSpeechJob) {
@@ -734,7 +738,7 @@ export class TelegramTrialSpeech {
               finishedAt: this.now(),
               failure: current.failure ?? "speech_capacity_unavailable",
             },
-            true,
+            "if-unsent",
           );
         }
         if (!ownership.owns(job.dispatchToken)) return this.get(id);
@@ -764,7 +768,7 @@ export class TelegramTrialSpeech {
               finishedAt: this.now(),
               failure: "speech_capacity_unavailable",
             },
-            true,
+            "if-unsent",
           );
         if (permit.reservation.state !== "dispatched")
           return this.advance(job, {

@@ -1318,6 +1318,11 @@ test("defect 1 regression: HTTP 502 uncertain speech with makeStudyTranscriber s
     rawAdmission.get(`telegram:${jobRows[0]!.value.id}:0`)?.state,
     "unknown",
   );
+  assert.deepEqual(
+    s1.store.entries<number>("trial-quota:").map((row) => row.value),
+    [0],
+    "a try without a grade costs the member no daily unit",
+  );
 
   // Learner can record again and pass!
   speechStatus = 200;
