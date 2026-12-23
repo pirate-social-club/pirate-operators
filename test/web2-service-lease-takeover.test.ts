@@ -14,6 +14,8 @@
  *    offline tool take over.
  * 10. A lost terminal ends the service or its boot wrapper without cleanup, or
  *    a write to that terminal aborts the cleanup.
+ * 11. A full disk refuses the last record of a stopped service, so it keeps the
+ *    lock and hangs without serving. Any other failure must still keep the lock.
  *
  * Holders are real processes ended by real signals. A reboot, a foreign
  * namespace and PID reuse are made by editing the lock such a process left. */
@@ -21,8 +23,10 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
+import fs from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -387,4 +391,36 @@ test("SIGTERM and SIGHUP stop the service through its boot wrapper, even when th
     await assert.rejects(lstat(f.path), { code: "ENOENT" });
     assert.equal(await processIdentity(f.service), null);
   }
+});
+
+test("a stopped service gives up its lock on a full disk, but not on another write failure", async (t) => {
+  const originalOpen = fs.promises.open;
+  t.after(() => { fs.promises.open = originalOpen; syncBuiltinESMExports(); });
+  const failWrites = (code: string) => {
+    fs.promises.open = (async (...args: Parameters<typeof originalOpen>) => {
+      const file = await originalOpen(...args);
+      if (String(args[0]).includes("/service-boot-") && Number(args[1]) & fs.constants.O_CREAT)
+        file.writeFile = async () => { throw Object.assign(new Error(code), { code }); };
+      return file;
+    }) as typeof originalOpen;
+    syncBuiltinESMExports();
+  };
+  const f = await control(t);
+  const broken = await f.start();
+  failWrites("EIO");
+  await assert.rejects(broken.closeControl(), { code: "EIO" });
+  await lstat(f.path);
+  failWrites("ENOSPC");
+  await broken.closeControl();
+  await assert.rejects(lstat(f.path), { code: "ENOENT" });
+  fs.promises.open = originalOpen;
+  syncBuiltinESMExports();
+  await (await f.start()).closeControl();
+
+  // A full disk does not excuse a lock that is no longer this owner's.
+  const lost = await f.start();
+  await f.edit((lock) => { lock.operationId = "someone-else"; });
+  failWrites("ENOSPC");
+  await assert.rejects(lost.closeControl(), /web2_service_control_changed/);
+  await lstat(f.path);
 });

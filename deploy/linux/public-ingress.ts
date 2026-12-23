@@ -696,15 +696,17 @@ export async function waitForCommunityIngress(
     REGISTERED_INDEX_CATCHUP_PROBE_TIMEOUT_MS;
   let seenIndexCatchUp = false;
   let nonCatchUpStartedAt: number | null = null;
+  let nonCatchUpCreditMs = 0;
   const slowCheckMs = diagnostic.waitBudget?.slowCheckMs ?? SLOW_HOST_CHECK_MS;
   let slowChecksMs = 0;
+  const creditMs = () => Math.min(slowChecksMs, SLOW_HOST_CHECK_MAX_MS);
   const effectiveDeadline = () => {
-    const begun = started + Math.min(slowChecksMs, SLOW_HOST_CHECK_MAX_MS);
+    const begun = started + creditMs();
     if (installation || !seenIndexCatchUp) return begun + startupWaitMs;
     const ceiling = begun + catchUpWaitMs;
     return nonCatchUpStartedAt === null
       ? ceiling
-      : Math.min(ceiling, nonCatchUpStartedAt + startupWaitMs);
+      : Math.min(ceiling, nonCatchUpStartedAt + startupWaitMs + creditMs() - nonCatchUpCreditMs);
   };
   const timeoutError = () =>
     new DOMException("The operation was aborted due to timeout", "TimeoutError");
@@ -857,6 +859,7 @@ export async function waitForCommunityIngress(
       else if (cls === "silent_upstream") observation.retryable.silentUpstream++;
       if (seenIndexCatchUp && cls !== "public_index_catching_up" && nonCatchUpStartedAt === null) {
         nonCatchUpStartedAt = Date.now();
+        nonCatchUpCreditMs = creditMs();
       }
       observation.last = {
         class: cls,
@@ -1329,6 +1332,21 @@ export async function inspectCommunityHealth(
   });
 }
 
+/** The time a capability wait has left. As in waitForCommunityIngress, the slow
+ * part of a host check does not count, up to the same maximum. */
+function capabilityWait(budgetMs: number, assertCurrent: () => Promise<void>, slowCheckMs: number) {
+  const started = Date.now();
+  let slowChecksMs = 0;
+  return {
+    remainingMs: () => started + budgetMs + Math.min(slowChecksMs, SLOW_HOST_CHECK_MAX_MS) - Date.now(),
+    async check() {
+      const began = Date.now();
+      await assertCurrent();
+      slowChecksMs += Math.max(0, Date.now() - began - slowCheckMs);
+    },
+  };
+}
+
 /** Verify /api/capabilities and /health after a private-practice rev-2 restart. */
 export async function waitForPrivatePracticeCapabilities(
   ingress: PublicIngress,
@@ -1342,19 +1360,20 @@ export async function waitForPrivatePracticeCapabilities(
   },
   budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
+  slowCheckMs = SLOW_HOST_CHECK_MS,
 ): Promise<{
   capabilities: CommunityCapabilitiesObservation;
   health: CommunityHealthObservation;
 }> {
-  const deadlineAt = Date.now() + budgetMs;
-  const signal = AbortSignal.timeout(budgetMs);
+  const wait = capabilityWait(budgetMs, assertCurrent, slowCheckMs);
   for (;;) {
-    if (signal.aborted)
+    if (wait.remainingMs() <= 0)
       throw new CommunityError("web2_private_practice_capabilities_inactive", 503);
-    await assertCurrent();
-    if (signal.aborted)
+    await wait.check();
+    const remainingMs = Math.ceil(wait.remainingMs());
+    if (remainingMs <= 0)
       throw new CommunityError("web2_private_practice_capabilities_inactive", 503);
-    const remainingMs = Math.max(1, deadlineAt - Date.now());
+    const signal = AbortSignal.timeout(remainingMs);
     try {
       const capabilities = await inspectCommunityCapabilities(
         ingress,
@@ -1373,7 +1392,7 @@ export async function waitForPrivatePracticeCapabilities(
         const health = await inspectCommunityHealth(
           ingress,
           signal,
-          Math.min(requestTimeoutMs, Math.max(1, deadlineAt - Date.now())),
+          Math.min(requestTimeoutMs, Math.max(1, wait.remainingMs())),
         );
         const healthReady =
           (!expected.dance ||
@@ -1430,16 +1449,17 @@ export async function waitForPublishingCapabilities(
   budgetMs = PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   requestTimeoutMs = CAPABILITY_REQUEST_TIMEOUT_MS,
   activation?: ActivationReadback,
+  slowCheckMs = SLOW_HOST_CHECK_MS,
 ): Promise<CommunityCapabilitiesObservation> {
-  const deadlineAt = Date.now() + budgetMs;
-  const signal = AbortSignal.timeout(budgetMs);
+  const wait = capabilityWait(budgetMs, assertCurrent, slowCheckMs);
   for (;;) {
-    if (signal.aborted)
+    if (wait.remainingMs() <= 0)
       throw new CommunityError("web2_publishing_capabilities_inactive", 503);
-    await assertCurrent();
-    if (signal.aborted)
+    await wait.check();
+    const remainingMs = Math.ceil(wait.remainingMs());
+    if (remainingMs <= 0)
       throw new CommunityError("web2_publishing_capabilities_inactive", 503);
-    const remainingMs = Math.max(1, deadlineAt - Date.now());
+    const signal = AbortSignal.timeout(remainingMs);
     try {
       const capabilities = await inspectCommunityCapabilities(
         ingress,
