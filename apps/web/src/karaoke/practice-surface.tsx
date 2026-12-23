@@ -22,6 +22,7 @@ import { getLyricDurationMs } from "../../../../packages/karaoke/karaoke-timing.
 import { KaraokeLyricStage } from "./lyric-stage.tsx";
 import type { KaraokeLineRating, KaraokeStageLine } from "./lyric-stage.tsx";
 import { createKaraokePlaybackRenewal, type KaraokePlaybackAccess } from "./playback-renewal.ts";
+import { positionPlaybackWhenReady } from "./playback-position.ts";
 
 export interface KaraokeCenteredStatus {
   title: string;
@@ -50,6 +51,8 @@ export interface KaraokePracticeSurfaceProps {
   rating?: KaraokeLineRating | null;
   /** Seeds an offline/story render at a known point in the lyric timeline. */
   initialTimeMs?: number;
+  /** A take left open: singing goes on where the song now is. */
+  openTake?: boolean;
   /** Seeds the progress scale for deterministic story renders without audio. */
   initialDurationMs?: number;
   /** Keeps scoring feedback visible in deterministic story renders. */
@@ -139,6 +142,12 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     const request = ++playRequest;
     setPlaybackIssue(false);
     setMediaPaused(false);
+    // play() never asks for a failed file again; load() does, from the top.
+    if (audio.error) {
+      const heldMs = audio.currentTime * 1000;
+      audio.load();
+      if (heldMs > 0) positionPlaybackWhenReady(audio, () => heldMs);
+    }
     void audio.play().catch(() => {
       if (disposed || request !== playRequest || props.singingStatus !== "active") return;
       setIsPlaying(false);
@@ -232,7 +241,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     setCurrentTimeMs(0);
     props.onStartSinging?.(0);
   };
-  const startLabel = () => ended() ? "Sing again" : busy() ? "Start singing" : props.startError ? "Try again" : "Start";
+  const startLabel = () => ended() ? "Sing again" : busy() ? "Start singing" : props.startError ? "Try again" : props.openTake ? "Resume" : "Start";
   const resultsFooter = () => Boolean(ended() && props.onExit);
   // Paper Flows/Karaoke/Practice: closing while singing asks first; before Start
   // and after the song it leaves at once.
@@ -393,11 +402,22 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
           }
         }}
         onEnded={() => { setIsPlaying(false); props.onFinish?.(syncTime()); }}
-        onError={() => { setIsLoading(false); playbackRenewal?.error(); }}
+        onError={() => {
+          setIsLoading(false);
+          if (playbackRenewal) { playbackRenewal.error(); return; }
+          // While scoring reconnects the song plays on, so it can fail then too.
+          if (props.singingStatus !== "active" && props.singingStatus !== "reconnecting") return;
+          playRequest += 1;
+          setIsPlaying(false);
+          setMediaPaused(false);
+          setPlaybackIssue(true);
+          props.onPause?.(currentTimeMs());
+        }}
         onPause={(event) => {
           setIsPlaying(false);
-          // The track's end also fires pause, and access renewal owns its pauses.
-          setMediaPaused(!playbackRenewal && !event.currentTarget.ended);
+          // The track's end and a failed file also fire pause, and access renewal
+          // owns its pauses.
+          setMediaPaused(!playbackRenewal && !event.currentTarget.ended && !event.currentTarget.error);
           props.onPause?.(syncTime());
         }}
         onPlay={() => { setIsPlaying(true); setMediaPaused(false); }}

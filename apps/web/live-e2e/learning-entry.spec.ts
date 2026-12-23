@@ -817,55 +817,63 @@ const mark = (activity: ReturnType<typeof study>) =>
   activity.getByRole("main").evaluate((node) => { node.setAttribute("data-first-mount", ""); });
 const marked = (activity: ReturnType<typeof study>) => activity.locator("[data-first-mount]");
 
+/** One song with a real song file, a microphone and a scoring socket. */
+async function serveKaraokeTake(page: Page) {
+  const take = { sockets: 0, closed: 0, voice: 0, songFile: true };
+  await page.addInitScript(() => {
+    const devices = navigator.mediaDevices, open = devices.getUserMedia.bind(devices);
+    devices.getUserMedia = (constraints) => {
+      document.documentElement.dataset.microphones =
+        String(Number(document.documentElement.dataset.microphones ?? 0) + 1);
+      return open(constraints);
+    };
+    // The browser loads a worklet past the fixture's routes. Give it the same
+    // built script, read through them.
+    const load = AudioWorklet.prototype.addModule;
+    AudioWorklet.prototype.addModule = async function (url, options) {
+      const script = await (await fetch(url)).blob();
+      return load.call(this, URL.createObjectURL(script), options);
+    };
+  });
+  // One long line, so no score is due while the test runs.
+  await page.route(origin + "/api/public/posts/*/karaoke", (route) => route.fulfill({ json: {
+    lines: [{ lineId: "fixture-line", ordinal: 1, text: "Hold me close", startMs: 0, endMs: 50_000, words: [] }],
+    segments: [],
+  } }));
+  await page.route(origin + "/api/karaoke/posts/*/instrumental", (route) =>
+    take.songFile
+      ? route.fulfill({ contentType: "audio/wav", body: fixtureInstrumentalWav(60_000) })
+      : route.fulfill({ status: 503, json: { error: "peer_unavailable" } }));
+  await page.route(origin + "/api/karaoke/tickets", (route) => route.fulfill({ json: {
+    ticket: { body: { ticketId: "11111111-1111-4111-8111-111111111111" } },
+    socketUrl: origin.replace("https:", "wss:") + "/attempt", proof: "fixture-proof",
+  } }));
+  await page.routeWebSocket(/\/attempt\?/, (socket) => {
+    take.sockets++;
+    socket.onClose(() => { take.closed++; });
+    socket.onMessage((message) => { if (typeof message !== "string") take.voice++; });
+    socket.send(JSON.stringify({ type: "ready", attemptId: "fixture-attempt", resumed: false }));
+  });
+  return take;
+}
+
 for (const [late, answer] of Object.entries(lateAnswers)) {
   test(`a Karaoke take goes on when the full answer comes late: ${late}`, async ({ page }) => {
     const fixture = await serveLearningEntry(page, "web2-private");
     const release = await holdFullAnswer(page, origin, () => answer(fixture.capabilities, "Karaoke"));
-    await page.addInitScript(() => {
-      const devices = navigator.mediaDevices, open = devices.getUserMedia.bind(devices);
-      devices.getUserMedia = (constraints) => {
-        document.documentElement.dataset.microphones =
-          String(Number(document.documentElement.dataset.microphones ?? 0) + 1);
-        return open(constraints);
-      };
-      // The browser loads a worklet past the fixture's routes. Give it the same
-      // built script, read through them.
-      const load = AudioWorklet.prototype.addModule;
-      AudioWorklet.prototype.addModule = async function (url, options) {
-        const script = await (await fetch(url)).blob();
-        return load.call(this, URL.createObjectURL(script), options);
-      };
-    });
-    // One long line, so no score is due while the test runs.
-    await page.route(origin + "/api/public/posts/*/karaoke", (route) => route.fulfill({ json: {
-      lines: [{ lineId: "fixture-line", ordinal: 1, text: "Hold me close", startMs: 0, endMs: 50_000, words: [] }],
-      segments: [],
-    } }));
-    await page.route(origin + "/api/karaoke/posts/*/instrumental", (route) =>
-      route.fulfill({ contentType: "audio/wav", body: fixtureInstrumentalWav(60_000) }));
-    await page.route(origin + "/api/karaoke/tickets", (route) => route.fulfill({ json: {
-      ticket: { body: { ticketId: "11111111-1111-4111-8111-111111111111" } },
-      socketUrl: origin.replace("https:", "wss:") + "/attempt", proof: "fixture-proof",
-    } }));
-    let sockets = 0, closed = 0, voice = 0;
-    await page.routeWebSocket(/\/attempt\?/, (socket) => {
-      sockets++;
-      socket.onClose(() => { closed++; });
-      socket.onMessage((message) => { if (typeof message !== "string") voice++; });
-      socket.send(JSON.stringify({ type: "ready", attemptId: "fixture-attempt", resumed: false }));
-    });
+    const take = await serveKaraokeTake(page);
 
     await openSong(page);
     await activityLink(page, "Karaoke").click();
     await startKaraoke(page).click();
-    await expect.poll(() => voice, { timeout: 15_000 }).toBeGreaterThan(5);
+    await expect.poll(() => take.voice, { timeout: 15_000 }).toBeGreaterThan(5);
     await mark(karaoke(page));
 
     await release();
-    const before = voice;
-    await expect.poll(() => voice, { timeout: 15_000 }).toBeGreaterThan(before + 10);
+    const before = take.voice;
+    await expect.poll(() => take.voice, { timeout: 15_000 }).toBeGreaterThan(before + 10);
     await expect(marked(karaoke(page))).toHaveCount(1);
-    expect({ sockets, closed }).toEqual({ sockets: 1, closed: 0 });
+    expect({ sockets: take.sockets, closed: take.closed }).toEqual({ sockets: 1, closed: 0 });
     await expect(page.locator("html")).toHaveAttribute("data-microphones", "1");
     // It still knows that a take is running.
     await karaoke(page).getByRole("button", { name: "Exit karaoke", exact: true }).click();
@@ -892,3 +900,33 @@ for (const [late, answer] of Object.entries(lateAnswers)) {
     expect(fixture.counts.starts).toBe(1);
   });
 }
+
+// A song file that failed once was never asked for again, and a take that was
+// left open offered Start over lyrics in the middle of the song.
+test("Try again loads the song file again, and a take left open says Resume", async ({ page }) => {
+  await serveLearningEntry(page, "web2-private");
+  const take = await serveKaraokeTake(page);
+  take.songFile = false;
+  await openSong(page);
+  await activityLink(page, "Karaoke").click();
+  await startKaraoke(page).click();
+  await expect(karaoke(page).getByText("Couldn’t play audio")).toBeVisible();
+  take.songFile = true;
+  await karaoke(page).getByRole("button", { name: "Try again", exact: true }).click();
+  await expect
+    .poll(() => karaoke(page).locator("audio").evaluate((audio: HTMLAudioElement) => audio.currentTime), { timeout: 15_000 })
+    .toBeGreaterThan(0.5);
+  expect(take.sockets).toBe(1);
+
+  await page.route(origin + "/api/karaoke/attempt?*", (route) => route.fulfill({ json: {
+    state: "open",
+    ticket: { body: { ticketId: "11111111-1111-4111-8111-111111111111" } },
+    socketUrl: origin.replace("https:", "wss:") + "/attempt", proof: "fixture-proof",
+    elapsedMs: 20_000,
+  } }));
+  await karaoke(page).getByRole("button", { name: "Exit karaoke", exact: true }).click();
+  await page.getByRole("dialog", { name: "Stop singing?" }).getByRole("button", { name: "Stop", exact: true }).click();
+  await activityLink(page, "Karaoke").click();
+  await expect(karaoke(page).getByRole("button", { name: "Resume", exact: true })).toBeEnabled();
+  await expect(startKaraoke(page)).toHaveCount(0);
+});
