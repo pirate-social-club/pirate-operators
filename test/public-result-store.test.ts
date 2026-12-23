@@ -1,0 +1,347 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { PublicResultStore } from "../services/public-result-store.ts";
+
+const timeout = new Error("rpc timeout"),
+  refused = new Error("proof failed");
+
+/** A store on a fake clock, with verifications the test finishes by hand. */
+function setup() {
+  let now = 1_000_000;
+  const store = new PublicResultStore({
+    now: () => now,
+    unreachable: (error) => error === timeout,
+    limit: 2,
+    places: { clip: 8 },
+    wait: () => settle(),
+  });
+  const runs: { resolve(value: string): void; reject(error: Error): void }[] = [];
+  const verify = () =>
+    new Promise<string>((resolve, reject) => runs.push({ resolve, reject }));
+  return {
+    store,
+    runs,
+    verify,
+    pass: (ms: number) => { now += ms; },
+    read: (key = "feed") => store.read(key, verify, () => {}),
+    async hold(value: string, key = "feed") {
+      const first = store.read(key, verify, () => {});
+      runs.at(-1)!.resolve(value);
+      assert.equal(await first, value);
+    },
+  };
+}
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("a verified answer is used without another check for 15 s", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(14_999);
+  assert.equal(await f.read(), "one");
+  assert.equal(f.runs.length, 1);
+});
+
+test("from 15 s to 90 s it is served at once while one refresh runs", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(15_000);
+  assert.deepEqual(await Promise.all([f.read(), f.read(), f.read()]), ["one", "one", "one"]);
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.resolve("two");
+  await settle();
+  assert.equal(await f.read(), "two");
+  assert.equal(f.runs.length, 2);
+});
+
+test("after 90 s a request waits for a real check, and simultaneous ones share it", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(90_001);
+  const waiting = [f.read(), f.read()];
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.resolve("two");
+  assert.deepEqual(await Promise.all(waiting), ["two", "two"]);
+});
+
+test("age counts from the start of the check, not its end", async () => {
+  const f = setup();
+  const first = f.read();
+  f.pass(15_000);
+  f.runs[0]!.resolve("one");
+  await first;
+  await f.read();
+  assert.equal(f.runs.length, 2);
+});
+
+test("a failed proof drops the answer at once", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  assert.equal(await f.read(), "one");
+  f.runs[1]!.reject(refused);
+  await settle();
+  const next = f.read();
+  f.runs[2]!.reject(refused);
+  await assert.rejects(next, refused);
+});
+
+test("an unreachable chain keeps the answer, but not past 90 s", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  await f.read();
+  f.runs[1]!.reject(timeout);
+  await settle();
+  assert.equal(await f.read(), "one");
+  f.runs[2]!.reject(timeout);
+  await settle();
+  f.pass(70_001);
+  const late = f.read();
+  f.runs[3]!.reject(timeout);
+  await assert.rejects(late, timeout);
+});
+
+test("a check that was running when the answer was dropped cannot bring it back", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  await f.read();
+  f.store.drop("feed");
+  f.runs[1]!.resolve("old");
+  await settle();
+  const next = f.read();
+  assert.equal(f.runs.length, 3);
+  f.runs[2]!.resolve("new");
+  assert.equal(await next, "new");
+});
+
+test("a clock that moves back forces a real check", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(-1);
+  const next = f.read();
+  f.runs[1]!.resolve("two");
+  assert.equal(await next, "two");
+  assert.equal(await f.read(), "two");
+  assert.equal(f.runs.length, 2);
+});
+
+test("answers do not mix between keys, and the oldest leaves when full", async () => {
+  const f = setup();
+  await f.hold("a", "a");
+  await f.hold("b", "b");
+  await f.hold("c", "c");
+  assert.equal(await f.read("b"), "b");
+  assert.equal(await f.read("c"), "c");
+  assert.equal(f.runs.length, 3);
+  void f.read("a");
+  assert.equal(f.runs.length, 4);
+});
+
+test("timeouts never renew the answer: served at 89 s, not at 91 s", async () => {
+  const f = setup();
+  await f.hold("one");
+  for (const [ms, run] of [[60_000, 1], [29_000, 2]] as const) {
+    f.pass(ms);
+    assert.equal(await f.read(), "one");
+    f.runs[run]!.reject(timeout);
+    await settle();
+  }
+  f.pass(2_000);
+  const late = f.read();
+  assert.equal(f.runs.length, 4);
+  f.runs[3]!.reject(timeout);
+  await assert.rejects(late, timeout);
+});
+
+test("an answer dropped while its refresh times out stays dropped", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  await f.read();
+  f.store.drop("feed");
+  f.runs[1]!.reject(timeout);
+  await settle();
+  const next = f.read();
+  assert.equal(f.runs.length, 3);
+  f.runs[2]!.reject(timeout);
+  await assert.rejects(next, timeout);
+});
+
+test("a refusal after a timeout still drops the answer at once", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  await f.read();
+  f.runs[1]!.reject(timeout);
+  await settle();
+  assert.equal(await f.read(), "one");
+  f.runs[2]!.reject(refused);
+  await settle();
+  const next = f.read();
+  assert.equal(f.runs.length, 4);
+  f.runs[3]!.reject(refused);
+  await assert.rejects(next, refused);
+});
+
+test("a second refresh is skipped while one runs", async () => {
+  const f = setup();
+  const first = f.store.refresh("feed", f.verify);
+  await f.store.refresh("feed", f.verify);
+  assert.equal(f.runs.length, 1);
+  f.runs[0]!.resolve("one");
+  await first;
+  assert.equal(await f.read(), "one");
+});
+
+test("a check whose visitor left does not hold up the next one for ever", async () => {
+  const f = setup();
+  void f.read(); // Never answered: the runtime stopped it.
+  f.pass(60_001);
+  const next = f.read();
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.resolve("one");
+  assert.equal(await next, "one");
+});
+
+test("a waiting request makes its own check when the one it watched fails", async () => {
+  const f = setup();
+  const first = f.read(),
+    second = f.read();
+  assert.equal(f.runs.length, 1);
+  f.runs[0]!.reject(timeout);
+  await assert.rejects(first, timeout);
+  await settle();
+  await settle();
+  assert.equal(f.runs.length, 2);
+  f.runs[1]!.resolve("one");
+  assert.equal(await second, "one");
+});
+
+test("the refresh behind a served answer is handed over to outlive the response", async () => {
+  const f = setup();
+  await f.hold("one");
+  f.pass(20_000);
+  const handed: Promise<unknown>[] = [];
+  assert.equal(await f.store.read("feed", f.verify, (refresh) => handed.push(refresh)), "one");
+  assert.equal(handed.length, 1);
+  f.runs[1]!.reject(refused);
+  await handed[0]; // Must not reject: nobody is left to handle it.
+});
+
+test("a check that fails before it waits leaves the next one free to run", async () => {
+  const f = setup();
+  await assert.rejects(
+    f.store.read("feed", () => { throw refused; }, () => {}),
+    refused,
+  );
+  await f.hold("one");
+});
+
+test("20 visitors on an empty store: the first leaves, 19 are answered by at most two checks", async () => {
+  const f = setup();
+  void f.read(); // Its check never ends.
+  const others = Array.from({ length: 19 }, () => f.read());
+  f.pass(2_999);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 1, "they watch the first check for 3 s");
+  f.pass(1);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 2);
+  f.pass(5_000);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 2, "nobody adds a third");
+  f.runs[1]!.resolve("one");
+  assert.deepEqual(await Promise.all(others), Array(19).fill("one"));
+});
+
+test("a first check that was slow, not lost, still answers those who watch it", async () => {
+  const f = setup();
+  const all = Array.from({ length: 5 }, () => f.read());
+  f.pass(3_000);
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(f.runs.length, 2);
+  f.runs[0]!.resolve("one");
+  for (let i = 0; i < 5; i++) await settle();
+  f.runs[1]!.resolve("one");
+  assert.deepEqual(await Promise.all(all), Array(5).fill("one"));
+});
+
+test("at most eight clips are checked at once; the ninth waits for a place", async () => {
+  const f = setup();
+  const eight = Array.from({ length: 8 }, (_, i) => f.read(`clip:${i}`)),
+    ninth = f.read("clip:8");
+  await settle();
+  assert.equal(f.runs.length, 8);
+  void f.read("feed");
+  assert.equal(f.runs.length, 9, "another kind of answer is not held up");
+  f.runs[3]!.resolve("three");
+  assert.equal(await eight[3], "three");
+  await settle();
+  await settle();
+  assert.equal(f.runs.length, 10);
+  f.runs[9]!.resolve("eight");
+  assert.equal(await ninth, "eight");
+});
+
+test("a refresh without a free place is skipped and the answer is still served", async () => {
+  const f = setup();
+  await f.hold("held", "clip:held");
+  for (let i = 0; i < 8; i++) void f.read(`clip:${i}`);
+  f.pass(20_000);
+  assert.equal(await f.read("clip:held"), "held");
+  assert.equal(f.runs.length, 9);
+});
+
+test("a request that never gets a place is refused after 60 s, not held for ever", async () => {
+  const f = setup();
+  for (let i = 0; i < 8; i++) void f.read(`clip:${i}`);
+  f.pass(30_000);
+  const ninth = f.read("clip:8");
+  const refusal = assert.rejects(ninth, { code: "public_result_busy", status: 503 });
+  f.pass(30_000);
+  for (let i = 0; i < 3; i++) await settle();
+  // The first eight are given up only after 60 s, so refill their places.
+  f.pass(1);
+  for (let i = 10; i < 18; i++) void f.read(`clip:${i}`);
+  f.pass(30_000);
+  await refusal;
+});
+
+test("an answer found out of date is not served or brought back by an older check", async () => {
+  const f = setup();
+  await f.hold("old configuration");
+  f.pass(20_000);
+  await f.read(); // An older check, still running.
+  f.pass(1_000);
+  f.store.retire((value) => value === "old configuration", 1_021_000);
+  assert.equal(f.store.peek("feed"), undefined);
+  f.runs[1]!.resolve("old configuration");
+  await settle();
+  assert.equal(f.store.peek("feed"), undefined);
+});
+
+test("an older check that ends late neither replaces nor refuses a newer answer", async () => {
+  const f = setup();
+  f.store.put("feed", "new", 1_000_000);
+  f.store.put("feed", "old", 999_000);
+  f.store.refuse("feed", 999_000);
+  assert.equal(f.store.peek("feed"), "new");
+  f.store.refuse("feed", 1_000_000);
+  f.store.put("feed", "old", 999_000);
+  assert.equal(f.store.peek("feed"), undefined);
+});
+
+test("an incomplete answer is returned once and never stored", async () => {
+  const f = setup();
+  const partial = async (check: { incomplete(): void }) => {
+    check.incomplete();
+    return "partial";
+  };
+  assert.equal(await f.store.read<string>("feed", partial, () => {}), "partial");
+  assert.equal(f.store.peek("feed"), undefined);
+  await f.hold("one");
+  f.pass(20_000);
+  await f.store.refresh<string>("feed", partial);
+  assert.equal(f.store.peek("feed"), "one");
+});

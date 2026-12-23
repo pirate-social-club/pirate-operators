@@ -74,6 +74,17 @@ export class MediaRepository {
     this.db = db;
     this.communityId = communityId;
   }
+  /** Whether this clip was published for everyone, by its own record. A private
+   * clip has the same playback address, so the address never decides it. */
+  async isPublicClip(id: string) {
+    const row = await this.db
+      .prepare(
+        `SELECT 1 AS found FROM community_media WHERE id=? AND community_id=? AND ${publication}`,
+      )
+      .bind(id, this.communityId)
+      .first();
+    return !!row;
+  }
   async get(id: string): Promise<MediaRecord> {
     const row = await this.db
       .prepare("SELECT body FROM community_media WHERE id=? AND community_id=?")
@@ -179,6 +190,21 @@ export class MediaRepository {
         "SELECT body FROM community_media WHERE community_id=? AND id>? ORDER BY id LIMIT ?",
       )
       .bind(this.communityId, after, limit)
+      .all<{ body: string }>();
+    return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
+  }
+  /** Public clips taken down by a person whose files, pins or post are not all
+   * gone yet. Every attempt raises the row's revision, so one that keeps failing
+   * falls behind the others. */
+  async unfinishedPublicRemovals(limit: number): Promise<MediaRecord[]> {
+    const rows = await this.db
+      .prepare(
+        `SELECT body FROM community_media
+         WHERE community_id=? AND ${publication} AND state IN ('withdrawn','revoked')
+           AND json_extract(body,'$.erasePending')=1
+         ORDER BY revision, id LIMIT ?`,
+      )
+      .bind(this.communityId, limit)
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }

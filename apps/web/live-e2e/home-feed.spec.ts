@@ -52,6 +52,8 @@ interface Home {
   hold?: { path: string; until: Promise<void> };
   /** Answer these paths with 503 while listed, with or without their query. */
   down?: Set<string>;
+  /** Answer these paths with 403 while listed. */
+  refused?: Set<string>;
   /** Never answer these paths. */
   silent?: Set<string>;
   /** Optional handler for POST /api/media/:id/revoke. */
@@ -88,6 +90,7 @@ async function home(options: Home = {}) {
     if (options.hold?.path === path + url.search) await options.hold.until;
     if (options.down?.has(path) || options.down?.has(path + url.search))
       return json(res, { error: "down" }, 503);
+    if (options.refused?.has(path)) return json(res, { error: "refused" }, 403);
     if (path === "/.well-known/pirate-client.json")
       return json(res, {
         schema: "pirate.community-client-config/1",
@@ -138,6 +141,10 @@ async function home(options: Home = {}) {
         policyVersion: "pirate.community/1",
         ...options.capabilities,
       });
+    if (path === "/api/logout") {
+      options.signedIn = false;
+      return json(res, { signedOut: true });
+    }
     if (path === "/api/session")
       return options.signedIn
         ? json(res, {
@@ -211,6 +218,8 @@ async function home(options: Home = {}) {
     origin,
     requests,
     revokes,
+    /** What the feed answers from now on. */
+    pages,
     async [Symbol.asyncDispose]() {
       server.closeAllConnections();
       await new Promise((closed) => server.close(closed));
@@ -227,6 +236,10 @@ const playing = (video: Locator) =>
 const plays = (page: Page, n: number) =>
   expect.poll(() => playing(post(page, n).locator("video")));
 const videos = (page: Page) => page.getByRole("region", { name: "Videos" });
+const go = (page: Page, hash: string) =>
+  page.evaluate((next) => {
+    location.hash = next;
+  }, hash);
 const songs = (page: Page) => page.locator("[data-community-post]");
 const swipe = async (page: Page, to: number, key = "ArrowDown") => {
   await expect(post(page, to)).toBeAttached();
@@ -297,6 +310,249 @@ for (const [screen, viewport] of Object.entries(screens)) {
       expect(errors).toEqual([]);
     });
 
+    test("a late answer about the community reads no list again, and the video plays on", async ({
+      page,
+    }) => {
+      let answer!: () => void;
+      await using site = await home({
+        capabilities: { publicVideo: true },
+        hold: {
+          path: "/api/capabilities",
+          until: new Promise<void>((done) => (answer = done)),
+        },
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      const video = (await post(page, 1).locator("video").elementHandle())!;
+      await video.evaluate((element) => {
+        for (const kind of ["pause", "emptied"])
+          element.addEventListener(kind, () => {
+            element.setAttribute("data-stopped", kind);
+          });
+      });
+      const answered = page.waitForResponse("**/api/capabilities");
+      answer();
+      await answered;
+      await page.waitForTimeout(1_000);
+      expect(
+        site.requests.filter((path) => path.startsWith("/api/media/feed")),
+      ).toEqual(["/api/media/feed"]);
+      expect(
+        await video.evaluate((element) => [
+          element.isConnected,
+          element.getAttribute("data-stopped"),
+        ]),
+      ).toEqual([true, null]);
+      await plays(page, 1).toBe(true);
+    });
+    test("the next two videos wait until the first one shows", async ({
+      page,
+    }) => {
+      const path = (n: number) => `/api/media/${VIDEOS[n - 1]!.id}/playback`;
+      let answer!: () => void;
+      await using site = await home({
+        pages: [VIDEOS],
+        hold: {
+          path: path(1),
+          until: new Promise<void>((done) => (answer = done)),
+        },
+      });
+      const asked = () =>
+        [...new Set(site.requests.filter((to) => to.endsWith("/playback")))].sort();
+      await page.goto(site.origin);
+      await expect.poll(asked).toEqual([path(1)]);
+      await page.waitForTimeout(1_000);
+      expect(asked()).toEqual([path(1)]);
+      answer();
+      await plays(page, 1).toBe(true);
+      await expect.poll(asked).toEqual([path(1), path(2), path(3)]);
+      await page.waitForTimeout(1_000);
+      expect(asked()).toEqual([path(1), path(2), path(3)]);
+    });
+    test("Home's list and code are asked for beside the settings, and only once", async ({
+      page,
+    }) => {
+      let answer!: () => void;
+      await using site = await home({
+        hold: {
+          path: "/.well-known/pirate-client.json",
+          until: new Promise<void>((done) => (answer = done)),
+        },
+      });
+      const lists = () =>
+        site.requests.filter((path) => path === "/api/media/feed").length;
+      await page.goto(site.origin);
+      await expect.poll(lists).toBe(1);
+      await expect
+        .poll(() => site.requests.some((path) => path.includes("/home-feed-")))
+        .toBe(true);
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+      answer();
+      await plays(page, 1).toBe(true);
+      expect(lists()).toBe(1);
+    });
+    for (const who of ["a visitor", "a member"]) {
+      test(`${who} gets the posting code ${who === "a member" ? "once the first video shows" : "only by opening it"}`, async ({
+        page,
+      }) => {
+        let answer!: () => void;
+        await using site = await home({
+          signedIn: who === "a member",
+          capabilities: { publicVideo: true, publicVideoPublishing: true },
+          hold: {
+            path: `/api/media/${VIDEOS[0]!.id}/playback`,
+            until: new Promise<void>((done) => (answer = done)),
+          },
+        });
+        const posting = () =>
+          site.requests.some((path) => path.includes("/composer-feature-"));
+        await page.goto(site.origin);
+        await expect(post(page, 1)).toBeAttached();
+        await page.waitForTimeout(1_500);
+        expect(posting()).toBe(false);
+        answer();
+        await plays(page, 1).toBe(true);
+        if (who === "a visitor") {
+          await page.waitForTimeout(1_500);
+          expect(posting()).toBe(false);
+          await go(page, "#/publish");
+        }
+        await expect.poll(posting).toBe(true);
+      });
+    }
+    test("a member who opens posting before the first video shows gets it at once", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        capabilities: { publicVideo: true, publicVideoPublishing: true },
+        silent: new Set([`/api/media/${VIDEOS[0]!.id}/playback`]),
+      });
+      await page.goto(site.origin);
+      await expect(post(page, 1)).toBeAttached();
+      await go(page, "#/publish");
+      await expect
+        .poll(() =>
+          site.requests.some((path) => path.includes("/composer-feature-")),
+        )
+        .toBe(true);
+    });
+    test("a member gets the posting code after 15 seconds if the first video never shows", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        capabilities: { publicVideo: true, publicVideoPublishing: true },
+        silent: new Set([`/api/media/${VIDEOS[0]!.id}/playback`]),
+      });
+      const posting = () =>
+        site.requests.some((path) => path.includes("/composer-feature-"));
+      await page.clock.install();
+      await page.goto(site.origin);
+      await expect(post(page, 1)).toBeAttached();
+      await page.clock.fastForward(10_000);
+      await page.waitForTimeout(1_000);
+      expect(posting()).toBe(false);
+      await page.clock.fastForward(15_000);
+      await expect.poll(posting).toBe(true);
+    });
+    test("a first video that never shows or fails does not hold up the next one", async ({
+      page,
+    }) => {
+      const path = (n: number) => `/api/media/${VIDEOS[n - 1]!.id}/playback`;
+      await using site = await home({
+        pages: [VIDEOS],
+        silent: new Set([path(1)]),
+      });
+      const asked = () =>
+        [...new Set(site.requests.filter((to) => to.endsWith("/playback")))].sort();
+      await page.goto(site.origin);
+      await expect.poll(asked).toEqual([path(1)]);
+      await page.waitForTimeout(1_000);
+      expect(asked()).toEqual([path(1)]);
+      await swipe(page, 2);
+      await expect
+        .poll(asked)
+        .toEqual([path(1), path(2), path(3), path(4)]);
+    });
+    test("a list of twenty never has more than four videos asked for or held", async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      const count = 20;
+      const list = Array.from({ length: count }, (_, i) => {
+        const id = `00000000-0000-4000-8000-0000000001${String(i + 1).padStart(2, "0")}`;
+        return { ...VIDEOS[0]!, id, playbackUrl: `/api/media/${id}/playback` };
+      });
+      await using site = await home({ pages: [list] });
+      // Counted on every change, so nothing in between two swipes is missed.
+      await page.addInitScript(() => {
+        const seen = window as unknown as { mostVideos: number };
+        seen.mostVideos = 0;
+        new MutationObserver(() => {
+          const now = document.querySelectorAll("video").length;
+          seen.mostVideos = Math.max(seen.mostVideos, now);
+        }).observe(document, { childList: true, subtree: true });
+      });
+      const held = () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll("video[src]")].map((video) =>
+            Number(
+              video
+                .closest("[data-media-post]")!
+                .getAttribute("data-media-post")!
+                .slice(-2),
+            ),
+          ),
+        );
+      const furthest = () =>
+        Math.max(
+          ...site.requests
+            .filter((path) => path.endsWith("/playback"))
+            .map((path) => Number(path.split("/")[3]!.slice(-2))),
+        );
+      const from = (first: number, last: number) =>
+        Array.from({ length: count }, (_, i) => i + 1).filter(
+          (n) => n >= first && n <= last,
+        );
+      const at = (n: number) =>
+        expect(
+          page.locator(`[data-media-post="${list[n - 1]!.id}"]`),
+        ).toBeInViewport({ ratio: 0.99 });
+      await page.goto(site.origin);
+      for (let n = 1; n <= count; n++) {
+        if (n > 1) await videos(page).press("ArrowDown");
+        await at(n);
+        await expect.poll(held).toEqual(from(n - 1, n + 2));
+        expect(furthest()).toBeLessThanOrEqual(n + 2);
+      }
+      for (let n = count - 1; n >= 1; n--) {
+        await videos(page).press("ArrowUp");
+        await at(n);
+        await expect.poll(held).toEqual(from(n, n + 2));
+      }
+      expect(
+        await page.evaluate(
+          () => (window as unknown as { mostVideos: number }).mostVideos,
+        ),
+      ).toBeLessThanOrEqual(4);
+    });
+    test("a first list that fails is asked for once more by itself", async ({
+      page,
+    }) => {
+      const down = new Set(["/api/media/feed"]);
+      await using site = await home({ down });
+      const feeds = () =>
+        site.requests.filter((path) => path === "/api/media/feed").length;
+      const failed = page.getByText("Couldn’t load the feed.");
+      await page.goto(site.origin);
+      await expect.poll(feeds).toBe(1);
+      await expect(failed).toHaveCount(0);
+      down.clear();
+      await plays(page, 1).toBe(true);
+      expect(feeds()).toBe(2);
+      await expect(failed).toHaveCount(0);
+    });
     test("a video paused by its viewer plays again when they come back to it", async ({
       page,
     }) => {
@@ -425,7 +681,12 @@ for (const [screen, viewport] of Object.entries(screens)) {
       const down = new Set(["/api/media/feed"]);
       await using site = await home({ down });
       await page.goto(site.origin);
+      const feeds = () =>
+        site.requests.filter((path) => path === "/api/media/feed").length;
       await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      expect(feeds()).toBe(2);
+      await page.waitForTimeout(2_500);
+      expect(feeds()).toBe(2);
       down.clear();
       await page.getByRole("button", { name: "Try again" }).click();
       await plays(page, 1).toBe(true);
@@ -512,7 +773,8 @@ for (const [screen, viewport] of Object.entries(screens)) {
       down.add("/api/media/feed?cursor=3");
       await again.click();
       await plays(page, 1).toBe(true);
-      expect([reads(), reads("?cursor=1")]).toEqual([1, 2]);
+      // Asked for, once more by itself, and once more by its viewer.
+      expect([reads(), reads("?cursor=1")]).toEqual([1, 3]);
 
       await expect(page.getByText("Couldn’t load more.")).toBeVisible();
       expect([reads("?cursor=2"), reads("?cursor=3")]).toEqual([1, 1]);
@@ -639,6 +901,193 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await plays(page, 1).toBe(true);
     });
 
+    for (const who of ["a visitor", "a member"]) {
+      test(`${who} who comes back finds the videos there while they are read again`, async ({
+        page,
+      }) => {
+        const options: Home = { signedIn: who === "a member" };
+        await using site = await home(options);
+        await page.goto(site.origin);
+        await plays(page, 1).toBe(true);
+        await swipe(page, 2);
+        await go(page, "#/community");
+        await expect(videos(page)).toHaveCount(0);
+
+        let answer!: () => void;
+        options.hold = {
+          path: "/api/media/feed",
+          until: new Promise((done) => (answer = done)),
+        };
+        let play!: () => void;
+        const mayPlay = new Promise<void>((done) => (play = done));
+        await page.route(/\/playback$/, async (route) => {
+          await mayPlay;
+          await route.continue();
+        });
+        await go(page, "#/");
+        await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+        // A picture of it, and nothing that plays before the server agrees.
+        await expect(
+          post(page, 2).locator("[data-video-picture] canvas"),
+        ).toBeVisible();
+        expect(await playing(post(page, 2).locator("video"))).toBe(false);
+        play();
+        await plays(page, 2).toBe(true);
+
+        // One is new and one is gone. The one on screen stays and plays on.
+        const element = await post(page, 2).locator("video").elementHandle();
+        // Neither asked for again nor started over: it only ever plays on.
+        await element!.evaluate((video) => {
+          for (const kind of ["emptied", "loadstart"])
+            video.addEventListener(kind, () => {
+              (video as HTMLElement).dataset.startedOver = kind;
+            });
+        });
+        const asked = () =>
+          site.requests.filter(
+            (path) => path === `/api/media/${VIDEOS[1]!.id}/playback`,
+          ).length;
+        const before = asked();
+        site.pages[0] = [VIDEOS[3]!, VIDEOS[0]!, VIDEOS[1]!];
+        answer();
+        await expect(post(page, 4)).toBeAttached();
+        await expect(post(page, 3)).toHaveCount(0);
+        await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+        expect(await element!.evaluate((video) => video.isConnected)).toBe(true);
+        await plays(page, 2).toBe(true);
+        expect(
+          await element!.evaluate(
+            (video) => (video as HTMLElement).dataset.startedOver ?? "",
+          ),
+        ).toBe("");
+        expect(asked()).toBe(before);
+      });
+    }
+
+    test("a video gone since is taken away as soon as the feed says so", async ({
+      page,
+    }) => {
+      await using site = await home();
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      site.pages[0] = [VIDEOS[1]!, VIDEOS[2]!];
+      await go(page, "#/");
+      await expect(post(page, 1)).toHaveCount(0);
+      await expect(page.locator("[data-video-picture]")).toHaveCount(0);
+      await plays(page, 2).toBe(true);
+    });
+
+    test("kept videos outlast a feed that is down, and not one that refuses", async ({
+      page,
+    }) => {
+      const options: Home = { down: new Set(), refused: new Set() };
+      await using site = await home(options);
+      const feeds = () =>
+        site.requests.filter((path) => path === "/api/media/feed").length;
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      options.down!.add("/api/media/feed");
+      let before = feeds();
+      await go(page, "#/");
+      await expect.poll(feeds).toBeGreaterThan(before);
+      await plays(page, 1).toBe(true);
+
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      options.down!.clear();
+      options.refused!.add("/api/media/feed");
+      before = feeds();
+      await go(page, "#/");
+      await expect.poll(feeds).toBeGreaterThan(before);
+      await expect(page.getByText("Couldn’t load the feed.")).toBeVisible();
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+      // Nor is there anything left of them the next time.
+      await go(page, "#/community");
+      options.silent = new Set(["/api/media/feed"]);
+      await go(page, "#/");
+      await expect(page.locator('[data-video-feed="loading"]')).toBeVisible();
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+    });
+
+    test("no still picture of the last video is shown to whoever comes back after signing out", async ({
+      page,
+    }) => {
+      await using site = await home({ signedIn: true });
+      // Counted as they appear, so one that is there for a moment is not missed.
+      await page.addInitScript(() => {
+        const seen = window as unknown as { pictures: number };
+        seen.pictures = 0;
+        new MutationObserver((changes) => {
+          for (const { addedNodes } of changes)
+            for (const node of addedNodes)
+              if (
+                node instanceof Element &&
+                (node.matches("[data-video-picture]") ||
+                  node.querySelector("[data-video-picture]"))
+              )
+                seen.pictures++;
+        }).observe(document, { childList: true, subtree: true });
+      });
+      const pictures = () =>
+        page.evaluate(() => (window as unknown as { pictures: number }).pictures);
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      // The picture is there for the member while they are signed in.
+      await go(page, "#/settings");
+      await expect(videos(page)).toHaveCount(0);
+      await go(page, "#/");
+      await plays(page, 1).toBe(true);
+      const before = await pictures();
+      expect(before).toBeGreaterThan(0);
+
+      await go(page, "#/settings");
+      await page
+        .getByRole("button", { name: "Sign out", exact: true })
+        .filter({ visible: true })
+        .click();
+      await expect(page.getByText("Signed out.")).toBeVisible();
+      await go(page, "#/");
+      await plays(page, 1).toBe(true);
+      expect(await pictures()).toBe(before);
+    });
+
+    test("nothing kept for a member is left after signing out, or after ten minutes", async ({
+      page,
+    }) => {
+      const options: Home = { signedIn: true };
+      await using site = await home(options);
+      await page.clock.install();
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await go(page, "#/settings");
+      await page
+        .getByRole("button", { name: "Sign out", exact: true })
+        .filter({ visible: true })
+        .click();
+      await expect(page.getByText("Signed out.")).toBeVisible();
+      options.silent = new Set(["/api/media/feed"]);
+      await go(page, "#/");
+      await expect(page.locator('[data-video-feed="loading"]')).toBeVisible();
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+
+      // The visitor's own, once read, are kept for ten minutes and no longer.
+      options.silent.clear();
+      await page.reload();
+      await plays(page, 1).toBe(true);
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      await page.clock.fastForward(10 * 60_000 + 1_000);
+      options.silent.add("/api/media/feed");
+      await go(page, "#/");
+      await expect(page.locator('[data-video-feed="loading"]')).toBeVisible();
+      await expect(page.locator("[data-media-post]")).toHaveCount(0);
+    });
+
     test("a community without videos keeps its own page as Home", async ({
       page,
     }) => {
@@ -654,7 +1103,32 @@ for (const [screen, viewport] of Object.entries(screens)) {
         await expect(songs(page)).toHaveCount(2);
         await expect(forYou(page)).toHaveAttribute("aria-current", "page");
       }
-      expect(site.requests).not.toContain("/api/media/feed");
+      // Asked for beside the settings, before they say there are none. The
+      // community's own page does not ask at all.
+      expect(
+        site.requests.filter((path) => path.startsWith("/api/media/")),
+      ).toEqual(["/api/media/feed"]);
+      await expect(videos(page)).toHaveCount(0);
+    });
+
+    // What the server answers after a configuration revision without its Dance policy.
+    test("videos that can be watched but not posted play, and no posting is offered", async ({
+      page,
+    }) => {
+      await using site = await home({
+        signedIn: true,
+        capabilities: { publicVideo: true, publicVideoPublishing: false },
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+
+      await page.goto(`${site.origin}/#/publish`);
+      await expect(
+        page.getByRole("heading", { name: "Publishing isn’t available" }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Post a video", exact: true }),
+      ).toHaveCount(0);
     });
 
     test("until the community answers Home waits, and shows nothing it may take back", async ({
@@ -854,4 +1328,39 @@ test("on a phone nothing over the video overlaps anything else", async ({
   expect(right(title)).toBeLessThanOrEqual(rail.x);
   expect(bottom(title)).toBeLessThanOrEqual(tabs.y);
   expect(bottom(rail)).toBeLessThanOrEqual(tabs.y);
+});
+
+test.describe("with a finger", () => {
+  test.use({ viewport: screens.phone, hasTouch: true, isMobile: true });
+  test("a swipe moves on by exactly one video, and back", async ({ page }) => {
+    await using site = await home();
+    await page.goto(site.origin);
+    await plays(page, 1).toBe(true);
+    const cdp = await page.context().newCDPSession(page);
+    const swipeBy = async (from: number, by: number) => {
+      const send = (type: "touchStart" | "touchMove" | "touchEnd", y?: number) =>
+        cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: y === undefined ? [] : [{ x: 195, y, id: 1 }],
+        });
+      await send("touchStart", from);
+      for (let step = 1; step <= 14; step++)
+        await send("touchMove", from + (by * step) / 14);
+      await send("touchEnd");
+    };
+    for (const [n, from, by] of [
+      [2, 700, -550],
+      [3, 700, -550],
+      [2, 150, 550],
+    ] as const) {
+      await swipeBy(from, by);
+      await expect(post(page, n)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, n).toBe(true);
+      await expect
+        .poll(() =>
+          videos(page).evaluate((list) => list.scrollTop / list.clientHeight),
+        )
+        .toBe(n - 1);
+    }
+  });
 });

@@ -232,6 +232,8 @@ export async function serveV4(
         communityId: song.communityId,
         livePosts: [],
       });
+    if (path === "/api/media/feed")
+      return json({ error: "not_found" }, 404);
     if (path === "/api/feed")
       return json({
         schema: "pirate.community-feed/1",

@@ -27,7 +27,13 @@ import {
 } from "../design-system.ts";
 import type { PublicLivePostView } from "../api-contract.ts";
 import { livePostCard } from "../shell/live-post-card.tsx";
-import type { MediaClient, MediaFeedItem } from "./client.ts";
+import {
+  MediaHttpError,
+  type MediaClient,
+  type MediaFeedItem,
+} from "./client.ts";
+import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts";
+import type { KeptFeed, KeptPicture } from "./kept-feed.ts";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
 
 export interface FeedActivity {
@@ -44,6 +50,9 @@ export interface FeedShare {
 
 /** How many pages with nothing to show are read past without being asked. */
 const PAGES = 5;
+
+/** How long after a first list that failed it is asked for again. */
+const RETRY_MS = 2_000;
 
 /** Full screen on a phone, a 9:16 card on a desktop. */
 const frameClass =
@@ -90,8 +99,11 @@ function FeedVideo(props: {
   context: VerticalFeedPlaceholderContext;
   /** Loaded ahead of the swipe that reaches it. */
   near: boolean;
+  /** Whether its video is asked for, or held. */
+  load: boolean;
   activities: readonly FeedActivity[];
   share: FeedShare;
+  picture?: HTMLCanvasElement;
   onSong: () => void;
   onRevoke?: () => void;
   moreBelowHeader: boolean;
@@ -153,17 +165,23 @@ function FeedVideo(props: {
     >
       <div class="relative flex h-full w-full md:h-auto md:w-auto md:items-end md:gap-5">
         <div class={frameClass}>
-          <FeedVideoPlayer
-            videoUrl={props.item.playbackUrl}
-            isPlaying={playing()}
-            isMuted={muted()}
-            priorityLoad={props.near}
-            onTogglePlay={() => {
-              props.context.markUserInteracted();
-              setPaused(playing());
-            }}
-            onPlayFailed={() => setPaused(true)}
-          />
+          <Show
+            when={props.load}
+            fallback={<div class="h-full w-full bg-black" />}
+          >
+            <FeedVideoPlayer
+              videoUrl={props.item.playbackUrl}
+              isPlaying={playing()}
+              isMuted={muted()}
+              priorityLoad={props.near}
+              picture={props.picture}
+              onTogglePlay={() => {
+                props.context.markUserInteracted();
+                setPaused(playing());
+              }}
+              onPlayFailed={() => setPaused(true)}
+            />
+          </Show>
           {/* What is written over a video stays readable on a bright one. */}
           <div
             aria-hidden="true"
@@ -247,13 +265,22 @@ function FeedMessage(props: {
   );
 }
 
+/** The server said no, which is not the same as not being reached. */
+const refused = (error: unknown) =>
+  error instanceof MediaHttpError &&
+  [401, 403, 404, 410].includes(error.status);
+
 export function MediaFeed(props: {
   client: Pick<MediaClient, "feed">;
+  /** The videos as they were left, for coming back to. */
+  kept?: KeptFeed;
   /** The broadcast that is on now, if there is one. */
   live?: PublicLivePostView;
   /** The video to open on, when it is still among the first ones. */
   startAt?: string;
   onVideo?: (id: string) => void;
+  /** The first video has a frame to show, or there is none to wait for. */
+  onShown?: () => void;
   activities?: (item: MediaFeedItem) => readonly FeedActivity[];
   share: (item: MediaFeedItem) => FeedShare;
   onSong: (item: MediaFeedItem) => void;
@@ -262,28 +289,67 @@ export function MediaFeed(props: {
   moreBelowHeader?: boolean;
   refreshKey?: number;
 }) {
-  const [items, setItems] = createSignal<readonly MediaFeedItem[]>([]),
-    [hasMore, setHasMore] = createSignal(true),
+  const kept = untrack(() => props.kept?.take());
+  const [items, setItems] = createSignal<readonly MediaFeedItem[]>(
+      kept?.items ?? [],
+    ),
+    [picture, setPicture] = createSignal<KeptPicture | undefined>(
+      kept?.picture,
+      { ownedWrite: true },
+    ),
+    [hasMore, setHasMore] = createSignal(kept?.cursor !== null),
     [reading, setReading] = createSignal<"now" | "stopped" | "failed">("now"),
     [active, setActive] = createSignal<string | undefined>(undefined, {
       ownedWrite: true,
     }),
-    [muted, setMuted] = createSignal(true);
+    [muted, setMuted] = createSignal(true),
+    /** The video on screen, once it has a frame to show or has failed. */
+    [begun, setBegun] = createSignal<string | undefined>(undefined, {
+      ownedWrite: true,
+    });
   /** Where to read on from: undefined before the first page, null after the
    * last. Each page moves it, so a failed one is all that is read again. */
-  let cursor: string | null | undefined;
+  let cursor: string | null | undefined = kept?.cursor;
   let busy = false,
     gone = false,
+    retried = false,
     generation = 0;
+  let root: HTMLElement | undefined;
+  /** Set while what is on show has not been read again since it was kept. */
+  let unread: ReturnType<typeof setTimeout> | undefined;
+  function settled() {
+    clearTimeout(unread);
+    unread = undefined;
+  }
   onCleanup(() => {
     gone = true;
+    settled();
+    leavePicture();
   });
+  /** One small frame of the video being left. */
+  function leavePicture() {
+    const id = untrack(active);
+    const video = id ? videoOf(id) : undefined;
+    if (!id || !props.kept || !video?.videoWidth || video.readyState < 2)
+      return;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.min(540, video.videoWidth);
+    canvas.height = Math.round(
+      (canvas.width * video.videoHeight) / video.videoWidth,
+    );
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    props.kept.picture({ id, canvas });
+  }
   /** Reads on to the next page with a new video on it. Videos that can no
    * longer be shown are left out of their page, so one can be empty before the
    * last. After a few of those it stops, and its viewer can have it go on. */
   async function read(reset = false) {
     if (busy || (!reset && cursor === null)) return;
     const readGen = generation;
+    const first = reset || !items().length;
+    const asked = props.kept?.reading();
     busy = true;
     setReading("now");
     const seen = reset ? new Set<string>() : new Set(items().map(({ id }) => id));
@@ -298,6 +364,15 @@ export function MediaFeed(props: {
       }
     } catch {
       if (gone || readGen !== generation) return;
+      // The first list is tried once more by itself. A broadcast is on show
+      // without it, and does not wait for that.
+      if (first && !retried && !props.live) {
+        retried = true;
+        await new Promise((done) => setTimeout(done, RETRY_MS));
+        if (gone || readGen !== generation) return;
+        busy = false;
+        return read(reset);
+      }
       end = "failed";
     }
     if (readGen !== generation) return;
@@ -305,8 +380,77 @@ export function MediaFeed(props: {
     setItems((before) => (reset ? found : [...before, ...found]));
     setHasMore(cursor !== null);
     setReading(end);
+    if (first && asked && end !== "failed" && cursor !== undefined)
+      props.kept?.keep(asked, { items: found, cursor });
+  }
+  /** Reads what was kept again, behind it. The video on screen stays where it
+   * is: whatever is new comes after it. */
+  async function renew(msLeft: number) {
+    const readGen = generation;
+    const asked = props.kept!.reading();
+    const stale = () => gone || readGen !== generation;
+    busy = true;
+    // However this read goes, nothing outlives the time it was kept for.
+    unread = setTimeout(reload, msLeft);
+    let page;
+    try {
+      page = await props.client.feed();
+      if (stale()) return;
+    } catch (error) {
+      if (stale()) return;
+      busy = false;
+      if (refused(error)) empty();
+      setReading("failed");
+      return;
+    }
+    if (page.version !== MEDIA_VERSION) {
+      empty();
+      setReading("failed");
+      return;
+    }
+    // Nothing on this page can be shown, and there are more: start over.
+    if (!page.items.length && page.cursor !== null) return reload();
+    settled();
+    const next = page.items;
+    props.kept!.keep(asked, { items: next, cursor: page.cursor });
+    const watching =
+      active() === props.live?.postId
+        ? livePlace()?.after
+        : (active() ?? items()[0]?.id);
+    const listed = new Map(next.map((item) => [item.id, item]));
+    if (watching && !listed.has(watching)) {
+      // It is gone, so the list starts again without it.
+      setPicture(undefined);
+      setItems([]);
+      await new Promise((done) => setTimeout(done));
+      if (stale()) return;
+      setItems(next);
+    } else {
+      const above = items()
+        .slice(0, index(watching) + 1)
+        .flatMap(({ id }) => listed.get(id) ?? []);
+      const placed = new Set(above.map(({ id }) => id));
+      setItems([...above, ...next.filter(({ id }) => !placed.has(id))]);
+    }
+    cursor = page.cursor;
+    busy = false;
+    setHasMore(cursor !== null);
+    setReading("stopped");
+  }
+  /** Takes everything off the screen and out of memory. */
+  function empty() {
+    settled();
+    generation++;
+    cursor = undefined;
+    busy = false;
+    setPicture(undefined);
+    setItems([]);
+    setHasMore(true);
+    props.kept?.clear();
   }
   function reload() {
+    settled();
+    setPicture(undefined);
     generation++;
     cursor = undefined;
     busy = false;
@@ -315,8 +459,16 @@ export function MediaFeed(props: {
     void read(true);
   }
   onSettled(() => {
-    void read();
+    if (kept) void renew(kept.msLeft);
+    else void read();
   });
+  // Whoever it was kept for has changed: it is not shown to anybody else.
+  createEffect(
+    () => props.kept?.version(),
+    (next, prev) => {
+      if (prev !== undefined && next !== prev && unread !== undefined) reload();
+    },
+  );
   createEffect(
     () => props.refreshKey ?? 0,
     (next, prev) => {
@@ -362,6 +514,51 @@ export function MediaFeed(props: {
     posts().findIndex((post) => post.id === id);
   const near = (id: string) =>
     Math.abs(place(id) - Math.max(0, place(active()))) <= 1;
+  /** The videos that are asked for or held: the one on screen, the two after
+   * it once it shows, and the one before it if it was there already. All
+   * others are let go, so a long list costs no more than a short one. */
+  const held = createMemo<ReadonlySet<string>>((before) => {
+    const rows = posts(),
+      now = Math.max(0, place(active() ?? openOn())),
+      current = rows[now]?.id;
+    // A broadcast has no video of its own to wait for.
+    const shows =
+      !!current && (begun() === current || current === props.live?.postId);
+    return new Set(
+      rows
+        .filter(
+          ({ id }, at) =>
+            at === now ||
+            (at > now && at <= now + 2 && shows) ||
+            (at >= now - 1 && at <= now + 2 && !!before?.has(id)),
+        )
+        .map(({ id }) => id),
+    );
+  });
+  const videoOf = (id: string) =>
+    [...(root?.querySelectorAll<HTMLElement>("[data-media-post]") ?? [])]
+      .find((post) => post.dataset.mediaPost === id)
+      ?.querySelector("video");
+  /** One that failed has nothing more to wait for either. */
+  const hasFrame = (id: string) => {
+    const video = videoOf(id);
+    return !!video && (video.readyState >= 2 || !!video.error);
+  };
+  function onFirstFrame(event: Event) {
+    if (!(event.target instanceof HTMLVideoElement)) return;
+    const id = event.target.closest<HTMLElement>("[data-media-post]")?.dataset
+      .mediaPost;
+    if (id && id === active()) setBegun(id);
+  }
+  createEffect(
+    () =>
+      begun() !== undefined ||
+      (!!props.live && active() === props.live.postId) ||
+      (!items().length && reading() !== "now"),
+    (shows) => {
+      if (shows) props.onShown?.();
+    },
+  );
   // On any other video, a swipe reads on.
   const stuck = () =>
     reading() !== "now" &&
@@ -382,6 +579,8 @@ export function MediaFeed(props: {
           item={item()}
           context={context}
           near={near(id)}
+          load={held().has(id)}
+          picture={picture()?.id === id ? picture()?.canvas : undefined}
           activities={props.activities?.(item()) ?? []}
           share={props.share(item())}
           onSong={() => props.onSong(item())}
@@ -395,6 +594,12 @@ export function MediaFeed(props: {
   );
   return (
     <main
+      ref={(element) => {
+        root = element;
+        // Neither of these bubbles.
+        for (const kind of ["loadeddata", "error"])
+          element.addEventListener(kind, onFirstFrame, true);
+      }}
       class="relative h-[100dvh] bg-background text-foreground md:h-screen"
       data-video-feed={state()}
     >
@@ -429,6 +634,7 @@ export function MediaFeed(props: {
           onEndReached={() => void read()}
           onActivePostChange={(id) => {
             setActive(id);
+            setBegun(hasFrame(id) ? id : undefined);
             if (index(id) >= 0) props.onVideo?.(id);
           }}
           feedLabel="Videos"

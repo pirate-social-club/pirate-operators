@@ -305,6 +305,44 @@ export class CommunitySongController {
     await this.save({ ...accept(reply), pending: null }); // Save even a late canonical reply.
     this.assertActive();
   }
+  /** The server deletes old uploads that were never sent for publishing. The
+   * song stays here, ready to be uploaded again. It keeps its request key:
+   * repeated requests then make one upload, and an upload that does still
+   * exist is handed back instead of a second one being started. */
+  private async forgetUpload() {
+    this.assertActive();
+    const { submissionId, postId, job, cover, ...kept } = this.require();
+    await this.save({
+      ...kept,
+      master: false,
+      stems: { instrumental: false, vocals: false },
+      pending: null,
+      ...(cover ? { cover: { ...cover, stored: false } } : {}),
+    });
+  }
+  /** An upload the list does not show. It holds only the latest twenty, so
+   * missing from it proves nothing. Undefined when the upload is gone. */
+  private async unlisted(draft: CommunitySongDraft) {
+    try {
+      const reply = await this.http<{ submissionId: string; postId: string; state: string }>(
+        `/api/uploads/${draft.submissionId}`,
+      );
+      this.assertActive();
+      if (reply.submissionId !== draft.submissionId) return null;
+      // This read names no job; the one already known stands.
+      return { postId: reply.postId, state: reply.state, jobId: draft.jobId ?? null };
+    } catch (error) {
+      if (
+        draft.jobId ||
+        !(error instanceof CommunityPortError) ||
+        error.status !== 404 ||
+        error.code !== "submission_not_found"
+      )
+        throw error;
+      await this.forgetUpload();
+      return undefined;
+    }
+  }
   private async recoverUploads() {
     const draft = this.require();
     if (!draft.submissionId) return;
@@ -315,15 +353,17 @@ export class CommunitySongController {
     const matches = page.uploads.filter(
       (row) => row.submissionId === draft.submissionId,
     );
+    const row = matches.length ? matches[0] : await this.unlisted(draft);
+    if (row === undefined) return;
     if (
-      matches.length !== 1 ||
-      matches[0].postId !== draft.postId ||
-      (draft.jobId && matches[0].jobId !== draft.jobId)
+      !row ||
+      matches.length > 1 ||
+      row.postId !== draft.postId ||
+      (draft.jobId && row.jobId !== draft.jobId)
     )
       throw new Error(
         "The saved submission could not be confirmed in its account.",
       );
-    const row = matches[0];
     if (row.jobId && !id(row.jobId))
       throw new Error("Canonical job identity is unavailable.");
     const stems = await this.http<{
@@ -342,12 +382,18 @@ export class CommunitySongController {
           value.sha256 === draft.hashes[slot] &&
           value.byteLength === draft.files[slot].size,
       );
+    // The server's answer stands over what this browser saved. An upload with
+    // no job that reads as unfinished holds no recording (it is being cleared
+    // away), and no publish request can have taken it.
+    const unfinished =
+      !draft.jobId && !row.jobId && ["reserved", "uploading"].includes(row.state);
     const master =
-      this.require().master ||
-      ["uploaded", "sealed", ...phases].includes(row.state);
+      !unfinished &&
+      (this.require().master ||
+        ["uploaded", "sealed", ...phases].includes(row.state));
     const pending =
       (draft.pending === "audio" && master) ||
-      (draft.pending === "seal" && row.jobId) ||
+      (draft.pending === "seal" && (row.jobId || unfinished)) ||
       (draft.pending?.startsWith("instrumental-") && sealed("instrumental")) ||
       (draft.pending?.startsWith("vocals-") && sealed("vocals"))
         ? null
@@ -380,6 +426,9 @@ export class CommunitySongController {
     this.progress({ completedFiles, totalFiles: 3 });
   }
   private async prepareSaved() {
+    // First: an upload the server has deleted is forgotten here, and the same
+    // press goes on to make a new one.
+    await this.recoverUploads();
     let draft = this.require();
     if (!draft.submissionId) {
       this.reportUploadProgress(draft);
@@ -400,8 +449,10 @@ export class CommunitySongController {
           };
         },
       );
+      await this.recoverUploads();
+      if (!this.require().submissionId)
+        throw new Error("The new upload could not be confirmed.");
     }
-    await this.recoverUploads();
     await this.saveCover();
     draft = this.require();
     this.reportUploadProgress(draft);

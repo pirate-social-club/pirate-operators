@@ -10,6 +10,8 @@ interface Props {
   readonly priorityLoad: boolean;
   readonly onTogglePlay: () => void;
   readonly onPlayFailed?: () => void;
+  /** Where the video was left, seen until its own first frame covers it. */
+  readonly picture?: HTMLCanvasElement;
 }
 
 const retryDelays = [100, 250];
@@ -32,7 +34,15 @@ export function FeedVideoPlayer(props: Props) {
     timer = undefined;
     pending = false;
   }
-  onCleanup(cancel);
+  onCleanup(() => {
+    cancel();
+    // Out of the page alone, it would go on downloading. Later in this turn,
+    // so whoever is leaving can still take a picture of it.
+    queueMicrotask(() => {
+      video?.removeAttribute("src");
+      video?.load();
+    });
+  });
 
   async function play(attempt = 0) {
     if (!video || !video.paused || pending || timer !== undefined) return;
@@ -59,7 +69,10 @@ export function FeedVideoPlayer(props: Props) {
   }
 
   createEffect(() => props.isMuted, muted => { video.muted = muted; });
-  createEffect(() => props.videoUrl, url => {
+  createEffect(() => props.videoUrl, (url, before) => {
+    // A list that is read again brings the same video in a new object. Only one
+    // that failed is loaded again.
+    if (url === before && !untrack(failed)) return;
     cancel();
     ready = false;
     setLoading(true);
@@ -75,6 +88,13 @@ export function FeedVideoPlayer(props: Props) {
 
   return (
     <div class="relative h-full w-full bg-black">
+      <Show when={failed() ? undefined : props.picture}>
+        {(picture) => (
+          <div class="absolute inset-0 z-10 [&>canvas]:h-full [&>canvas]:w-full [&>canvas]:object-cover" aria-hidden="true" data-video-picture>
+            {picture()}
+          </div>
+        )}
+      </Show>
       <video
         ref={el => { video = el; el.muted = untrack(() => props.isMuted); }}
         class="absolute inset-0 z-20 h-full w-full object-cover"

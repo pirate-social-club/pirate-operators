@@ -178,6 +178,135 @@ function parseCatalogueCursor(
   };
 }
 
+/** The current configuration, as this community's database holds it. No Dance
+ * policy is involved. */
+export async function danceConfigurationFence(
+  db: D1Database,
+  config: CommunityConfig,
+): Promise<DanceFence> {
+  const community = config.communityId;
+  const configRow = await db
+    .prepare(
+      "SELECT manifest_json,manifest_sha256 FROM public_configurations WHERE community_id=? AND revision=?",
+    )
+    .bind(community, config.configurationRevision)
+    .first<{ manifest_json: string; manifest_sha256: string }>();
+  insist(
+    configRow &&
+      canonical(JSON.parse(configRow.manifest_json)) === canonical(config) &&
+      hashText(configRow.manifest_json) === configRow.manifest_sha256,
+    "dance_private_configuration_missing",
+    503,
+  );
+  return {
+    sql: "EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?) AND EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision=? AND manifest_json=? AND manifest_sha256=?) AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)",
+    values: [
+      community,
+      config.app.origin,
+      community,
+      config.configurationRevision,
+      configRow.manifest_json,
+      configRow.manifest_sha256,
+      community,
+      config.configurationRevision,
+    ],
+  };
+}
+
+const ACCOUNT_BINDINGS =
+    "FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id",
+  WALLET_BINDING = "b.namespace='moss' AND b.network=6343";
+
+/** An account that signed in here with its wallet. No Dance policy is involved. */
+export async function activeCommunityAccount(
+  db: D1Database,
+  actor: { accountId: string },
+) {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS active ${ACCOUNT_BINDINGS} WHERE a.account_id=? AND ${WALLET_BINDING}`,
+    )
+    .bind(actor.accountId)
+    .first();
+  return !!row;
+}
+
+/** Those of the given accounts for which activeCommunityAccount says yes, in
+ * one query however many they are. An account that is not in it is not active. */
+export async function activeCommunityAccounts(
+  db: D1Database,
+  accountIds: readonly string[],
+): Promise<ReadonlySet<string>> {
+  const { results } = await db
+    .prepare(
+      `SELECT DISTINCT a.account_id ${ACCOUNT_BINDINGS} WHERE a.account_id IN (SELECT value FROM json_each(?)) AND ${WALLET_BINDING}`,
+    )
+    .bind(JSON.stringify([...new Set(accountIds)]))
+    .all<{ account_id: string }>();
+  return new Set(results.map((row) => row.account_id));
+}
+
+/** The account and wallet binding that signed in, unchanged since. */
+async function signedInAccountFence(
+  db: D1Database,
+  actor: DancePrivateActor,
+): Promise<DanceFence> {
+  const row = await db
+    .prepare(
+      "SELECT a.created_at account_created,b.created_at binding_created FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND b.binding_id=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?",
+    )
+    .bind(actor.accountId, actor.authorId, actor.bindingId, actor.wallet)
+    .first<{ account_created: number; binding_created: number }>();
+  insist(row, "dance_private_account_changed", 403);
+  return {
+    sql: "EXISTS(SELECT 1 FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND a.created_at=? AND b.binding_id=? AND b.created_at=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?)",
+    values: [
+      actor.accountId,
+      actor.authorId,
+      row.account_created,
+      actor.bindingId,
+      row.binding_created,
+      actor.wallet,
+    ],
+  };
+}
+
+interface ControllerSource {
+  db: D1Database;
+  config: CommunityConfig;
+  /** Reads the chain. The controller must still be this one now. */
+  currentConfiguration?: () => Promise<CommunityConfig>;
+}
+async function controllerAuthority(
+  { db, config, currentConfiguration }: ControllerSource,
+  actor: DancePrivateActor,
+  base: DanceFence[],
+) {
+  const fences = [...base, await signedInAccountFence(db, actor)];
+  if (currentConfiguration) {
+    insist(
+      canonical(await currentConfiguration()) === canonical(config),
+      "dance_private_configuration_changed",
+      409,
+    );
+  }
+  const allowed =
+    "controller" in config &&
+    typeof config.controller === "string" &&
+    actor.wallet.toLowerCase() === config.controller.toLowerCase();
+  return { allowed, fences };
+}
+/** Whether this person is the community's present controller, who may take any
+ * public clip down. No Dance policy is involved. */
+export async function publicClipController(
+  source: Required<ControllerSource>,
+  actor: DancePrivateActor,
+) {
+  return controllerAuthority(source, actor, [
+    await danceConfigurationFence(source.db, source.config),
+  ]);
+}
+
 export function createDancePrivateCatalogue(input: {
   db: D1Database;
   config: CommunityConfig;
@@ -292,54 +421,8 @@ export function createDancePrivateCatalogue(input: {
       await configurationFence(),
     ];
   }
-  async function configurationFence(): Promise<DanceFence> {
-    const configRow = await db
-      .prepare(
-        "SELECT manifest_json,manifest_sha256 FROM public_configurations WHERE community_id=? AND revision=?",
-      )
-      .bind(community, config.configurationRevision)
-      .first<{ manifest_json: string; manifest_sha256: string }>();
-    insist(
-      configRow &&
-        canonical(JSON.parse(configRow.manifest_json)) === canonical(config) &&
-        hashText(configRow.manifest_json) === configRow.manifest_sha256,
-      "dance_private_configuration_missing",
-      503,
-    );
-    return {
-      sql: "EXISTS(SELECT 1 FROM application_identity WHERE id=1 AND community_id=? AND community_origin=?) AND EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision=? AND manifest_json=? AND manifest_sha256=?) AND NOT EXISTS(SELECT 1 FROM public_configurations WHERE community_id=? AND revision>?)",
-      values: [
-        community,
-        config.app.origin,
-        community,
-        config.configurationRevision,
-        configRow.manifest_json,
-        configRow.manifest_sha256,
-        community,
-        config.configurationRevision,
-      ],
-    };
-  }
-  async function account(actor: DancePrivateActor) {
-    const row = await db
-      .prepare(
-        "SELECT a.created_at account_created,b.created_at binding_created FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND b.binding_id=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?",
-      )
-      .bind(actor.accountId, actor.authorId, actor.bindingId, actor.wallet)
-      .first<{ account_created: number; binding_created: number }>();
-    insist(row, "dance_private_account_changed", 403);
-    return {
-      sql: "EXISTS(SELECT 1 FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND a.author_id=? AND a.created_at=? AND b.binding_id=? AND b.created_at=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?)",
-      values: [
-        actor.accountId,
-        actor.authorId,
-        row.account_created,
-        actor.bindingId,
-        row.binding_created,
-        actor.wallet,
-      ],
-    } satisfies DanceFence;
-  }
+  const configurationFence = () => danceConfigurationFence(db, config);
+  const account = (actor: DancePrivateActor) => signedInAccountFence(db, actor);
   async function offer(s: DanceSelectedSong): Promise<DanceFence[]> {
     if (!s.offer) return [];
     const row = await db
@@ -577,21 +660,8 @@ export function createDancePrivateCatalogue(input: {
     if (input.operator) return input.operator(actor);
     return checkController(actor, [await configurationFence()]);
   }
-  async function checkController(actor: DancePrivateActor, base: DanceFence[]) {
-    const fences = [...base, await account(actor)];
-    if (input.currentConfiguration) {
-      insist(
-        canonical(await input.currentConfiguration()) === canonical(config),
-        "dance_private_configuration_changed",
-        409,
-      );
-    }
-    const allowed =
-      "controller" in config &&
-      typeof config.controller === "string" &&
-      actor.wallet.toLowerCase() === config.controller.toLowerCase();
-    return { allowed, fences };
-  }
+  const checkController = (actor: DancePrivateActor, base: DanceFence[]) =>
+    controllerAuthority({ ...input, config }, actor, base);
   async function list(
     actor: DancePrivateActor,
     songKey: string,
@@ -858,15 +928,8 @@ export function createDancePrivateCatalogue(input: {
         config.app.origin + "/api/public/posts/" + mapping.postId + "/audio",
     };
   }
-  async function active(actor: { accountId: string }) {
-    const row = await db
-      .prepare(
-        "SELECT 1 AS active FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND b.namespace='moss' AND b.network=6343",
-      )
-      .bind(actor.accountId)
-      .first();
-    return !!row;
-  }
+  const active = (actor: { accountId: string }) =>
+    activeCommunityAccount(db, actor);
   async function publishedSong(songKey: string, revision: number) {
     const row = await db
       .prepare(
@@ -1275,6 +1338,7 @@ export function createDancePrivateCatalogue(input: {
     switchSong,
     songExceptions: () => danceSongExceptions(db, community),
     context,
+    configurationFence,
     account,
     operator,
     publicVideoOperator,
