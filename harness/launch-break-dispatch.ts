@@ -93,7 +93,7 @@ export async function dispatch(ctx: Context, records: Records) {
     await mkdir(attempt, { mode: 0o700 });
     await withBreakJournal(attempt, hash(p.review), async run => {
       await run("inventory", "once", async () => {
-        io.notice("Guide 1338. Fresh catalog and inventory attempt " + number);
+        io.notice("Prove that nobody else writes to the catalog. Fresh catalog and inventory attempt " + number);
         for (const name of files) await rename(join(stateDir, name), join(attempt, "previous-" + name));
         for (const name of ["capture-time", "config", "inventory", "candidate", "initial", "empty", "bootstrap"])
           if (existing.includes(name + ".json")) await rename(path(name), join(attempt, "previous-" + name + ".json"));
@@ -118,7 +118,7 @@ export async function dispatch(ctx: Context, records: Records) {
         check(captured.writer === reviewed.writer && hashJson(captured.otherCatalogs) === hashJson(object(reviewed.others).otherCatalogs));
       }, evidence(path("empty"), inventory, catalog, cfg, state("installation"), path("capture-time")));
       await run("plan", "once", async () => {
-        io.notice("Guide 1373. Compare the exact bootstrap plan.");
+        io.notice("Deploy once. Compare the exact bootstrap plan.");
         const intent = await read(state("installation"));
         const validUntilMs = Number((await read(path("capture-time"))).at) + 7200000;
         await createJSON(dir, "bootstrap", { ...template, target: { ...template.target, profileHash },
@@ -126,14 +126,14 @@ export async function dispatch(ctx: Context, records: Records) {
       }, evidence(file));
       const { log, commitment, planDigest, approval, stamp } = await verify();
       await run("review", "once", async () => {
-        io.notice("Guide 1394. Require fresh custody and absence of all resource names.");
+        io.notice("Deploy once. Require fresh custody and absence of all resource names.");
         check(await verifyCustody(catalog, cfg) === (await read(catalog)).evidenceDigest);
         const names = await capture(["names", "--account", accountId]);
         assertVacant(resourcesFor(prefix), object(names.names));
         await createJSON(attempt, "comparisons", { rows: log.rows, vacant: true, accountDigest: hashJson(names.names) });
       });
       await run("deploy", "once", async () => {
-        io.notice("Guide 1399. One deployment dispatch.");
+        io.notice("Deploy once. Running launch-deploy.");
         const reply = await io.command("launch-deploy", ["--plan", file, "--approval", approval, "--commitment", commitment]);
         check(reply.action === "deploy" && reply.commitment === commitment && reply.planDigest === planDigest &&
           reply.approval === approval);

@@ -83,23 +83,41 @@ export function windowOpen(terms: Row) {
 
 export async function verifySelection(ctx: Pick<Context, "plan" | "dir" | "source" | "community" | "io">, binding: Row, selection: Row, audit: Audit) {
   const { plan: p, dir, source, community } = ctx, r = p.rules;
-  exact(object(r), ["release", "communityId", "name", "owner", "publisher", "policy", "origin", "learning", "termsDigest",
+  exact(object(r), ["tools", "release", "workers", "folders", "communityId", "name", "owner", "publisher", "policy", "origin", "learning", "termsDigest",
     "fixed", "receiver", "runtime", "bootstrap", "cloud", "bindings", "migrations", "catalog", "machine", "accounts"]);
   const { compare } = audit, release = object(r.release), catalog = object(r.catalog);
-  exact(release, ["sourceHead", "sourceTree", "listSha256", "artifactDigest", "sourceDigest", "alchemy", "publishing", "recognition"]);
-  for (const key of ["sourceHead", "sourceTree"]) check(typeof release[key] === "string" && /^[0-9a-f]{40}$/.test(release[key]));
-  for (const key of ["listSha256", "artifactDigest", "sourceDigest"]) check(typeof release[key] === "string" && rawDigest(release[key]));
-  for (const key of ["publishing", "recognition", "alchemy"]) bytes32(release[key]);
+  const tools = object(r.tools), workers = object(r.workers);
+  exact(tools, ["sourceHead", "sourceTree", "listSha256"]);
+  exact(release, ["sourceHead", "sourceTree", "artifactDigest", "sourceDigest"]);
+  exact(workers, ["publishing", "recognition", "alchemy"]);
+  for (const record of [tools, release]) for (const key of ["sourceHead", "sourceTree"])
+    check(typeof record[key] === "string" && /^[0-9a-f]{40}$/.test(record[key]));
+  check(typeof tools.listSha256 === "string" && rawDigest(tools.listSha256));
+  bytes32(release.artifactDigest);
+  bytes32(release.sourceDigest);
+  for (const value of Object.values(workers)) bytes32(value);
   const accounts = object(r.accounts);
   exact(accounts, ["clientId", "identityId", "operatorAccount", "operatorProfile"]);
   check(Object.values(accounts).every(id => typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id)) &&
     accounts.identityId !== accounts.operatorAccount && accounts.clientId !== accounts.operatorAccount);
   compare("machine", "recipe", machinePolicy(p.prefix, p.automationProject, p.cloudTokenId), "seal", r.machine);
-  const tools = await source("tools");
-  compare("tools", "seal", { sourceHead: release.sourceHead, sourceTree: release.sourceTree, listSha256: release.listSha256 },
-    "release-report", { sourceHead: tools.sourceHead, sourceTree: tools.sourceTree, listSha256: tools.listSha256 });
-  compare("release", "seal", { listSha256: release.listSha256, alchemy: release.alchemy,
-    publishing: release.publishing, recognition: release.recognition }, "verified-files", await ctx.io.release(p));
+  const folders = object(r.folders), tested = await source("testedTools");
+  exact(folders, ["tested", "handoff"]);
+  check(folders.tested !== folders.handoff && Object.values(folders).every(path =>
+    typeof path === "string" && path.startsWith("/") && path.endsWith("/operator-tools")));
+  check(tested.schema === "pirate.operator-tools/1" && typeof tested.listSha256 === "string" && rawDigest(tested.listSha256));
+  compare("testedTools", "sealed-release", { sourceHead: release.sourceHead, sourceTree: release.sourceTree },
+    "tested-operator-tools-report", { sourceHead: tested.sourceHead, sourceTree: tested.sourceTree });
+  const report = await source("tools"), manifest = await source("release");
+  check(report.schema === "pirate.operator-tools/1" && manifest.schema === "pirate.linux-web2-release-build-manifest/1" &&
+    manifest.profile === "web2-first-song/1");
+  compare("tools", "seal", tools, "operator-tools-report", {
+    sourceHead: report.sourceHead, sourceTree: report.sourceTree, listSha256: report.listSha256 });
+  compare("release", "seal", release, "release-build-manifest", {
+    sourceHead: manifest.sourceHead, sourceTree: manifest.sourceTree,
+    artifactDigest: manifest.artifactDigest, sourceDigest: manifest.sourceDigest });
+  compare("files", "seal+tested-tools-report", { folders, testedListSha256: tested.listSha256,
+    listSha256: tools.listSha256, ...workers }, "verified-files", await ctx.io.release(p));
   compare("runtime", "recipe", runtime, "seal", r.runtime);
   compare("bindings", "release-contract", bindings, "seal", r.bindings);
   compare("migrations", "release-contract", migrations, "seal", r.migrations);

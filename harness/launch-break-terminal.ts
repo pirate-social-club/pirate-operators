@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { authenticateInstalledWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
@@ -11,6 +11,8 @@ import { preparedDeliveryModule } from "./managed-configuration-delivery.ts";
 import { recognizeDenial } from "./launch-break-approvals.ts";
 import { check, fresh } from "./launch-break-inputs.ts";
 import { setTimeout } from "node:timers/promises";
+import { join } from "node:path";
+import { pinnedJSON } from "./launch-cli.ts";
 import { fileURLToPath } from "node:url";
 import { bytes32, hashText, hashJson, insist, object } from "../packages/community/common.ts";
 import { infisicalTarget } from "../packages/community/infisical-target.ts";
@@ -19,6 +21,7 @@ import { openInfisicalCli } from "./launch-deploy.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import type { Ports } from "./launch-break-inputs.ts";
 
+const handoff = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
 const login = ["PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "INFISICAL_PROFILE"];
 function environment() {
@@ -38,7 +41,7 @@ export function lostRead(result: { status: number | null; signal: string | null;
 // Never relay a child stream, argv, SDK exception or provider message.
 function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, input = "", readOnly = false) {
   const result = spawnSync(program, args, { input, encoding: "utf8", env, timeout: readOnly ? 60000 : 30 * 60_000,
-    maxBuffer: 16 * 1024 ** 2, cwd: fileURLToPath(new URL("../", import.meta.url)) });
+    maxBuffer: 16 * 1024 ** 2, cwd: process.cwd() });
   if (readOnly && lostRead(result))
     return { connectionLost: true };
   insist(!result.error && !result.signal, "break_interrupted");
@@ -89,14 +92,25 @@ export const terminal: Ports = {
   async release(plan) {
     const env = environment();
     check(env.INFISICAL_PROFILE === object(plan.rules.accounts).operatorProfile);
-    const root = fileURLToPath(new URL("../", import.meta.url));
-    const listSha256 = hash(await readFile(root + "SHA256SUMS"));
-    check(listSha256 === object(plan.rules.release).listSha256 && process.cwd() === root.slice(0, -1));
-    const result = spawnSync("/usr/bin/sha256sum", ["--check", "--strict", "--quiet", "SHA256SUMS"],
-      { cwd: root, env: {}, timeout: 120000, stdio: "ignore" });
-    check(result.status === 0);
+    const tested = process.cwd(), folders = object(plan.rules.folders);
+    check(tested === folders.tested && handoff === folders.handoff && tested !== handoff &&
+      await realpath(tested) === tested && await realpath(handoff) === handoff &&
+      process.execPath === join(tested, "bin/node"));
+    const verify = async (root: string, expected: unknown) => {
+      const digest = hash(await readFile(join(root, "SHA256SUMS")));
+      check(digest === expected);
+      const result = spawnSync("/usr/bin/sha256sum", ["--check", "--strict", "--quiet", "SHA256SUMS"],
+        { cwd: root, env: {}, timeout: 600000, stdio: "ignore" });
+      check(result.status === 0);
+      return digest;
+    };
+    const pin = plan.pins.testedTools;
+    const report = await pinnedJSON(pin.path, pin.sha256);
+    const listSha256 = await verify(handoff, object(plan.rules.tools).listSha256);
+    const testedListSha256 = await verify(tested, report.listSha256);
     const workers = await loadWorkerBuild(plan.pins.workers);
-    return { listSha256, alchemy: hashText(await readFile(root + "apps/managed-moderation/alchemy.run.ts", "utf8")),
+    return { listSha256, testedListSha256, folders: { handoff, tested },
+      alchemy: hashText(await readFile(tested + "/apps/managed-moderation/alchemy.run.ts", "utf8")),
       publishing: hashText(workers.publishing), recognition: hashText(workers.recognition) };
   },
   async activation(config, packet, sealDigest) {
@@ -123,7 +137,7 @@ export const terminal: Ports = {
       check(profile.bundles[index]?.sha256 === digest && profile.configurationDelivery[kind] === delivered.digest);
       return digest;
     });
-    check(profile.sourceHashes["apps/managed-moderation/alchemy.run.ts"] === object(plan.rules.release).alchemy &&
+    check(profile.sourceHashes["apps/managed-moderation/alchemy.run.ts"] === object(plan.rules.workers).alchemy &&
       !object(profile).operatorSigning && profile.identity.prefix === plan.prefix);
     const { prefix, publishing, recognition, trust, admissionMigrationName, admissionWindowRotationMigrationName,
       recognitionMigrationName, recognitionOperationsMigrationName } = profile;
@@ -138,10 +152,12 @@ export const terminal: Ports = {
       const read = await openInfisicalCli("https://app.infisical.com", env);
       const value = await read({ projectId: capture.automationProject, secretName,
         secretPath: "/services/" + capture.prefix + "/automation", environment: "staging" });
-      return invoke(process.execPath, ["harness/launch-evidence-capture.ts", ...args],
+      const script = join(args[0] === "names" ? handoff : process.cwd(), "harness/launch-evidence-capture.ts");
+      return invoke(process.execPath, [script, ...args],
         { PATH: "/usr/bin:/bin", [secretName]: value });
     }
-    return invoke(process.execPath, ["harness/" + name + ".ts", ...args], env);
+    const root = name === "launch-managed-login" ? handoff : process.cwd();
+    return invoke(process.execPath, [join(root, "harness/" + name + ".ts"), ...args], env);
   },
   async approvals(plan) {
     const target = infisicalTarget("https://app.infisical.com", "staging");

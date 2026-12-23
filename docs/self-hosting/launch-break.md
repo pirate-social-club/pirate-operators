@@ -2,18 +2,31 @@
 
 This is a rehearsal path for the [bare server guide](../BARE-SERVER-GUIDE.md). The guide's restrictions on service keys and recognition signing still apply. The program has no authority to approve for an owner. The operator must already have authority for the existing issuer commands. Never widen a login to get past a refusal.
 
-Run from the verified operator tools directory, with the guide's `clean_env`, signed-in operator profile, core dumps disabled and private files. Use an administrator SSH alias with a verified host key. Batch access must already work without agent forwarding, passwords or new privileges. The administrator must have prepared `$HOME/server.env` for the same site and be able to run the guide's noninteractive commands. The two machine login values must already be in the operator project's bootstrap folder for the publishing prefix. Keep them out of the shell.
+## Keep two verified folders
 
-Complete steps 1 through 7, approval 1 and the registration plan as usual. Get the review of the registration preview before arming. Prepare the file below and check every input before opening registration. Before arming, run the local check. It reads the private inputs, preview and first rights statement, verifies the installed release and creates no journal. It does not contact the site or check provider access.
+Keep the tested release and its original operator tools together. The release builder packs a second operator archive from the separately approved commit containing the #416 merge. Review the two commits independently. Verify each archive by its own independently delivered SHA-256 before unpacking, and check the complete checksum list in each folder as in step 1 of the guide. Never unpack over the tested folder.
+
+| Folder | Use |
+| --- | --- |
+| `$TOOLS_PARENT/operator-tools` | Tools of the tested release. Keep this as the working directory. Use its Node executable and all original setup commands here, including plan, arm, disarm, the second health check and opening the site. |
+| `$BREAK_TOOLS_PARENT/operator-tools` | Newer packed tools for the break only. Use its absolute entry point below. Leave this folder out of PATH. |
+
+The break uses the newer driver, account listing and client ID check. It runs the existing registration, package, deployment and machine commands from the tested folder. Registration and deployment both record absolute dependency paths. Keep both folders unchanged for the whole handoff.
+
+Use the signed-in operator profile for both calls. An Infisical administrator inspects rights separately and handles an authorized paste if needed. Never sign in as administrator to run the program. The server administrator SSH alias is independent of the Infisical login.
+
+Run from `$TOOLS_PARENT/operator-tools`, with the guide's `clean_env`, signed-in operator profile, core dumps disabled and private files. Use an administrator SSH alias with a verified host key. Batch access must already work without agent forwarding, passwords or new privileges. The administrator must have prepared `$HOME/server.env` for the same site and be able to run the guide's noninteractive commands. The two machine login values must already be in the operator project's bootstrap folder for the publishing prefix. Keep them out of the shell.
+
+Complete steps 1 through 7, approval 1 and the registration plan as usual. Get the review of the registration preview before arming. Prepare the file below and check every input before opening registration. Run the check before the timed setup and before arming. It verifies both installed folders, the private inputs, preview and first rights statement. It makes a read-only SSH query using the administrator alias, server.env and sudo. Only a saved registration state of `waiting` passes. It creates no journal and does not check provider access.
 
 ```sh
-clean_env node harness/launch-break.ts --check "$BREAK_PLAN" "$BREAK_PLAN_SHA256" "$LOOK" "$LOOK_SHA256"
+clean_env node "$BREAK_TOOLS_PARENT/operator-tools/harness/launch-break.ts" --check "$BREAK_PLAN" "$BREAK_PLAN_SHA256" "$LOOK" "$LOOK_SHA256"
 ```
 
 Only after that check and the normal arm and observation succeed, start the command in an attended terminal while the owner completes approval 2.
 
 ```sh
-clean_env node harness/launch-break.ts "$BREAK_PLAN" "$BREAK_PLAN_SHA256" "$LOOK" "$LOOK_SHA256"
+clean_env node "$BREAK_TOOLS_PARENT/operator-tools/harness/launch-break.ts" "$BREAK_PLAN" "$BREAK_PLAN_SHA256" "$LOOK" "$LOOK_SHA256"
 ```
 
 The second argument is the reviewed SHA-256 of the exact private plan file, 64 lowercase hex digits without a prefix. Obtain it independently. Keep the plan and its digest unchanged on resume. The last two arguments name the administrator’s rights statement and its independently provided digest. Do not mix this run with the manual commands or start another run for the same registration.
@@ -43,7 +56,8 @@ Every entry of `pins` contains exactly `path` and `sha256`. Use absolute paths a
 | `credential` | Public credential reference and hash from step 8 |
 | `services`, `binding`, `values` | `SERVICES`, final `BINDING_FILE`, `JOURNAL_VALUES` |
 | `terms` | `TERMS` accepted by both the owner and reviewer |
-| `tools` | Private copy of the release operator tools report, including commit, tree and checksum list digest |
+| `tools`, `testedTools` | Private copies of `operator-tools.json` from the newer break archive and the original tested archive, respectively |
+| `release` | The tested server’s `release-build-manifest.json` |
 | `others`, `catalog`, `workers` | Reviewed `OTHER_CATALOGS`, original `ACRCLOUD_READBACK`, release `WORKERS` |
 
 Have the reviewer verify the file hashes against the accepted terms digest, trust records, approved role plan, release and dedicated catalog assignment. Keep the signed list of all outside writers. The program cannot observe outside access. Pinning the whole file map authorizes applying the guide's registration and recognition recipes to this one registration. If that review has not happened, stop before arming.
@@ -54,7 +68,10 @@ The reviewer supplies the plan digest by a separate route. The command cannot ma
 
 | Field in `rules` | Required source |
 | --- | --- |
-| `release` | Operator report `sourceHead`, `sourceTree`, `listSha256`. Host release `artifactDigest`, `sourceDigest`. Canonical text hashes of `alchemy` (the managed stack source), `publishing` and `recognition` (unconfigured Worker modules), including `0x`. |
+| `tools` | Newer break archive report’s `sourceHead`, `sourceTree` and `listSha256` |
+| `release` | Tested release manifest’s `sourceHead`, `sourceTree`, `artifactDigest` and `sourceDigest`. Both release digests include `0x`. The original tools report must match the release commit and tree. |
+| `folders` | Absolute expanded paths `tested` and `handoff` to the two operator-tools directories above, in that order |
+| `workers` | Text hashes of the tested `alchemy` stack source and the `publishing` and `recognition` Worker modules before configuration, including `0x` |
 | `name`, `origin`, `communityId`, `owner`, `publisher`, `policy` | Reviewed site and registration preview, controller wallet and full admission policy from the pinned request |
 | `learning`, `termsDigest` | Exact learning contract from the pinned services file and canonical digest of accepted terms |
 | `fixed` | Guide CONFIG with all trust, policy, ID and path fields and confirmation `included`. Omit only `profileHash`, `registrationDigest`, `planId`, `planDigest`, `draftDigest` and `custody`. |
@@ -96,7 +113,7 @@ Allow at most 22 hours since inspection when deploying and 24 hours at a write. 
 
 ## During the handoff
 
-The program waits for saved registration from this enrollment. Until containment is confirmed, registration may be open. On interruption follow the guide’s immediate disarm procedure. Never rearm after a send. Keep all four owner approvals separate. The program never opens an owner session.
+The program waits for saved registration from this enrollment. Until containment is confirmed, registration may be open. On interruption see “Approval 2, Install on this server”. Close registration from the tested release folder with `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`. Never rearm after a send. Keep all four owner approvals separate. The program never opens an owner session.
 
 The operator can create only the exact absent approvals under the reviewed rules. The machine login lists and reads back each value at version one. Without an existing write right, arrange for the administrator to be available before the group starts. Obtain t5gz approval of the printed block digest before pasting. Create only the missing names at the displayed destination. Never import with overwrite enabled. The digest covers the single JSON line without the newline. Do not log the block. The program waits for exact readback. A held request or unclear response requires reconciliation, with no second write. A loss between a clear refusal and saving its record also requires a person.
 
@@ -116,8 +133,8 @@ This is the sole exception to keeping the manual procedure separate. A lost repl
 
 | Guide command in step 9 | Input and required output |
 | --- | --- |
-| `clean_env node harness/launch-key-custody.ts registration` with all arguments at lines 1236–1237 | Use `registration.json` for `REGISTRATION_JSON` and `signed-registration.json` for `SIGNED_REGISTRATION`. |
-| `clean_env node harness/launch-key-custody.ts recognition` with all arguments at lines 1261–1267 | Use the verified registration and `recognition.json` for `RECOGNITION_BODY`. Set `SIGNED_RECOGNITION` to `signed-recognition.json`. |
-| `clean_env node harness/launch-key-custody.ts seal "${CUSTODY_PINS[@]}" "${MACHINE_ARGS[@]}"` at line 1454 | Keep `config.json`, the same commitment and unexpired seal authorization. The output is `state/sealed.json`. |
+| `clean_env node harness/launch-key-custody.ts registration` with all arguments in “Sign the registration” | Use `registration.json` for `REGISTRATION_JSON` and `signed-registration.json` for `SIGNED_REGISTRATION`. |
+| `clean_env node harness/launch-key-custody.ts recognition` with all arguments in “Sign the recognition settings” | Use the verified registration and `recognition.json` for `RECOGNITION_BODY`. Set `SIGNED_RECOGNITION` to `signed-recognition.json`. |
+| `clean_env node harness/launch-key-custody.ts seal "${CUSTODY_PINS[@]}" "${MACHINE_ARGS[@]}"` in “Initialize and seal” | Keep `config.json`, the same commitment and unexpired seal authorization. The output is `state/sealed.json`. |
 
-Use absolute paths in those variables. The line references use revision `3af61519`. After the correct file is restored, start the same handoff call again. The program checks the saved signature and contents before continuing.
+Use absolute paths in those variables. After the correct file is restored, start the same handoff call again. The program checks the saved signature and contents before continuing.

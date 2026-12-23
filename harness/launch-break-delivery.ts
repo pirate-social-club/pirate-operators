@@ -28,6 +28,7 @@ export async function deliver(ctx: Context, records: Records) {
     const result = await io.command("launch-managed-login", ["--installation", installationId, operation,
       "--login-project", projectId, "--config", cfg, "--commitment", commitment, "--project", automationProject,
       "--client-id-sha256", hash(String(object(p.rules.accounts).clientId)),
+      "--tested-tools-list-sha256", String((await source("testedTools")).listSha256),
       ...(operation === "seal" ? records.custody : [])]);
     if (operation === "seal") {
       check(result.ok === true && result.command === operation && result.keyRemoved === true &&
@@ -53,7 +54,7 @@ export async function deliver(ctx: Context, records: Records) {
     }
     await remember(dir, "deployed-comparisons", { rows: audit.rows });
   }, evidence(state("deployment-verified"), path("deployed-comparisons")));
-  io.notice("Deployment verified. Revoke the creation token (guide 1402).");
+  io.notice("Deployment verified. See Deploy once and revoke the creation token.");
   const guard = await approvals("initial");
   await step("databases", "repeat", async () => {
     const id = fresh(), args = ["--config", cfg, "--publishing", path(id + "-publishing"),
@@ -70,7 +71,7 @@ export async function deliver(ctx: Context, records: Records) {
     // successful proof, and bind the step to the stable signed anchors.
     await createJSON(dir, id + "-journal", result);
     await remember(dir, "journal-check", { publishing: expected.publishing, recognition: expected.recognition });
-    io.notice("The journal verified both empty databases (guide 1451).");
+    io.notice("Initialize and seal. The journal verified both empty databases.");
   }, evidence(path("journal-check")));
 
   await step("init", "repeat", async () => machine("init"), evidence(state("initialized")), () => guard("init"));
@@ -112,7 +113,7 @@ export async function deliver(ctx: Context, records: Records) {
     check(result.sealDigest === sealDigest && result.admitted === false);
   });
   await step("receipt", "repeat", async () => {
-    io.notice("Owner may select Review limits. Wait for the saved receipt before approval 3 (guide 1496).");
+    io.notice("Owner may select Review limits. Wait for the saved receipt before approval 3 in Turn on publishing.");
     for (;;) {
       const receipt = await io.host(p, "receipt", { receiver, packet });
       if (receipt.error === "install_receipt_unavailable") {
@@ -147,5 +148,5 @@ export async function deliver(ctx: Context, records: Records) {
   const finish = await approvals("finish");
   await step("attach", "repeat", async () => machine("attach"), evidence(path("attach-1")), () => finish("attach"));
   await step("health", "repeat", async () => machine("health"), evidence(path("health-1")), () => finish("health"));
-  io.notice("Publishing health confirmed. Revoke the creation token. Continue at guide 1529 before approval 4.");
+  io.notice("Publishing health confirmed. Revoke the creation token. Continue at Approval 4, Turn on Study, Karaoke, and Dance.");
 }

@@ -8,7 +8,7 @@ import type { Look } from "./launch-break-approvals.ts";
 import type { Step } from "./launch-break-journal.ts";
 
 export const sources = ["request", "policy", "rolePlan", "identities", "serviceTrust", "inputsTrust",
-  "credential", "services", "binding", "values", "terms", "others", "catalog", "tools", "workers"] as const;
+  "credential", "services", "binding", "values", "terms", "others", "catalog", "tools", "testedTools", "release", "workers"] as const;
 export type Source = typeof sources[number];
 type Row = Record<string, unknown>;
 export interface BreakPlan {

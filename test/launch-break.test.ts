@@ -17,7 +17,7 @@ import { runBreak } from "../harness/launch-break.ts";
 // Use the real file and resume paths.
 // Only the command, provider and terminal boundaries are simulated.
 const forbidden: Record<string, string> = {
-  owner: "sign", publisher: "sign", policy: "sign", origin: "sign", learning: "sign", terms: "sign",
+  swapped: "sign", tested: "sign", wrongFolder: "sign", owner: "sign", publisher: "sign", policy: "sign", origin: "sign", learning: "sign", terms: "sign",
   folder: "sign", binding: "sign", tracks: "sign", capture: "sign", others: "sign", name: "sign",
   release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
   extraBinding: "init", bundle: "init", generation: "stage", credential: "stage", profile: "stage",
@@ -47,12 +47,19 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
   await save(join(dir, "preview.json"), preview);
   const review = hashJson(preview);
   const tools = { sourceHead: "a".repeat(40), sourceTree: "b".repeat(40), listSha256: "c".repeat(64) };
-  const release = { ...tools, artifactDigest: "d".repeat(64), sourceDigest: "e".repeat(64),
-    alchemy: id, publishing: id, recognition: id };
+  const release = { sourceHead: "d".repeat(40), sourceTree: "e".repeat(40),
+    artifactDigest: "0x" + "d".repeat(64), sourceDigest: "0x" + "e".repeat(64) };
+  const folders = { tested: "/tested/operator-tools", handoff: "/handoff/operator-tools" };
+  const testedTools = { schema: "pirate.operator-tools/1", sourceHead: release.sourceHead,
+    sourceTree: release.sourceTree, listSha256: "f".repeat(64) };
+  const workers = { alchemy: id, publishing: id, recognition: id };
   const host = { schema: "pirate.linux-web2-install-plan/1", installationId: site, generation: 1,
     planId: "web2-" + id.slice(2), releaseArtifactDigest: release.artifactDigest, releaseSourceDigest: release.sourceDigest,
     draft: { name: site, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
-  const files = { tools,
+  const files = {
+    testedTools: scenario === "tested" ? { ...testedTools, sourceHead: tools.sourceHead } : testedTools,
+    tools: { schema: "pirate.operator-tools/1", ...tools },
+    release: { schema: "pirate.linux-web2-release-build-manifest/1", profile: "web2-first-song/1", ...release },
     request: { journal: dir, selection: { hostInstallationId: site, trust, preparation: input.plan } },
     policy: {}, rolePlan: { prefix, projectId: "11111111-1111-1111-1111-111111111111",
       automationProjectId: "22222222-2222-2222-2222-222222222222" }, identities: {}, serviceTrust: trust, inputsTrust: trust,
@@ -90,7 +97,7 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
     secrets: { siteUrl: "https://app.infisical.com", projectId: base.projectId,
       automationProjectId: base.automationProject, environment: "staging", locations } };
   const cloud = resourcesFor(prefix);
-  const rules = { release, communityId: id, name: site, owner: config.controller, publisher: config.publisher, policy: "owner",
+  const rules = { tools, release, workers, folders, communityId: id, name: site, owner: config.controller, publisher: config.publisher, policy: "owner",
     origin: config.app.origin, learning: "learning", termsDigest: hashJson(files.terms), fixed, receiver, runtime, bootstrap, cloud,
     bindings, migrations, accounts: { clientId: "client", operatorAccount: "operator", identityId: "machine", operatorProfile: "profile" },
     machine: machinePolicy(prefix, base.automationProject, base.cloudTokenId),
@@ -99,6 +106,11 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
   const plan = { ...base, rules: structuredClone(rules) };
   const wrong = "0x" + "2".repeat(64);
   const r = plan.rules;
+  if (scenario === "swapped") {
+    [r.tools.sourceHead, r.release.sourceHead] = [r.release.sourceHead, r.tools.sourceHead];
+    [r.tools.sourceTree, r.release.sourceTree] = [r.release.sourceTree, r.tools.sourceTree];
+  }
+  if (scenario === "wrongFolder") r.folders.tested = r.folders.handoff;
   if (scenario === "owner") r.owner = "other";
   if (scenario === "publisher") r.publisher = "other";
   if (scenario === "policy") r.policy = "other";
@@ -111,7 +123,7 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
   if (scenario === "capture") r.catalog.seenAtMs--;
   if (scenario === "others") Object.assign(r.catalog.others, { otherCatalogs: [{ worker: "other" }] });
   if (scenario === "name") host.draft.name = "different";
-  if (scenario === "release") host.releaseSourceDigest = "f".repeat(64);
+  if (scenario === "release") host.releaseSourceDigest = "0x" + "f".repeat(64);
   if (scenario === "trust") r.fixed.hostTrust.spki = "another";
   const path = join(dir, "plan.json"), pin = await save(path, plan);
   let look = join(dir, "look.json");
@@ -136,9 +148,11 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
   const ports: Ports = {
     wait: async () => {},
     notice(line) {
-      const match = /^(Guide [0-9]+|Checked) ([a-z-]+)$/.exec(line);
+      if (/registration may be open|containment/i.test(line))
+        assert(line.includes('node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"'));
+      const match = /^(Starting|Checked) ([a-z-]+)/.exec(line);
       if (!match || interruptions.has(match[2]!)) return;
-      if (scenario === "before" && line.startsWith("Guide ") || scenario === "after" && line.startsWith("Checked ")) {
+      if (scenario === "before" && line.startsWith("Starting ") || scenario === "after" && line.startsWith("Checked ")) {
         interruptions.add(match[2]!);
         throw Error("interruption");
       }
@@ -152,7 +166,7 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
         grants.set(key, value);
       }
     },
-    release: async () => ({ listSha256: tools.listSha256, publishing: id, recognition: id, alchemy: id }),
+    release: async () => ({ folders, testedListSha256: testedTools.listSha256, listSha256: tools.listSha256, publishing: id, recognition: id, alchemy: id }),
     hostPlan: original => original,
     registration: input => input,
     package: async (_, __, expected) => {
@@ -275,7 +289,15 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
   };
   const run = () => runBreak(path, pin, ports, look, lookPin);
   if (scenario === "normal") {
-    await runBreak(path, pin, ports, look, lookPin, true);
+    const checks: string[] = [];
+    const probe = (state: string) => runBreak(path, pin, { ...ports, host: async (_, action) => {
+      checks.push(action);
+      return { state };
+    } }, look, lookPin, true);
+    await probe("waiting");
+    await assert.rejects(probe("consumed"));
+    await assert.rejects(probe("unknown"));
+    assert.deepEqual(checks, ["registration", "registration", "registration"]);
     assert.equal(events.length, 0);
     await assert.rejects(lstat(root), { code: "ENOENT" });
   }

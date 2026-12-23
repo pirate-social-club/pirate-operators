@@ -11,17 +11,33 @@ import { comparisons, verifyHost, verifySelection, windowOpen } from "./launch-b
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { deliver } from "./launch-break-delivery.ts";
 
+const section = "Approval 2, Install on this server";
+const closeRegistration = section + '. To close registration from the tested release tools, use ' +
+  'node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"';
+const sections: Record<string, string> = {
+  registration: section, disarm: section, inclusion: section, export: "Export the registration",
+  "registration-input": "Sign the registration", "sign-registration": "Sign the registration",
+  "recognition-input": "Sign the recognition settings", "sign-recognition": "Sign the recognition settings",
+  "package-id": "Build the package", package: "Build the package",
+  "inventory-to-dispatch": "Prove that nobody else writes to the catalog, then Deploy once",
+  deployment: "Deploy once", recover: "Deploy once", databases: "Initialize and seal",
+  init: "Initialize and seal", seal: "Initialize and seal", receiver: "Stage the packet", stage: "Stage the packet",
+  receipt: "Approval 3, Turn on publishing", activation: "Attach and check health",
+  attach: "Attach and check health", health: "Attach and check health",
+};
+
 export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string, checkOnly = false) {
   const io: Ports = { ...ports, async host(p, action, data) {
     for (let retry = 0; ; retry++) {
       const reply = await ports.host(p, action, data);
       if (reply.connectionLost !== true) return reply;
       check(action !== "stage" && retry < 10);
-      ports.notice("Host read interrupted. Retrying. If registration is open follow guide 1164.");
+      ports.notice(checkOnly ? "Pre-arm SSH read interrupted. Retrying." :
+        "Host read interrupted. Retrying. If registration may be open, see " + closeRegistration);
       await ports.wait(3000);
     }
   } };
-  if (!checkOnly) io.notice("Registration may be open. On interruption check containment immediately (guide 1164).");
+  if (!checkOnly) io.notice("Registration may be open. " + closeRegistration);
   const plan = parsePlan(await pinnedJSON(file, pin)), { pins, site, review } = plan;
   const source = (key: Source) => pinnedJSON(pins[key].path, pins[key].sha256);
   const request = await source("request"), selection = object(request.selection);
@@ -37,28 +53,25 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     for (const key of sources) if (key !== "workers") await source(key);
     await verifySelection({ plan, io, dir, source, community }, binding, selection, comparisons());
     windowOpen(await source("terms"));
-    io.notice("Reviewed inputs and first rights statement checked locally. No operator account ID comparison.");
+    const probe = await io.host(plan, "registration");
+    check(probe.state === "waiting");
+    io.notice("Inputs checked. The server reports waiting. Operator account ID not compared.");
     return;
   }
   await mkdir(dir, { mode: 0o700, recursive: true });
   const path = (name: string) => join(dir, name + ".json");
-  const lines: Record<string, number> = {
-    registration: 1161, disarm: 1164, inclusion: 1165, export: 1194,
-    "registration-input": 1207, "sign-registration": 1236, "recognition-input": 1246, "sign-recognition": 1261,
-    "package-id": 1285, "inventory-to-dispatch": 1338, deployment: 1402, package: 1285, inventory: 1338, plan: 1373, review: 1394, deploy: 1399,
-    recover: 1440, databases: 1446, init: 1453, seal: 1454, receiver: 1466, "receiver-review": 1475,
-    stage: 1483, receipt: 1496, activation: 1508, attach: 1522, health: 1523,
-  };
   await withBreakJournal(dir, pin, async journal => {
     const step: Step = async (name, policy, act, digest, before) => {
       try {
         await journal(name, policy, async recovering => {
-          io.notice("Guide " + (lines[name] ?? 1426) + " " + name);
+          io.notice("Starting " + name + ". See " + (name === "disarm" ? closeRegistration :
+            (sections[name] ?? "Initialize and seal") + "."));
           await act(recovering);
-          io.notice("Checked " + name);
+          io.notice("Checked " + name + (name === "disarm" ? ". Completed " + closeRegistration : ""));
         }, digest, before);
       } catch (error) {
-        io.notice("Stop at guide " + (lines[name] ?? 1426) + ". Preserve the journal and review " + name + ".");
+        io.notice("Stop at " + name + ". Preserve the journal. See " +
+          (name === "disarm" || name === "registration" ? closeRegistration : (sections[name] ?? "Initialize and seal") + "."));
         if (name.startsWith("approval-"))
           io.notice("Have the Infisical administrator check permissions and the saved value. Do not overwrite it.");
         throw error;
@@ -72,7 +85,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     await verifySelection(ctx, binding, selection, audit);
     await step("registration", "repeat", async () => {
       for (let n = 0; ; n++) {
-        if (n % 60 === 0) io.notice('Registration may be open. For emergency containment use clean_env node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW" (guide 1164).');
+        if (n % 60 === 0) io.notice("Registration may be open. " + closeRegistration);
         const current = await io.host(plan, "registration");
         if (current.state === "consumed") {
           check(current.enrollmentId === binding.enrollmentId);
@@ -91,7 +104,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       const closed = await origin("disarm");
       check(closed.review === review && (closed.phase === "contained" || closed.phase === "closed"));
     });
-    io.notice("Registration disarmed. Check inclusion (guide 1165).");
+    io.notice('Checking inclusion with node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"');
     const tx = (await read(path("transaction"))).hash;
     const observe = async () => {
       for (let n = 0; n <= 15; n++) {
@@ -208,10 +221,10 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         hashJson(output.body) === hashJson(io.registration(expected, await source("serviceTrust"))));
     }, evidence(signed));
     const registration = await read(signed), services = await source("services"), values = await source("values");
-    const catalog = await source("binding"), recognition = object(values.recognition);
+    const catalog = await source("binding"), recognitionJournal = object(values.recognition);
     await step("recognition-input", "repeat", async () => {
       await remember(dir, "recognition", { schema: "pirate.shared-recognition-service/1", profile: services.recognition,
-        binding: catalog, journal: { epoch: recognition.epoch, restoreAnchorSha256: recognition.restoreAnchorSha256 },
+        binding: catalog, journal: { epoch: recognitionJournal.epoch, restoreAnchorSha256: recognitionJournal.restoreAnchorSha256 },
         quotas: terms.quotas, communities: [registration] });
     }, evidence(body));
     const proof = { trust: hashJson(await source("serviceTrust")), registration: hashJson(registration),
@@ -219,8 +232,8 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const record = path("signed-recognition");
     await step("sign-recognition", "recover", async uncertain => {
       const approved = { schema: "pirate.shared-recognition-service/1", profile: services.recognition,
-        binding: object(rules.catalog).binding, journal: { epoch: recognition.epoch,
-          restoreAnchorSha256: recognition.restoreAnchorSha256 }, quotas: terms.quotas, communities: [registration] };
+        binding: object(rules.catalog).binding, journal: { epoch: recognitionJournal.epoch,
+          restoreAnchorSha256: recognitionJournal.restoreAnchorSha256 }, quotas: terms.quotas, communities: [registration] };
       check(hashJson(approved) === proof.body && hashJson(object(rules.fixed).serviceTrust) === proof.trust &&
         proof.binding === object(rules.catalog).bindingDigest);
       windowOpen(terms);
@@ -231,7 +244,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         const digest = await io.command("launch-digest", ["record", "--file", file, "--sha256", await sha(file)]);
         check(digest.ok === true && digest.canonicalDigest === Object.values(proof)[index]);
       }
-      io.notice("Recognition digests (guide 1258) " + JSON.stringify(proof));
+      io.notice("Sign the recognition settings. Verified digests " + JSON.stringify(proof));
       if (!uncertain || !await lstat(path("sent-sign-recognition")).catch(e => { if (e.code !== "ENOENT") throw e; }))
         await sign("recognition", ["--trust-digest", proof.trust, "--registration", signed,
         "--registration-digest", proof.registration, "--body", body, "--body-digest", proof.body.slice(2),
@@ -306,7 +319,8 @@ if (import.meta.main) {
   } else try {
     await runBreak(args[0]!, args[1]!, terminal, args[2]!, args[3]!, checkOnly);
   } catch {
-    process.stderr.write("Stopped. Keep all records. Check registration containment and the last guide step with the reviewer. Never repeat a send.\n");
+    process.stderr.write(checkOnly ? "Check failed. Do not arm. Verify the SSH alias, server.env and saved state.\n" :
+      "Stopped. Keep all records. Review the last step. Never repeat a send. " + closeRegistration + "\n");
     process.exitCode = 1;
   }
 }
