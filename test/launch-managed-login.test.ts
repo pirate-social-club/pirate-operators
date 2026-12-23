@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -90,7 +91,19 @@ function probe(args: string[], env: NodeJS.ProcessEnv = login, fault = "", scrat
       rmSync(command);
       symlinkSync(join(reader, "launch-deploy.ts"), command);
     }
-    const result = spawnSync(process.execPath, [entry, ...argv], { env, cwd: dir, encoding: "utf8", timeout: 10_000 });
+    let runtime = process.execPath;
+    if (fault === "two-roots") {
+      mkdirSync(join(dir, "bin"));
+      runtime = join(dir, "bin/node");
+      copyFileSync(process.execPath, runtime);
+      chmodSync(runtime, 0o700);
+      const sha = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+      const manifest = ["bin/node", "harness/managed-machine.ts"].map(name =>
+        sha(readFileSync(join(dir, name))) + "  " + name + "\n").join("");
+      writeFileSync(join(dir, "SHA256SUMS"), manifest);
+      argv.push("--client-id-sha256", sha("dummy-INFISICAL_CLIENT_ID"), "--tested-tools-list-sha256", sha(manifest));
+    }
+    const result = spawnSync(runtime, [entry, ...argv], { env, cwd: dir, encoding: "utf8", timeout: 10_000 });
     assert.ifError(result.error);
     const events = readFileSync(join(dir, "events"), "utf8").split("\n").filter(Boolean).map(row => JSON.parse(row));
     return { ...result, events, argv };
@@ -208,6 +221,17 @@ test("an inherited machine login, even empty, or foreign environment refuses bef
     refused([...init, ...inputs], "managed_login_environment_refused", { ...login, [key]: "" });
   for (const profile of [" leading", "a\nb", "a".repeat(513)])
     refused([...init, ...inputs], "managed_login_environment_refused", { ...login, INFISICAL_PROFILE: profile });
+});
+
+test("a handoff reader runs the pinned original machine command and never forwards either pin", () => {
+  const result = probe([...init, ...inputs], login, "two-roots", true);
+  assert.equal(result.status, 17);
+  assert.equal(result.events[3].command, "managed-machine.ts");
+  assert(!result.events[3].args.includes("--client-id-sha256"));
+  assert(!result.events[3].args.includes("--tested-tools-list-sha256"));
+  refused([...init, ...inputs, "--client-id-sha256", digest], "managed_login_identity_changed", login, "", 2);
+  refused([...init, ...inputs, "--client-id-sha256", digest, "--tested-tools-list-sha256", digest],
+    "managed_login_checkout_refused");
 });
 
 test("one attempt, fixed errors and no dispatch on a failed read", () => {
