@@ -41,6 +41,10 @@ export interface Ports {
   guard(request: string, review: string, closeAtMs: number, log: string): void;
 }
 
+/** Infisical names a profile after the account's address, so any text will do.
+ * The commands that get the profile in their environment have the same limits. */
+const loginProfile = (name: string) => name.trim() === name && name.length <= 512;
+
 export function parsePlan(v: Row) {
   exact(v, ["schema", "pins", "site", "name", "prefix", "review", "admin", "state", "admission", "period",
     "publishingOrigin", "rpcOrigin", "projectId", "automationProject", "accountId", "cloudTokenId", "bootstrapTokenId",
@@ -60,7 +64,7 @@ export function parsePlan(v: Row) {
     /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(p.admin) && /^(?:\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$/.test(p.state) &&
     uuid.test(p.projectId) && uuid.test(p.automationProject) && p.projectId !== p.automationProject &&
     [p.accountId, p.cloudTokenId, p.bootstrapTokenId].every(id => /^[a-f0-9]{32}$/.test(id)) &&
-    p.cloudTokenId !== p.bootstrapTokenId && [p.clientId, p.operatorProfile].every(id => /^[a-zA-Z0-9_-]{1,128}$/.test(id)) &&
+    p.cloudTokenId !== p.bootstrapTokenId && /^[a-zA-Z0-9_-]{1,128}$/.test(p.clientId) && loginProfile(p.operatorProfile) &&
     p.period.length <= 64 && p.admission.length <= 200 &&
     [p.rpcOrigin, p.publishingOrigin].every(url => url.startsWith("https://") && new URL(url).origin === url) &&
     new URL(p.publishingOrigin).hostname.startsWith(p.prefix + "."), "break_target_invalid");

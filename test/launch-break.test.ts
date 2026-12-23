@@ -99,7 +99,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     const path = join(dir, key + ".json");
     return [key, { path, sha256: await save(path, value) }];
   })));
-  const base = { schema: "pirate.launch-break/1", pins, site, name: site, prefix, review, clientId: "client", operatorProfile: "profile",
+  const base = { schema: "pirate.launch-break/1", pins, site, name: site, prefix, review, clientId: "client", operatorProfile: "operator.name+site@example.invalid",
     admin: "fixture", state: "/state", admission: "registration", period: "first",
     publishingOrigin: "https://" + prefix + ".example", rpcOrigin: "https://rpc.example",
     projectId: "11111111-1111-1111-1111-111111111111", automationProject: "22222222-2222-2222-2222-222222222222",
