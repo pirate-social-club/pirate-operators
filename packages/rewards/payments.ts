@@ -172,6 +172,7 @@ export class RewardPayments {
       insist(previous.account_id === accountId, "reward_payment_conflict", 409);
       return this.revalidatePreparation(previous);
     }
+    await this.lifecycle().settleEarlier(accountId);
     const group = this.store.profile.mode === "quicknet-6343";
     const checked = group ? await backing(this.store, this.chain) : undefined;
     if (!checked) {
@@ -196,8 +197,9 @@ export class RewardPayments {
       id,
     );
     insist(
-      (await this.chain.guard(this.store.profile, guardNonce, minimumBlock)) ===
-        null,
+      (await this.chain.guard(
+        this.store.profile, guardNonce, minimumBlock, null,
+      )) === null,
       "reward_guard_already_used",
       409,
     );

@@ -206,6 +206,157 @@ test("a payment that lands below a replaced latest block still settles and frees
   }
 });
 
+const third = `0x${"99".repeat(20)}`;
+type Ready = Awaited<ReturnType<typeof ready>>;
+/** PayOnce shows that a third account paid. An extra transfer must not hide it. */
+function paidByThird({ f, learner, payment }: Ready, hash: string) {
+  const row = {
+    ...f.receipt(hash, learner.wallet, payment.amountAtomic),
+    sender: third,
+  };
+  const proof = {
+    ...f.guard(payment, hash, [row]),
+    account: third,
+    transfers: [row, { ...row, logIndex: 3, amountAtomic: "0" }],
+  };
+  f.guards.set(payment.guardNonce, proof);
+  return proof;
+}
+async function settledByThird({ f, learner, payment }: Ready, hash: string) {
+  const row = await f.store.payment(payment.paymentId);
+  assert.equal(row.state, "confirmed");
+  assert.equal(row.transaction_hash, hash);
+  assert.equal(
+    await f.store
+      .statement(
+        "SELECT json_extract(receipt_json,'$.account') AS account FROM reward_payments WHERE payment_id=?",
+        payment.paymentId,
+      )
+      .first("account"),
+    third,
+  );
+  const [credit] = await f.store.credits(learner.accountId);
+  assert.equal(credit.payment_id, payment.paymentId);
+  assert.equal(credit.paid_atomic, payment.amountAtomic);
+  assert.deepEqual(
+    await f.store
+      .statement("SELECT reserved_atomic,paid_atomic FROM reward_inventory")
+      .first(),
+    { reserved_atomic: "0", paid_atomic: "0" },
+  );
+  await assert.rejects(
+    f.payments.prepare("payment_009", learner.accountId),
+    /reward_payment_credit_limit/,
+  );
+}
+
+test("a prize paid from a third account settles at the retry, records that account and is never paid again", async () => {
+  const context = await ready();
+  const { f, payment } = context;
+  try {
+    await f.payments.dispatch(payment.paymentId, "pay", "attempt_001");
+    await f.payments.outcome(payment.paymentId, "attempt_001", "unknown", rewardHash(240));
+    const proof = paidByThird(context, rewardHash(240));
+    for (const patch of [
+      { paid: null, transfers: [] },
+      { transfers: [{ ...proof.transfers[0], sender: payment.sender }] },
+    ]) {
+      f.guards.set(payment.guardNonce, { ...proof, ...patch });
+      await assert.rejects(
+        f.payments.reconcile(payment.paymentId),
+        /reward_(payment|guard)_receipt_mismatch/,
+      );
+    }
+    f.guards.set(payment.guardNonce, proof);
+    for (const action of ["pay", "cancel"] as const)
+      await assert.rejects(
+        f.payments.dispatch(payment.paymentId, action, `attempt_${action}`),
+        /reward_payment_already_resolved/,
+      );
+    await settledByThird(context, rewardHash(240));
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a failed search for other payers refuses the retry, the cancellation and a new payment", async () => {
+  const { f, learner, payment } = await ready();
+  try {
+    await f.payments.dispatch(payment.paymentId, "pay", "attempt_001");
+    const read = f.chain.guard;
+    // A payment that was never sent needs no search.
+    const fail: typeof read = async (...args) => {
+      if (args[3]) throw Error("search failed");
+      return read(...args);
+    };
+    f.chain.guard = fail;
+    for (const action of ["pay", "cancel"] as const)
+      await assert.rejects(
+        f.payments.dispatch(payment.paymentId, action, `attempt_${action}`),
+        /search failed/,
+      );
+    f.chain.guard = read;
+    f.guard(payment, rewardHash(241));
+    assert.equal((await f.payments.reconcile(payment.paymentId)).state, "cancelled");
+    f.chain.guard = fail;
+    await assert.rejects(
+      f.payments.prepare("payment_002", learner.accountId),
+      /search failed/,
+    );
+    f.chain.guard = read;
+    assert.equal(
+      (await f.payments.prepare("payment_002", learner.accountId)).state,
+      "prepared",
+    );
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a third account's payment found after the cancellation settles before a new payment", async () => {
+  const context = await ready();
+  const { f, learner, payment } = context;
+  try {
+    await f.payments.dispatch(payment.paymentId, "pay", "attempt_001");
+    f.guard(payment, rewardHash(242));
+    assert.equal((await f.payments.reconcile(payment.paymentId)).state, "cancelled");
+    paidByThird(context, rewardHash(243));
+    await assert.rejects(
+      f.payments.prepare("payment_002", learner.accountId),
+      /reward_payment_credit_limit/,
+    );
+    await settledByThird(context, rewardHash(243));
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a third account's payment found after the next payment was prepared stops that one, and cancelling it settles the prize", async () => {
+  const context = await ready();
+  const { f, learner, payment } = context;
+  try {
+    await f.payments.dispatch(payment.paymentId, "pay", "attempt_001");
+    f.guard(payment, rewardHash(244));
+    await f.payments.reconcile(payment.paymentId);
+    const next = await f.payments.prepare("payment_002", learner.accountId);
+    paidByThird(context, rewardHash(245));
+    await assert.rejects(
+      f.payments.dispatch(next.paymentId, "pay", "attempt_002"),
+      /reward_payment_earlier_paid/,
+    );
+    await f.payments.dispatch(next.paymentId, "cancel", "attempt_003");
+    f.guard(next, rewardHash(246));
+    assert.equal((await f.payments.reconcile(next.paymentId)).state, "cancelled");
+    await assert.rejects(
+      f.payments.prepare("payment_003", learner.accountId),
+      /reward_payment_credit_limit/,
+    );
+    await settledByThird(context, rewardHash(245));
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("a payment winning the cancellation race is paid once; ambiguous or malformed guard receipts cannot release money", async () => {
   const { f, learner, payment } = await ready();
   try {

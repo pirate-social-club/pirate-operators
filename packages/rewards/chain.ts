@@ -97,12 +97,13 @@ export function rewardChain(): RewardChain {
     return result;
   }
   return {
-    async guard(p, nonce, minimumBlock) {
+    async guard(p, nonce, minimumBlock, terms) {
       return readPaymentGuard(
         await checkedClient(p),
         p,
         nonce,
         minimumBlock,
+        terms,
         transfers,
       );
     },

@@ -108,10 +108,10 @@ export async function checkMountedGates(input: {
       ...ports, rewards: { ...ports.rewards, chain: {
         ...chain,
         confirmedPosition: async () => assert.fail("unauthorized treasury audit"),
-        guard: async (profile, requested, minimum) => {
+        guard: async (profile, requested, minimum, terms) => {
           assert.equal(requested, nonce);
           guards++;
-          return chain.guard(profile, requested, minimum);
+          return chain.guard(profile, requested, minimum, terms);
         },
       } },
     });
