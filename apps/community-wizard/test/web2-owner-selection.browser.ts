@@ -507,6 +507,8 @@ for (const outcome of ["preparation fails", "preparation is saved", "reply is lo
       expect(prepares).toHaveLength(elsewhere ? 0 : 1);
     } finally {
       release.resolve();
+      // The page keeps reading its state until the end.
+      await page.unrouteAll({ behavior: "ignoreErrors" });
       await f.close();
       process.chdir(previous);
     }
