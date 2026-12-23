@@ -62,18 +62,18 @@ jobs:
           cat "$RUNNER_TEMP/types.log"; [ -f "$RUNNER_TEMP/tests.log" ] && tail -150 "$RUNNER_TEMP/tests.log"
           exit $bad
       - name: Root types and tests
-        if: ${{ !cancelled() && inputs.browser == 'root' }}
+        if: ${{ !cancelled() && startsWith(inputs.browser, 'root') }}
         run: |
           npx tsc --noEmit > "$RUNNER_TEMP/root-types.log" 2>&1 & types=$!
           forge build > /dev/null
           (cd apps/community-wizard && npm run build > /dev/null)
           bad=0
-          timeout 900 node --test --test-concurrency=2 test/wizard-operator-*.test.ts test/web2-production-paired-entry.test.ts test/launch-break*.test.ts test/launch-setup*.test.ts > "$RUNNER_TEMP/root-tests.log" 2>&1 || { bad=1; echo ROOT TESTS FAILED; }
+          timeout 900 node --test --test-concurrency=2 ${BROWSER#root } > "$RUNNER_TEMP/root-tests.log" 2>&1 || { bad=1; echo ROOT TESTS FAILED; }
           tail -150 "$RUNNER_TEMP/root-tests.log"
           wait $types || { bad=1; echo ROOT TYPES FAILED; cat "$RUNNER_TEMP/root-types.log"; }
           exit $bad
       - name: Browser tests
-        if: ${{ !cancelled() && inputs.browser != '' && inputs.browser != 'root' }}
+        if: ${{ !cancelled() && inputs.browser != '' && !startsWith(inputs.browser, 'root') }}
         run: |
           forge build > /dev/null
           (cd apps/community-wizard && npm run build > /dev/null && npm run test:browser -- $BROWSER)
