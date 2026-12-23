@@ -1654,13 +1654,9 @@ test(
         await openQueueBtn.waitFor({ state: "visible" });
         await openQueueBtn.click();
 
-        const reviewBtn = page.getByRole("button", { name: "Review recording", exact: true }).first();
+        const reviewBtn = page.locator('[data-dance-owner="queue"] li button').first();
         await reviewBtn.waitFor({ state: "visible" });
         await reviewBtn.click();
-
-        const previewBtn = page.getByRole("button", { name: "Preview recording", exact: true });
-        await previewBtn.waitFor({ state: "visible" });
-        await previewBtn.click();
 
         const playback = await pollUntil(
           "Operator decoded private <video> playback",
@@ -1695,7 +1691,11 @@ test(
         );
 
         assert.ok(observedOperatorQueueRaw.length > beforeQueueRaw);
-        assert.ok(observedOperatorDetailRaw.length > beforeDetailRaw);
+        await pollUntil(
+          "captured GET /api/dance/queue/:id response",
+          async () => (observedOperatorDetailRaw.length > beforeDetailRaw ? true : null),
+          15_000,
+        );
         assertBlindWire("GET /api/dance/queue", observedOperatorQueueRaw.at(-1)!);
         assertBlindWire("GET /api/dance/queue/:id", observedOperatorDetailRaw.at(-1)!);
 

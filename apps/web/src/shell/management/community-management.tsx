@@ -218,6 +218,7 @@ export function CommunityManagement(props: CommunityManagementProps) {
         <DanceVerdict
           dance={current()}
           video={props.renderDance(current().id)}
+          videoLoaded
           reference={props.renderReference?.(current().id)}
           saving={savingId() === current().id}
           saveFailed={failedId() === current().id}

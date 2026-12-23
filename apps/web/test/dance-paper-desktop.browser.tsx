@@ -33,7 +33,7 @@ export async function runDancePaperDesktopBrowserCase(host: HTMLElement, options
     await settle(() => !!host.querySelector('[data-dance-selection="ready"]'));
     const forbidden = ["Do this dance", "Accept and continue", "Record", "Submit for review"];
     if ([...host.querySelectorAll("button")].some(b => forbidden.includes(b.textContent?.trim() ?? ""))) throw Error("Desktop exposed new posting");
-    if (!host.querySelector('[data-dance-selection="ready"]')?.textContent?.includes("Recording is available on mobile.")) throw Error("Desktop selection lost its mobile availability notice");
+    await settle(() => !!host.querySelector('[data-dance-selection="ready"] [data-dance-phone-handoff] img'));
     if (host.querySelector('video[aria-label="Camera preview"]') || reservations !== 0) throw Error("Desktop initialized capture authority");
     (host.querySelector('button[aria-label="Back to dances"]') as HTMLButtonElement).click();
     await settle(() => !host.querySelector('[aria-label="Selected dance"]'));

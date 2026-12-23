@@ -21,6 +21,11 @@ import {
 
 export const CONTAINER_STOP_BUDGET_MS = 45_000;
 export const CONTAINER_START_BUDGET_MS = 45_000;
+/** Limit for one read-only Docker question. It changes nothing, so a start waits
+ * for a slow answer instead of beginning again. Saving evidence is not counted. */
+export const DOCKER_ANSWER_SECONDS = 180;
+/** A question still open after this long is explained in the journal. */
+const DOCKER_NOTICE_MS = 15_000;
 /** Docker keeps container output without a limit unless each container sets one.
  * These land in HostConfig.LogConfig, which neither the signed configuration
  * digest nor the ownership checks cover, so a container created without them
@@ -39,7 +44,9 @@ export interface InstalledTarget {
   environment:NodeJS.ProcessEnv;containers:InstalledContainer[];hostWriters:ReadonlyArray<NonNullable<Awaited<ReturnType<typeof processIdentity>>>>;
   allowedReadOnlyRoots:string[];allowedWritableRoots:string[];
 }
-export async function createLocalController(config:InstalledTarget,lease:OperationLease) {
+export async function createLocalController(config:InstalledTarget,lease:OperationLease,
+  waits:{answerSeconds:number;noticeMs:number;notice:(line:string)=>void}={answerSeconds:DOCKER_ANSWER_SECONDS,
+    noticeMs:DOCKER_NOTICE_MS,notice:line=>{process.stderr.write(line+"\n");}}) {
   assert(config.installationId===lease.installationId && config.containers.length>0);
   await privateDirectory(config.stateRoot);await privateDirectory(config.resourceDirectory);await privateDirectory(config.outputDirectory);
   await lease.assertHeld();
@@ -51,7 +58,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   const socket=await lstat(config.socket);assert(socket.isSocket(),"local_docker_socket_required");
   assert(config.environment.HOME && !("DOCKER_HOST" in config.environment) && !("DOCKER_CONTEXT" in config.environment));
   let sequence=0,closed=false,lastDaemonInfo:unknown=null;
-  async function command(args:string[],signal:AbortSignal,seconds=45,assertCurrent?:()=>Promise<void>) {
+  async function command(args:string[],signal:AbortSignal,limit?:number,assertCurrent?:()=>Promise<void>) {
     const readOnly=args[0]==="info" || args[0]==="inspect" ||
       args[0]==="network" && args[1]==="inspect" || args[0]==="container" && args[1]==="ls";
     const mutation=args[0]==="container" && ["create","start","stop","rm"].includes(args[1]!);
@@ -59,7 +66,24 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     assert(!closed && !signal.aborted);await lease.assertHeld();
     requireObserverHostFrame(lease.holder,await processIdentity(process.pid));
     const current=await lstat(config.socket);assert(current.dev===socket.dev && current.ino===socket.ino && current.isSocket(),"daemon_socket_changed");
-    const input={lease,executable:config.docker,executableSha256:config.dockerSha256,
+    const seconds=limit??(readOnly?waits.answerSeconds:45);
+    const question=`"docker ${args.slice(0,["container","network"].includes(args[0]!)?2:1).join(" ")}"`;
+    const inSeconds=(ms:number)=>Math.round(ms/1000)+" s";
+    let explained=false;
+    const progress={everyMs:waits.noticeMs,
+      waiting(what:"answer"|"disk",elapsedMs:number) {
+        explained=true;
+        waits.notice(what==="answer"?`Waiting for Docker to answer ${question}, ${inSeconds(elapsedMs)} so far. The limit is ${seconds} s.`:
+          `Waiting for the disk while checking or saving records for ${question}, ${inSeconds(elapsedMs)} so far.`);
+      },
+      ended(facts:{code:number|null;timedOut:boolean;cancelled:boolean;custodyUncertain:boolean},answerMs:number) {
+        if(facts.timedOut)waits.notice(`Docker did not answer ${question} within ${seconds} s. Stopping here.`);
+        else if(facts.cancelled)waits.notice(`${question} was cancelled before Docker answered.`);
+        else if(facts.code!==0)waits.notice(`${question} ${facts.code===null?"was ended by a signal":"failed with exit code "+facts.code}. Stopping here.`);
+        else if(facts.custodyUncertain)waits.notice(`${question} left a process behind. Stopping here.`);
+        else if(explained)waits.notice(`Docker answered ${question} after ${inSeconds(answerMs)}. Continuing.`);
+      }};
+    const input={lease,progress,executable:config.docker,executableSha256:config.dockerSha256,
       argv:["--host","unix://"+config.socket,"--config",config.dockerConfig,...args],
       outputDirectory:commandOutputDirectory,cwd:config.cwd,environment:config.environment,
       signal,name:"target-"+String(++sequence).padStart(6,"0"),seconds,

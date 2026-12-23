@@ -170,6 +170,7 @@ import {
   type Web2UpgradeDanceRendererCustody,
   usesHostDanceRenderer,
 } from "./web2-upgrade-dance-renderer.ts";
+import { INITIALIZE_ANSWER_MS } from "./web2-initialize.ts";
 import {
   dockerFolders,
   requireUpgradeSpace,
@@ -178,6 +179,11 @@ import {
 
 /** A started generation may need more than a minute before it serves. */
 const READBACK_TIMEOUT_MS = 120_000;
+/** The new generation opens its database twice before it serves, and each may
+ * take that long on a slow disk. Its predecessor keeps the limits it was built with. */
+const SUCCESSOR_READBACK_TIMEOUT_MS = READBACK_TIMEOUT_MS + 2 * INITIALIZE_ANSWER_MS;
+/** How often a waiting readback checks that the container still runs. */
+const READBACK_CONTAINER_CHECK_MS = 10_000;
 
 export type Web2UpgradePhase =
   /** A Docker update stopped the predecessor, and the upgrade may be starting it. */
@@ -2055,7 +2061,8 @@ async function verifyStartedUpstreamReadback(input: {
     "web2-initialize-receipt.json",
   );
   const deadline = Date.now() + input.timeoutMs;
-  let lastError: unknown;
+  let lastError: unknown,
+    nextContainerCheck = Date.now() + READBACK_CONTAINER_CHECK_MS;
 
   try {
     while (Date.now() <= deadline) {
@@ -2335,6 +2342,12 @@ async function verifyStartedUpstreamReadback(input: {
       } catch (error) {
         lastError = error;
         if (Date.now() >= deadline) break;
+        if (input.containerStates && Date.now() >= nextContainerCheck) {
+          // An ended container is never restarted by Docker. Do not wait for it.
+          const states = await input.containerStates().catch(() => undefined);
+          if (states?.some((row) => !row.running)) break;
+          nextContainerCheck = Date.now() + READBACK_CONTAINER_CHECK_MS;
+        }
         await delay(100);
       }
     }
@@ -3398,7 +3411,7 @@ async function runWeb2StatePreservingUpgrade(
         expectedSessionAuthorId: captured.readback?.expectedSessionAuthorId,
         expectedProfileDisplayName:
           captured.readback?.expectedProfileDisplayName,
-        timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
+        timeoutMs: captured.readback?.timeoutMs ?? SUCCESSOR_READBACK_TIMEOUT_MS,
         checkLive: checkLeaseAndSignal,
       });
       if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
@@ -4471,7 +4484,7 @@ async function runWeb2StatePreservingUpgrade(
     sessionCookieFile: captured.readback?.sessionCookieFile,
     expectedSessionAuthorId: captured.readback?.expectedSessionAuthorId,
     expectedProfileDisplayName: captured.readback?.expectedProfileDisplayName,
-    timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
+    timeoutMs: captured.readback?.timeoutMs ?? SUCCESSOR_READBACK_TIMEOUT_MS,
     checkLive,
   });
 
@@ -5471,7 +5484,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     sessionCookieFile: captured.readback?.sessionCookieFile,
     expectedSessionAuthorId: captured.readback?.expectedSessionAuthorId,
     expectedProfileDisplayName: captured.readback?.expectedProfileDisplayName,
-    timeoutMs: captured.readback?.timeoutMs ?? READBACK_TIMEOUT_MS,
+    timeoutMs: captured.readback?.timeoutMs ?? SUCCESSOR_READBACK_TIMEOUT_MS,
     checkLive: async () => {
       assert(!signal?.aborted, "web2_upgrade_cancelled");
       await lease.assertHeld();
