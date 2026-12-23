@@ -27,6 +27,7 @@ import {
   type StemSlot,
 } from "../packages/community/stems.ts";
 import { publicationExecutionProfile } from "../packages/community/publication-profile.ts";
+import { confirmedPost } from "../packages/community/confirmed-post.ts";
 import { OUTDATED_POSTED, isOutdatedPosted } from "../packages/community/outdated-posted.ts";
 import { CONFIGURATION_OUTDATED, PERMISSION_RENEWED, permissionWaits } from "../packages/community/publication-permission.ts";
 import { resumeUnlessWaiting } from "./publication-permission-gate.ts";
@@ -158,7 +159,8 @@ export async function communityReleaseApi(
     const id = text(decodeURIComponent(job[1]!), 128);
     insist(/^[A-Za-z0-9:_-]+$/.test(id), "invalid_job_identity", 400);
     const owned = await env.DB.prepare(
-      "SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code,j.authority_json,j.progress_json FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?",
+      `SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code,j.authority_json,j.progress_json,
+        ${confirmedPost("j")} AS on_chain FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?`,
     )
       .bind(id, session.account_id)
       .first<{
@@ -170,6 +172,7 @@ export async function communityReleaseApi(
         error_code: string | null;
         authority_json: string;
         progress_json: string;
+        on_chain: number;
       }>();
     insist(owned, "publication_job_not_found", 404);
     if (job[2]) {
@@ -212,6 +215,7 @@ export async function communityReleaseApi(
       errorCode: posted ? OUTDATED_POSTED : owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
       ...(obligation ? {catalog:{state:obligation.state==="complete" ? "complete" as const : "pending" as const,stage:obligation.state}} : {}),
       ...(progress ? { progress } : {}),
+      ...(owned.on_chain ? { posted: true as const } : {}),
       resumable: owned.phase === "uncertain" && !posted && !permissionWaits.has(owned.error_code ?? ""),
     };
     return reply(view);
