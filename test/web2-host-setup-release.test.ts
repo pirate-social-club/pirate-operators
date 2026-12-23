@@ -180,6 +180,25 @@ test("the six release files alone take a bare host to the attended Wizard", { ti
   // test must stop here, with that as the only reason.
   const staged = await setup(complete, ["--approve", commitment]);
   assert.deepEqual(staged.error, { error: "host_not_ready", reasons: ["systemd_unit_staged_only"] });
+  // The first command checks the installed release for all that follow. Only the key agent checks again, for itself.
+  const checks = async () => lines(await readFile(join(host, "s/a-example/timing-parts.jsonl"), "utf8"))
+    .map(row => JSON.parse(row) as { step: string; command: string; part: string }).filter(row => row.part === "tree_check").map(row => [row.step, row.command]);
+  const during = (await checks()).filter(([step]) => ["signed", "temporary_agent", "provisioned", "agent_unit", "units", "ready"].includes(step!));
+  assert.deepEqual(during, [["signed", "web2-host-issuer-cli.ts"], ["temporary_agent", "web2-host-agent-cli.ts"]]);
+  // A continued setup has nothing to rely on, so its first command checks again.
+  const earlier = (await checks()).length;
+  assert.deepEqual((await setup(complete, ["--approve", commitment])).error, staged.error);
+  assert.deepEqual((await checks()).slice(earlier), [["ready", "web2-host-provision-cli.ts"]]);
+  // That check refuses a changed file.
+  const changed = join(release, "asset-index.json"), kept = await readFile(changed), mode = (await lstat(changed)).mode & 0o7777;
+  chmodSync(changed, 0o600);
+  await writeFile(changed, Buffer.concat([kept, Buffer.from("\n")]));
+  chmodSync(changed, mode);
+  const altered = await setup(complete, ["--approve", commitment]);
+  assert.deepEqual([altered.error.error, altered.error.command], ["command_failed", "web2-host-provision-cli.ts"]);
+  chmodSync(changed, 0o600);
+  await writeFile(changed, kept);
+  chmodSync(changed, mode);
   await writeFile(journal + ".new", JSON.stringify({ ...JSON.parse(await readFile(journal, "utf8")), ready: true }), { mode: 0o600 });
   await rename(journal + ".new", journal);
   // Registration gives the publisher no gas, so an unfunded one stops here.

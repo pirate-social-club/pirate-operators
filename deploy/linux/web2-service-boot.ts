@@ -15,6 +15,7 @@ import { readPrivateJSON } from "./installed-records.ts";
 import {
   installedExecutionPaths,
   verifyWeb2BootstrapRelease,
+  type InstalledArtifactVerificationScope,
 } from "./installed-release.ts";
 import type { Web2LocalInstallationConfiguration } from "./web2-service.ts";
 
@@ -44,10 +45,12 @@ function sanitizedBootEnvironment(
 }
 
 /** Verify the persisted private operator boot entry and resolve the exact
- * packaged node binary, tsx loader, and web2-service.ts entrypoint to run. */
+ * packaged node binary, tsx loader, and web2-service.ts entrypoint to run.
+ * Only provisioning passes a scope. The launcher below always checks for itself. */
 export async function resolveWeb2ServiceBootCommand(
   configurationFile: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
+  verificationScope?: InstalledArtifactVerificationScope,
 ): Promise<ResolvedWeb2ServiceBootCommand> {
   assert(
     typeof configurationFile === "string" &&
@@ -73,6 +76,7 @@ export async function resolveWeb2ServiceBootCommand(
   const release = await verifyWeb2BootstrapRelease(
     config.release,
     config.trust,
+    verificationScope,
   );
   const execution = installedExecutionPaths(release);
 

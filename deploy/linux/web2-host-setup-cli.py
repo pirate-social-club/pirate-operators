@@ -30,8 +30,8 @@ PARTS = {
     "base": "acb14b3a131d5a824a61c727ad0237039ab8ce89aff431a26cbd415bc211a302",
     "download": "81b9e3a8c546c00c100797a4308d127c5c5017317e5b78160c57dacb312be6d8",
     "choices": "bde7367f11d7fdc2343287028635c31c2e9e3d61fdd262c679993a3de8a3b06e",
-    "host": "4e1f55084c1d6951b0d45648f9b175bad2169ff6f7ad2f7fef957d176374adfd",
-    "record": "56c03015328c7022e59b9b7f795a86d6ce07a19f58476e945b153578706c1595",
+    "host": "f59900d48526c608de3a94038b6aa4ea60417ed326cf0c6c3a717844bca2a4c7",
+    "record": "a55451532cd2dbb8716663f8e0ec8f6b8649c7c21a26d4103de5716aa3280321",
     "space": "cff3945380a5f263b9c055ab09224b318b17eba7de4663dc9a79814e7a062c9d",
     "release": "311ab75d437c922523688d5d5361d0e6d8052d46397d916b958761225982f144",
     "compose": "9ee1b0455fe330596be9411a7b74d3ec1d989f38fcaf14b395a7d9b46948a3c3",
@@ -91,6 +91,7 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
             self.recorded(adopt=not stop_attended)
             self.stop_attended() if stop_attended else self.steps()
         finally:
+            self.end_session()
             os.close(lock)
 
     def recorded(self, adopt=True):
@@ -153,6 +154,7 @@ class Setup(ReleaseSteps, ComposeSteps, ApprovalSteps, AttendedSteps):
         self.step("agent_unit", lambda: self.agent("emit-unit"))
         self.step("units", self.install_units)
         self.step("ready", self.ready)
+        self.end_session()  # Nothing after setup may rely on its check.
         self.attend()
 
 

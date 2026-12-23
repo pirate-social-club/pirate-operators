@@ -34,7 +34,7 @@ import {
   type SignedRecord,
   type TrustAnchor,
 } from "./installed-records.ts";
-import { installedExecutionPaths, verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./installed-release.ts";
+import { installedExecutionPaths, verifyWeb2BootstrapRelease, type InstalledArtifactVerificationScope, type Web2BootstrapRelease } from "./installed-release.ts";
 import { validateAttendedGate, type AttendedGate } from "./web2-attended-import.ts";
 import { startManagedKeyAgent, type Web2SigningAdmission } from "./managed-key-channel.ts";
 import { emittedAgentPath, upgradeSigningGuard } from "./web2-upgrade-agent.ts";
@@ -331,7 +331,7 @@ export function deriveHostAdmissions(input: {
  * and derive signing admissions for the selected generation. */
 export async function resolveWeb2HostAgentConfig(
   configFileInput: string,
-  options: { now?: () => number } = {},
+  options: { now?: () => number; verificationScope?: InstalledArtifactVerificationScope } = {},
 ) {
   const now = options.now ?? Date.now;
   const configFile = absPath(configFileInput);
@@ -399,7 +399,7 @@ export async function resolveWeb2HostAgentConfig(
   // 3. Verify signed bootstrap release & signed binding policy (exact 4-key envelopes, pinned generation, active ms window)
   const bootstrapRaw = await readPrivateJSON<unknown>(bootstrapFile, 16 * 1024 ** 2);
   exactKeys(bootstrapRaw, ["schema", "keyId", "body", "signature"], "web2_agent_signed_record_invalid");
-  const bootstrap = await verifyWeb2BootstrapRelease(bootstrapRaw as SignedRecord<Web2BootstrapRelease>, cfg.trust);
+  const bootstrap = await verifyWeb2BootstrapRelease(bootstrapRaw as SignedRecord<Web2BootstrapRelease>, cfg.trust, options.verificationScope);
   const policyRaw = await readPrivateJSON<unknown>(bindingPolicyFile, 16 * 1024 ** 2);
   exactKeys(policyRaw, ["schema", "keyId", "body", "signature"], "web2_agent_signed_record_invalid");
   const policy = verifyRecord(policyRaw as SignedRecord<Web2RuntimeBindingPolicy>, cfg.trust);
@@ -695,7 +695,7 @@ export async function startWeb2HostAgent(
 
 /** Unprivileged step: render and write the exact Type=notify systemd system
  * unit privately (0600) under controlDirectory. Never writes to /etc/systemd/system. */
-export async function emitWeb2HostAgentUnit(configFile: string): Promise<{
+export async function emitWeb2HostAgentUnit(configFile: string, options: { verificationScope?: InstalledArtifactVerificationScope } = {}): Promise<{
   unitName: string;
   emittedUnitPath: string;
   execStart: string;
@@ -703,7 +703,7 @@ export async function emitWeb2HostAgentUnit(configFile: string): Promise<{
   notifyType: "notify";
   emittedStatus: "created" | "reused";
 }> {
-  const resolved = await resolveWeb2HostAgentConfig(configFile);
+  const resolved = await resolveWeb2HostAgentConfig(configFile, options);
   assert(resolved.cfg.systemd, "web2_agent_systemd_config_required");
   assertSystemdSystemDirectory(resolved.cfg.systemd.systemDirectory);
   const execStart = resolveAgentExecStart(resolved.bootstrap, resolved.configFile);
@@ -755,8 +755,8 @@ export async function emitWeb2HostAgentUnit(configFile: string): Promise<{
 
 /** Read-only check of the installed systemd system unit and canonical
  * multi-user.target.wants symlink without executing systemd. */
-export async function verifyWeb2HostAgentUnitEnabled(configFile: string): Promise<Web2HostAgentUnitProof> {
-  const resolved = await resolveWeb2HostAgentConfig(configFile);
+export async function verifyWeb2HostAgentUnitEnabled(configFile: string, options: { verificationScope?: InstalledArtifactVerificationScope } = {}): Promise<Web2HostAgentUnitProof> {
+  const resolved = await resolveWeb2HostAgentConfig(configFile, options);
   assert(resolved.cfg.systemd, "web2_agent_systemd_config_required");
   const { path: systemDir, scope } = assertSystemdSystemDirectory(resolved.cfg.systemd.systemDirectory);
   const unitName = assertUnitName(resolved.cfg.systemd.unitName);

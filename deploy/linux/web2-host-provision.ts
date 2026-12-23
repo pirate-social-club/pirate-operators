@@ -34,6 +34,7 @@ import {
 import {
   installedExecutionPaths,
   verifyWeb2BootstrapRelease,
+  type InstalledArtifactVerificationScope,
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
 import { requireBootParentPath } from "./local-installation.ts";
@@ -218,6 +219,7 @@ export interface Web2HostProvisionOptions {
     body: unknown;
   }) => Promise<SignedRecord<unknown> | null | undefined>;
   now?: () => number;
+  verificationScope?: InstalledArtifactVerificationScope;
 }
 
 interface CommitmentRecord {
@@ -1712,7 +1714,7 @@ export async function runWeb2HostProvision(
         const verified = verifyRecord(candidateRecord!, cfg.trust);
         assert.equal(canonical(verified), canonical(candidateByKind[kind].body), "web2_provision_signature_invalid");
         if (kind === "bootstrap") {
-          await verifyWeb2BootstrapRelease(candidateRecord as SignedRecord<Web2BootstrapRelease>, cfg.trust);
+          await verifyWeb2BootstrapRelease(candidateRecord as SignedRecord<Web2BootstrapRelease>, cfg.trust, options.verificationScope);
         }
       } catch {
         await recordFail("web2_provision_signature_invalid");
@@ -1769,7 +1771,7 @@ export async function runWeb2HostProvision(
 
   const bootstrapRecord = collected.bootstrap as SignedRecord<Web2BootstrapRelease>;
   const bindingPolicyRecord = collected["binding-policy"] as SignedRecord<Web2RuntimeBindingPolicy>;
-  await verifyWeb2BootstrapRelease(bootstrapRecord, cfg.trust);
+  await verifyWeb2BootstrapRelease(bootstrapRecord, cfg.trust, options.verificationScope);
 
   const backendConfig = {
     schema: "pirate.production-web2-bootstrap/1" as const,
@@ -1813,7 +1815,7 @@ export async function runWeb2HostProvision(
   const backendStatus = await writeOrReusePrivateJSON(state.backendPath, backendConfig);
   const runtimeStatus = await writeOrReusePrivateJSON(runtimeProfilePath, state.runtimeProfileBody);
   const bootStatus = await writeOrReusePrivateJSON(localInstallationPath, localInstallationConfig);
-  const bootCommand = await resolveWeb2ServiceBootCommand(localInstallationPath);
+  const bootCommand = await resolveWeb2ServiceBootCommand(localInstallationPath, process.env, options.verificationScope);
   const systemdUnit =
     cfg.systemd && state.systemdSpec
       ? await emitAndCheckSystemdSystemUnit({
