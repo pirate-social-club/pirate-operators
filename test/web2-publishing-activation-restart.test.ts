@@ -1927,6 +1927,17 @@ for (const scenario of [3, 4, "recovery", "launch"] as const) test(
         activationTransactionHash: hashText("wrong activation"),
         configurationSha256: args.sha256Digest, study: true, karaoke: true, dance: true,
       }), /application_boot_pending/);
+      // The setup service stops and the permanent one starts from the same
+      // files. Safe has not moved, so neither start may ask it.
+      await h.firstService.shutdownService();
+      const stopped = await h.docker.readState();
+      await h.docker.writeState({ ...stopped, running: false, pid: 0 });
+      const { service: permanent } = await h.openService();
+      t.after(() => permanent.shutdownService().catch(() => {}));
+      await permanent.resumeOriginal();
+      const reopened = await h.docker.readState();
+      assert.equal(reopened.running, true);
+      assert.equal(reopened.startCount, stopped.startCount + 1);
     }
     assert.equal((await rpc.getBlock({ blockTag: "safe" })).number, held);
     // Even a signed first-install readback cannot publish a speculative

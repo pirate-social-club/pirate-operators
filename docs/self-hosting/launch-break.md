@@ -97,7 +97,7 @@ Recovery alone can need a separate three-hour approval after an uncertain dispat
 
 The owner may select Review limits. The command saves the delivery receipt and notes if approval 3 already arrived. Compare all displayed limits with accepted terms. Only after authenticated activation does the second group allow attach and health for 24 hours. Less than 16 minutes left stops an action before it starts. Never replace or renew expired approvals.
 
-The program ends before approval 4. Continue at the guide’s batch comparison, or for a site with songs only at “Wait for the network to settle”. Use `registration-input.json` for the registration input. Keep approval 4, the second health check with the same unexpired grant, administrator removal and verification of absence of all five names, handover and opening the site in the guide. Recovery can already be absent.
+The program ends before approval 4. Continue at the guide’s batch comparison, or for a site with songs only at “Hand over to the permanent service”. Use `registration-input.json` for the registration input. Keep approval 4, administrator removal and verification of absence of all five names, handover and opening the site in the guide. Recovery can already be absent.
 
 ## If a reply is lost
 

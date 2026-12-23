@@ -76,7 +76,7 @@ Run `prompt` before the first two of these steps. `setup` does not predict them.
 1. `plan` and `arm-service` for [the registrar](enrollment-origin-cli.md) need a fresh safe block.
 2. Approval 3 needs a fresh safe block if the registration became safe before the owner reached it.
 3. The first transfer of network fees waits until the registration is safe. This applies only when the service funds the installation.
-4. The registrar journal reaches `closed` only after the registration is safe and its budget is settled. Keep the Wizard running until then, because [it does the settling read](enrollment-origin-cli.md). For a funded installation, keep the page open too.
+4. The registrar journal reaches `closed` only after the registration is safe and its budget is settled. This holds up the next registration, not the site: the permanent service [does the settling read](enrollment-origin-cli.md) as the Wizard does. For a funded installation, keep the Wizard and its page open until then.
 5. The setup preflight bundle needs a fresh safe block unless it sets `rpc.confirmation` to `included`.
 6. Cloud preflight and inspection need the original registration at a fresh safe block unless the config sets [`confirmation` to `included`](managed-install.md#continue-after-inclusion). `deploy` runs both. `recover`, `init`, `seal`, `attach` and `health` run the inspection again. After the first successful `health`, inspection always needs safe.
 7. [Contract verification](launch-contracts.md) waits for a safe block only if the terms leave out `confirmation`.

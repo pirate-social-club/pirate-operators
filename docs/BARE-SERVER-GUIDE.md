@@ -1589,7 +1589,7 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
 
 ### Approval 4, “Turn on Study, Karaoke, and Dance”
 
-A site with songs only skips this section and continues at [Wait for the network to settle](#wait-for-the-network-to-settle).
+A site with songs only skips this section and continues at [Hand over to the permanent service](#hand-over-to-the-permanent-service).
 
 This approval sends a transaction, so it is more than a signature. It also names the owner’s wallet as the one that decides Dance results, for ten years.
 
@@ -1656,27 +1656,9 @@ If the configuration changes all the same while a post or a removal is on its wa
 
 If the log says `publication_nonce_fee_too_low`, the network fee is above what that transaction may pay, and nobody can post until it falls. If you cannot wait, change the publisher address in a new configuration. Leave the old address its money until everything it sent is settled.
 
-### Wait for the network to settle
-
-The owner’s work is done, but leave everything running. The operator repeats these about once a minute.
-
-```sh
-node harness/launch-safe-block.ts prompt --rpc "$RPC"
-node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
-node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT/health-2.json"
-```
-
-`observe` must report `closed`. The Wizard reads the settlement every 30 seconds, or up to every 10 minutes if the service was unreachable. `health` must pass again, now against a safe block. Use a new output name for each try. Expect 2 to 10 minutes after the activation, and usually less for the registration because it is older. After 20 minutes without `closed`, call the reviewer.
-
-Once both have passed, the machine approvals have done their work. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
-
-```sh
-unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
-```
-
 ### Hand over to the permanent service
 
-This is the first time the setup service stops. The administrator does this only after `closed`, the second `health` and the deletion of the five approvals.
+The owner’s work is done. Nothing here waits for a safe block. The administrator does this as soon as approval 4 has passed its check, or for a site with songs only as soon as `health` has passed. This is the first time the setup service stops.
 
 ```sh
 . "$HOME/server.env"
@@ -1705,7 +1687,25 @@ curl --fail --silent --show-error --max-time 20 "https://$SITE_HOSTNAME/health"
 
 The recorded site answered 48 seconds after the start. If it does not answer within 5 minutes, read `sudo journalctl --no-pager -n 100 -u "$WEB_UNIT"`. A new certificate normally takes seconds to a few minutes, which was not measured. If it is still pending after 15 minutes, check the A record and that ports 80 and 443 are reachable from outside. Do not restart again and again, because the certificate authority limits failed attempts.
 
-A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`. `firstSong` is `not_ready` until a song is published. `The network is confirming this community’s registration. Try again shortly.` means that the safe block is still behind. Save the [evidence of the run](BARE-SERVER-REFERENCE.md#keep-evidence-of-the-run) the same day.
+A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`. `firstSong` is `not_ready` until a song is published. Save the [evidence of the run](BARE-SERVER-REFERENCE.md#keep-evidence-of-the-run) the same day.
+
+### Clean up after the site is open
+
+Two things remain. Neither holds up the site.
+
+The machine approvals have done their work once `health` has passed. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
+
+```sh
+unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
+```
+
+The registration’s gas budget is settled when its block is safe, 2 to 10 minutes after the registration. The permanent service does this by itself. It asks the registration service every 30 seconds, or up to every 10 minutes if that service was unreachable, also after a restart. Leave it running, and later on the same day the operator checks once:
+
+```sh
+node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
+```
+
+It must report `closed`. Until then no other community can be registered with this registrar. If it does not say so after 20 minutes, call the reviewer. This is also what shows that the network kept the registration. Nothing sends a lost registration again by itself.
 
 ## Use the permanent site
 
