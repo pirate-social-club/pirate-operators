@@ -60,7 +60,11 @@ for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_
   f.chain.delayReplies(200);
   const packed = new Map<string, Buffer>();
   let served: { path: string; ms: number; bytes: number; status: number }[] = [];
+  let wire: { path: string; range?: string; from: number; out: number; sent: number; bytes: number }[] = [];
   const server = http2.createSecureServer({ key: readFileSync(`${CERTS}/key.pem`), cert: readFileSync(`${CERTS}/cert.pem`), allowHTTP1: true }, async (req, res) => {
+    const seen = { path: req.url!.replace(/[0-9a-f-]{36}/, (id) => `clip${ids.indexOf(id) + 1}`), range: req.headers.range, from: Math.round(performance.now()), out: 0, sent: 0, bytes: 0 };
+    wire.push(seen); const end = res.end.bind(res); (res as any).end = (body?: any) => { seen.out = Math.round(performance.now()); seen.bytes = body?.length ?? 0; return end(body); };
+    res.on("finish", () => { seen.sent = Math.round(performance.now()); });
     const url = new URL(req.url!, `https://${HOST}`), path = url.pathname, start = performance.now();
     try {
       const file = join(DIST, path === "/" ? "index.html" : path);
@@ -89,8 +93,8 @@ for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_
   for (const net of NETS) {
     shape(net);
     say({ net: net.net, shape: (await run("curl", ["-ksS", "--max-time", "60", "-o", "/dev/null", "--connect-to", `${HOST}:443:127.0.0.1:${PORT}`, "-w", "connect %{time_connect} tls %{time_appconnect} first %{time_starttransfer} total %{time_total} bytes/s %{speed_download}", `https://${HOST}/shape-test`])).stdout });
-    for (const [n, mode] of ["calm", "calm", "calm", "hasty", "hasty"].entries()) {
-      await tick(); served = [];
+    for (const [n, mode] of ["calm", "calm"].entries()) {
+      await tick(); served = []; wire = []; const zero = performance.now();
       // A new context has an empty cache and opens its own connection.
       const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2, ignoreHTTPSErrors: true });
       const page = await context.newPage(), cdp = await context.newCDPSession(page);
@@ -112,6 +116,8 @@ for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_
             settings: find("pirate-client.json"), community: find("/api/public/community"), feed: find("/api/media/feed"), clip: find("/playback") };
         });
         const signs = await page.evaluate((id: string) => Object.fromEntries((window as any).__log.filter((x: any[]) => x[1] === id && x[0] !== "frame").map((x: any[]) => [x[0], Math.round(x[2])]).reverse()), ids[0]);
+        say({ net: net.net, weight, n: n + 1, wire: wire.map((w) => ({ ...w, from: Math.round(w.from - zero), out: Math.round(w.out - zero), sent: w.sent ? Math.round(w.sent - zero) : null })) });
+        say({ net: net.net, weight, n: n + 1, resources: await page.evaluate(() => performance.getEntriesByType("resource").map((e: any) => [e.name.replace(location.origin, "").replace(/[0-9a-f-]{36}/, "clip").slice(0, 70), e.initiatorType, Math.round(e.startTime), Math.round(e.responseStart), Math.round(e.responseEnd), e.transferSize])) });
         say({ net: net.net, weight, mode, n: n + 1, firstPicture: Math.round(shown), ...parts, signs, server: served.filter((s) => s.path.includes("/api/") || s.path.includes("well-known")) });
         for (const to of [2, 3]) {
           await sleep(mode === "calm" ? 4_000 : 150);
