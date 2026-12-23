@@ -5,6 +5,8 @@
 //  3. The dance opens another page, or Back does not return to the list.
 //  4. A new row is not marked, or stays marked once it has been seen.
 //  5. A failed read says there is nothing, or cannot be tried again.
+//  6. The bell has no dot while something is new, keeps it once the page was
+//     opened, or shows one to a visitor or when nothing is new.
 import { expect, test } from "@playwright/test";
 import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
 
@@ -85,4 +87,31 @@ test("a failed read says so and can be tried again", async ({ page }) => {
   down = false;
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
+});
+
+for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900]] as const)
+  test(`${name}: the bell has a dot until the page has been opened`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await serve(page, true, false, true, "strict-origin", options());
+    await page.goto(origin + "/#/songs");
+    const bell = page.getByRole(name === "phone" ? "button" : "link", { name: "Notifications" }),
+      dot = bell.locator(".bg-primary");
+    await expect(dot).toBeVisible();
+    await bell.click();
+    await expect(page.getByRole("list", { name: "Activity" })).toBeVisible();
+    await expect(dot).toHaveCount(0);
+    const read = page.waitForResponse(`${origin}/api/notifications`);
+    await page.goto(origin + "/#/songs");
+    await page.reload();
+    await read;
+    await expect(bell).toBeVisible();
+    await expect(dot).toHaveCount(0);
+  });
+
+test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
+  const state = await serve(page, false, false, true, "strict-origin", options());
+  await page.goto(origin + "/#/songs");
+  await expect(page.getByRole("link", { name: "Notifications" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Notifications" }).locator(".bg-primary")).toHaveCount(0);
+  expect(state.events.filter((event) => event.path === "/api/notifications")).toEqual([]);
 });

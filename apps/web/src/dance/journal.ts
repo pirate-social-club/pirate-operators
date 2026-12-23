@@ -55,8 +55,11 @@ export interface DanceJournal {
   active(scope: DanceJournalScope): Promise<DanceJournalEntry | null>;
   latest(scope: DanceJournalScope): Promise<DanceJournalEntry | null>;
   acknowledge(scope: DanceJournalScope, commandId?: string): Promise<void>;
-  /** This command holds nothing any more. It stays in the history. */
-  putAside?(scope: DanceJournalScope, commandId: string): Promise<void>;
+  /** This command holds nothing any more. It stays in the history. `again`:
+   * no answer came. A choice of who may see a dance is then sent again. */
+  putAside?(scope: DanceJournalScope, commandId: string, again?: true): Promise<void>;
+  /** Put aside and still to be sent again, oldest first. */
+  aside?(scope: DanceJournalScope): Promise<DanceJournalEntry[]>;
   accept(entry: DanceJournalEntry, receiptJson: string): Promise<void>;
   definiteCaptureReset(
     scope: DanceJournalScope,
@@ -78,6 +81,8 @@ export interface DanceJournalState {
   accepted: Record<string, DanceJournalEntry>;
   latest?: DanceJournalEntry;
   history?: Record<string, DanceJournalEntry>;
+  /** Ids in the history that are to be sent again. */
+  again?: string[];
 }
 const key = (s: DanceJournalScope) =>
   JSON.stringify([s.communityId, s.accountId]);
@@ -231,12 +236,19 @@ export function danceJournalOperations(
         if (commandId === undefined || v.latest?.commandId === commandId)
           v.latest = undefined;
       }),
-    putAside: (s, commandId) =>
+    putAside: (s, commandId, again) =>
       transact(s, true, (v) => {
-        if (v.active?.commandId !== commandId) return;
-        (v.history ??= {})[commandId] = v.active;
+        const active = v.active?.commandId === commandId ? v.active : undefined;
+        if (!again) v.again = v.again?.filter((id) => id !== commandId);
+        if (!active) return;
+        (v.history ??= {})[commandId] = active;
+        if (again && /^reviews\/[^/]+\/visibility$/.test(active.path))
+          v.again = [...(v.again ?? []), commandId];
         v.active = null;
       }),
+    aside: (s) =>
+      transact(s, false, (v) =>
+        (v.again ?? []).flatMap((id) => v.history?.[id] ?? [])),
     accept: (e, receiptJson) =>
       transact(e.scope, true, (s) => {
         if (
@@ -255,6 +267,7 @@ export function danceJournalOperations(
           const aside = s.history?.[e.commandId];
           if (aside && !aside.outcome && sameOriginalCommand(aside, e)) {
             s.history![e.commandId] = { ...e, receiptJson };
+            s.again = s.again?.filter((id) => id !== e.commandId);
             return;
           }
           throw Error("dance_journal_conflict");

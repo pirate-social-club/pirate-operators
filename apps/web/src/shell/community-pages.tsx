@@ -14,6 +14,7 @@ import {
   Type,
   buttonVariants,
 } from "../design-system.ts";
+import { reportContent } from "./reference/community-more-menu.tsx";
 import { CommunityPageShell } from "./reference/community-page-shell.tsx";
 import { ProfileLayout } from "./reference/profile-layout.tsx";
 import { ProfileActivity } from "./reference/profile-activity.tsx";
@@ -193,16 +194,16 @@ export function CommunityPages(props: CommunityPagesProps) {
           </div>
         )}
       </Show>
-      <Show when={membership()?.notice}>
-        <p class="px-4 py-2 text-sm text-muted-foreground" role="status" aria-live="polite">
-          {membership()?.notice}
-        </p>
-      </Show>
       {props.pendingSongs?.()}
       {props.integrations?.drawSummary?.(props.context())}
       {props.integrations?.publicFeed?.(props.context())}
     </>
   );
+  const feedLeadCount = () => {
+    const songs = props.pendingSongCount ?? 0;
+    if (songs || !props.integrations?.publicFeed) return songs;
+    return props.integrations.publicFeedCount;
+  };
   const library = () =>
     props.feed
       ? songLibrary({
@@ -377,6 +378,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           viewerUnknown={membership()?.unknown}
           joinDisabled={membership()?.blocked}
           joinLabel={membership()?.label}
+          actionNotice={membership()?.notice}
           canJoin={membership() !== undefined}
           createPostBusy={props.busy}
           createPostLabel="Post"
@@ -438,13 +440,12 @@ export function CommunityPages(props: CommunityPagesProps) {
               ? props.composer
               : undefined
           }
-          feedLeadCount={props.pendingSongCount ?? 0}
+          feedLeadCount={feedLeadCount()}
           feedLead={
             props.hostLive ||
             (props.pendingSongCount ?? 0) > 0 ||
             props.integrations?.drawSummary ||
-            props.integrations?.publicFeed ||
-            membership()?.notice
+            props.integrations?.publicFeed
               ? feedLead
               : undefined
           }
@@ -517,6 +518,18 @@ export function CommunityPages(props: CommunityPagesProps) {
                       );
                     },
                   },
+                  ...(publicReport(props.reportUrl).reportUrl
+                    ? [
+                        {
+                          label: "Report",
+                          run: () =>
+                            void reportContent(
+                              publicReport(props.reportUrl).reportUrl!,
+                              `${location.origin}/#song-${cardPost()!.id}`,
+                            ),
+                        },
+                      ]
+                    : []),
                   ...(props.integrations?.songOperator
                     ? [
                         { label: "Edit title", run: () => editSong("title") },

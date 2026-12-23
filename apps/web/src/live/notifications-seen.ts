@@ -1,0 +1,92 @@
+// Which notifications this device has shown, and whether the bell has a dot.
+import { createEffect, createSignal, onCleanup } from "solid-js";
+import type { CommunityNotification, CommunityNotifications } from "../api-contract.ts";
+import { get } from "./api.ts";
+
+export const notificationMark = (item: CommunityNotification) => `${item.kind}:${item.id}`;
+
+const keyOf = (communityId: string, authorId: string) =>
+  "pirate.notifications-seen/1:" + JSON.stringify([communityId, authorId]);
+
+/** Which of these this device has not shown before. */
+export function unseenNotifications(
+  communityId: string,
+  authorId: string,
+  items: readonly CommunityNotification[],
+): ReadonlySet<string> {
+  try {
+    const seen = new Set((localStorage.getItem(keyOf(communityId, authorId)) ?? "").split(" "));
+    return new Set(items.map(notificationMark).filter((entry) => !seen.has(entry)));
+  } catch {
+    return new Set(); // Without storage nothing could ever stop being new.
+  }
+}
+
+export function rememberNotifications(
+  communityId: string,
+  authorId: string,
+  items: readonly CommunityNotification[],
+) {
+  try {
+    localStorage.setItem(keyOf(communityId, authorId), items.map(notificationMark).join(" "));
+  } catch { /* Then none of them is shown as new. */ }
+}
+
+/** Not on every return to the tab. */
+const READ_AGAIN_AFTER_MS = 60_000;
+
+/** True while something is new to this member, until the page has been opened.
+ * It reads once a member is known and when they come back to the tab. A read
+ * that fails leaves the dot as it is. */
+export function createUnreadNotifications(input: {
+  communityId: () => string;
+  authorId: () => string | undefined;
+  open: () => boolean;
+}) {
+  const [unread, setUnread] = createSignal(false, { ownedWrite: true });
+  let current = 0, readAt = 0, left: AbortController | undefined;
+  const read = async (communityId: string, authorId: string) => {
+    const mine = ++current;
+    left?.abort();
+    left = new AbortController();
+    readAt = Date.now();
+    try {
+      const { items } = await get<CommunityNotifications>("/api/notifications", {
+        timeoutMs: 15_000,
+        signal: left.signal,
+      });
+      if (mine === current)
+        setUnread(unseenNotifications(communityId, authorId, items).size > 0);
+    } catch { /* The next return asks again. */ }
+  };
+  const forget = () => {
+    current++;
+    left?.abort();
+    setUnread(false);
+  };
+  createEffect(
+    () => [input.communityId(), input.authorId(), input.open()] as const,
+    ([communityId, authorId, open], before) => {
+      const same = before?.[0] === communityId && before[1] === authorId;
+      if (same && before[2] === open) return;
+      // The page reads for itself and remembers what it has shown.
+      if (open || !communityId || !authorId) return forget();
+      if (!same) {
+        forget();
+        void read(communityId, authorId);
+      }
+    },
+  );
+  const back = () => {
+    const communityId = input.communityId(), authorId = input.authorId();
+    if (document.visibilityState === "hidden" || input.open() || !communityId || !authorId ||
+      Date.now() - readAt < READ_AGAIN_AFTER_MS) return;
+    void read(communityId, authorId);
+  };
+  document.addEventListener("visibilitychange", back);
+  onCleanup(() => {
+    document.removeEventListener("visibilitychange", back);
+    left?.abort();
+  });
+  return unread;
+}

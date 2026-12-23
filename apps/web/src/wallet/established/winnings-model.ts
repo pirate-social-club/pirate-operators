@@ -8,6 +8,8 @@ import type {
 export type WinningView = Readonly<{
   creditId: string;
   amount: string;
+  /** What was won, with its song and day. */
+  source: string;
   status: string;
   detail: string | null;
   canClaim: boolean;
@@ -37,6 +39,12 @@ export function winningViews(
     const base = {
       creditId: credit.credit_id,
       amount,
+      source: [
+        "Lottery win",
+        credit.song_title,
+        credit.won_at &&
+          new Date(credit.won_at).toLocaleDateString(undefined, { day: "numeric", month: "short" }),
+      ].filter(Boolean).join(" · "),
       canSend: false,
       sendActionLabel: "Send",
     };
@@ -44,7 +52,7 @@ export function winningViews(
       return [
         {
           ...base,
-          status: "Held for you",
+          status: "",
           detail: `Claim within 30 days${until(claim.claim_by, ", by ")}.`,
           canClaim: BigInt(credit.amount_atomic) > BigInt(credit.paid_atomic),
         },
@@ -54,7 +62,7 @@ export function winningViews(
       return [
         {
           ...base,
-          status: "Held",
+          status: "On hold",
           detail:
             `This palm is linked to another account. Your winnings are held${until(claim.claim_by, " until ")}.`,
           canClaim: false,
@@ -66,7 +74,7 @@ export function winningViews(
         return [
           {
             ...base,
-            status: "Sent to your wallet",
+            status: "Paid",
             detail: null,
             canClaim: false,
             canSend:

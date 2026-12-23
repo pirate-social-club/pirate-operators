@@ -60,6 +60,11 @@ export interface RewardCredit {
   token_decimals: number;
   amount_atomic: string;
   paid_atomic: string;
+  song_key?: string;
+  /** Null when the song is no longer shown, or cannot be read just now. */
+  song_title?: string | null;
+  /** The end of the drawing that was won. */
+  won_at?: number;
   claim: {
     status: "unclaimed" | "accepted" | "subject_conflict" | "expired";
     /** `unconfirmed`: opened in a wallet, and nobody can say yet how it ended. */

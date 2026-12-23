@@ -169,6 +169,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     [finished, setFinished] = createSignal<Finished | null>(null),
     [notice, setNotice] = createSignal<string | null>(null),
     [startError, setStartError] = createSignal<string | null>(null),
+    // The microphone was refused before a note was sung: the words stay.
+    [microphoneError, setMicrophoneError] = createSignal<string | null>(null),
     [resultPhase, setResultPhase] = createSignal<"checking" | "unavailable" | null>(null),
     [resultError, setResultError] = createSignal<string | null>(null),
     [startPhase, setStartPhase] = createSignal<"idle" | "checking" | "unknown">("idle"),
@@ -189,6 +191,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   // rebuilt every word span twenty times a second. Map it once per song.
   const stageLines = createMemo(() => karaokeStageLinesOf(song()?.lines ?? []));
   const bought = new Set<string>();
+  let sung = false;
   let attemptStart: unknown = null,
     playback: HTMLAudioElement | null = null,
     buying = false,
@@ -453,22 +456,31 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         state.error?.code === "karaoke_scoring_unavailable"
       )
         return null;
-      return state.micError?.code === "permission_denied"
+      const microphone = state.micError?.code === "permission_denied"
         ? "Microphone is off. Allow it, then try again."
         : state.micError?.code === "no_device"
           ? "No microphone found"
           : state.micError
             ? "Couldn’t use the microphone. Try again."
-            : state.error?.code === "karaoke_audio_closed"
-              ? "Playback stopped"
-              : "That didn’t work. Try again.";
+            : null;
+      return {
+        microphone: microphone !== null,
+        text: microphone ??
+          (state.error?.code === "karaoke_audio_closed"
+            ? "Playback stopped"
+            : "That didn’t work. Try again."),
+      };
     },
     (message) => {
-      if (message) {
-        setStarting(false);
-        setNotice(message);
-      }
+      if (!message) return;
+      setStarting(false);
+      if (message.microphone && !sung) setMicrophoneError(message.text);
+      else setNotice(message.text);
     },
+  );
+  createEffect(
+    () => capture.state()?.status === "active",
+    (active) => { if (active) sung = true; },
   );
 
   function watchScoringResponses(ms: number) {
@@ -604,6 +616,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   async function start(fromMs: number) {
     if (!isCurrentOwner() || starting()) return;
     setStartError(null);
+    setMicrophoneError(null);
     setNotice(null);
     setResultError(null);
     setResultPhase(null);
@@ -691,6 +704,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         if (!isCurrentOwner() || !issued) return;
         bought.clear();
         attemptStart = null;
+        sung = false;
         setResume(null);
         setFinished(null);
         setFeedback(null);
@@ -949,6 +963,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   singingStatus={singingStatus()}
                   summary={karaokeResultsSummary(finished()?.result)}
                   startError={startError() ?? undefined}
+                  microphoneError={microphoneError() ?? undefined}
                   restarting={Boolean(finished()) && starting()}
                   statusSlot={
                     // The results stay on screen until the next take is

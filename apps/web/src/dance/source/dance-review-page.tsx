@@ -1,7 +1,7 @@
 // Independently adapted c7 review controller/machine on Paper media-first layout:
 // explicit submission, retained preview, bounded GET observation and cancel
 // dialog. Public visibility/publication is held; canonical receipt truth differs.
-import { DancePublicationAvailable } from "../publication-context.ts";
+import { DanceCommunityName, DancePublicationAvailable } from "../publication-context.ts";
 import { RecordingVideo } from "../recording-video.tsx";
 import { isServer } from "@solidjs/web";
 import {
@@ -103,6 +103,7 @@ export function DanceReviewPage(props: {
 }) {
   const postingAllowed = createDancePostingViewport();
   const publicationAvailable = useContext(DancePublicationAvailable);
+  const communityName = useContext(DanceCommunityName);
   const [playing, setPlaying] = createSignal(false);
   const provided = untrack(() => ({ ...props }));
   const journey =
@@ -114,7 +115,7 @@ export function DanceReviewPage(props: {
     "loading" | "ready" | "anonymous" | "error"
   >("loading");
   const [confirmCancel, setConfirmCancel] = createSignal(false);
-  const [showPubliclyIfPassed, setShowPubliclyIfPassed] = createSignal(false);
+  const [showPubliclyIfPassed, setShowPubliclyIfPassed] = createSignal(true);
   const [notice, setNotice] = createSignal("");
   // True only when a failed first read found a request whose answer never
   // arrived. Nothing else gives "Resume submission" anything to resume.
@@ -263,7 +264,7 @@ export function DanceReviewPage(props: {
   const resultLine = (result: DanceResult) =>
     result.kind === "local_recording" && expired() && !retainedConfirmed()
       ? "This recording was not submitted for review."
-      : danceAwaitingReview(result) ? "" : danceResultPresentation(result).detail;
+      : danceAwaitingReview(result) ? (communityName() ? `${communityName()}’s owner checks your dance.` : "") : danceResultPresentation(result).detail;
   /** What the page shows, unless the question of the send comes first. */
   const shown = () => (sendUnknown() ? undefined : ready());
 

@@ -323,6 +323,7 @@ export async function serveV4(
         return json({ state: "bound", receipt: null });
       return json(found);
     }
+    if (path === "/api/notifications") return json({ items: [] });
     // The .pirate handle route is not mounted yet; the worker's plain 404
     // keeps the handle step off (apps/web/src/shell/pirate-names.ts).
     if (path === "/api/pirate-names/mine")

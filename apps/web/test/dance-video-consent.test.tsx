@@ -1,9 +1,9 @@
-import { DancePublicationAvailable } from "../src/dance/publication-context.ts";
+import { DanceCommunityName, DancePublicationAvailable } from "../src/dance/publication-context.ts";
 import { render } from "@solidjs/web";
 import { test, expect, vi } from "vitest";
 import { PrivateDanceReviewStory } from "./dance-private-review-story-fixtures.tsx";
 
-test("private review starts off and offers posting without a publishing disclaimer", async () => {
+test("posting a dance that passes is on, and can be turned off before it is sent", async () => {
   vi.stubGlobal("matchMedia", () => ({
     matches: false,
     addEventListener() {},
@@ -18,13 +18,13 @@ test("private review starts off and offers posting without a publishing disclaim
         '[role=switch][aria-label="Post if it passes"]',
       );
     await vi.waitFor(() =>
-      expect(toggle()?.getAttribute("aria-checked")).toBe("false"),
+      expect(toggle()?.getAttribute("aria-checked")).toBe("true"),
     );
     // The public and permanent disclosure is on the Terms page.
     expect(toggle()!.closest("label")!.textContent!.trim()).toBe("Post if it passes");
     toggle()!.click();
     await vi.waitFor(() =>
-      expect(toggle()?.getAttribute("aria-checked")).toBe("true"),
+      expect(toggle()?.getAttribute("aria-checked")).toBe("false"),
     );
   } finally {
     dispose();
