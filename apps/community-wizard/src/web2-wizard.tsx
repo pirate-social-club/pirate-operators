@@ -274,6 +274,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   });
   const telegram = () => view()?.telegram ?? null;
   const ensPage = () => ensPageState(view()?.ensMirror);
+  /** The server can hold a newer page than the published one after an upgrade. */
+  const ensNewVersion = () => {
+    const ens = view()?.ensMirror;
+    return Boolean(ens?.published && ens.checkedListener && ens.published.rootCid !== ens.checkedListener.rootCid);
+  };
   const handshake = () => view()?.handshake;
   const supportedNames = () => {
     const v = view();
@@ -686,8 +691,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setToken("");
     setStorageError(undefined);
     setStorageCheckError(undefined);
-    if (continuation()) setStorageDetour(false);
-    else
+    if (continuation()) {
+      setStorageDetour(false);
+      // The ENS page can have sent the owner here. Its old refusal is settled.
+      if (ensMirrorOpen()) openEns();
+    } else
       go(
         afterStorage({
           address: Boolean(supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
@@ -2188,7 +2196,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     </Show>
                     <Show when={ensPage()}>
                       {(ens) => (
-                        <EnsRow check={ens().check} content={ens().content} name={ens().name} onOpen={openEns} />
+                        <EnsRow
+                          check={ens().check}
+                          content={ens().content}
+                          name={ens().name}
+                          newVersion={ensNewVersion()}
+                          onOpen={openEns}
+                          validForSeconds={view()?.ensMirror?.validForSeconds}
+                        />
                       )}
                     </Show>
                   </StatusPage>
@@ -2212,12 +2227,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       checking={ensChecking()}
                       content={ens().content}
                       name={ens().name}
+                      newVersion={ensNewVersion()}
                       onBack={() => setEnsMirrorOpen(false)}
                       onCheck={() => void checkEns()}
                       onCheckPublish={() => void checkEnsPublish()}
+                      onConnectStorage={openStorageDetour}
                       onPublish={ens().publishInput ? () => void publishEns() : undefined}
                       publish={ensPublish()}
                       renewal={ens().renewal}
+                      validForSeconds={view()?.ensMirror?.validForSeconds}
                     />
                   )}
                 </Match>
