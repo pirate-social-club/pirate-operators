@@ -72,7 +72,6 @@ const UNFIT = new Set([
   "media_video_invalid",
   "media_video_too_short",
   "media_source_too_short",
-  "media_recording_mismatch",
 ]);
 /** These settle a reservation, also one whose earlier answer was lost: the host
  * is full only after finding nothing kept for the request, and no byte is sent
@@ -129,13 +128,14 @@ export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
       (!record.status || record.status.canRetry),
   );
 }
-/** The host never had this recording, or lost it before it was posted, and will
- * not take it under the old reservation. The copy here is all there is, so it can go under a new one. */
+/** The host never had this recording, lost it, or could not post it before the
+ * community's settings changed. The old reservation is of no use any more. The
+ * copy here is all there is, so it can go under a new one. */
 export function mediaMaySendAnew(record: MediaAttempt | null): boolean {
   return Boolean(
     record &&
       !record.pending &&
-      ((record.status?.state === "expired" && record.status.received === false) ||
+      ((record.status?.state === "expired" && record.status.posted === false) ||
         (record.status?.state === "failed" && record.status.error === "media_source_missing") ||
         record.rejection === "media_upload_expired"),
   );
@@ -531,7 +531,7 @@ export class MediaAttemptController {
   private async over(active: OperationFence) {
     const { id, purpose, expiresAt } = this.require().status!;
     await this.accept(
-      { id, purpose, expiresAt, state: "expired", canRetry: false, received: false },
+      { id, purpose, expiresAt, state: "expired", canRetry: false, posted: false },
       active,
     );
   }

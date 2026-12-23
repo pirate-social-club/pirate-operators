@@ -563,7 +563,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
               ? "Uploading video…"
               : "Couldn’t confirm it. Your video is saved here. Try again to resume the same upload."
             : mediaMaySendAnew(record())
-              ? "Your video didn’t get there. It’s saved here. Try again."
+              ? "Your video wasn’t posted. It’s saved here. Try again."
             : ["withdrawn", "revoked", "expired"].includes(
                   record()?.status?.state ?? "",
                 )

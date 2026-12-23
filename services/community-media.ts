@@ -46,6 +46,7 @@ import {
   MEDIA_LEASE_MS,
   processCommunityMedia,
 } from "./community-media-jobs.ts";
+import { CONFIGURATION_OUTDATED } from "../packages/community/publication-permission.ts";
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 
 /** What the chain has proved about one public clip. */
@@ -486,8 +487,11 @@ export class CommunityMedia {
         mayRetry(record) &&
         this.ports.now() < record.expiresAt,
       expiresAt: record.expiresAt,
-      ...((expired || record.state === "expired") && record.sealedAt === undefined && !record.attempts
-        ? { received: false as const }
+      ...((expired || record.state === "expired") &&
+      ((record.sealedAt === undefined && !record.attempts) ||
+        // Set only once nothing was sent, or the contract has refused it.
+        record.error === CONFIGURATION_OUTDATED)
+        ? { posted: false as const }
         : {}),
       ...(record.state === "ready" && this.ports.now() < record.expiresAt
         ? {

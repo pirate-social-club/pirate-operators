@@ -121,21 +121,21 @@ test("a recording whose hour ends while the host stores it is not posted under t
   f.ports.bucket = watchPuts(f.ports.bucket, () => f.setNow(uploadExpiresAt));
   await assert.rejects(f.service.upload(id, actor, f.source), /media_upload_expired/);
   const status = await f.service.status(id, actor);
-  assert.deepEqual([status.state, status.received], ["expired", false]);
+  assert.deepEqual([status.state, status.posted], ["expired", false]);
 });
 
 test("an expired video says when its recording never arrived", async (t) => {
   const f = await fixture(t);
   const read = async (id: string) => (await (await f.http("/api/media/" + id))?.json()) as MediaStatus;
   const unsent = await f.reserve(), sent = await f.ready({ requestId: "request_0002" });
-  assert.equal((await read(unsent.id)).received, undefined);
+  assert.equal((await read(unsent.id)).posted, undefined);
   f.setNow(f.now() + 3_600_000);
-  assert.deepEqual([(await read(unsent.id)).state, (await read(unsent.id)).received], ["expired", false]);
+  assert.deepEqual([(await read(unsent.id)).state, (await read(unsent.id)).posted], ["expired", false]);
   assert.equal((await read(sent.id)).state, "ready");
   await f.service.recover();
-  assert.deepEqual([(await read(unsent.id)).state, (await read(unsent.id)).received], ["expired", false]);
+  assert.deepEqual([(await read(unsent.id)).state, (await read(unsent.id)).posted], ["expired", false]);
   f.setNow(sent.expiresAt);
-  assert.deepEqual([(await read(sent.id)).state, (await read(sent.id)).received], ["expired", undefined]);
+  assert.deepEqual([(await read(sent.id)).state, (await read(sent.id)).posted], ["expired", undefined]);
 });
 
 test("owner videos exclude private review and other members and survive a missing song", async (t) => {
