@@ -316,13 +316,18 @@ function CommunityHostView(
       return () => clearTimeout(timer);
     },
   );
+  /** The list has the song. That can be before its job has ended. */
+  const listed = () => {
+    const id = r.record()?.submissionId;
+    return !!id && r.items().find((item) => item.submissionId === id)?.view.status === "published";
+  };
   /** The saved copy, when the job has ended one way or the other. */
   const finished = () => {
     const saved = r.record();
     return (
       (!reconciling() || reconcileTimedOut()) &&
       !!saved?.job &&
-      ["held", "failed", "published"].includes(saved.job.phase) &&
+      (listed() || ["held", "failed", "published"].includes(saved.job.phase)) &&
       !saved.pending &&
       capability().allowed
     );
@@ -336,8 +341,7 @@ function CommunityHostView(
   const awaitingList = () => {
     const draft = r.record();
     return (
-      draft?.job?.posted === true &&
-      r.items().find((item) => item.submissionId === draft.submissionId)?.view.status !== "published"
+      draft?.job?.posted === true && !listed()
     );
   };
   const startAgain = () => {
@@ -350,7 +354,7 @@ function CommunityHostView(
     if (finished() && !awaitingList())
       return {
         kind: "finished",
-        published: draft.job!.phase === "published",
+        published: listed() || draft.job!.phase === "published",
         held: draft.job!.phase === "held",
         reason: songFailureSentence(draft.job!.errorCode),
         startAgain,

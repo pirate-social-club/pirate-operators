@@ -119,7 +119,7 @@ export async function publicSongFeed(
     const { config } = await openingConfiguration(input, check);
     const { value, songs, settled } = await settledSongs(db, communityId, () =>
       // Covers are the community's own data and are added on every call.
-      watched(() => publicSongViewsAt(db, config, { ...reads, artwork: undefined }, true)),
+      watched(() => publicSongViewsAt(db, config, { ...reads, artwork: undefined }, true, "posted")),
     );
     if (!settled) check.incomplete();
     return { config, posts: value.views, songs, block: value.block };

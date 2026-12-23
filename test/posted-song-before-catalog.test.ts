@@ -1,0 +1,98 @@
+// A posted song whose catalogue entry is still open, over the real login,
+// upload, queue and public routes. Provider and chain are the fixture's.
+//
+// Ways this can fail:
+// - the feed waits for the catalogue although the chain has confirmed the post;
+// - the feed lists the song and its audio, cover or proof address refuses it;
+// - Karaoke, Study or Dance can already build on it;
+// - a song shows before the chain has confirmed its own signed post;
+// - it stays in the feed after its job was ended, or after the configuration
+//   moved on so that no worker can finish the entry;
+// - a kept feed answer hides the song, or outlives its removal;
+// - finishing the entry posts it twice or shows it twice.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { catalogObligation } from "../packages/community/catalog-outbox.ts";
+import { loadJob } from "../packages/community/publication-store.ts";
+import { publicSongs } from "../services/community-public.ts";
+import { createPublicResults, publicSongFeed } from "../services/public-song-feed.ts";
+import { reservationFixture } from "./recognition-reservation-fixture.ts";
+import { drive, submit } from "./recognition-reservation-helpers.ts";
+
+test("a posted song shows and plays while its catalogue entry is open, and nothing is built on it", { timeout: 240_000 }, async (t) => {
+  const f = await reservationFixture();
+  t.after(() => f.dispose());
+  const { app, jobId, intent } = await submit(f),
+    { community: { db }, posts, configuration } = app.f,
+    reads = app.ports.publicReads!,
+    refreshes: Promise<unknown>[] = [];
+  // The answer a site keeps between readers, beside the route that keeps none.
+  const kept = {
+    store: createPublicResults(), communityId: configuration.communityId, db, reads,
+    configuration: async () => configuration,
+    background: (refresh: Promise<unknown>) => { refreshes.push(refresh); },
+  };
+  const listed = async () => {
+    await Promise.all(refreshes.splice(0));
+    const response = await app.call("/api/feed");
+    assert.equal(response.status, 200, await response.clone().text());
+    const ids = ((await response.json()) as { posts: { manifest: { postId: string } }[] }).posts.map((post) => post.manifest.postId);
+    assert.deepEqual((await publicSongFeed(kept)).posts.map((post) => post.manifest.postId), ids);
+    return ids;
+  };
+  const status = async (resource: string) =>
+    (await app.call(`/api/public/posts/${intent.postId}/${resource}`)).status;
+  const builtOn = () => publicSongs(db, configuration, reads);
+
+  // Up to the signed post, which is sent and not mined yet.
+  for (let round = 0; round < 40 && !posts.broadcasts(); round++) {
+    assert.deepEqual(await listed(), []);
+    await f.recoverShared();
+    for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
+    await app.deliver(jobId);
+  }
+  assert.equal(posts.broadcasts(), 1);
+  if ((await loadJob(db, jobId)).phase !== "catalog_confirm") assert.deepEqual(await listed(), []);
+  for (let round = 0; round < 6 && (await loadJob(db, jobId)).phase !== "catalog_confirm"; round++) {
+    posts.mine();
+    await app.deliver(jobId);
+  }
+  assert.equal((await loadJob(db, jobId)).phase, "catalog_confirm");
+
+  const shown = async () => {
+    assert.deepEqual(await listed(), [intent.postId]);
+    assert.deepEqual([await status("audio"), await status("proof")], [200, 200]);
+    assert.deepEqual(await builtOn(), []);
+    await assert.rejects(publicSongs(db, configuration, reads, intent.postId), /catalog_pending/);
+  };
+  await shown();
+
+  // The catalogue's answer is lost: the job waits, and the song stays.
+  f.flags.loseCommitAck = true;
+  await app.deliver(jobId);
+  const waiting = await loadJob(db, jobId);
+  assert.equal(waiting.phase, "uncertain");
+  assert.notEqual((await catalogObligation(db, jobId)).state, "complete");
+  await shown();
+
+  // Under a later configuration no worker can finish it.
+  const next = { ...configuration, configurationRevision: configuration.configurationRevision + 1 },
+    later = { ...reads, configurationHistory: async () => [configuration, next] };
+  assert.equal((await publicSongs(db, configuration, reads, undefined, undefined, "posted")).length, 1);
+  assert.deepEqual(await publicSongs(db, next, later, undefined, undefined, "posted"), []);
+
+  // Ended for good: it leaves at once, also from the kept answer.
+  const phase = (value: string) =>
+    db.prepare("UPDATE publication_jobs SET phase=? WHERE job_id=?").bind(value, jobId).run();
+  await phase("failed");
+  assert.deepEqual(await listed(), []);
+  assert.equal(await status("audio"), 503);
+  await phase("uncertain");
+  await shown();
+
+  assert.equal((await drive(f, jobId)).phase, "published");
+  assert.deepEqual(await listed(), [intent.postId]);
+  assert.equal((await builtOn()).length, 1);
+  assert.equal(posts.broadcasts(), 1);
+  assert.equal(f.counts.uploads, 1);
+});

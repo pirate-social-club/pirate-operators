@@ -2845,7 +2845,7 @@ async function communityFetchBusiness(
     }
     if (request.method === "GET" && url.pathname === "/api/public/community") {
       const [posts, livePosts] = await Promise.all([
-        songs?.posts ?? publicSongViews(env.DB, config, publicReads),
+        songs?.posts ?? publicSongViews(env.DB, config, publicReads, "posted"),
         // The page opens without it, and its next read of the feed has it.
         liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()).catch(() => undefined),
       ]);
@@ -2867,7 +2867,7 @@ async function communityFetchBusiness(
       const feed: CommunityFeed = {
         schema: "pirate.community-feed/1",
         communityId: config.communityId,
-        posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads)),
+        posts: songs?.posts ?? (await publicSongViews(env.DB, config, publicReads, "posted")),
         livePosts: await liveFeedPosts(env.DB, env.MEDIA, config.communityId, ports.now?.()),
       };
       return reply(feed);
