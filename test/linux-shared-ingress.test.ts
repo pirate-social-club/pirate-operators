@@ -238,21 +238,27 @@ function captureNotices(t: TestContext) {
 // 1. Caddy exits early with the redirect, and the whole service stops.
 // 2. The failed child stays, or Web2 is tried more than once more.
 // 3. A slow host loses the redirect although Caddy was only starting.
-// 4. A refused authority check starts a second child.
+// 4. A refused authority check starts a second child, or leaves the first.
+// 5. A check that refuses before Caddy starts does not prevent it, or what the
+//    refused start recorded hinders the next start.
 test("an early Caddy exit costs only the redirect, and a slow Caddy costs nothing", { timeout: 60000 }, async (t) => {
   const f = await ingressFixture(), logged = captureNotices(t);
-  const pids: number[] = [];
+  const hnsRedirect = await sharedLeaf(f.root);
+  const pids: number[] = [], phases: string[] = [];
   let served: boolean | undefined;
+  /** Every process that a start made, with the redirect or without it. */
+  const launched = async (label: string) =>
+    (await readFile(join(f.root, label + ".launched"), "utf8").catch(() => "")).split("\n").filter(Boolean).length;
   /** Caddy behind a script that acts only on the shared configuration. */
   const start = async (label: string, shared: string, assertCurrent = () => f.lease.assertHeld()) => {
     const executable = join(f.root, label);
-    await writeFile(executable, `#!/bin/sh\ncase "$3" in /proc/self/fd/6) ${shared};; esac\nexec ${f.ingress.executable} "$@"\n`, { mode: 0o700 });
-    pids.length = logged.length = 0;
-    const hnsRedirect = await sharedLeaf(f.root);
+    await writeFile(executable, `#!/bin/sh\necho >> ${executable}.launched\ncase "$3" in /proc/self/fd/6) ${shared};; esac\nexec ${f.ingress.executable} "$@"\n`, { mode: 0o700 });
+    pids.length = logged.length = phases.length = 0;
     const edge = await startPublicIngress({ ...f.ingress, hnsRedirect, executable, executableSha256: hash(await readFile(executable)),
       configurationFile: join(f.root, "config", label) }, {
       ...f.lease,
       async record(phase, facts) {
+        phases.push(phase);
         if (phase === "public-ingress-process") pids.push((facts as { identity: { hostPid: number } }).identity.hostPid);
         return f.lease.record(phase, facts);
       },
@@ -279,10 +285,26 @@ test("an early Caddy exit costs only the redirect, and a slow Caddy costs nothin
     assert.equal(served, true);
     assert.deepEqual([logged, pids.length], [[], 1]);
 
-    let checks = 0;
-    await assert.rejects(start("refused", ":", async () => { if (++checks === 3) throw Error("authority_refused"); }), /authority_refused/);
-    assert.deepEqual([logged, pids.length], [[], 1]);
+    // Refused once Caddy is up: the check that finds a child also finds it serving.
+    let up: number | undefined;
+    await assert.rejects(start("refused-after", ":", async () => {
+      if (!pids.length) return;
+      up = (await f.call()).status;
+      throw Error("authority_refused");
+    }), /authority_refused/);
+    assert.equal(up, 200, "the refusal came while Caddy served");
+    assert.deepEqual([logged, pids.length, await launched("refused-after")], [[], 1, 1]);
     assert.equal(await processIdentity(pids[0]!), null);
+
+    // Refused before Caddy starts: only the intent is recorded.
+    await assert.rejects(start("refused-before", ":", async () => { throw Error("authority_refused"); }), /authority_refused/);
+    assert.deepEqual([logged, phases], [[], ["public-ingress-start-intent"]]);
+    // The next start with the same files and history is an ordinary one, and
+    // the only one that ever made a process.
+    assert.equal(await start("refused-before", ":"), 302);
+    assert.equal(served, true);
+    assert.deepEqual([logged, phases], [[], ["public-ingress-start-intent", "public-ingress-process"]]);
+    assert.equal(await launched("refused-before"), 1);
   } finally {
     await f.close();
   }
