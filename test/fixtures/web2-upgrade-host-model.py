@@ -7,13 +7,19 @@ does not, and either its own boot unit or the operator goes on.
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
 LINUX = Path(__file__).resolve().parents[2] / "deploy/linux"
 sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
+import account  # noqa: E402
 import base  # noqa: E402
 import host  # noqa: E402
 import owner  # noqa: E402
@@ -376,12 +382,27 @@ class Upgrade(unittest.TestCase):
         self.assertIn("Repeat the command when it has ended", s.said)
 
     def test_a_look_at_the_database_that_is_interrupted_leaves_no_copy(self):
-        h, asked = host.Host("site", "a" * 64), []
-        h.as_service = asked.append
-        h.release_tool = mock.Mock(side_effect=KeyboardInterrupt)
-        with self.assertRaises(KeyboardInterrupt):
-            h.helper("live-work", service="/service.json")
-        self.assertEqual(asked, [["clear_copies", "/tmp"]])
+        """A real program that Ctrl-C does not reach, because it has its own session."""
+        h = host.Host("site", "a" * 64)
+        with tempfile.TemporaryDirectory() as folder:
+            program = ("import os, sys, time; os.mkdir(f'{sys.argv[1]}/pirate-web2-inspect-{os.getpid()}-abc123', 0o700); time.sleep(60)")
+            h.release_tool = lambda *_, feed: h.run([sys.executable, "-c", program, folder], feed=feed)
+            h.as_service = lambda args: account.files([args[0], folder])
+            def press():
+                for _ in range(1000):
+                    if os.listdir(folder):
+                        break
+                    time.sleep(0.01)
+                os.kill(os.getpid(), signal.SIGINT)
+            before = signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                with mock.patch.object(account, "UID", os.getuid()):
+                    threading.Thread(target=press).start()
+                    with self.assertRaises(KeyboardInterrupt):
+                        h.helper("live-work", service="/service.json")
+            finally:
+                signal.signal(signal.SIGINT, before)
+            self.assertEqual(os.listdir(folder), [])
 
     def test_a_changed_site_after_a_fallback_gets_a_new_folder_for_its_signed_records(self):
         """The issuer signs one plan in a folder and refuses every other one there."""

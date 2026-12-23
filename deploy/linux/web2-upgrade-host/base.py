@@ -147,10 +147,10 @@ def write(path, data, mode=0o600):
         raise
 
 
-def bounded(argv, limit, **options):
+def bounded(argv, limit, input=None, timeout=None, **options):
     """`subprocess.run` that keeps at most `limit` + 1 bytes of each stream. It
     reads on and drops the rest, so much output neither fills the memory nor
-    stops a program halfway."""
+    stops a program halfway. After Ctrl-C the program is gone, not only killed."""
     kept, pipes, readers = (bytearray(), bytearray()), [os.pipe(), os.pipe()], []
     def drain(fd, data):
         with os.fdopen(fd, "rb", buffering=0) as f:
@@ -160,7 +160,15 @@ def bounded(argv, limit, **options):
         readers.append(threading.Thread(target=drain, args=(reading, data), daemon=True))
         readers[-1].start()
     try:
-        code = subprocess.run(argv, stdout=pipes[0][1], stderr=pipes[1][1], **options).returncode
+        with subprocess.Popen(argv, stdout=pipes[0][1], stderr=pipes[1][1],
+                              **({} if input is None else {"stdin": subprocess.PIPE}), **options) as program:
+            try:
+                program.communicate(input, timeout)
+            except BaseException:
+                program.kill()
+                program.wait()
+                raise
+            code = program.returncode
     finally:
         for _, writing in pipes:
             os.close(writing)
