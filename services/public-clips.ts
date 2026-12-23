@@ -8,7 +8,7 @@ import { activeCommunityAccounts } from "./dance-private-catalogue.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { reported, watched } from "./public-chain-watch.ts";
 import { localSongs, retireOtherConfigurations, settledSongs } from "./public-result-local.ts";
-import type { PublicCheck, PublicResultStore } from "./public-result-store.ts";
+import { OPENED_AGE_MS, type PublicCheck, type PublicResultStore } from "./public-result-store.ts";
 
 /** Clips proved at a time, so a full page is ready well before its 90 s end. */
 const CLIPS_AT_A_TIME = 5;
@@ -23,6 +23,8 @@ interface Proof extends ProvedClip {
   /** The clip's own row and the song rows it was proved with. */
   readonly record: string;
   readonly songs: string;
+  /** From a saved state the chain says is unchanged, not from a check here. */
+  readonly opened?: true;
 }
 type Refused = Omit<Proof, "title" | "published">;
 interface Page {
@@ -74,6 +76,28 @@ export function heldClips(
     const proof = store.peek<Proof>(key.clip(record.id));
     return proof && same(proof, record, songs) ? [{ record, proof }] : [];
   });
+}
+
+/** Fills the first page from a saved state, as of `at`. A listed clip without a
+ * proof is left out of it until the full check behind it has ended. */
+export function openClips(
+  store: PublicResultStore,
+  config: CommunityConfig,
+  songs: string,
+  limit: number,
+  clips: readonly { readonly record: MediaRecord; readonly proof?: ProvedClip }[],
+  at: number,
+) {
+  const key = keys(config.communityId),
+    verifiedAt = at - OPENED_AGE_MS;
+  for (const { record, proof } of clips) {
+    const known: Refused = { config, record: canonical(record), songs, opened: true };
+    if (proof) store.put(key.clip(record.id), { ...known, ...proof }, verifiedAt);
+    else store.put(key.refused(record.id), known, verifiedAt);
+  }
+  const page: Page = { config, whole: false };
+  // An empty page would say that there are no videos. That needs a real check.
+  if (clips.some(({ proof }) => proof)) store.put(key.page(limit), page, verifiedAt);
 }
 
 /** Whether the chain has refused this clip and not proved it again since. */

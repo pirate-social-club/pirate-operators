@@ -84,3 +84,17 @@ export function warmAfterFirstAnswer(now: () => number = Date.now) {
     );
   };
 }
+
+/** A warm-up with the opening of the saved page beside it. The opening starts
+ * first, and only with the first warm-up: a later one comes only after no answer
+ * was a good one, and then waits for real checks. Whether the warm-up found a
+ * good answer does not depend on the opening. */
+export function warmBesideOpening() {
+  let begun = false;
+  return async (open: () => Promise<unknown>, warm: () => Promise<boolean>) => {
+    const opening = begun ? undefined : open();
+    begun = true;
+    const [, warmed] = await Promise.allSettled([opening, warm()]);
+    return warmed.status === "fulfilled" && warmed.value;
+  };
+}
