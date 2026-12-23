@@ -537,6 +537,9 @@ test("Approval 4 says under Details who decides dance results, and until when", 
         confirmedOnChain: false, pending: false, waitingForSafeBlock: false, live: false, expiresAtSeconds: null, restartElapsedMs: null };
       await route.fulfill({ response, json: body });
     });
+    await page.route("**/api/web2/activation-reconcile", (route) => route.fulfill({
+      status: 409, json: { code: "web2_activation_transaction_required", error: "" },
+    }));
     await page.reload();
     await expect(heading("Turn on Study, Karaoke, and Dance")).toBeVisible({ timeout: 15_000 });
     const details = page.locator("main details");
@@ -551,6 +554,253 @@ test("Approval 4 says under Details who decides dance results, and until when", 
       expect(await page.evaluate(setupLayoutProblems, { rail }), `activate-details at ${width}`).toEqual([]);
     }
   } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("Approval 4 is offered only while the chain has none, and one that took effect is never asked again", async ({ page, context }) => {
+  test.setTimeout(180_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ publishing: true, signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+  try {
+    const { heading, initiateWindow } = await driveToPublishApproval(page, context, f);
+    await initiateWindow("Approve");
+    await expect.poll(async () => (await f.state()).publishing?.live && (await f.state()).publishing?.attached, { timeout: 20_000 }).toBe(true);
+
+    // This fixture has no Dance contract, so approval 4 and the chain's answer
+    // are scripted here. The server's own look has its tests in wizard-durability-w1.
+    const { selection } = await f.state();
+    const batch = batchFor({ controller: selection!.controller.toLowerCase() as `0x${string}`, from: 1_800_000_000n });
+    let prepared = false, active = false, finished = false;
+    const asked: string[] = [];
+    const answer = async () => {
+      const body = await (await context.request.get(f.origin + "/api/web2/state")).json();
+      body.view.activation = { required: true, prepared, requestDigest: prepared ? hashJson(batch) : null,
+        batch: prepared ? batch : null, transactionHash: finished ? "0x" + "a".repeat(64) : null,
+        confirmedOnChain: finished, pending: false, waitingForSafeBlock: false, live: finished,
+        expiresAtSeconds: null, restartElapsedMs: null };
+      return body;
+    };
+    await page.route("**/api/web2/state", async (route) => route.fulfill({ json: await answer() }));
+    await page.route("**/api/web2/activation-*", async (route) => {
+      const action = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      asked.push(action);
+      if (action === "activation-prepare") prepared = true;
+      else if (active) finished = true;
+      else return route.fulfill({ status: 409, json: { code: "web2_activation_transaction_required", error: "" } });
+      await route.fulfill({ json: await answer() });
+    });
+    // The wallet never answers here, so only closing the window ends an approval.
+    await context.route("https://account.megaeth.com/**", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+    const approval = heading("Turn on Study, Karaoke, and Dance");
+    // What follows a finished approval 4.
+    const next = heading("Connect Telegram");
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+
+    // The normal way: preparing has read the chain, so nothing is read again.
+    await page.reload();
+    await expect(approval).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toBeEnabled();
+    expect(asked).toEqual(["activation-prepare"]);
+
+    // A page that opens on a prepared approval looks once, then offers it.
+    await page.reload();
+    await expect(approval).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toBeEnabled();
+    expect(asked).toEqual(["activation-prepare", "activation-reconcile"]);
+
+    // The window closes early and nothing was sent: it can be given again.
+    const closeEarly = async () => {
+      const opening = page.waitForEvent("popup");
+      await approve.click();
+      const popup = await opening;
+      // Closed before its page has loaded, a window here is only missed by the
+      // 10 second limit, which has its own error. So it has the request first.
+      await expect(popup.getByText("Confirm in MOSS…", { exact: true })).toBeVisible();
+      await popup.close();
+    };
+    await closeEarly();
+    await expect(page.getByText("Approval didn’t finish.", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toBeEnabled();
+    expect(asked).toHaveLength(3);
+
+    // It closes early although the approval was sent: setup finishes with it.
+    active = true;
+    await closeEarly();
+    await expect(next).toBeVisible({ timeout: 15_000 });
+    await expect(approve).toHaveCount(0);
+    expect(asked).toHaveLength(4);
+
+    // The same when the page is opened again before setup knew of it.
+    finished = false;
+    await page.reload();
+    await expect(next).toBeVisible({ timeout: 15_000 });
+    expect(asked.slice(1).every((action) => action === "activation-reconcile")).toBe(true);
+    expect(asked).toHaveLength(5);
+    expect(context.pages()).toHaveLength(1);
+    await skipTelegramStep(page);
+    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, and a failure in one tab does not stop the wait", async ({ page, context }, info) => {
+  test.setTimeout(180_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ publishing: true, signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+  try {
+    const { heading, initiateWindow } = await driveToPublishApproval(page, context, f);
+    await initiateWindow("Approve");
+    await expect.poll(async () => (await f.state()).publishing?.live && (await f.state()).publishing?.attached, { timeout: 20_000 }).toBe(true);
+
+    // One scripted server for both tabs, as in the test above.
+    const { selection } = await f.state();
+    const batch = batchFor({ controller: selection!.controller.toLowerCase() as `0x${string}`, from: 1_800_000_000n });
+    const sentHash = "0x" + "b".repeat(64), otherHash = "0x" + "c".repeat(64);
+    let recorded: string | null = null, live = false, settles = false, walletAsked = 0;
+    let confirm: "lost" | "conflict" | "ok" = "lost";
+    const asked: { action: string; hash?: string; tab: Page }[] = [];
+    const answer = async () => {
+      const body = await (await context.request.get(f.origin + "/api/web2/state")).json();
+      body.view.activation = { required: true, prepared: true, requestDigest: hashJson(batch), batch,
+        transactionHash: recorded, confirmedOnChain: live, pending: recorded !== null && !live,
+        waitingForSafeBlock: recorded !== null && !live, live, expiresAtSeconds: null, restartElapsedMs: null };
+      return body;
+    };
+    const refuse = (code: string) => ({ status: 409, json: { code, error: "" } });
+    await context.route("**/api/web2/state", async (route) => route.fulfill({ json: await answer() }));
+    await context.route("**/api/web2/activation-*", async (route) => {
+      const action = new URL(route.request().url()).pathname.split("/").at(-1)!;
+      const hash = action === "activation-confirm" ? /0x[bc]{64}/.exec(route.request().postData() ?? "")?.[0] : undefined;
+      asked.push({ action, hash, tab: route.request().frame().page() });
+      if (action === "activation-confirm") {
+        if (confirm === "lost") return route.abort("connectionreset");
+        if (confirm === "conflict") {
+          confirm = "ok";
+          return route.fulfill(refuse("web2_revision_changed"));
+        }
+        recorded = hash!;
+      } else if (!recorded) return route.fulfill(refuse("web2_activation_transaction_required"));
+      if (settles) live = true;
+      await route.fulfill({ json: await answer() });
+    });
+    const confirms = () => asked.filter((entry) => entry.action === "activation-confirm");
+
+    // The wallet approves at once here and counts how often it was asked.
+    let walletAnswers = true;
+    const penpal = await readFile(new URL(import.meta.resolve("penpal")), "utf8");
+    await context.exposeBinding("wizardFixtureBatch", () => {
+      walletAsked++;
+      return { status: "approved", receipt: { hash: sentHash } };
+    });
+    await context.route("https://account.megaeth.com/**", (route) => {
+      if (new URL(route.request().url()).pathname === "/fixture-penpal.mjs")
+        return route.fulfill({ contentType: "text/javascript", body: penpal });
+      return route.fulfill({ contentType: "text/html", body: walletAnswers ? `<!doctype html><script type="module">
+        import {connect,WindowMessenger} from "/fixture-penpal.mjs";
+        const connection=connect({messenger:new WindowMessenger({remoteWindow:parent,allowedOrigins:["https://signing.fixture.example"]}),methods:{
+          status:()=>window.wizardFixtureAccount(),connect:async()=>window.wizardFixtureAccount(),
+          callContract:async()=>window.wizardFixtureBatch()
+        }});
+        const remote=await connection.promise; await remote.ready();
+      </script>` : "<!doctype html>" });
+    });
+    const approvalName = "Turn on Study, Karaoke, and Dance";
+    const next = "Connect Telegram";
+    const approveIn = (tab: Page) => tab.getByRole("button", { name: "Approve", exact: true });
+    const headingIn = (tab: Page, name: string) => tab.getByRole("heading", { level: 1, name, exact: true });
+
+    // The wallet sent it, but the request that tells the server is lost.
+    await page.reload();
+    await expect(headingIn(page, approvalName)).toBeVisible({ timeout: 15_000 });
+    await initiateWindow("Approve");
+    const again = page.getByRole("button", { name: "Try again", exact: true });
+    await expect(again).toBeVisible({ timeout: 15_000 });
+    expect(walletAsked).toBe(1);
+
+    // Try again sends the same transaction, also when another tab moved setup
+    // on in between. The approval is never offered a second time.
+    confirm = "conflict";
+    await again.click();
+    await expect.poll(() => recorded, { timeout: 30_000 }).toBe(sentHash);
+    await expect(approveIn(page)).toHaveCount(0);
+    settles = true;
+    await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
+    expect(confirms().map((entry) => entry.hash)).toEqual([sentHash, sentHash, sentHash]);
+    expect(walletAsked).toBe(1);
+
+    // The same after a reload: the page still has the transaction.
+    recorded = null; live = false; settles = false; confirm = "lost";
+    await page.reload();
+    await expect(headingIn(page, approvalName)).toBeVisible({ timeout: 15_000 });
+    await initiateWindow("Approve");
+    await expect(again).toBeVisible({ timeout: 15_000 });
+    expect(walletAsked).toBe(2);
+    confirm = "ok"; settles = true;
+    await page.reload();
+    await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
+    expect(walletAsked).toBe(2);
+
+    // Two tabs offer it and the second one approves. The owner comes back to
+    // the first, which goes on with that approval instead of offering its own.
+    const second = await context.newPage();
+    const offerInBoth = async () => {
+      recorded = null; live = false; settles = false;
+      await page.reload();
+      await second.goto(f.origin + "/?setup=linux-web2");
+      for (const tab of [page, second]) {
+        await expect(headingIn(tab, approvalName)).toBeVisible({ timeout: 15_000 });
+        await expect(approveIn(tab)).toBeEnabled();
+      }
+    };
+    await offerInBoth();
+    const windowOf = second.waitForEvent("popup");
+    await approveIn(second).click();
+    await windowOf;
+    await expect.poll(() => recorded, { timeout: 15_000 }).toBe(sentHash);
+    expect(walletAsked).toBe(3);
+    await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await expect(approveIn(page)).toHaveCount(0);
+    settles = true;
+    await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
+    expect(walletAsked).toBe(3);
+
+    // Both offer it again. In the first the window closes without an answer,
+    // while the second one's transaction reaches the server.
+    walletAnswers = false;
+    await offerInBoth();
+    await page.bringToFront();
+    const opening = page.waitForEvent("popup");
+    await approveIn(page).click();
+    const popup = await opening;
+    await expect(popup.getByText("Confirm in MOSS…", { exact: true })).toBeVisible();
+    // The chain is read just before the other tab's transaction is known.
+    await page.route("**/api/web2/activation-reconcile", async (route) => {
+      await route.fulfill(refuse("web2_activation_transaction_required"));
+      recorded = otherHash;
+    }, { times: 1 });
+    await popup.close();
+    await expect.poll(() => recorded, { timeout: 15_000 }).toBe(otherHash);
+    await expect(headingIn(page, approvalName)).toHaveCount(0);
+    await expect(page.getByText("Approval didn’t finish.", { exact: true })).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("approval-4-waits-for-the-other-tab.png") });
+    // It keeps asking by itself, without a button.
+    const askedHere = () => asked.filter((entry) => entry.tab === page).length;
+    const before = askedHere();
+    await expect.poll(askedHere, { timeout: 30_000 }).toBeGreaterThan(before);
+    settles = true;
+    await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
+    expect(walletAsked).toBe(3);
+  } finally {
+    await context.unrouteAll({ behavior: "ignoreErrors" });
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.close();
     process.chdir(previous);

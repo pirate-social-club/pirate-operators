@@ -135,6 +135,18 @@ export function decodeJourney(
     throw Error("dance_journal_corrupt");
   return r;
 }
+/** One archive for each capture. A later try, after an interruption, may have
+ * saved the same capture once more; the first archive stays. */
+export function assertSameArchive(
+  archived: DanceJourneyEntry | undefined,
+  entry: DanceJourneyEntry,
+) {
+  if (
+    archived !== undefined &&
+    JSON.stringify(archived.capture) !== JSON.stringify(entry.capture)
+  )
+    throw Error("dance_journal_archive_conflict");
+}
 /** Every save waits for actual IndexedDB transaction completion before the
  * caller may send. Web Locks serialize the complete scope across tabs. */
 export function createBrowserDanceJourneyStore(
@@ -194,12 +206,7 @@ export function createBrowserDanceJourneyStore(
                 archived.onsuccess = () => {
                   try {
                     guard();
-                    if (
-                      archived.result !== undefined &&
-                      JSON.stringify(archived.result) !==
-                        JSON.stringify(change.before)
-                    )
-                      throw Error("dance_journal_archive_conflict");
+                    assertSameArchive(archived.result, change.before);
                     if (archived.result === undefined)
                       store.add(change.before, archiveKey);
                   } catch (e) {

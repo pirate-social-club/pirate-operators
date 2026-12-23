@@ -111,9 +111,9 @@ export function createDanceUploadController(
         if (entry.submission !== "none") return { kind: "review", session };
         let recording: Awaited<ReturnType<typeof options.recordings.restore>> =
           null;
+        if (!upload?.mediaId && now() >= session.expires_at_ms)
+          return { kind: "expired", session };
         if (!upload) {
-          if (now() >= session.expires_at_ms)
-            return { kind: "expired", session };
           recording = await options.recordings.restore(
             session.session_id,
             signal,

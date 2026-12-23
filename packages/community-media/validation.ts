@@ -17,7 +17,28 @@ export const RETRYABLE_MEDIA_RENDER_ERRORS: ReadonlySet<string> = new Set([
   "media_render_timeout",
   "media_song_audio_unavailable",
   "media_renderer_interrupted",
+  "media_renderer_unreachable",
 ]);
+/** How often one recording gets its try back after an interruption. A recording
+ * that itself brings the renderer down must still come to an end. */
+export const MAX_INTERRUPTIONS = 5;
+/** The changes that give a try back when the host, and not the recording, ended
+ * it. An upgrade stops the renderer some time before the community. */
+export function returnedTry(
+  record: Pick<MediaRecord, "attempts" | "interruptions">,
+  code: string,
+): Partial<Pick<MediaRecord, "attempts" | "interruptions">> {
+  const attempts = Math.max(0, record.attempts - 1);
+  // Nothing was rendered, so this can go on until the recording expires.
+  if (code === "media_processor_busy" || code === "media_renderer_unreachable")
+    return { attempts };
+  const interruptions = (record.interruptions ?? 0) + 1;
+  return (code === "media_renderer_interrupted" ||
+    code === "media_worker_interrupted") &&
+    interruptions <= MAX_INTERRUPTIONS
+    ? { attempts, interruptions }
+    : {};
+}
 export function isRetryableMediaRenderError(code: string): boolean {
   return RETRYABLE_MEDIA_RENDER_ERRORS.has(code);
 }

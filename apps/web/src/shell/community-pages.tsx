@@ -28,6 +28,7 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
+import { YourLivestream } from "./your-livestream.tsx";
 import { LiveNotifications } from "../live/notifications.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
@@ -78,6 +79,8 @@ export interface CommunityPagesProps {
   composer?: () => JSX.Element;
   pendingSongs?: () => JSX.Element;
   pendingSongCount?: number;
+  /** Set while this host's own broadcast is on: back to its controls. */
+  hostLive?: () => void;
   onBack?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -183,6 +186,13 @@ export function CommunityPages(props: CommunityPagesProps) {
   };
   const feedLead = () => (
     <>
+      <Show when={props.hostLive}>
+        {(resume) => (
+          <div class="py-4">
+            <YourLivestream secondary onResume={() => resume()()} />
+          </div>
+        )}
+      </Show>
       <Show when={membership()?.notice}>
         <p class="px-4 py-2 text-sm text-muted-foreground" role="status" aria-live="polite">
           {membership()?.notice}
@@ -430,6 +440,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           }
           feedLeadCount={props.pendingSongCount ?? 0}
           feedLead={
+            props.hostLive ||
             (props.pendingSongCount ?? 0) > 0 ||
             props.integrations?.drawSummary ||
             props.integrations?.publicFeed ||

@@ -157,6 +157,8 @@ export interface PublicLivePostView {
   readonly startedAtMs: number;
   readonly endedAtMs?: number;
   readonly replayUntilMs: number;
+  /** Set while nobody can watch it: not ready yet, or over. */
+  readonly replay?: "preparing" | "ended";
 }
 export interface CommunityFeed {
   schema: "pirate.community-feed/1";

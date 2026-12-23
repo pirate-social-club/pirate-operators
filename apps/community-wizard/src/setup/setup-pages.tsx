@@ -2,7 +2,7 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createSignal } from "solid-js";
-import { IconGlobe, cn } from "../design-system.ts";
+import { Button, IconGlobe, cn } from "../design-system.ts";
 import {
   CopyButton,
   SetupAction,
@@ -61,9 +61,8 @@ export function NamePage(props: FieldPageProps & { error?: "empty" }) {
 export interface AddressesPageProps {
   /** The connected domain. Omit until one is connected. */
   domain?: string;
-  /** The Handshake name chosen in host setup. Null when there is none. Omit
-   * while it is not known: no line. */
-  handshakeName?: string | null;
+  /** The Handshake name chosen in host setup, if there is one. */
+  handshakeName?: string;
   onAdd?: () => void;
   /** Change a connected domain; the domain name becomes a button. */
   onEdit?: () => void;
@@ -90,9 +89,6 @@ export function AddressesPage(props: AddressesPageProps) {
             <p class="text-sm leading-5 text-muted-foreground">Set on your server.</p>
           </section>
         )}
-      </Show>
-      <Show when={props.handshakeName === null}>
-        <p class="text-sm leading-5 text-muted-foreground">No Handshake TLD.</p>
       </Show>
       <SetupAction disabled={!props.domain} label="Continue" onClick={props.onContinue} />
     </SetupShell>
@@ -156,6 +152,8 @@ export interface ConnectDomainPageProps {
   checking?: boolean;
   onBack?: () => void;
   onCheck?: () => void;
+  /** Set when the domain is shown to be the owner's but does not lead here. */
+  onContinue?: () => void;
 }
 
 export function ConnectDomainPage(props: ConnectDomainPageProps) {
@@ -167,7 +165,9 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
         ? "The marked value doesn’t match. Copy it again."
         : has("changed")
           ? "The marked value changed. Copy it again."
-          : undefined;
+          : props.onContinue
+            ? "Your domain doesn’t lead to this server yet."
+            : undefined;
   return (
     <SetupShell step="addresses">
       <SetupHeading
@@ -193,7 +193,14 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
           </section>
         )}
       </For>
-      <SetupAction label="Check" loading={props.checking} onClick={props.onCheck} />
+      <div class="flex flex-wrap items-end justify-end gap-3">
+        <Show when={props.onContinue}>
+          <Button class="px-6" disabled={props.checking} onClick={props.onContinue} size="lg" variant="outline">
+            Continue anyway
+          </Button>
+        </Show>
+        <SetupAction label="Check" loading={props.checking} onClick={props.onCheck} />
+      </div>
     </SetupShell>
   );
 }
@@ -252,6 +259,8 @@ export function RecordRow(props: RecordRowProps) {
 }
 
 const STORAGE_ERRORS = {
+  empty: "Enter a key.",
+  "not-saved": "Not saved. Enter the key again.",
   rejected: "That key didn’t work. Copy it again.",
   unreachable: "Couldn’t reach Filebase. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
@@ -264,19 +273,20 @@ export function StoragePage(
     onBack?: () => void;
   },
 ) {
+  const inField = () => props.error === "empty" || props.error === "not-saved" || props.error === "rejected";
   return (
     <SetupShell step="storage">
       <SetupKeyForm
         action={props.error === "saved-unchecked" ? "Check again" : "Save"}
         busy={props.busy}
-        error={props.error === "rejected" ? STORAGE_ERRORS.rejected : undefined}
+        error={inField() ? STORAGE_ERRORS[props.error!] : undefined}
         label="Filebase key"
         line={{
           before: "Create a bucket in ",
           link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
           after: ", then copy its key from Access Keys.",
         }}
-        note={props.error && props.error !== "rejected" ? STORAGE_ERRORS[props.error] : undefined}
+        note={props.error && !inField() ? STORAGE_ERRORS[props.error] : undefined}
         onAction={props.onContinue}
         onBack={props.onBack}
         onInput={props.onInput}
@@ -389,6 +399,7 @@ export const APPROVAL_ERRORS = {
   "signing-unavailable": "Signing window is unavailable. Try again.",
   "wrong-wallet": "Approve with the wallet you connected.",
   expired: "This approval expired. Approve again.",
+  failed: "The network refused the approval. Nothing changed. Approve again.",
 } as const;
 
 const CONNECT_ERRORS = {

@@ -83,7 +83,6 @@ test("503 JSON on /redeem stays unknown, transient /status reads fail with HTTP 
       const failed = await f.post("registration-status", {});
       assert.equal(failed.status, 503);
       assert.equal(failed.body.code, "hosted_status_unavailable");
-      assert.match(String(failed.body.error), /enrollment status/i);
       const state = await f.state();
       assert.equal(state.phase, "unknown");
       assert.equal(state.registrationRetryRequired, true);

@@ -21,19 +21,33 @@ function externalWalletFocusDouble() {
 export const mega = {
   async initialise() {},
   async connect() {
-    return { address, network: "testnet" };
+    return {
+      address: localStorage.getItem("fixture_wallet_account") ?? address,
+      network: localStorage.getItem("fixture_wallet_network") ?? "testnet",
+    };
   },
   async status() {
-    return { status: "connected", address, network: "testnet" };
+    return {
+      status: "connected",
+      address: localStorage.getItem("fixture_wallet_account") ?? address,
+      network: localStorage.getItem("fixture_wallet_network") ?? "testnet",
+    };
   },
   async open() {
     increment("fixture_history");
   },
   async send(request: unknown) {
     increment("fixture_sends");
+    const left = localStorage.getItem("fixture_balance_after_send");
+    if (left) localStorage.setItem("fixture_balance", left);
     localStorage.setItem("fixture_send_request", JSON.stringify(request));
     externalWalletFocusDouble();
     const status = localStorage.getItem("fixture_sdk_status") ?? "unknown";
+    if (status === "silent") await new Promise(() => {});
+    if (status === "late")
+      await new Promise<void>((resolve) => Object.assign(window, { answerSend: resolve }));
+    if (status === "late" || status === "approved")
+      return { status: "approved", receipt: { chainId: 6343, transactionHash: `0x${"aa".repeat(32)}` } };
     if (status === "unknown") throw Error("simulated lost wallet response");
     return { status };
   },

@@ -479,6 +479,41 @@ test(
   },
 );
 
+// The host is full. Ways that can strand an author: the refusal reads as an
+// unknown result, which only repeats; the video cannot be let go; it cannot be
+// sent once there is room; or another 429 is taken for a refusal.
+test("a full host settles the reservation; the video can be let go or sent again as it was", { timeout: 2000 }, async () => {
+  for (const next of ["discard", "submit"] as const) {
+    const store = memory({ ...(await seed("reserve")), commandDispatched: true, status: null }),
+      requests: string[] = [];
+    let full = true;
+    const lane = make(store, async (_input, init) => {
+      if (init?.method === "PUT") return Response.json(status("processing"));
+      if (init?.body) requests.push(String(init.body));
+      return full
+        ? Response.json({ error: "media_capacity_full" }, { status: 429 })
+        : Response.json(status("uploading"));
+    });
+    await assert.rejects(lane.restore());
+    assert.equal(store.value()?.pending, null);
+    assert.equal(mediaNeedsStartOver(store.value()), false);
+    if (next === "discard") {
+      await lane.startOver();
+      assert.equal(store.value(), null);
+      continue;
+    }
+    await assert.rejects(lane.submit());
+    assert.equal(store.value()?.pending, null);
+    full = false;
+    assert.equal((await lane.submit())?.state, "processing");
+    assert.equal(store.value()?.rejection, undefined);
+    assert.equal(new Set(requests).size, 1);
+  }
+  const store = memory({ ...(await seed("reserve")), status: null });
+  await assert.rejects(make(store, async () => Response.json({ error: "rate_limited" }, { status: 429 })).restore());
+  assert.equal(store.value()?.pending, "reserve");
+});
+
 for (const obsolete of ["pause", "dispose", "account", "community"] as const)
   test(
     `late canonical ready is durable without ${obsolete} host notification`,

@@ -142,6 +142,8 @@ The host keeps the signed activation record from Approval 4. It names one transa
 
 If the network loses the transaction, the Wizard returns to waiting and offers the same signed transaction again. Do not approve a second one. The community waits at startup for the same transaction. When it is included again, activation completes with the same record.
 
+If Approval 4 fails before the host has its activation record, the Wizard waits until the failure is safe and then asks for Approval 4 again. If an earlier Approval 4 already worked, the Wizard finds it on the chain and finishes with it. If the community has any other settings, the Wizard stops with `web2_activation_configuration_mismatch`.
+
 If the transaction is included again but fails, the Wizard shows `web2_activation_transaction_reverted` and the community does not start with `web2_activation_receipt_mismatch`. No command replaces the activation record. Keep the installation and ask the reviewer.
 
 ## Digests
@@ -169,22 +171,24 @@ Write one private terms record when the owner and reviewer have accepted the val
 {
   "schema": "pirate.managed-launch-terms/1",
   "limits": {
-    "songs": 10,
-    "pinAdds": 100,
-    "pinBytes": "1073741824",
-    "recognitionRequests": 50,
-    "postFeeWei": "10000000000000000"
+    "songs": 100000,
+    "pinAdds": 1000000,
+    "pinBytes": "109951162777600",
+    "recognitionRequests": 1000000,
+    "postFeeWei": "10000000000000000000"
   },
   "validFrom": 1797900000,
   "expiresAt": 2113260000,
   "requestCap": 25,
-  "quotas": { "service": 1000, "community": 1000 }
+  "quotas": { "service": 1000000, "community": 1000000 }
 }
 ```
 
 ```bash
 node harness/launch-terms.ts record --terms "$TERMS" --terms-sha256 "$TERMS_SHA256"
 ```
+
+The limits and quotas above are the largest that are accepted. The report has a `warnings` list, with a line for each limit that is enough for fewer than 1000 songs. [Publishing limits](publishing-limits.md) explains them.
 
 Read the printed terms back to the reviewer and record `termsDigest`. The command checks the form of the record. It does not apply the product's maximums, which the registration command enforces when it signs.
 
