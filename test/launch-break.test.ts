@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hash } from "../deploy/linux/backend-state.ts";
-import { hashJson } from "../packages/community/common.ts";
+import { bytes32, hashJson, object } from "../packages/community/common.ts";
 import type { Ports } from "../harness/launch-break-inputs.ts";
 import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { SECRET_ROLES } from "../harness/launch-deploy.ts";
@@ -16,7 +16,16 @@ import { runBreak } from "../harness/launch-break.ts";
 // or the operator may restart during either review or after dispatch.
 // Use the real file and resume paths.
 // Only the command, provider and terminal boundaries are simulated.
-for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "after"]) test("attended handoff / " + scenario, async t => {
+const forbidden: Record<string, string> = {
+  owner: "sign", publisher: "sign", policy: "sign", origin: "sign", learning: "sign", terms: "sign",
+  folder: "sign", binding: "sign", tracks: "sign", capture: "sign", others: "sign", name: "sign",
+  release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
+  extraBinding: "init", bundle: "init", generation: "stage", credential: "stage", profile: "stage",
+  foreign: "attach", signature: "recognition", activation: "attach",
+};
+for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
+  "lost-registration", "lost-recognition", "lost-seal", "absent-registration", "absent-recognition", "absent-seal",
+  ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
   const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -29,7 +38,8 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
   const id = "0x" + "1".repeat(64), site = "pirate-example", prefix = site + "-publish";
   const trust = { keyId: "issuer", spki: "fixture" };
   const now = Date.now(), seconds = Math.floor(now / 1000);
-  if (scenario === "next-day") t.mock.timers.enable({ apis: ["Date"], now });
+  const delayed = scenario.endsWith("next-day");
+  if (delayed) t.mock.timers.enable({ apis: ["Date"], now });
   const config = { app: { origin: "https://community.example" }, controller: "controller", publisher: "publisher", policies: { admission: "owner" } };
   const input = { plan: { config, uri: "ipfs://fixture" }, enrollment: { enrollmentId: id, communityId: id,
     operations: [{ kind: "registration", state: "consumed", transactionHash: id }] }, deployment: { rpcUrl: "https://rpc.example/chain" } };
@@ -86,17 +96,42 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
     machine: machinePolicy(prefix, base.automationProject, base.cloudTokenId),
     catalog: { binding: files.binding, bindingDigest: hashJson(files.binding), writer: prefix + "-recognition", others: files.others,
       exclusive: true, tracks: 0, seenAtMs: now, access: ["service_operator"], maxAgeMs: 900000 } };
-  const plan = { ...base, rules };
+  const plan = { ...base, rules: structuredClone(rules) };
+  const wrong = "0x" + "2".repeat(64);
+  const r = plan.rules;
+  if (scenario === "owner") r.owner = "other";
+  if (scenario === "publisher") r.publisher = "other";
+  if (scenario === "policy") r.policy = "other";
+  if (scenario === "origin") r.origin = "https://other.example";
+  if (scenario === "learning") r.learning = "changed";
+  if (scenario === "terms") r.termsDigest = bytes32(wrong);
+  if (scenario === "folder") r.machine.secretPath += "/other";
+  if (scenario === "binding") r.bindings.publishing.push("EXTRA");
+  if (scenario === "tracks") r.catalog.tracks++;
+  if (scenario === "capture") r.catalog.seenAtMs--;
+  if (scenario === "others") Object.assign(r.catalog.others, { otherCatalogs: [{ worker: "other" }] });
+  if (scenario === "name") host.draft.name = "different";
+  if (scenario === "release") host.releaseSourceDigest = "f".repeat(64);
+  if (scenario === "trust") r.fixed.hostTrust.spki = "another";
   const path = join(dir, "plan.json"), pin = await save(path, plan);
   let look = join(dir, "look.json");
   const first = { schema: "pirate.launch-rights/1", pin, number: 1,
     previous: null, lookedAtMs: scenario === "old-look" ? now - 22 * 3600000 - 60000 : now, machine: { roles: ["read-this-folder"], groupRoles: [], additionalPrivileges: [],
-      folderGrants: [], temporary: [] }, canCreate: true, role: "administrator" };
+      folderGrants: [], temporary: [] }, canCreate: scenario !== "paste-next-day", role: "administrator" };
   let lookPin = await save(look, first);
   const events: string[] = [];
   const grants = new Map<string, string>();
   let commitment = "", seal = "", handback = "", exports = 0, reads = 0;
-  let activated = false, losses = 3;
+  let activated = false, losses = 10, pastes = 0, observations = 0;
+  let restore: (() => Promise<string>) | undefined;
+  const output = async (operation: string, file: string, data: unknown) => {
+    if (scenario === "absent-" + operation) {
+      restore = () => save(file, data);
+      throw Error("absent");
+    }
+    await save(file, data);
+    if (scenario === "lost-" + operation) throw Error("lost");
+  };
   const interruptions = new Set<string>();
   const ports: Ports = {
     wait: async () => {},
@@ -108,14 +143,28 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
         throw Error("interruption");
       }
     },
-    paste() { assert.fail(); },
+    paste(_, values, digest) {
+      assert.equal(scenario, "paste-next-day");
+      assert.equal(digest, hash(JSON.stringify(values)));
+      assert.equal(activated, pastes++ === 1);
+      for (const [key, value] of Object.entries(values)) {
+        assert(!grants.has(key));
+        grants.set(key, value);
+      }
+    },
     release: async () => ({ listSha256: tools.listSha256, publishing: id, recognition: id, alchemy: id }),
     hostPlan: original => original,
     registration: input => input,
-    package: async (_, __, expected) => ({ inputs: structuredClone(expected), bundles: [id, id] }),
+    package: async (_, __, expected) => {
+      const inputs = structuredClone(expected);
+      if (scenario === "package") Object.assign(object(inputs.publishing), { privatePracticeTargets: { [id]: "wrong" } });
+      return { inputs, bundles: [id, id] };
+    },
     packet: () => ({ profileHash: id, generation: 1, credential: receiver.credential, transaction: id }),
     activation: async () => {
-      if (!activated && scenario === "next-day") t.mock.timers.setTime(now + 25 * 3600000);
+      if (scenario === "activation") throw Error("no authenticated activation");
+      if (scenario === "foreign") grants.set(r.machine.names[3]!, "foreign");
+      if (!activated && delayed) t.mock.timers.setTime(now + 25 * 3600000);
       activated = true;
     },
     approvals: async () => ({
@@ -149,23 +198,27 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
       if (name === "enrollment-origin-cli") {
         events.push(action);
         if (action === "disarm") return { phase: "contained", review };
-        if (!await read(join(dir, "inclusion.json")).catch(() => null))
-          await save(join(dir, "inclusion.json"), { transactionHash: id, communityId: id, review });
-        return { phase: "included", review, inclusionFile: "inclusion.json" };
+        const inclusionFile = ++observations === 1 ? "inclusion.json" : "inclusion-2.json";
+        if (!await read(join(dir, inclusionFile)).catch(() => null))
+          await save(join(dir, inclusionFile), { transactionHash: id, communityId: id, review, blockHash: observations === 1 ? id : wrong });
+        return { phase: "included", review, inclusionFile };
       }
       if (name === "launch-registration-export") {
         if (++exports === 1) return { error: "registration_export_observation_changed" };
+        assert.equal((await read(get("observation"))).blockHash, wrong);
         return { ok: true, transactionHash: id, communityId: id, rpcOrigin: plan.rpcOrigin, includedBlock: "1",
           fileSha256: await save(get("output"), { transactionHash: id }) };
       }
       if (name === "launch-key-custody" || name === "launch-managed-login") {
         const operation = name === "launch-key-custody" ? action : args[2];
         events.push(operation);
+        if (operation === "registration") events.push("sign");
         if (operation === "seal") {
           const packet = { commitment, initialized: hashJson({}), record: { body: {
             schema: "pirate.linux-web2-managed-service-inputs/1", installationId: site, serviceTrust: trust, publisherPolicy: {},
-            registration: await read(join(root, "signed-registration.json")), managedProfileHash: id, managedProfileGeneration: 1 } } };
-          await save(join((await read(get("config"))).stateDir, "sealed.json"), packet);
+            registration: await read(join(root, "signed-registration.json")), managedProfileHash: scenario === "profile" ? wrong : id, managedProfileGeneration: scenario === "generation" ? 2 : 1 } } };
+          if (scenario === "credential") packet.record.body.registration.body.credential.sha256 = wrong;
+          await output(operation, join((await read(get("config"))).stateDir, "sealed.json"), packet);
           seal = hashJson(packet);
           return { ok: true, command: operation, digest: seal, keyRemoved: true, commandProcesses: "stopped" };
         }
@@ -176,7 +229,8 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
             packageDir: fixed.packageDir, bindingDigest: hashJson(files.binding), operation }) };
         }
         const record = { body: await read(get(operation === "registration" ? "input" : "body")) };
-        await save(get("output"), record);
+        if (scenario === "signature") record.body.admissionReference = "changed";
+        await output(operation, get("output"), record);
         return { ok: true, command: operation, digest: hashJson(record), keyRemoved: true, commandProcesses: "stopped" };
       }
       if (name === "managed-registration-cli") return { ok: true, command: "verify", communityId: id,
@@ -198,9 +252,9 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
         return { action, commitment, planDigest: intent.planDigest };
       }
       if (name === "launch-evidence-capture") {
-        if (action === "names") return { ok: true, names: { workers: [], queues: [], databases: [], buckets: [] } };
+        if (action === "names") return { ok: true, names: { workers: scenario === "occupied" ? [prefix] : [], queues: [], databases: [], buckets: [] } };
         for (const field of action === "databases" ? ["publishing", "recognition"] : ["output"])
-          await save(get(field), { reads: [{ capturedAtMs: Date.now() }], writer: prefix + "-recognition", otherCatalogs: [] });
+          await save(get(field), { reads: [{ capturedAtMs: Date.now() - (scenario === "stale" ? 901000 : 0) }], writer: prefix + "-recognition", otherCatalogs: [] });
         return { ok: true, phase: "before_deploy" };
       }
       if (name === "launch-journal-values") {
@@ -213,13 +267,31 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
       const planDigest = hashJson(cloud), approval = get("approval");
       await save(join(cfg.stateDir, "bootstrap-dispatch.json"), { commitment, approval, planDigest });
       await save(join(cfg.stateDir, "deployment-verified.json"), { profileHash: id, planDigest,
-        publishingWorker: { name: prefix, bindings: bindings.publishing, bundleSha256: id },
+        publishingWorker: { name: prefix, bindings: scenario === "extraBinding" ? [...bindings.publishing, "OTHER"] : bindings.publishing, bundleSha256: scenario === "bundle" ? wrong : id },
         recognitionWorker: { name: prefix + "-recognition", bindings: bindings.recognition, bundleSha256: id } });
       if (lost) throw Error("lost");
       return { action: "deploy", commitment, approval, planDigest };
     },
   };
   const run = () => runBreak(path, pin, ports, look, lookPin);
+  if (scenario === "normal") {
+    await runBreak(path, pin, ports, look, lookPin, true);
+    assert.equal(events.length, 0);
+    await assert.rejects(lstat(root), { code: "ENOENT" });
+  }
+  if (forbidden[scenario]) {
+    await assert.rejects(run());
+    assert(!events.includes(forbidden[scenario]!));
+    if (scenario === "activation") assert.equal(grants.size, 2);
+    return;
+  }
+  if (/^(lost|absent)-/.test(scenario)) {
+    await assert.rejects(run());
+    if (restore) {
+      await assert.rejects(run());
+      await restore();
+    }
+  }
   if (scenario === "before" || scenario === "after") {
     for (let i = 0; i < 80; i++) {
       try { await run(); break; }
@@ -231,10 +303,10 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
     assert(events.includes("health"));
     return;
   }
-  if (scenario === "old-look" || scenario === "next-day") {
+  if (scenario === "old-look" || delayed) {
     await assert.rejects(run());
-    assert.equal(events.includes("deploy"), scenario === "next-day");
-    assert.equal(grants.size, scenario === "next-day" ? 2 : 0);
+    assert.equal(events.includes("deploy"), delayed);
+    assert.equal(grants.size, delayed ? 2 : 0);
     look = join(dir, "look-2.json");
     lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
   }
@@ -247,9 +319,10 @@ for (const scenario of ["normal", "lost", "next-day", "old-look", "before", "aft
   await run();
   assert.deepEqual(events, before);
   assert.equal(exports, 2);
+  assert.equal(pastes, scenario === "paste-next-day" ? 2 : 0);
   assert.equal(grants.size, lost ? 5 : 4);
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "journal", "init", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
-    ["registration", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
+    ["registration", "disarm", "observe-inclusion", "observe-inclusion", "registration", "recognition", "deploy", ...(lost ? ["recover"] : []),
       "journal", "init", "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
 });
