@@ -1780,7 +1780,7 @@ Skip this without Rewards. A song must be published and Karaoke must work. Both 
 3. The site closes and seals the drawing by itself on a one-minute clock. The seal takes one or two minutes plus the time to a safe block, 2 to 10 minutes. The result comes at the close plus `delayMs`, one hour in the example. Look at the panel after the close and after the result. If a button appears, choose it once.
 4. The winner claims the prize in their wallet page and passes the Very palm check. An unclaimed prize expires 30 days after the close.
 5. Under “Ready claims”, the operator chooses “Prepare payment” once and compares the recipient, amount, token, chain and sender. The payout holder chooses “Approve in wallet”.
-6. Wait for “confirmed”, which needs a safe block, 2 to 10 minutes. “Submitted” is no proof. After 15 minutes choose “Check account proof” on the same payment. Never prepare a second payment and never send a prize by hand.
+6. Wait for “confirmed”, which needs a safe block, 2 to 10 minutes. “Submitted” is no proof. The page checks by itself while it is open. After 15 minutes without proof it says “Couldn’t confirm the payment”: choose “Check again”. Never prepare a second payment and never send a prize by hand.
 
 The records to keep and the guarded retry are in [Pay a winner](BARE-SERVER-REFERENCE.md#pay-a-winner).
 

@@ -25,6 +25,7 @@ export interface RewardPaymentProps {
   /** What this payment is doing. payment-holds keeps it, not this screen. */
   readonly view: PaymentView;
   readonly onPay: () => void;
+  readonly onCheckAgain: () => void;
   /** Winners only. True when the payment was withdrawn. */
   readonly onCancel?: () => Promise<boolean>;
   /** Back from "Not enough money": nothing was sent. */
@@ -48,10 +49,9 @@ export function RewardPayment(props: RewardPaymentProps) {
     winners()
       ? "Wrong account. Open the payout account in your wallet."
       : "Wrong account. Open the ticket wallet in your wallet.";
-  /** What the last look found, while the payment is still being checked. */
-  const answer = () => {
-    if (step() !== "uncertain" || !props.view.answer) return "";
-    return props.view.answer === "wrong_account" ? wrongAccount() : "Not enough money.";
+  const stoppedBy = () => {
+    if (step() !== "unconfirmed" || !props.view.reason) return "";
+    return props.view.reason === "wrong_account" ? wrongAccount() : "Not enough money.";
   };
 
   // A screen closed while its call is out must not close the one opened since.
@@ -109,7 +109,7 @@ export function RewardPayment(props: RewardPaymentProps) {
         title={mark.title}
         description={mark.detail}
       />
-      <p role="status" class="text-center text-warning empty:sr-only">{answer()}</p>
+      <p role="status" class="text-center text-sm text-warning empty:sr-only">{stoppedBy()}</p>
     </div>
   );
   const body = () => (
@@ -130,6 +130,13 @@ export function RewardPayment(props: RewardPaymentProps) {
         {state({
           tone: "waiting",
           title: copy().checkingTitle,
+          detail: copy().checkingDetail,
+        })}
+      </Match>
+      <Match when={step() === "unconfirmed"}>
+        {state({
+          tone: "uncertain",
+          title: copy().unconfirmedTitle,
           detail: copy().checkingDetail,
         })}
       </Match>
@@ -184,7 +191,9 @@ export function RewardPayment(props: RewardPaymentProps) {
           <Button class="w-full" disabled={busy()} onClick={() => props.onPay()}>Try again</Button>
           {cancelButton()}
         </Match>
-        <Match when={step() === "uncertain"}>
+        <Match when={step() === "uncertain"}>{cancelButton()}</Match>
+        <Match when={step() === "unconfirmed"}>
+          <Button class="w-full" onClick={() => props.onCheckAgain()}>Check again</Button>
           {cancelButton()}
         </Match>
         <Match when={step() === "not_enough"}>
@@ -242,7 +251,7 @@ export function RewardPayment(props: RewardPaymentProps) {
             <span ref={(element) => (header = element)} tabindex={-1}>{title()}</span>
           </ModalTitle>
           {body()}
-          {footer()}
+          <Show when={!clearsItself()}>{footer()}</Show>
         </ModalContent>
       </Modal>
     </Show>

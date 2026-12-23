@@ -1823,7 +1823,7 @@ Nobody needs to be present. Check the panel after the close and again after the 
 1. The operator finds the winner under “Ready claims” and chooses “Prepare payment” once.
 2. Compare the recipient, amount, token, chain and sender with the approved payment. The sender must be the payout account.
 3. The payout holder chooses “Approve in wallet”. The wallet asks to allow the exact amount and to pay it, in one approval. The signing window is asked for the payout account by address. If the page says “Wrong wallet account. Open the From account <address> to continue.”, open that account. If it says “Wrong wallet network. This payment uses MegaETH testnet.”, switch networks. The payment stays open for review in both cases.
-4. If the window closes or gives no answer, choose “Check account proof” on the same payment. Do not prepare another payment and do not send the prize by hand. A manual transfer does not mark the prize as paid. If the check finds no payment and the reviewer agrees to try again, choose “Review guarded retry” on that same payment under “Recorded payments”, then “Approve in wallet”. Only one attempt can take effect.
+4. If the window closes or gives no answer, leave the page open: it checks that payment by itself. After 15 minutes it offers “Check again” on the same payment. Do not prepare another payment and do not send the prize by hand. A manual transfer does not mark the prize as paid. If the page says “Couldn’t confirm the payment” and the reviewer agrees to try again, choose “Review retry” on that same payment under “Recorded payments”, then “Approve in wallet”. Only one attempt can take effect.
 5. Wait until the payment reads “confirmed”. “Submitted” is not proof.
 
 ### Verify and keep the record

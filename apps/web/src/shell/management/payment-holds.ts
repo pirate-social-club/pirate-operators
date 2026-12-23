@@ -13,16 +13,18 @@ import { openPayment, type AccountTask, type OpenPayment, type PaymentAnswer, ty
 
 export type PaymentCall = "pay" | "cancel";
 
+export type StopReason = "wrong_account" | "not_enough";
+
 /** What a payment's screen shows. */
 export interface PaymentView {
-  readonly step: "review" | "wrong_account" | "sending" | "done" | "uncertain" | "not_enough";
+  readonly step: "review" | "wrong_account" | "sending" | "done" | "uncertain" | "unconfirmed" | "not_enough";
   /** A call is out: nothing else may start. */
   readonly calling?: PaymentCall;
   /** A winners payment set up and not finished, so it can still be cancelled. */
   readonly open: boolean;
   readonly declined: boolean;
-  /** What the last look answered, when it left the payment where it was. */
-  readonly answer?: "wrong_account" | "not_enough";
+  /** Why looking for the payment stopped, when that is known. */
+  readonly reason?: StopReason;
   readonly cancelFailed: boolean;
 }
 
@@ -41,7 +43,6 @@ type Hold =
 
 interface Note {
   readonly result?: "done" | "wrong_account" | "not_enough";
-  readonly answer?: PaymentView["answer"];
   readonly cancelFailed?: boolean;
   /** Refused in the wallet with nothing left open. */
   readonly declined?: boolean;
@@ -83,6 +84,8 @@ export function createPaymentHolds(
   const notes = new Map<string, Note>();
   const checks = new Map<string, Check>();
   const paid = new Set<string>();
+  /** Looked for without an answer for a while, with the reason when known. */
+  const quiet = new Map<string, StopReason | undefined>();
   let attempts = 0;
   const [version, setVersion] = createSignal(0);
   const changed = () => void setVersion((value) => value + 1);
@@ -169,10 +172,10 @@ export function createPaymentHolds(
     return true;
   }
 
-  /** Payments that may be out, with no call of ours still running. */
+  /** Payments that may be out, once our own send has ended. */
   const unclear = () => {
     version();
-    return tasks().filter((task) => task.checking && !calls.has(task.id));
+    return tasks().filter((task) => task.checking && calls.get(task.id)?.call !== "pay");
   };
 
   return {
@@ -204,12 +207,12 @@ export function createPaymentHolds(
                 open: listedState.kind === "winners" ? listedState.open : undefined,
               };
       return {
-        step: note?.result ?? (calling === "pay" ? "sending" : state.checking ? "uncertain" : "review"),
+        step: note?.result ?? (calling === "pay" ? "sending" : !state.checking ? "review" : quiet.has(task.id) ? "unconfirmed" : "uncertain"),
         calling,
         // One that may be out has not cleared, so it can be cancelled too.
         open: !!state.open || (task.kind === "winners" && state.checking),
         declined: !state.checking && !!(state.open?.declined || note?.declined),
-        answer: note?.answer,
+        reason: quiet.get(task.id),
         cancelFailed: !!note?.cancelFailed,
       };
     },
@@ -252,12 +255,12 @@ export function createPaymentHolds(
     },
     /**
      * Looks once for a payment that may be out: true when it needs no further
-     * look. It holds nothing back, so an answer that comes after a newer call
+     * look, "quiet" when it gives a reason only a person can put right. It holds nothing back, so an answer that comes after a newer call
      * began is dropped, and a failed look leaves everything as it was.
      */
     async look(id: string, work: Work, signal: AbortSignal) {
       const listedTask = unclear().find((task) => task.id === id);
-      if (!listedTask) return false;
+      if (!listedTask || calls.has(id)) return false;
       const task = openPayment(listedTask);
       const started = attempts;
       const outcome = await work(task);
@@ -269,12 +272,18 @@ export function createPaymentHolds(
           settle(id);
           notes.set(id, { declined: true });
         }
-      } else {
-        const { cancelFailed } = notes.get(id) ?? {};
-        notes.set(id, { cancelFailed, answer: outcome === "uncertain" ? undefined : outcome });
-      }
+      } else if (outcome === "uncertain") {
+        if (quiet.has(id)) quiet.set(id, undefined);
+      } else quiet.set(id, outcome);
       changed();
-      return outcome === "done" || outcome === "cancelled";
+      if (outcome === "done" || outcome === "cancelled") return true;
+      return outcome === "uncertain" ? false : "quiet";
+    },
+    /** Looking has gone on without an answer, or started afresh. */
+    setQuiet(id: string, now: boolean) {
+      if (!now) quiet.delete(id);
+      else if (!quiet.has(id)) quiet.set(id, undefined);
+      changed();
     },
     /** True only when this call withdrew the payment. */
     async cancel(task: RewardTask, work: (task: RewardTask) => Promise<void>) {

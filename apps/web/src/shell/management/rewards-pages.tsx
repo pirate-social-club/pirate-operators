@@ -1,7 +1,7 @@
 // The Rewards section's state: which page is open inside Management and which
 // payment is on screen. What became of each payment is kept in payment-holds.
 import { createEffect, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
-import { checkUntilAnswered } from "../../../../../packages/page/check-until-answered.ts";
+import { checkUntilAnswered, type Checking } from "../../../../../packages/page/check-until-answered.ts";
 import { GasPage, PaymentCheck, PrizeMoney, type PrizeMoneyProps } from "./account-pages.tsx";
 import { RewardPayment } from "./reward-payment.tsx";
 import { createPaymentHolds } from "./payment-holds.ts";
@@ -16,6 +16,9 @@ import {
   type RewardTask,
 } from "./reward-tasks.ts";
 import { RewardRows, RewardsHome, RewardWinners, type RewardsHomeProps } from "./rewards-section.tsx";
+
+/** A payment normally clears in 2 to 10 minutes. */
+const PATIENCE_MS = 15 * 60_000;
 
 export interface RewardsPagesProps {
   readonly tasks: readonly RewardTask[];
@@ -47,20 +50,28 @@ export function createRewardsPages(props: RewardsPagesProps) {
   const tasks = holds.tasks;
   // A payment that may be out is looked for while Management is open, whether
   // or not its screen is.
-  const looking = new Map<string, () => void>();
+  const looking = new Map<string, Checking>();
   createEffect(holds.unclearIds, (joined) => {
     const ids = joined ? joined.split("\n") : [];
-    for (const [id, stop] of looking) {
+    for (const [id, look] of looking) {
       if (ids.includes(id)) continue;
-      stop();
+      look.stop();
       looking.delete(id);
+      holds.setQuiet(id, false);
     }
     for (const id of ids) {
       if (looking.has(id)) continue;
-      looking.set(id, checkUntilAnswered((signal) => holds.look(id, props.payments.onCheck, signal)));
+      looking.set(
+        id,
+        checkUntilAnswered({
+          ask: (signal) => holds.look(id, props.payments.onCheck, signal),
+          patienceMs: PATIENCE_MS,
+          onQuiet: (quiet) => holds.setQuiet(id, quiet),
+        }),
+      );
     }
   });
-  onCleanup(() => looking.forEach((stop) => stop()));
+  onCleanup(() => looking.forEach((look) => look.stop()));
   function openPaymentScreen(task: RewardTask) {
     holds.opened(task.id);
     setPaying(task);
@@ -160,6 +171,7 @@ export function createRewardsPages(props: RewardsPagesProps) {
               onCheckTransaction: props.money?.onCheckTransaction,
             }}
             onPay={() => void holds.send(task, props.payments.onPay)}
+            onCheckAgain={() => looking.get(task.id)?.again()}
             onCancel={
               props.payments.onCancel
                 ? () => holds.cancel(task, props.payments.onCancel!)
