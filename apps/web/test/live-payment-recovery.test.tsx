@@ -71,11 +71,8 @@ async function advance(ms = 0) {
   flush();
 }
 
-// The page's clock is faked but this limit is real time, and a busy machine can
-// stand still for seconds. A page that never gets there still fails, by name.
-vi.setConfig({ testTimeout: 30_000 });
 async function appears(check: () => unknown, label: string) {
-  const limit = performance.now() + 10_000;
+  const limit = performance.now() + 2_000;
   while (!check() && performance.now() < limit) await advance();
   expect(check(), label).toBeTruthy();
 }
@@ -85,12 +82,14 @@ const session = {
   creator: null, pendingConnection: null, publisher: false, publicResults: "off",
 } as unknown as CommunitySessionView;
 
-function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}) {
+/** A test with its own order passes that order's expiry: one that differs from
+ * the reviewed price, even by a millisecond, is rightly never offered. */
+function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}, expiresAtMs?: number) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const calls: string[] = [];
   const funding = {
     method: "contract", network: "Gnosis", community, contractAddress: postage,
-    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "review", transactions: [],
+    amountDisplay: amount, expiresAtMs: expiresAtMs ?? Date.now() + 600_000, phase: "review", transactions: [],
   };
   const review = {
     community, payer, owner, order, token, perChunk: String(per), total: String(total),
@@ -977,7 +976,7 @@ test("a new community's payment pages say what they wait for and open afterwards
 
   const payment = mountView(() => page(paymentRoute), {
     ["GET /api/public/live-payment/" + handle]: [refused, [200, { funding }]],
-  });
+  }, funding.expiresAtMs);
   await appears(() => payment.line() === wait, "the payment link names the wait");
   for (const label of spend) expect(payment.button(label), label).toBeUndefined();
   expect(payment.text()).not.toContain("Check the link");
