@@ -93,12 +93,14 @@ function input(): SongReleaseInput {
   };
 }
 
-test("CommunitySongController projects the fee and funds wait reasonCodes on processing status only for those exact errorCodes and clears otherwise", async () => {
+test("CommunitySongController names a waiting reasonCode on processing status only for its exact errorCodes and clears it otherwise", async () => {
   let reserved = false;
   let master = false;
   let sealed = false;
   let phase = "publication";
   let errorCode: string | null = "publication_fee_exceeds_cap";
+  let refusal = "";
+  let resumes = 0;
   const stems: Record<
     string,
     { slot: string; state: string; sha256: string; byteLength: number }
@@ -155,6 +157,18 @@ test("CommunitySongController projects the fee and funds wait reasonCodes on pro
       sealed = true;
       return Response.json({ jobId, postId });
     }
+    if (path.endsWith("/resume")) {
+      resumes += 1;
+      errorCode = refusal;
+      return Response.json({ error: refusal }, { status: 409 });
+    }
+    if (path === "/api/feed") {
+      return Response.json({
+        schema: "pirate.community-feed/1",
+        communityId: community,
+        posts: [],
+      });
+    }
     if (path.startsWith("/api/jobs/")) {
       return Response.json({
         schema: "pirate.publication-job-view/1",
@@ -163,7 +177,7 @@ test("CommunitySongController projects the fee and funds wait reasonCodes on pro
         postId,
         phase,
         errorCode,
-        resumable: false,
+        resumable: phase === "uncertain",
       });
     }
     throw new Error(`Unexpected fixture request: ${method} ${path}`);
@@ -232,5 +246,46 @@ test("CommunitySongController projects the fee and funds wait reasonCodes on pro
       submissionId,
       phase: "publish",
     });
+  }
+
+  // 6) The two permission codes come on any running phase, "uncertain" too.
+  const codes = ["publication_permission_ended", "publication_upload_unclear"];
+  const running = ["uncertain", "catalog_reserve", "pin_audio", "publication"];
+  for (const code of codes) {
+    errorCode = code;
+    for (const current of running) {
+      phase = current;
+      assert.deepEqual(await controller.observe(), {
+        status: "processing",
+        submissionId,
+        phase: current === "catalog_reserve" ? "analysis" : "publish",
+        reasonCode: code,
+      });
+    }
+    // Never over a job that has ended.
+    for (const ended of ["held", "failed"]) {
+      phase = ended;
+      assert.equal((await controller.observe()).status, "processing_failed");
+    }
+    phase = "published";
+    assert.equal((await controller.observe()).status, "reconciling");
+  }
+
+  // 7) The code arrives between the read and POST /resume, which the server
+  // then refuses with it. The next read shows it, and it is not asked again.
+  for (const code of codes) {
+    phase = "uncertain";
+    errorCode = null;
+    refusal = code;
+    const asked = resumes;
+    await assert.rejects(controller.resume(), { status: 409, code });
+    assert.deepEqual(await controller.observe(), {
+      status: "processing",
+      submissionId,
+      phase: "publish",
+      reasonCode: code,
+    });
+    await assert.rejects(controller.resume(), /cannot be resumed/);
+    assert.equal(resumes, asked + 1);
   }
 });

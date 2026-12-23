@@ -924,6 +924,22 @@ export class CommunitySongController {
         phase: "publish",
         reasonCode: "publication_outdated_posted",
       };
+    // The server says these two on any running phase, "uncertain" included.
+    // Published has returned above, and held and failed are ends.
+    if (
+      (job.errorCode === "publication_permission_ended" ||
+        job.errorCode === "publication_upload_unclear") &&
+      !["held", "failed"].includes(job.phase)
+    )
+      return {
+        status: "processing",
+        submissionId: draft.submissionId,
+        phase: ["admission", "catalog_reserve"].includes(job.phase)
+          ? "analysis"
+          : "publish",
+        reasonCode: job.errorCode,
+        ...progress,
+      };
     if (job.phase === "uncertain")
       return {
         status: "reconciling",
@@ -950,9 +966,7 @@ export class CommunitySongController {
         ? { reasonCode: "publication_fee_exceeds_cap" as const }
         : job.errorCode === "publication_publisher_balance_low"
           ? { reasonCode: "publication_publisher_balance_low" as const }
-          : job.errorCode === "publication_permission_ended"
-            ? { reasonCode: "publication_permission_ended" as const }
-            : {}),
+          : {}),
       ...progress,
     };
   }
