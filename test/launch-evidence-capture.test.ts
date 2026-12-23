@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, stat } from "node:fs/promises";
 import test from "node:test";
-import { captureCatalog, captureDatabases, captureInventory, type CapturePorts } from "../harness/launch-evidence-capture.ts";
+import { captureCatalog, captureDatabases, captureInventory, captureNames, type CapturePorts } from "../harness/launch-evidence-capture.ts";
 import { associationEvidence, custodyEvidence, journalValues } from "../harness/launch-journal-values.ts";
 import { hashJson, hashText } from "../packages/community/common.ts";
 import { refused, runLaunch } from "./fixtures/launch-cli.ts";
@@ -202,4 +202,34 @@ test("a capture of the catalog and the account follows every page and keeps no s
     await absent(refusedFile);
   }
   assert.deepEqual(await runLaunch("launch-evidence-capture.ts", ["other"]), refused("launch_arguments_invalid"));
+});
+
+test("the names of an account are read to the last page of every list", async () => {
+  const many = (kind: string, count: number) => Array.from({ length: count }, (_, i) => `${kind}-${String(i).padStart(3, "0")}`);
+  const all = { workers: many("worker", 205), queues: many("queue", 101), databases: many("database", 120), buckets: many("bucket", 47) };
+  // R2 gives at most 20 buckets here, whatever the request asks for, and a cursor while there are more.
+  const account = (edit: (reply: any, cursor: string | null) => void = () => {}) => provider((url) => {
+    const { pathname, searchParams } = new URL(url), path = pathname.split("/accounts/" + accountId)[1]!, page = Number(searchParams.get("page"));
+    if (path === "/workers/workers") return listed(base + path, all.workers.map((name) => ({ name })), page);
+    if (path === "/queues") return listed(base + path, all.queues.map((queue_name) => ({ queue_name })), page);
+    if (path === "/d1/database") return listed(base + path, all.databases.map((name) => ({ name })), page);
+    assert.equal(path, "/r2/buckets");
+    const cursor = searchParams.get("cursor"), from = cursor ? Number(/^after\+(\d+)=$/.exec(cursor)![1]) : 0;
+    const response = { ...ok({ buckets: all.buckets.slice(from, from + 20).map((name) => ({ name, creation_date: "2026-12-23" })) }),
+      result_info: { per_page: 20, ...(from + 20 < all.buckets.length ? { cursor: `after+${from + 20}=` } : {}) } };
+    edit(response, cursor);
+    return { url, response };
+  });
+  const good = account();
+  assert.deepEqual(await captureNames(accountId, good.ports), all);
+  assert.equal(good.requests.filter((r) => r.url.includes("/r2/buckets")).length, 3);
+
+  for (const edit of [
+    (reply: any) => { reply.result_info.cursor = "after+20="; }, // The same page for ever.
+    (reply: any, cursor: string | null) => { if (cursor) { delete reply.result_info.cursor; reply.result_info.is_truncated = true; } },
+    (reply: any, cursor: string | null) => { if (cursor) { delete reply.result_info.cursor; reply.result_info.total_count = 47; } },
+    (reply: any, cursor: string | null) => { if (cursor) reply.result.buckets[0].name = "bucket-000"; },
+  ]) await assert.rejects(captureNames(accountId, account(edit).ports), { message: "journal_values_readback_incomplete" });
+  await assert.rejects(captureNames(accountId, account((reply, cursor) => { if (cursor) reply.success = false; }).ports),
+    { message: "journal_values_readback_unconfirmed" });
 });
