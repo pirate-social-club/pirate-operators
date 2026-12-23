@@ -180,13 +180,34 @@ const recorded = (
 });
 
 export const Sending = recorded("sending", "Sending", "5 test USDm to 0x9f2c…3a1c", []);
-export const Declined = recorded("declined", "Not sent", "You declined. Nothing was sent.", ["Try again", "Cancel"]);
-export const Failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Start again"]);
+export const Declined = recorded("declined", "Not sent", "You declined it in your wallet.", ["Try again", "Cancel"]);
+const failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Try again"]);
+export const Failed: Story = {
+  ...failed,
+  play: async (context) => {
+    await failed.play!(context);
+    const sheet = within(await openSendDialog(context.canvasElement));
+    await expect(sheet.getByRole("link", { name: "View transaction" })).toHaveAttribute(
+      "href", `https://testnet-mega.etherscan.io/tx/0x${"5a".repeat(32)}`,
+    );
+  },
+};
+/** The failed send has ended; trying again fills in a new one, to be reviewed first. */
+export const TryFailedAgain: Story = {
+  args: { scenario: "failed" },
+  play: async ({ canvasElement }) => {
+    const sheet = within(await openSendDialog(canvasElement));
+    await userEvent.click(await sheet.findByRole("button", { name: "Try again" }));
+    await expect(await sheet.findByLabelText("To")).toHaveValue(walletSendStoryAddresses.recipient);
+    await expect(sheet.getByLabelText("Amount")).toHaveValue("5");
+    await expect(sheet.getByRole("button", { name: "Next" })).toBeEnabled();
+  },
+};
 export const Unconfirmed = recorded("unconfirmed", "Checking this send", "5 test USDm to 0x9f2c…3a1c", []);
 export const CheckStopped = recorded(
   "check-stopped",
   "Couldn’t confirm the send",
-  "5 test USDm to 0x9f2c…3a1c. Don’t start a new send until this is checked.",
+  "Don’t send again yet.",
   ["Check again"],
   6,
 );

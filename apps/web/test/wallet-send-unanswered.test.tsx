@@ -129,7 +129,7 @@ test("a send without an answer is never called unsent, and can be checked", asyn
   // Looks that keep failing end in a question, never in a second payment.
   for (let failed = 0; failed < 5; failed += 1) await look();
   await vi.waitFor(() => expect(heading()).toContain("Couldn’t confirm the send"));
-  expect(text()).toContain("Don’t start a new send until this is checked.");
+  expect(text()).toContain("Don’t send again yet.");
   expect(text()).not.toContain("Nothing was sent");
   expect(offers()).toEqual(["Check again"]);
   button("Check again")!.click();

@@ -12,6 +12,7 @@ import {
 import { formatUnits, getAddress, parseUnits } from "viem";
 import {
   Button,
+  IconArrowSquareOut,
   Modal,
   ModalContent,
   ModalDescription,
@@ -86,7 +87,7 @@ function sendResult(
   const unconfirmed: SendResult = {
     tone: "uncertain",
     title: "Couldn’t confirm the send",
-    line: `${line}. Don’t start a new send until this is checked.`,
+    line: "Don’t send again yet.",
   };
   const checking: SendResult = quiet ? unconfirmed : { tone: "waiting", title: "Checking this send", line };
   if (current.status === "submitted" || asked === "paying")
@@ -96,7 +97,7 @@ function sendResult(
     return { tone: "recoverable", title: "Not sent", line: `${line}. Nothing was sent.` };
   // One attempt without a definite refusal may still have reached the network.
   if (attempts.length > 0 && attempts.every((each) => each.outcome === "cancelled"))
-    return { tone: "recoverable", title: "Not sent", line: "You declined. Nothing was sent." };
+    return { tone: "recoverable", title: "Not sent", line: "You declined it in your wallet." };
   return checking;
 }
 
@@ -628,14 +629,16 @@ function SponsoredSendSheet(
       }
       await authorize(reserved);
     });
-  const startNew = () =>
+  /** The earlier send has ended, so this is a new one; `again` fills it in alike. */
+  const startNew = (again?: WalletSponsoredSendRecord) =>
     run(async () => {
       await refreshBalance();
       if (!alive) return;
       setReturnConflict(false);
       setIdempotencyKey(crypto.randomUUID());
       showRecord(null);
-      setRecipient("");
+      setRecipient(again?.recipient_address ?? "");
+      if (again) setAmount(formatUnits(BigInt(again.amount_atomic), DECIMALS));
       setTouched(false);
       setStep("details");
     });
@@ -719,7 +722,7 @@ function SponsoredSendSheet(
       modal={dependencies.externalWalletOwnsFocus ? false : undefined}
     >
       <ModalContent
-        class="flex max-h-[88dvh] w-full flex-col gap-4 overflow-y-auto px-5 pb-5 pt-4 md:max-w-[32rem] md:px-7 md:pb-7 md:pt-7"
+        class="flex max-h-[88dvh] min-h-[332px] w-full flex-col gap-4 overflow-y-auto px-5 pb-6 pt-4 md:max-w-[480px] md:px-7 md:pb-7 md:pt-7"
         mobileSide="bottom"
       >
         <ModalHeader class="text-start">
@@ -745,7 +748,9 @@ function SponsoredSendSheet(
         </Show>
         <Switch>
           <Match when={step() === "loading"}>
-            <Type role="status">Loading your wallet…</Type>
+            <div role="status" class="flex flex-1 flex-col justify-center">
+              <ErrorState centered headingLevel="h2" tone="waiting" title="Opening your wallet" />
+            </div>
           </Match>
           <Match when={step() === "unavailable"}>
             <Show when={!error()}>
@@ -923,7 +928,7 @@ function SponsoredSendSheet(
             </div>
           </Match>
           <Match when={step() === "status"}>
-            <div class="flex flex-col gap-4" aria-live="polite">
+            <div class="flex flex-1 flex-col gap-4" aria-live="polite">
               <Show when={record()}>
                 {(current) => {
                   const result = () => resultOf(current());
@@ -935,71 +940,70 @@ function SponsoredSendSheet(
                       (!returnConflict() && sender() !== undefined));
                   return (
                     <>
-                      <ErrorState
-                        centered
-                        headingLevel="h2"
-                        tone={result().tone}
-                        title={result().title}
-                        description={reason() ? undefined : result().line}
-                      >
-                        <Show when={reason()}>
-                          {(message) => (
-                            <Type role="alert" class="text-destructive-text break-words">
-                              {format(BigInt(current().amount_atomic))} to {short(current().recipient_address)}. {message()}
-                            </Type>
-                          )}
-                        </Show>
-                      </ErrorState>
-                      <Show when={current().transaction_hash}>
-                        {(hash) => (
-                          <Show
-                            when={network.explorerTransactionUrl}
-                            fallback={
-                              <Type class="break-all text-center text-sm">
-                                Transaction: {hash()}
-                              </Type>
-                            }
+                      <div class="flex flex-1 flex-col justify-center">
+                        <ErrorState
+                          centered
+                          headingLevel="h2"
+                          tone={result().tone}
+                          title={result().title}
+                        >
+                          <Type
+                            role={reason() ? "alert" : undefined}
+                            class={reason() ? "text-destructive-text break-words" : "text-muted-foreground"}
                           >
-                            {(url) => (
-                              <a
-                                class="self-center text-sm underline"
-                                href={url()(hash())}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                              >
-                                View transfer
-                              </a>
-                            )}
-                          </Show>
-                        )}
-                      </Show>
+                            {reason()
+                              ? `${format(BigInt(current().amount_atomic))} to ${short(current().recipient_address)}. ${reason()}`
+                              : result().line}
+                            <Show when={current().transaction_hash}>
+                              {(hash) => (
+                                <a
+                                  class="ms-1 inline-flex size-6 items-center justify-center align-middle"
+                                  href={network.explorerTransactionUrl(hash())}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  aria-label="View transaction"
+                                >
+                                  <IconArrowSquareOut class="size-4" />
+                                </a>
+                              )}
+                            </Show>
+                          </Type>
+                        </ErrorState>
+                      </div>
                       <Switch>
                         <Match when={result().final}>
                           <Show when={current().status === "confirmed"}>
-                            <Button disabled={busy()} onClick={requestClose}>
+                            <Button size="lg" disabled={busy()} onClick={requestClose}>
                               Done
                             </Button>
                           </Show>
                           <Button
+                            size="lg"
                             variant={
                               current().status === "confirmed"
-                                ? "ghost"
+                                ? "outline"
                                 : "default"
                             }
                             disabled={busy()}
-                            onClick={() => void startNew()}
+                            onClick={() =>
+                              void startNew(
+                                ["reverted", "abandoned"].includes(current().status)
+                                  ? current()
+                                  : undefined,
+                              )
+                            }
                           >
                             {["reverted", "abandoned"].includes(
                               current().status,
                             )
-                              ? "Start again"
+                              ? "Try again"
                               : "New send"}
                           </Button>
                         </Match>
                         {/* No Cancel here: a payment approved from another
                             account in the wallet can still arrive after it. */}
                         <Match when={result().tone === "uncertain"}>
-                          <Button onClick={() => checks?.again()}>
+                          <Button size="lg" onClick={() => checks?.again()}>
                             Check again
                           </Button>
                         </Match>
@@ -1012,6 +1016,7 @@ function SponsoredSendSheet(
                             fallback={
                               <Show when={current().authorization !== null}>
                                 <Button
+                                  size="lg"
                                   disabled={!ready()}
                                   onClick={() =>
                                     void run(() => authorize(current()))
@@ -1023,6 +1028,7 @@ function SponsoredSendSheet(
                             }
                           >
                             <Button
+                              size="lg"
                               disabled={busy() || returnConflict()}
                               onClick={requireVerification}
                             >
@@ -1030,7 +1036,8 @@ function SponsoredSendSheet(
                             </Button>
                           </Show>
                           <Button
-                            variant="ghost"
+                            size="lg"
+                            variant="outline"
                             disabled={busy()}
                             onClick={() => void cancelSend()}
                           >
