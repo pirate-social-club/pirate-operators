@@ -1,0 +1,61 @@
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import type { PublicResultStore } from "./public-result-store.ts";
+
+const MEMBER_PATHS = new Set([
+  "/api/session",
+  "/api/capabilities",
+  "/api/study/song",
+  "/api/dance/catalogue",
+  "/api/media/capability",
+  "/api/rewards/offers",
+  "/api/rewards/wallet",
+  "/api/rewards/credits",
+]);
+const MEMBER_RESOURCES = [
+  /^\/api\/public\/posts\/0x[0-9a-f]{64}\/karaoke$/,
+  /^\/api\/karaoke\/posts\/0x[0-9a-f]{64}\/instrumental$/,
+  /^\/api\/(?:dance|media)\/songs\/0x[0-9a-f]{64}$/,
+];
+
+/** Whether this request only shows a member something, so that it may stand on
+ * the configuration this process proved a moment ago. Who asks is still read
+ * from the database every time. Not named here, and never to be: a request that
+ * writes, signs, publishes or pays. Two GETs do: the Karaoke attempt signs an
+ * open ticket again, and a finished Study lesson sends its results. */
+export function memberReading(request: Request) {
+  // The setup asks whether what it has just changed is there.
+  if (request.method !== "GET" || request.headers.has("X-Pirate-Setup-Nonce")) return false;
+  const { pathname } = new URL(request.url);
+  return MEMBER_PATHS.has(pathname) || MEMBER_RESOURCES.some((path) => path.test(pathname));
+}
+
+interface Authority {
+  readonly history: readonly CommunityConfig[];
+  readonly provisional?: true;
+  readonly once?: true;
+}
+/** Reads the community's configuration, and keeps it for members' reading as
+ * long as a public answer lasts, 90 s. The scheduler's check of the public page
+ * renews it every minute on the way. Only `reuse` takes what is kept: every
+ * other request reads the chain. A refusal ends it at once. */
+export async function reusedAuthority<T extends Authority>(
+  store: PublicResultStore,
+  communityId: string,
+  reuse: boolean,
+  read: () => Promise<T>,
+): Promise<T> {
+  const key = `authority:${communityId}`,
+    kept = reuse ? store.peek<T>(key) : undefined;
+  // Several requests share it, and none may change it for another.
+  if (kept) return structuredClone(kept);
+  const startedAt = store.now();
+  try {
+    const value = await read();
+    if (!value.provisional && !value.once)
+      store.put(key, structuredClone({ ...value, config: value.history.at(-1) }), startedAt);
+    return value;
+  } catch (error) {
+    if (!store.unreachable(error)) store.refuse(key, startedAt);
+    throw error;
+  }
+}

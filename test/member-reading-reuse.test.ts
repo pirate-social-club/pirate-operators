@@ -1,0 +1,90 @@
+// What a member's page asks before it is usable, over the real installed routes
+// and a local chain, on a fake clock for the reuse only. Guarded here: a reading
+// request that proves the configuration again, one that stands on a proof older
+// than 90 s, on one the chain has replaced or on another account, and a request
+// that writes and yet stands on a kept proof.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createPublicResults } from "../services/public-song-feed.ts";
+import { publishedClips } from "./fixtures/published-clips.ts";
+import { web2Owner } from "./fixtures/web2-first-song-chain.ts";
+
+test("members read on a configuration proved a moment ago, and write only on a new proof", { timeout: 300_000 }, async (t) => {
+  const { f, owner } = await publishedClips(1);
+  t.after(f.close);
+  const { env, db, deployment } = f.application,
+    member = await f.login("other"),
+    { post_id: song } = (await db.prepare("SELECT post_id FROM media_submissions LIMIT 1").first<{ post_id: string }>())!,
+    reads = ["/api/session", "/api/capabilities", `/api/media/songs/${song}`];
+  let now = Date.now(),
+    refreshes: Promise<unknown>[] = [];
+  /** A configuration is proved by the receipts of its events, and nothing else
+   * these routes read asks for one. */
+  const ask = async (path: string, init: RequestInit = {}) => {
+      const start = f.chain.rpcMethods.length,
+        response = await f.application.fetch(path, init),
+        text = await response.text();
+      return {
+        status: response.status,
+        text,
+        proofs: f.chain.rpcMethods.slice(start).filter((method) => method === "eth_getTransactionReceipt").length,
+      };
+    },
+    read = (path: string, cookie = owner.cookie) => ask(path, { headers: { cookie } }),
+    warm = async () => {
+      assert.equal((await ask("/api/feed")).status, 200);
+      await Promise.all(refreshes);
+      refreshes = [];
+    };
+
+  const plain = new Map<string, string>();
+  for (const path of reads) {
+    const answer = await read(path);
+    assert.equal(answer.status, 200, `${path} ${answer.text}`);
+    assert.ok(answer.proofs > 0, `${path} proves without the store`);
+    plain.set(path, answer.text);
+  }
+  env.PUBLIC_RESULTS = createPublicResults(() => now);
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+
+  await t.test("the check of the public page serves them, with the same answers", async () => {
+    await warm();
+    for (const path of reads) {
+      const answer = await read(path);
+      assert.deepEqual([answer.status, answer.text, answer.proofs], [200, plain.get(path), 0], path);
+    }
+  });
+
+  await t.test("who asks is read every time", async () => {
+    const [mine, other, nobody] = [await read("/api/session"), await read("/api/session", member.cookie), await ask("/api/session")],
+      address = ({ text }: { text: string }) => (JSON.parse(text) as { mossAddress?: string }).mossAddress;
+    assert.notEqual(address(mine), address(other));
+    assert.equal(nobody.status, 401);
+  });
+
+  await t.test("a request that writes proves it again", async () => {
+    const answer = await ask("/api/auth/challenge", {
+      method: "POST",
+      headers: { origin: deployment.origin, "content-type": "application/json" },
+      body: JSON.stringify({ address: web2Owner.address }),
+    });
+    assert.equal(answer.status, 200, answer.text);
+    assert.ok(answer.proofs > 0);
+  });
+
+  await t.test("a kept proof ends after 90 s", async () => {
+    await warm();
+    now += 91_000;
+    assert.ok((await read("/api/session")).proofs > 0);
+    assert.equal((await read("/api/session")).proofs, 0, "that one is kept again");
+  });
+
+  await t.test("a new configuration is taken over by the next proof of any request", async () => {
+    await f.chain.nextRevision();
+    now += 20_000;
+    await warm();
+    const policy = await read("/api/capabilities");
+    env.PUBLIC_RESULTS = undefined;
+    assert.deepEqual([policy.proofs, policy.text], [0, (await read("/api/capabilities")).text]);
+  });
+});
