@@ -7,6 +7,17 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import meta, * as stories from "../src/media/video-post.stories.tsx";
 
 const disposers: (() => void)[] = [];
+const HEADINGS: Record<string, string> = {
+  ChooseSong: "Song",
+  ChooseStart: "Start",
+  Camera: "New video",
+  Recording: "New video",
+  Review: "Review",
+  ChooseFileComputer: "Video",
+  Uploading: "Video",
+  UploadStopped: "Video",
+  UploadedPostingPaused: "Video",
+};
 
 beforeEach(() => {
   vi.stubGlobal("matchMedia", (media: string) => ({
@@ -50,7 +61,7 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-test.each(Object.entries(stories).filter(([name]) => name !== "default"))("%s reaches its screen", async (_name, value) => {
+test.each(Object.entries(stories).filter(([name]) => name !== "default"))("%s reaches its screen", async (name, value) => {
   const story = value as {
     beforeEach?: () => () => void;
     render: () => ReturnType<typeof document.createElement>;
@@ -63,4 +74,7 @@ test.each(Object.entries(stories).filter(([name]) => name !== "default"))("%s re
   document.body.append(host);
   disposers.push(render(() => story.render(), host));
   await story.play({ canvasElement: host });
+  // Every screen names itself once for a screen reader.
+  const headings = [...host.querySelectorAll("h1")].filter((each) => !each.closest('[aria-hidden="true"]'));
+  expect(headings.map((each) => each.textContent?.trim())).toEqual([HEADINGS[name]]);
 }, 20_000);

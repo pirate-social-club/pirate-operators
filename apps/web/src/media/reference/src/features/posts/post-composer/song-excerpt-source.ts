@@ -22,6 +22,7 @@ export type SongSourceState =
       readonly audioUrl: string;
       readonly postId: string;
       readonly title: string;
+      readonly readBytes?: SongBytes;
     }
   | {
       readonly kind: "unavailable";
@@ -43,10 +44,14 @@ export type SongSourceRequest =
     }
   | { readonly kind: "slug"; readonly slug: string };
 
+/** The song's complete audio file, for drawing its shape. */
+export type SongBytes = (signal: AbortSignal) => Promise<Blob>;
+
 export type SongSourceRead = {
   readonly postId: string;
   readonly audioUrl: string;
   readonly title: string | null;
+  readonly readBytes?: SongBytes;
 };
 
 export type SongSourceReader = (
@@ -133,6 +138,7 @@ export async function loadSongSource(
       audioUrl: source.audioUrl,
       postId: source.postId,
       title: source.title?.trim() || "Untitled song",
+      ...(source.readBytes === undefined ? {} : { readBytes: source.readBytes }),
     };
   } catch (error) {
     if (error instanceof SongSourceError) return stateFromSourceError(error);

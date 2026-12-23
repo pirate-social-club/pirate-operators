@@ -9,7 +9,10 @@ import {
 
 import {
   Button,
+  IconButton,
   IconMusicNote,
+  IconPause,
+  IconPlay,
   Spinner,
   Type,
 } from "../../../../../../design-system.ts";
@@ -30,6 +33,7 @@ import {
   type SongExcerptDraftStore,
 } from "./song-excerpt-draft.ts";
 import { parseSongLink } from "./song-excerpt-link.ts";
+import { readSongHeights } from "./song-waveform.ts";
 import { SongPicker, type SongPickerSource } from "./song-picker.tsx";
 import {
   loadSongSource,
@@ -227,6 +231,34 @@ export function SongExcerptComposer(props: {
    * otherwise the element's. */
   const boundBy = (elementMs: number) => timing()?.durationMs ?? elementMs;
   const lengthMs = () => boundBy(durationMs());
+  /** The song can carry a video and its part can be chosen. */
+  const choosable = () =>
+    !requiresAnotherSong() &&
+    !audioProblem() &&
+    lengthMs() > 0 &&
+    canHoldExcerpt(lengthMs());
+
+  // The drawing follows the song, and never holds the choice up.
+  const [heights, setHeights] = createSignal<readonly number[] | null>(null);
+  createEffect(
+    () => {
+      const state = source();
+      return state.kind === "ready" && lengthMs() > 0
+        ? { readBytes: state.readBytes, songMs: lengthMs() }
+        : null;
+    },
+    (song) => {
+      setHeights(null);
+      if (!song?.readBytes) return;
+      const reading = new AbortController();
+      void readSongHeights(song.readBytes, song.songMs, reading.signal).then(
+        (next) => {
+          if (!reading.signal.aborted) setHeights(next);
+        },
+      );
+      return () => reading.abort();
+    },
+  );
 
   const stopPlayback = () => {
     stopWatching();
@@ -750,9 +782,27 @@ export function SongExcerptComposer(props: {
             />
             <div class="grid min-w-0 grid-cols-1 gap-1">
               <div class="flex min-w-0 items-center gap-3">
-                <span class="grid size-12 shrink-0 place-items-center rounded-[var(--radius-md)] bg-muted">
-                  <IconMusicNote aria-hidden="true" class="size-5" />
-                </span>
+                <Show
+                  when={choosable()}
+                  fallback={
+                    <span class="grid size-12 shrink-0 place-items-center rounded-[var(--radius-md)] bg-muted">
+                      <IconMusicNote aria-hidden="true" class="size-5" />
+                    </span>
+                  }
+                >
+                  <IconButton
+                    active={playing()}
+                    aria-label={playing() ? "Pause the song" : "Play from here"}
+                    class="size-12 shrink-0 rounded-[var(--radius-md)] border-0 bg-muted text-foreground"
+                    onClick={togglePlayback}
+                  >
+                    {playing() ? (
+                      <IconPause class="size-5" />
+                    ) : (
+                      <IconPlay class="size-5" />
+                    )}
+                  </IconButton>
+                </Show>
                 <Type
                   as="p"
                   class="min-w-0 flex-1 truncate"
@@ -815,20 +865,12 @@ export function SongExcerptComposer(props: {
               </Show>
             </div>
 
-            <Show
-              when={
-                !requiresAnotherSong() &&
-                !audioProblem() &&
-                lengthMs() > 0 &&
-                canHoldExcerpt(lengthMs())
-              }
-            >
+            <Show when={choosable()}>
               <PostComposerExcerptSelector
                 bounds={bounds()}
                 disabled={props.disabled}
                 onChange={(next) => applyWindow(next, ready().postId)}
-                onTogglePreview={togglePlayback}
-                playing={playing()}
+                heights={heights()}
                 songDurationMs={lengthMs()}
               />
             </Show>
