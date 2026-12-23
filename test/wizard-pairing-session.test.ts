@@ -401,6 +401,7 @@ test("browser document navigation on expired pairing or session returns clean 40
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.equal(res.headers.get("referrer-policy"), "same-origin");
     assert.match(bodyText, /Pairing code required/);
+    assert.match(bodyText, /Only one browser can be connected at a time, and a private window counts as another one\./);
     assert.match(bodyText, /your setup is saved.*you need a new code/);
     assert.match(bodyText, /<a href="\/">Open pairing page<\/a>/);
     assert.equal(bodyText.includes("operator_authorization_required"), false);
