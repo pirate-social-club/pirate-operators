@@ -105,11 +105,20 @@ Before the site stops, repeat the same command. It goes on where it was. After t
 | 4 | The old version is back. A repeat asks the owner again |
 | 5 | The site may be down. Read the message and repeat the command |
 
-The way back waits while the new version still has jobs in its queue, because going back would lose them. The command then ends with 5 and `going_back_incomplete`. A repeat first tries the new version again, which can finish those jobs.
+The new version starts no work of its own before the upgrade is finished: it posts nothing, pays nothing and deletes nothing. Jobs that waited when the site stopped are done by the new version afterwards, or by the old version if the upgrade goes back.
 
 The warning `public_address_not_reached` means that the site answers on the server, but the server cannot reach it at its public address. That is normal behind some routers. Open the site from another network to be sure.
 
 After each start, the server tries at most six times to finish by itself. Then it waits for you to repeat the command.
+
+If you finished the upgrade by hand, then began a restore by hand and that was cut, `community-upgrade` ends with 5 and `going_back_incomplete`, because only you may give up what members did since. Finish that restore yourself, then repeat `community-upgrade`:
+
+```sh
+sudo sh -c 'grep -h web2-upgrade-cli.ts /var/lib/pirate-web2-upgrade/SITE/*/receipts.jsonl' | tail -n 1  # shows RELEASE and, after --config, OPERATION
+umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c %g /run/docker.sock)" env -i HOME=/ PATH=/usr/sbin:/usr/bin:/sbin:/bin RELEASE/toolchain/node --import RELEASE/toolchain/node_modules/tsx/dist/loader.mjs RELEASE/source/deploy/linux/web2-upgrade-cli.ts --config OPERATION --action restore-backup
+```
+
+`RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced.
 
 ## What it does not do
 
