@@ -128,8 +128,9 @@ export interface VideoJournal {
   hideHistory?: { operation: VideoOperation; reason: "unsent" | "reverted" }[];
   removed?: boolean;
   /** The hide was signed for an earlier configuration, which the contract
-   * refuses. It is never sent again, and this removal stays unfinished. */
-  hideOutdated?: boolean;
+   * refuses. It is never sent again, and this removal stays unfinished. Holds
+   * the later revision that was seen; `true` comes from an earlier release. */
+  hideOutdated?: number | true;
   routinePending?: boolean;
 }
 

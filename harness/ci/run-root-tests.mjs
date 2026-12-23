@@ -10,6 +10,7 @@ import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { run } from "node:test";
 import { junit, spec } from "node:test/reporters";
+import { fileURLToPath } from "node:url";
 
 const MAX_SHARDS = 16;
 const MAX_CONCURRENCY = 8;
@@ -178,6 +179,9 @@ async function main() {
       files,
       concurrency,
       isolation: "process",
+      execArgv: [
+        `--require=${fileURLToPath(new URL("./miniflare-sync-wait.cjs", import.meta.url))}`,
+      ],
       forceExit: false,
       signal: controller.signal,
       setup(stream) {

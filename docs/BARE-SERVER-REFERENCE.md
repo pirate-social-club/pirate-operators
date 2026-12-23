@@ -1514,7 +1514,7 @@ The guide builds these files with commands. The tables say what each field means
 | `shipment` | `sha256`, with `directory` or an HTTPS `url` |
 | `features` | Any of `study`, `karaoke`, `dance`, `live`, `rewards`, `telegram`. `telegram` adds the Wizard's optional step for a bot, and has no part in `services.json` |
 | `drawingSender`, `installDocker` | `true` or `false`, by default `false` |
-| `serviceUser` | The account with ID `1000`, by default `pirate` |
+| `serviceUser` | Leave it out. Setup uses the account with ID `1000`, or creates `pirate` if there is none |
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |
 | `caddy`, `ports` | A local copy of Caddy, and `front`, `inner` and `upstream` |
 | `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
@@ -1527,7 +1527,7 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | Setup code | Meaning |
 | --- | --- |
 | `setup_part_changed`, `setup_program_not_from_this_release` | Extract the program and its folder again from this shipment |
-| `service_user_must_be_uid_1000` | Another account has ID `1000`. Name it in `serviceUser` |
+| `service_user_must_be_uid_1000` | `serviceUser` names an account, but `existing` has ID `1000`. Remove `serviceUser` |
 | `state_directory_not_empty`, `release_already_installed`, `port_in_use` | This is not a new host. Nothing was changed |
 | `state_owner_mismatch` | Another installation owns the state folder. Nothing in it was changed. Do not continue this setup |
 | `state_owner_missing`, `state_owner_invalid` | Setup cannot prove that the state folder belongs to this installation, because `installation-owner.json` is missing or damaged. Nothing in it was changed. Find out which installation made the folder before you do anything else |
@@ -1535,7 +1535,7 @@ After the first run, only `services`, `recognition`, `caddy` and, until the revi
 | `host_setup_drawing_sender_unsupported_by_release` | The release was built without `drawingSender`. No key was made |
 | `command_failed` | A release command refused. `command` names it and `reason` has its code |
 | `host_setup_recognition_identify_host_mismatch` | The binding is for another provider host |
-| `recognition_credentials_not_private` | The key file must be a regular file with mode `0600`. It was removed |
+| `recognition_credentials_not_private` | The key file must be a regular file with mode `0600`. It was removed, so send it again |
 | `inputs_changed_after_prepare` | The services file changed after the review began |
 | `host_not_ready` | The units were not accepted. The reasons are listed |
 | `attended_service_stopped`, `attended_stop_failed`, `attended_not_released` | Follow [After an unclean exit](#after-an-unclean-exit) |

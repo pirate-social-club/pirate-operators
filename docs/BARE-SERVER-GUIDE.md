@@ -342,7 +342,7 @@ sudo ufw status
 
 If the site will have Dance, also run `sudo apt-get install --yes ffmpeg` now and check that `ffmpeg -version` and `ffprobe -version` both say 6.1, because the service does not start with Dance without that version of both.
 
-Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, note its name. On a fresh Ubuntu server it is often the administrator’s own account. That works, and you name it as `serviceUser` below. If it belongs to something else, use another server.
+Nothing may listen on ports 80 and 443. If `ufw` is active, run `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`. If user ID `1000` exists, setup uses that account for the site. On a fresh Ubuntu server it is often the administrator’s own account. That works. If it belongs to something else, use another server.
 
 Copy the six files to a private folder on the server with a tool that can resume, such as `rsync --partial`. The time depends on your line: 1.3 GB takes about 9 minutes at 20 Mbit/s. In the recorded run the copies took 5:39 in all. Then check them as an ordinary user, because the receiver refuses to run as root. The three digests came by another route.
 
@@ -371,14 +371,15 @@ Write `choices.json` beside the program. Set `hostname`, and beside it `hnsHostn
   "communityKey": "<COMMUNITY_KEY>",
   "shipment": { "directory": "/home/<administrator>/shipment", "sha256": "<shipmentSha256>" },
   "features": ["study", "karaoke", "dance"],
-  "installDocker": true,
-  "serviceUser": "pirate"
+  "installDocker": true
 }
 ```
 
+Leave `serviceUser` out. Setup then uses the account that has user ID `1000`, or creates `pirate` if there is none. If you name an account, it must be the one with that ID.
+
 `installDocker` installs Ubuntu’s `docker.io` when Docker is missing. Setup downloads the pinned Caddy 2.11.9 from GitHub and checks it. To use a copy you already have, add its path as `caddy`. Local ports default to `8789` for the Wizard, `8790` behind it and `29443` for the application. Change them with `ports` only if one is in use.
 
-Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. Setup only reads and never holds a package itself. With `installDocker` this normally happens once, right after the installation: run the command, then setup again. Held packages get no security updates on their own, so plan them as [an approved Docker change](../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
+Setup refuses with `docker_packages_not_held` when automatic updates are on and could replace Docker, because the signed policy accepts one exact `/usr/bin/docker`. Its `remedy` is the command to run. When setup installs Docker itself, it holds the packages it added, normally `docker.io`, `containerd` and `runc`, prints them as `dockerPackagesHeld` and goes on. If Docker was already there, it changes nothing and only refuses. Held packages get no security updates on their own, so plan them as [an approved Docker change](../deploy/linux/README-web2-upgrade.md#changing-the-docker-client). `docker_package_owner_unknown` means that no package owns the program. Use a client from `docker.io` or `docker-ce-cli`, and verify its owner with `dpkg -S /usr/bin/docker`. Leave automatic updates on, because they bring the security updates of the operating system.
 
 A community with a Handshake or ENS name can add two more fields here. Leave both out otherwise.
 
@@ -968,7 +969,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Send the key again and rerun |
+| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops. Send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |
@@ -1583,7 +1584,20 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
 
    `result_unknown` does not mean that nothing was sent. After that or any error, do not ask the owner again. Ask the reviewer. If the page was reloaded before the approval, use [the recheck](BARE-SERVER-REFERENCE.md#recheck-a-reloaded-activation) in place of a second `before`.
 
-Approval 4 changes the community’s configuration. Before any later configuration change, ask the reviewer to confirm that no removal of a public video is unfinished: `community_media` must have no row whose `state` is `withdrawn` or `revoked` and whose `body` has `erasePending` set to `true`. Until Status and the host inspection show that count, never change the configuration of a live site unless the reviewer has read the table by hand. If there is such a row, do not change the configuration. Wait for the next scheduled runs and ask again. If the configuration changes while a removal is unfinished, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
+Approval 4 changes the community’s configuration. Immediately before any later configuration change, check on the server that no removal of a public video is unfinished. The command only reads.
+
+```sh
+. "$HOME/server.env"
+release_run web2-host-inspect-cli.ts "$INSTALLATION_FILE" > "$OUT/inspect-removals.json" &&
+jq '.publicRemovals' "$OUT/inspect-removals.json" &&
+jq -e '.publicRemovals.pending == 0' "$OUT/inspect-removals.json"
+```
+
+The last line must be `true`. After anything else, do not change the configuration. If `pending` is a number above 0, wait for the next scheduled runs and repeat the command. If the counts are missing or `null`, this release or this server cannot answer, which is not the same as zero. If nothing is printed, read `code` in the file: `unstable_sqlite_snapshot` means that the site was writing at that moment, so repeat the command.
+
+`outdated` counts videos whose post can only be hidden by a later release. They are gone from the site, and another configuration change makes them no worse, so they do not hold you up. This check does not cover a move to another site address.
+
+If the configuration changes while a removal is pending, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
 
 ### Wait for the network to settle
 

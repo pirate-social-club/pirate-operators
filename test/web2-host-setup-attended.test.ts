@@ -25,7 +25,7 @@ async function host(t: TestContext) {
   // Model the recorded setup directory even if the test runner uses umask 077.
   await chmod(site, 0o755);
   await writeFile(choices, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10",
-    shipment: { directory: base, sha256: "0".repeat(64) }, features: [] }));
+    shipment: { directory: base, sha256: "0".repeat(64) }, features: [], serviceUser: "pirate" }));
   await writeFile(join(site, "steps.json"), JSON.stringify({ verify: { release: join(base, "release"), plans: join(state, "plans") },
     engine: { gid: 990 }, credential: { ref: "service-auth" }, provisioned: { installation: join(state, "service/web2-local-installation.json") },
     units: true }));

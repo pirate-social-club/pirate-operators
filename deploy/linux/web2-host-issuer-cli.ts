@@ -4,6 +4,7 @@
  * incompatible flags and redacts top-level errors. */
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
+import type { InstalledArtifactVerificationScope } from "./installed-release.ts";
 import {
   initWeb2HostIssuer,
   readWeb2HostIssuerPublic,
@@ -119,7 +120,7 @@ export function parseWeb2HostIssuerArgs(args: readonly string[]): ParsedWeb2Host
 
 export async function runWeb2HostIssuerCli(
   args: readonly string[],
-  io: { stdout?: (line: string) => void; stderr?: (line: string) => void } = {},
+  io: { stdout?: (line: string) => void; stderr?: (line: string) => void; verificationScope?: InstalledArtifactVerificationScope } = {},
 ) {
   const writeOut = io.stdout ?? ((line: string) => process.stdout.write(line));
   const writeErr = io.stderr ?? ((line: string) => process.stderr.write(line));
@@ -142,6 +143,7 @@ export async function runWeb2HostIssuerCli(
         expectedCommitmentDigest: parsed.expectedCommitmentDigest!,
         bootstrapOutFile: parsed.bootstrapOutFile!,
         bindingPolicyOutFile: parsed.bindingPolicyOutFile!,
+        ...(io.verificationScope ? { verificationScope: io.verificationScope } : {}),
       });
     }
     writeOut(JSON.stringify(result) + "\n");
