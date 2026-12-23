@@ -14,6 +14,7 @@ test("the setup session runs only the six commands from signing to ready", async
     ["web2-host-issuer-cli.ts", "--action", "init", "--issuer-dir", "/x"],
     ["web2-host-provision-cli.ts", "--action", "prepare", "--config", "/x"],
     ["web2-host-provision-cli.ts", "--action", "status", "--config", "/x"],
+    ["web2-host-agent-cli.ts", "--action", "emit-unit", "--action", "serve", "--config", "/x"],
     ["web2-service-boot.ts", "--action", "provision"], ["constructor", "--action", "sign"]])
     assert.deepEqual(await ask(request), refused, JSON.stringify(request));
 });
