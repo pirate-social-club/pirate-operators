@@ -28,18 +28,7 @@ jobs:
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/web
           npm ci --ignore-scripts --prefix apps/community-wizard
-      - name: Type checks and live build
-        working-directory: .
-        run: |
-          set -euo pipefail
-          npm run typecheck & root=$!
-          npm run typecheck --prefix apps/web & web=$!
-          npm run build:live --prefix apps/web & build=$!
-          failed=0
-          wait $root || { echo "root typecheck failed"; failed=1; }
-          wait $web || { echo "web typecheck failed"; failed=1; }
-          wait $build || { echo "live build failed"; failed=1; }
-          exit $failed
+      - run: npm run build:live
       - name: Signed picture, manifest name and icon
         if: always()
         working-directory: .
@@ -116,6 +105,16 @@ jobs:
       - name: Listener page under an owner's ENS name
         timeout-minutes: 6
         run: npm run test:e2e:listener
+      - name: Type checks
+        if: always()
+        working-directory: .
+        run: |
+          npm run typecheck & root=$!
+          npm run typecheck --prefix apps/web & web=$!
+          failed=0
+          wait $root || { echo "root typecheck failed"; failed=1; }
+          wait $web || { echo "web typecheck failed"; failed=1; }
+          exit $failed
       - name: Retain failed live or listener browser evidence
         uses: actions/upload-artifact@v4
         if: failure()
