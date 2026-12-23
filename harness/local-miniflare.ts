@@ -48,7 +48,8 @@ export class Miniflare extends UpstreamMiniflare {
     this.#state = state;
   }
 
-  override async setOptions(options: LocalOptions) {
+  /** setOptions for the flat options; the inherited method takes config objects. */
+  async replaceOptions(options: LocalOptions) {
     // The running instance uses the old directory until the new options hold.
     const previous = this.#state.root;
     this.#state.root = undefined;

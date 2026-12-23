@@ -527,7 +527,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   const runRuntimeProxy = createProxyQueue();
   async function updateRuntime() {
     await runRuntimeProxy(async () => {
-      await runtime.setOptions(optionsForRuntime());
+      await runtime.replaceOptions(optionsForRuntime());
       // Miniflare poisons old stubs on restart; reopen the same durable DBs.
       rawDb = await runtime.getD1Database("DB", "managed");
       rawRecognitionDb = await runtime.getD1Database("DB", "recognition");
@@ -1029,8 +1029,8 @@ export async function signingHelperBoundaryFixture(selected?: { directory: strin
         }); outgoing.on("error", reject); outgoing.end(body);
       });
     },
-    async changeCsp(value: string) { assert(!selected, "reviewed_artifact_is_read_only"); profile.contentSecurityPolicy = value; await runtime.setOptions(options()); },
-    async tamperChunk() { assert(!selected, "reviewed_artifact_is_read_only"); await writeFile(join(assets, "helper-fixture.js"), "changed bytes"); await runtime.setOptions(options()); },
+    async changeCsp(value: string) { assert(!selected, "reviewed_artifact_is_read_only"); profile.contentSecurityPolicy = value; await runtime.replaceOptions(options()); },
+    async tamperChunk() { assert(!selected, "reviewed_artifact_is_read_only"); await writeFile(join(assets, "helper-fixture.js"), "changed bytes"); await runtime.replaceOptions(options()); },
     async artifact(label: string) {
       const output = join(serviceEvidenceRoot, "static-" + randomUUID()); await mkdir(output, { recursive: true });
       await writeFile(join(output, label + ".json"), JSON.stringify({ label, profile, bundleSha256: hashText(script),
