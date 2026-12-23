@@ -43,13 +43,13 @@ function phonePlayer(position = 60, edge = 72) {
 // The viewer polls the same metadata endpoint until unmount. Intercept only
 // this fixture's request and restore fetch on story teardown.
 function replay(
-  state: "replay" | "mic-off" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
+  state: "replay" | "mic-off" | "behind" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
 ) {
   return () => {
     const pending = state === "preparing" || state === "recover-preparing";
-    const isInterrupted = state === "interrupted" || state === "reconnecting" || state === "mic-off";
+    const isInterrupted = state === "interrupted" || state === "reconnecting" || state === "mic-off" || state === "behind";
     const now = Date.now();
-    const playing = state === "replay" || state === "mic-off";
+    const playing = state === "replay" || state === "mic-off" || state === "behind";
     const endedAtMs = now - (pending ? 60_000 : playing ? 3_600_000 : 4 * 86_400_000);
     const broadcast: PublicLiveBroadcastView = isInterrupted
       ? {
@@ -80,7 +80,7 @@ function replay(
           replayUntilMs: endedAtMs + 72 * 3_600_000,
           playlistPath: "live.m3u8",
         };
-    const stopPlayer = playing ? phonePlayer() : undefined;
+    const stopPlayer = playing ? phonePlayer(state === "behind" ? 10 : 60) : undefined;
     let attempts = 0;
     const original = window.fetch;
     const playlistUrl = "/api/public/live/" + postId + "/live.m3u8";
@@ -161,6 +161,15 @@ export const MicOff: Story = {
     const canvas = within(canvasElement);
     await expect(await canvas.findByText("Mic off")).toBeVisible();
     await expect(canvas.getByText("Live")).toBeVisible();
+  },
+};
+
+/** The phone's own player, after a pause: it does not return by itself. */
+export const BackToLive: Story = {
+  beforeEach: replay("behind"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("button", { name: "Back to live" }, { timeout: 5_000 })).toBeVisible();
   },
 };
 
