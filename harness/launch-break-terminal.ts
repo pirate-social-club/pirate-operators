@@ -19,7 +19,8 @@ import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { infisicalRoleStore, postOnce } from "./create-install-roles.ts";
 import { isCode } from "./launch-cli.ts";
 import { quote, serverScript } from "./launch-break-server.ts";
-import { openInfisicalCli } from "./launch-deploy.ts";
+import { readSecret } from "./launch-deploy.ts";
+import { keptLogins } from "./launch-login.ts";
 import { clearLeftKey } from "./launch-key-custody.ts";
 import { preflightManagedInfisicalGate } from "./managed-gate-lifetime.ts";
 import { startGuard } from "./launch-registration-guard.ts";
@@ -121,9 +122,14 @@ export function conversation(args: string[], env: NodeJS.ProcessEnv): ReturnType
   return { planned: Promise.race([row, finished]), arm(review) { answer(review + "\n"); return finished; }, drop: () => answer("") };
 }
 
+const site = infisicalTarget("https://app.infisical.com", "staging");
+const logins = keptLogins<Awaited<ReturnType<typeof preflightManagedInfisicalGate>>>();
+const asOperator = () => preflightManagedInfisicalGate({ env: { ...environment(), INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: site.siteUrl } });
+const operatorRead = (at: Parameters<typeof readSecret>[1]) => logins.use("operator", asOperator, sdk => readSecret(sdk, at));
 const connections = new Map<string, ReturnType<typeof sharedConnection>>();
-/** At every end of the program. */
+/** At every end of the program: drops the logins and closes the shared connection. */
 export function endTerminal() {
+  logins.end();
   for (const connection of connections.values()) connection.end();
   connections.clear();
 }
@@ -191,8 +197,7 @@ export const terminal: Ports = {
     if (capture) {
       insist(name === "launch-evidence-capture", "break_capture_required");
       const secretName = args[0] === "catalog" ? "ACRCLOUD_CATALOG_TOKEN" : "CLOUDFLARE_API_TOKEN";
-      const read = await openInfisicalCli("https://app.infisical.com", env);
-      const value = await read({ projectId: capture.automationProject, secretName,
+      const value = await operatorRead({ projectId: capture.automationProject, secretName,
         secretPath: "/services/" + capture.prefix + "/automation", environment: "staging" });
       return invoke(name + " " + args[0], process.execPath, [join(folder, "harness/launch-evidence-capture.ts"), ...args],
         { PATH: "/usr/bin:/bin", [secretName]: value });
@@ -206,28 +211,30 @@ export const terminal: Ports = {
     check(startGuard({ request, review, closeAtMs, log, env: environment() }));
   },
   async approvals(plan) {
-    const target = infisicalTarget("https://app.infisical.com", "staging");
-    const env = environment();
-    check(env.INFISICAL_PROFILE === plan.operatorProfile);
-    const read = await openInfisicalCli(target.siteUrl, env);
-    const login = (secretName: string) => read({ projectId: plan.projectId, secretPath: "/services/" + plan.prefix + "/bootstrap",
-      environment: target.environment, secretName });
-    const client = await login("INFISICAL_CLIENT_ID");
-    check(client === plan.clientId);
-    const machine = await preflightManagedInfisicalGate({ env: {
-      INFISICAL_AUTH_MODE: "machine", INFISICAL_SITE_URL: target.siteUrl, INFISICAL_CLIENT_ID: client,
-      INFISICAL_CLIENT_SECRET: await login("INFISICAL_CLIENT_SECRET"),
-    } });
-    const reader = infisicalRoleStore(machine, plan.automationProject, async () => { throw Error(); }, target);
-    const operator = () => preflightManagedInfisicalGate({
-      env: { ...env, INFISICAL_AUTH_MODE: "cli", INFISICAL_SITE_URL: target.siteUrl },
-    });
-    return { has: reader.has, read: reader.read, async replace({ secretPath, secretName }, secretValue) {
-      await (await operator()).secrets().updateSecret(secretName, { projectId: plan.automationProject,
-        environment: target.environment, secretPath, secretValue });
-    }, async writer() {
-      return infisicalRoleStore(await operator(), plan.automationProject, recognizeDenial(postOnce), target);
-    } };
+    check(environment().INFISICAL_PROFILE === plan.operatorProfile);
+    const at = (secretName: string) => ({ projectId: plan.projectId, secretPath: "/services/" + plan.prefix + "/bootstrap",
+      environment: site.environment, secretName });
+    const asMachine = async () => {
+      const client = await operatorRead(at("INFISICAL_CLIENT_ID"));
+      check(client === plan.clientId);
+      return preflightManagedInfisicalGate({ env: {
+        INFISICAL_AUTH_MODE: "machine", INFISICAL_SITE_URL: site.siteUrl, INFISICAL_CLIENT_ID: client,
+        INFISICAL_CLIENT_SECRET: await operatorRead(at("INFISICAL_CLIENT_SECRET")),
+      } });
+    };
+    type Store = ReturnType<typeof infisicalRoleStore>;
+    const machine = <R>(ask: (store: Store) => Promise<R>) => logins.use("machine", asMachine,
+      sdk => ask(infisicalRoleStore(sdk, plan.automationProject, async () => { throw Error(); }, site)));
+    return { has: where => machine(store => store.has(where)), read: where => machine(store => store.read(where)),
+      async replace({ secretPath, secretName }, secretValue) {
+        await logins.use("operator", asOperator, sdk => sdk.secrets().updateSecret(secretName, { projectId: plan.automationProject,
+          environment: site.environment, secretPath, secretValue }));
+      }, async writer() {
+        // Logged in before the caller records that it sends.
+        await logins.get("operator", asOperator);
+        return { create: (where, value) => logins.use("operator", asOperator,
+          sdk => infisicalRoleStore(sdk, plan.automationProject, recognizeDenial(postOnce), site).create(where, value)) };
+      } };
   },
   async host(plan, action, data) {
     const env = environment();
