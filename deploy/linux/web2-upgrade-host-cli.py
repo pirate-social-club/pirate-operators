@@ -1,0 +1,232 @@
+#!/usr/bin/python3 -IB
+"""Upgrade the community on this server to a downloaded release.
+
+    sudo community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--check] [--site NAME]
+
+RELEASE_FOLDER holds the six files of the release. RELEASE_DIGEST is the digest
+from the release page. --check prepares and shows the upgrade and stops nothing.
+--site is needed only if the server has more than one community.
+
+Repeat the same command after any interruption. Exit codes: 0 done, 1 refused and
+the site still runs, 3 waiting for the owner, 4 the old version is back, 5 the
+site may be down: read the message and repeat.
+
+Any copy of this file may start. It checks the release against the digest, takes
+the upgrade program from that release into a folder of root, and starts it. So
+the program always belongs to the release that it installs.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import sys
+import tarfile
+
+LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sbin/community-upgrade")
+SOURCE = "source/deploy/linux/"
+NAME = "web2-upgrade-host-cli.py"
+USAGE = "community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--check] [--site NAME]"
+FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
+UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
+
+
+def refuse(code, **detail):
+    print(json.dumps({"error": code, **detail}), file=sys.stderr)
+    sys.exit(1)
+
+
+def arguments(argv):
+    rest, flags, site = [], set(), None
+    argv = list(argv)
+    while argv:
+        word = argv.pop(0)
+        if word in ("--check", "--continue"):
+            flags.add(word)
+        elif word == "--site" and argv:
+            site = argv.pop(0)
+        else:
+            rest.append(word)
+    if len(rest) != 2 or not re.fullmatch("[0-9a-f]{64}", rest[1]) or (site and not re.fullmatch("[a-z0-9][a-z0-9-]{0,99}", site)):
+        refuse("usage", usage=USAGE)
+    folder = os.path.abspath(rest[0])
+    if UNSAFE.search(folder):
+        refuse("release_folder_name_unsafe", next="Use a folder name without spaces or special characters.")
+    return Path(folder), rest[1], flags, site
+
+
+def owned(path):
+    """Only root may change what root is about to use."""
+    try:
+        info = path.lstat()
+    except OSError:
+        refuse("release_file_missing", file=str(path))
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022 or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        folder = path if stat.S_ISDIR(info.st_mode) else path.parent
+        refuse("release_folder_not_private", path=str(path),
+               next=f"Run: sudo chown -R root:root {folder} && sudo chmod -R go-w {folder}. Then repeat the command.")
+    return path
+
+
+def check_release(folder, digest):
+    """The digest covers the list, and the list covers every file."""
+    if folder.resolve() != folder:
+        refuse("release_folder_is_a_link", path=str(folder))
+    owned(folder)
+    def pinned(name, pin):
+        data = owned(folder / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != pin:
+            refuse("release_digest_mismatch" if name == "shipment.json" else "release_file_changed", file=name,
+                   next="Compare the digest with the release page, or download the release again.")
+        return json.loads(data)
+    index = pinned("shipment.json", digest)
+    if index.get("schema") != "pirate.web2-release-shipment/1" or set(index["files"]) != FILES:
+        refuse("release_kind_unsupported")
+    for name, row in index["files"].items():
+        if owned(folder / name).stat().st_size != row["size"]:
+            refuse("release_file_changed", file=name, next="Download the release again.")
+    return pinned("bootstrap-body.json", index["files"]["bootstrap-body.json"]["sha256"])["files"]
+
+
+def sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def install(folder, digest):
+    """Take the program from the release. Complete or not there at all."""
+    listed = check_release(folder, digest)
+    pins = {path: pin for path, pin in listed.items() if path == SOURCE + NAME
+            or re.fullmatch(re.escape(SOURCE) + r"web2-upgrade-host/[a-z]+\.py", path)}
+    if SOURCE + NAME not in pins:
+        refuse("release_has_no_upgrade_program")
+    LIBRARY.mkdir(mode=0o755, exist_ok=True)
+    target, stage = LIBRARY / digest, LIBRARY / ("." + digest)
+    if target.is_dir():
+        # The boot unit may need this copy, so never take it away.
+        for path, pin in pins.items():
+            if hashlib.sha256(owned(target / path.removeprefix(SOURCE)).read_bytes()).hexdigest() != pin:
+                refuse("installed_program_changed", file=path)
+        return target / NAME
+    shutil.rmtree(stage, ignore_errors=True)  # From a run that was killed.
+    missing = dict(pins)
+    with tarfile.open(folder / "release-primary.tar", "r|*") as archive:
+        for member in archive:
+            path = member.name.removeprefix("release/")
+            if path not in missing or not member.isreg():
+                continue
+            data = archive.extractfile(member).read()
+            if hashlib.sha256(data).hexdigest() != missing.pop(path):
+                refuse("release_file_changed", file=path)
+            file = stage / path.removeprefix(SOURCE)
+            file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            file.write_bytes(data)
+            file.chmod(0o755)
+            sync(file)
+            if not missing:
+                break
+    if missing:
+        refuse("release_file_changed", file=sorted(missing)[0])
+    for path in (stage / "web2-upgrade-host", stage):
+        sync(path)
+    # The next upgrade starts with this copy. The command comes last, but a repeat
+    # through the old one works too.
+    os.rename(stage, target)
+    link = COMMAND.with_name("." + COMMAND.name)
+    link.unlink(missing_ok=True)
+    link.symlink_to(target / NAME)
+    os.replace(link, COMMAND)
+    for path in (LIBRARY, LIBRARY.parent, COMMAND.parent):
+        sync(path)
+    return target / NAME
+
+
+def only_site(system):
+    """The one community of this server, from its units."""
+    names = [m[1] for path in system.glob("pirate-web2-*.service")
+             if (m := re.fullmatch(r"pirate-web2-(?!agent-)([a-z0-9][a-z0-9-]*)\.service", path.name))]
+    if len(names) != 1:
+        refuse("site_not_found" if not names else "several_sites", sites=sorted(names), next=f"Name one: {USAGE}")
+    return names[0]
+
+
+def upgrade(folder, digest, flags, site):
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
+    from base import PYTHON, SYSTEM, Stop, say
+    from host import Host, site_ok
+    from owner import Approved
+    from switch import Switch
+    site = site or only_site(SYSTEM)
+    command = [PYTHON, "-I", "-B", str(Path(__file__).resolve()), str(folder), digest, "--site", site]
+    h = Host(site, digest, command)
+
+    def finish(stage):
+        ok = site_ok(h.facts["origin"])
+        say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"),
+            **({"next": "The old version is back with its data. A repeat asks the owner for a new approval."} if stage == "rolled_back" else {}))
+        return 5 if not ok else 0 if stage == "done" else 4
+
+    try:
+        h.open()
+        stage, h.facts = h.stage(), h.done.get("facts")
+        if h.facts:
+            h.home = h.facts["stateRoot"]
+        if stage == "done" or (stage == "rolled_back" and "--continue" in flags):
+            h.disarm()
+            return finish(stage)
+        web = f"pirate-web2-{site}.service"
+        begun = "plan" in h.done and (stage != "ready" or not h.active(web))
+        if "--continue" in flags and "plan" not in h.done:
+            h.disarm()
+            return 0
+        if "--check" in flags and begun:
+            raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat without --check: {shlex.join(command)}")
+        if not begun and "--continue" not in flags:
+            if stage == "rolled_back":
+                say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
+                h.save("stage", "ready")
+            prepare = Approved(h, folder)
+            prepare.all()
+            if "--check" in flags:
+                say(status="checked", next="Nothing was stopped. Repeat without --check to ask the owner and upgrade.")
+                return 0
+            prepare.rest()
+        # From here on, only the end stops this. A closed terminal does not.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        for unit in (web, h.done["plan"]["agent"]):
+            h.drop_stop_rule(unit)
+        return finish(Switch(h, h.done["plan"]).run())
+    except Stop as stop:
+        if stop.reason == "upgrade_already_running":
+            stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
+        print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": h.repeat()}), file=sys.stderr, flush=True)
+        return stop.status
+
+
+def main(argv):
+    folder, digest, flags, site = arguments(argv)
+    if not (sys.flags.isolated and sys.dont_write_bytecode) or os.geteuid() != 0:
+        refuse("run_as_root_with_python3_-I_-B")
+    os.umask(0o022)
+    for lost in (signal.SIGHUP, signal.SIGPIPE):
+        signal.signal(lost, signal.SIG_IGN)
+    if Path(__file__).resolve() != LIBRARY / digest / NAME:
+        program = install(folder, digest)
+        os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])
+    try:
+        return upgrade(folder, digest, flags, site)
+    except Exception as error:
+        # The type is enough to report. The boot unit tries again after a 5.
+        print(json.dumps({"error": "upgrade_failed", "type": type(error).__name__, "next": "Repeat the command."}), file=sys.stderr, flush=True)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

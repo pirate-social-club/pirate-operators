@@ -703,6 +703,23 @@ test("issuer signs a shipped release only under the digest that the operator gav
   assert.equal(JSON.parse((await issue("--shipment", shipped.shipmentSha256)).stdout).generation, 2);
   assert.deepEqual(verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(f.paths.bootstrapFile), f.hostIssuer.trust),
     JSON.parse(await readFile(join(shipped.directory, "bootstrap-body.json"), "utf8")));
+
+  // What `community-upgrade` asks about the same site, before and after that.
+  const service = f.config.serviceConfigurationFile;
+  const ask = async (action: string, input: object) => {
+    const going = promisify(execFile)(process.execPath, [join(import.meta.dirname, "../deploy/linux/web2-upgrade-host-facts.ts"), action]);
+    going.child.stdin!.end(JSON.stringify(input));
+    return JSON.parse((await going).stdout);
+  };
+  const facts = await ask("facts", { current: service });
+  assert.deepEqual([facts.service, facts.generation, facts.nextGeneration, facts.telegram], [service, 1, 2, null]);
+  assert(facts.containers.length > 0 && facts.databaseDirectory && facts.maintenanceDirectory);
+  const { root: installedRoot } = JSON.parse(await readFile(join(shipped.directory, "bootstrap-body.json"), "utf8"));
+  const unit = { installationId: facts.installationId, unitName: "site.service", serviceUser: "service", keyAgentUnit: "agent.service" };
+  const units = await ask("web-unit", { service, bootstrap: f.paths.bootstrapFile, unit });
+  assert.notEqual(facts.priorRoot, installedRoot);
+  assert.match(units.old + units.new, /^[0-9a-f]{128}$/);
+  assert.notEqual(units.old, units.new);
 });
 
 test("issuer refuses substituted authority, unsigned-body edits, path drift, revoked lineage and output conflicts", async t => {
