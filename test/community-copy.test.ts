@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { Miniflare } from "miniflare";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import { createKey, openCopy, pull } from "../harness/community-copy.ts";
+
+const SITE = "community-example";
+const root = join(import.meta.dirname, "..");
+const TOKENS = {
+  "state/wizard/telegram-bot/bot-token.secret": "11111:telegram-token-marker",
+  "state/wizard/telegram-bot/webhook-secret-g1.secret": "webhook-secret-marker",
+  "state/wizard/community-media-vault/credential.json": "filebase-token-marker",
+  "state/wizard/community-speech-vault/credential.json": "speech-key-marker",
+  "state/inputs/swarm-auth.txt": "swarm-token-marker",
+};
+const KEPT = {
+  "state/inputs/publisher.hex": "publisher-key-marker",
+  "state/wizard/telegram-bot/state.json": "{}",
+  "state/plans/web2-original.json": "{\"original\":true}",
+  "keys/issuer/issuer-ed25519.pkcs8.der": "issuer-key-marker",
+};
+
+async function put(folder: string, files: Record<string, string>) {
+  for (const [path, text] of Object.entries(files)) {
+    await mkdir(join(folder, path, ".."), { recursive: true, mode: 0o700 });
+    await writeFile(join(folder, path), text, { mode: 0o600 });
+  }
+}
+
+/** The database and object store of a community, in the runtime that it uses. */
+const site = (state: string) => new Miniflare({
+  modules: true, compatibilityDate: "2026-07-30",
+  d1Databases: { DB: "community" }, d1Persist: join(state, "data/db"),
+  r2Buckets: { MEDIA: "media" }, r2Persist: join(state, "data/objects"),
+  script: `
+    const hex = bytes => [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, "0")).join("");
+    const sha = async bytes => hex(await crypto.subtle.digest("SHA-256", bytes));
+    export default { async fetch(request, env) {
+      const url = new URL(request.url), n = Number(url.searchParams.get("n"));
+      if (url.pathname === "/begin") {
+        await env.DB.batch(["CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
+          "CREATE TABLE debits(id INTEGER PRIMARY KEY AUTOINCREMENT, credit INTEGER)"].map(sql => env.DB.prepare(sql)));
+        for (let i = 0; i < 16; i++) await env.DB.batch([
+          env.DB.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO credits(filler) SELECT randomblob(4096) FROM n"),
+          env.DB.prepare("INSERT INTO debits(credit) SELECT id FROM credits WHERE id NOT IN (SELECT credit FROM debits)")]);
+        const upload = await env.MEDIA.createMultipartUpload("large"), part = new Uint8Array(5 * 1024 ** 2).fill(7);
+        await upload.complete([await upload.uploadPart(1, part), await upload.uploadPart(2, new Uint8Array(1000).fill(8))]);
+      }
+      if (url.pathname === "/write") await env.DB.batch([
+        env.DB.prepare("INSERT INTO credits(filler) VALUES(randomblob(4096))"),
+        env.DB.prepare("INSERT INTO debits(credit) SELECT max(id) FROM credits")]);
+      if (url.pathname === "/media") {
+        const bytes = crypto.getRandomValues(new Uint8Array(20000));
+        await env.MEDIA.put("song-" + n % 40, bytes, { customMetadata: { sha: await sha(bytes) } });
+        if (n % 3 === 0) await env.MEDIA.delete("song-" + (n + 20) % 40);
+      }
+      if (url.pathname === "/check") {
+        const objects = [];
+        for (const { key } of (await env.MEDIA.list()).objects) {
+          const found = await env.MEDIA.get(key), bytes = await found.arrayBuffer();
+          objects.push({ key, size: bytes.byteLength, right: key === "large" || await sha(bytes) === found.customMetadata.sha });
+        }
+        return Response.json({ objects, ...await env.DB.prepare(
+          "SELECT (SELECT count(*) FROM credits) AS credits, (SELECT max(id) FROM credits) AS last, (SELECT count(*) FROM debits) AS debits, " +
+          "(SELECT count(*) FROM debits JOIN credits ON credits.id=debits.credit) AS pairs").first() });
+      }
+      return new Response("done");
+    } }`,
+});
+
+async function call(running: Miniflare, path: string) {
+  const answer = await running.dispatchFetch("http://site" + path);
+  const text = await answer.text();
+  assert.equal(answer.status, 200, text);
+  return text;
+}
+
+test("a copy of a community that never stops writing is whole, private and opens again", { timeout: 300_000 }, async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const state = join(folder, "state"), keys = join(folder, "keys"), copies = join(folder, "copies");
+  await put(folder, { ...TOKENS, ...KEPT });
+  await chmod(state, 0o700); await chmod(keys, 0o700);
+  const { privateKey, publicKey } = await createKey(join(folder, "copy-key"));
+
+  // As SSH, it gets the remote command last: sudo -n bash -s -- SITE KEY
+  const ssh = async (name: string, line: string) => {
+    const file = join(folder, name);
+    await writeFile(file, `#!/bin/bash
+cat >/dev/null
+set -- \${@: -1}
+site=$6 key=$7
+copy() { "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${state}" "${keys}" "$site" "$key" "$@"; }
+${line}
+`, { mode: 0o700 });
+    return file;
+  };
+  const run = (program: string) => pull({ server: "admin@server.example", site: SITE, publicKeyFile: publicKey, folder: copies, ssh: program });
+
+  const live = site(state);
+  t.after(() => live.dispose());
+  await call(live, "/begin");
+  let writing = true, written = 0, media = 0;
+  const writers = [0, 1, 2].map(async () => { while (writing) { await call(live, "/write"); written++; } });
+  writers.push((async () => { while (writing) await call(live, `/media?n=${media++}`); })());
+  while (written < 20 || media < 60) await new Promise(done => setTimeout(done, 20));
+  const before = written;
+  const done = await run(await ssh("ssh-good", "copy")) as { copy: string; objects: number; leftOut: { path: string; reason: string }[] };
+  const during = written - before;
+  writing = false;
+  await Promise.all(writers);
+  assert(during > 0, "the site must have written during the copy");
+  t.diagnostic(`${during} transactions and ${media} media writes; ${done.objects} objects copied`);
+
+  assert.match(done.copy, new RegExp(`/copies/${SITE}-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}Z\\.copy$`));
+  assert.deepEqual(await readdir(copies), [done.copy.slice(copies.length + 1)]);
+  assert.equal((await stat(done.copy)).mode & 0o777, 0o600);
+  assert(!(await readdir(state)).includes("copy-work"), "nothing stays on the server");
+
+  const opened = join(folder, "opened");
+  await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
+  for (const [path, text] of Object.entries(KEPT)) assert.equal(await readFile(join(opened, path), "utf8"), text);
+  // No token is in it, under its own name or another, and the result says so.
+  const marker = "(telegram-token|webhook-secret|filebase-token|speech-key|swarm-token)-marker";
+  const search = spawnSync("grep", ["-rlaE", marker, opened], { encoding: "utf8" });
+  assert.equal(search.status, 1, search.stdout + search.stderr);
+  assert.deepEqual(done.leftOut.map(row => row.path).sort(), ["state/inputs/swarm-auth.txt", "state/wizard/community-media-vault",
+    "state/wizard/community-speech-vault", "state/wizard/telegram-bot/bot-token.secret", "state/wizard/telegram-bot/webhook-secret-g1.secret"]);
+
+  // The runtime starts on the copy. Every transaction in it is whole, none that
+  // was finished before the copy is missing, and each object has its own bytes.
+  const returned = site(join(opened, "state"));
+  t.after(() => returned.dispose());
+  const found = JSON.parse(await call(returned, "/check")) as
+    { objects: { key: string; size: number; right: boolean }[]; credits: number; last: number; debits: number; pairs: number };
+  assert.equal(found.credits, found.last);
+  assert.equal(found.debits, found.credits);
+  assert.equal(found.pairs, found.credits);
+  assert(found.credits >= 8000 + before && found.credits <= 8000 + written, `${found.credits} rows, ${before} to ${written} written`);
+  assert(found.objects.length > 10 && found.objects.every(row => row.right), JSON.stringify(found.objects.filter(row => !row.right)));
+  assert.equal(found.objects.find(row => row.key === "large")!.size, 5 * 1024 ** 2 + 1000);
+
+  // Nothing that failed or is cut off gets a name, and the good copy stays.
+  const names = await readdir(copies);
+  const failing: [name: string, line: string, code: string][] = [
+    // The connection ends early and says nothing, or it breaks after the last byte.
+    ["ssh-cut", "copy 2>/dev/null | head -c 3000000", "copy_incomplete"],
+    ["ssh-lost", "copy; exit 255", "copy_incomplete"],
+    ["ssh-full", "copy 1000000000", "copy_space_insufficient"],
+  ];
+  for (const [name, line, code] of failing) {
+    await assert.rejects(run(await ssh(name, line)), (error: Error) => error.message === code, name);
+    assert.deepEqual(await readdir(copies), names, name);
+    assert(!(await readdir(state)).includes("copy-work"), name);
+  }
+
+  // One changed bit, a missing end and another key are each noticed.
+  const bytes = await readFile(done.copy), bad = join(folder, "bad.copy");
+  bytes[bytes.length >> 1]! ^= 1;
+  await writeFile(bad, bytes);
+  await assert.rejects(openCopy({ copy: bad, privateKeyFile: privateKey, folder: join(folder, "bad-1") }), /copy_changed/);
+  bytes[bytes.length >> 1]! ^= 1;
+  await writeFile(bad, bytes.subarray(0, bytes.length - 40));
+  await assert.rejects(openCopy({ copy: bad, privateKeyFile: privateKey, folder: join(folder, "bad-2") }), /copy_incomplete/);
+  const other = await createKey(join(folder, "other-key"));
+  await assert.rejects(openCopy({ copy: done.copy, privateKeyFile: other.privateKey, folder: join(folder, "bad-3") }), /copy_made_for_another_key/);
+});
+
+test("the server's script finds the installation, takes its lock and works as the service account", {
+  timeout: 120_000, skip: process.getuid!() !== 0 && "needs root, for a private mount namespace",
+}, async t => {
+  // Below /run, because the service account cannot enter root's temporary folder.
+  const folder = await mkdtemp("/run/community-copy-");
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await chmod(folder, 0o755);
+  const owner = await stat(root), user = execFileSync("stat", ["-c", "%U", root], { encoding: "utf8" }).trim();
+  const state = join(folder, "state"), release = join(folder, "release"), service = join(state, "service/web2-local-installation.json");
+  const { privateKey: signer, publicKey: anchor } = generateKeyPairSync("ed25519");
+  const spki = anchor.export({ format: "der", type: "spki" }), pkcs8 = signer.export({ format: "der", type: "pkcs8" });
+  const trust = { keyId: "sha256:" + createHash("sha256").update(spki).digest("hex"), spki: spki.toString("base64") };
+  const signed = (body: unknown) => signRecord(body, trust, pkcs8);
+  await put(folder, {
+    "state/service/web2-local-installation.json": JSON.stringify({ trust, release: signed({ root: release }) }),
+    "state/service/service-secrets/backend.json": JSON.stringify({ bindingPolicy: signed({
+      target: { stateRoot: state }, graph: { stateRoots: { database: join(state, "data/db") } } }) }),
+    "state/inputs/publisher.hex": "publisher-key-marker",
+    [`keys/${SITE}/issuer/issuer.der`]: "issuer-key-marker",
+    [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
+    [`setup/${SITE}/attended/output`]: "owner-link-marker",
+  });
+  for (const part of ["state", `keys/${SITE}`]) execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, part)]);
+  await chown(join(folder, "keys"), 0, 0); await chmod(join(folder, "keys"), 0o755);
+  await mkdir(join(release, "toolchain/node_modules/tsx"), { recursive: true });
+  await symlink(process.execPath, join(release, "toolchain/node"));
+  await symlink(join(root, "apps/community-wizard/node_modules/tsx/dist"), join(release, "toolchain/node_modules/tsx/dist"));
+  await symlink(root, join(release, "source"));
+  await mkdir(join(folder, "units"));
+  await writeFile(join(folder, "units", `pirate-web2-${SITE}.service`),
+    `[Service]\nUser=${user}\nExecStart=${release}/toolchain/node --import x ${release}/source/deploy/linux/web2-service-boot.ts ${service}\n`);
+  const ssh = join(folder, "ssh");
+  await writeFile(ssh, `#!/bin/bash
+export COMMAND="\${@: -1}"
+exec unshare --mount bash -ec '
+  mount -t tmpfs none /var/lib
+  mkdir /var/lib/pirate-web2-setup /var/lib/pirate-web2-keys
+  mount --bind ${folder}/setup /var/lib/pirate-web2-setup
+  mount --bind ${folder}/keys /var/lib/pirate-web2-keys
+  mount --bind ${folder}/units /etc/systemd/system
+  eval "$COMMAND"'
+`, { mode: 0o700 });
+  const { privateKey, publicKey } = await createKey(join(folder, "copy-key"));
+  const run = (name = SITE) => pull({ server: "server.example", site: name, publicKeyFile: publicKey, folder: join(folder, "copies"), ssh });
+
+  const done = await run() as { copy: string };
+  const opened = join(folder, "opened");
+  await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
+  assert.equal(await readFile(join(opened, "keys/issuer/issuer.der"), "utf8"), "issuer-key-marker");
+  assert.equal(await readFile(join(opened, "state/inputs/publisher.hex"), "utf8"), "publisher-key-marker");
+  assert.equal(execFileSync("tar", ["-xOf", join(opened, "setup.tar"), "./steps.json"], { encoding: "utf8" }), "{\"choices\":1}");
+  assert(!execFileSync("tar", ["-tf", join(opened, "setup.tar")], { encoding: "utf8" }).includes("attended"));
+
+  await assert.rejects(run("another-example"), /site_not_found/);
+  const lock = join(folder, "setup", SITE, "lock");
+  const held = execFileSync("bash", ["-c", `exec 9<"$1"; flock -n 9; (sleep 30) >/dev/null 2>&1 & echo $!`, "-", lock], { encoding: "utf8" }).trim();
+  try { await assert.rejects(run(), /setup_or_upgrade_running/); } finally { process.kill(Number(held)); }
+});
