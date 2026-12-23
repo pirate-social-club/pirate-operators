@@ -55,3 +55,7 @@ export const NoSongsYet: Story = { args: { scenario: "community-empty" } };
 export const SignedInPublisher: Story = {
   args: { scenario: "community-publisher" },
 };
+/** The host's broadcast is still on: one way back to its controls. */
+export const YourLivestream: Story = {
+  args: { scenario: "community-live" },
+};

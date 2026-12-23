@@ -809,7 +809,7 @@ describe("Paper parity 2026-12-07: Wallet (AU1-0, AW2-0, 2QA-0, 2RP-0, 2WW-0, 2X
       expect(sheet.textContent).toContain(
         "You need a palm scan before you can claim. It takes about a minute.",
       );
-      expect(sheet.textContent).toContain("Scan with your phone");
+      expect(sheet.textContent).toContain("Scan with the Very app on your phone");
       expect(sheet.textContent).not.toContain("Open Very");
       expect(sheet.textContent).not.toContain("Scan palm");
       expect(sheet.querySelector("a")).toBeNull();

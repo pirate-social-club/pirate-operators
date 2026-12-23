@@ -50,14 +50,16 @@ export async function communityMediaApi(
         { headers },
       );
     const actor = await auth.actor(request, write);
+    // A page may still be open for the account that signed in before. Told so, it
+    // does not take another member's "not found" for its own.
+    const expected = request.headers.get("x-media-account");
+    requireMedia(
+      expected === null || !actor || expected === actor.accountId,
+      "media_account_changed",
+      409,
+    );
     if (url.pathname === "/api/media" && request.method === "GET") {
       requireMedia(actor, "media_authentication_required", 401);
-      const expected = request.headers.get("x-media-account");
-      requireMedia(
-        expected === null || expected === actor.accountId,
-        "media_account_changed",
-        409,
-      );
       const query = url.searchParams;
       requireMedia(
         [...query.keys()].every((key) => key === "limit" || key === "cursor") &&

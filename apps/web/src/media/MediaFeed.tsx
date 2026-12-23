@@ -589,7 +589,7 @@ export function MediaFeed(props: {
         for (const kind of ["loadeddata", "error"])
           element.addEventListener(kind, onFirstFrame, true);
       }}
-      class="relative h-[100dvh] bg-background text-foreground md:h-screen"
+      class="relative h-[100dvh] bg-background text-foreground md:h-[var(--feed-height,100vh)]"
       data-video-feed={state()}
     >
       <h1 class="sr-only">For You</h1>
@@ -635,6 +635,7 @@ export function MediaFeed(props: {
             if (index(id) >= 0) props.onVideo?.(id);
           }}
           feedLabel="Videos"
+          class="md:h-full md:[&>div]:h-full"
           hasMobileFooter
           renderPlaceholder={row}
         />

@@ -134,6 +134,7 @@ export async function runWeb2UpgradeOperation(
     backupManifestPath?: string;
     expectedBackupManifestSha256?: string;
     allowAbsentPreSwapSuccessor?: boolean;
+    successorNeverOpened?: boolean;
   },
   expectedOperationSha256?: string,
   waitForChainUntil?: number,
@@ -353,6 +354,9 @@ export async function runWeb2UpgradeOperation(
           ...(restoreOverrides?.allowAbsentPreSwapSuccessor === true
             ? { allowAbsentPreSwapSuccessor: true }
             : {}),
+          ...(restoreOverrides?.successorNeverOpened === true
+            ? { successorNeverOpened: true }
+            : {}),
           ...(cfg.readback ? { readback: cfg.readback } : {}),
           now: Date.now,
           ...(openDanceRenderer ? { openDanceRenderer } : {}),
@@ -570,11 +574,17 @@ if (
   let backupArg: string | undefined;
   let expectedDigestArg: string | undefined;
   let allowAbsentPreSwapSuccessor = false;
+  let successorNeverOpened = false;
   let waitForChainUntil: number | undefined;
   for (let i = 0; i < args.length; ) {
     const flag = args[i];
     if (flag === "--allow-absent-pre-swap-successor") {
       allowAbsentPreSwapSuccessor = true;
+      i += 1;
+      continue;
+    }
+    if (flag === "--successor-never-opened") {
+      successorNeverOpened = true;
       i += 1;
       continue;
     }
@@ -590,7 +600,7 @@ if (
     i += 2;
   }
   assert(
-    !allowAbsentPreSwapSuccessor || actionArg === "restore-backup",
+    !(allowAbsentPreSwapSuccessor || successorNeverOpened) || actionArg === "restore-backup",
     "web2_upgrade_cli_args_invalid",
   );
   assert(waitForChainUntil === undefined || actionArg === "upgrade", "web2_upgrade_cli_args_invalid");
@@ -602,7 +612,7 @@ if (
         actionArg === "restore-backup" ||
         actionArg === "abort-restore-pre-swap" ||
         actionArg === "release-control"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor] [--wait-for-chain-until <unix-ms>]",
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor] [--successor-never-opened] [--wait-for-chain-until <unix-ms>]",
   );
   const cancellation = new AbortController();
   const abort = () =>
@@ -614,7 +624,7 @@ if (
       configArg!,
       actionArg,
       cancellation.signal,
-      backupArg || expectedDigestArg || allowAbsentPreSwapSuccessor
+      backupArg || expectedDigestArg || allowAbsentPreSwapSuccessor || successorNeverOpened
         ? {
             ...(backupArg ? { backupManifestPath: backupArg } : {}),
             ...(expectedDigestArg
@@ -623,6 +633,7 @@ if (
             ...(allowAbsentPreSwapSuccessor
               ? { allowAbsentPreSwapSuccessor: true }
               : {}),
+            ...(successorNeverOpened ? { successorNeverOpened: true } : {}),
           }
         : undefined,
       operationDigest,

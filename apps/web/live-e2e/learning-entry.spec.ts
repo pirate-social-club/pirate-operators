@@ -239,6 +239,31 @@ for (const [name, parameter] of [["Study", "study"], ["Karaoke", "sing"]] as con
   });
 }
 
+// A send that the wallet has not answered holds the wallet, in its own tab or in
+// another. Sign-in must say so, and must work once the wallet is free.
+test("a sign-in under an open send says that the wallet is busy in another tab", async ({ page, context }) => {
+  await serveLearningEntry(page, "web2-private", true);
+  await openSong(page);
+  const other = await context.newPage();
+  await other.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: "<p>Another tab</p>" }));
+  await other.goto(new URL("/wallet", page.url()).href);
+  await other.evaluate(() => new Promise<void>((held) => {
+    void navigator.locks.request("pirate.wallet-account/1", () => {
+      held();
+      return new Promise<void>((release) => Object.assign(window, { release }));
+    });
+  }));
+  const dialog = page.getByRole("dialog", { name: "Couldn’t sign in" });
+  const signIn = page.getByRole("button", { name: "Sign in", exact: true }).first();
+  await expect(signIn).toBeEnabled();
+  await signIn.click();
+  await expect(dialog.getByText("Your wallet is busy in another tab.", { exact: true })).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("wallet-busy.png") });
+  await other.evaluate(() => (window as unknown as { release(): void }).release());
+  await dialog.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(page.getByText("Signed in. Choose a song to study or sing.")).toBeVisible();
+});
+
 test("dismissing failed sign-in drops Study before a later header sign-in", async ({ page }) => {
   const fixture = await serveLearningEntry(page, "web2-private", true);
   await failFirstChallenge(page);

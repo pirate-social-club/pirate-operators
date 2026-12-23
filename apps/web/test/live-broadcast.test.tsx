@@ -116,6 +116,41 @@ test("a late pre-resume read cannot replace a newer host or fork polling", async
   expect(active).toHaveBeenCalledTimes(4);
 });
 
+test("a reloaded live is being checked until the server can tell, and only then is on another page", async () => {
+  const on = { ...interrupted, interrupted: false };
+  let current: ActiveLiveHost = on;
+  const ui = await preview(async () => current);
+  await advance(10_000);
+  expect(ui.host.textContent).toContain("Checking your live.");
+  expect(ui.host.textContent).not.toContain("another page");
+  current = interrupted;
+  await advance(2_000);
+  expect(ui.button("Resume live")?.disabled).toBe(false);
+  // A page that goes on sending is another page.
+  current = on;
+  await advance(2_000);
+  expect(ui.host.textContent).toContain("Checking your live.");
+  await advance(12_000);
+  expect(ui.host.textContent).toContain("Broadcasting on another page.");
+});
+
+test("a failed resume names the other page only when the server does", async () => {
+  for (const [failure, line] of [
+    [new Error("live_capture_changed"), "Check your other page."],
+    [new Error("live_capture_expired"), "The live has ended."],
+    [new TypeError("Failed to fetch"), "Check your connection, then try again."],
+    [new Error("live_service_unavailable"), "Check your connection, then try again."],
+    [new Error("rate_limited"), "Try again in a moment."],
+  ] as const) {
+    const ui = await preview(async () => interrupted, async () => { throw failure; });
+    ui.button("Resume live")!.click();
+    await advance();
+    expect(ui.host.textContent).toContain("Couldn’t resume");
+    expect(ui.host.textContent).toContain(line);
+    unmount();
+  }
+});
+
 test("a rejected resume replaces a scheduled poll with one fresh check", async () => {
   const active = vi.fn(async () => interrupted);
   const ui = await preview(active);
@@ -431,7 +466,7 @@ test("flipping camera while broadcasting swaps video track, keeps mic and record
   rearVideo.endExternally();
   await advance();
   expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
-  expect(ui.host.textContent).toContain("The upload stopped.");
+  expect(ui.host.textContent).toContain("Your camera stopped.");
 });
 
 test("flip failure while broadcasting retains previous camera and cleans up abandoned tracks", async () => {
@@ -584,7 +619,7 @@ test("a stopped camera removes the live indicator but retains the end action", a
   ui.endBroadcast.mockReturnValueOnce(new Promise(resolve => { finishEnd = resolve; }));
   ui.frontVideo.endExternally();
   await advance();
-  expect(ui.host.textContent).toContain("upload stopped");
+  expect(ui.host.textContent).toContain("Your camera stopped.");
   expect(ui.host.textContent).not.toContain("You are live");
   expect(ui.host.textContent).not.toContain("Copy post link");
   expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
@@ -1254,7 +1289,115 @@ test("only when neither the second camera nor reopening the first succeeds does 
 
   expect(ui.frontVideo.stopped).toBe(true);
   expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
-  expect(ui.host.textContent).toContain("The upload stopped.");
+  expect(ui.host.textContent).toContain("Your camera stopped.");
+});
+
+test("a microphone that stops is named, and the host can leave without a question", async () => {
+  const ui = await mountMobileLive();
+  const link = document.body.appendChild(document.createElement("a"));
+  link.href = "#/songs";
+  const press = () => link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  const dialog = () => document.querySelector('[role="dialog"]');
+  expect(press()).toBe(false);
+  await advance();
+  expect(dialog()?.textContent).toContain("End live?");
+  ui.mic.endExternally();
+  await advance(1_000);
+  expect(ui.host.textContent).toContain("Your microphone stopped.");
+  expect(ui.host.textContent).not.toContain("upload stopped");
+  // Nothing goes on here any more, so there is nothing to keep going.
+  expect(dialog()).toBeNull();
+  expect(press()).toBe(true);
+});
+
+test("unsent files and an end that was chosen are not dropped by leaving", async () => {
+  const press = () => {
+    const link = document.body.appendChild(document.createElement("a"));
+    link.href = "#/songs";
+    return link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  };
+  const dialog = () => document.querySelector('[role="dialog"]');
+
+  // The upload stopped, or a camera did while a file was still under way.
+  for (const lost of ["upload", "camera"] as const) {
+    const ui = await mountMobileLive({ uploadFile: async () => { throw new Error("offline"); } });
+    const { upload } = ui.startCapture.mock.calls[0]![0];
+    await upload("segment-9.m4s", new ArrayBuffer(1)).catch(() => undefined);
+    if (lost === "upload") ui.failUpload(new Error("live_upload_timeout"));
+    else ui.frontVideo.endExternally();
+    await advance();
+    expect(ui.host.textContent).toContain(lost === "upload" ? "The upload stopped." : "Your camera stopped.");
+    expect(press()).toBe(false);
+    await advance();
+    expect(dialog()?.textContent).toContain("This sends the rest of the recording.");
+    expect(dialog()?.textContent).not.toContain("Keep going");
+    expect(ui.cancelCapture).not.toHaveBeenCalled();
+    endButton(dialog()!)!.click();
+    await advance();
+    expect(ui.stopCapture).toHaveBeenCalledTimes(1);
+    expect(ui.endBroadcast).toHaveBeenCalledTimes(1);
+    unmount();
+  }
+
+  // End live was pressed and its answer got lost.
+  const ui = await mountMobileLive();
+  ui.endBroadcast.mockRejectedValueOnce(new Error("timeout"));
+  await ui.end();
+  await advance();
+  expect(ui.host.textContent).toContain("Couldn’t confirm the end");
+  expect(press()).toBe(false);
+  await advance();
+  expect(dialog()?.textContent).toContain("The end isn’t confirmed yet.");
+  endButton(dialog()!)!.click();
+  await advance(1_000);
+  expect(ui.host.textContent).toContain("Live ended");
+  expect(press()).toBe(true);
+});
+
+test("every way out of a live asks first, and is free again once it has ended", async () => {
+  let finishEnd!: (view: LiveBroadcastView) => void;
+  const ui = await mountMobileLive({ endBroadcast: () => new Promise(resolve => { finishEnd = resolve; }) });
+  const link = document.body.appendChild(document.createElement("a"));
+  link.href = "#/songs";
+  const press = () => link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  const dialog = () => document.querySelector('[role="dialog"]');
+  expect(press()).toBe(false);
+  await advance();
+  expect(dialog()?.textContent).toContain("End live?");
+  expect(ui.frontVideo.stopped).toBe(false);
+  endButton(dialog()!)!.click();
+  await advance(1_000);
+  // While it ends the page stays, and there is nothing left to ask.
+  expect(ui.host.textContent).toContain("Ending live");
+  expect(press()).toBe(false);
+  await advance();
+  expect(dialog()).toBeNull();
+  finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
+  await advance();
+  expect(ui.host.textContent).toContain("Live ended");
+  expect(press()).toBe(true);
+});
+
+test("a camera that is missing or in use is not taken for a refusal", async () => {
+  for (const [name, heading] of [
+    ["NotAllowedError", "Camera is off"],
+    ["NotFoundError", "No camera found"],
+    ["OverconstrainedError", "No camera found"],
+    ["NotReadableError", "Your camera is in use by another app"],
+  ] as const) {
+    const host = document.body.appendChild(document.createElement("div"));
+    const failing: LiveBroadcastPorts = {
+      openPreview: async () => { throw new DOMException("no picture", name); },
+      createSetup: unavailable, goLive: unavailable, readBroadcast: unavailable,
+      endBroadcast: unavailable, uploadFile: unavailable, startCapture: unavailable,
+    };
+    dispose = render(() => <LiveBroadcastFlow ports={failing} onClose={() => {}} />, host);
+    await vi.waitFor(() => {
+      flush();
+      expect(host.textContent).toContain(heading);
+    });
+    unmount();
+  }
 });
 
 test("a browser with no camera access says so instead of failing while setup is drawn", async () => {

@@ -115,7 +115,7 @@ import "./setup/setup.css";
  * which re-derives the page from a fresh snapshot. */
 
 type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "storage" | "speech" | "wallet";
-type ApprovalError = "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
+type ApprovalError = "failed" | "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
 /** A connected account that the services file does not name. */
 const DIFFERENT_WALLET = "web2_controller_not_selected";
 const installRecovery = { action: "install" } as const;
@@ -131,7 +131,7 @@ type Failure =
   | { kind: "session-ended" };
 
 class WalletError extends Error {
-  constructor(readonly kind: Exclude<ApprovalError, "expired">, message: string) {
+  constructor(readonly kind: Exclude<ApprovalError, "expired" | "failed">, message: string) {
     super(message);
   }
 }
@@ -192,7 +192,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
-  const [storageError, setStorageError] = createSignal<"rejected" | "unreachable">();
+  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "unreachable">();
   const [pending, setPending] = createSignal(pendingRequest());
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
@@ -419,6 +419,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       // Do not offer a retry while the state read can still resolve the failure.
       const nextFailure: Failure | null = e instanceof WalletError
         ? { kind: "approval", error: e.kind }
+        // The chain is sure that it failed, so the same approval is asked again.
+        : stopped.code === "web2_activation_approval_failed" ? { kind: "approval", error: "failed" }
         : speechBlocked || storageBlocked ? null : { ...stopped, recovery };
       try {
         setSnapshot(await api.state());
@@ -428,6 +430,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           resetAttempts();
           setFailure(null);
           return true;
+        }
+        if (nextFailure?.kind === "approval" && nextFailure.error === "failed") {
+          resetAttempts();
+          setActivationLooked(true);
         }
         setFailure(nextFailure);
       } catch (lost) {
@@ -659,6 +665,20 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     return result.transactionHash;
   }
 
+  // Approval 4 can have been sent although this page never got its transaction:
+  // its window closed early, or another tab asked for it. So the chain is read
+  // before approval 4 is offered. Preparing it reads the chain already.
+  const [activationLooked, setActivationLooked] = createSignal(false);
+  /** Finishes with an approval that already took effect. Null when none did. */
+  async function finishSentActivation(): Promise<Web2Snapshot | null> {
+    try {
+      return await send("activation-reconcile");
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code === "web2_activation_transaction_required") return null;
+      throw error;
+    }
+  }
+
   // Where a fresh or reloaded session resumes before enrollment: the earliest
   // incomplete step. Afterwards the operator owns navigation.
   const activeScreen = (): Screen => {
@@ -780,6 +800,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       });
     return list;
   };
+  /** The A record was looked up, and it is missing or names another server. */
+  const pointsAway = () =>
+    dnsVerified() && records().some((record) => record.type === "A" && record.status !== undefined && record.status !== "found");
   async function selectDomain() {
     const next = domainDraft().trim().toLowerCase();
     if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(next) || next.endsWith(".eth")) return setDomainError("invalid");
@@ -793,7 +816,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const control = dns()?.control;
     if (control === "verified") {
       setAddressDraft(undefined);
-      go("addresses");
+      // Ownership is shown, but members would not reach this server yet.
+      if (!pointsAway()) go("addresses");
     } else setDnsCheckFailed(control === "unavailable");
   }
   async function removeDomain() {
@@ -885,7 +909,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           if (outcome?.state === "ok") storageDone();
           else setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
         }
+        return;
       }
+      setStorageError("empty");
       return;
     }
     const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -911,7 +937,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     clearPendingRequest();
     setPending(null);
     if (outcome?.state === "saved") storageDone();
-    else setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
+    else if (outcome?.state === "declined") setStorageError("rejected");
+    else {
+      // Filebase did not answer, so nothing was saved. The key stays to try again.
+      setToken(entered);
+      setStorageError("unreachable");
+    }
   }
   /** Settles a save whose reply was lost, by its retained request id. */
   async function reconcileStorage(requestId: string) {
@@ -926,7 +957,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setPending(null);
     }
     if (storageOutcome()?.state === "saved") storageDone();
-    else setStorageError("unreachable");
+    else setStorageError("not-saved");
   }
   // Required community speech key ----------------------------------------
   async function speechAct(
@@ -1263,6 +1294,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     }
     clearPendingTelegramRequest();
     setPendingTelegram(null);
+    if (outcome.state === "unavailable") setTelegramToken(entered);
     setTelegramError(outcome.state === "declined" ? "rejected" : "unreachable");
   }
   async function disconnectTelegram() {
@@ -1335,6 +1367,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setFailure(null);
     await chooseWallet({ another: true, clear: true });
   }
+  /** Until Approval 1 is signed, everything entered can still be corrected. */
+  async function backFromRegister() {
+    if (await perform(() => send("selection-clear"))) go("name");
+  }
   async function chooseWallet(input: { another: boolean; clear?: boolean; draft?: CommunityAddress }) {
     const { another, clear, draft } = input;
     setConnectError(undefined);
@@ -1385,7 +1421,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return;
     }
     // Approval 1 shows its own error when the earlier choice is still saved.
-    if (f?.kind === "approval" && f.error !== "expired" && !continuation()) {
+    if (f?.kind === "approval" && f.error !== "expired" && f.error !== "failed" && !continuation()) {
       setFailure(null);
       setConnectError(f.error === "wrong-wallet" ? "not-finished" : f.error);
     }
@@ -1722,7 +1758,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return {
           page: "wait",
           kind: "activating-activities",
-          auto: ["activation-prepare", () => send("activation-prepare")],
+          auto: ["activation-prepare", async () => {
+            const next = await send("activation-prepare");
+            setActivationLooked(true);
+            return next;
+          }],
         };
       }
       if (activation.transactionHash) {
@@ -1741,13 +1781,49 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           ],
         };
       }
+      if (!activationLooked()) {
+        return {
+          page: "wait",
+          kind: "resuming",
+          auto: [
+            "activation-reconcile",
+            async () => {
+              const finished = await finishSentActivation();
+              if (finished) return finished;
+              resetAttempts();
+              setActivationLooked(true);
+              return api.state();
+            },
+            {
+              every: ACTIVATION_OBSERVE_MS,
+              budget: ACTIVATION_SAFE_BLOCK_BUDGET_MS,
+              unsettled: "The network is still confirming activation.",
+              unsettledCode: "web2_activation_safe_block_pending",
+            },
+          ],
+        };
+      }
       const batch = activation.batch;
       const requestDigest = activation.requestDigest;
       return {
         page: "approve",
         kind: "activate",
         approve: async () => {
-          const transactionHash = await executeActivationBatch(batch, requestDigest);
+          let transactionHash: Hex;
+          try {
+            transactionHash = await executeActivationBatch(batch, requestDigest);
+          } catch (unfinished) {
+            let finished: Web2Snapshot | null;
+            try {
+              finished = await finishSentActivation();
+            } catch {
+              // Not known yet. The page waits and looks again before it offers this.
+              setActivationLooked(false);
+              return api.state();
+            }
+            if (finished) return finished;
+            throw unfinished;
+          }
           try {
             return await send("activation-confirm", { transactionHash, requestDigest });
           } catch (error) {
@@ -2196,6 +2272,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   checkFailed={dnsCheckFailed()}
                   onBack={() => go("add-domain")}
                   onCheck={() => void checkDomain()}
+                  onContinue={pointsAway() ? () => go("addresses") : undefined}
                   records={records()}
                 />
               </Match>
@@ -2299,6 +2376,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       busy={busy()}
                       error={error()}
                       onApprove={approve}
+                      onBack={view()?.walletChangeAvailable ? () => void backFromRegister() : undefined}
                       onUseAnother={useAnother()}
                       rows={approvalRows("register")}
                       total={total()}

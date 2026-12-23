@@ -4,7 +4,7 @@ import { FeedSkeleton } from "./feed-skeleton.tsx";
 export function HomeWaiting() {
   return (
     <main
-      class="h-[100dvh] bg-background md:h-screen"
+      class="h-[100dvh] bg-background md:h-[var(--feed-height,100vh)]"
       aria-busy="true"
       data-video-feed="loading"
     >

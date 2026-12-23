@@ -744,7 +744,7 @@ for (const [label, width, qrWidth] of [
       ),
     ).toBeVisible();
     await expect(
-      sheet.getByText("Scan with your phone", { exact: true }),
+      sheet.getByText("Scan with the Very app on your phone", { exact: true }),
     ).toBeVisible();
     await expect(
       sheet.getByRole("button", { name: "Cancel", exact: true }),

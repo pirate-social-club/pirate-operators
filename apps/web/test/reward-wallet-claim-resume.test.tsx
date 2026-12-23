@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { render } from "@solidjs/web";
+import { createRoot } from "solid-js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { LiveRewardWallet } from "../src/live/rewards.tsx";
+import { useRewardWalletController } from "../src/wallet/use-reward-wallet.ts";
 import { CommunityRequestError } from "../src/live/api.ts";
 import type {
   ClaimOutcome,
@@ -633,6 +635,73 @@ describe("Wallet claim expiry and opening-state recovery", () => {
     await vi.advanceTimersByTimeAsync(18_000);
     expect(pollCalls).toBe(2);
     expect(location.pathname + location.search).toBe("/wallet");
+  });
+
+  // The scan ended after its five minutes: the server refuses the code, and the
+  // prize is still held. It must not be called gone, and a new scan must follow.
+  test("a scan that ends after its code expired keeps the prize and offers a new scan on a phone", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let intents = 0, polls = 0;
+    const data: RewardsData = {
+      wallet: async () => makeView(),
+      credits: async () => [makeCredit(false)],
+      claim: async () => ({ outcome: "verification_missing", credit: makeCredit(false) }),
+      intent: async (): Promise<VerificationIntent> => ({
+        intent_id: `intent_000${++intents}`,
+        state: "pending",
+        expires_at: Date.now() + 300_000,
+        launch_url: "https://verify.example/palm",
+      }),
+      poll: async (id): Promise<VerificationIntent> => {
+        polls += 1;
+        if (id === "intent_0001")
+          throw new CommunityRequestError("That didn’t work. Try again.", 409, "reward_verification_expired");
+        return { intent_id: id, state: "pending", expires_at: Date.now() + 300_000, launch_url: "https://verify.example/palm" };
+      },
+      operator: async () => { throw Error("unused"); },
+      operation: async () => { throw Error("unused"); },
+    };
+    const host = mount(() => <LiveRewardWallet csrf="csrf-late-scan" onExit={() => {}} data={data} />);
+    await vi.advanceTimersByTimeAsync(0);
+    const press = (root: ParentNode, name: string) =>
+      Array.from(root.querySelectorAll("button")).find((b) => b.textContent?.trim() === name)!.click();
+    press(host, "Claim");
+    await vi.advanceTimersByTimeAsync(0);
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    press(dialog()!, "Scan palm");
+    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Code expired. Your winnings are held."));
+    expect(document.body.textContent).not.toContain("can no longer be claimed");
+    press(dialog()!, "Scan palm");
+    await vi.waitFor(() => expect([intents, polls]).toEqual([2, 2]));
+    expect(dialog()?.textContent).not.toContain("expired");
+  });
+
+  // Closing Send asks for the balance again. A read that began before the send
+  // arrived is no answer to that.
+  test("a balance asked for during a refresh is read again after it", async () => {
+    const answers: ((balance: string) => void)[] = [];
+    const wallet = createRoot((dispose) => {
+      disposers.push(dispose);
+      return useRewardWalletController({
+        csrf: "csrf-again",
+        onExit: () => {},
+        data: {
+          wallet: () => new Promise((resolve) => answers.push((balanceAtomic) => resolve(makeView({ balanceAtomic })))),
+          credits: async () => [],
+        } as unknown as RewardsData,
+      });
+    });
+    void wallet.run(wallet.refresh);
+    await vi.waitFor(() => expect(wallet.busy()).toBe(true));
+    wallet.refreshAfterSend();
+    wallet.refreshAfterSend();
+    expect(answers.length).toBe(1);
+    answers[0]!("100");
+    await vi.waitFor(() => expect(answers.length).toBe(2));
+    answers[1]!("40");
+    await vi.waitFor(() => expect([wallet.busy(), wallet.view()?.balanceAtomic]).toEqual([false, "40"]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(answers.length).toBe(2);
   });
 
   test("state === 'opening' with null launch_url from intent() or poll() stops polling with zero infinite requests and clean /wallet", async () => {

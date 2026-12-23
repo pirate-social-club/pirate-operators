@@ -3,7 +3,7 @@ import { Skeleton, cn } from "../design-system.ts";
 
 /** Full screen on a phone, a 9:16 card on a desktop. */
 export const frameClass =
-  "relative h-full w-full overflow-hidden bg-background md:h-[90vh] md:max-h-[800px] md:w-[50.625vh] md:max-w-[450px] md:shrink-0 md:rounded-lg";
+  "relative h-full w-full overflow-hidden bg-background md:h-[calc(var(--feed-height,100vh)*0.9)] md:max-h-[800px] md:w-[calc(var(--feed-height,100vh)*0.50625)] md:max-w-[450px] md:shrink-0 md:rounded-lg";
 
 export function FeedSkeleton() {
   return (

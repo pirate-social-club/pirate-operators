@@ -512,6 +512,33 @@ export const SongTakesNoVideos: Story = {
   },
 };
 
+/** The connection was gone for longer than a reservation lasts. */
+export const UploadRanOut: Story = {
+  name: "Back after the upload ran out",
+  ...phone,
+  render: () => (
+    <SavedPost
+      saved={{ status: UPLOADING, pending: "upload" }}
+      answers={[
+        { body: { ...UPLOADING, state: "expired", received: false } },
+        { body: { ...UPLOADING, state: "expired", received: false } },
+        { body: { ...UPLOADING, id: "next-video" } },
+        { body: { ...UPLOADING, id: "next-video", state: "queued" } },
+      ]}
+      onOpenChange={leave}
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    leave.mockClear();
+    await button(canvasElement, "Start over");
+    await expect(
+      within(canvasElement).getByText("Your video didn’t get there. It’s saved here. Try again."),
+    ).toBeInTheDocument();
+    await userEvent.click(await button(canvasElement, "Try again"));
+    await waitFor(() => expect(leave).toHaveBeenCalledWith(false));
+  },
+};
+
 /** The host says why; the member can choose better. */
 export const FailedWithReason: Story = {
   name: "Failed, with the reason",
