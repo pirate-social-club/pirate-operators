@@ -88,7 +88,8 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
       };
       try {
         input.onTiming?.(event);
-        console.info(JSON.stringify(event));
+        // The host service's unit keeps standard error only.
+        console.error(JSON.stringify(event));
       } catch {
         /* Diagnostics never alter release outcomes. */
       }
