@@ -9,11 +9,11 @@ jobs:
   phone-playback:
     name: Phone playback
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -48,15 +48,14 @@ jobs:
               -c:v libx264 -preset veryfast -b:v "${w#*:}" -maxrate "${w#*:}" -bufsize 1M -pix_fmt yuv420p -r 30 -c:a aac -b:a 128k -ac 2 -movflags +faststart "$RUNNER_TEMP/clips/${w%%:*}-$n.mp4"
           done; done
           ls -l "$RUNNER_TEMP/clips"
-      - name: Compare Home and Your Songs
+      - name: Build both revisions
         run: |
-          result=0
-          for rev in HEAD^^ HEAD^; do
+          for rev in 1df68c2548b1cba8191fe3d59a0587a48a189dde 9e292914b8cf729d4d41c1b2bcde276bc793303f; do
             git restore --source="$rev" --worktree -- apps/web/src
             echo "MEASURE $(git rev-parse "$rev")"
             (
               cd apps/web
-              node --input-type=module <<'JS'
+              timeout -k 5s 90s node --input-type=module <<'JS'
           import { build } from "vite";
           await build({configFile:"vite.live.config.ts", plugins:[{
             name:"sizes",
@@ -68,18 +67,36 @@ jobs:
               }
             }
           }]});
+          process.exit(0);
           JS
             )
-            NODE_OPTIONS="--require $PWD/harness/ci/miniflare-sync-wait.cjs" CLIPS_DIR="$RUNNER_TEMP/clips" CERTS="$RUNNER_TEMP/certs" node --test --test-concurrency=1 --test-reporter=spec test/phone-playback.measure.test.ts || result=1
+            mv apps/web/dist/live "$RUNNER_TEMP/$rev"
           done
+          git restore --source=HEAD --worktree -- apps/web/src
+      - name: One slow visit on each revision then full series
+        run: |
+          for phase in smoke full; do
+            result=0
+            for rev in 1df68c2548b1cba8191fe3d59a0587a48a189dde 9e292914b8cf729d4d41c1b2bcde276bc793303f; do
+              echo "MEASURE $rev $phase"
+              mv "$RUNNER_TEMP/$rev" apps/web/dist/live
+              limit=120
+              if [ "$phase" = full ]; then limit=600; fi
+              PHONE_PHASE="$phase" NODE_OPTIONS="--require $PWD/harness/ci/miniflare-sync-wait.cjs" CLIPS_DIR="$RUNNER_TEMP/clips" CERTS="$RUNNER_TEMP/certs" timeout -k 5s "$limit" node --test --test-force-exit --test-concurrency=1 --test-reporter=spec test/phone-playback.measure.test.ts || result=1
+              mv apps/web/dist/live "$RUNNER_TEMP/$rev"
+            done
+            if [ "$result" != 0 ]; then break; fi
+          done
+          mv "$RUNNER_TEMP/9e292914b8cf729d4d41c1b2bcde276bc793303f" apps/web/dist/live
           exit "$result"
       - name: Web types
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           git restore --source=HEAD --worktree -- apps/web/src
           npm run typecheck --prefix apps/web
       - name: Home navigation and playback
-        if: always()
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
         working-directory: apps/web
         run: |
           sudo tc qdisc del dev lo root || true

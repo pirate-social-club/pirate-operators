@@ -14,12 +14,13 @@ import { publishedClips } from "./fixtures/published-clips.ts";
 const { chromium } = createRequire(new URL("../apps/web/package.json", import.meta.url))("@playwright/test");
 const DIST = new URL("../apps/web/dist/live", import.meta.url).pathname, PORT = 8443, HOST = "web2.community.example", CERTS = process.env.CERTS!;
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".json": "application/json" };
+const smoke = process.env.PHONE_PHASE === "smoke";
 const NETS = [{ net: "good 4G", down: "9mbit", up: "3mbit", rtt: 100 }, { net: "slow 4G", down: "1600kbit", up: "750kbit", rtt: 150 }];
 /** Never blocks: the server under test lives in this process. */
 const run = promisify(execFile);
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const say = (row: object) => console.log("ROW " + JSON.stringify(row));
-const tc = (...args: string[]) => execFileSync("sudo", ["tc", ...args], { stdio: "pipe" });
+const tc = (...args: string[]) => execFileSync("sudo", ["tc", ...args], { stdio: "pipe", timeout: 5000 });
 function shape({ down, up, rtt }: (typeof NETS)[number]) {
   try { tc("qdisc", "del", "dev", "lo", "root"); } catch { /* none yet */ }
   tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", "5", "priomap", ..."0000000000000000".split(""));
@@ -41,7 +42,7 @@ function watch() {
   new MutationObserver(() => document.querySelectorAll("video").forEach(hook)).observe(document, { childList: true, subtree: true });
 }
 
-for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_000 }, async (t) => {
+for (const weight of (smoke ? ["light"] : ["light", "heavy"])) test(`phone ${weight}`, { timeout: 900_000 }, async (t) => {
   process.env.CLIP_FILES = [1, 2, 3, 4].map((n) => `${process.env.CLIPS_DIR}/${weight}-${n}.mp4`).join(",");
   const { f, ids } = await publishedClips(4);
   t.after(f.close);
@@ -90,21 +91,31 @@ for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_
   t.after(() => { try { tc("qdisc", "del", "dev", "lo", "root"); } catch { /* gone */ } server.close(); });
   const browser = await chromium.launch({ channel: "chrome", args: [`--host-resolver-rules=MAP ${HOST} 127.0.0.1:${PORT}`, "--autoplay-policy=no-user-gesture-required"] });
   t.after(() => browser.close());
-  for (const net of NETS) {
+  for (const net of (smoke ? NETS.slice(1) : NETS)) {
     shape(net);
     say({ net: net.net, shape: (await run("curl", ["-ksS", "--max-time", "60", "-o", "/dev/null", "--connect-to", `${HOST}:443:127.0.0.1:${PORT}`, "-w", "connect %{time_connect} tls %{time_appconnect} first %{time_starttransfer} total %{time_total} bytes/s %{speed_download}", `https://${HOST}/shape-test`])).stdout });
-    for (const [n, mode] of ["calm", "tap", "tap"].entries()) {
+    for (const [n, mode] of (smoke ? ["tap"] : ["calm", "tap", "tap"]).entries()) {
+      const visit = { net: net.net, weight, n:n+1, mode };
+      let stage = "tick";
+      console.log("VISIT", JSON.stringify(visit));
+      const limit = setTimeout(() => {
+        console.error("TIMEOUT", stage, JSON.stringify(visit));
+        process.exit(1);
+      }, 60_000);
       await tick(); served = []; wire = []; const zero = performance.now();
       // A new context has an empty cache and opens its own connection.
+      stage = "context";
       const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2, ignoreHTTPSErrors: true });
       const page = await context.newPage(), cdp = await context.newCDPSession(page);
       page.on("pageerror", (e: Error) => console.log("PAGE", e.message.slice(0, 200)));
       await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
       await page.addInitScript(watch);
-      const firstFrame = (id: string, after = 0, limit = 60_000) => page.waitForFunction(([id, after]: [string, number]) =>
+      const firstFrame = (id: string, after = 0, limit = 40_000) => page.waitForFunction(([id, after]: [string, number]) =>
         (window as any).__log.find((x: any[]) => x[0] === "frame" && x[1] === id && x[2] >= after && (after === 0 || x[3] > 0))?.[2], [id, after], { timeout: limit }).then((h: any) => h.jsonValue());
       try {
+        stage = "open";
         await page.goto(`https://${HOST}/`, { waitUntil: "commit" });
+        stage = "first frame";
         const shown = await firstFrame(ids[0]!);
         const parts = await page.evaluate(() => {
           const at = (e?: PerformanceResourceTiming) => e && { asked: Math.round(e.startTime), first: Math.round(e.responseStart), end: Math.round(e.responseEnd), kB: Math.round(e.transferSize / 1000) };
@@ -120,6 +131,7 @@ for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_
         say({ net: net.net, weight, n: n + 1, resources: await page.evaluate(() => performance.getEntriesByType("resource").map((e: any) => [e.name.replace(location.origin, "").replace(/[0-9a-f-]{36}/, "clip").slice(0, 70), e.initiatorType, Math.round(e.startTime), Math.round(e.responseStart), Math.round(e.responseEnd), e.transferSize])) });
         say({ net: net.net, weight, mode, n: n + 1, firstPicture: Math.round(shown), ...parts, signs, server: served.filter((s) => s.path.includes("/api/") || s.path.includes("well-known")) });
         if (mode === "tap") {
+          stage = "navigation";
           await sleep(1000);
           const songs = page.getByRole("button", { name: "Your Songs", exact: true }).filter({visible:true}).first();
           await songs.waitFor({state:"visible",timeout:5000});
@@ -136,6 +148,7 @@ for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_
           continue;
         }
         for (const to of [2, 3]) {
+          stage = "swipe";
           await sleep(mode === "calm" ? 4_000 : 150);
           const id = ids[to - 1]!;
           await page.waitForSelector(`[data-media-post="${id}"]`, { state: "attached" });
@@ -152,7 +165,14 @@ for (const weight of ["light", "heavy"]) test(`phone ${weight}`, { timeout: 900_
       } catch (error) {
         say({ net: net.net, weight, mode, n: n + 1, failed: String(error).slice(0, 300), text: (await page.evaluate(() => document.body?.innerText ?? "").catch(() => "")).slice(0, 200), log: await page.evaluate(() => (window as any).__log?.slice(0, 12)).catch(() => null), served });
         process.exitCode = 1;
-      } finally { await context.close(); await settle(); }
+      } finally {
+        stage = "context.close";
+        await context.close();
+        stage = "settle";
+        await settle();
+        clearTimeout(limit);
+        console.log("DONE", JSON.stringify(visit));
+      }
     }
   }
 });
