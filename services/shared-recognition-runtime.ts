@@ -37,6 +37,8 @@ export interface SharedRecognitionRuntimeInputs {
    * one cannot authorize a recognition request. */
   grants:ReadonlyMap<string,ActiveGrantWindow>;
   quotas:{service:number;community:number};
+  /** New songs each community may have looked up in 24 hours; 300 unless set. */
+  dailySongs?:number;
   queue:{send(message:RecognitionWake,options?:QueueSendOptions):Promise<unknown>};
   withdrawal(ports:CanonicalIntentPorts,publication:VerifiedPublication):Promise<string>;
   providerTransport?:ProviderTransport;
@@ -258,7 +260,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
           insist(grant,"recognition_grant_window_unavailable",503);insist(owner,"recognition_owner_window_unavailable",503);
           return {validFrom:Math.max(host.validFrom,grant.validFrom,owner.validFrom),expiresAt:Math.min(host.expiresAt,grant.expiresAt,owner.expiresAt)};},
         // The receipt callback is the canonical journal. A missing retained response is unresolved.
-        recover:async operationId=>{const row=await inputs.db.withSession("first-primary").prepare("SELECT receipt_json FROM shared_recognition_original_calls WHERE operation_id=? AND state='received'").bind(operationId).first<{receipt_json:string|null}>();return row?.receipt_json?JSON.parse(row.receipt_json):null;}}),quotas:inputs.quotas,
+        recover:async operationId=>{const row=await inputs.db.withSession("first-primary").prepare("SELECT receipt_json FROM shared_recognition_original_calls WHERE operation_id=? AND state='received'").bind(operationId).first<{receipt_json:string|null}>();return row?.receipt_json?JSON.parse(row.receipt_json):null;}}),quotas:inputs.quotas,dailySongs:inputs.dailySongs,
       wake:async reservationId=>{await inputs.queue.send({kind:'reservation',reservationId});},wakeRecording},
   });
   /** What one recording run leads to at once, rather than at the next minute

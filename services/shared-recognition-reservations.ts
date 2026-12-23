@@ -3,7 +3,7 @@ import { canonical, CommunityError, exact, hashJson, hashText, insist, integer, 
 import { authorizeRecognitionRequest, recognitionAuthority, type RecognitionAuthority, type RecognitionAction } from "../packages/recognition/authorization.ts";
 import { acceptedIntent, recognitionProfile, reservationId, type AcceptedIntent, type PostingBinding, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
-import { ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
+import { DAILY_SONGS, ReservationStore, type ReservationSnapshot } from "../packages/recognition/reservation-store.ts";
 import {ENOUGH_HEADER,ENOUGH_IDENTIFIED,ORIGINAL_UNRESOLVED, signReservation, type ReservationReceipt} from "../packages/recognition/reservation-receipt.ts";
 import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat, originalDisposition, type OriginalIdentification } from "../packages/recognition/original-identification.ts";
 import { ABANDONED_AFTER_MS, refuseUnresolved, UNANSWERED_AFTER_MS } from "../packages/recognition/operator-recovery.ts";
@@ -49,6 +49,8 @@ export interface SharedReservationPorts {
   verifyPublication(authority:RecognitionAuthority,intent:AcceptedIntent,posting:PostingBinding):Promise<VerifiedPublication>;
   original:OriginalIdentification;
   quotas:{service:number;community:number};
+  /** New songs each community may have looked up in 24 hours. */
+  dailySongs?:number;
   wake(reservationId:string):Promise<void>;
   wakeRecording(recordingId:string):Promise<void>;
   now?:()=>number;
@@ -79,6 +81,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     store=()=>new ReservationStore(ports.db,profile.namespace);
   insist(ports.signer.address.toLowerCase()===profile.signer,"recognition_signing_pin_mismatch",503);
   integer(ports.quotas.service,1,1000000);integer(ports.quotas.community,1,1000000);
+  const dailySongs=integer(ports.dailySongs??DAILY_SONGS,1,1000000);
   const validateAuthority=(loaded:RecognitionAuthority|null)=>{
     const a=loaded?recognitionAuthority(loaded):null;
     insist(a?.enabled&&a.namespace===profile.namespace&&a.profileSha256===profile.sha256,"recognition_pairing_changed",403);return a;
@@ -112,7 +115,11 @@ export function sharedReservationService(ports:SharedReservationPorts) {
     const p=acceptedIntent(JSON.parse(r.intent_json));
     // What this database alone decides comes first: a community that cannot be
     // reached, or an ended permission, must hold up nobody else.
-    if(r.state==='queued') await s.yieldUndispatched(p);
+    if(r.state==='queued') {
+      await s.yieldUndispatched(p);
+      // Over its number of a day the song only waits, and costs nothing.
+      if(!await s.roomToday(id,dailySongs,now())) return "catalog_pending";
+    }
     else if(r.state==='identification_unknown') {
       if(await refused(s,r)) return 'held';
       const saved=await s.call(id),again=saved?lookupRepeat(saved,now(),r.catalog_revision):null;
@@ -186,7 +193,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           // twice, and publishing needs a valid permission of its own.
           await beforeProvider(check);
           insist(!(await s.call(id)),"recognition_original_journal_changed",409);
-        },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now()),release:()=>s.release(id,start.operation_id)});
+        },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now(),dailySongs),release:()=>s.release(id,start.operation_id)});
         call=await s.call(id);
         insist(call?.operation_id===start.operation_id,"recognition_original_journal_changed",409);
       }
@@ -445,10 +452,11 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         WHERE r.namespace=? AND r.state='identification_unknown' ORDER BY r.reservation_id>=? DESC,r.reservation_id LIMIT 500`)
         .bind(profile.namespace,start).all<{id:string;community:string;state:string;started_at:number;repeats:number;since:number}>();
       const others=await primary.prepare(`SELECT reservation_id AS id,reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?) AS holds
-        FROM shared_recognition_reservations WHERE namespace=? AND (state IN ('queued','enrollment_pending')
-          OR (state='identification_unknown' AND reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?)))
+        FROM shared_recognition_reservations WHERE namespace=? AND (state='enrollment_pending'
+          OR (state='queued' AND community_id NOT IN (${ReservationStore.fullToday}))
+          OR (state IN ('queued','identification_unknown') AND reservation_id IN (SELECT reservation_id FROM shared_recognition_original_gate WHERE namespace=?)))
         ORDER BY holds DESC,state='enrollment_pending' DESC,reservation_id>=? DESC,reservation_id LIMIT ${WOKEN}`)
-        .bind(profile.namespace,profile.namespace,profile.namespace,start).all<{id:string;holds:number}>();
+        .bind(profile.namespace,profile.namespace,...ReservationStore.fullTodayBinds(profile.namespace,dailySongs,at),profile.namespace,start).all<{id:string;holds:number}>();
       const ending:string[]=[],due:string[]=[],perCommunity=new Map<string,number>();
       for(const c of lookups.results) {
         const delay=LOOKUP_REPEAT_DELAYS_MS[c.repeats];

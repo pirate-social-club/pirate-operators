@@ -15,7 +15,7 @@ import { rows, submit } from "./recognition-reservation-helpers.ts";
 export const minutes = (n: number) => n * 60_000;
 type Answer = Response | Error | ((request: Request) => Response | Promise<Response>);
 
-export async function stallFixture(options: { second?: boolean; providerTimer?: ProviderDeadlineTimer; windowSeconds?: number } = {}) {
+export async function stallFixture(options: { second?: boolean; providerTimer?: ProviderDeadlineTimer; windowSeconds?: number; dailySongs?: () => number | undefined } = {}) {
   const clock = { offset: 0 }, now = () => Date.now() + clock.offset;
   const failures: RecognitionFailureEvent[] = [], alerts: RecognitionGateAlert[] = [], identify: Answer[] = [], upload: Answer[] = [];
   const sent = { identifies: 0, uploads: 0, deletes: 0 }, removal = { fails: false };
@@ -28,7 +28,7 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
   };
   const f = await reservationFixture({
     ...(options.second ? { secondCommunity: true, secondCreator: otherOwner } : {}),
-    serviceNow: now, clientNow: now, providerTimer: options.providerTimer, windowSeconds: options.windowSeconds,
+    serviceNow: now, clientNow: now, providerTimer: options.providerTimer, windowSeconds: options.windowSeconds, dailySongs: options.dailySongs,
     diagnostics: event => { failures.push(event); }, gateAlerts: alert => { alerts.push(alert); }, timingDiagnostics() {}, reservationTimingDiagnostics() {},
     wrapProvider: inner => ({
       async request(request) {

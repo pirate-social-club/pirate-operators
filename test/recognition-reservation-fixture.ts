@@ -48,7 +48,9 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   serviceNow?:()=>number;
   clientNow?:()=>number;
   /** How long the grants and the owner's authorization last; one hour unless set. */
-  windowSeconds?:number}={}) {
+  windowSeconds?:number;
+  /** The deployed number of new songs a day; read again when the service restarts. */
+  dailySongs?:()=>number|undefined}={}) {
   const window=options.windowSeconds===undefined?{}:{grantSeconds:options.windowSeconds,ownerSeconds:options.windowSeconds};
   const hasSecond = options.secondCommunity ?? Boolean(options.secondCreator);
   const mf = new Miniflare({
@@ -164,7 +166,7 @@ export async function reservationFixture(options:{secondCommunity?:boolean;secon
   };
   const build=()=>{
     return sharedRecognitionRuntime({db:options.serviceDatabase?.(db)??db,profile,binding,credentials,catalogToken:'explicit-fixture-token',signer,communities:liveCommunities,grants,now:options.serviceNow,
-    quotas:{service:100,community:60},journal,queue:{send:async(message,options)=>{if(flags.queueOutage)throw Error('simulated queue outage');wakes.push(message);sends.push({wake:message,delaySeconds:options?.delaySeconds??0});}},providerTransport:options.wrapProvider?.(provider)??provider,
+    quotas:{service:100,community:60},dailySongs:options.dailySongs?.(),journal,queue:{send:async(message,options)=>{if(flags.queueOutage)throw Error('simulated queue outage');wakes.push(message);sends.push({wake:message,delaySeconds:options?.delaySeconds??0});}},providerTransport:options.wrapProvider?.(provider)??provider,
     providerTimer:options.providerTimer,diagnostics:options.diagnostics,gateAlerts:options.gateAlerts,timingDiagnostics:options.timingDiagnostics,
     reservationTimingDiagnostics:options.reservationTimingDiagnostics,reservationRequestBudgetMs:options.reservationRequestBudgetMs,statusHoldMs:options.statusHoldMs??0,enrollmentLeaseMs:options.enrollmentLeaseMs,
     withdrawal:async(_ports,p)=>{

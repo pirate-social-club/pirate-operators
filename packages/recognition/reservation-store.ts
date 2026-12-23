@@ -35,6 +35,19 @@ function musicEvidence(p: AcceptedIntent, call: OriginalCall, earlier: boolean) 
   return {digest:hashJson({reason,request,receipt}),hits};
 }
 
+/** New songs of one community that may be looked up in 24 hours, unless the
+ * service's configuration says another number. */
+export const DAILY_SONGS=300;
+const DAY_MS=24*60*60_000;
+/** firstLookupAt() for a call row c. */
+const FIRST_LOOKUP=`COALESCE(CASE WHEN json_valid(c.receipt_json) THEN json_extract(c.receipt_json,'$.attempts[0].startedAt') END,c.started_at)`;
+/** True while the community of one song has had fewer first lookups in the last
+ * 24 hours than it may. A song counts once, from its first lookup: a repeat
+ * keeps that time in its answer. Binds reservation, since, since, limit. */
+const ROOM=`(SELECT count(*) FROM shared_recognition_reservations own
+  JOIN shared_recognition_reservations n ON n.namespace=own.namespace AND n.community_id=own.community_id
+  JOIN shared_recognition_original_calls c ON c.reservation_id=n.reservation_id
+  WHERE own.reservation_id=? AND c.started_at>? AND ${FIRST_LOOKUP}>?)<?`;
 export class ReservationStore {
   readonly database: D1Database;
   readonly namespace: string;
@@ -101,6 +114,16 @@ export class ReservationStore {
     const row=await this.database.withSession("first-primary").prepare(`SELECT ${ReservationStore.open} AS open`).bind(this.namespace,id,this.namespace).first<{open:number}>();
     insist(row?.open===1,"recognition_catalog_pending",409);
   }
+  /** A look only, as above: dispatching counts again. */
+  async roomToday(id: string, dailySongs: number, now: number) {
+    const row=await this.database.withSession("first-primary").prepare(`SELECT ${ROOM} AS room`).bind(id,now-DAY_MS,now-DAY_MS,dailySongs).first<{room:number}>();
+    return row?.room===1;
+  }
+  /** Communities whose songs all wait for tomorrow. */
+  static readonly fullToday=`SELECT n.community_id FROM shared_recognition_original_calls c JOIN shared_recognition_reservations n ON n.reservation_id=c.reservation_id
+    WHERE n.namespace=? AND c.started_at>? AND ${FIRST_LOOKUP}>?
+    GROUP BY n.community_id HAVING count(*)>=?`;
+  static fullTodayBinds(namespace: string, dailySongs: number, now: number) { return [namespace,now-DAY_MS,now-DAY_MS,dailySongs]; }
   /** Both non-resetting charges, made while the gate is open to this song. The
    * gate itself is taken by dispatch() at the send boundary, so a failure before
    * it sends nothing, holds nobody up and leaves the reservation queued: the next
@@ -153,16 +176,18 @@ export class ReservationStore {
   /** The last step before the provider request: take the gate, journal the call
    * as unknown and move the reservation out of queued, in one transaction.
    * Only one run can insert it; any other run stops here without sending. From
-   * this point an unanswered request is unknown and recovers only from a receipt. */
-  async dispatch(id: string, operation: string, request: string, now: number) {
+   * this point an unanswered request is unknown and recovers only from a receipt.
+   * The community's songs of the last 24 hours are counted here, with the send. */
+  async dispatch(id: string, operation: string, request: string, now: number, dailySongs = DAILY_SONGS) {
+    const room=[id,now-DAY_MS,now-DAY_MS,dailySongs];
     const results=await this.database.batch([
       this.take(id,`EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued')
-        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?)`,[id,id]),
+        AND NOT EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=?) AND ${ROOM}`,[id,id,...room]),
       this.database.prepare(`INSERT INTO shared_recognition_original_calls(operation_id,reservation_id,request_sha256,catalog_revision,state,started_at)
         SELECT ?,?,?,revision,'unknown',? FROM shared_recognition_catalog_revision c WHERE namespace=?
         AND EXISTS(SELECT 1 FROM shared_recognition_original_gate WHERE namespace=? AND reservation_id=?)
-        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued') ON CONFLICT DO NOTHING`)
-        .bind(operation,id,request,now,this.namespace,this.namespace,id,id),
+        AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='queued') AND ${ROOM} ON CONFLICT DO NOTHING`)
+        .bind(operation,id,request,now,this.namespace,this.namespace,id,id,...room),
       this.database.prepare(`UPDATE shared_recognition_reservations SET state='identification_unknown' WHERE reservation_id=? AND state='queued'
         AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND operation_id=?)`).bind(id,id,operation),
     ]);

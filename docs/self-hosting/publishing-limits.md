@@ -18,6 +18,16 @@ It does not protect against the cost of storage. The pinning provider bills the 
 
 `requestCap` limits moderation requests, at most 100. Publishing on a new site does not use it.
 
+## Songs in a day
+
+The recognition service has one more limit, which is not part of the terms. It looks up at most 300 new songs of each community in any 24 hours. This bounds what a broken or taken-over site can spend there, whatever its terms and its wallet allow. A song is stored only after that service has found it ready, so the limit holds for the storage of songs too. It does not hold for videos.
+
+A song over the limit waits and goes on by itself when an earlier one is 24 hours old. It does not end, it costs nothing while it waits, and the songs of other communities go on. The page shows it as still being processed. A song counts once, from its first lookup, also if it is not published later. Repeated lookups and checks of the same song do not count again. The same audio posted again counts as a new song.
+
+`dailySongs` in the configuration of the recognition service sets another number, from 1 to 1000000, for every community it serves. It is not saved in the database, so each deployment of the service can raise or lower it. The configuration is signed again for that. A version of the service from before this limit refuses a configuration with `dailySongs`.
+
+## Raising the terms
+
 A larger number cannot be put into signed terms. The limits are fixed for their period, and a new period can begin only after the old one has ended. The recognition quotas are fixed in the database of the recognition service. [What happens when a quota is used up](../deferred/recognition-quota-end.md) describes that case. [Raising signed publishing limits](../deferred/raising-publishing-limits.md) says what exists for this and what is missing.
 
 Terms that were signed with smaller numbers stay valid as they are.
