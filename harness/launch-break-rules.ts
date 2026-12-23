@@ -102,7 +102,7 @@ export async function verifySelection(ctx: Context, binding: Row, selection: Row
   compare("selection", "seal", { communityId: r.communityId, controller: r.owner, publisher: r.publisher, origin: r.origin },
     "preview", { communityId: community, controller: binding.controller, publisher: binding.publisher, origin: binding.origin });
   const config = object(object(selection.preparation).config);
-  check(config.controller === r.owner && config.publisher === r.publisher && object(config.policies).admission === r.policy &&
+  check(config.controller === r.owner && config.publisher === r.publisher && hashJson(object(config.policies).admission) === hashJson(r.policy) &&
     object(config.app).origin === r.origin && typeof r.name === "string" && r.name.length > 0);
   compare("learning", "seal", r.learning, "services", object((await source("services")).learning).contract);
   compare("terms", "seal", r.termsDigest, "owner-terms", hashJson(await source("terms")));

@@ -26,6 +26,7 @@ export interface Ports {
   notice(message: string): void;
   paste(plan: BreakPlan, values: Record<string, string>, digest: string): void;
   release(plan: BreakPlan): Promise<Row>;
+  registration(input: Row, trust: Row): unknown;
   hostPlan(signed: Row, trust: Row): Row;
   packet(record: Row, trust: Row, site: string): Row;
   package(plan: BreakPlan, directory: string, expected: Row, profileHash: string): Promise<Row>;
