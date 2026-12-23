@@ -1,6 +1,6 @@
-// One start for the operator's part of setup. It prepares while the owner is
-// still typing, opens registration after approval 1, and runs the handoff up to
-// approval 3. The owner gives every approval in their own browser.
+// One start for the operator's part of setup. It prepares before the owner comes,
+// opens registration after approval 1, and runs the handoff up to approval 3.
+// The owner gives every approval in their own browser.
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import { mkdir, open, readdir } from "node:fs/promises";
@@ -58,14 +58,14 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
     const service = { deployment: complete.deployment, target: complete.target };
 
     if (!await has("opened")) {
-      say("Preparing while the owner enters the name, the keys and the DNS record.");
+      say("Preparing. The setup page need not be open yet.");
       await part("inputs", inspect);
       if (!await has("review")) {
         if (!await has("service")) await createJSON(attempt, "service", service);
         const state = await part("service", () => origin("ready", at("service")));
         insist(state.phase === "disarmed", "setup_registration_service_open");
       }
-      say("Prepared. Waiting for approval 1.");
+      say("Prepared. Open the setup page now, if it is not open. Waiting for approval 1.");
       if (!await has("request")) {
         const answer = await part("approval-1", async () => {
           for (;;) {

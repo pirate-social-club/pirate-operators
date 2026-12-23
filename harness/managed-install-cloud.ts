@@ -73,6 +73,14 @@ function one<T>(list: T[]): T {
   return list[0]!;
 }
 
+/** Waits for reads that run at the same time. No read is left running after a
+ * refusal, and the first refusal in the order given is the one reported. */
+async function every<const T extends readonly unknown[]>(reads: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const settled = await Promise.allSettled(reads);
+  for (const read of settled) if (read.status === "rejected") throw read.reason;
+  return settled.map(read => (read as PromiseFulfilledResult<unknown>).value) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
+
 // Provider membership confirms project and bucket linkage. Exclusive usage
 // outside this account still requires independently reviewed custody evidence.
 async function catalog(loaded: LoadedManagedWeb2Package, empty: boolean) {
@@ -80,9 +88,8 @@ async function catalog(loaded: LoadedManagedWeb2Package, empty: boolean) {
   insist(["https://api-v2.acrcloud.com", "https://us-api-v2.acrcloud.com"].includes(catalogOrigin) &&
     [bucketId, projectId].every(x => /^[1-9][0-9]*(?![\s\S])/.test(x)), "install_catalog_invalid");
   const get = (path: string) => request(catalogOrigin + "/api/" + path, required("ACRCLOUD_CATALOG_TOKEN"));
-  const project = (await get("base-projects/" + projectId)).data;
-  const bucket = (await get("buckets/" + bucketId)).data;
-  const status = await get("base-projects/" + projectId + "/buckets-status");
+  const [{ data: project }, { data: bucket }, status] = await every([get("base-projects/" + projectId), get("buckets/" + bucketId),
+    get("base-projects/" + projectId + "/buckets-status")]);
   const index = one<any>((status.data ?? status).File);
   insist(String(project.id) === projectId && String(bucket.id) === bucketId && project.uid && project.uid === bucket.uid &&
     project.state === 1 && bucket.state === 1 && project.region === bucket.region && bucket.type === "File" &&
@@ -142,8 +149,14 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
     insist(version.version_id === versionId && version.percentage === 100 && deployment.id, "install_version_changed", 409);
     return deployment.id;
   };
+  // Every other read lies between the two readings of the live deployment.
   const live = await current();
-  const data = await cf("/workers/workers/" + workerId + "/versions/" + versionId + "?include=modules");
+  const dbPath = "/d1/database/" + dbId, db = database(body => cf(dbPath + "/query", body));
+  const [data, queue, { schedules }, subdomain, info, { results: rows }] = await every([
+    cf("/workers/workers/" + workerId + "/versions/" + versionId + "?include=modules"),
+    cf("/queues/" + queueId), cf(script + "/schedules"), cf(script + "/subdomain"), cf(dbPath),
+    db.prepare("SELECT id,name,hash FROM __alchemy_migrations ORDER BY id").all(),
+  ]);
   const module = one<any>(data.modules), bundle = p.bundles[Number(recognition)]!;
   const bundleSha256: `0x${string}` = updated ? `0x${updated.sha256}` : bundle.sha256;
   insist(data.id === versionId && module.name === data.main_module && "worker/" + module.name === bundle.path &&
@@ -162,20 +175,15 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
     dbMatches("DB", dbId) && (recognition ? dbMatches("ADMISSION_DB", out.database) :
       binding("MEDIA").bucket_name === name + "-media" && binding("SERVICE_PROFILE_HASH").text === loaded.profileHash &&
       binding("SERVICE_ORIGIN").text === loaded.publishing.origin), "install_binding_changed", 409);
-  const queue = await cf("/queues/" + queueId);
   const consumer = one<any>(queue.consumers), producer = one<any>(queue.producers);
   insist(queue.queue_id === queueId && queue.queue_name === name + "-jobs" && !queue.settings?.delivery_paused &&
     [consumer, producer].every(x => x.type === "worker" && (x.script_name ?? x.script) === name &&
       [x.script_name, x.script].every(v => v === undefined || v === name) &&
       [x.queue_name, x.queue].every(v => v === undefined || v === name + "-jobs")) &&
     consumer.settings.max_concurrency === 1 && consumer.settings.batch_size === 1 &&
-    one<any>((await cf(script + "/schedules")).schedules).cron === "* * * * *" &&
-    (await cf(script + "/subdomain")).enabled === true, "install_queue_changed", 409);
-  const dbPath = "/d1/database/" + dbId;
-  const info = await cf(dbPath);
+    one<any>(schedules).cron === "* * * * *" &&
+    subdomain.enabled === true, "install_queue_changed", 409);
   insist(info.uuid === dbId && info.name === name + "-db", "install_database_changed", 409);
-  const db = database(body => cf(dbPath + "/query", body));
-  const rows = (await db.prepare("SELECT id,name,hash FROM __alchemy_migrations ORDER BY id").all()).results;
   const names = recognition ? recognitionMigrations(p).map(m => m.name) : [...p.migrations, p.admissionMigrationName, p.admissionWindowRotationMigrationName];
   for (const [i, migration] of names.entries()) {
     const bytes = await readFile(join(loaded.packageDir, recognition ? "recognition-migrations" : "migrations", migration));
@@ -278,11 +286,13 @@ export function cloud(config: InstallConfig, action: string, reviewed?: { reserv
       const cf: CloudRead = (path, body) => send(account + path, body);
       const out = await stack(config, loaded, auth);
       const updated = update && await updatedWorkers(loaded, config.accountId, out, update, send);
-      const pub = await serving(loaded, cf, out, false, updated?.workers.publish.live);
-      const rec = await serving(loaded, cf, out, true, updated?.workers.recognition.live);
       const media = loaded.profile.prefix + "-media", bucket = "/r2/buckets/" + media;
-      insist((await cf(bucket)).name === media && (await cf(bucket + "/domains/managed")).enabled === false &&
-        (await cf(bucket + "/domains/custom")).domains.length === 0, "install_media_exposed", 409);
+      const [pub, rec, stored, managed, custom] = await every([
+        serving(loaded, cf, out, false, updated?.workers.publish.live),
+        serving(loaded, cf, out, true, updated?.workers.recognition.live),
+        cf(bucket), cf(bucket + "/domains/managed"), cf(bucket + "/domains/custom"),
+      ]);
+      insist(stored.name === media && managed.enabled === false && custom.domains.length === 0, "install_media_exposed", 409);
       return { publishingDb: pub.db, recognitionDb: rec.db, ...(updated ? { workerUpdate: updated } : {}), readback: {
         publishingWorker: pub.worker, recognitionWorker: rec.worker, publishingDatabase: pub.database, recognitionDatabase: rec.database,
         mediaBucket: {name: media, publicAccess: false}, queues: { publishingQueueName: pub.worker.name + "-jobs",

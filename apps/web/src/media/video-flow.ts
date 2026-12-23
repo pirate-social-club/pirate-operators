@@ -16,6 +16,7 @@ import {
   mediaNeedsStartOver,
   type MediaAttemptStorage,
 } from "./media-attempt.ts";
+import { UnreadableCopy } from "./community-browser-storage.ts";
 import { createMediaOwnerLifetime } from "./media-owner-lifetime.ts";
 import {
   createVideoComposerMachine,
@@ -82,6 +83,7 @@ export interface VideoFlowProps {
 
 /** The pinned statechart is the sole video flow owner. This projection binds
  * its ComposerOperations seam to actual media HTTP and browser device ports. */
+const HELD = "Your video has uploaded.";
 export function useCommunityVideoFlow(props: VideoFlowProps) {
   const owner = {
     accountId: props.accountId,
@@ -260,6 +262,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       try {
         await controller.openNew();
       } catch (error) {
+        if (error instanceof UnreadableCopy)
+          return { record: null, released: false, resume: false, unreadable: true };
         if (!controller.current) throw error;
       }
       const record = controller.current;
@@ -339,8 +343,10 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         signal.removeEventListener("abort", abort);
       }
     },
+    dropUnreadable: () => controller.dropUnreadable(),
     async startOver() {
       await controller.startOver();
+      if (controller.current) throw new ShownError(HELD);
     },
     async refresh() {
       await controller.refresh();
@@ -493,6 +499,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     if (!isServer) document.removeEventListener("visibilitychange", visibility);
   });
   // The original composition consumes accessors; no replacement UI statechart.
+  const unreadable = () =>
+    snapshot().matches("unreadable") || snapshot().matches("droppingUnreadable");
   return {
     mobile,
     excerptStore,
@@ -539,10 +547,13 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     takeMismatch: () => mismatchFor(model()),
     profileReady: () => Boolean(props.accountId && props.communityId),
     interactionBusy: () => busy() || finalizing(),
-    editing: () => !record(),
+    editing: () => !record() && !unreadable(),
     reservationExpired: () => record()?.status?.state === "expired",
     needsStartOver: () => mediaNeedsStartOver(record()),
     otherDestination: () => false,
+    unreadable,
+    droppingUnreadable: () => snapshot().matches("droppingUnreadable"),
+    dropUnreadable: () => send({ type: "DROP_UNREADABLE" }),
     reviewVisible: () => file() !== null && !record(),
     uploadUnconfirmed: () => Boolean(record()?.pending),
     uploading,
@@ -568,13 +579,15 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
                   record()?.status?.state ?? "",
                 )
               ? "This isn’t here. Start over."
+              : record()?.rejection?.endsWith("song_revision_changed") && mediaNeedsStartOver(record())
+                ? "The song changed. Start over."
               : failed() || record()?.rejection
                 ? (mediaReason(record()?.rejection ?? record()?.status?.error) ??
                   (mediaNeedsStartOver(record())
                     ? "That video didn’t work. Choose another."
                     : "That didn’t work. Try again."))
                 : completedUpload()
-                  ? "Your video has uploaded."
+                  ? HELD
                   : busy()
                     ? "Uploading video…"
                     : "That didn’t work. Try again.",

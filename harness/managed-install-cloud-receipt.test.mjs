@@ -84,6 +84,14 @@ for (const [name, change] of Object.entries({
   await t("nothing else may differ, even with the receipt: " + name, async () => { const { w, use } = await updated(); change(w); await refuses(() => inspect(w, use)) })
 await t("without zones the receipt is accepted, says so, and no zone is read", async () => { const { w, use, versions } = await updated({ target: { zoneIds: [] } }); assert.equal(JSON.parse(readFileSync(join(w.state, "applied-1.json"))).zonesChecked, "no zone checked"); assert.equal((await inspect(w, use)).publishingWorker.versionId, versions.publish); assert(!w.calls.some(c => c.includes("/zones/"))) })
 await t("without zones everything else is still compared", async () => { const { w, use } = await updated({ target: { zoneIds: [] } }); w.workers[R].domains.push({ service: R, hostname: "h" }); await refuses(() => inspect(w, use), "resources_or_settings_changed") })
+// Reads run at the same time. A deployment made during the slowest of them must still be seen.
+for (const slow of ["?include=modules", "/query", "/subdomain"]) for (const name of [P, R])
+  await t(`a deployment during the reads is refused: ${name === P ? "publish" : "recognition"} ${slow}`, async () => {
+    const w = world(), get = w.fetch, own = [name + "/", WID[name === P ? "publish" : "recognition"], uuid(name === P ? 11 : 12)]
+    let deployed = false
+    w.fetch = async (u, o) => { const r = await get(u, o); if (deployed || !u.endsWith(slow) || !own.some(x => u.includes(x))) return r
+      deployed = true; await new Promise(f => setTimeout(f, 50)); w.push(name, uuid(99)); return r }
+    await refuses(() => inspect(w)); assert(deployed) })
 await t("a refused provider read keeps its own error", async () => { const { w, use } = await updated(), get = w.fetch; w.fetch = async (u, o) => u.includes("/zones/") ? { status: 403, redirected: false, arrayBuffer: async () => new TextEncoder().encode("{}").buffer } : get(u, o); await refuses(() => inspect(w, use), undefined, "install_provider_refused") })
 
 await t("(d) after a rollback the inspection passes without and with the old receipt", async () => { const { w, use } = await updated(); await w.run("rollback"); for (const u of [undefined, use]) { const r = await inspect(w, u); assert.equal(r.publishingWorker.versionId, uuid(1)); assert.equal(r.publishingWorker.bundleSha256, OLD.p.bundles[0].sha256) } })

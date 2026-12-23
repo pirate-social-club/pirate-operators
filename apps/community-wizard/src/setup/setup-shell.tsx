@@ -60,8 +60,10 @@ export function SetupShell(props: ParentProps<SetupShellProps>) {
       <Show
         when={props.step}
         fallback={
-          <main class="flex flex-1 items-center justify-center px-5 py-12 lg:p-12">
-            <div class="flex w-[440px] max-w-full flex-col gap-7">{props.children}</div>
+          // The finish page can hold six rows. From the fifth on it is tighter,
+          // so that every action stays on a phone's first screen.
+          <main class="group/state flex flex-1 items-center justify-center px-5 py-12 has-[.setup-rows>:nth-child(5)]:py-5 lg:p-12 lg:has-[.setup-rows>:nth-child(5)]:py-5">
+            <div class="flex w-[440px] max-w-full flex-col gap-7 group-has-[.setup-rows>:nth-child(5)]/state:gap-3">{props.children}</div>
           </main>
         }
       >

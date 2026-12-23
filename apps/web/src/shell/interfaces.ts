@@ -1,3 +1,4 @@
+import type { ContentAction } from "./reference/content-overflow-menu.tsx";
 import type { JSX } from "@solidjs/web";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
 import type { ProfileActivityDependencies } from "./reference/profile-activity.tsx";
@@ -52,6 +53,15 @@ export type ShellPostAuthors = {
   }[];
 };
 
+export interface ShellPublicVideo {
+  readonly id: string;
+  readonly title: string;
+  readonly authorId?: string;
+  readonly readyAt: number;
+  readonly picture: () => JSX.Element;
+  readonly menuActions: () => readonly ContentAction[];
+}
+
 export interface ShellIntegrations {
   version: 1;
   communityMembership?: ShellCommunityMembership;
@@ -61,9 +71,10 @@ export interface ShellIntegrations {
   danceSongSwitch?: ShellDanceSongSwitch;
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
   songOperator?: ShellSongOperator;
+  /** Reads the public videos and asks before one is removed. It shows none. */
   publicFeed?: (context: ShellFeatureContext) => JSX.Element;
-  /** How many posts `publicFeed` shows. Undefined until it has been read. */
-  publicFeedCount?: number;
+  /** What it read, for the feed. Undefined until it is known. */
+  publicVideos?: () => readonly ShellPublicVideo[] | undefined;
   publicPosting?: "unresolved" | "unavailable" | "allowed";
   publicComposer?: (context: ShellFeatureContext) => JSX.Element;
   privateDance?: (context: ShellFeatureContext) => JSX.Element;
