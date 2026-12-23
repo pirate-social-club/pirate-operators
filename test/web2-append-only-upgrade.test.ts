@@ -58,7 +58,9 @@ import {
   nativeCanonical,
   nativeDigest,
 } from "../packages/community/native-business-binding.ts";
+import { requirePaidLivePlan } from "../deploy/linux/web2-live-paid-ledger.ts";
 import { enrollmentDocument } from "../packages/community/hosted-enrollment.ts";
+import { madeUpMigration, reviewMadeUpMigration } from "./fixtures/web2-next-migration.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
@@ -518,6 +520,13 @@ test("every migration after 0021 is reviewed for an upgrade, with the bytes it h
     readdirSync(MIGRATIONS_DIR).filter((name) => name > "0022" && !never.test(name)).sort()
       .map((name) => ({ name, sha256: sha256Text(readFileSync(join(MIGRATIONS_DIR, name), "utf8")) })),
   );
+  const everything = buildMigrationPlanDoc({
+    ...EVERYTHING, studyGraderV5: true, frozenSchema: null, releaseSha256: sha256Text("everything"),
+  });
+  assert.deepEqual(
+    REVIEWED_APPEND_ONLY_MIGRATIONS.map((row) => row.statements),
+    everything.migrations.filter((m) => m.name > "0022").map((m) => m.statements.length),
+  );
 });
 
 test("every ledger a release can have goes to the newest in one step, and to the schema of a fresh site", async () => {
@@ -718,7 +727,7 @@ test("0028 is the only rebuild an upgrade may run, from whichever schema it find
   }
 });
 
-test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b state, preserves data and triggers, replays idempotently, and refuses drift/downgrade", async () => {
+test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b state, preserves data and triggers, replays idempotently, and refuses drift/downgrade", async t => {
   const workDir = await mkdtemp(join(tmpdir(), "pw2-append-d1-"));
   const issuer = makeTestIssuer();
   const priorReleaseSha = "a".repeat(64);
@@ -1329,6 +1338,37 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.deepEqual(names(own(upgradedSchema)), names(own(freshSchema)));
     assert.deepEqual(own(upgradedSchema), own(freshSchema));
     assert.equal((await jump(jumpDb, everything, upgradeRaw)).status, 200);
+
+    // The release after the newest one brings a migration that changes the table
+    // of the paid lives. One row in the list is all it needs.
+    await jumpDb.prepare(`INSERT INTO live_paid_orders VALUES
+      (?,'setup','acc-1','host','owner','payer','nonce','1','1',1,2048,1,'tx',5,'hash',0)`).bind(identity).run();
+    const orders = await rows("live_paid_orders");
+    const later: MigrationPlanDocument = {
+      ...everything, releaseSha256: gen3ReleaseSha, migrations: [...everything.migrations, madeUpMigration],
+    };
+    const laterPlan = Buffer.from(JSON.stringify(later));
+    const files = Object.fromEntries(later.migrations.map((m) => ["sql/" + m.name, m.sha256]));
+    files["migration-plan.json"] = createHash("sha256").update(laterPlan).digest("hex");
+    assert.throws(() => requirePaidLivePlan(files, laterPlan), /web2_live_paid_ledger_required/);
+    await assert.rejects(jump(jumpDb, later, gen3Raw), /web2_upgrade_unreviewed_migration_append_profile/);
+    reviewMadeUpMigration(t);
+    requirePaidLivePlan(files, laterPlan);
+    const equal = await verifyAppendOnlySchemaEquivalence(everything, later);
+    assert.equal(equal.upgradedSchemaSha256, equal.freshSuccessorSchemaSha256);
+    // Its columns must be the reviewed ones, and all of them.
+    for (const statements of [
+      [madeUpMigration.statements[0]! + madeUpMigration.statements[1]!, madeUpMigration.statements[2]!],
+      [madeUpMigration.sql],
+    ]) await assert.rejects(
+      jump(jumpDb, { ...later, migrations: [...everything.migrations, { ...madeUpMigration, statements }] }, gen3Raw),
+      /web2_upgrade_non_additive_migration_statement/,
+    );
+    assert.deepEqual(await rows("live_paid_orders"), orders);
+    const response = await jump(jumpDb, later, gen3Raw);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(((await response.json()) as typeof init2).appendedMigrations.map((m) => m.name), [madeUpMigration.name]);
+    assert.deepEqual(await rows("live_paid_orders"), orders.map((row) => ({ ...row, note: null, tip: "none" })));
   } finally {
     await mf.dispose();
     await hosted.close();

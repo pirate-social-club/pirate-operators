@@ -21,11 +21,16 @@ export const STUDY_GRADER_V5_MIGRATION_NAME = "0028_study_grader_v5.sql";
 export const STUDY_GRADER_V5_MIGRATION_SHA256 =
   "ab3f1b719b58a46a40c45582859cc049e5629353e79d0b5e8d8a4561071ab99a";
 
-interface ReviewedMigration {
+export interface ReviewedMigration {
   readonly name: string;
   readonly sha256: string;
+  /** How many statements split-migrations.py makes of it. */
+  readonly statements: number;
   /** The one table that it changes. Everything else it only adds. */
   readonly alters?: string;
+  /** The columns that it adds to that table, as written, in order. Without them
+   * the change needs a check of its own here and in web2-initialization.ts. */
+  readonly adds?: readonly string[];
   /** Must be in the resulting ledger. */
   readonly needs?: readonly string[];
   /** Must not be in it. */
@@ -46,35 +51,42 @@ const NEEDED_PINS: Readonly<Record<string, string>> = {
 };
 
 /** Every reviewed migration after 0021, in order. A new migration is one more
- * row. 0025 to 0027 are the earlier Live tables, which no upgrade appends. */
+ * row, also for a site with paid Live (web2-live-paid-ledger.ts). 0025 to 0027
+ * are the earlier Live tables, which no upgrade appends. */
 export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
   {
     name: DANCE_PRIVATE,
     sha256: "18c41e8e0bcb281ceda86b1bd6f3f3859232c143bd8728aebbd5bd1597f6f4d3",
+    statements: 27,
     needs: [DANCE_PRIVATE_VERDICT],
     feature: [DANCE_PRIVATE, DANCE_PRIVATE_VERDICT],
   },
   {
     name: DANCE_PRIVATE_VERDICT,
     sha256: "dfa29b5cfa6bf55317506be2862ab3a1c9dbaf362fc719d539a84ed43aaaa57f",
+    statements: 3,
     needs: [DANCE_PRIVATE],
     feature: [DANCE_PRIVATE, DANCE_PRIVATE_VERDICT],
   },
   {
     name: REWARD_CLAIM_EXPIRY_MIGRATION_NAME,
     sha256: REWARD_CLAIM_EXPIRY_MIGRATION_SHA256,
+    statements: 3,
     alters: "reward_offers",
+    adds: ["settled_at INTEGER"],
     needs: [REWARDS],
     feature: [REWARDS],
   },
   {
     name: STUDY_GRADER_V5_MIGRATION_NAME,
     sha256: STUDY_GRADER_V5_MIGRATION_SHA256,
+    statements: 6,
     alters: "study_attempts",
   },
   {
     name: LIVE,
     sha256: "e542a5b0eca1c5734a0b4bacccdde3153eff23884b21c45e9b0a7effe7c9e936",
+    statements: 7,
     needs: [STUDY_GRADER_V5_MIGRATION_NAME],
     // The same tables under other numbers.
     refuses: ["0025_live_swarm_publication.sql", "0026_live_broadcast_admission.sql", "0027_live_ingest_identity.sql"],
@@ -83,7 +95,9 @@ export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
   {
     name: QUICKNET,
     sha256: "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627",
+    statements: 3,
     alters: "reward_inventory",
+    adds: ["funding_high TEXT", "audit_high TEXT"],
     // Not the SQL but the order needs 0029: after this one, Live could never be added.
     needs: [REWARDS, REWARD_CLOSURE, REWARD_CLAIM_EXPIRY_MIGRATION_NAME, STUDY_GRADER_V5_MIGRATION_NAME, LIVE],
     feature: [REWARDS],
@@ -91,12 +105,14 @@ export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
   {
     name: LIVE_PAID,
     sha256: "0fa100bde40788c658688a46a1caa6e74d8b38b7f50a4dd0318262ebbecb29f9",
+    statements: 1,
     needs: [LIVE],
     feature: [LIVE, LIVE_PAID],
   },
   {
     name: "0032_drawing_sender.sql",
     sha256: "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07",
+    statements: 1,
     needs: [QUICKNET],
     feature: [REWARDS],
   },
@@ -599,6 +615,11 @@ function parseReviewedRewardClaimExpiryStatement(
 const STUDY_ATTEMPT_COLUMNS =
   "attempt_id,account_id,community_id,request_id,line_json,policy,started_at,completed_at,state,audio_digest,audio_duration_ms,lesson_id,presentation_number,take_number,grade_json,failure";
 
+const spelled = (statement: string) =>
+  tokenizeSqlite(statement)
+    .map((token) => token.value)
+    .join(" ");
+
 /** The one table rebuild an upgrade may run: 0028 recreates study_attempts with
  * a wider grader CHECK. The table is dropped, so every statement must match in
  * order, above all the copy of every column that precedes the drop. */
@@ -614,10 +635,6 @@ function verifyReviewedStudyGraderV5Statements(
   const created = parseTopLevelAdditiveSqlStatement(create, 28);
   if (created.kind !== "table" || created.objectName !== "study_attempts_v5")
     refuse();
-  const spelled = (statement: string) =>
-    tokenizeSqlite(statement)
-      .map((token) => token.value)
-      .join(" ");
   const expected = [
     `INSERT INTO study_attempts_v5(${STUDY_ATTEMPT_COLUMNS}) SELECT ${STUDY_ATTEMPT_COLUMNS} FROM study_attempts;`,
     "DROP TABLE study_attempts;",
@@ -630,20 +647,6 @@ function verifyReviewedStudyGraderV5Statements(
     !rest.every((statement, i) => spelled(statement) === spelled(expected[i]!))
   )
     refuse();
-}
-
-// The SQL digest pins the file. Check the split that D1 actually executes too.
-function verifyQuicknetStatements(statements: readonly string[]) {
-  const [funding, audit, slots] = statements;
-  if (
-    statements.length !== 3 ||
-    funding !== "ALTER TABLE reward_inventory ADD COLUMN funding_high TEXT;" ||
-    audit !== "\nALTER TABLE reward_inventory ADD COLUMN audit_high TEXT;" ||
-    !slots
-  ) throw Error("web2_upgrade_non_additive_migration_statement");
-  const created = parseTopLevelAdditiveSqlStatement(slots, 30);
-  if (created.kind !== "table" || created.objectName !== "reward_anchor_slots")
-    throw Error("web2_upgrade_non_additive_migration_statement");
 }
 
 function parseMigrationNumericPrefix(name: string): number {
@@ -692,7 +695,8 @@ async function verifyMigrationEntries(
  *   1. An unbroken tail of the reviewed migrations with their exact digests, AND
  *   2. Top-level parsed additive SQL verification of every statement in every
  *      appended migration (including proper CREATE TRIGGER BEGIN..END parsing),
- *      or the exact statements of a reviewed 0024, 0028 or 0030. */
+ *      with the exact columns that its row adds, or the exact statements of 0024
+ *      or 0028. */
 export async function validateAppendOnlyMigrationTransition(
   priorPrefix: ReadonlyArray<{ name: string; sha256: string }>,
   successorMigrations: readonly MigrationPlanEntry[],
@@ -732,11 +736,7 @@ export async function validateAppendOnlyMigrationTransition(
 
   const rows = reviewedTail(priorPrefix, appended);
 
-  for (const migration of appended) {
-    if (migration.name === QUICKNET) {
-      verifyQuicknetStatements(migration.statements);
-      continue;
-    }
+  for (const [index, migration] of appended.entries()) {
     if (
       migration.name === REWARD_CLAIM_EXPIRY_MIGRATION_NAME &&
       migration.sha256 === REWARD_CLAIM_EXPIRY_MIGRATION_SHA256
@@ -764,8 +764,18 @@ export async function validateAppendOnlyMigrationTransition(
     }
     const expectedVersion = parseMigrationNumericPrefix(migration.name);
     let sawSetupVersion = false;
+    // The digest pins the file. Check the split that D1 actually executes too.
+    const { alters, adds = [], statements } = rows[index]!;
+    const columns = adds.map((column) => spelled(`ALTER TABLE ${alters} ADD COLUMN ${column};`));
+    if (migration.statements.length !== statements) {
+      throw Error("web2_upgrade_non_additive_migration_statement");
+    }
     for (const stmt of migration.statements) {
       if (!stmt.trim()) continue;
+      if (columns.length && spelled(stmt) === columns[0]) {
+        columns.shift();
+        continue;
+      }
       const parsed = parseTopLevelAdditiveSqlStatement(stmt, expectedVersion);
       if (parsed.kind === "setup_schema_version") {
         if (sawSetupVersion) {
@@ -774,6 +784,7 @@ export async function validateAppendOnlyMigrationTransition(
         sawSetupVersion = true;
       }
     }
+    if (columns.length) throw Error("web2_upgrade_non_additive_migration_statement");
   }
 
   const appendedDigest = await sha256Hex(
