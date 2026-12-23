@@ -1,6 +1,7 @@
 // Every payment in Management is owned here, not by the screen that shows it. A
-// task with a call out (pay, check, send again, cancel) cannot start another,
+// task with a call out (pay, cancel) cannot start another,
 // whether or not its screen is open, and closing a screen releases nothing.
+// A payment that may be out is looked for by itself; looking holds nothing back.
 // Until the server's list says so, this only holds a task back or records what a
 // payment certainly did; it never offers a payment the list would not.
 //
@@ -8,15 +9,9 @@
 // for the same winners, and this must not be connected until it does. Nothing
 // here outlives Management being closed.
 import { createMemo, createSignal } from "solid-js";
-import type { AccountTask, OpenPayment, PaymentAnswer, RewardOutcome, RewardTask } from "./reward-tasks.ts";
+import { openPayment, type AccountTask, type OpenPayment, type PaymentAnswer, type RewardOutcome, type RewardTask } from "./reward-tasks.ts";
 
-export type PaymentCall = "pay" | "check" | "resend" | "cancel";
-
-/** An answer that left the payment where it was. */
-export interface PaymentLookup {
-  readonly call: "check" | "resend";
-  readonly outcome: RewardOutcome;
-}
+export type PaymentCall = "pay" | "cancel";
 
 /** What a payment's screen shows. */
 export interface PaymentView {
@@ -26,8 +21,8 @@ export interface PaymentView {
   /** A winners payment set up and not finished, so it can still be cancelled. */
   readonly open: boolean;
   readonly declined: boolean;
-  /** What the last "Check again" or "Send again" answered. */
-  readonly answer?: PaymentLookup;
+  /** What the last look answered, when it left the payment where it was. */
+  readonly answer?: "wrong_account" | "not_enough";
   readonly cancelFailed: boolean;
 }
 
@@ -46,7 +41,7 @@ type Hold =
 
 interface Note {
   readonly result?: "done" | "wrong_account" | "not_enough";
-  readonly answer?: PaymentLookup;
+  readonly answer?: PaymentView["answer"];
   readonly cancelFailed?: boolean;
   /** Refused in the wallet with nothing left open. */
   readonly declined?: boolean;
@@ -174,8 +169,16 @@ export function createPaymentHolds(
     return true;
   }
 
+  /** Payments that may be out, with no call of ours still running. */
+  const unclear = () => {
+    version();
+    return tasks().filter((task) => task.checking && !calls.has(task.id));
+  };
+
   return {
     tasks,
+    /** Their ids, in one value that only changes when they do. */
+    unclearIds: createMemo(() => unclear().map((task) => task.id).join("\n")),
     /** The one winners task with a payment out or unfinished. */
     openId: () =>
       tasks().find(
@@ -247,24 +250,31 @@ export function createPaymentHolds(
         },
       );
     },
-    check(task: RewardTask, work: Work) {
-      return run(task.id, "check", () => {}, () => ask(() => work(task)), (outcome) => {
-        if (outcome === "done") done(task);
-        else if (outcome === "cancelled") {
-          if (task.kind === "winners") declined(task);
-          else {
-            settle(task.id);
-            notes.set(task.id, { declined: true });
-          }
-        } else notes.set(task.id, { answer: { call: "check", outcome } });
-      });
-    },
-    /** The first send may be out, so only `done` changes anything. */
-    resend(task: RewardTask, work: Work) {
-      return run(task.id, "resend", () => {}, () => ask(() => work(task)), (outcome) => {
-        if (outcome === "done") done(task);
-        else notes.set(task.id, { answer: { call: "resend", outcome } });
-      });
+    /**
+     * Looks once for a payment that may be out: true when it needs no further
+     * look. It holds nothing back, so an answer that comes after a newer call
+     * began is dropped, and a failed look leaves everything as it was.
+     */
+    async look(id: string, work: Work, signal: AbortSignal) {
+      const listedTask = unclear().find((task) => task.id === id);
+      if (!listedTask) return false;
+      const task = openPayment(listedTask);
+      const started = attempts;
+      const outcome = await work(task);
+      if (signal.aborted || attempts !== started || calls.has(id)) return false;
+      if (outcome === "done") done(task);
+      else if (outcome === "cancelled") {
+        if (task.kind === "winners") declined(task);
+        else {
+          settle(id);
+          notes.set(id, { declined: true });
+        }
+      } else {
+        const { cancelFailed } = notes.get(id) ?? {};
+        notes.set(id, { cancelFailed, answer: outcome === "uncertain" ? undefined : outcome });
+      }
+      changed();
+      return outcome === "done" || outcome === "cancelled";
     },
     /** True only when this call withdrew the payment. */
     async cancel(task: RewardTask, work: (task: RewardTask) => Promise<void>) {

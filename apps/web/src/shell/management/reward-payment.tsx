@@ -25,8 +25,6 @@ export interface RewardPaymentProps {
   /** What this payment is doing. payment-holds keeps it, not this screen. */
   readonly view: PaymentView;
   readonly onPay: () => void;
-  readonly onCheck?: () => void;
-  readonly onResend?: () => void;
   /** Winners only. True when the payment was withdrawn. */
   readonly onCancel?: () => Promise<boolean>;
   /** Back from "Not enough money": nothing was sent. */
@@ -50,16 +48,10 @@ export function RewardPayment(props: RewardPaymentProps) {
     winners()
       ? "Wrong account. Open the payout account in your wallet."
       : "Wrong account. Open the ticket wallet in your wallet.";
-  /** What the last "Check again" or "Send again" answered. */
+  /** What the last look found, while the payment is still being checked. */
   const answer = () => {
-    const given = props.view.answer;
-    if (!given) return "";
-    if (given.outcome === "wrong_account") return wrongAccount();
-    if (given.outcome === "cancelled") return "You declined. Nothing new was sent.";
-    if (given.outcome !== "not_enough") return "Still checking.";
-    return given.call === "resend"
-      ? "Not enough prize money to send again."
-      : "Not enough money. Still checking.";
+    if (step() !== "uncertain" || !props.view.answer) return "";
+    return props.view.answer === "wrong_account" ? wrongAccount() : "Not enough money.";
   };
 
   // A screen closed while its call is out must not close the one opened since.
@@ -107,7 +99,7 @@ export function RewardPayment(props: RewardPaymentProps) {
   );
 
   const state = (mark: { tone: ErrorStateTone; title: string; detail: string; error?: boolean }) => (
-    <div class="grid min-h-64 flex-1 place-items-center px-6 py-8">
+    <div class="flex min-h-64 flex-1 flex-col items-center justify-center gap-4 px-6 py-8">
       <ErrorState
         centered
         page={!desktop()}
@@ -117,6 +109,7 @@ export function RewardPayment(props: RewardPaymentProps) {
         title={mark.title}
         description={mark.detail}
       />
+      <p role="status" class="text-center text-warning empty:sr-only">{answer()}</p>
     </div>
   );
   const body = () => (
@@ -135,12 +128,9 @@ export function RewardPayment(props: RewardPaymentProps) {
       </Match>
       <Match when={step() === "uncertain"}>
         {state({
-          tone: winners() ? "calm" : "uncertain",
+          tone: "waiting",
           title: copy().checkingTitle,
-          detail:
-            winners() && !props.onResend
-              ? "Nothing else can be paid until it clears."
-              : copy().checkingDetail,
+          detail: copy().checkingDetail,
         })}
       </Match>
       <Match when={step() === "add" && addsPrizeMoney()}>
@@ -168,6 +158,8 @@ export function RewardPayment(props: RewardPaymentProps) {
       </Show>
     </Show>
   );
+  /** Nothing to press: tickets and prizes cannot be cancelled. */
+  const clearsItself = () => step() === "uncertain" && !winners();
   const footer = () => (
     <div class="flex w-full flex-col gap-2">
       <Switch>
@@ -193,20 +185,6 @@ export function RewardPayment(props: RewardPaymentProps) {
           {cancelButton()}
         </Match>
         <Match when={step() === "uncertain"}>
-          <p role="status" class="text-center text-sm text-warning empty:sr-only">{answer()}</p>
-          <Show
-            when={props.onCheck}
-            fallback={<Button class="w-full" onClick={() => props.onClose()}>Done</Button>}
-          >
-            <Button class="w-full" disabled={busy()} onClick={() => props.onCheck!()}>
-              {calling() === "check" ? "Checking" : "Check again"}
-            </Button>
-          </Show>
-          <Show when={winners() && props.onResend}>
-            <Button class="w-full" variant="secondary" disabled={busy()} onClick={() => props.onResend!()}>
-              Send again
-            </Button>
-          </Show>
           {cancelButton()}
         </Match>
         <Match when={step() === "not_enough"}>
@@ -246,7 +224,7 @@ export function RewardPayment(props: RewardPaymentProps) {
             }
             bodyClass="flex flex-col px-5 pt-2"
             footer={footer()}
-            footerClass={step() === "sending" || step() === "add" ? "hidden" : undefined}
+            footerClass={step() === "sending" || step() === "add" || clearsItself() ? "hidden" : undefined}
           >
             <main class="flex flex-1 flex-col">
               <h1 ref={(element) => (header = element)} tabindex={-1} class="sr-only">
