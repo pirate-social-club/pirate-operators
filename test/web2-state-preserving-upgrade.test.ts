@@ -16,6 +16,8 @@ import {
 } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { once } from "node:events";
+import { CID } from "multiformats/cid";
+import { create as createDigest } from "multiformats/hashes/digest";
 import {
   chmod,
   lstat,
@@ -741,7 +743,21 @@ async function runInstalledTwoHopUpgrade(
     privateDance: true, studyGraderV5: true, liveAfterStudy: true,
   }) : { ...f.gen2MigrationPlan, releaseSha256 };
   const extraFiles: Record<string, string> = { ...speechModule };
+  // The new release also brings a new page for the site's ENS name.
+  const newAdmission = join(f.root, "ens-mirror-admission-gen3.json");
   if (live) {
+    const canonicalOrigin = prior.origin, digest = "ab".repeat(32);
+    await writeFile(newAdmission, JSON.stringify(signRecord({
+      schema: "pirate.web2-ens-mirror-admission/1", installationId: f.installationId, canonicalOrigin,
+      receipt: {
+        schema: "pirate.listener-offline-check/1", canonicalOrigin,
+        expectedCommunityId: gen2.originalPlan.draft.enrollment.communityId,
+        sourceCommit: f.gen2Bootstrap.body.sourceHead, carSha256: digest, releaseManifestSha256: digest,
+        rootCid: CID.createV1(0x70, createDigest(0x12, Buffer.from(digest, "hex"))).toString(),
+      },
+      carFile: join(f.root, "ens-page.car"),
+      ensConfig: { rpcUrl: "https://ethereum.example.invalid", keyLabel: "pirate-test", allowCreate: true, ens: "listener-test.eth" },
+    }, f.trust, f.signingKey)) + "\n", { mode: 0o600 });
     assert(clock);
     assert.equal(prior.live, undefined);
     assert.equal(prior.liveClient, undefined);
@@ -793,7 +809,7 @@ async function runInstalledTwoHopUpgrade(
     const generation = gen2.upgradePlan.generation + 1;
     const { artifactDigest, sourceDigest } = bootstrap.body;
     const derived = clock ? deriveWeb2SuccessorInputs({
-      ...(live ? { live } : {}),
+      ...(live ? { live, ensMirrorAdmissionSha256: hash(await readFile(newAdmission)) } : {}),
       maintenanceIntervalSeconds: 60, priorPolicy: prior, originalPlan: gen2.originalPlan,
       sourceHead: bootstrap.body.sourceHead, sourceTree: bootstrap.body.sourceTree,
       installedReleaseRoot: root, imageId: bootstrap.body.imageId, builtArtifacts: bootstrap.body,
@@ -838,12 +854,34 @@ async function runInstalledTwoHopUpgrade(
     );
 
     await withHopAgent(policy.body, bootstrap, gen2.originalPlan, async (agentConfig) => {
-      const config = await f.writeCliConfig({
+      const writeGen3 = (name: string, ensMirrorAdmissionFile?: string) => f.writeCliConfig({
         ...agentConfig, serviceConfigurationFile: boot.serviceConfigPath,
         priorPolicy: f.successorPolicy, successorBootstrap: bootstrap, successorPolicy: policy,
-        controllerApproval, readback,
-      }, join(f.root, "upgrade-gen3.json"));
+        controllerApproval, readback, ...(ensMirrorAdmissionFile ? { ensMirrorAdmissionFile } : {}),
+      }, join(f.root, name));
+      const config = await writeGen3("upgrade-gen3.json", live && newAdmission);
       const runGen3 = () => runOperatorCli(config, "upgrade");
+      if (live) {
+        // The policy names the bytes of the new admission. Without that file the
+        // ENS page would be switched off, so refuse while the old site runs.
+        const otherBytes = join(f.root, "ens-mirror-admission-other.json");
+        await writeFile(otherBytes, await readFile(newAdmission, "utf8") + "\n", { mode: 0o600 });
+        const before = await f.docker.readState();
+        for (const [file, code] of [
+          [undefined, "web2_upgrade_ens_admission_required"],
+          [otherBytes, "web2_upgrade_ens_admission_invalid"],
+          [join(f.root, "absent.json"), "web2_upgrade_ens_admission_invalid"],
+        ] as const) {
+          const refused = await runOperatorCli(await writeGen3("upgrade-gen3-refused.json", file), "upgrade");
+          assert.notEqual(refused.exitCode, 0, code);
+          assert.match(refused.stderr, new RegExp(code));
+        }
+        assert.equal((await f.docker.readState()).counts.stop, before.counts.stop);
+        for (const { path, sha256 } of gen2Files) assert.equal(hash(await readFile(path)), sha256, path);
+        // The finished switch names the new file. Until then, and after a return,
+        // gen2Files still hold the old one.
+        Object.assign(boot.gen1BackendConfigObj, { ensMirrorAdmissionFile: newAdmission });
+      }
       const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
 
       const checkLaunch = (launch: Web2LaunchConfiguration) => {

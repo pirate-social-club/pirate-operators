@@ -8,7 +8,6 @@ import {
   ENS_MIRROR_JOURNAL,
   MAX_JOURNAL_BYTES,
   mergePreservedMirrors,
-  mirrorsForNewPage,
   parseCheckedListenerReceipt,
   validateEnsMirrorConfig,
   validateJournal,
@@ -163,18 +162,19 @@ export async function readSignedWeb2EnsMirrorAdmission(input: {
   });
 }
 
-/** The pages that a site with an ENS name still needs in its list: the installed
- * one and the published one. They differ after an upgrade until the owner
- * publishes the new page. Without them the server cannot renew the record, and
- * the page refuses the site. Reads only. */
-export async function ensMirrorPagesInUse(input: {
+/** What a site with an ENS name uses now. `pages` are those that its list still
+ * needs, the installed one and the published one. They differ after an upgrade
+ * until the owner publishes the new page, and the server renews only a listed
+ * page. `publishedIpns` is the key in the server's own unsigned record. Reads
+ * only. */
+export async function ensMirrorInUse(input: {
   admissionFile: string;
   expectedSha256?: string;
   wizardDirectory: string;
   trust: TrustAnchor;
   installationId: string;
   canonicalOrigin: string;
-}): Promise<string[]> {
+}): Promise<{ installed: Web2EnsMirrorAdmission; pages: string[]; publishedIpns?: string }> {
   const admission = await readSignedWeb2EnsMirrorAdmission({ ...input, optional: false });
   const pages = new Set([admission!.receipt.rootCid]);
   let bytes: Buffer | undefined;
@@ -187,11 +187,13 @@ export async function ensMirrorPagesInUse(input: {
     // Nothing was published yet. Any other fault leaves the page unknown.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  let publishedIpns: string | undefined;
   if (bytes) {
-    const { published } = validateJournal(JSON.parse(bytes.toString("utf8")));
+    const { published, createdIpns } = validateJournal(JSON.parse(bytes.toString("utf8")));
     if (published) pages.add(published.rootCid);
+    publishedIpns = published?.ipns ?? createdIpns ?? undefined;
   }
-  return [...pages];
+  return { installed: admission!, pages: [...pages], ...(publishedIpns ? { publishedIpns } : {}) };
 }
 
 /** Reviewed release-binding consumer for COMMUNITY_MIRRORS_JSON. Preserves all
@@ -199,14 +201,12 @@ export async function ensMirrorPagesInUse(input: {
  * supplied) and appends the checked immutable rootCid through
  * deriveWeb2SuccessorInputs without mutating signed releases. A prior policy
  * that names its admission file needs the digest of the new file, because the
- * inherited one would switch the mirror off. With the pages in use, from
- * ensMirrorPagesInUse, a full list makes room for the new page. */
+ * inherited one would switch the mirror off. */
 export function deriveWeb2EnsMirrorSuccessorInputs(
   baseInputs: Omit<Parameters<typeof deriveWeb2SuccessorInputs>[0], "mirrors">,
   admission: Web2EnsMirrorAdmission,
   activeMirrors: readonly string[] = [],
   admissionSha256?: string,
-  pagesInUse?: readonly string[],
 ) {
   insist(
     admissionSha256 === undefined
@@ -229,9 +229,10 @@ export function deriveWeb2EnsMirrorSuccessorInputs(
     409,
   );
   const existingMirrors = extractConfiguredMirrors(baseInputs.priorPolicy.graph);
-  const mirrors = pagesInUse
-    ? mirrorsForNewPage([...existingMirrors, ...activeMirrors], pagesInUse, verified.receipt.rootCid)
-    : mergePreservedMirrors([existingMirrors, activeMirrors], verified.receipt.rootCid);
+  const mirrors = mergePreservedMirrors(
+    [existingMirrors, activeMirrors],
+    verified.receipt.rootCid,
+  );
   const derived = deriveWeb2SuccessorInputs({
     ...baseInputs,
     mirrors,

@@ -875,6 +875,16 @@ test("verifies signed admission, opens production mirror, derives successor mirr
     fx.rootCid,
   ]);
 
+  // Another list changes nothing else that the site is reached or signed in by:
+  // its https address, its allowed origins and its ingress do not come from it.
+  const { applicationBindings: _next, releaseRoot: _root, schemaPath: _schema, migrationPlanFile: _plan, ...graphAfter } =
+    derived.successorPolicyBody.graph;
+  const { applicationBindings: _before, releaseRoot: _oldRoot, schemaPath: _oldSchema, migrationPlanFile: _oldPlan, ...graphBefore } =
+    fakePolicy.graph;
+  assert.deepEqual(graphAfter, graphBefore);
+  assert.equal(derived.successorPolicyBody.origin, fakePolicy.origin);
+  assert.deepEqual(derived.successorPolicyBody.ingress, fakePolicy.ingress);
+
   // Mismatched communityId in originalPlan.draft.enrollment.communityId is refused.
   const wrongCommunityPlan = {
     ...originalPlan,
@@ -2342,25 +2352,34 @@ test("after an upgrade the published page is renewed until the owner publishes t
   assert.deepEqual(renewed, [next.rootCid, next.rootCid]);
 });
 
-test("a full list drops its oldest entries and never a page in use", async () => {
+test("a full list drops our own oldest page first and never a page in use", async () => {
   const pages = await Promise.all(Array.from({ length: 20 }, async (_, n) =>
     CID.createV1(0x70, await sha256.digest(new TextEncoder().encode(`page-${n}`))).toString()));
-  const full = pages.slice(0, 16), next = pages[16]!, installed = full[15]!;
+  const full = pages.slice(0, 16), next = pages[16]!, installed = full[15]!, published = full[0]!;
+  const without = (...gone: string[]) => [...full.filter((page) => !gone.includes(page)), next];
 
-  // The published page is the oldest entry, so the second oldest goes.
-  assert.deepEqual(mirrorsForNewPage(full, [installed, full[0]!], next), [full[0], ...full.slice(2), next]);
-  // Two pages missing from a full list need two places.
-  assert.deepEqual(mirrorsForNewPage(full, [pages[17]!], next), [...full.slice(2), pages[17], next]);
+  // One old page of ours goes, although the owner's addresses are older.
+  assert.deepEqual(mirrorsForNewPage(full, [installed, published], next, [full[7]!, installed, published]), without(full[7]!));
+  // Two of ours: the list decides which is older, not the order of the records.
+  assert.deepEqual(mirrorsForNewPage(full, [installed], next, [full[9]!, full[4]!]), without(full[4]!));
+  // Only the owner's addresses are left, so the oldest of them goes.
+  assert.deepEqual(mirrorsForNewPage(full, [installed, published], next, [installed, published]), without(full[1]!));
+  // Two places are needed: ours first, then the owner's.
+  assert.deepEqual(mirrorsForNewPage(full, [pages[17]!], next, [full[5]!]),
+    [...full.filter((page) => page !== full[5] && page !== full[0]), pages[17], next]);
   // With room, or with the same page again, everything stays as it was.
-  assert.deepEqual(mirrorsForNewPage(full.slice(0, 15), [full[0]!], next), [...full.slice(0, 15), next]);
-  assert.deepEqual(mirrorsForNewPage(full, [installed], installed), full);
-  assert.deepEqual(mirrorsForNewPage([], [], next), [next]);
+  assert.deepEqual(mirrorsForNewPage(full.slice(0, 15), [published], next, full), [...full.slice(0, 15), next]);
+  assert.deepEqual(mirrorsForNewPage(full, [installed], installed, full), full);
+  assert.deepEqual(mirrorsForNewPage([], [], next, []), [next]);
 
-  // Twenty upgrades in a row, with the first page still the published one.
-  let list = [pages[0]!];
-  for (let n = 1; n < pages.length; n++) {
-    list = mirrorsForNewPage(list, [pages[n - 1]!, pages[0]!], pages[n]!);
+  // Many upgrades in a row, with the first page still the published one and one
+  // address of the owner that stays all the time.
+  const owner = pages[1]!;
+  let list = [pages[0]!, owner];
+  for (let n = 2; n < pages.length; n++) {
+    const before = n === 2 ? pages[0]! : pages[n - 1]!;
+    list = mirrorsForNewPage(list, [before, pages[0]!], pages[n]!, pages.filter((page) => page !== owner));
     assert.ok(list.length <= 16);
-    for (const page of [pages[0]!, pages[n - 1]!, pages[n]!]) assert.ok(list.includes(page));
+    for (const page of [pages[0]!, owner, before, pages[n]!]) assert.ok(list.includes(page));
   }
 });
