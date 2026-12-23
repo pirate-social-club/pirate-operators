@@ -262,7 +262,13 @@ export interface RewardChain {
   transfer(
     profile: RewardsProfile,
     hash: string,
-    expected: { sender: string; recipient: string; amountAtomic: string },
+    /** Without a log index, two equal transfers in one transaction are refused. */
+    expected: {
+      sender: string;
+      recipient: string;
+      amountAtomic: string;
+      logIndex?: number;
+    },
   ): Promise<ConfirmedTransfer | null>;
   /** Confirmed incoming transfers only, never a client assertion about a reserve balance. */
   incoming(
