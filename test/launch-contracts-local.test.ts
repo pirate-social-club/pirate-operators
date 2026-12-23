@@ -41,7 +41,7 @@ async function freePort() {
 }
 
 for (const included of [false, true]) test(included
-  ? "a stalled safe head allows initial Learning inclusion but cannot qualify canonical Dance output"
+  ? "both real contracts are deployed and proven at inclusion while the safe head stalls"
   : "the command deploys and proves both real contracts on a local chain", { timeout: 120_000 }, async (t) => {
   const url = `http://127.0.0.1:${await freePort()}`;
   const anvil = spawn("anvil", [
@@ -140,9 +140,10 @@ for (const included of [false, true]) test(included
 
   // Local time follows the local chain, and the test decides which block is safe.
   let safe = await client.getBlockNumber(), now = 0;
+  const tick = async () => { now = (Number((await client.getBlock()).timestamp) + 30) * 1000; };
   const advance = async () => {
     safe = await client.getBlockNumber();
-    now = (Number((await client.getBlock({ blockNumber: safe })).timestamp) + 30) * 1000;
+    await tick();
   };
   const ports = {
     clock: () => now,
@@ -156,35 +157,29 @@ for (const included of [false, true]) test(included
     launchContractsMain(["--action", action, ...args], ports) as Promise<Record<string, any>>;
   const states: string[] = [];
   async function deployStep(step: "learning" | "dance", own: object) {
-    const provisional = included && step === "learning";
-    const reviewed = { ...terms, step, ...own };
-    if (included && step === "dance") {
-      const refused = await save("unsafe-dance", "terms", { ...reviewed, confirmation: "included" });
-      await assert.rejects(run("prepare", ["--step", step, ...inputs, ...refused, ...planFile]), /launch_contract_dance_requires_safe/);
-    }
     const files = ["--step", step, ...inputs, ...await save(`terms-${step}`, "terms", {
-      ...reviewed, ...(provisional ? { confirmation: "included" } : {}),
+      ...terms, step, ...own, ...(included ? { confirmation: "included" } : {}),
     }), ...planFile];
-    await advance();
+    await (included ? tick() : advance());
     const { operationDigest } = await run("prepare", files);
     const { reviewDigest } = await run("review", ["--operation", operationDigest, ...files]);
     const sent = await run("send", ["--approve", reviewDigest, ...files]);
     assert.equal(sent.state, "sent", JSON.stringify(sent));
     const receipt = await settled(sent.transactionHash);
     // The contract exists in the latest block, but that block is not safe yet.
-    if (!provisional) {
+    if (!included) {
       assert.equal((await run("verify", files)).state, "waiting");
       await advance();
     }
     const verified = await run("verify", files);
-    if (provisional) {
+    if (included) {
       assert.equal(verified.safe, undefined);
       assert.ok(BigInt(verified.included.number) > safe);
       assert.equal(verified.blockHash, receipt.blockHash);
     }
     states.push(verified.state);
     assert.equal(verified.state, "verified");
-    return { verified, receipt };
+    return { verified, receipt, files };
   }
   const beforeLearning = await request("evm_snapshot");
   const learning = await deployStep("learning", { danceReserveWei: "30000000000000" });
@@ -196,14 +191,19 @@ for (const included of [false, true]) test(included
     const raw = await request("eth_getRawTransactionByHash", [hash]);
     assert.equal(await request("evm_revert", [beforeLearning]), true);
     await request("anvil_mine", ["0x3"]);
-    const files = ["--step", "dance", ...inputs, ...await save("terms-early-dance", "terms", {
-      ...terms, step: "dance", danceReserveWei: "0", gas: "12500000" }), ...planFile];
+    const early = { ...terms, step: "dance", danceReserveWei: "0", gas: "12500000" };
+    const files = ["--step", "dance", ...inputs, ...await save("terms-early-dance", "terms", early), ...planFile];
+    const atInclusion = ["--step", "dance", ...inputs,
+      ...await save("terms-early-included-dance", "terms", { ...early, confirmation: "included" }), ...planFile];
     await advance();
-    await assert.rejects(run("prepare", files), /launch_contract_learning_not_verified/);
+    for (const own of [files, atInclusion])
+      await assert.rejects(run("prepare", own), /launch_contract_learning_not_verified/);
     assert.equal(await request("eth_sendRawTransaction", [raw]), hash);
     const moved = await settled(hash);
     assert.notEqual(moved.blockHash, learning.receipt.blockHash);
-    // Included, but the safe guard for Dance still holds.
+    // Dance can follow at once, in the block after Learning. Terms without the option still wait.
+    await tick();
+    assert.equal((await run("prepare", atInclusion)).state, "prepared");
     await assert.rejects(run("prepare", files), /launch_contract_learning_not_verified/);
     await assert.rejects(record("settled-learning"), { code: "ENOENT" });
     await advance();
@@ -224,6 +224,7 @@ for (const included of [false, true]) test(included
     await writeFile(settledFile, kept);
     learning.receipt = moved;
   }
+  const beforeDance = await request("evm_snapshot");
   const dance = await deployStep("dance", { danceReserveWei: "0", gas: "12500000" });
 
   const onChain = await client.readContract({
@@ -265,6 +266,24 @@ for (const included of [false, true]) test(included
     },
   });
   assert.deepEqual(await before("nested"), refused("result_format_unexpected"));
+
+  if (included) {
+    // Asked again, the same block still counts and safe has still not reached it.
+    assert.equal((await run("verify", dance.files)).resultSha256, dance.verified.resultSha256);
+    assert.ok(dance.receipt.blockNumber > safe);
+    // The network replaces that block. Dance then stores another block number,
+    // so it is not the reviewed contract, and nothing saved may change.
+    const hash = dance.verified.transactionHash as Hex, raw = await request("eth_getRawTransactionByHash", [hash]);
+    assert.equal(await request("evm_revert", [beforeDance]), true);
+    await request("anvil_mine", ["0x3"]);
+    await tick();
+    assert.equal((await run("verify", dance.files)).state, "unknown");
+    assert.equal(await request("eth_sendRawTransaction", [raw]), hash);
+    assert.notEqual((await settled(hash)).blockNumber, dance.receipt.blockNumber);
+    await tick();
+    await assert.rejects(run("verify", dance.files), /launch_contract_record_changed/);
+    assert.deepEqual(await readFile(dance.verified.resultFile), saved);
+  }
 
   t.diagnostic(JSON.stringify({
     states, learningGas: String(learning.receipt.gasUsed), danceGas: String(dance.receipt.gasUsed),

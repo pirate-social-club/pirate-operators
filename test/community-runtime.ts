@@ -103,6 +103,36 @@ export async function communityRuntime(
   }
 }
 
+/** Every installed database has this table too. The public song list reads it. */
+export async function applyCatalogObligations(db: D1Database) {
+  const sql = await readFile(new URL("../packages/community/catalog-obligation.sql", import.meta.url), "utf8");
+  await runRetainedBatch(
+    db,
+    sql
+      .replace(/^--.*$/gm, "")
+      .split(/;\s*(?=CREATE\s|$)/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => db.prepare(part)),
+  );
+}
+
+/** The installed tables that hold the application's original and its sign-ins,
+ * without the checks that native-business.sql makes before it creates them. */
+export async function applyNativeBusiness(db: D1Database) {
+  // A sign-in's record may refer to uploaded media.
+  await apply(db, "0015_community_media.sql");
+  const sql = await readFile(new URL("../packages/community/native-business.sql", import.meta.url), "utf8");
+  await runRetainedBatch(
+    db,
+    sql
+      .split("-- native-transition-statement")
+      .map((part) => part.trim())
+      .filter((part) => /^CREATE (?:TABLE|TRIGGER) native_(?!application_transition_guard)/.test(part))
+      .map((part) => db.prepare(part)),
+  );
+}
+
 async function apply(db: D1Database, name: string) {
   const statements = await migrationStatements(name);
   await runRetainedBatch(
