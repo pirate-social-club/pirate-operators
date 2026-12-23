@@ -35,7 +35,12 @@ type HostPhase =
   | { phase: "blocked"; ending: LiveEndingText };
 
 /** Before the live starts: what stopped it, and what Try again does. */
-type Stall = LiveEndingText & { readonly retry: "camera" | "start" };
+type Stall = LiveEndingText & (
+  | { readonly retry: "camera" }
+  /** `host` is the live that this start knew of. */
+  | { readonly retry: "start"; readonly host: ActiveLiveHost | null });
+const sameHost = (a: ActiveLiveHost | null, b: ActiveLiveHost | null) =>
+  a?.id === b?.id && a?.revision === b?.revision && a?.interrupted === b?.interrupted;
 const CAMERA_OFF: Stall = {
   title: "Camera is off", line: "Allow camera and microphone, then try again.", retry: "camera",
 };
@@ -129,6 +134,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const [encoderStoppedAtMs, setEncoderStoppedAtMs] = createSignal<number>();
   const [error, setError] = createSignal("");
   const [stall, setStall] = createSignal<Stall | null>(null);
+  function stallStart(host: ActiveLiveHost | null, ending: LiveEndingText) {
+    // The form shows this once a newer read changes what the host can do.
+    setError(`${ending.title}. ${ending.line}`);
+    setStall({ ...ending, retry: "start", host });
+  }
   const [confirmEnd, setConfirmEnd] = createSignal(false);
   let closeTrigger: HTMLButtonElement | undefined;
   function leaveCamera(ending: LiveEndingText) {
@@ -474,9 +484,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
           return;
         }
         setHost({ phase: "preview" });
-        setStall(reason === "live_capture_requires_camera_and_microphone"
-          ? CAMERA_OFF
-          : { title: "Couldn’t go live", line: "Check your connection, then try again.", retry: "start" });
+        if (reason === "live_capture_requires_camera_and_microphone") setStall(CAMERA_OFF);
+        else stallStart(prior, { title: "Couldn’t go live", line: "Check your connection, then try again." });
         void refreshActive();
         return;
       }
@@ -523,7 +532,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         // If End was not confirmed, keep this page’s capture ID for retry.
         if (ended?.state !== "ended") {
           setHost({ phase: "preview" });
-          setStall({ title: "Couldn’t go live", line: "Try again on this page.", retry: "start" });
+          stallStart(prior, { title: "Couldn’t go live", line: "Try again on this page." });
           return;
         }
         leaveCamera({
@@ -550,11 +559,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         return;
       }
       setHost({ phase: "preview" });
-      setStall({ retry: "start", ...(failure instanceof LiveStorageCheckFailed
+      stallStart(prior, failure instanceof LiveStorageCheckFailed
         ? { title: "Couldn’t check the purchase", line: "Nothing started." }
         : prior
           ? { title: "Couldn’t resume", line: "Check your other page." }
-          : { title: "Couldn’t go live", line: "Try again in a moment." }) });
+          : { title: "Couldn’t go live", line: "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }
   };
@@ -562,6 +571,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const stopped = stall();
     if (!stopped) return;
     setStall(null);
+    setError("");
     if (stopped.retry === "start") return void goLive();
     // A kept track of a camera that stopped would hold the device.
     stopTracks(stream()?.getTracks() ?? []);
@@ -835,6 +845,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const state = host();
     return state.phase === "ended" && state;
   };
+  const stalled = () => {
+    const stopped = stall();
+    if (!stopped || phase() !== "preview") return false;
+    return (stopped.retry === "camera" || sameHost(stopped.host, previous())) && stopped;
+  };
   const blocked = () => {
     const state = host();
     return state.phase === "blocked" && state.ending;
@@ -873,7 +888,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             </div>
           )}
         </Match>
-        <Match when={phase() === "preview" && stall()}>
+        <Match when={stalled()}>
           {(stopped) => (
             <LiveEnding action="Try again" line={stopped().line} onAction={tryAgain} onClose={props.onClose}
               phase={phase()} phone={phone()} title={stopped().title} />
@@ -892,7 +907,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
             }
           }}
         >
-          <ModalHeader class="max-sm:text-center">
+          <ModalHeader class="max-sm:pe-0 max-sm:text-center">
             <ModalTitle>End live?</ModalTitle>
             <ModalDescription>It stops for everyone.</ModalDescription>
           </ModalHeader>
