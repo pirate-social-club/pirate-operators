@@ -173,6 +173,13 @@ async function home(options: Home = {}) {
           })
         : json(res, { error: "session_required" }, 401);
     if (path === "/api/media/feed") {
+      const linked = url.searchParams.get("video");
+      if (linked) {
+        const video = pages.flat().find(({ id }) => id === linked);
+        return video
+          ? json(res, { version: MEDIA_VERSION, items: [video], cursor: null })
+          : json(res, { error: "media_unavailable" }, 410);
+      }
       const at = Number(url.searchParams.get("cursor"));
       return json(res, {
         version: MEDIA_VERSION,
@@ -893,34 +900,127 @@ for (const [screen, viewport] of Object.entries(screens)) {
       expect(site.requests).not.toContain("/api/media/feed?cursor=2");
     });
 
-    test("sharing says what its link opens", async ({ page }) => {
-      const shared = () =>
-        page.evaluate(() => (window as unknown as { shared: unknown }).shared);
+    test("a shared link opens that video first, and the others follow", async ({ page }) => {
       await page.addInitScript(() => {
         navigator.share = async (data) => {
           Object.assign(window, { shared: data });
         };
       });
-      const down = new Set<string>();
-      await using site = await home({ down });
+      await using site = await home();
       await page.goto(site.origin);
       await plays(page, 1).toBe(true);
-      await post(page, 1).getByRole("button", { name: "Share song" }).click();
-      await expect.poll(shared).toEqual({
-        title: "Harbor Signal",
-        url: `${site.origin}/#song-${SONGS[0]!.postId}`,
+      await post(page, 1).getByRole("button", { name: "Share video" }).click();
+      await expect
+        .poll(() => page.evaluate(() => (window as unknown as { shared: unknown }).shared))
+        .toEqual({ title: "Harbor Signal", url: `${site.origin}/#video-${VIDEOS[0]!.id}` });
+
+      // One from the second page, opened by somebody who was not here before.
+      await page.goto("about:blank");
+      await page.goto(`${site.origin}/#video-${VIDEOS[4]!.id}`);
+      await expect(post(page, 5)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 5).toBe(true);
+      await swipe(page, 1);
+      for (const next of [2, 3, 4, 6]) await swipe(page, next);
+      await expect(post(page, 5)).toHaveCount(1);
+
+      // Another link in the same tab, then Home itself.
+      await go(page, `#video-${VIDEOS[5]!.id}`);
+      await expect(post(page, 6)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 6).toBe(true);
+      await go(page, "#/");
+      await expect(post(page, 6)).toHaveCount(0);
+      await expect(videos(page)).toBeVisible();
+    });
+
+    test("Back to a shared link shows the video that was left, a new link its own", async ({ page }) => {
+      await using site = await home();
+      await page.goto(`${site.origin}/#video-${VIDEOS[4]!.id}`);
+      await plays(page, 5).toBe(true);
+      await swipe(page, 1);
+      await swipe(page, 2);
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      await page.goBack();
+      await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 2).toBe(true);
+      await go(page, `#video-${VIDEOS[5]!.id}`);
+      await expect(post(page, 6)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 6).toBe(true);
+    });
+
+    test("removing another video keeps the linked one, and removing that one is not called missing", async ({ page }) => {
+      const wallet = `0x${"a".repeat(40)}`;
+      await using site = await home({
+        signedIn: true, sessionWallet: wallet, controller: wallet, capabilities: { publicVideo: true },
       });
-      // A song nobody has found leaves only the community to share.
-      down.add("/.well-known/pirate-community.json");
-      await page.reload();
+      const remove = async (n: number) => {
+        await post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true }).click();
+        await page.locator('[data-media-more-row="revoke"]').filter({ visible: true }).click();
+        await page.getByRole("dialog").getByRole("button", { name: "Confirm removal", exact: true }).click();
+        await expect(page.getByRole("dialog")).toBeHidden();
+        await expect(post(page, n)).toHaveCount(0);
+      };
+      await page.goto(`${site.origin}/#video-${VIDEOS[4]!.id}`);
+      await plays(page, 5).toBe(true);
+      await swipe(page, 1);
+      await remove(1);
+      await expect(post(page, 5)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 5).toBe(true);
+      await remove(5);
+      await plays(page, 2).toBe(true);
+      await expect(page.getByText("This video isn’t here.")).toHaveCount(0);
+    });
+
+    test("a link to a video that is gone says so, and a lost answer is not called gone", async ({ page }) => {
+      const down = new Set<string>(),
+        gone = `/#video-${VIDEOS[4]!.id}`;
+      await using site = await home({ down, pages: [VIDEOS.slice(0, 3)] });
+      await page.goto(site.origin + gone);
+      await expect(page.getByText("This video isn’t here.")).toBeVisible();
       await plays(page, 1).toBe(true);
-      await post(page, 1)
-        .getByRole("button", { name: "Share community" })
-        .click();
-      await expect.poll(shared).toEqual({
-        title: "Harbor Sound",
-        url: `${site.origin}/`,
+
+      site.pages.push([VIDEOS[4]!]);
+      const lost = `/api/media/feed?video=${VIDEOS[4]!.id}`;
+      down.add(lost);
+      await page.goto("about:blank");
+      await page.goto(site.origin + gone);
+      await expect(page.getByText("Couldn’t load the feed")).toBeVisible();
+      await expect(page.getByText("This video isn’t here.")).toHaveCount(0);
+      down.delete(lost);
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(post(page, 5)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 5).toBe(true);
+    });
+
+    test("a video names its author and leads to their profile", async ({ page }) => {
+      const named = `0x${"7".repeat(64)}`,
+        unnamed = `0x${"8".repeat(64)}`;
+      await page.route("**/api/public/authors?**", (route) => {
+        const ids = new URL(route.request().url()).searchParams.get("ids")!.split(",");
+        return route.fulfill({
+          json: {
+            schema: "pirate.community-profile-list/1", communityId: COMMUNITY,
+            profiles: ids.map((id) => ({
+              schema: "pirate.community-profile/1", communityId: COMMUNITY, authorId: id, revision: 1,
+              displayName: id === named ? "Harbor singer" : null, bio: null, avatarRef: null, coverRef: null,
+              createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
+            })),
+          },
+        });
       });
+      await using site = await home({
+        pages: [[{ ...VIDEOS[0]!, authorId: named }, { ...VIDEOS[1]!, authorId: unnamed }, VIDEOS[2]!]],
+      });
+      await page.goto(site.origin);
+      await plays(page, 1).toBe(true);
+      await expect(post(page, 1).locator("[data-feed-author]")).toHaveText("Harbor singer");
+      // One without a name has the generated one, and no profile to open.
+      await expect(post(page, 2).locator("[data-feed-author]")).not.toBeEmpty();
+      await expect(post(page, 2).locator('[data-feed-action="author"]')).toHaveCount(0);
+      // From before authors were recorded: nobody is named.
+      await expect(post(page, 3).locator("[data-feed-author]")).toHaveCount(0);
+      await post(page, 1).getByRole("button", { name: "Open Harbor singer" }).click();
+      await expect.poll(() => new URL(page.url()).hash).toBe(`#profile-${named}`);
     });
 
     test("a notice on Home covers the video and moves nothing", async ({

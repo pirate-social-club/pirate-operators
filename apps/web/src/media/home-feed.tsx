@@ -4,6 +4,7 @@ import { reportContent, shareCommunityLink } from "../shell/reference/community-
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
 import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
+import type { AuthorJoin } from "../shell/decentralized-adapter.ts";
 import type { KeptFeed } from "./kept-feed.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
 import {
@@ -19,8 +20,11 @@ export function HomeFeed(props: {
   /** As the community feed lists them. Home shows only one that is on, and its
    * replay in the same place if it ends meanwhile. */
   livePosts?: readonly PublicLivePostView[];
-  /** The name shown for an author. */
-  nameOf?: (authorId: string) => string | undefined;
+  /** How an author is shown: their name, picture and profile. */
+  authorOf?: (authorId: string) => AuthorJoin | undefined;
+  /** The video a shared link names. */
+  linked?: string;
+  onItems?: (items: readonly MediaFeedItem[]) => void;
   communityName?: string;
   activities: (postId: string) => readonly FeedActivity[];
   navigate: (href: string) => void;
@@ -85,7 +89,15 @@ export function HomeFeed(props: {
       <MediaFeed
         client={client}
         live={broadcast()}
-        liveHost={broadcast()?.authorId && props.nameOf?.(broadcast()!.authorId!)}
+        liveHost={broadcast()?.authorId && props.authorOf?.(broadcast()!.authorId!)?.handle}
+        linked={props.linked}
+        onItems={props.onItems}
+        authorOf={(item) => {
+          const author = item.authorId && props.authorOf?.(item.authorId);
+          if (!author || !author.handle) return undefined;
+          const { handle, avatarSrc, href } = author;
+          return { handle, avatarSrc, open: href ? () => props.navigate(href) : undefined };
+        }}
         community={props.communityName}
         startAt={props.startAt}
         kept={props.kept}
@@ -101,6 +113,9 @@ export function HomeFeed(props: {
             ? (item) => moderation.requestRevoke(item)
             : undefined
         }
+        onShare={(item) =>
+          void shareCommunityLink(`${location.origin}/#video-${item.id}`, item.title)
+        }
         onReport={
           reportUrl()
             ? (item) =>
@@ -110,23 +125,6 @@ export function HomeFeed(props: {
                 )
             : undefined
         }
-        share={(item) => {
-          const postId = posts().get(item.songKey);
-          return postId
-            ? {
-                label: "Share song",
-                open: () =>
-                  void shareCommunityLink(
-                    `${location.origin}/#song-${postId}`,
-                    item.title,
-                  ),
-              }
-            : {
-                label: "Share community",
-                open: () =>
-                  void shareCommunityLink(`${location.origin}/`, document.title),
-              };
-        }}
         onBrowse={() => props.navigate("/#/community")}
         moreBelowHeader={props.moreBelowHeader}
         refreshKey={(props.refreshKey ?? 0) + localRefresh()}

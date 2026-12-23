@@ -12,6 +12,7 @@ import {
 test("native fragment views preserve song permalinks and refuse unknown destinations", () => {
   for (const hash of ["", "#/"]) assert.equal(appView(hash), "home");
   assert.equal(appView("#song-0x123"), "song");
+  assert.equal(appView("#video-00000000-0000-4000-8000-000000000001"), "home");
   assert.equal(appView("#/join"), "community");
   for (const view of [
     "community",
@@ -27,6 +28,7 @@ test("native fragment views preserve song permalinks and refuse unknown destinat
     "#/wallet",
     "#/songs/unknown",
     "#app-content",
+    "#video-1",
   ])
     assert.equal(appView(hash), "missing");
 });
