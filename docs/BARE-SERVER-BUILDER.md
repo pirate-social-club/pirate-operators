@@ -358,7 +358,7 @@ Everything above assumes an empty server. A server with an older site is a reuse
 7. A stopped server does not stop its cloud Worker. Block the old recognition writer and prove that it is blocked before the new site takes the catalog.
 8. If the storage proxy serves one site, change its feed, token hash and origin together. The old site’s uploads and replays stop then.
 9. Never reboot while a parked site’s units are still enabled, even if they were stopped long ago. They would take ports 80 and 443 at boot. Check all of them, not only the latest. Also do not reboot between parking and the end of setup, because a reboot clears `/run`.
-10. Check free space again after parking and before the copy starts. A parked site keeps its image, release and data, so a server that had room once may not have it now. You need [the space listed above](BARE-SERVER-GUIDE.md#step-3-prepare-the-server) plus the 2 GB reserve. If it is short, stop and agree with the reviewer on what may go. Never remove a parked site’s files to make room.
+10. Check free space again after parking and before the copy starts. A parked site keeps its image, release and data, so a server that had room once may not have it now. You need [the space listed above](BARE-SERVER-GUIDE.md#step-3-prepare-the-server) which includes 6 GB to spare. If it is short, stop and agree with the reviewer on what may go. Never remove a parked site’s files to make room.
 
 Run the parking commands one at a time, and continue only when each result is right. Before the first, confirm that no post, upload or broadcast is in progress. `OLD_CONTROL` and `OLD_INPUTS` are the old site’s `control` and `inputs` directories. In the last list, no unit of an old site may appear.
 

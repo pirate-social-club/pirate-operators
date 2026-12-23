@@ -116,16 +116,16 @@ test("setup prints free and required space for each filesystem and refuses a sho
   const one = (free: number) => Object.fromEntries(["s", "k", "lib", "release", "state", "docker", "containerd"].map(name => [name, [1, free]]));
   const all = [site, at("release/gen1", "state"), keys, library, at("docker", "containerd")].join(", ");
 
-  // Shipment 3, tools 1, release 1, image 4 and 2 to spare. The image counts once.
-  const short = await start("main", one(10.5 * GIB));
-  assert.deepEqual(short.space, [all + ": 10.5 GiB free, 11.0 GiB required"]);
-  assert.deepEqual(short.error, { error: "disk_space_insufficient", filesystems: [all + ": 10.5 GiB free, 11.0 GiB required, 512 MiB short"], remedy });
+  // Shipment 3, tools 1, release 1, image 4 and 6 to spare. The image counts once.
+  const short = await start("main", one(14.5 * GIB));
+  assert.deepEqual(short.space, [all + ": 14.5 GiB free, 15.0 GiB required"]);
+  assert.deepEqual(short.error, { error: "disk_space_insufficient", filesystems: [all + ": 14.5 GiB free, 15.0 GiB required, 512 MiB short"], remedy });
   assert.deepEqual(await readdir(base), ["shipment"]);
 
   const apart = { s: [1, 100 * GIB], k: [1, 100 * GIB], lib: [1, 100 * GIB], release: [2, 100 * GIB], state: [3, 100 * GIB],
     docker: [4, 100 * GIB], containerd: [5, 100 * GIB] };
-  const needs = { s: ["6.0", [site, keys, library].join(", ")], release: ["3.0", at("release/gen1")], state: ["2.0", at("state")],
-    docker: ["6.0", at("docker")], containerd: ["6.0", at("containerd")] } as const;
+  const needs = { s: ["10.0", [site, keys, library].join(", ")], release: ["7.0", at("release/gen1")], state: ["6.0", at("state")],
+    docker: ["10.0", at("docker")], containerd: ["10.0", at("containerd")] } as const;
   for (const [name, [size, folders]] of Object.entries(needs)) {
     const refused = await start("main", { ...apart, [name]: [apart[name as keyof typeof apart][0], GIB],
       ...(name === "s" ? { k: [1, GIB], lib: [1, GIB] } : {}) });
@@ -142,7 +142,7 @@ test("setup prints free and required space for each filesystem and refuses a sho
   const journal = join(base, "s/a-example/steps.json"), saved = await readFile(journal, "utf8");
   assert.equal((await start("main", one(GIB))).error.error, "disk_space_insufficient");
   assert.equal(await readFile(journal, "utf8"), saved);
-  assert.deepEqual((await start("main", one(11.1 * GIB))).error, passed);
+  assert.deepEqual((await start("main", one(15.1 * GIB))).error, passed);
   // Nothing large is left to write once the release is installed.
   await writeFile(journal, JSON.stringify({ ...JSON.parse(saved), install: true }));
   const later = await start("main", one(0));
