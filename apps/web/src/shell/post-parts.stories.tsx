@@ -105,7 +105,7 @@ export const PlaybackFailureArabic: Story = {
 const broadcastTitle = "Friday studio session";
 const postUrl = "/posts/friday-studio-session/";
 
-function BroadcastCard(props: { state: "live" | "ended" }) {
+function BroadcastCard(props: { state: "live" | "ended"; replay?: "preparing" | "ended" }) {
   const now = Date.now();
   const [post] = projectSongPosts({
     schema: "pirate.community-feed/1",
@@ -121,6 +121,7 @@ function BroadcastCard(props: { state: "live" | "ended" }) {
       startedAtMs: now - 3_600_000,
       endedAtMs: props.state === "ended" ? now - 60_000 : undefined,
       replayUntilMs: now + 72 * 3_600_000,
+      replay: props.replay,
     }],
   });
   if (!post) throw new Error("Missing broadcast fixture");
@@ -131,10 +132,10 @@ function BroadcastCard(props: { state: "live" | "ended" }) {
   );
 }
 
-async function checkBroadcast(canvasElement: HTMLElement, badge: "Live" | "Replay") {
+async function checkBroadcast(canvasElement: HTMLElement, badge: "Live" | "Replay" | "Live ended", line = "") {
   const post = within(within(canvasElement).getByRole("article"));
   await expect(post.getByText("Community live")).toBeVisible();
-  const link = post.getByRole("link", { name: `${badge} ${broadcastTitle}` });
+  const link = post.getByRole("link", { name: `${badge} ${broadcastTitle}${line && ` ${line}`}` });
   await expect(link).toHaveAttribute("href", postUrl);
   await expect(post.queryByRole("group", { name: "Post actions" })).toBeNull();
 }
@@ -147,6 +148,16 @@ export const LivePost: Story = {
 export const ReplayPost: Story = {
   render: () => <BroadcastCard state="ended" />,
   play: ({ canvasElement }) => checkBroadcast(canvasElement, "Replay"),
+};
+
+export const ReplayPreparing: Story = {
+  render: () => <BroadcastCard state="ended" replay="preparing" />,
+  play: ({ canvasElement }) => checkBroadcast(canvasElement, "Live ended", "Preparing the replay"),
+};
+
+export const ReplayEnded: Story = {
+  render: () => <BroadcastCard state="ended" replay="ended" />,
+  play: ({ canvasElement }) => checkBroadcast(canvasElement, "Replay", "This replay has ended."),
 };
 
 export const TextPost: Story = {
