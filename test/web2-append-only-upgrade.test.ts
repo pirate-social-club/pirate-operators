@@ -15,7 +15,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -35,6 +35,7 @@ import { scanSessionDescendants } from "../deploy/linux/backend-command.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
 import {
   parseTopLevelAdditiveSqlStatement,
+  REVIEWED_APPEND_ONLY_MIGRATIONS,
   validateAppendOnlyMigrationTransition,
 } from "../deploy/linux/web2-append-only-migrations.ts";
 import {
@@ -87,7 +88,9 @@ function buildMigrationPlanDoc(options: {
   privateDance: boolean;
   studyGraderV5?: boolean;
   liveSwarm?: boolean;
+  livePaid?: boolean;
   quicknet?: boolean;
+  drawingSender?: boolean;
   frozenSchema: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
@@ -109,7 +112,9 @@ function buildMigrationPlanDoc(options: {
     dance: true,
     ...(options.privateDance ? { privateDance: true } : {}),
     ...(options.liveSwarm ? { liveSwarm: true } : {}),
+    ...(options.livePaid ? { livePaid: true } : {}),
     ...(options.quicknet ? { quicknet: true } : {}),
+    ...(options.drawingSender ? { drawingSender: true } : {}),
     ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
   });
   const migrations = JSON.parse(
@@ -450,7 +455,7 @@ test("Live and Quicknet together preserve the installed Study v5 Dance selection
   }
 });
 
-test("the pair requires an installed, unchanged 0028 without legacy Live and cannot be split or reordered", async () => {
+test("the pair requires an unchanged 0028 without legacy Live, and Quicknet cannot step over Live", async () => {
   const plans = liveQuicknetPlans(false);
   const prior = plans.prior.migrations;
   const next = plans.next.migrations;
@@ -481,9 +486,15 @@ test("the pair requires an installed, unchanged 0028 without legacy Live and can
       unreviewed,
     );
   }
-  await assert.rejects(validateAppendOnlyMigrationTransition(beforeStudy, next), unreviewed);
+  // A site that skipped releases, before 0028 or between the two.
+  for (const [base, names] of [
+    [beforeStudy, ["0028_study_grader_v5.sql", ...liveQuicknetAppend]],
+    [[...prior, live], ["0030_quicknet.sql"]],
+  ] as const) {
+    const step = await validateAppendOnlyMigrationTransition(base, next);
+    assert.deepEqual(step.appended.map((m) => m.name), names);
+  }
   await assert.rejects(validateAppendOnlyMigrationTransition(prior, [...prior, quicknet]), unreviewed);
-  await assert.rejects(validateAppendOnlyMigrationTransition([...prior, live], next), unreviewed);
   for (const suffix of [[quicknet, live], [live, live, quicknet], [live, quicknet, quicknet]]) {
     await assert.rejects(
       validateAppendOnlyMigrationTransition(prior, [...prior, ...suffix]),
@@ -494,6 +505,88 @@ test("the pair requires an installed, unchanged 0028 without legacy Live and can
     validateAppendOnlyMigrationTransition(next, prior),
     /web2_upgrade_migration_not_pure_append/,
   );
+});
+
+/** Everything a public release carries. */
+const EVERYTHING = { privateDance: true, liveSwarm: true, livePaid: true, quicknet: true, drawingSender: true };
+
+test("every migration after 0021 is reviewed for an upgrade, with the bytes it has", () => {
+  // The earlier Live tables. No release that an upgrade can install appends them.
+  const never = /^002[567]_/;
+  assert.deepEqual(
+    REVIEWED_APPEND_ONLY_MIGRATIONS.map(({ name, sha256 }) => ({ name, sha256 })),
+    readdirSync(MIGRATIONS_DIR).filter((name) => name > "0022" && !never.test(name)).sort()
+      .map((name) => ({ name, sha256: sha256Text(readFileSync(join(MIGRATIONS_DIR, name), "utf8")) })),
+  );
+});
+
+test("every ledger a release can have goes to the newest in one step, and to the schema of a fresh site", async () => {
+  // How this could fail: a site must take each release in turn; a step leaves out
+  // tables that the site can then never get; the result differs from a fresh site.
+  const live = { liveSwarm: true }, paid = { ...live, livePaid: true };
+  const quicknet = { quicknet: true }, drawing = { ...quicknet, drawingSender: true };
+  const all = { ...paid, ...drawing };
+  // Installed options, the options of the newest release that still fits after
+  // them, and what it appends. Nothing can be added before an installed migration.
+  const steps = [
+    [{}, all, ["0029", "0030", "0031", "0032"]],
+    [live, all, ["0030", "0031", "0032"]],
+    [{ ...live, ...quicknet }, all, ["0031", "0032"]],
+    [{ ...paid, ...quicknet }, all, ["0032"]],
+    [quicknet, drawing, ["0032"]],
+    [all, all, []],
+    [paid, paid, []],
+    [drawing, drawing, []],
+    [{ ...live, ...drawing }, { ...live, ...drawing }, []],
+  ] as const;
+  for (const privateDance of [true, false]) {
+    const plan = (options: object) => buildMigrationPlanDoc({
+      privateDance, studyGraderV5: true, frozenSchema: null, ...options,
+      releaseSha256: sha256Text(JSON.stringify([privateDance, options])),
+    });
+    for (const [installed, newest, numbers] of steps) {
+      const prior = plan(installed), next = plan(newest);
+      const step = await validateAppendOnlyMigrationTransition(prior.migrations, next.migrations);
+      assert.deepEqual(step.appended.map((m) => m.name.slice(0, 4)), numbers);
+      if (!numbers.length) {
+        assert.equal(step.mode, "same_schema");
+        continue;
+      }
+      assert(step.profileId);
+      assert.equal(step.requiresPrivateDance, privateDance);
+      const equal = await verifyAppendOnlySchemaEquivalence(prior, next);
+      assert.equal(equal.upgradedSchemaSha256, equal.freshSuccessorSchemaSha256);
+    }
+    // Each of these would shut a feature of the site out for good.
+    for (const [installed, next] of [
+      [{}, quicknet], [{}, paid], [live, paid], [{}, { ...live, ...drawing }],
+      [{ ...live, ...quicknet }, { ...live, ...drawing }],
+    ] as const) {
+      await assert.rejects(
+        validateAppendOnlyMigrationTransition(plan(installed).migrations, plan(next).migrations),
+        /web2_upgrade_unreviewed_migration_append_profile/,
+        JSON.stringify([installed, next]),
+      );
+    }
+  }
+
+  // The oldest supported site too, but not without the reward claim expiry.
+  const oldest = buildMigrationPlanDoc({
+    privateDance: false, frozenSchema: B427D02B_SCHEMA, releaseSha256: sha256Text("oldest"),
+  });
+  const newest = buildMigrationPlanDoc({
+    ...EVERYTHING, studyGraderV5: true, frozenSchema: null, releaseSha256: sha256Text("newest"),
+  });
+  const jump = await verifyAppendOnlySchemaEquivalence(oldest, newest);
+  assert.equal(jump.upgradedSchemaSha256, jump.freshSuccessorSchemaSha256);
+  for (const missing of ["0023", "0024", "0028"]) {
+    await assert.rejects(
+      validateAppendOnlyMigrationTransition(oldest.migrations,
+        newest.migrations.filter((m) => !m.name.startsWith(missing))),
+      /web2_upgrade_unreviewed_migration_append_profile/,
+      missing,
+    );
+  }
 });
 
 test("neither member of the pair permits changed SQL or forged statement boundaries", async () => {
@@ -651,6 +744,8 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       DB: "append-d1-test",
       PAIR: "append-live-quicknet",
       PRIVATE_PAIR: "append-private-live-quicknet",
+      JUMP: "append-everything",
+      FRESH: "fresh-everything",
     },
     r2Buckets: { MEDIA: "append-r2-test" },
     d1Persist: join(workDir, "d1"),
@@ -1173,6 +1268,67 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
         next.migrations.map(({ name, sha256 }) => ({ name, sha256 })),
       );
     }
+
+    // A site that skipped every release: from the oldest schema to the newest in
+    // one step, with a row in each table that some migration changes.
+    const jumpDb = await mf.getD1Database("JUMP");
+    const everything = buildMigrationPlanDoc({
+      ...EVERYTHING, studyGraderV5: true, frozenSchema: null, releaseSha256: succReleaseSha,
+    });
+    const jump = (target: typeof jumpDb, plan: MigrationPlanDocument, upgrade?: string) =>
+      maintenanceBootstrap.fetch(
+        new Request("http://maintenance.internal/initialize", { method: "POST" }),
+        {
+          DB: target,
+          MEDIA: media,
+          MIGRATION_PLAN_JSON: JSON.stringify(plan),
+          NATIVE_APPLICATION_ORIGINAL_JSON: origRaw,
+          ...(upgrade ? { NATIVE_APPLICATION_UPGRADE_JSON: upgrade } : {}),
+        },
+      );
+    const installed = await jump(jumpDb, priorPlan);
+    assert.equal(installed.status, 200, await installed.clone().text());
+    const offer = (id: string, state: string) => jumpDb.prepare(`INSERT INTO reward_offers
+      (program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state)
+      VALUES ('p1',?,?,'song',2000,1000,'h','[]','i','e',?)`).bind(id, id, state);
+    await jumpDb.batch([
+      jumpDb.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES ('p1','retained')"),
+      jumpDb.prepare(`INSERT INTO reward_inventory
+        (program_id,received_atomic,reserved_atomic,paid_atomic,cost_atomic,audit_cursor)
+        VALUES ('p1','9007199254741001','123','17','41','cursor-a')`),
+      offer("open", "open"),
+      offer("settled", "settled"),
+      jumpDb.prepare(`INSERT INTO study_attempts
+        (attempt_id,account_id,community_id,request_id,line_json,policy,started_at,state)
+        VALUES ('a1','acc-1',?,'r1','{}','script_aware_token_phonetic_v4',1000,'ready')`).bind(identity),
+    ]);
+    const rows = async (table: string) =>
+      (await jumpDb.prepare(`SELECT * FROM ${table} ORDER BY 1,2`).all()).results;
+    const [stock, offers, study] = [await rows("reward_inventory"), await rows("reward_offers"), await rows("study_attempts")];
+    const began = Date.now();
+    const jumped = await jump(jumpDb, everything, upgradeRaw);
+    assert.equal(jumped.status, 200, await jumped.clone().text());
+    assert.deepEqual(((await jumped.json()) as typeof init2).appendedMigrations.map((m) => m.name.slice(0, 4)),
+      ["0022", "0023", "0024", "0028", "0029", "0030", "0031", "0032"]);
+    assert.deepEqual(await rows("study_attempts"), study);
+    assert.deepEqual(await rows("reward_inventory"), stock.map((row) => ({ ...row, funding_high: null, audit_high: null })));
+    const after = await rows("reward_offers");
+    assert.deepEqual(after.map(({ settled_at: _, ...row }) => row), offers);
+    assert.equal(after[0]!.settled_at, null);
+    // The month to claim an old prize begins with the upgrade.
+    assert(Math.abs(Number(after[1]!.settled_at) - began) < 120_000);
+
+    const freshDb = await mf.getD1Database("FRESH");
+    const fresh = await jump(freshDb, everything);
+    assert.equal(fresh.status, 200, await fresh.clone().text());
+    const schema = async (target: typeof jumpDb) => (await target.prepare(
+      "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE '\\_cf\\_%' ESCAPE '\\' ORDER BY type,name").all()).results;
+    const names = (list: Record<string, unknown>[]) => list.map((row) => row.name);
+    const [upgradedSchema, freshSchema] = [await schema(jumpDb), await schema(freshDb)];
+    const own = (list: Record<string, unknown>[]) => list.filter((row) => !String(row.name).startsWith("_pirate_"));
+    assert.deepEqual(names(own(upgradedSchema)), names(own(freshSchema)));
+    assert.deepEqual(own(upgradedSchema), own(freshSchema));
+    assert.equal((await jump(jumpDb, everything, upgradeRaw)).status, 200);
   } finally {
     await mf.dispose();
     await hosted.close();
