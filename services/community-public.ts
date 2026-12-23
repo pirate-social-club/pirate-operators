@@ -14,6 +14,7 @@ import {
 } from "../packages/community/lyric-manifest.ts";
 import {
   syncPublicPosts,
+  indexedAuthorPosts,
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
@@ -136,7 +137,7 @@ async function publicSongsAt(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
-  postId?: string,
+  postId?: string | ((head: bigint) => Promise<readonly string[]>),
   snapshot?: VideoHead,
   pin = false,
 ) {
@@ -151,6 +152,7 @@ async function publicSongsAt(
       503,
     );
   }
+  const only = typeof postId === "function" ? await postId(head) : postId;
   const sameSnapshot = async () => {
     if (!snapshot) return;
     const block = await ports.client.getBlock({ blockNumber: head });
@@ -169,7 +171,7 @@ async function publicSongsAt(
       history,
       config,
       head,
-      postId,
+      only,
     ),
   ]);
   const visible:typeof records=[];
@@ -181,7 +183,7 @@ async function publicSongsAt(
         WHERE o.reservation_id=? AND o.intent_sha256=? AND o.state='complete' AND o.promotion_receipt_json IS NOT NULL
         AND j.phase='published' AND s.post_id=? AND json_extract(o.intent_json,'$.communityId')=?`)
         .bind(r!.reservationId,r!.intentSha256,record.post.postId,record.post.communityId).first<{state:string}>();
-      if(!ack) {if(postId) insist(false,"catalog_pending",503);continue;}
+      if(!ack) {if(typeof postId==="string") insist(false,"catalog_pending",503);continue;}
     }
     visible.push(record);
   }
@@ -231,8 +233,9 @@ export async function publicSongViewsAt(
   config: CommunityConfig,
   ports: PublicReadPorts,
   pin = false,
+  postId?: Parameters<typeof publicSongsAt>[3],
 ) {
-  const { records: published, block } = await publicSongsAt(db, config, ports, undefined, undefined, pin),
+  const { records: published, block } = await publicSongsAt(db, config, ports, postId, undefined, pin),
     changes = published.length ? await songChanges(db, config.communityId) : undefined,
     records = published.filter(({ post }) => !changes?.get(post.postId)?.withdrawnAt),
     views: PublicSongView[] = [];
@@ -271,6 +274,24 @@ export async function publicSongViewsAt(
     });
   }
   return { views, block };
+}
+/** One author's songs, however old. `page` gets all of them that are shown here,
+ * newest first, and picks the ones to prove. */
+export async function publicAuthorSongs(
+  db: D1Database,
+  config: CommunityConfig,
+  ports: PublicReadPorts,
+  authorId: string,
+  page: (
+    songs: Awaited<ReturnType<typeof indexedAuthorPosts>>,
+  ) => Promise<readonly string[]>,
+) {
+  const { views } = await publicSongViewsAt(db, config, ports, false, async (head) => {
+    const songs = await indexedAuthorPosts(db, config.communityId, authorId, head),
+      changes = await songChanges(db, config.communityId);
+    return page(songs.filter((song) => !changes.get(song.postId)?.withdrawnAt));
+  });
+  return views;
 }
 export async function publicSongResource(
   request: Request,

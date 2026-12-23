@@ -221,6 +221,24 @@ export async function syncPublicPosts(
   const saved = await loadCursor(db, profile);
   return { caughtUp: !!saved && BigInt(saved.next_block) > head, head };
 }
+/** Every song of one author at this height, newest first, not yet proved. */
+export async function indexedAuthorPosts(
+  db: D1Database,
+  communityId: string,
+  authorId: string,
+  head: bigint,
+) {
+  const { results } = await db
+    .prepare(
+      `SELECT r.post_id,r.transaction_hash FROM public_post_revisions r WHERE r.community_id=? AND r.author_id=? AND r.quarantined=0 AND CAST(r.block_number AS INTEGER)<=CAST(? AS INTEGER) AND r.revision=(SELECT MAX(p.revision) FROM public_post_revisions p WHERE p.community_id=r.community_id AND p.post_id=r.post_id AND CAST(p.block_number AS INTEGER)<=CAST(? AS INTEGER)) ORDER BY CAST(r.block_number AS INTEGER) DESC,r.log_index DESC`,
+    )
+    .bind(communityId, authorId, head.toString(), head.toString())
+    .all<Pick<IndexedPost, "post_id" | "transaction_hash">>();
+  return results.map((row) => ({
+    postId: row.post_id,
+    transactionHash: row.transaction_hash,
+  }));
+}
 /** Songs a batching client proves at once. Each needs three chain reads. */
 const SONG_PROOFS = 16;
 /** Cached bytes remain tied to the current confirmed contract state and their
@@ -232,15 +250,16 @@ export async function indexedPublicPosts(
   history: CommunityConfig[],
   current: CommunityConfig,
   head: bigint,
-  postId?: string,
+  postId?: string | readonly string[],
 ) {
-  const query = `SELECT r.* FROM public_post_revisions r WHERE r.community_id=? AND CAST(r.block_number AS INTEGER)<=CAST(? AS INTEGER) ${postId ? "AND r.post_id=?" : ""} AND r.revision=(SELECT MAX(p.revision) FROM public_post_revisions p WHERE p.community_id=r.community_id AND p.post_id=r.post_id AND CAST(p.block_number AS INTEGER)<=CAST(? AS INTEGER)) ORDER BY CAST(r.block_number AS INTEGER) DESC,r.log_index DESC LIMIT 100`;
+  const only = typeof postId === "string" ? [postId] : postId;
+  const query = `SELECT r.* FROM public_post_revisions r WHERE r.community_id=? AND CAST(r.block_number AS INTEGER)<=CAST(? AS INTEGER) ${only ? `AND r.post_id IN (${only.map(() => "?").join(",")})` : ""} AND r.revision=(SELECT MAX(p.revision) FROM public_post_revisions p WHERE p.community_id=r.community_id AND p.post_id=r.post_id AND CAST(p.block_number AS INTEGER)<=CAST(? AS INTEGER)) ORDER BY CAST(r.block_number AS INTEGER) DESC,r.log_index DESC LIMIT 100`;
   const rows = await db
       .prepare(query)
       .bind(
         current.communityId,
         head.toString(),
-        ...(postId ? [postId] : []),
+        ...(only ?? []),
         head.toString(),
       )
       .all<IndexedPost>();
