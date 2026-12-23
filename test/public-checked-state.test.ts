@@ -331,6 +331,97 @@ test("the last checked state outlives the process and fits only what is unchange
     assert.equal(await save(), "removed");
     assert.equal(await load(), undefined);
   });
+
+  /** Proves the songs again, with `meanwhile` run once their block is chosen and
+   * before they are read. Returns that block and the batches sent after it. */
+  const chosen = async (meanwhile: (block: bigint) => Promise<unknown>) => {
+    let block: bigint | undefined;
+    const batches: { method: string; params: unknown[] }[][] = [],
+      send = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      if (block !== undefined && typeof init?.body === "string" && init.body.startsWith("["))
+        batches.push(JSON.parse(init.body) as (typeof batches)[number]);
+      return send(input, init);
+    };
+    env.DB = new Proxy(db, {
+      get(target, name) {
+        const value: unknown = Reflect.get(target, name);
+        if (name !== "prepare") return typeof value === "function" ? value.bind(target) : value;
+        return (sql: string) => {
+          const statement = target.prepare(sql);
+          if (!sql.startsWith("SELECT checkpoint_hash FROM chain_scan_state")) return statement;
+          return {
+            bind: (...args: unknown[]) => ({
+              first: async () => {
+                const row = await statement.bind(...args).first();
+                if (block === undefined) {
+                  const height = BigInt(String(args[2])) - 1n;
+                  await meanwhile(height);
+                  block = height;
+                }
+                return row;
+              },
+            }),
+          };
+        };
+      },
+    });
+    try {
+      now += 91_000;
+      const answer = await f.application.fetch("/api/feed");
+      await Promise.all(refreshes);
+      refreshes = [];
+      assert.equal(answer.status, 200);
+    } finally {
+      env.DB = db;
+      globalThis.fetch = send;
+    }
+    assert.ok(block !== undefined, "a block was chosen");
+    // The song's own proof: its state, its block and its receipt, in one request.
+    const proof = batches.find((calls) =>
+      ["eth_call", "eth_getBlockByNumber", "eth_getTransactionReceipt"].every((method) =>
+        calls.some((call) => call.method === method),
+      ),
+    );
+    assert.ok(proof, "the songs were read in a batch");
+    assert.equal(
+      proof.find((call) => call.method === "eth_call")!.params[1],
+      `0x${block.toString(16)}`,
+      "at the chosen block",
+    );
+    return block;
+  };
+  const hashAt = async (blockNumber: bigint) =>
+    (await f.chain.client.getBlock({ blockNumber })).hash;
+
+  await t.test("the chain moves on between choosing the block and the batch: the songs keep the chosen one", async () => {
+    let hash: string | undefined;
+    const block = await chosen(async (height) => {
+      hash = await hashAt(height);
+      await f.chain.rpc("anvil_mine", ["0x5", "0x0"]);
+    });
+    assert.ok((await f.chain.client.getBlockNumber({ cacheTime: 0 })) >= block + 5n);
+    assert.equal(await save(), "saved");
+    assert.deepEqual((await loaded()).songs.block, { number: block.toString(), hash });
+  });
+
+  // Last: the song index does not go on over a replaced checkpoint by itself.
+  await t.test("the chain reorganizes between choosing the block and the batch: nothing is saved under the new block", async () => {
+    let before: string | undefined;
+    now += 10 * 60_000; // So that unchanged content is written again, for its block.
+    const block = await chosen(async (height) => {
+        before = await hashAt(height);
+        const head = await f.chain.client.getBlockNumber({ cacheTime: 0 });
+        await f.chain.rpc("anvil_reorg", [Number(head - height) + 5, []]);
+      }),
+      after = await hashAt(block);
+    assert.notEqual(after, before, "the chosen block was replaced");
+    assert.equal(await save(), "saved");
+    const state = await loaded();
+    // Named by a hash the chain no longer has, so whoever asks for it finds out.
+    assert.deepEqual(state.songs.block, { number: block.toString(), hash: before });
+    assert.ok(!JSON.stringify(state).includes(after!), "the new block is named nowhere");
+  });
 });
 
 /** Only what this module uses of a bucket. */
