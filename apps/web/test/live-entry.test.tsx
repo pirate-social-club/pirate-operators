@@ -240,22 +240,17 @@ test("a host is not put into a broadcast before the community says what may be p
 });
 
 test("the two public reads leave while the page is built, and each is asked for once", async () => {
-  // Microtasks are held back while the page is built, so what has been asked
-  // for by then was asked for before any of them.
-  const run = globalThis.queueMicrotask.bind(globalThis);
-  const held: VoidFunction[] = [];
-  let holding = true;
-  vi.stubGlobal("queueMicrotask", (task: VoidFunction) => { if (holding) held.push(task); else run(task); });
   await open();
-  const whileBuilding = [...asked];
-  holding = false;
-  for (const task of held) run(task);
-  expect(whileBuilding).toContain(CONFIG);
-  expect(whileBuilding).toContain("/api/public/community");
-  expect(whileBuilding).not.toContain("/api/capabilities");
   await until(() => button("Live"));
-  expect(times(CONFIG)).toBe(1);
-  expect(times("/api/public/community")).toBe(1);
+  // The first load asks for the session and the capabilities before it turns to
+  // the public reads, so these are ahead only if they left before it started.
+  const first = (path: string) => asked.indexOf(path);
+  for (const early of [CONFIG, "/api/public/community"]) {
+    expect(first(early)).toBeGreaterThanOrEqual(0);
+    expect(first(early)).toBeLessThan(first("/api/session"));
+    expect(first(early)).toBeLessThan(first("/api/capabilities"));
+    expect(times(early)).toBe(1);
+  }
 });
 
 test("a failed early read gives the usual page, and Try again reads anew", async () => {
