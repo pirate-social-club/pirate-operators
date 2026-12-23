@@ -208,7 +208,7 @@ for (const [title, handshake] of [
         await expect(row.getByRole("textbox")).toHaveCount(0);
       } else {
         await expect(row).toHaveCount(0);
-        await expect(page.getByText("No Handshake name.", { exact: true })).toBeVisible();
+        await expect(page.getByText("No Handshake TLD.", { exact: true })).toBeVisible();
       }
 
       await page.getByRole("button", { name: "Add domain", exact: true }).click();

@@ -202,7 +202,7 @@ The owner runs `ssh -N -L "$PORT:127.0.0.1:$PORT" <their login>`, with the port 
 | `12-name-keys-dns` | that page | “Connect wallet” is offered |
 | `13-approval-1` | wallet connected | approval 1 given |
 | `15-approval-2` | approval 2 offered | approval 2 given |
-| `16-registration` | approval 2 given | “You can leave now” |
+| `16-registration` | approval 2 given | “Waiting for publishing” |
 | `20-review-limits` | “Review limits” chosen | dates and limits show |
 | `21-approval-3` | approval 3 given | the page offers approval 4, or is finished |
 

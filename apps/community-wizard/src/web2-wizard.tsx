@@ -49,6 +49,7 @@ import {
   ConnectDomainPage,
   ConnectWalletPage,
   StoragePage,
+  type DnsRecordStatus,
   type DnsRecordView,
 } from "./setup/setup-pages.tsx";
 import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.tsx";
@@ -79,7 +80,7 @@ import {
   shouldExpireSessionLocally,
   type SessionCountdownAnchor,
 } from "./setup/session-status.ts";
-import { PublishingGapPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
+import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage, HandshakeRow } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { StorageRow } from "./setup/storage-row.tsx";
@@ -176,7 +177,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [speechDetour, setSpeechDetour] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
   const [domainError, setDomainError] = createSignal<"invalid" | "other-server">();
-  const [dnsNotice, setDnsNotice] = createSignal<"not-found" | "check-failed">();
+  const [dnsCheckFailed, setDnsCheckFailed] = createSignal(false);
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
@@ -186,7 +187,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
   const [telegramError, setTelegramError] = createSignal<TelegramError | TelegramRefusal>();
-  const [telegramDisconnectError, setTelegramDisconnectError] = createSignal<string>();
+  const [telegramDisconnectFailed, setTelegramDisconnectFailed] = createSignal(false);
   const [ensMirrorOpen, setEnsMirrorOpen] = createSignal(false);
   const [handshakeOpen, setHandshakeOpen] = createSignal(false);
   const [ensPublish, setEnsPublish] = createSignal<EnsPublishState>();
@@ -583,7 +584,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   function go(next: Screen) {
     setFailure(null);
     setDomainError(undefined);
-    setDnsNotice(undefined);
+    setDnsCheckFailed(false);
     if (addressDraft() && !supportedDraft()) {
       setAddressDraft(undefined);
       if (next === "wallet" || next === "speech") next = "addresses";
@@ -630,6 +631,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   // Full names only: the zone apex is not known (a host may sit several
   // labels below it, or in a delegated zone), so no name is shortened.
   const fullName = (name: string) => name.replace(/\.$/, "");
+  const TXT_STATUSES: Partial<Record<string, DnsRecordStatus>> = {
+    verified: "found",
+    unanswered: "not-found",
+    mismatch: "mismatch",
+    expired: "changed",
+  };
   const records = (): DnsRecordView[] => {
     const d = dns();
     if (!d?.challenge) return [];
@@ -638,7 +645,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         type: "TXT",
         name: fullName(d.challenge.txtName),
         value: d.challenge.value,
-        error: d.control === "mismatch" ? "mismatch" : d.control === "expired" ? "changed" : undefined,
+        status: TXT_STATUSES[d.control],
       },
     ];
     if (d.serverIpv4)
@@ -646,8 +653,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         type: "A",
         name: fullName(hostname()),
         value: d.serverIpv4,
-        error:
-          d.routing === "answers" && !d.routingAddresses.includes(d.serverIpv4) ? "points-elsewhere" : undefined,
+        status:
+          d.routing === "answers"
+            ? d.routingAddresses.includes(d.serverIpv4) ? "found" : "points-elsewhere"
+            : d.routing === "absent" ? "not-found" : undefined,
       });
     return list;
   };
@@ -659,14 +668,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     if (await perform(() => send("dns-select", { name: communityName(), hostname: next }))) go("records");
   }
   async function checkDomain() {
-    setDnsNotice(undefined);
+    setDnsCheckFailed(false);
     if (!(await perform(() => send("dns-check")))) return;
     const control = dns()?.control;
     if (control === "verified") {
       setAddressDraft(undefined);
       go("addresses");
-    } else if (control === "unanswered") setDnsNotice("not-found");
-    else if (control === "unavailable") setDnsNotice("check-failed");
+    } else setDnsCheckFailed(control === "unavailable");
   }
   async function removeDomain() {
     const challenge = dns()?.challenge?.value;
@@ -702,6 +710,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       resetAttempts();
       setFailure(null);
       setStorageDetour(false);
+      // A name waiting for storage can be published with the new key.
+      if (ensMirrorOpen()) openEns();
     } else
       go(
         afterStorage({
@@ -1139,18 +1149,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const tg = telegram();
     if (!tg || (tg.state !== "connected" && tg.state !== "disconnecting")) return;
     setTelegramError(undefined);
-    setTelegramDisconnectError(undefined);
+    setTelegramDisconnectFailed(false);
     const outcome = await telegramAct("telegram-disconnect", { baseGeneration: tg.generation });
-    if (!outcome) {
-      setTelegramDisconnectError("Couldn’t disconnect from Telegram. Try again.");
-      return;
-    }
-    if (outcome.state === "unconfirmed") {
-      setTelegramDisconnectError(
-        outcome.action === "telegram-disconnect" && outcome.custodyMissing
-          ? "Local Telegram delivery is off, but the saved bot token file is missing on this server so the webhook couldn’t be deleted automatically. Restore it to retry, or revoke the bot in @BotFather."
-          : "Couldn’t disconnect from Telegram. Try again.",
-      );
+    if (!outcome || outcome.state === "unconfirmed") {
+      setTelegramDisconnectFailed(true);
       return;
     }
     if (outcome.state === "disconnected") {
@@ -1159,7 +1161,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setTelegramReplacing(false);
       setTelegramToken("");
       setTelegramError(undefined);
-      setTelegramDisconnectError(undefined);
+      setTelegramDisconnectFailed(false);
       setTelegramScreen("live");
     }
   }
@@ -1956,7 +1958,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             { label: v.communityAddress.kind === "hns" ? "Verified Handshake TLD" : "Verified ENS name", value: v.communityAddress.name },
             { label: "Sign-in and posting", value: v.selection!.origin },
           ]
-        : [{ label: "Address", value: new URL(v.selection!.origin).host }]),
+        : [{ label: "Home address", value: new URL(v.selection!.origin).host }]),
     ];
     const f = failure();
     if (kind === "register") rows.push({ label: "Connected wallet", value: v.selection!.controller });
@@ -2110,7 +2112,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 <ConnectDomainPage
                   checking={busy()}
                   domain={hostname()}
-                  notice={dnsNotice()}
+                  checkFailed={dnsCheckFailed()}
                   onBack={() => go("add-domain")}
                   onCheck={() => void checkDomain()}
                   records={records()}
@@ -2226,7 +2228,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             }}
           </Match>
           <Match when={stage().page === "publishing-gap"}>
-            <PublishingGapPage reconnecting={reconnecting()} />
+            <PublishingWaitPage reconnecting={reconnecting()} />
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
             {(s) => <WaitPage kind={s().kind} line={s().line} progress={progress(s().kind)} />}
@@ -2312,7 +2314,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       name={name().hostname}
                       onBack={() => setHandshakeOpen(false)}
                       records={name().records}
-                      redirectRunning={name().redirectRunning}
                     />
                   )}
                 </Match>
@@ -2327,9 +2328,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       onBack={() => setEnsMirrorOpen(false)}
                       onCheck={checkEns}
                       onCheckPublish={() => void checkEnsPublish()}
+                      onConnectStorage={openStorageDetour}
+                      onRefresh={() => {
+                        setEnsRefused(undefined);
+                        void ensMirrorAct("ens-refresh", {});
+                      }}
                       onPublish={ens().publishInput ? () => void publishEns() : undefined}
                       publish={ensPublish()}
                       renewal={ens().renewal}
+                      renewalFix={ens().renewalFix}
                       waiting={ensLooking() && ensSeen() === "missing"}
                     />
                   )}
@@ -2387,31 +2394,20 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     <TelegramBotPage
                       deliveryOff={telegram()?.state === "disconnecting"}
                       pending={telegramPending()}
-                      cleanupMessage={
-                        telegram()?.cleanupCustodyMissing
-                          ? "A previous bot’s token file is missing on this server, so its webhook couldn’t be removed automatically. Restore it to retry, or revoke that bot in @BotFather."
-                          : undefined
-                      }
                       cleanupPending={Boolean(telegram()?.cleanupPending)}
-                      disconnectError={
-                        telegramDisconnectError() ??
-                        (telegram()?.state === "disconnecting"
-                          ? telegram()?.cleanupCustodyMissing
-                            ? "Local Telegram delivery is off, but the saved bot token file is missing on this server so the webhook couldn’t be deleted automatically. Restore it to retry, or revoke the bot in @BotFather."
-                            : "Couldn’t disconnect from Telegram. Try again."
-                          : undefined)
-                      }
+                      disconnectFailed={telegramDisconnectFailed() || telegram()?.state === "disconnecting"}
+                      tokenMissing={Boolean(telegram()?.cleanupCustodyMissing)}
                       disconnecting={busy()}
                       onBack={() => {
                         setTelegramReplacing(false);
-                        setTelegramDisconnectError(undefined);
+                        setTelegramDisconnectFailed(false);
                         setTelegramScreen("live");
                       }}
                       onDisconnect={() => void disconnectTelegram()}
                       onReplace={() => {
                         setTelegramToken("");
                         setTelegramError(undefined);
-                        setTelegramDisconnectError(undefined);
+                        setTelegramDisconnectFailed(false);
                         setTelegramReplacing(true);
                         setTelegramScreen("connect");
                       }}

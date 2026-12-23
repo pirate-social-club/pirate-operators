@@ -433,6 +433,7 @@ test("a declined check or a stopped page ends setup with its own reason", async 
   for (const [heading, expected] of [
     ["Setup stopped", "setup_stopped"], ["Lost connection to your server", "connection_lost"],
     ["Setup session ended", "session_ended"], ["Setup can’t continue", "cant_continue"],
+    ["This server isn’t ready", "cant_continue"],
   ] as const)
     assert.equal((await drive(t, fakeWizard({ headings: { [STORAGE]: heading } }))).reason, expected);
 });

@@ -10,7 +10,7 @@ import {
   StoragePage,
 } from "./setup-pages.tsx";
 import { SpeechPage } from "./speech-pages.tsx";
-import { PublishingGapPage, StatusPage, WaitPage } from "./setup-states.tsx";
+import { PublishingWaitPage, StatusPage, WaitPage } from "./setup-states.tsx";
 import { domain, installRows, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
 
 // Setup with activity activation enabled. All four approvals belong to the same installation.
@@ -97,7 +97,7 @@ export const Registering: Story = {
 };
 export const PublishingGap: Story = {
   name: "publishing-gap",
-  render: () => <PublishingGapPage />,
+  render: () => <PublishingWaitPage />,
 };
 export const PublishApprove: Story = {
   name: "publish-approve",
@@ -109,7 +109,7 @@ export const ActivateApprove: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByRole("heading", { name: "Turn on Study, Karaoke, and Dance" })).toBeVisible();
-    await expect(canvas.getByText("Lets this server save Study, Karaoke and Dance results. Your wallet becomes the Dance judge.")).toBeVisible();
+    await expect(canvas.getByText("Lets this server save Study, Karaoke and Dance results.")).toBeVisible();
   },
 };
 export const Activating: Story = {

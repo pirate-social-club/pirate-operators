@@ -22,8 +22,8 @@ const bot = { id: "9121969577", username: "harborlightsbot", token: "9121969577:
 const otherBot = { id: "9221969588", username: "harbornightsbot", token: "9221969588:FixtureStepBotTwo_0123456789abcdef" };
 const wrongToken = "9999999999:FixtureStepWrongToken_0123456789abcdef";
 const tokens = [bot.token, otherBot.token, wrongToken];
-const tokenSaved = "Token saved. Couldn’t finish connecting. Check again.";
-const saveUnknown = "Couldn’t confirm the save. Check again.";
+const tokenSaved = "Token saved. Couldn’t finish connecting.";
+const saveUnknown = "Couldn’t confirm the save.";
 
 async function wizard(page: Page, context: BrowserContext, telegram = true) {
   const f = await hostedWizardFixture({ publishing: true, signingOrigin, scriptedInstallation: true, telegram });
@@ -188,7 +188,7 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toHaveCount(0);
       await expect(button("Skip")).toBeVisible();
       await expect(button("Back")).toHaveCount(0);
-      await expect(page.getByText("Create a bot with BotFather and paste its token here.")).toBeVisible();
+      await expect(page.getByText("Create a bot with BotFather, then copy its token.")).toBeVisible();
       const profile = page.getByRole("region", { name: "Community profile" });
       await expect(profile).toContainText((await f.state()).selection!.name);
       // A missing avatar stylesheet collapses the initials to a border.
@@ -236,7 +236,7 @@ test.describe("Telegram step", () => {
       // Telegram does not answer: nothing is saved.
       f.telegram.getMeUnavailable = true;
       await w.save(bot.token);
-      await w.expectStillConnecting("Couldn’t reach Telegram. Try again.");
+      await w.expectStillConnecting("Couldn’t reach Telegram.");
       expect((await f.state()).telegram?.state).toBe("disconnected");
       f.telegram.getMeUnavailable = false;
 
@@ -259,17 +259,17 @@ test.describe("Telegram step", () => {
       // The request times out before the runner sees it: checking says so.
       await page.route("**/api/web2/telegram-connect", (route) => route.abort("timedout"), { times: 1 });
       await w.save(bot.token);
-      await w.expectStillConnecting("Couldn’t confirm the save. Check again.");
+      await w.expectStillConnecting("Couldn’t confirm the save.");
       await button("Check again").click();
       await w.expectStillConnecting("Not saved. Enter the token again.");
 
       // The webhook fails after the token is kept, and the state survives a reload.
       f.telegram.setWebhookFailOnce = true;
       await w.save(bot.token);
-      await w.expectStillConnecting("Token saved. Couldn’t finish connecting. Check again.");
+      await w.expectStillConnecting("Token saved. Couldn’t finish connecting.");
       expect((await f.state()).telegram?.state).toBe("pending");
       await page.reload();
-      await w.expectStillConnecting("Token saved. Couldn’t finish connecting. Check again.");
+      await w.expectStillConnecting("Token saved. Couldn’t finish connecting.");
 
       // A wrong replacement token is not reported as that saved token.
       await w.save(wrongToken);
@@ -304,7 +304,7 @@ test.describe("Telegram step", () => {
       await expect(heading("Connect Telegram")).toBeVisible();
       f.telegram.setWebhookApplyThenLoseOnce = true;
       await w.save(bot.token);
-      await w.expectStillConnecting("Token saved. Couldn’t finish connecting. Check again.");
+      await w.expectStillConnecting("Token saved. Couldn’t finish connecting.");
       await button("Check again").click();
       await expect(heading("Your community is live")).toBeVisible();
       await expect(button("Telegram bot @harborlightsbot")).toBeVisible();
@@ -476,7 +476,7 @@ test.describe("Telegram step", () => {
       await expect(heading("Connect Telegram")).toBeVisible();
       await f.send("telegram-connect", { botToken: otherBot.token, requestId: "d".repeat(32), baseGeneration: 0 });
       await w.save(bot.token);
-      await w.expectStillConnecting("The bot was changed in another tab. Reload and try again.");
+      await w.expectStillConnecting("The bot was changed in another tab.");
       await expect(page.locator('[data-error-code="web2_telegram_generation_changed"]')).toBeVisible();
       await button("Back").click();
       await expect(heading("Your community is live")).toBeVisible();
