@@ -133,6 +133,12 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   };
   return (
     <section class="grid gap-3" aria-label="Video composer">
+      {/* The song choice is a screen of its own and names itself. */}
+      <Show when={!(editing() && songSheetOpen())}>
+        <h1 class="sr-only">
+          {reviewVisible() ? "Review" : record() || !mobile ? "Video" : "New video"}
+        </h1>
+      </Show>
       <input
         ref={(element) => {
           picker = element;
