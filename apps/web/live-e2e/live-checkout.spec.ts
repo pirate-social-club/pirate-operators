@@ -221,9 +221,9 @@ for (const status of ["expired", "preparing"] as const) {
     await expect(button(card(page), "Sign in to pay")).toHaveCount(0);
     await expectNothingToPay(page);
     expect(calls).toEqual(["guest GET /api/public/live-payment/" + handle]);
-    // Only an account can have it checked, so the page leads there.
+    // Only an account can have it checked, so the page leads to the wallet.
     await button(card(page), "Sign in").click();
-    await expect(page.locator("[data-sign-in-state]")).toBeVisible();
+    await expect(page.locator('iframe[src^="https://account.megaeth.com"]')).toBeAttached();
   });
 }
 
