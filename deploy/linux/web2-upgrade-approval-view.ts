@@ -320,6 +320,13 @@ export function describeUpgrade(input: {
       // Only this exact addition. The owner connects a bot later, in the Wizard.
       add("Telegram", "Turns on the Telegram bot");
       details.push({ label: "Telegram data folder", text: words(next.target.stateRoot + "/data/telegram", "telegram.stateRoot") });
+    } else if (key === "ensMirrorAdmissionSha256" && /^[a-f0-9]{64}$/.test(next.ensMirrorAdmissionSha256 ?? "")) {
+      // The policy names only the digest of the page's record. Taking it away is
+      // no upgrade, so that stays unexplained.
+      add("ENS name", prior.ensMirrorAdmissionSha256 === undefined
+        ? "Adds a page for an ENS name. It is not published until the owner publishes it."
+        : "Installs a new page for the ENS name. The name keeps showing the old page until the owner publishes the new one.");
+      details.push({ label: "ENS page record", text: `${short(prior.ensMirrorAdmissionSha256 ?? "none")} → ${next.ensMirrorAdmissionSha256}` });
     } else unexplained(key);
   }
 
@@ -338,6 +345,9 @@ export function describeUpgrade(input: {
       const list = (rows: string[]) => rows.map((row) => words(row, "graph.applicationBindings")).join(", ") || "none";
       const before = mirrors(prior), after = mirrors(next);
       if (!same(before, after)) add("Mirrors", `${list(before)} → ${list(after)}`);
+      for (const page of before) if (!after.includes(page))
+        add("Copy no longer listed", `The site no longer lists this copy: ${words(page, "graph.applicationBindings")}. ` +
+          "Visitors can still open it while it is stored, but the site does not maintain it any more.");
     } else if (key === "stateRoots") {
       for (const name of changedKeys(prior.graph.stateRoots, next.graph.stateRoots).sort()) {
         if (Object.hasOwn(prior.graph.stateRoots, name)) unexplained("graph.stateRoots");
