@@ -711,7 +711,7 @@ try: getattr(setup, step)()
 except m.Stop as stop: print(json.dumps({"report": stop.report, "seen": seen}))
 `;
 
-test("setup refuses Docker packages that automatic updates could replace, and changes none itself", async () => {
+test("setup refuses Docker packages that automatic updates could replace, and changes none that were there", async () => {
   const packages = (...names: string[]) => [1, names.map(name => name + " installed\n").join("") + "runc not-installed\n"];
   const ubuntu = {
     present: true, "dpkg-query": packages("unattended-upgrades", "docker.io", "containerd"),
@@ -757,6 +757,42 @@ test("setup refuses Docker packages that automatic updates could replace, and ch
     assert.deepEqual(await check(change), passed, JSON.stringify(change));
   // A timer that is disabled but still running can fire once more.
   assert.equal((await check({ "systemctl is-enabled": [1, "disabled\n"] })).error, "docker_packages_not_held");
+});
+
+// Docker is missing at first. The package tools' replies are invented and change with the installation.
+const INSTALLS = `
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+before, seen, held, real = sys.argv[2].split(), [], [], m.os.path.exists
+installed = lambda: any("install" in argv for argv in seen)
+m.os.path.exists = lambda p: installed() if p == "/usr/bin/docker" else p == "/usr/bin/dpkg-query" or real(p)
+class Machine(m.Host):
+    def run(self, argv, **options):
+        seen.append(argv)
+        name, action = argv[0].split("/")[-1], argv[1]
+        if name == "dpkg-query":
+            return 1, "".join(p + " installed\\n" for p in {*before, *(["docker.io", "containerd", "runc"] if installed() else [])})
+        if name == "dpkg": return 0, "docker.io: /usr/bin/docker\\n"
+        if name == "apt-config": return 0, 'APT::Periodic::Unattended-Upgrade "1";\\n'
+        if name == "apt-mark" and action == "hold": held.extend(argv[2:])
+        if name == "apt-mark": return 0, "".join(p + "\\n" for p in held)
+        if name == "systemctl" and action == "enable": raise m.Stop("reached_docker")
+        return 0, "enabled\\n" if action == "is-enabled" else "active\\n" if action == "is-active" else ""
+setup = m.Setup(Machine(), {"hostname": "a.example", "installDocker": True})
+try: setup.engine()
+except m.Stop as stop: print(json.dumps({"report": stop.report, "held": held}))
+`;
+
+test("setup holds the Docker packages it installed, says so, and holds no package that was there before", async () => {
+  const install = async (...before: string[]) => {
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", INSTALLS, join(linux, "web2-host-setup-cli.py"),
+      ["unattended-upgrades", ...before].join(" ")]);
+    return stdout.trim().split("\n").map(row => JSON.parse(row) as object);
+  };
+  const all = ["containerd", "docker.io", "runc"], some = ["docker.io", "runc"];
+  assert.deepEqual(await install(), [{ dockerPackagesHeld: all }, { report: { error: "reached_docker" }, held: all }]);
+  assert.deepEqual(await install("containerd"), [{ dockerPackagesHeld: some }, { held: some,
+    report: { error: "docker_packages_not_held", packages: ["containerd"], remedy: "sudo apt-mark hold containerd" } }]);
 });
 
 test("funding is read from the right chain and never sent", async t => {

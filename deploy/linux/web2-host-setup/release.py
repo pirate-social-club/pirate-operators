@@ -139,10 +139,17 @@ class ReleaseSteps(SpaceSteps):
         return str(target / "release")
 
     def engine(self):
+        held = []
         if not os.path.exists(self.h.docker):
             require(self.c["installDocker"], "docker_missing")
             self.h.root(["/usr/bin/apt-get", "update"])
+            before = self.packages(*RUNTIME)
             self.h.root(["/usr/bin/apt-get", "install", "--yes", "--no-install-recommends", "docker.io"], seconds=1800)
+            # Only what this installation added. Everything that was here before stays the operator's.
+            held = sorted(self.packages(*RUNTIME) - before)
+            if held:
+                self.h.root(["/usr/bin/apt-mark", "hold", *held])
+                print(json.dumps({"dockerPackagesHeld": held}), flush=True)
         self.docker_held()
         self.h.root(["/usr/bin/systemctl", "enable", "--now", "docker.service"])
         info = os.lstat(self.h.socket)
@@ -151,19 +158,22 @@ class ReleaseSteps(SpaceSteps):
         require(os.path.realpath(self.h.docker) == self.h.docker, "docker_path_not_canonical")
         row = json.loads(self.docker("info", "--format", "{{json .}}")[1])
         require(row["Name"] == socket.gethostname() and row["OSType"] == "linux", "docker_is_not_this_host")
-        return {"daemonId": row["ID"], "gid": info.st_gid, "Driver": row["Driver"], "DriverStatus": row["DriverStatus"]}
+        return {"daemonId": row["ID"], "gid": info.st_gid, "Driver": row["Driver"], "DriverStatus": row["DriverStatus"],
+                "held": held}
+
+    def packages(self, *names):
+        """Those of the names that are installed."""
+        # Status 1 only means that some of the names are not installed.
+        _, text = self.h.root(["/usr/bin/dpkg-query", "--show", "--showformat=${Package} ${db:Status-Status}\\n", *names], allow=(0, 1))
+        return {row[0] for row in map(str.split, text.splitlines()) if len(row) == 2 and row[1] not in ("not-installed", "config-files")}
 
     def docker_held(self):
         """The signed policy accepts one exact Docker client. An automatic
         update would replace it, and the service could not start again. This
-        only reads. The operator holds the packages."""
+        only reads. Setup holds only packages that it installed itself."""
         if not os.path.exists("/usr/bin/dpkg-query"):
             return  # No Debian packages, so nothing here updates them.
-        # Status 1 only means that some of the names are not installed.
-        _, text = self.h.root(["/usr/bin/dpkg-query", "--show", "--showformat=${Package} ${db:Status-Status}\\n",
-                               "unattended-upgrades", *RUNTIME], allow=(0, 1))
-        installed = {row[0] for row in map(str.split, text.splitlines()) if len(row) == 2 and row[1] != "not-installed"
-                     and row[1] != "config-files"}
+        installed = self.packages("unattended-upgrades", *RUNTIME)
         if "unattended-upgrades" not in installed or not self.updates_active():
             return
         _, text = self.h.root(["/usr/bin/dpkg", "-S", self.h.docker], allow=(0, 1))
