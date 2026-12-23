@@ -610,6 +610,56 @@ test("saved binary and release intent survive an interrupted upload and reload; 
   });
 });
 
+test("a song lost to changed settings is started again after a reload and published with the same three files", async ({
+  page,
+}) => {
+  const state = await serve(page, true, false, true, "strict-origin", { loseMasterAck: false });
+  await page.goto(origin + "/#/publish");
+  const composer = page.getByRole("main", { name: "Create a post", exact: true });
+  const post = composer.getByRole("button", { name: "Post", exact: true });
+  const processing = page.locator('[data-posted-song-status="processing"]');
+  await chooseRelease(page, "Lost to a change", "lost-song.mp3", "A kept line");
+  await post.click();
+  await expect(processing).toBeVisible();
+
+  state.phase("failed", "publication_configuration_outdated");
+  await page.reload();
+  await expect(
+    page.locator('[data-posted-song-status="processing_failed"]'),
+  ).toBeVisible();
+  await expect(
+    page.getByText("The community’s settings changed. Nothing was published.", { exact: true }),
+  ).toBeVisible();
+  // The three files now come out of the browser's storage, and Start again
+  // deletes that copy while the form still holds them.
+  await page.getByRole("button", { name: "Start again", exact: true }).click();
+  await expect(page.locator("#song-track-title")).toHaveValue("Lost to a change");
+  await expect(page.locator("#song-lyrics")).toHaveValue("A kept line");
+  await post.click();
+  await expect(processing).toBeVisible();
+
+  const releases = state.releases();
+  expect(releases).toHaveLength(2);
+  const [first, second] = releases;
+  const sent = (release: (typeof releases)[number]) => [
+    release.audioSha256,
+    ...release.stems.map((stem) => `${stem.slot} ${stem.sha256}`).sort(),
+  ];
+  expect(second!.key).not.toBe(first!.key);
+  expect(sent(first!)).toHaveLength(3);
+  expect(sent(second!)).toEqual(sent(first!));
+  expect(state.counts.seals).toBe(2);
+
+  state.phase("published");
+  state.publishedFacts(true);
+  await page.reload();
+  await expect(
+    page.locator('[data-posted-song-status="published"]'),
+  ).toBeVisible();
+  expect(state.releases().filter((release) => release.phase === "published")).toHaveLength(1);
+  expect(state.releases()).toHaveLength(2);
+});
+
 test("a saved song whose upload has expired keeps everything, and one press of Post uploads it again and publishes", async ({
   page,
 }) => {

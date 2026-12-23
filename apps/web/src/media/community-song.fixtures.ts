@@ -90,7 +90,7 @@ export function service() {
   const requests: string[] = [];
   const faults = new Map<Step, Fault[]>();
   const holds = new Map<Step, Promise<void>>();
-  const state = { phase: "admission", hideJob: false, inFeed: true };
+  const state = { phase: "admission", errorCode: null as string | null, hideJob: false, inFeed: true };
   const step = (method: string, path: string): Step | null => {
     if (path === "/api/uploads") return method === "POST" ? "reserve" : "list";
     if (path.endsWith("/audio")) return "audio";
@@ -143,7 +143,7 @@ export function service() {
         submissionId: upload.submissionId,
         postId: upload.postId,
         phase: state.phase,
-        errorCode: null,
+        errorCode: state.errorCode,
         resumable: state.phase === "uncertain",
       });
     }

@@ -165,3 +165,20 @@ export const FailedDefinitive: Story = {
     />
   ),
 };
+
+/** The community's settings changed before the song reached the chain. */
+export const FailedSettingsChanged: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing_failed",
+          submissionId: baseItem.submissionId,
+          reasonCode: "publication_configuration_outdated",
+          retryable: false,
+        },
+      }}
+    />
+  ),
+};

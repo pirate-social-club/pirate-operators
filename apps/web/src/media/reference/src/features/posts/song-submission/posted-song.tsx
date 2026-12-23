@@ -16,7 +16,7 @@ import {
 } from "../../../../../../design-system.ts";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 import {
-  audioRefusalMessage,
+  songFailureMessage,
   PendingSongs,
   SONG_PUBLISHING_TEXT,
   SONG_UNREACHABLE_TEXT,
@@ -180,7 +180,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
               class="size-14 text-destructive-text"
             />,
             "Couldn’t publish this song",
-            audioRefusalMessage(view()) ?? "Nothing was published.",
+            songFailureMessage(view()) ?? "Nothing was published.",
             "alert",
           )}
         </Match>

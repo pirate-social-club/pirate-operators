@@ -49,14 +49,16 @@ export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower fees.";
 
 export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
 
-/** Why the audio check ended a song, or null when something else did. */
-export function audioRefusalMessage(view: SongSubmissionView): string | null {
+/** Why a song ended unpublished, or null when we have no sentence for it. */
+export function songFailureMessage(view: SongSubmissionView): string | null {
   if (view.status !== "processing_failed" || view.retryable) return null;
   switch (view.reasonCode) {
     case "recognition_music_match":
       return "The audio matched an existing recording. Nothing was published.";
     case "recognition_original_unresolved":
       return "We couldn’t check this song’s audio. Nothing was published.";
+    case "publication_configuration_outdated":
+      return "The community’s settings changed. Nothing was published.";
     default:
       return null;
   }
@@ -170,7 +172,7 @@ function attention(
       return {
         text: view.retryable
           ? "Publishing stopped before this song was public."
-          : audioRefusalMessage(view) ?? "This song couldn’t be published.",
+          : songFailureMessage(view) ?? "This song couldn’t be published.",
         tone: "alert",
       };
     case "blocked":

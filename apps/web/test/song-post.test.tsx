@@ -3,6 +3,7 @@
 // or a publish from a form whose saved copy another tab has finished with.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { CommunitySongDraft } from "../src/media/community-song-controller.ts";
 import { browser, mp3, service, tab, until } from "./support/song-post.tsx";
 
 const tabs: ReturnType<typeof tab>[] = [];
@@ -441,6 +442,45 @@ describe("what the form says and offers", () => {
     await page.tap("Start again");
     await until(() => page.title() === "Would not process", "the form again");
   });
+
+  for (const when of ["at once", "after the page is closed and opened again"] as const)
+    test(`a song lost to changed settings is posted anew with its three files, started again ${when}`, async () => {
+      const { server, store, open, shut } = setup();
+      let page = open();
+      await page.fill("Lost to a change");
+      server.state.phase = "failed";
+      server.state.errorCode = "publication_configuration_outdated";
+      await page.tap("Post");
+      const words = "The community’s settings changed. Nothing was published.";
+      await until(() => page.text().includes(words), "the failure screen");
+      const first = store.saved() as CommunitySongDraft;
+      if (when !== "at once") {
+        shut(page);
+        page = open();
+        await until(() => page.text().includes(words), "the failure screen again");
+      }
+      expect(page.text()).toContain("Couldn’t publish this song");
+      await page.tap("Start again");
+      await until(() => !store.saved() && page.button("Post"), "the form again");
+      expect(page.title()).toBe("Lost to a change");
+      expect(page.host.querySelector<HTMLTextAreaElement>("#song-lyrics")!.value).toBe("Fixture lyrics");
+      for (const name of ["Remove audio", "Remove instrumental", "Remove vocals"])
+        expect(page.button(name)).toBeDefined();
+      server.state.phase = "published";
+      server.state.errorCode = null;
+      await page.tap("Post");
+      await until(() => page.button("Post another song"), "the published song");
+      const second = store.saved() as CommunitySongDraft;
+      expect(second.requestId).not.toBe(first.requestId);
+      expect(server.keys).toEqual([first.requestId, second.requestId]);
+      expect(second.submissionId).not.toBe(first.submissionId);
+      expect(second.hashes).toEqual(first.hashes);
+      expect(Object.values(second.files).map((file) => file.name))
+        .toEqual(["master.mp3", "instrumental.mp3", "vocals.mp3"]);
+      expect([server.sent("audio"), server.sent("instrumental"), server.sent("vocals")]).toEqual([2, 2, 2]);
+      expect(server.publishes()).toBe(2);
+      expect(server.jobs()).toBe(2);
+    });
 
   for (const [code, words] of [
     ["unfinished_upload_limit", "Too many unfinished songs. Try again tomorrow."],
