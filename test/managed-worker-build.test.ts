@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { hashText } from "../packages/community/common.ts";
 import {
@@ -112,6 +114,49 @@ test("every selected dependency file is checked again, wherever it is in the lis
       assert.notDeepEqual((await ownedManagedPackageDependencies()).provenance, provenance);
     ` });
     assert.equal(child.status, 0, child.stderr);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// Failure modes of using an earlier reading: a changed file that kept its size
+// and times, another folder's reading, and a reading that nothing ever uses.
+test("a second command reads no unchanged dependency file again and still finds a changed one", async t => {
+  if (!existsSync("/run/user/" + process.getuid!())) return t.skip("this login has no memory folder");
+  const dir = await mkdtemp(join(tmpdir(), "managed-closure-once-"));
+  try {
+    const wizard = join(dir, "apps/community-wizard"), modules = join(wizard, "node_modules");
+    const roots = ["alchemy", "@alchemy.run/cloudflare", "@effect/platform-node", "effect"];
+    const packages: Record<string, object> = {};
+    for (const name of roots) {
+      await mkdir(join(modules, name), { recursive: true });
+      await write(join(modules, name, "package.json"), { name, version: "1.0.0" });
+      packages["node_modules/" + name] = { version: "1.0.0", integrity: "sha512-fixture" };
+    }
+    await write(join(wizard, "package.json"), { dependencies: Object.fromEntries(roots.map(k => [k, "*"])) });
+    for (const path of [join(wizard, "package-lock.json"), join(modules, ".package-lock.json")]) await write(path, { packages });
+    const large = join(modules, "effect/large.js"), size = 20_000_000;
+    await writeFile(large, Buffer.alloc(size, "a"));
+    const entry = pathToFileURL(resolve("harness/managed-install-dependencies.ts")).href;
+    const command = () => {
+      const child = spawnSync(process.execPath, ["--input-type=module"], { cwd: dir, encoding: "utf8", input: `
+        import { readFileSync } from "node:fs";
+        import { ownedManagedPackageDependencies } from ${JSON.stringify(entry)};
+        const bytes = () => Number(/rchar: ([0-9]+)/.exec(readFileSync("/proc/self/io", "utf8"))[1]);
+        const start = bytes(), { provenance } = await ownedManagedPackageDependencies();
+        console.log(JSON.stringify({ read: bytes() - start, tree: provenance.treeSha256 }));
+      ` });
+      assert.equal(child.status, 0, child.stderr);
+      return JSON.parse(child.stdout) as { read: number; tree: string };
+    };
+    await delay(2_100);
+    const first = command(), second = command();
+    assert(first.read >= size && second.read < size / 10, JSON.stringify([first, second]));
+    assert.equal(second.tree, first.tree);
+    const { atime, mtime } = await stat(large);
+    await writeFile(large, Buffer.alloc(size, "b"));
+    await utimes(large, atime, mtime);
+    const changed = command();
+    assert(changed.read >= size);
+    assert.notEqual(changed.tree, first.tree);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
