@@ -1929,7 +1929,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
     if (page?.page === "publishing-gap") return "publishing";
-    if (page?.page === "approve" && (page.kind === "register" || page.kind === "install")) return "approval";
+    // Another tab can give these approvals. Approval 3 is prepared anew by its press.
+    if (page?.page === "approve" && page.kind !== "publish") return "approval";
     if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
     return page?.page === "wait" && (page.kind === "registration-closed" || page.kind === "registration-outdated")
       ? "registration" : undefined;

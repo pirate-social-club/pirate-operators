@@ -667,7 +667,7 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     const sentHash = "0x" + "b".repeat(64), otherHash = "0x" + "c".repeat(64);
     let recorded: string | null = null, live = false, settles = false, walletAsked = 0;
     let confirm: "lost" | "conflict" | "ok" = "lost";
-    const asked: { action: string; hash?: string }[] = [];
+    const asked: { action: string; hash?: string; tab: Page }[] = [];
     const answer = async () => {
       const body = await (await context.request.get(f.origin + "/api/web2/state")).json();
       body.view.activation = { required: true, prepared: true, requestDigest: hashJson(batch), batch,
@@ -680,7 +680,7 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     await context.route("**/api/web2/activation-*", async (route) => {
       const action = new URL(route.request().url()).pathname.split("/").at(-1)!;
       const hash = action === "activation-confirm" ? /0x[bc]{64}/.exec(route.request().postData() ?? "")?.[0] : undefined;
-      asked.push({ action, hash });
+      asked.push({ action, hash, tab: route.request().frame().page() });
       if (action === "activation-confirm") {
         if (confirm === "lost") return route.abort("connectionreset");
         if (confirm === "conflict") {
@@ -749,16 +749,34 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
     expect(walletAsked).toBe(2);
 
-    // Two tabs offer it. In the first the window closes without an answer,
-    // while the second one's transaction reaches the server.
-    recorded = null; live = false; settles = false; walletAnswers = false;
-    await page.reload();
+    // Two tabs offer it and the second one approves. The owner comes back to
+    // the first, which goes on with that approval instead of offering its own.
     const second = await context.newPage();
-    await second.goto(f.origin + "/?setup=linux-web2");
-    for (const tab of [page, second]) {
-      await expect(headingIn(tab, approvalName)).toBeVisible({ timeout: 15_000 });
-      await expect(approveIn(tab)).toBeEnabled();
-    }
+    const offerInBoth = async () => {
+      recorded = null; live = false; settles = false;
+      await page.reload();
+      await second.goto(f.origin + "/?setup=linux-web2");
+      for (const tab of [page, second]) {
+        await expect(headingIn(tab, approvalName)).toBeVisible({ timeout: 15_000 });
+        await expect(approveIn(tab)).toBeEnabled();
+      }
+    };
+    await offerInBoth();
+    const windowOf = second.waitForEvent("popup");
+    await approveIn(second).click();
+    await windowOf;
+    await expect.poll(() => recorded, { timeout: 15_000 }).toBe(sentHash);
+    expect(walletAsked).toBe(3);
+    await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await expect(approveIn(page)).toHaveCount(0);
+    settles = true;
+    await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
+    expect(walletAsked).toBe(3);
+
+    // Both offer it again. In the first the window closes without an answer,
+    // while the second one's transaction reaches the server.
+    walletAnswers = false;
+    await offerInBoth();
     await page.bringToFront();
     const opening = page.waitForEvent("popup");
     await approveIn(page).click();
@@ -775,11 +793,12 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     await expect(page.getByText("Approval didn’t finish.", { exact: true })).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("approval-4-waits-for-the-other-tab.png") });
     // It keeps asking by itself, without a button.
-    const before = asked.length;
-    await expect.poll(() => asked.length, { timeout: 30_000 }).toBeGreaterThan(before);
+    const askedHere = () => asked.filter((entry) => entry.tab === page).length;
+    const before = askedHere();
+    await expect.poll(askedHere, { timeout: 30_000 }).toBeGreaterThan(before);
     settles = true;
     await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
-    expect(walletAsked).toBe(2);
+    expect(walletAsked).toBe(3);
   } finally {
     await context.unrouteAll({ behavior: "ignoreErrors" });
     await page.unrouteAll({ behavior: "ignoreErrors" });
