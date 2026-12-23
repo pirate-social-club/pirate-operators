@@ -12,7 +12,8 @@ brings. --check prepares and shows the upgrade and stops nothing.
 
 Repeat the same command after any interruption. Exit codes: 0 done, 1 refused and
 this run stopped nothing, 3 waiting for the owner, 4 the old version is back, 5 the
-site may be down: read the message and repeat.
+site may be down: read the message and repeat. Ctrl-C ends the command with one of
+these too, until the switch begins. From then on the upgrade goes on.
 
 Any copy of this file may start. It checks the release against the digest, takes
 the upgrade program from that release into a folder of root, and starts it. So
@@ -46,6 +47,21 @@ def refuse(code, **detail):
     sys.exit(1)
 
 
+def interrupted(status=1, next="This run has stopped nothing and changed nothing on the site. Repeat the command to go on."):
+    """The end after Ctrl-C. A second one must not cut the answer."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    print(json.dumps({"error": "interrupted", "next": next}), file=sys.stderr, flush=True)
+    return status
+
+
+def goes_on(*_):
+    """Ctrl-C during the switch. Not `print`, which may be at work right now."""
+    try:
+        os.write(2, b'\n{"status": "upgrade_goes_on", "next": "The upgrade can no longer be stopped and goes on by itself. Wait here for its result."}\n')
+    except OSError:
+        pass  # The terminal is gone.
+
+
 def arguments(argv):
     rest, flags, site = [], set(), None
     argv = list(argv)
@@ -77,7 +93,7 @@ def download(commit, digest):
         return release(commit, digest)
     except Refused as refused:
         refuse(refused.code, **refused.detail)
-    except (OSError, KeyboardInterrupt) as error:
+    except OSError as error:
         refuse("download_failed", type=type(error).__name__, next="Repeat the command. It goes on where it stopped.")
 
 
@@ -244,7 +260,7 @@ def upgrade(folder, digest, flags, site):
                 raise Stop("boot_rounds_used_up", stage=stage, next="Repeat the command. The next start of the server tries again too.")
             h.save("rounds", [boot_id(), round])
         # From here on, only the end stops this. A closed terminal does not.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, goes_on)
         for unit in (web, h.done["plan"]["agent"]):
             h.drop_stop_rule(unit)
         return finish(Switch(h, h.done["plan"]).run())
@@ -253,6 +269,14 @@ def upgrade(folder, digest, flags, site):
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
         print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": h.repeat()}), file=sys.stderr, flush=True)
         return stop.status
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            begun = "plan" in h.done and (h.stage() not in ("ready", "done", "rolled_back") or not h.active(f"pirate-web2-{site}.service"))
+        except (Stop, OSError):
+            begun = True
+        return interrupted(5, "This run changed nothing, but an earlier one began the upgrade and the site may be down. "
+                              "Repeat the command to finish it.") if begun else interrupted()
 
 
 def main(argv):
@@ -285,4 +309,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(interrupted())

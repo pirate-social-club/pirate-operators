@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
@@ -445,6 +446,81 @@ class Upgrade(unittest.TestCase):
             finally:
                 signal.signal(signal.SIGINT, before)
             self.assertEqual(os.listdir(folder), [])
+
+    def pressed(self, run):
+        """A real SIGINT with the real handlers. What a person sees, and the exit code."""
+        before, kept = signal.signal(signal.SIGINT, signal.default_int_handler), os.dup(2)
+        with tempfile.TemporaryFile() as seen:
+            os.dup2(seen.fileno(), 2)
+            try:
+                with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", open(2, "w", closefd=False)):
+                    code = run()
+            finally:
+                os.dup2(kept, 2)
+                os.close(kept)
+                signal.signal(signal.SIGINT, before)
+            seen.seek(0)
+            return code, [json.loads(line) for line in seen.read().decode().splitlines() if line]
+
+    def press_during(self, server, name, *flags):
+        """Ctrl-C while the command is in this call of the server or of the preparation."""
+        def press(*_, **__):
+            os.kill(os.getpid(), signal.SIGINT)
+        with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner),
+              mock.patch.object(*name, press)):
+            return self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site"))
+
+    def test_ctrl_c_before_the_switch_stops_nothing_and_says_so(self):
+        for name, flags in (((Server, "open"), ()), ((Server, "clear_copies"), ()), ((Owner, "all"), ("--check",)),
+                            ((Owner, "all"), ("--names",)), ((Owner, "rest"), ())):
+            with self.subTest(during=name[1], flags=flags):
+                s = Server()
+                code, said = self.press_during(s, name, *flags)
+                self.assertEqual((code, [row["error"] for row in said], s.trace), (1, ["interrupted"], []))
+                self.assertIn("stopped nothing", said[0]["next"])
+                self.ends(s, 1)
+
+    def test_ctrl_c_before_the_program_of_the_release_starts(self):
+        """The whole file as root runs it. The press comes before the download and the installation."""
+        def run():
+            with (mock.patch("os.geteuid", lambda: 0), mock.patch("os.umask", lambda _: os.kill(os.getpid(), signal.SIGINT)),
+                  mock.patch("sys.argv", ["community-upgrade", "a" * 40, "0" * 64, "--check"])):
+                with self.assertRaises(SystemExit) as end:
+                    runpy.run_path(cli.__file__, run_name="__main__")
+            return end.exception.code
+        code, said = self.pressed(run)
+        self.assertEqual((code, [row["error"] for row in said]), (1, ["interrupted"]))
+
+    def test_ctrl_c_on_a_repeat_says_that_the_site_may_be_down(self):
+        whole = Server()
+        command(whole)
+        held = whole.trace.index("save held") + 1
+        s = Server(cut=held, after=True)
+        with self.assertRaises(Cut):
+            command(s)
+        s.cut = None
+        code, said = self.press_during(s, (Server, "clear_copies"))
+        self.assertEqual((code, [row["error"] for row in said], s.stage()), (5, ["interrupted"], "held"))
+        self.assertIn("may be down", said[0]["next"])
+        self.assertEqual(command(s), 0)
+        self.ends(s, 2)
+
+    def test_ctrl_c_at_any_moment_of_the_switch_does_not_stop_it(self):
+        whole = Server()
+        command(whole)
+        class Pressed(Server):
+            def effect(self, name, change):
+                super().effect(name, change)
+                if self.count == self.press:
+                    os.kill(os.getpid(), signal.SIGINT)
+        for number in range(1, whole.count + 1):
+            with self.subTest(after=whole.trace[number - 1]):
+                s = Pressed()
+                s.press = number
+                with mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner):
+                    code, said = self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
+                self.assertEqual((code, [row["status"] for row in said]), (0, ["upgrade_goes_on"]))
+                self.ends(s, 2)
 
     def test_the_first_run_of_a_release_clears_what_another_one_left(self):
         with tempfile.TemporaryDirectory() as folder:

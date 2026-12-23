@@ -101,13 +101,15 @@ The restart ends the owner's session in the Wizard. `sudo community-open` gives 
 
 Before the site stops, repeat the same command. It goes on where it was. After the site has stopped, a restart of the server goes on by itself, and you can also repeat the command. It never begins an upgrade that the owner has not approved.
 
+Ctrl-C ends the command until the switch begins. It then says `interrupted`, or that it waits for the owner. Once the switch has begun, the command answers `upgrade_goes_on` and works on until its result.
+
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The new version runs, or `--check` passed |
-| 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends |
+| 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends. Ctrl-C before the switch ends with 1 too |
 | 3 | The command was stopped while it waited for the owner, for example with Ctrl-C. Repeat it to open the page again |
 | 4 | The old version is back. A repeat asks the owner again |
-| 5 | The site may be down. Read the message and repeat the command |
+| 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command |
 
 The new version starts no work of its own before the upgrade is finished: it posts nothing, pays nothing and deletes nothing. Jobs that waited when the site stopped are done by the new version afterwards, or by the old version if the upgrade goes back.
 

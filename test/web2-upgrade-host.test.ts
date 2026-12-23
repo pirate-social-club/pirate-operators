@@ -17,6 +17,8 @@
 // 14. A repeat after a fallback meets signed records of another plan, for ever.
 // 15. An interrupted look at the database leaves a copy of it, or clearing one
 //     takes the copy of a process that still reads it, or follows a link.
+// 16. Ctrl-C ends in a traceback, claims that nothing happened while the site is
+//     down, or stops the switch halfway.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
