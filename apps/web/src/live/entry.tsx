@@ -2252,7 +2252,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     !walletPage && !practiceOpen() && view() === "home" &&
     (videoHome() || homeWaiting());
   // Home opens on the video it was left on.
-  let lastVideo: string | undefined;
+  let lastVideo: { id: string; linked?: string } | undefined;
+  /** A shared link opens on its own video, until one was left on that link. */
+  const openVideo = () => {
+    const linked = linkedVideo(fragment());
+    return linked && lastVideo?.linked !== linked ? linked : lastVideo?.id;
+  };
   // One text, so that a further page by the same people asks for no names.
   const [homeAuthors, setHomeAuthors] = createSignal("", { ownedWrite: true });
   // Nobody is named until the session has answered, nor while one is changing.
@@ -2284,7 +2289,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       : null;
   });
   const onVideoRemoved = (id: string) => {
-    if (lastVideo === id) lastVideo = undefined;
+    if (lastVideo?.id === id) lastVideo = undefined;
     keptVideos.drop(id);
     setVideoFeedVersion((value) => value + 1);
   };
@@ -2352,11 +2357,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             communityName={name()}
             activities={feedActivities}
             navigate={navigateInApp}
-            startAt={lastVideo}
+            startAt={openVideo()}
             kept={keptVideos}
             transport={videoTransport}
             onShown={() => setHomeShown(true)}
-            onVideo={(id) => { lastVideo = id; }}
+            onVideo={(id) => { lastVideo = { id, linked: linkedVideo(fragment()) }; }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
             onRevoked={onVideoRemoved}
