@@ -245,8 +245,11 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
         return { phase: "included", review, inclusionFile };
       }
       if (name === "launch-registration-export") {
-        if (++exports === 1) return { error: "registration_export_observation_changed" };
-        assert.equal((await read(get("observation"))).blockHash, wrong);
+        // A replaced block needs the service again, so it waits for closing. The
+        // scenarios with a slow close keep the block.
+        const kept = scenario === "close-slow" || scenario === "close-refused-late";
+        if (++exports === 1 && !kept) return { error: "registration_export_observation_changed" };
+        assert.equal((await read(get("observation"))).blockHash, kept ? id : wrong);
         return { ok: true, transactionHash: id, communityId: id, rpcOrigin: plan.rpcOrigin, includedBlock: "1",
           fileSha256: await save(get("output"), { transactionHash: id }) };
       }
@@ -403,7 +406,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const before = events.slice();
   await run();
   assert.deepEqual(events, before);
-  assert.equal(exports, 2);
+  assert.equal(exports, scenario === "close-slow" ? 1 : 2);
   assert.equal(pastes, scenario === "paste-next-day" ? 2 : 0);
   assert.equal(grants.size, lost ? 5 : 4);
   assert(events.indexOf("closed") < events.indexOf("stage"));

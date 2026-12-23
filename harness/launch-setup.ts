@@ -34,7 +34,7 @@ export function parseSettings(value: Row) {
       pins: { ...known, request: own.request, credential: own.credential } });
   insist(later.every(key => !Object.hasOwn(known, key)), "setup_settings_invalid");
   // Refuse a wrong setting now and not after approval 1.
-  const early = plan({ name: "-", review: "0x" + "0".repeat(64), request: empty, credential: empty });
+  const early = plan({ name: "-", review: "0x" + "1".repeat(64), request: empty, credential: empty });
   exact(object(complete), ["path", "sha256"]);
   return { directory, approved: values, complete: complete as { path: string; sha256: string }, plan, early };
 }
