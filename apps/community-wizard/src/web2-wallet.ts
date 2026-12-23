@@ -14,7 +14,7 @@ interface Moss {
     debug: false;
     handshakeTimeoutMs: 45000;
   }): Promise<unknown>;
-  connect(): Promise<{ status?: string; address?: string; network?: string }>;
+  connect(request?: { address: Address }): Promise<{ status?: string; address?: string; network?: string }>;
   disconnect?(): Promise<{ status: string }>;
   signData(request: {
     data: unknown;
@@ -48,20 +48,19 @@ export function createWeb2Wallet(
     });
     return mega;
   }
-  async function connect(ready?: Moss) {
+  /** MOSS remembers one account for each site and returns it without asking.
+   * With `expected` it asks the owner instead when that is another account. */
+  async function connect(ready?: Moss, expected?: Address) {
     const mega = ready ?? (await open());
-    const account = await mega.connect();
+    const account = await (expected ? mega.connect({ address: expected }) : mega.connect());
     insist(account.status !== "cancelled", "web2_wallet_connection_cancelled", 409);
-    insist(
-      account.network === "testnet" &&
-        account.address &&
-        isAddress(account.address),
-      "web2_wallet_account_changed",
-      409,
-    );
+    insist(account.address && isAddress(account.address), "web2_wallet_address_missing", 409);
+    insist(account.network === "testnet", "web2_wallet_network_changed", 409);
+    const address = account.address.toLowerCase() as Address;
+    insist(!expected || address === expected, "web2_wallet_account_changed", 409);
     return {
       mega,
-      address: account.address.toLowerCase() as Address,
+      address,
       network: "testnet" as const,
     };
   }
@@ -92,13 +91,12 @@ export function createWeb2Wallet(
           "web2_wallet_request_changed",
           409,
         );
-        const before = await connect();
-        insist(
-          before.address === frozen.expectedController.toLowerCase(),
-          "web2_wallet_account_changed",
-          409,
-        );
+        const before = await connect(undefined, frozen.expectedController.toLowerCase() as Address);
         const result = await before.mega.signData({ data: frozen.data });
+        // First what MOSS said. A failure can also sign the account out.
+        if (result.status === "cancelled") return { status: "cancelled" };
+        if (result.status !== "success")
+          return { status: "error", code: "web2_wallet_signing_unavailable" };
         const after = await before.mega.connect();
         insist(
           after.address?.toLowerCase() === before.address &&
@@ -106,9 +104,6 @@ export function createWeb2Wallet(
           "web2_wallet_account_changed",
           409,
         );
-        if (result.status === "cancelled") return { status: "cancelled" };
-        if (result.status !== "success")
-          return { status: "error", code: "web2_wallet_signing_unavailable" };
         insist(
           typeof result.signature === "string" &&
             /^0x(?:[a-fA-F0-9]{2}){1,16384}(?![\s\S])/.test(result.signature),
@@ -142,12 +137,7 @@ export function createWeb2Wallet(
           frozen.data,
           expectedController,
         );
-        const before = await connect();
-        insist(
-          before.address === expectedController,
-          "web2_wallet_account_changed",
-          409,
-        );
+        const before = await connect(undefined, expectedController);
         insist(
           typeof before.mega.callContract === "function",
           "web2_wallet_call_contract_unavailable",
@@ -160,6 +150,9 @@ export function createWeb2Wallet(
             value: "0",
           })),
         );
+        if (result.status === "cancelled") return { status: "cancelled" };
+        if (result.status !== "approved")
+          return { status: "error", code: "web2_wallet_signing_unavailable" };
         const after = await before.mega.connect();
         insist(
           after.address?.toLowerCase() === before.address &&
@@ -167,9 +160,6 @@ export function createWeb2Wallet(
           "web2_wallet_account_changed",
           409,
         );
-        if (result.status === "cancelled") return { status: "cancelled" };
-        if (result.status !== "approved")
-          return { status: "error", code: "web2_wallet_signing_unavailable" };
         const rawHash =
           result.receipt?.transactionHash ??
           result.receipt?.hash ??
