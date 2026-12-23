@@ -14,7 +14,8 @@ import type { OriginalCall, Reservation } from "./reservation-store.ts";
 
 /** Longer than any request deadline and claim lease, so nothing is in flight. */
 export const UNANSWERED_AFTER_MS = 10 * 60_000;
-/** Longer than the whole repeat schedule: the service is no longer repeating. */
+/** After this long an operator may end a song that got no usable answer, also
+ * while the service would still repeat its lookup. */
 export const UNAVAILABLE_AFTER_MS = 60 * 60_000;
 /** A lookup that is stopped before it is sent never counts as a repeat, so a
  * song whose permission ended or whose community is gone ends here instead. */
