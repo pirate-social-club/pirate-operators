@@ -404,7 +404,7 @@ Skip this without an ENS name. Ask the release builder first whether your releas
 1. The owner enters the name on [the names page](#choose-the-names).
 2. The owner opens the Wizard and pastes their Filebase key under Connect storage, as for every site. It also publishes the name.
 3. When the site is live, the owner opens the name on the Status page and chooses Publish.
-4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, it shows Check again.
+4. The owner copies the value from that page and sets it in the ENS app as the Content record of the name. This costs a small Ethereum fee, once. Then they choose Check once. The page keeps looking by itself until it says Connected. If it stops, the Check button is back.
 
 Setup makes the page and signs it. It publishes nothing and never changes the ENS name. The server renews the page every day and needs no further Ethereum fee.
 
