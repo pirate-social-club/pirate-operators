@@ -494,6 +494,15 @@ export async function createProductionWeb2BootstrapInputs(
         throw new CommunityError("web2_private_practice_activation_changed", 409);
       }
     }
+    async function activationRecorded() {
+      try {
+        // A dormant template can keep a private, zero-byte slot.
+        return (await readPrivateText(privatePracticeActivationFile)).length > 0;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
+      }
+    }
     // The first activation reads the current block only while the registration
     // is still confirming, or while this exact transaction is ahead of safe.
     // A dormant template on a settled host uses safe like every later read.
@@ -1055,6 +1064,7 @@ export async function createProductionWeb2BootstrapInputs(
                   template: bindingPolicy.privatePracticeTemplate,
                   chain,
                   firstActivation,
+                  activationRecorded,
                   registrationMayMove,
                   activate: activatePrivatePractice,
                 },
