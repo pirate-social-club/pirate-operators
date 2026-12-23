@@ -1780,9 +1780,9 @@ These notes belong to the steps in [Run a live stream](BARE-SERVER-GUIDE.md#run-
 
 - Reserving: a host who pays has no “Check reservation” step. If Swarm prices are updating, the page waits up to 90 seconds and nothing is reserved yet.
 - Approving: if the wallet already allows a different amount, the button reads “Change approval” and the page shows the old amount. Approving replaces it with the exact amount. The approval stays in place until it is spent or revoked.
-- Buying: if the page says “Purchase sent. Check again after it confirms.”, choose “Check wallet” until it says “Purchase mined. Check the payment page for storage confirmation.”
-- Verifying: both Gnosis endpoints must agree that the purchase is final, so this can take several minutes. After one click the page checks every 4 seconds. It stops after six checks if it finds no purchase, and after five minutes once it has seen one. While it says “Confirming payment. Don’t pay again.” or “Preparing storage. Payment confirmed.”, leave it. If it stops before “Storage is ready.”, choose “Verify purchase” again.
-- Opening the camera: the result expires. If the page says “Verify the purchase again to refresh the storage check.” or “Verify storage again before opening the camera.”, choose “Verify purchase” once more.
+- Buying: while the page says “Checking your payment. Don’t pay again.”, “Not found yet. Don’t pay again.” or “Purchase mined. Don’t pay again.”, leave it.
+- Verifying: both Gnosis endpoints must agree that the purchase is final, so this can take several minutes. Once a purchase was sent or seen, the page checks by itself: quickly at first, then about every 10 seconds, and not while it is hidden. After 5 minutes, or when the checks keep failing, it shows “Check again” and goes on once a minute. A host waiting for a sponsor’s purchase chooses “Verify purchase” first; that stops after six checks if it finds none.
+- Opening the camera: the result expires. If the page says “Checked a while ago. Check again before you go live.”, choose “Check again”.
 
 The page prices the order again before each payment. If the Swarm price has risen by more than about 6.7 percent since the reservation, it says “The storage price changed after this order was reserved, so it can’t be paid.” No storage has been bought. When the quote expires, start again with a new invitation.
 
