@@ -15,6 +15,7 @@ import {
   hostedFixture,
   lower,
 } from "./fixtures/hosted-community-enrollment.ts";
+import { createHostedEnrollmentService } from "../services/hosted-community-enrollment.ts";
 
 // Failure plan is in the admitted doc. These invoke real HTTP handlers, D1,
 // local chain, signatures and compiled contracts; no successful RPC is mocked.
@@ -220,6 +221,70 @@ test("concurrent exact redeem shares original nonce and one send; conflicting pr
     assert.equal((await allOperations(f.db, p.e.id)).length, 1);
     await f.mine();
     assert.equal((await f.post("/status", p.auth)).status, 200);
+  } finally {
+    await f.close();
+  }
+});
+// The slower of two requests is held at a fixed point until the faster one has
+// registered the community, so the order does not depend on the machine.
+for (const point of ["before its first check", "before its own dispatch"] as const)
+  test(`a redeem overtaken ${point} reports the registration instead of failing`, async () => {
+    const f = await hostedFixture();
+    try {
+      const p = await f.prepare(await f.invite());
+      let overtaken = 0;
+      const overtake = async () => {
+        overtaken++;
+        const faster = await f.post("/redeem", p.registrationAuth);
+        assert.equal(faster.status, 200, JSON.stringify(faster));
+        assert.equal(f.state.sendCount, 1);
+      };
+      const slower = createHostedEnrollmentService({
+        ...f.runtime,
+        ...(point === "before its first check"
+          ? { readInstallation: async (...request: Parameters<typeof fetch>) => {
+              await overtake();
+              return f.runtime.readInstallation!(...request);
+            } }
+          : { registrar: {
+              ...f.runtime.registrar,
+              signTransaction: async (...unsigned: Parameters<typeof f.runtime.registrar.signTransaction>) => {
+                await overtake();
+                return f.runtime.registrar.signTransaction(...unsigned);
+              },
+            } }),
+      });
+      const result = await f.post("/redeem", p.registrationAuth, slower);
+      assert.equal(overtaken, 1);
+      assert.equal(result.status, 200, JSON.stringify(result));
+      assert.equal(f.state.sendCount, 1, "the overtaken request sends nothing");
+      await f.mine();
+      assert.equal((await f.post("/status", p.auth)).status, 200);
+      const operations = await allOperations(f.db, p.e.id);
+      assert.equal(operations.length, 1);
+      assert.equal(operations[0]!.state, "consumed");
+    } finally {
+      await f.close();
+    }
+  });
+test("a registration the Directory refuses still fails without a signature when nobody registered it", async () => {
+  const f = await hostedFixture();
+  try {
+    const p = await f.prepare(await f.invite());
+    const hash = await f.wallet.writeContract({
+      address: f.directory,
+      abi: directoryV3Abi,
+      functionName: "configureRegistrar",
+      args: ["0x0000000000000000000000000000000000000000", 0n, 100n, 1n],
+    });
+    await f.local.waitForTransactionReceipt({ hash });
+    assert.deepEqual(await f.post("/redeem", p.registrationAuth), {
+      status: 503,
+      body: { error: "hosted_unavailable" },
+    });
+    assert.equal(f.state.registrarSignatures, 0);
+    assert.equal(f.state.sendCount, 0);
+    assert.equal((await allOperations(f.db, p.e.id)).length, 0);
   } finally {
     await f.close();
   }

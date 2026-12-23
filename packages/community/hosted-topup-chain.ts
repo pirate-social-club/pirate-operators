@@ -413,20 +413,37 @@ export async function executeHostedOperation(
       if (!(error instanceof TransactionReceiptNotFoundError)) throw error;
     }
   }
+  // Another request for this enrollment may have registered the community since
+  // the operation was read, and a second registration then fails here. That
+  // request's included transaction is the answer. Any other failure stands.
+  const simulate = async (blockNumber: bigint) => {
+    try {
+      await r.client.call({
+        account: sender,
+        to: spec.to,
+        data: spec.data,
+        value: wei(spec.value),
+        gas: wei(spec.gas),
+        blockNumber,
+      });
+      return undefined;
+    } catch (error) {
+      const saved = kind === "registration" ? await getOperation(r.db, id) : null;
+      if (!saved || saved.request_hash !== requestHash || saved.payload !== payload ||
+          saved.state === "planned" || saved.state === "signed") throw error;
+      const included = await reconcileHostedOperation(r, e, saved, "setup");
+      if (included.receipt === null) throw error;
+      return included;
+    }
+  };
   await requireActive(r.db, e, r.now());
   if (beforeEffect) await beforeEffect();
   const view = kind === "registration" ? setupView : safeView;
   const safe = await view(r.client, r.policy, r.now);
   // A pinned state simulation occurs before reserving or signing. It is not
   // an inclusion guarantee; later reverts are still charged from their receipt.
-  await r.client.call({
-    account: sender,
-    to: spec.to,
-    data: spec.data,
-    value: wei(spec.value),
-    gas: wei(spec.gas),
-    blockNumber: safe.number,
-  });
+  const overtaken = await simulate(safe.number);
+  if (overtaken) return overtaken;
   insist(
     (await r.client.getBlock({ blockNumber: safe.number })).hash === safe.hash,
     "hosted_chain_reorganized",
@@ -495,14 +512,8 @@ export async function executeHostedOperation(
   }
   op = await authenticateOriginal(op);
   const dispatchSafe = await view(r.client, r.policy, r.now);
-  await r.client.call({
-    account: sender,
-    to: spec.to,
-    data: spec.data,
-    value: wei(spec.value),
-    gas: wei(spec.gas),
-    blockNumber: dispatchSafe.number,
-  });
+  const overtakenAtDispatch = await simulate(dispatchSafe.number);
+  if (overtakenAtDispatch) return overtakenAtDispatch;
   if (kind === "topup") {
     const community = await r.client.readContract({
       address: e.plan.profile.directory,
