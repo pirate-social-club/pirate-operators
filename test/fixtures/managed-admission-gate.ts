@@ -5,7 +5,8 @@ import {canonical,hashJson,insist} from "../../packages/community/common.ts";
 import type {OwnerBudgetGrant,OwnerBudgetAsset} from "../../packages/release/owner-grant.ts";
 import type {ManagedAdmissionGate} from "../../packages/release/managed-admission-gate.ts";
 export async function managedAdmissionFixture(db:D1Database,input:OwnerBudgetGrant) {
-  const grant=structuredClone(input),digest=hashJson(grant),reference="local-admission-reference",selection=hashJson({grant:digest,reference}),revision=1;
+  const reference="local-admission-reference",revision=1;
+  let grant=structuredClone(input),digest=hashJson(grant),selection=hashJson({grant:digest,reference});
   await db.prepare(`CREATE TABLE IF NOT EXISTS fixture_managed_admission(community TEXT PRIMARY KEY,grant_digest TEXT,selection TEXT,reference TEXT,revision INTEGER,active INTEGER,expires_at INTEGER)`).run();
   await db.prepare("INSERT INTO fixture_managed_admission VALUES(?,?,?,?,?,1,?)").bind(grant.communityId,digest,selection,reference,revision,grant.expiresAt).run();
   let armed:"reservation"|"dispatch"|null=null,asset:OwnerBudgetAsset|undefined,revoked=false,conditionCalls=0,dispatchCalls=0;
@@ -31,6 +32,12 @@ export async function managedAdmissionFixture(db:D1Database,input:OwnerBudgetGra
       insist(Math.floor(Date.now()/1000)>=grant.validFrom&&Math.floor(Date.now()/1000)<grant.expiresAt,"owner_grant_outside_window",403);
     },
   };
-  return {gate,revoke,arm:(boundary:"reservation"|"dispatch",selectedAsset?:OwnerBudgetAsset)=>{armed=boundary;asset=selectedAsset;},
+  /** The service admits the renewed permission in place of the earlier one. */
+  const renew=async(next:OwnerBudgetGrant)=>{
+    grant=structuredClone(next);digest=hashJson(grant);selection=hashJson({grant:digest,reference});
+    await db.prepare("UPDATE fixture_managed_admission SET grant_digest=?,selection=?,revision=?,active=1,expires_at=? WHERE community=?")
+      .bind(digest,selection,revision,grant.expiresAt,grant.communityId).run();
+  };
+  return {gate,revoke,renew,arm:(boundary:"reservation"|"dispatch",selectedAsset?:OwnerBudgetAsset)=>{armed=boundary;asset=selectedAsset;},
     get revoked(){return revoked;},get calls(){return {condition:conditionCalls,dispatch:dispatchCalls};}};
 }

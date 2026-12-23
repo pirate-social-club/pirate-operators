@@ -446,12 +446,12 @@ test("a missing, damaged or foreign state is not used, and never an error", asyn
     hash = `0x${"cd".repeat(32)}`,
     block = { number: "12", hash },
     good = {
-      schema: "pirate.public-checked-state/1",
+      schema: "pirate.public-checked-state/2",
       communityId,
       savedAt: 1,
       configuration: { value: { communityId }, block },
       songs: { block, posts: [{ view: { manifest: { postId: hash } }, row: hash }] },
-      clips: [{ id: "clip", record: hash, song: hash, title: "Song", published: { sha256: hash }, block }],
+      clips: [{ id: "clip", record: hash, song: hash, title: "Song", published: { sha256: hash }, block, provedAt: 1 }],
     } as unknown as CheckedState,
     { objects, bucket } = shelf(),
     load = (installed: (config: CommunityConfig) => unknown = () => {}) =>
@@ -469,13 +469,14 @@ test("a missing, damaged or foreign state is not used, and never an error", asyn
     empty: "",
     "not an object": "null",
     "too large": text + " ".repeat(8 * 1024 * 1024),
-    "another release": { ...good, schema: "pirate.public-checked-state/2" },
+    "another release": { ...good, schema: "pirate.public-checked-state/1" },
     "another community": { ...good, communityId: hash },
     "another community's configuration": { ...good, configuration: { value: { communityId: hash }, block } },
     "no configuration": { ...good, configuration: undefined },
     "a block that is not a height": { ...good, songs: { ...good.songs, block: { number: "-1", hash } } },
     "a block without its hash": { ...good, clips: [{ ...good.clips[0], block: { number: "12" } }] },
     "a clip without its row": { ...good, clips: [{ ...good.clips[0], record: undefined }] },
+    "a clip without the time of its proof": { ...good, clips: [{ ...good.clips[0], provedAt: undefined }] },
     "a clip without its bytes": { ...good, clips: [{ ...good.clips[0], published: undefined }] },
   }))
     assert.equal(await given(value), undefined, name);

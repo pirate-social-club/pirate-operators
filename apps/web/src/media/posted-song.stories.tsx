@@ -311,6 +311,23 @@ export const PausedPermission: Story = {
   ),
 };
 
+/** The permission was renewed, and the server is still checking an upload. */
+export const UploadStillChecked: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "publish",
+          reasonCode: "publication_upload_unclear",
+        },
+      }}
+    />
+  ),
+};
+
 /** On the chain already, and not in the community's list yet. */
 export const SavedNotListed: Story = {
   render: () => (
