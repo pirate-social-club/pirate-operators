@@ -55,7 +55,7 @@ export async function createKey(file: string) {
 
 const PARTIAL = /^\..+\.partial$/;
 
-export async function pull(input: { server: string; site: string; publicKeyFile: string; folder: string; ssh?: string }) {
+export async function pull(input: { server: string; site: string; publicKeyFile: string; folder: string; ssh?: string }): Promise<Record<string, unknown>> {
   const { server, site } = input, folder = resolve(input.folder);
   check(SITE.test(site) && /^[A-Za-z0-9._@:-]+$/.test(server) && !server.startsWith("-"), "copy_arguments_invalid");
   const publicKey = readPublicKey(await readFile(input.publicKeyFile));

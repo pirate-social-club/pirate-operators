@@ -202,7 +202,9 @@ test("the server's script finds the installation, takes its lock and works as th
   await mkdir(join(folder, "units"));
   await writeFile(join(folder, "units", `pirate-web2-${SITE}.service`),
     `[Service]\nUser=${user}\nExecStart=${release}/toolchain/node --import x ${release}/source/deploy/linux/web2-service-boot.ts ${service}\n`);
-  const ssh = join(folder, "ssh");
+  // /run can forbid programs.
+  const programs = await mkdtemp(join(tmpdir(), "community-copy-ssh-")), ssh = join(programs, "ssh");
+  t.after(() => rm(programs, { recursive: true, force: true }));
   await writeFile(ssh, `#!/bin/bash
 export COMMAND="\${@: -1}"
 exec unshare --mount bash -ec '
