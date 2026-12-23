@@ -15,7 +15,7 @@ import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { requireSettledPaidLive } from "./web2-live-paid-state.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
-import type { TelegramExpectation } from "./web2-upgrade-telegram.ts";
+import { installedTelegram } from "./web2-upgrade-telegram.ts";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
 
 const MAX = 16 * 1024 ** 2;
@@ -32,23 +32,6 @@ async function installed(service: string) {
   const policy = verifyRecord(backend.bindingPolicy, boot.trust);
   assert.equal(policy.graph.releaseRoot, bootstrap.root);
   return { boot, backend, bootstrap, policy };
-}
-
-/** The bot as it is now. The owner approves an upgrade that keeps exactly this one. */
-async function telegram(policy: Web2RuntimeBindingPolicy, wizardDirectory: string): Promise<TelegramExpectation | null> {
-  if (!web2TelegramPolicyIsWizardManaged(policy.telegram)) return null;
-  let state: { schema: string; state: string; generation: number; botId?: string };
-  try {
-    state = await readPrivateJSON(join(wizardDirectory, "telegram-bot/state.json"), 65536);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { disconnected: true, generation: 0 };
-    throw error;
-  }
-  assert(state.schema === "pirate.web2-telegram-setup/1" && ["connected", "disconnected"].includes(state.state),
-    "web2_upgrade_telegram_setup_unfinished");
-  return state.state === "connected"
-    ? { botId: state.botId!, generation: state.generation }
-    : { disconnected: true, generation: state.generation };
 }
 
 const actions = {
@@ -69,7 +52,7 @@ const actions = {
       resourceDirectory: policy.target.resourceDirectory, stateRoot: policy.target.stateRoot,
       databaseDirectory: policy.graph.stateRoots.database, maintenanceDirectory: policy.target.maintenanceDirectory,
       socketDirectory: dirname(policy.graph.readbackKeyFile), docker: policy.target.docker, dockerSha256: policy.target.dockerSha256,
-      ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: await telegram(policy, backend.wizardDirectory),
+      ports: [frontPort, innerPort], controlDirectory: backend.controlDirectory, telegram: web2TelegramPolicyIsWizardManaged(policy.telegram) ? await installedTelegram(backend.wizardDirectory) : null,
       communityId: original.draft.enrollment.communityId, serverIpv4: backend.dns.serverIpv4,
       names: {
         hns: policy.ingress.hnsRedirect !== undefined,
