@@ -762,6 +762,48 @@ test("native HLS rejoins the live edge when returning to view, while respecting 
   }
 });
 
+// Ways to fail, before the code: offered to somebody who is live, or in a
+// replay; a press that goes backwards, stays paused or leaves the button.
+test("a phone viewer who paused is offered the way back to live, and one press takes it", async () => {
+  const ui = await watchNativeHls();
+  const video = ui.video()!;
+  let currentTime = 40, edge = 52, paused = false;
+  Object.defineProperties(video, {
+    currentTime: { configurable: true, get: () => currentTime, set: (at: number) => { currentTime = at; } },
+    seekable: { configurable: true, get: () => ({ length: 1, start: () => 0, end: () => edge }) },
+    readyState: { configurable: true, get: () => 4 },
+    paused: { configurable: true, get: () => paused },
+  });
+  const button = () => [...ui.host.querySelectorAll("button")].find((node) => node.textContent?.trim() === "Back to live");
+  video.dispatchEvent(new Event("loadeddata"));
+  video.dispatchEvent(new Event("playing"));
+  await advance(2_000);
+  expect(button()).toBeUndefined();
+
+  // Paused, while the live goes on.
+  paused = true;
+  video.dispatchEvent(new Event("pause"));
+  flush();
+  expect(button()).toBeUndefined();
+  edge = 90;
+  await advance(2_000);
+  expect(button()).toBeDefined();
+  ui.play.mockClear();
+  button()!.click();
+  flush();
+  expect(currentTime).toBe(78);
+  expect(ui.play).toHaveBeenCalledTimes(1);
+  expect(button()).toBeUndefined();
+
+  // A replay has no live to go back to.
+  currentTime = 5;
+  ui.serve({ state: "ended", replayUntilMs: Number.MAX_SAFE_INTEGER });
+  await advance(2_000);
+  video.dispatchEvent(new Event("timeupdate"));
+  flush();
+  expect(button()).toBeUndefined();
+});
+
 // A phone stops or stalls a live picture while the page is hidden. Returning must
 // rejoin it, but must not move a viewer who is already close to live, restart one
 // who paused it, or move a replay. Some phones send "pause" just before the page

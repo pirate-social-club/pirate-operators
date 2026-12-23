@@ -21,6 +21,7 @@ const liveWatchEn = {
   preparingVideo: "Preparing live video",
   preparingRecording: "Preparing recording",
   micOff: "Mic off",
+  backToLive: "Back to live",
   replay: "Replay",
   availableUntil: "Available until {time}",
 } as const;
@@ -42,6 +43,7 @@ const liveWatchAr: MessageCatalog<LiveWatchStatusKey> = {
   preparingVideo: "جارٍ تجهيز البث المباشر",
   preparingRecording: "جارٍ تجهيز التسجيل",
   micOff: "الميكروفون مغلق",
+  backToLive: "العودة إلى البث المباشر",
   replay: "إعادة البث",
   availableUntil: "متاحة حتى {time}",
 };
