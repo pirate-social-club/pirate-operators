@@ -405,7 +405,8 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         onError={() => {
           setIsLoading(false);
           if (playbackRenewal) { playbackRenewal.error(); return; }
-          if (props.singingStatus !== "active") return;
+          // While scoring reconnects the song plays on, so it can fail then too.
+          if (props.singingStatus !== "active" && props.singingStatus !== "reconnecting") return;
           playRequest += 1;
           setIsPlaying(false);
           setMediaPaused(false);

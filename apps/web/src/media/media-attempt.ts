@@ -224,8 +224,11 @@ export class MediaAttemptController {
     )
       throw new Error("Retained video identity or digest changed");
   }
+  /** `adopt` is false for a new video: what is stored then is another tab's, and
+   * must not become this page's video. */
   private async exclusive<T>(
-    work: (active: OperationFence) => Promise<T>,
+    work: (active: OperationFence, stored: MediaAttempt | null) => Promise<T>,
+    adopt = true,
   ): Promise<T> {
     if (this.busy) throw new Error("A video command is already in progress");
     this.busy = true;
@@ -240,17 +243,17 @@ export class MediaAttemptController {
         try {
           const stored = await this.ports.storage.load();
           if (stored) await this.validate(stored);
-          this.record = stored;
+          if (adopt) this.record = stored;
           this.loaded = true;
-          if (this.withdrawalRequested && stored && !terminal(stored.status))
+          if (adopt && this.withdrawalRequested && stored && !terminal(stored.status))
             await this.update(
               (current) => ({ ...current!, pending: "withdraw" }),
               active,
             );
-          if (active.current())
+          if (adopt && active.current())
             this.ports.onChange?.(this.record, active.current);
           active.assert();
-          return await work(active);
+          return await work(active, stored);
         } finally {
           while (true) {
             const tail = this.writes;
@@ -517,7 +520,7 @@ export class MediaAttemptController {
       return this.record;
     });
   }
-  begin(input: {
+  async begin(input: {
     file: File;
     rating: "general" | "adult_18";
     song: PublishedMediaSong;
@@ -527,9 +530,16 @@ export class MediaAttemptController {
     publicConsent: boolean;
     danceIntent?: MediaDanceIntent;
   }) {
-    return this.exclusive(async (active) => {
-      if (this.record)
-        throw new Error("Resolve the retained video before starting another");
+    if (this.record)
+      throw new Error("Resolve the retained video before starting another");
+    return this.exclusive(async (active, stored) => {
+      // The host has that one, so its copy here is spare. Any other is all there
+      // is of a video, and stays.
+      if (mediaHeldByHost(stored)) await this.ports.storage.remove();
+      else if (stored)
+        throw new ShownError(
+          "Your last video isn’t finished. Open New video in another tab to finish it first.",
+        );
       // Direct owner rights decision is a separate gate from technical upload
       // capability. No public consent or permission is inferred here.
       if (input.publicConsent !== true)
@@ -592,7 +602,7 @@ export class MediaAttemptController {
       );
       await this.execute("reserve", active);
       this.justReserved = true;
-    });
+    }, false);
   }
   submit() {
     return this.exclusive(async (active) => {

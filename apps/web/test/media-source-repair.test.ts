@@ -591,6 +591,32 @@ test("a video the host holds is let go here without touching the host", { timeou
   }
 });
 
+// Another tab's video is never taken for this one, also when this one is refused.
+test("a refused post after another tab's leaves nothing of that tab's video to send again", { timeout: 2000 }, async () => {
+  const other = await seed(null, "queued"), store = memory(other), seen: (MediaAttempt | null)[] = [];
+  const lane = make(store, async (url) => {
+    assert.ok(String(url).includes("/capability"), "Nothing may be sent");
+    return Response.json({
+      version: "pirate.community-media/1",
+      publicPosting: { allowed: false, reason: "derivative_video_blocked" },
+      privateReview: { allowed: false, reason: "fixture_policy" },
+    });
+  }, { onChange: (record) => void seen.push(record) });
+  await assert.rejects(
+    lane.begin({
+      file: new File(["another recording"], "mine.mp4", { type: "video/mp4" }),
+      rating: "general",
+      song: other.song,
+      startSample: 48000,
+      durationSamples: 480000,
+      publicConsent: true,
+    }),
+    (error: unknown) => error instanceof MediaHttpError && error.code === "derivative_video_blocked",
+  );
+  assert.equal(lane.current, null);
+  assert.ok(seen.every((record) => record === null));
+});
+
 for (const obsolete of ["pause", "dispose", "account", "community"] as const)
   test(
     `late canonical ready is durable without ${obsolete} host notification`,
