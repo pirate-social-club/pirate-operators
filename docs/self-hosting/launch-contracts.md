@@ -31,20 +31,22 @@ The file holds the community ID, not the community key. First confirm separately
 
 ### Terms, one file for each step
 
-By default each proof waits for the safe head. For the initial zero-value Learning deployment with no top-up, you can include `"confirmation": "included"` in the reviewed Learning terms. Omit this field for Dance. It writes the final canonical source record and requires safe confirmation of both contracts. With the Learning option set, the command uses the current head, checks the receipt’s block and the selected head again, and reports `included`. Keep the default for funding. Never treat an inclusion result as evidence that a budget has settled.
+By default each proof waits for the safe head. A first setup does not need that. Put `"confirmation": "included"` in the terms of both steps, with no top-up. The command then uses the current head, checks the receipt’s block and the selected head again, and reports `included`. Keep the default for funding. Never treat an inclusion result as evidence that a budget has settled.
 
-Write Dance's terms after Learning is verified, with fresh values. They do not affect Learning's proof. Terms for Dance that contain `confirmation` stop with `launch_contract_dance_requires_safe`.
+Both terms files can be written and reviewed before the first send. With `included`, Dance can be prepared as soon as Learning is included, so the two sends follow each other directly.
 
-An `included` Learning proof does not let Dance start early. Dance reads Learning again at the safe block. Until the safe block covers Learning, `prepare` for Dance stops with `launch_contract_learning_not_verified`. Wait, then run the same `prepare` again. Nothing was claimed or sent.
+The terms of each step decide how that step reads the chain. If Dance’s terms leave out `confirmation`, Dance reads Learning at the safe block. Until that block covers Learning, `prepare` stops with `launch_contract_learning_not_verified`. Wait, then run the same `prepare` again. Nothing was claimed or sent.
 
-The network can replace Learning's block before it is safe. An `included` proof also writes `included-learning.json`. With that file, Dance accepts the same transaction and contract in another block, once the new block is safe. It writes the safe proof to `settled-learning.json` and keeps `verified-learning.json` unchanged. After that, only the settled proof is accepted. The final result uses it.
+The network can replace an included block. An `included` Learning proof also writes `included-learning.json`. With that file, Dance accepts the same transaction and contract in another block. `verified-learning.json` stays unchanged, and the final result names the block that Learning is in when Dance is verified. A proof under terms without `confirmation` also writes `settled-learning.json`, and after that only the settled proof is accepted.
 
-If the code stays after the safe block has passed Learning's block, run `verify` for Learning. `launch_contract_record_changed` means that the chain no longer matches the saved proof, for example because the transaction is now in another block. Report it. Do not edit the proof or send Learning again.
+Dance stores its own block number. In another block it has another runtime, so it is no longer the contract in the result. Run `verify` for Dance once more just before the fourth approval. It asks only whether the same block is still on the chain and does not wait for a safe block. `launch_contract_record_changed`, or any state other than `verified`, means that it is not: stop and report it. The setup page makes the same comparison before it asks the owner, and refuses with `web2_activation_contracts_not_deployed`.
+
+If the code stays after the block that is read has passed Learning's block, run `verify` for Learning. `launch_contract_record_changed` means that the chain no longer matches the saved proof, for example because the transaction is now in another block. Report it. Do not edit the proof or send Learning again.
 
 | Field | Meaning |
 | --- | --- |
 | `schema`, `step` | `pirate.launch-contract-terms/1`, then `learning` or `dance` |
-| `confirmation` | Optional, for Learning only. The one accepted value is `included` |
+| `confirmation` | Optional. The one accepted value is `included` |
 | `rpcUrl` | HTTPS address with no path or `/rpc`. It is printed, so a login or query is refused |
 | `maxSafeAgeSeconds` | Highest age of the checked head, up to 900 |
 | `approvalWindowSeconds` | Life of one prepared operation, from 60 to 2592000 (30 days). Both the review and the send must fit in it. The nonce, balances and chain age are read again at the send |
@@ -129,7 +131,7 @@ The whole state is read before the signer is opened, again just before the claim
 
 1. The nonce and balance must be exactly the prepared ones. One extra wei stops the step, although it would not change the transaction.
 2. The fee oracle must be exactly the one in the inputs. If the chain replaces it after Learning, Dance stops, and correcting the inputs does not help, because they are fixed for both steps.
-3. The approval must not have expired, and the checked block must not be too old. This is the current block for `included` Learning terms and the safe block otherwise. Both use the code `launch_contract_safe_stale`.
+3. The approval must not have expired, and the checked block must not be too old. This is the current block for `included` terms and the safe block otherwise. Both use the code `launch_contract_safe_stale`.
 
 Before the claim, a stop uses nothing up. Prepare and review again. After the claim, the same stop is a final hold. Nothing keeps time in reserve for signing, so do not start `send` close to the expiry.
 
@@ -169,11 +171,11 @@ The command does not send the capture policy or replace the contract pair read f
 
 The claim belongs to the state directory. The code cannot detect a second directory with a changed inputs file, so the reviewer must refuse one.
 
-Dance stores `block.number` (`contracts/dance/DanceVerdictAuthorityV2.sol:137`). The simulation must give the safe block's number, and the deployed value must equal the receipt's block. One earlier testnet deployment matched this rule. It does not prove how every RPC or a later chain version numbers its blocks.
+Dance stores `block.number` (`contracts/dance/DanceVerdictAuthorityV2.sol:137`). The simulation must give the number of the block it runs at, and the deployed value must equal the receipt's block. One earlier testnet deployment matched this rule. It does not prove how every RPC or a later chain version numbers its blocks.
 
 ## How a send can fail
 
-This list was written before the tests and code. Every refusal happens before the claim unless it says otherwise. The `included` option came later. For Learning terms that use it, items 8, 10 and 37 use the current block in place of the safe block, and item 15 does not apply.
+This list was written before the tests and code. Every refusal happens before the claim unless it says otherwise. The `included` option came later. For terms that use it, items 8, 10, 14, 37 and 39 use the current block in place of the safe block, and item 15 does not apply.
 
 ### Reviewed files
 
@@ -236,7 +238,7 @@ This list was written before the tests and code. Every refusal happens before th
 39. Dance is prepared before Learning is proven at a safe block, or with a nonce that does not follow Learning's.
 40. Dance points to another Learning contract, or its deployment block differs from the receipt.
 41. Either contract is already admitted.
-42. A saved proof differs from a later read.
+42. A saved proof differs from a later read. For Dance this includes the same transaction in another block.
 
 ## Tests
 

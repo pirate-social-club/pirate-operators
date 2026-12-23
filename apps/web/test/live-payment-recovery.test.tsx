@@ -1227,3 +1227,48 @@ test("spend buttons never return after a purchase is submitted, seen, or recorde
   expect(recordedUi.button("Review wallet order")).toBeUndefined();
   expectNoSpendButtons(recordedUi.button);
 });
+
+// The server refuses every payment route by this name until a new community's
+// registration is final. Each page names the wait and offers no way to pay.
+test("a new community's payment pages say what they wait for and open afterwards", async () => {
+  const wait = "Waiting for the network to confirm this new community.";
+  const refused: Reply = [503, { error: "community_registration_confirming" }];
+  const funding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "review", transactions: [],
+  };
+  const page = (route: string) => {
+    location.hash = route;
+    return <LivePaymentPage route={route} community={community} session={session} signIn={() => {}} leave={() => {}} />;
+  };
+  const spend = ["Review wallet order", "Verify purchase", "Sign in to pay", "Open camera"];
+
+  const payment = mountView(() => page(paymentRoute), {
+    ["GET /api/public/live-payment/" + handle]: [refused, [200, { funding }]],
+  });
+  await appears(() => payment.text().includes(wait), "the payment link names the wait");
+  for (const label of spend) expect(payment.button(label), label).toBeUndefined();
+  expect(payment.text()).not.toContain("Check the link");
+  await payment.click("Try again");
+  await appears(() => payment.button("Review wallet order"), "the order opens afterwards");
+  expect(payment.text()).not.toContain(wait);
+  unmount();
+
+  const invite = mountView(() => page("#/live-invite/" + handle), {
+    ["POST /api/live/setup/reserve/" + handle]: [refused],
+  });
+  await invite.click("Reserve storage");
+  await appears(() => invite.text().includes(wait), "the invitation names the wait");
+  expect(invite.text()).not.toContain("Storage reserved");
+  unmount();
+
+  const host = mountView(
+    () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
+    { "GET /api/live/reserved-setup": [refused, [200, { setupId: null }]] },
+  );
+  await appears(() => host.text().includes(wait), "the host's page names the wait");
+  expect(host.button("Create invitation")).toBeUndefined();
+  await host.click("Try again");
+  await appears(() => host.button("Create invitation"), "the host can start afterwards");
+  expect(host.text()).not.toContain(wait);
+});

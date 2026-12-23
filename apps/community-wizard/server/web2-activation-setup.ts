@@ -1351,11 +1351,15 @@ export async function createWeb2ActivationSetup(
             blockNumber: read.blockNumber,
           }),
         ]);
+      // Dance's runtime contains its deployment block. The exact code shows that
+      // the reviewed deployments are still on the chain, before the owner signs.
       insist(
         lrCode &&
-          lrCode !== "0x" &&
+          keccak256(lrCode) ===
+            targets.danceSource.pin.learningRecordsRuntimeHash.toLowerCase() &&
           dvCode &&
-          dvCode !== "0x" &&
+          keccak256(dvCode) ===
+            targets.danceSource.pin.runtimeCodeHash.toLowerCase() &&
           (lrCommunityId as Hex).toLowerCase() === targets.communityId &&
           (dvCommunityId as Hex).toLowerCase() === targets.communityId &&
           (dvLearning as Address).toLowerCase() === targets.learningRecords,

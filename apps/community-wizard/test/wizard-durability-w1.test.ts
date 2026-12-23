@@ -745,12 +745,12 @@ test("activation-confirm and activation-reconcile wait cleanly through transacti
           directory,
           directoryRuntimeHash: dirCodeHash,
           learningRecords: learningAddr,
-          learningRecordsRuntimeHash: hashText("lr-runtime"),
+          learningRecordsRuntimeHash: dirCodeHash,
           posts,
           postsRuntimeHash: postsCodeHash,
           executionRule: keccak256(stringToHex("directory-current-publisher/1")),
           deploymentBlock: 10n,
-          runtimeCodeHash: hashText("dv-runtime"),
+          runtimeCodeHash: dirCodeHash,
         };
         return {
           schema: "pirate.dance-canonical-source/2" as const,
@@ -2548,8 +2548,16 @@ test("activation-reconcile with lost transactionHash fails closed on rev-1, miss
     });
 
   const setup = await openSetup();
-  await setup.act("activation-prepare", {}, draft);
   const sidecarPath = join(dir, "web2-activation-sidecar.json");
+  // A replaced deployment block leaves other Dance code at the same address.
+  // The owner must not be asked to approve it.
+  wrongDanceBytecode = true;
+  await assert.rejects(setup.act("activation-prepare", {}, draft), {
+    code: "web2_activation_contracts_not_deployed", status: 409,
+  });
+  await assert.rejects(readFile(sidecarPath), { code: "ENOENT" });
+  wrongDanceBytecode = false;
+  await setup.act("activation-prepare", {}, draft);
   const cleanSidecarText = await readFile(sidecarPath, "utf8");
   const cleanSidecar = JSON.parse(cleanSidecarText) as {
     validFromSeconds: number;
