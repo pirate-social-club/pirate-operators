@@ -1977,7 +1977,7 @@ test("persists createdIpns on key/gen so retries after dag/import or name/publis
   assert.equal(occupiedJournal.createdIpns ?? null, null);
 });
 
-test("after a failed first publish, a changed plan or account can publish once, and a published name keeps its key", async (t) => {
+test("a site makes its key once, and another storage never gets a second one", async (t) => {
   const fx = await makeFixtureArtifacts();
   const dir = await mkdtemp(join(tmpdir(), "wizard-ens-account-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -1993,7 +1993,7 @@ test("after a failed first publish, a changed plan or account can publish once, 
   const second = makeAccount(fx.otherIpnsKey);
   let account = first;
   let failPublish = true;
-  const setup = await createWeb2EnsMirrorSetup({
+  const open = () => createWeb2EnsMirrorSetup({
     directory: dir,
     ipnsCredential: makeIpnsCredential(SECRET_TOKEN),
     checkedListener: { receipt: fx.receipt, loadCar: async () => fx.car },
@@ -2042,6 +2042,7 @@ test("after a failed first publish, a changed plan or account can publish once, 
       }
     },
   });
+  let setup = await open();
   const publish = () => setup.act("ens-publish", publishBody, fx.selection);
   const failed = (errorCode: string) => ({ action: "ens-publish", state: "unavailable", errorCode });
   await setup.act("ens-select", { ens: "harbor.eth" }, fx.selection);
@@ -2052,20 +2053,27 @@ test("after a failed first publish, a changed plan or account can publish once, 
   assert.deepEqual(await publish(), failed("ens_mirror_publish_unavailable"));
   assert.deepEqual([first.generated, first.publishes], [1, 0]);
 
-  // Storage gets another account's key. That account makes its own key once.
+  // Another storage is refused, however often the owner presses, also after a
+  // restart. Nothing is written there.
   account = second;
-  assert.deepEqual(await publish(), failed("ens_mirror_publish_unavailable"));
+  assert.deepEqual(await publish(), failed("ens_mirror_ipns_key_missing"));
+  assert.deepEqual(await publish(), failed("ens_mirror_ipns_key_missing"));
+  setup = await open();
+  assert.deepEqual(await publish(), failed("ens_mirror_ipns_key_missing"));
+  assert.deepEqual([second.generated, second.pinned, second.publishes], [0, false, 0]);
+
+  // The right storage goes on with the first key.
+  account = first;
   failPublish = false;
   const published = await publish();
   assert.equal(published.state, "published");
-  assert.equal(published.ipns, fx.otherIpnsKey);
-  assert.deepEqual([first.publishes, second.generated, second.publishes], [0, 1, 1]);
-  assert.equal((await setup.read(fx.selection)).ipns, fx.otherIpnsKey);
+  assert.equal(published.ipns, fx.ipnsKey);
+  assert.deepEqual([first.generated, first.publishes], [1, 1]);
 
-  // The owner's record now names this key, so no other account may replace it.
-  account = makeAccount(fx.ipnsKey);
+  // The same holds once the name is published.
+  account = second;
   assert.deepEqual(await publish(), failed("ens_mirror_ipns_key_missing"));
-  assert.deepEqual([account.generated, account.publishes], [0, 0]);
+  assert.deepEqual([second.generated, second.publishes], [0, 0]);
 });
 
 test("act('ens-publish') calls verifyAdmission before loadCar and ipnsCredential.useIpnsToken, failing closed on tampered or removed admission", async (t) => {

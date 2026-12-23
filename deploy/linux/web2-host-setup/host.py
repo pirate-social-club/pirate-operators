@@ -24,6 +24,7 @@ class Host:
     setup = Path("/var/lib/pirate-web2-setup")
     keys = Path("/var/lib/pirate-web2-keys")
     library = Path("/usr/local/lib/pirate-web2")
+    commands = Path("/usr/local/sbin")
     docker = "/usr/bin/docker"
     socket = "/run/docker.sock"
     docker_data, containerd_data = "/var/lib/docker", "/var/lib/containerd"

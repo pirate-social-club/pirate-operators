@@ -104,6 +104,15 @@ export async function everyPage(reply: Replies, url: string) {
   }
 }
 
+/** Runs `read` for every item, at most ten at a time. After a refusal it starts no other. */
+async function together<T>(items: T[], read: (item: T) => Promise<void>) {
+  const waiting = [...items];
+  await Promise.all(Array.from({ length: 10 }, async () => {
+    for (let item = waiting.shift(); item !== undefined; item = waiting.shift())
+      try { await read(item); } catch (error) { waiting.length = 0; throw error; }
+  }));
+}
+
 /** The migrations have run and no other table holds a row. */
 export async function emptyDatabase(reply: Replies, base: string,
   { database, migrations, required }: Awaited<ReturnType<typeof deployedInstallation>>["services"][JournalService]) {
@@ -269,12 +278,14 @@ export async function competingWorkers(reply: Replies, base: string, custody: Ro
   });
   insist(new Set(workers.map((row) => row.name)).size === workers.length, "journal_values_readback_unconfirmed");
   // Count every list entry above. Only an explicit null proves there is no deployment.
-  const active = workers.filter((row) => row.deployed_on !== null), holders: string[] = [];
+  const active = workers.filter((row) => row.deployed_on !== null), holders = new Set<unknown>();
   const undeployedWorkers = workers.length - active.length;
-  for (const { name } of active) {
+  // The list does not say which Workers hold the token, so each one is read. One
+  // after another took a minute for 84. Cloudflare allows 1200 reads in 5 minutes.
+  await together(active, async ({ name }) => {
     const { bindings } = object(cloudflare(await reply.take(`${base}/workers/scripts/${name}/settings`)));
-    if (rows(bindings ?? [], "journal_values_readback_unconfirmed").some((binding) => binding.name === "ACRCLOUD_CATALOG_TOKEN")) holders.push(name);
-  }
+    if (rows(bindings ?? [], "journal_values_readback_unconfirmed").some((binding) => binding.name === "ACRCLOUD_CATALOG_TOKEN")) holders.add(name);
+  });
   const queues = await everyPage(reply, base + "/queues");
   insist(queues.every((row) => typeof row.queue_name === "string") &&
     new Set(queues.map((row) => row.queue_name)).size === queues.length, "journal_values_readback_unconfirmed");
@@ -294,9 +305,9 @@ export async function competingWorkers(reply: Replies, base: string, custody: Ro
   for (const other of others) {
     exact(other, ["worker", "projectId", "bucketId"]);
     insist(matches(other.projectId, number) && matches(other.bucketId, number) && other.projectId !== projectId &&
-      other.bucketId !== bucketId && other.worker !== writer && holders.includes(other.worker as string), "journal_values_other_catalog_invalid");
+      other.bucketId !== bucketId && other.worker !== writer && holders.has(other.worker), "journal_values_other_catalog_invalid");
   }
-  insist(holders.every((name) => name === writer || others.some((other) => other.worker === name)), "journal_values_other_writer", 409);
+  insist([...holders].every((name) => name === writer || others.some((other) => other.worker === name)), "journal_values_other_writer", 409);
   return { undeployedWorkers, phase: queue ? "deployed" as const : "before_deploy" as const };
 }
 

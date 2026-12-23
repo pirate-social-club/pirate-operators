@@ -168,7 +168,6 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     const workerRow = (name: string, id = publicId().slice(2, 34), deployed_on: string | null = time) =>
       ({ id, name, tags: [], observability: {}, logpush: false, created_on: time, updated_on: time,
         deployed_on, references: {}, subdomain: {}, tail_consumers: [] });
-    // The new Worker fills the last slot that a later readback can verify.
     const unrelated = Array.from({ length: 98 }, (_, index) =>
       workerRow("other-" + index, undefined, index < 3 ? null : time));
     const databaseRow = { name: prefix + "-hosted-db", uuid: databaseId as string };
@@ -186,7 +185,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
       [api + "/workers/scripts/" + independentPrefix]: "script",
       [independentOrigin + "/"]: "origin",
       [api + "/workers/subdomain"]: "subdomain",
-      [api + "/workers/workers?per_page=100&page=1"]: "workers",
+      ...Object.fromEntries([1, 2, 3].map(page => [api + "/workers/workers?per_page=100&page=" + page, "workers"])),
       [api + "/d1/database?name=" + prefix + "-hosted-db&per_page=100&page=1"]: "databases",
       [api + "/workers/scripts/" + prefix]: "script",
       [serviceOrigin + "/"]: "origin",
@@ -210,7 +209,6 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
       if (kind === "script") return fault === "script" || applies ? new Response("provider detail") : reply(missing, 404);
       if (kind === "origin") return new Response("provider detail", { status: fault === "origin" ? 200 : 404 });
       const workers = [...unrelated];
-      if (fault === "full") workers.push(workerRow("other-98"));
       if (fault === "worker") workers.pop();
       if (fault === "worker" || applies) workers.push(workerRow(prefix, workerId, applies ? time : null));
       return workersReply(workers, fault === "truncated" ? { total_pages: 2 } : {});
@@ -243,7 +241,6 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
         if (fault === "wrong-source") replaceBinding("DB", { databaseId: service.databaseId });
         if (fault === "wrong-property") replaceBinding("DB", { databaseId: database.databaseName });
         if (fault === "late") fault = "database";
-        if (fault === "late-full") fault = "full";
         if (fault === "late-script") fault = "script";
         if (fault === "late-origin") fault = "origin";
         await authorize(snapshot, Output);
@@ -313,7 +310,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     await configure(8n);
     await f.mine();
     const initial = { worker: "resource_collision", database: "resource_collision", truncated: "inventory_incomplete",
-      full: "inventory_full", script: "resource_collision", origin: "absence_unconfirmed" };
+      script: "resource_collision", origin: "absence_unconfirmed" };
     for (const [condition, code] of Object.entries(initial)) {
       fault = condition;
       await assert.rejects(plan(), { message: "bootstrap_" + code }, condition);
@@ -324,7 +321,10 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
       result: rows.slice(0, 56).map(row => ({ id: row.name, tag: row.id })) };
     const offline = () => { throw Error("provider detail"); };
     const changed = (row: object) => () => workersReply([{ ...first, ...row }, ...rows.slice(1)]);
-    const incomplete: [string, string, () => Response][] = [
+    const many = Array.from({ length: 205 }, (_, index) => workerRow("many-" + index)), hundred = many.slice(0, 100);
+    const paged = (rows: unknown[]) => (page: number) =>
+      workersReply(rows.slice(100 * page - 100, 100 * page), { page, total_count: rows.length, total_pages: Math.ceil(rows.length / 100) });
+    const incomplete: [string, string, (attempt: number) => Response][] = [
       ["legacy list", "workers", () => reply(legacy)],
       ["legacy rows", "workers", () => reply({ ...legacy, errors: null, messages: null })],
       ["no page information", "workers", () => reply({ ...listed(null, rows), result_info: undefined })],
@@ -333,7 +333,10 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
       ["worker message list", "workers", () => reply({ ...listed(null, rows), messages: [] })],
       ["worker failure", "workers", () => reply({ ...listed(null, rows), success: false })],
       ["not JSON", "workers", () => new Response("provider detail")],
-      ["full page", "workers", () => workersReply([...unrelated, workerRow("other-98"), workerRow("other-99")])],
+      ["the first page again", "workers", () => workersReply(hundred, { total_count: 205, total_pages: 3 })],
+      ["repeated across pages", "workers", page => workersReply(page === 1 ? hundred : [hundred[0]], { page, total_count: 101 })],
+      ["an empty second page", "workers", page => workersReply(page === 1 ? hundred : [], { page, total_count: 205 })],
+      ["a list that shrinks", "workers", page => workersReply(many.slice(100 * page - 100, 100 * page), { page, total_count: 206 - page })],
       ["no pages with rows", "workers", () => workersReply(rows, { total_pages: 0 })],
       ["uppercase id", "workers", changed({ id: "A".repeat(32) })],
       ["no name", "workers", changed({ name: undefined })],
@@ -378,6 +381,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     ];
     const collisions: typeof unconfirmed = [
       ["undeployed name", "workers", () => workersReply([...rows, workerRow(prefix, workerId, null)])],
+      ["a name on the third page", "workers", paged([...many, workerRow(prefix, workerId, null)])],
       ["already deployed", "script", () => new Response("provider detail", { status: 200 })],
       ["appears on the second read", "script", attempt => attempt === 1 ? reply(missing, 404) : new Response("provider detail")],
     ];
@@ -410,6 +414,13 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     override = { workers: () => workersReply(rows) };
     assert.deepEqual(await plan(), preview);
     assert.deepEqual(calls, fresh);
+    // Accounts of any size, also with exactly one full page.
+    for (const [rows, count] of [[many, 3], [hundred, 1]] as const) {
+      calls.length = 0;
+      override = { workers: paged(rows) };
+      assert.deepEqual(await plan(), preview);
+      assert.equal(calls.filter(call => call === "workers").length, count);
+    }
     override = {};
     const manifest = await readFile(join(preview.deployment, "managed-web2-package.json"), "utf8");
     await checkBindingMetadata(preview.deployment, JSON.parse(manifest));
@@ -420,7 +431,7 @@ test("only the reviewed fresh pair can reach the disarmed registration plan afte
     await assert.rejects(create(), /review/);
     await save(request);
     const refusals = {
-      "late-full": "inventory_full", late: "resource_collision",
+      late: "resource_collision",
       "late-script": "resource_collision", "late-origin": "absence_unconfirmed",
       update: "alchemy_resource", adopt: "alchemy_resource", "no-policy": "alchemy_resource",
       adopting: "alchemy_resource", extra: "binding_changed", name: "alchemy_database",

@@ -166,6 +166,7 @@ command uses a separate provider token.
 | `databases` | `GET /d1/database/{id}` and `POST /d1/database/{id}/query` for read-only queries | `harness/launch-journal-values.ts:110-115` | D1 Read or Edit, pending a live check |
 | `inventory` | List every page of `GET /workers/workers` and read `GET /workers/scripts/{name}/settings` for deployed Workers | `harness/launch-journal-values.ts:266-276` | Workers Scripts Read |
 | `inventory` | List every page of `GET /queues` | `harness/launch-journal-values.ts:278` | Queues Read |
+| `names` | List every page of `GET /workers/workers`, `GET /queues`, `GET /d1/database` and `GET /r2/buckets` | `harness/launch-evidence-capture.ts`, `captureNames` | Workers Scripts Read, Queues Read, D1 Read, Workers R2 Storage Read |
 
 ## What a live check must still establish
 

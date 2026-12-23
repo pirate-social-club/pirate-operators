@@ -90,8 +90,8 @@ export function requireCreatePlan(snapshot: any, pkg: StockPackage, Output: Outp
   }
 }
 
-// Includes undeployed Workers, which reserve a name without having a script.
-export const workersList = "/workers/workers?per_page=100&page=1";
+// Includes undeployed Workers, which reserve a name without having a script. The page number follows.
+export const workersList = "/workers/workers?per_page=100&page=";
 
 // Read-only. Every failure becomes a fixed code, without provider or parser text.
 export function cloudflareReader(accountId: string, access: string, send: typeof fetch = fetch):
@@ -120,7 +120,7 @@ export function cloudflareReader(accountId: string, access: string, send: typeof
   return {
     async get(path) {
       const data = await json(path, 200, 8388608, "bootstrap_inventory_unavailable", "bootstrap_inventory_incomplete");
-      insist(data.success === true && (path === workersList ? data.errors === null : same(data.errors, [])),
+      insist(data.success === true && (path.startsWith(workersList) ? data.errors === null : same(data.errors, [])),
         "bootstrap_inventory_incomplete");
       return data;
     },
