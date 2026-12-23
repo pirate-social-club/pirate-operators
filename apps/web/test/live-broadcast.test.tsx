@@ -418,7 +418,7 @@ test("flipping camera while broadcasting swaps video track, keeps mic and record
   rearVideo.endExternally();
   await advance();
   expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
-  expect(ui.host.textContent).toContain("The live upload stopped.");
+  expect(ui.host.textContent).toContain("The upload stopped.");
 });
 
 test("flip failure while broadcasting retains previous camera and cleans up abandoned tracks", async () => {
@@ -566,14 +566,23 @@ test("a late interrupted heartbeat cannot replace an acknowledged End", async ()
 });
 
 test("a stopped camera removes the live indicator but retains the end action", async () => {
+  let finishEnd!: (view: LiveBroadcastView) => void;
   const ui = await mountMobileLive();
+  ui.endBroadcast.mockReturnValueOnce(new Promise(resolve => { finishEnd = resolve; }));
   ui.frontVideo.endExternally();
   await advance();
   expect(ui.host.textContent).toContain("upload stopped");
   expect(ui.host.textContent).not.toContain("You are live");
   expect(ui.host.textContent).not.toContain("Copy post link");
   expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
+  // Neither the camera nor the microphone stays on behind the message.
+  expect(ui.host.querySelector("video")).toBeNull();
+  expect([ui.frontVideo.stopped, ui.mic.stopped]).toEqual([true, true]);
   ui.endButton().click();
+  await advance();
+  expect(ui.host.textContent).toContain("Ending live");
+  expect(ui.endButton()).toBeUndefined();
+  finishEnd({ ...sampleBroadcast, state: "ended", endedAtMs: 2_000 });
   await advance();
   expect(ui.endBroadcast).toHaveBeenCalledTimes(1);
   expect(ui.host.textContent).toContain("may be incomplete");
@@ -584,6 +593,7 @@ test("a lost End reply does not turn a completed upload into an incomplete recor
   ui.endBroadcast.mockRejectedValueOnce(new Error("timeout"));
   ui.endButton().click();
   await advance();
+  expect(ui.host.textContent).toContain("Couldn’t confirm the end");
   expect(ui.host.textContent).toContain("Try End live again");
   expect(ui.host.textContent).not.toContain("You are live");
   ui.endButton().click();
@@ -852,8 +862,9 @@ test("stop() failure with unacknowledged files skips endBroadcast, keeps heartbe
   ui.endButton().click();
   await advance();
   expect(ui.endBroadcast).not.toHaveBeenCalled();
-  expect(ui.host.textContent).toContain("That didn’t work. Try End live again.");
-  expect(ui.frontVideo.stopped).toBe(false);
+  expect(ui.host.textContent).toContain("Couldn’t end live");
+  // The recording is closed. Only its files are still needed.
+  expect(ui.frontVideo.stopped).toBe(true);
 
   await advance(3_000);
   expect(ui.heartbeat.mock.calls.length).toBeGreaterThan(pulsesBefore);
@@ -938,7 +949,7 @@ test("only closing live.m3u8 unacknowledged ends with incomplete notice for ordi
     } else {
       expect(endBroadcast).not.toHaveBeenCalled();
       expect(host.querySelector("[data-live-ended]")).toBeNull();
-      expect(host.textContent).toContain("That didn’t work. Try End live again.");
+      expect(host.textContent).toContain("Couldn’t end live");
     }
     unmount();
   };
@@ -1170,7 +1181,7 @@ test("only when neither the second camera nor reopening the first succeeds does 
 
   expect(ui.frontVideo.stopped).toBe(true);
   expect(ui.heartbeat).toHaveBeenCalledWith(sampleBroadcast.id, true);
-  expect(ui.host.textContent).toContain("The live upload stopped.");
+  expect(ui.host.textContent).toContain("The upload stopped.");
 });
 
 test("a browser with no camera access says so instead of failing while setup is drawn", async () => {

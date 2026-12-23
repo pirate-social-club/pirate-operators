@@ -71,7 +71,7 @@ function ports(): LiveBroadcastPorts {
   };
 }
 
-type Failure = "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
+type Failure = "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start";
 function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
   return (
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
@@ -87,6 +87,9 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
           ...(props.failure === "start" ? { goLive: () => Promise.reject(new Error("unavailable")) } : {}),
           ...(props.failure === "no-replay" ? {
             endBroadcast: async () => ({ ...broadcast, state: "ended" as const, publication: publication(false) }),
+          } : {}),
+          ...(props.failure === "upload" ? {
+            startCapture: async (input) => ({ ...await ports().startCapture(input), error: Promise.reject(new Error("offline")) }),
           } : {}),
           checkCapture: async () => {
             if (props.failure === "encoder") throw new Error("live_capture_capability_unavailable");
@@ -217,6 +220,20 @@ const ending = (failure: Failure, title: string, line: string, action: string): 
   await expect(canvas.queryByRole("button", { name: "Go live" })).toBeNull();
   await expect(canvas.queryByRole("button", { name: "End live" })).toBeNull();
 };
+export const LiveStopped: Story = {
+  name: "Live stopped", globals: { viewport: { value: "livePhone" } }, args: { failure: "upload" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const start = await canvas.findByRole("button", { name: "Go live" });
+    await waitFor(() => expect(start).toBeEnabled());
+    await userEvent.click(start);
+    await canvas.findByRole("heading", { name: "Live stopped" });
+    await expect(canvas.getByText("The upload stopped.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "End live" })).toBeEnabled();
+    await expect(canvasElement.querySelector("video")).toBeNull();
+  },
+};
+export const LiveStoppedDesktop: Story = { ...LiveStopped, name: "Live stopped desktop", globals: { viewport: { value: "liveDesktop" } } };
 const phone = { viewport: { value: "livePhone" } };
 const desktop = { viewport: { value: "liveDesktop" } };
 

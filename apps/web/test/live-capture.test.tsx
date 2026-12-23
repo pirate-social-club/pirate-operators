@@ -1122,7 +1122,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
         const outage = files.length;
         expect(outage).toBeGreaterThan(3);
         expect(files.every(file => file === "init.m4s")).toBe(true);
-        expect(host.textContent).toContain("That didn’t work. Try End live again.");
+        expect(host.textContent).toContain("Couldn’t end live");
         expect(ends).toBe(0);
         recovered = true;
         click("End live");
@@ -1194,13 +1194,13 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       if (first || reserved || resumed) {
         expect(ends).toBe(0);
         expect(refused).toBeGreaterThan(3);
-        expect(host.textContent).toContain("That didn’t work. Try End live again.");
-        expect(host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!.disabled).toBe(true);
+        expect(host.textContent).toContain("Couldn’t end live");
+        expect(host.querySelector('button[aria-label="Flip camera"]')).toBeNull();
         const before = pulses.length;
         await advance(3_000);
         expect(pulses).toHaveLength(before + 1);
         expect(pulses).not.toContain(true);
-        for (const track of tracks) expect(track.stop).not.toHaveBeenCalled();
+        for (const track of tracks) expect(track.stop).toHaveBeenCalledOnce();
         recovered = true;
         click("End live");
         await advance();
@@ -1230,7 +1230,7 @@ test.each(["outage", "timeout", "source loss", "expired", "heartbeat sees End", 
       }
       expect(pulses).toHaveLength(before + 2);
       expect(host.querySelector("[data-live-broadcasting]")).toBeTruthy();
-      expect(host.querySelector<HTMLButtonElement>('button[aria-label="Flip camera"]')!.disabled).toBe(true);
+      expect(host.querySelector('button[aria-label="Flip camera"]')).toBeNull();
       recovered = true;
       click("End live");
       if (mode === "timeout") {

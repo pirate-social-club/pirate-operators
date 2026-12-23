@@ -972,7 +972,7 @@ test("host retries a lost service acknowledgement and still finishes replay", as
     const segmentTwoRows = beforeEnd?.events.filter(row => row.path === "segment-2.m4s") ?? [];
     expect(segmentTwoRows).toHaveLength(1);
     expect(mediaRequests.filter(name => name === "segment-2.m4s").length).toBeGreaterThan(1);
-    const hostFailureMessages = await page.getByText("The live upload stopped. End the live.", { exact: true }).count();
+    const hostFailureMessages = await page.getByText("The upload stopped.", { exact: true }).count();
     expect(hostFailureMessages).toBe(0);
     const endPromise = page.waitForResponse(response => response.url().endsWith("/end") && response.request().method() === "POST", { timeout: 20_000 });
     await page.getByRole("button", { name: "End live", exact: true }).click();
