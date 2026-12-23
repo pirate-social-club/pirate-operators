@@ -1,8 +1,7 @@
 /** No-replacement file publication shared by stopped and attended delivery. */
-import { link, lstat, open, unlink } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
-import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
+import { lstat } from "node:fs/promises";
+import { dirname } from "node:path";
+import { privateDirectory, privateFile, syncDirectory, writePrivateFileOnce } from "./backend-state.ts";
 import { canonical, insist } from "../../packages/community/common.ts";
 
 export async function readBytes(path: string, max: number) {
@@ -31,14 +30,12 @@ export async function preflightDestination(path: string, bytes: Buffer) {
 export async function retain(path: string, bytes: Buffer) {
   const dir = dirname(path);
   await privateDirectory(dir);
-  const tmp = join(dir, "." + randomUUID());
-  const fd = await open(tmp, "wx", 0o600);
-  try {
-    try { await fd.writeFile(bytes); await fd.sync(); } finally { await fd.close(); }
-    try { await link(tmp, path); }
-    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
-  } finally { await unlink(tmp); }
-  await syncDirectory(dir);
+  // Its unfinished names are the ones that every private reader can clear up.
+  try { await writePrivateFileOnce(path, bytes); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    await syncDirectory(dir);
+  }
   await checkBytes(path, bytes);
 }
 

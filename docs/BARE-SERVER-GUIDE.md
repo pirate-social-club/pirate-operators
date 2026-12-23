@@ -1177,7 +1177,7 @@ The operator runs `setup`. Then the owner reviews and approves. Until then “Us
 
 ### Approval 2, “Install on this server”
 
-Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. If the owner stops after `armed`, run `disarm`. To go on later, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. The old journal cannot arm again.
+Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. The service refuses to register 15 minutes after `arm-service`. If the owner stops after `armed`, or the 15 minutes have passed, run `disarm`. To go on later, use a new empty `ORIGIN_JOURNAL`, run `plan` again, have its `review` approved and arm once. That is allowed only if no registration was sent. The old journal cannot arm again.
 
 1. The administrator exports the plan, which exists only now, and sends it to the operator as `PREPARATION`.
 
@@ -1534,6 +1534,13 @@ node harness/launch-digest.ts record --file "$RECEIVER" --sha256 "$(sha256sum "$
 ```
 
 `MANAGED_INPUTS_FILE` is `service/service-secrets/managed-inputs.json` under the server’s state folder. The administrator prints it with `echo "$STATE/service/service-secrets/managed-inputs.json"`. The reviewer compares every field and approves the `canonicalDigest` as `RECEIVER_COMMITMENT`.
+
+Compare the limits and dates in the packet with the accepted terms before staging. The owner’s one press for approval 3 accepts and signs them. This must print `true`. Otherwise do not stage.
+
+```sh
+jq -e --slurpfile terms "$TERMS" '.record.body.registration.body.grant as $grant |
+  ($grant | {limits, validFrom, expiresAt}) == ($terms[0] | {limits, validFrom, expiresAt})' "$STATE_DIR/sealed.json"
+```
 
 The operator sends `RECEIVER` as `receiver.json` and the packet as `sealed.json`. The administrator stages them.
 

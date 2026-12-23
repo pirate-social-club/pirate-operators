@@ -566,17 +566,19 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     /** Waits for another tab's request to end. */
     const settled = async () => {
       let current = await read();
-      for (let turn = 0; current.view.busy && turn < 180; turn++) {
+      for (let turn = 0; current.view.busy && !current.view.publishing?.authorized && turn < 180; turn++) {
         await new Promise((resolve) => setTimeout(resolve, 1_000));
         current = await read();
       }
       return current;
     };
-    const prepareOnce = async () => {
+    const prepareOnce = async (open: () => boolean) => {
       let current = requireOpen(await settled());
       requireSameSetup(shown, current.view);
       requireShownTerms(terms, current.view);
       if (current.view.publishing === null) {
+        // Closing the window takes the approval back, so nothing new is saved for it.
+        if (!open()) throw new WalletError("not-finished", "Signing cancelled.");
         try {
           current = keep(await api.send(
             "publishing-prepare", { ownerWallet: shown.selection!.controller, rolesReviewed: true }, current,
@@ -594,11 +596,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return current.view;
     };
     checkCurrent();
+    let preparing: Promise<Web2WizardView> | undefined;
     const result = await wallet().signPublishing({
       checkCurrent,
-      async prepare() {
+      async prepare(open) {
         if (approved) requireCurrentPublishing(approved, requireOpen(await read()).view, now());
-        else approved = await prepareOnce();
+        else approved = await (preparing = prepareOnce(open));
         const { typedData, requestDigest } = approved.publishing!;
         return {
           data: typedData as unknown as TypedDataDefinition,
@@ -609,6 +612,21 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     }).catch((error) => {
       if (!done) throw error;
     });
+    if (result?.status === "cancelled") {
+      // The server may still be preparing, for this tab or another. The page stays
+      // on Approve until that has ended, so it never waits without a check.
+      const changed = await preparing?.then(() => undefined, (error: unknown) =>
+        error instanceof Error && error.message === "web2_owner_review_changed" ? error : undefined);
+      if (!done) {
+        if (changed) throw changed;
+        let current = await api.state();
+        while (current.view.busy && !current.view.publishing?.authorized) {
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+          current = await api.state();
+        }
+        if (current.view.publishing?.authorized) return current;
+      }
+    }
     if (done) return done;
     const signature = signatureFrom(result!);
     const current = await read();

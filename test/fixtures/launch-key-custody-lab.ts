@@ -10,7 +10,7 @@ import type { Readable } from "node:stream";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalPublicKeyIdentity } from "../../deploy/linux/installed-records.ts";
-import type { Lab } from "../../harness/launch-key-custody.ts";
+import { clearLeftKey, type Lab } from "../../harness/launch-key-custody.ts";
 import { hashJson } from "../../packages/community/common.ts";
 import { disposableIssuer, finished, privateFiles, root, type Finished } from "./synthetic-launch-signing.ts";
 
@@ -85,7 +85,7 @@ export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs"
   async function prepare(command: string, args: string[], stored: Partial<typeof keys> = {}, limits?: Lab["limits"]) {
     const store = await files.save(`store-${++count}.json`, Object.fromEntries(Object.entries({ ...keys, ...stored })
       .map(([name, value]) => [JSON.stringify([project, target?.environment ?? "staging", bootstrap, name]), value])));
-    return { store, env: command === "seal" ? machineEnv : loginEnv,
+    return { store, env: command.endsWith("seal") ? machineEnv : loginEnv,
       argv: [join(tree, "test/fixtures/launch-key-custody-driver.ts"),
         JSON.stringify({ store, parent: place === "private" ? parent : null, limits }), command, ...pins, ...args] };
   }
@@ -109,14 +109,16 @@ export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs"
   }
 
   /** Case 1 for seal. The stand-in leaves its own child running. */
-  async function sealSucceeds(stated: string[] = []) {
-    const success = await sealArgs("success"), result = await run("seal", [...success.args, ...stated]);
+  async function sealSucceeds(stated: string[] = [], command = "seal") {
+    const success = await sealArgs("success"), result = await run(command, [...success.args, ...stated]);
     assert.equal(result.stderr, "");
-    assert.equal(result.stdout, receipt("seal", "managedInputs", sealDigest));
+    assert.equal(result.stdout, receipt(command, "managedInputs", sealDigest));
     const { pids, env, ...seen } = JSON.parse(await readFile(success.log, "utf8"));
-    assert.deepEqual(seen, { action: "seal", commitment: success.commitment, project: automation, signer: keyFile,
+    assert.deepEqual(seen, { action: command, commitment: success.commitment, project: automation, signer: keyFile,
       site: target?.siteUrl ?? "https://app.infisical.com", environment: target?.environment ?? "staging",
-      keySha256: sha256(inputs.der), fileMode: 0o600, folderMode: 0o700 });
+      keySha256: sha256(inputs.der), fileMode: 0o600, folderMode: 0o700,
+      // Neither a file nor a crash handler gets the memory of a process with the key.
+      dumps: ["0", "0", "00000000"] });
     assert.deepEqual(env, ["INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET", "PATH"]);
     for (const pid of pids) assert.equal(await running(pid), false);
     assert(await missing(folder));
@@ -129,6 +131,29 @@ export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs"
     const child = spawn(process.execPath, p.argv, { cwd: tree, env: p.env, stdio: ["ignore", "pipe", "pipe"] });
     try { await observe(child, signal, log, p.store, stored); }
     finally { await endRun(child, log); }
+  }
+
+  /** The wrapper is killed, so nobody removes the key, and its command goes on. */
+  async function killed() {
+    const { log, args } = await sealArgs("wait"), p = await prepare("seal", args);
+    const child = spawn(process.execPath, p.argv, { cwd: tree, env: p.env, stdio: "ignore" });
+    const gone = new Promise(resolve => child.once("close", resolve));
+    for (let i = 0; i < 300 && await missing(log) && child.exitCode === null; i++) await delay(100);
+    const { pids } = JSON.parse(await readFile(log, "utf8"));
+    try {
+      child.kill("SIGKILL");
+      await gone;
+      assert.equal(await clearLeftKey(parent), "in-use");
+      assert(!await missing(keyFile));
+    } finally { for (const pid of pids) process.kill(pid, "SIGKILL"); }
+    for (let i = 0; i < 100 && (await Promise.all(pids.map(running))).some(Boolean); i++) await delay(50);
+    await writeFile(join(folder, "unexpected"), "synthetic", { mode: 0o600 });
+    assert.equal(await clearLeftKey(parent), "unknown");
+    assert(!await missing(keyFile));
+    await rm(join(folder, "unexpected"));
+    assert.equal(await clearLeftKey(parent), "removed");
+    assert(await missing(folder));
+    assert.equal(await clearLeftKey(parent), "none");
   }
 
   async function observe(child: StartedChild, signal: NodeJS.Signals, log: string, store: string,
@@ -204,5 +229,5 @@ export async function custodyLab(t: TestContext, place: "private" | "live-tmpfs"
     try { await blocked(); } finally { await rm(folder); }
   }
 
-  return { files, tree, folder, keyFile, service, inputs, pins, run, clean, sealArgs, sealSucceeds, interrupt, leftoverBlocks };
+  return { files, tree, folder, keyFile, service, inputs, pins, run, clean, sealArgs, sealSucceeds, interrupt, killed, leftoverBlocks };
 }

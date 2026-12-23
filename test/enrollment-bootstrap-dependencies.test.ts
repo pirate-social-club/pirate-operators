@@ -175,6 +175,7 @@ test("enrollment uses only the dependencies its package records", async t => {
     const { withPrivateTemporaryFolder } = await import("../harness/private-temporary-folder.ts");
     const pkg = await verifyStockPackage(planned.deployment, planned.packageDigest, false);
     const change = () => changeRegistrar({ directory: planned.deployment, pkg, armed: false, access: "synthetic",
+      before: { versionId: "synthetic", armed: true },
       target: { ...ids, prefix, workerId: "b".repeat(32), databaseId: ids.projectId, packageDigest: planned.packageDigest },
       clean: operatorEnvironment(process.env), custody: { state: "synthetic" },
     } as unknown as Parameters<typeof changeRegistrar>[0]);

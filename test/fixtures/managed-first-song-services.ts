@@ -400,7 +400,12 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
   const installationId = "fixture-host-" + randomUUID(), credential = randomBytes(32).toString("base64url"),
     inviteId = hashText("retained managed-service fixture invitation"), custodyBody = { keyReference: "publisher", generation: 1,
       installationId, publisher: chain.current().publisher },
-    journal = { epoch: hashText("fixture exact original epoch"), restoreAnchorSha256: hashText("explicit fresh fixture empty admission") };
+    // Each service has its own epoch, and an anchor that says it starts empty.
+    freshJournal = (service: "publishing" | "recognition") => {
+      const epoch = hashText("fixture exact original epoch of " + service);
+      return { epoch, restoreAnchorSha256: hashJson({ schema: "pirate.managed-restore-anchor/1", service, epoch, startsFrom: "empty-database" }) };
+    },
+    recognitionJournal = freshJournal("recognition");
   const buildServiceInputs = (issuedAt: number, grantSeconds: number) => {
     const draft = { schema: "pirate.owner-publishing-grant/1" as const, sha256: hashText("digest placeholder unused by digest projection"),
         communityId: chain.profile.communityId, communityOrigin: chain.deployment.origin, ownerWallet: address(web2Owner.address.toLowerCase()),
@@ -420,8 +425,8 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         credential: { keyReference: "service-auth", generation: 1, sha256: hashText(credential) },
         moderation: { budgetPeriod: "managed-fixture", requestCap: 8 } },
       publishing: ManagedPublishingConfiguration = { schema: "pirate.managed-publishing-service/1", origin: registration.serviceOrigin,
-        journal, registrations: [sign(registration)], disabledAdmissionReferences: [] },
-      recognition: SharedRecognitionConfiguration = { schema: "pirate.shared-recognition-service/1", profile, binding, journal,
+        journal: freshJournal("publishing"), registrations: [sign(registration)], disabledAdmissionReferences: [] },
+      recognition: SharedRecognitionConfiguration = { schema: "pirate.shared-recognition-service/1", profile, binding, journal: recognitionJournal,
         quotas: { service: 16, community: 8 }, communities: [sign(registration)] };
     return { grant, registration, publishing, recognition };
   };
@@ -968,7 +973,7 @@ export async function managedServicesFixture(options: { grantSeconds?: number; t
         await updateRuntime();
         try { await action(await runtime.getWorker("recognition")); } finally {
           if (fault === "database-schema") await recognitionDb.prepare("ALTER TABLE deliberately_unavailable_installation RENAME TO shared_recognition_installation").run();
-          Object.assign(recognitionBindings, before); await recognitionDb.prepare("UPDATE shared_recognition_installation SET journal_epoch=?").bind(journal.epoch).run();
+          Object.assign(recognitionBindings, before); await recognitionDb.prepare("UPDATE shared_recognition_installation SET journal_epoch=?").bind(recognitionJournal.epoch).run();
           await updateRuntime();
         }
       },

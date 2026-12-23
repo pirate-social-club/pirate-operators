@@ -1,11 +1,11 @@
-// Runs one of three stock signing commands with a temporary key file. The key
+// Runs one of four stock signing commands with a temporary key file. The key
 // exists as a file only in one fixed folder under /dev/shm, and only while that
 // command runs. Output is one fixed receipt or code. Nothing the command prints
 // is passed on.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
-import { lstat, mkdir, realpath, rmdir, statfs, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath, rmdir, statfs, unlink, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
@@ -37,7 +37,7 @@ const MACHINE_ENV = ["INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"];
 
 const PINS = ["role-plan", "role-plan-digest", "identities", "identities-sha256"] as const;
 const PATHS = ["role-plan", "identities", "input", "trust", "output", "registration", "body", "config"];
-type Command = "registration" | "recognition" | "seal";
+type Command = "registration" | "recognition" | "seal" | "init-seal";
 interface Stock {
   role: "serviceIssuer" | "managedInputs";
   script: string;
@@ -56,7 +56,11 @@ const COMMANDS: Record<Command, Stock> = {
       "binding-digest", "community", "project-id", "bucket-id", "output"], digest: "recordDigest", limitMs: LOCAL_SIGN_MS },
   seal: { role: "managedInputs", script: "managed-machine.ts", first: ["--action", "seal"], key: "--signer",
     options: ["config", "commitment", "project"], digest: "sealDigest", limitMs: SEAL_MS },
+  // Prepares the empty databases first, in the same process and with one login.
+  "init-seal": { role: "managedInputs", script: "managed-machine.ts", first: ["--action", "init-seal"], key: "--signer",
+    options: ["config", "commitment", "project"], digest: "sealDigest", limitMs: SEAL_MS },
 };
+const seals = (command: Command) => COMMANDS[command].script === "managed-machine.ts";
 
 const codes = {
   command: "custody_command_unknown",
@@ -65,6 +69,7 @@ const codes = {
   trust: "custody_trust_mismatch",
   output: "custody_output_refused",
   memory: "custody_memory_folder_unavailable",
+  dumps: "custody_core_dumps_not_disabled",
   previous: "custody_previous_files_present",
   key: "custody_key_unavailable",
   mismatch: "custody_key_mismatch",
@@ -106,12 +111,12 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
   const [name, ...rest] = argv;
   insist(name !== undefined && Object.hasOwn(COMMANDS, name), codes.command);
   const command = name as Command, stock = COMMANDS[command];
-  const stated = command === "seal" ? TARGET_OPTIONS.filter((key) => rest.includes("--" + key)) : [];
+  const stated = seals(command) ? TARGET_OPTIONS.filter((key) => rest.includes("--" + key)) : [];
   const args: Record<string, string> = options(rest, [...PINS, ...stock.options, ...stated]);
   insist(Object.entries(args).every(([key, value]) => !PATHS.includes(key) || value.startsWith("/")), codes.input);
 
   // Proxy, loader and site settings would otherwise apply while a key is read.
-  const machine = command === "seal" ? MACHINE_ENV : [];
+  const machine = seals(command) ? MACHINE_ENV : [];
   insist(Object.keys(env).every((key) => LOGIN_ENV.includes(key) || machine.includes(key)) &&
     machine.every((key) => env[key]), codes.environment);
   const profile = env.INFISICAL_PROFILE;
@@ -138,7 +143,7 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
       command, stock, trust: trust as unknown as TrustAnchor,
       siteUrl, at: { projectId: plan.projectId, environment, secretPath, secretName },
       argv: [script, ...stock.first, ...stock.options.flatMap((key) => ["--" + key, args[key]!]),
-        ...(command === "seal" ? TARGET_OPTIONS.flatMap((key) => ["--" + key, target[key]]) : []), stock.key, folder + "/" + KEY_NAME],
+        ...(seals(command) ? TARGET_OPTIONS.flatMap((key) => ["--" + key, target[key]]) : []), stock.key, folder + "/" + KEY_NAME],
       loginEnv: pick(env, LOGIN_ENV),
       childEnv: { ...pick(env, ["TMPDIR", ...machine]), PATH: "/usr/bin:/bin" },
     };
@@ -149,7 +154,7 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
   // of that config.
   const output = await step(codes.trust, async () => {
     const same = (value: unknown) => insist(canonical(value) === canonical(run.trust), codes.trust);
-    if (command === "seal") {
+    if (seals(command)) {
       const config = object(await readPrivateJSON<unknown>(args.config!));
       insist(hashJson(config) === args.commitment, codes.trust);
       same(config.inputsTrust);
@@ -260,6 +265,38 @@ async function removeKey(folder: string) {
   return lstat(folder).then(() => false, (error) => error.code === "ENOENT");
 }
 
+/** What a killed run left. The folder is removed only if it is this user's, holds
+ * nothing but the key and no signing process is left that could still need it. */
+export async function clearLeftKey(parent: string = MEMORY): Promise<"none" | "removed" | "in-use" | "unknown"> {
+  const folder = parent + "/" + NAME, found = await lstat(folder).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!found) return "none";
+  const mine = (info: typeof found) => info.uid === process.getuid!() && !(info.mode & 0o077);
+  if (!found.isDirectory() || !mine(found)) return "unknown";
+  for (const name of readdirSync("/proc")) {
+    if (!/^[0-9]+$/.test(name) || Number(name) === process.pid) continue;
+    let line = "";
+    try { line = readFileSync(`/proc/${name}/cmdline`, "utf8"); }
+    catch (error) { if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return "in-use"; }
+    if (line.includes(folder + "/") || line.includes("/launch-key-custody.ts\0")) return "in-use";
+  }
+  for (const name of await readdir(folder)) {
+    const key = await lstat(folder + "/" + name);
+    if (name !== KEY_NAME || !key.isFile() || key.nlink !== 1 || !mine(key)) return "unknown";
+  }
+  return await removeKey(folder) ? "removed" : "unknown";
+}
+
+/** For this process and all that it starts. A crash handler that takes dumps
+ * through a pipe ignores the limit, so the filter leaves it no memory either. */
+const noCoreDumps = () => step(codes.dumps, async () => {
+  execFileSync("/usr/bin/prlimit", ["--pid", String(process.pid), "--core=0:0"], { env: {}, stdio: "ignore" });
+  await writeFile("/proc/self/coredump_filter", "0");
+  insist(/^Max core file size +0 +0 /m.test(readFileSync("/proc/self/limits", "utf8")) &&
+    Number.parseInt(readFileSync("/proc/self/coredump_filter", "utf8"), 16) === 0, codes.dumps);
+});
+
 async function runCustody(argv: readonly string[], env: NodeJS.ProcessEnv, lab: Lab | undefined) {
   insist(lab?.open !== openInfisicalCli, codes.environment);
   const open = lab?.open ?? openInfisicalCli, parent = lab?.parent ?? MEMORY, folder = parent + "/" + NAME;
@@ -276,6 +313,7 @@ async function runCustody(argv: readonly string[], env: NodeJS.ProcessEnv, lab: 
   interrupted.catch(() => {});
 
   await checkParent(parent, lab === undefined || lab.parent === null);
+  await noCoreDumps();
   try { await mkdir(folder, { mode: 0o700 }); }
   catch (error) {
     throw new CommunityError((error as NodeJS.ErrnoException).code === "EEXIST" ? codes.previous : codes.memory, 409);
