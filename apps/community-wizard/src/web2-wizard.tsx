@@ -63,6 +63,7 @@ import {
   isActivationPendingError,
   isRecoverableSavedInstallView,
   isStaleSafeObserveError,
+  isTemporaryReadFailure,
   isWeb2SessionEnded,
   shouldPollWeb2State,
   stoppedFailureFromError,
@@ -1175,6 +1176,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
    * readiness wait (INSTALLATION_INGRESS_WAIT_MS, 210 s). Observation only;
    * a reload or Try again observes for another budget. */
   const INSTALL_STARTUP_BUDGET_MS = 330_000;
+  /** How long the one status read after a lost registration reply is asked
+   * again while the service answers with a temporary failure. */
+  const STATUS_REREAD_BUDGET_MS = 60_000;
+  const rereadSince = new Map<string, number>();
   /** When this page entered each bounded step. */
   const observedSince = new Map<string, number>();
   /** Consecutive revision refusals per step (another client moved first). */
@@ -1220,14 +1225,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         /** A step to run once, by key. Afterwards, if the page still asks for
          * it: `every` repeats a read-only observation after that many
          * milliseconds while the server is idle; `unsettled` stops setup with
-         * that reason, so Try again runs the step once more. Mutations never
-         * repeat on a timer. */
+         * that reason, so Try again runs the step once more. `rereads` asks a
+         * read again for that many milliseconds while it fails temporarily.
+         * Mutations never repeat on a timer. */
         auto?: [
           string,
           () => Promise<Web2Snapshot>,
           then?:
             | { every: number; budget?: number; unsettled?: string; unsettledCode?: string; retry?: () => Promise<Web2Snapshot>; recovery?: typeof installRecovery }
-            | { unsettled: string; retry?: () => Promise<Web2Snapshot>; recovery?: typeof installRecovery },
+            | { unsettled: string; rereads?: number; retry?: () => Promise<Web2Snapshot>; recovery?: typeof installRecovery },
         ];
       }
     | { page: "failed"; message: string }
@@ -1410,7 +1416,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         auto: [
           "register-status",
           () => send("registration-status"),
-          { unsettled: "Registration was not confirmed.", retry: () => sendChecked("redeem") },
+          { unsettled: "Registration was not confirmed.", rereads: STATUS_REREAD_BUDGET_MS, retry: () => sendChecked("redeem") },
         ],
       };
     if (!registration)
@@ -1697,7 +1703,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         conflicted.set(key, (conflicted.get(key) ?? 0) + 1);
         return true;
       };
-      const settle = (e: unknown) => conflict(e) || (observe && temporary(e));
+      const rereads = then && "rereads" in then ? then.rereads : undefined;
+      const askAgain = (e: unknown) => {
+        if (rereads === undefined || !isTemporaryReadFailure(e)) return false;
+        const since = rereadSince.get(key) ?? Date.now();
+        if (Date.now() - since >= rereads) return false;
+        rereadSince.set(key, since);
+        return true;
+      };
+      const settle = (e: unknown) => conflict(e) || askAgain(e) || (observe && temporary(e));
       const recovery = then?.recovery;
       const attempt = () =>
         void perform(run, {
@@ -1706,6 +1720,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         }).then((ok) => {
           if (!ok) return;
           temporaryFailures.delete(key);
+          rereadSince.delete(key);
           conflicted.delete(key);
         });
       // A bounded step's deadline runs from when this page entered it.
@@ -1726,6 +1741,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             setFailure({ kind: "stopped", message, detail: message, recovery });
             return;
           }
+          const timer = window.setTimeout(attempt, OBSERVE_MS);
+          return () => window.clearTimeout(timer);
+        }
+        if (rereadSince.has(key)) {
           const timer = window.setTimeout(attempt, OBSERVE_MS);
           return () => window.clearTimeout(timer);
         }
@@ -1775,6 +1794,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   function resetAttempts() {
     attempted.clear();
     temporaryFailures.clear();
+    rereadSince.clear();
     observedSince.clear();
     conflicted.clear();
   }
