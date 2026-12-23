@@ -218,6 +218,15 @@ export class FFmpegMediaProcessor implements MediaProcessor {
               "veryfast",
               "-crf",
               "23",
+              // Quality decides, up to this ceiling: a busy clip must still play
+              // on a slow phone line. Two seconds of it may be spent at once.
+              "-maxrate",
+              "1200k",
+              "-bufsize",
+              "2400k",
+              // A full picture every two seconds at 30 a second.
+              "-g",
+              "60",
               "-pix_fmt",
               "yuv420p",
               "-r",
