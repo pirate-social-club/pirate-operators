@@ -231,7 +231,7 @@ test("the upgrade commands' renderer survives one slow probe", async (t) => {
 
 /** The real boot wrapper, service and renderer. Release verification, the
  * runtime binder and the backend are stand-ins. */
-async function boot(t: TestContext, environment: Record<string, string>) {
+async function boot(t: TestContext, environment: Record<string, string>, retained = "null") {
   const f = await installation(t, [1]);
   const loader = join(f.root, "loader.mjs"), backendFile = join(f.root, "backend.mjs");
   const releaseShim = join(f.root, "release.mjs"), binderShim = join(f.root, "binder.mjs");
@@ -242,7 +242,17 @@ export const createWeb2BootstrapInputs = async () => ({
   binding: { bootstrap: ${JSON.stringify(f.sign({}))}, trust: ${JSON.stringify(f.trust)}, policy: ${JSON.stringify(f.policy)},
     lease: { installationId: ${JSON.stringify(INSTALLATION)}, assertHeld: async () => {} } },
   communityDanceRenderer: {},
-  async closeControl() {},
+  async closeControl() {
+    // The renderer of this installation has to be gone before the lease is.
+    const { readdirSync, readFileSync, writeFileSync } = await import("node:fs");
+    const running = readdirSync("/proc").filter((id) => /^\\d+$/.test(id)).filter((id) => {
+      try {
+        const line = readFileSync("/proc/" + id + "/cmdline", "utf8");
+        return line.includes("community-dance-renderer-main.ts") && line.includes(${JSON.stringify(f.root)});
+      } catch { return false; }
+    });
+    writeFileSync(${JSON.stringify(join(f.root, "at-close"))}, String(running.length));
+  },
   async createWizard() {
     const server = createServer((_req, res) => res.end("{}"));
     return { server,
@@ -258,7 +268,7 @@ export const installedExecutionPaths = () => (${JSON.stringify({
     main: fileURLToPath(source("web2-service.ts")),
   })});\n`);
   await writeFile(binderShim, `export * from ${JSON.stringify(source("web2-runtime-binding.ts"))};
-export const createWeb2RuntimeBinder = async () => ({ retained: async () => null });\n`);
+export const createWeb2RuntimeBinder = async () => ({ retained: async () => ${retained} });\n`);
   await writeFile(loader, `import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 const parents = ${JSON.stringify([source("web2-service.ts"), source("web2-service-boot.ts")])};
@@ -296,4 +306,12 @@ test("the permanent unit's service still ends on the first slow probe, for syste
   assert.match(f.errors(), /dance_renderer_probe_timeout:ffmpeg -version:5000ms/);
   assert.doesNotMatch(f.errors(), /start-retrying|attempts_exhausted/);
   assert.equal((await f.calls()).length, 1);
+});
+
+test("a renderer that still starts when the installation is refused is gone before the lease is", async (t) => {
+  const f = await boot(t, { PIRATE_WEB2_ATTENDED: "1" }, `{ throw new Error("installation_refused_fixture"); }`);
+  assert.deepEqual(await Promise.race([f.paired, f.ended]), [1, null], f.errors());
+  assert.match(f.errors(), /installation_refused_fixture/);
+  assert.equal(await readFile(join(f.root, "at-close"), "utf8"), "0");
+  assert.deepEqual(await f.renderers(), []);
 });
