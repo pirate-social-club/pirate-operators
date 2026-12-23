@@ -298,6 +298,23 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(command(s), 0)
         self.ends(s, 2)
 
+    def test_a_restore_that_a_person_gave_up_ends_with_a_repeat(self):
+        """Giving it up keeps the new version and the journal, which holds its work."""
+        for still_refused, code, generation in ((False, 4, 1), (True, 0, 2)):
+            with self.subTest(still_refused=still_refused):
+                s = Server(fail_at="starting", always=True)
+                s.refuse.add("restore-backup")
+                self.assertEqual(command(s), 5)
+                s.moving, s.always, s.fail_at = "restoring", False, None
+                self.assertEqual((command(s), s.moving), (5, "restoring"))
+                s.moving = None  # By hand: abort-restore-pre-swap.
+                if not still_refused:
+                    s.refuse.clear()
+                while (last := command(s)) == 5:
+                    pass
+                self.assertEqual(last, code)
+                self.ends(s, generation)
+
     def test_a_restore_that_lost_the_new_container_goes_on(self):
         s = Server(fail_at="starting", always=True)
         s.lost_container = True

@@ -5,6 +5,10 @@
  * 2. A power cut or a restart of the container forgets the hold.
  * 3. The upgrade is finished and the hold stays, so the site never posts again.
  * 4. An alarm that is held is lost, and its work waits for ever.
+ * 5. An upgrade that refuses before the stop leaves its journal, and the old
+ *    version, which still runs and serves, does no work from then on.
+ * 6. A journal that cannot be read, or a phase in which the new container can
+ *    exist or that this version does not know, counts as an earlier phase.
  * This runs the real workers and the rendered configuration in workerd. Only
  * the consumer behind the queue and the minute job is a stand-in that counts. */
 import assert from "node:assert/strict";
@@ -164,6 +168,27 @@ async function installed(t: TestContext) {
   };
   return { start, ask, journal: join(stateRoots.configuration!, UPGRADE_JOURNAL) };
 }
+
+test("the old version works on beside the journal of an upgrade that has not stopped it", { timeout: 90_000 }, async (t) => {
+  const { start, ask, journal } = await installed(t);
+  const held = ['{"phase":', '{}', ...["creating", "created", "a later phase"].map((phase) => JSON.stringify({ phase }))];
+  await writeFile(journal, held[0]!, { mode: 0o600 });
+  await start();
+  await ask("/arm");
+  for (const text of held) {
+    await writeFile(journal, text, { mode: 0o600 });
+    await delay(2500);
+    const seen = await ask("/seen");
+    assert.deepEqual([seen.jobs, seen.ticks, seen.telegram.worked, seen.operator.worked], [0, 0, 0, 0], text);
+  }
+  await writeFile(journal, JSON.stringify({ phase: "prepared" }), { mode: 0o600 });
+  for (const deadline = Date.now() + 15_000; ;) {
+    const seen = await ask("/seen");
+    if (seen.jobs && seen.ticks && seen.telegram.worked && seen.operator.worked) break;
+    assert.ok(Date.now() < deadline, "the old version does no work " + JSON.stringify(seen));
+    await delay(100);
+  }
+});
 
 test("a new version begins no work of its own until the upgrade journal is gone", { timeout: 90_000 }, async (t) => {
   const { start, ask, journal } = await installed(t);

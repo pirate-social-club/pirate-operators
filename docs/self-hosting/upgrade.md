@@ -122,7 +122,9 @@ sudo sh -c 'grep -h web2-upgrade-cli.ts /var/lib/pirate-web2-upgrade/SITE/*/rece
 umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c %g /run/docker.sock)" env -i HOME=/ PATH=/usr/sbin:/usr/bin:/sbin:/bin RELEASE/toolchain/node --import RELEASE/toolchain/node_modules/tsx/dist/loader.mjs RELEASE/source/deploy/linux/web2-upgrade-cli.ts --config OPERATION --action restore-backup
 ```
 
-`RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced.
+`RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced. If the upgrade itself was never finished, repeat `community-upgrade` after it: it finishes the upgrade or brings the old version back. Until then the new version does no work of its own.
+
+If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have lost its container after the last check. Nobody has reached it yet, so you may go back: run the command above with `--action restore-backup --successor-never-opened`, also if it refuses, then repeat `community-upgrade`. It finishes the way back, or upgrades again.
 
 ## What it does not do
 
