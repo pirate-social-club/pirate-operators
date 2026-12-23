@@ -422,6 +422,8 @@ Setup stops in these cases before the policy is signed. To go on without the nam
 
 Filebase allows one IPNS name on its free plan. When the limit is reached, Publish says so and creates nothing.
 
+The site makes its IPNS key once, in the Filebase account of the first Publish. With any other account the page says “This Filebase account didn’t publish this name.”, and the owner connects the first one again. If that account or its key is lost for good, the site cannot publish this name any more. Ask the release builder, and delete nothing.
+
 Never use one Filebase bucket for a test server and a live name. The key of a bucket can publish every name in it. A test server needs its own bucket and its own key, as [listener publication](self-hosting/listener-publication.md#optional-ens-mirror-host-setup) describes.
 
 #### Add a name later

@@ -365,8 +365,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   }
 
   let state: PersistedEnsMirrorJournal;
-  /** The last publish was refused because storage did not hold this site's key. */
-  let missingKeyRefused = false;
   try {
     const meta = await lstat(journalPath);
     insist(
@@ -660,16 +658,17 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         );
 
         let effectivePinnedIpns = pinnedIpns;
-        const publish = (allowKey: boolean) =>
-          input.ipnsCredential.useIpnsToken(async (token) =>
+        let result: unknown;
+        try {
+          result = await input.ipnsCredential.useIpnsToken(async (token) =>
             provider.publishEnsListener({
               token,
               car,
               carSha256: receipt.carSha256,
               rootCid: receipt.rootCid,
               keyLabel: ensConfig.keyLabel,
-              ...(effectivePinnedIpns !== undefined ? { expectedIpns: effectivePinnedIpns } : {}),
-              allowCreate: allowKey,
+              ...(pinnedIpns !== undefined ? { expectedIpns: pinnedIpns } : {}),
+              allowCreate,
               allowLostPublishRecovery: !isSamePointerRepublish,
               onKeyCreated: async (rawIpns) => {
                 let createdIpns: string;
@@ -709,33 +708,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
               ...(input.fetcher ? { fetcher: input.fetcher } : {}),
             }),
           );
-        const missingKeyShown = missingKeyRefused;
-        missingKeyRefused = false;
-        let result: unknown;
-        try {
-          try {
-            result = await publish(allowCreate);
-          } catch (error) {
-            // Nothing was recorded as published with this key, and the account
-            // no longer holds it: storage now has another account's key, or the
-            // key was deleted. That can be the wrong storage, so the first press
-            // is refused and nothing is written. Only the next one, straight
-            // after it, makes one new key. A published name keeps its key.
-            if (
-              state.published ||
-              !state.createdIpns ||
-              ensConfig.expectedIpns ||
-              !ensConfig.allowCreate ||
-              !(error instanceof Error && error.message === "ens_key_missing")
-            )
-              throw error;
-            if (!missingKeyShown) {
-              missingKeyRefused = true;
-              throw error;
-            }
-            effectivePinnedIpns = undefined;
-            result = await publish(true);
-          }
         } catch (error) {
           if (error instanceof CommunityError) throw error;
           return {
