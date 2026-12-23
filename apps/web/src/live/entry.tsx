@@ -75,6 +75,7 @@ import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
 import {
   appView,
+  linkedVideo,
   activityRoute,
   activityUrl,
   withoutActivity,
@@ -2232,6 +2233,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     (videoHome() || homeWaiting());
   // Home opens on the video it was left on.
   let lastVideo: string | undefined;
+  // One text, so that a further page by the same people asks for no names.
+  const [homeAuthors, setHomeAuthors] = createSignal("", { ownedWrite: true });
   // Nobody is named until the session has answered, nor while one is changing.
   const keptVideos = createKeptFeed(() => {
     const communityId = boot()?.communityId;
@@ -2323,7 +2326,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             communityId={communityId}
             songs={feed()?.posts ?? []}
             livePosts={feed()?.livePosts}
-            nameOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId).handle}
+            authorOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId)}
+            linked={linkedVideo(fragment())}
+            onItems={(items) => setHomeAuthors(feedAuthorIds(undefined, items).join())}
             communityName={name()}
             activities={feedActivities}
             navigate={navigateInApp}
@@ -2637,7 +2642,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
               : (session()?.csrf ?? "anonymous")
           }
-          authorIds={feedAuthorIds(feed(), publicVideos())}
+          authorIds={feedAuthorIds(feed(), [
+            ...(publicVideos() ?? []),
+            ...homeAuthors().split(",").map((authorId) => ({ authorId })),
+          ])}
           navigate={(href) =>
             location.assign(
               fragmentNavigationHref(href, new URL(location.href)),

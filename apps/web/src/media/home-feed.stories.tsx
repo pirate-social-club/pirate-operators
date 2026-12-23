@@ -8,7 +8,7 @@ import { CommunityAppShell } from "../live/app-shell.tsx";
 import type { PublicLivePostView } from "../api-contract.ts";
 import type { MediaClient, MediaFeedItem } from "./client.ts";
 import { HomeWaiting } from "./home-waiting.tsx";
-import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
+import { MediaFeed, type FeedActivity, type FeedAuthor } from "./MediaFeed.tsx";
 
 const videos: MediaFeedItem[] = [
   { title: "Midnight Waves", playbackUrl: clip1 },
@@ -21,6 +21,8 @@ const videos: MediaFeedItem[] = [
   readyAt: 1796582400000,
   durationMs: 4000,
 }));
+/** One with a name, and one who has not chosen any yet. */
+const authors: FeedAuthor[] = [{ handle: "wavemaker", open: fn() }, { handle: "harbor.8s28" }];
 const activities: FeedActivity[] = [
   { id: "study", label: "Study", open: fn() },
   { id: "karaoke", label: "Karaoke", open: fn() },
@@ -35,6 +37,7 @@ function Home(props: {
   signedIn?: boolean;
   onBrowse?: () => void;
   onResume?: () => void;
+  onShare?: () => void;
   live?: PublicLivePostView;
 }) {
   return (
@@ -60,7 +63,8 @@ function Home(props: {
         community="Harbor Sound"
         activities={() => activities}
         onSong={fn()}
-        share={() => ({ label: "Share song", open: fn() })}
+        onShare={props.onShare ?? fn()}
+        authorOf={(item) => authors[videos.indexOf(item)] ?? authors[0]}
         onBrowse={props.onBrowse ?? fn()}
         moreBelowHeader={!props.signedIn}
       />
@@ -96,7 +100,7 @@ export const Videos: Story = {
         name: "Midnight Waves",
       }),
     );
-    for (const name of ["Share song", "Study", "Karaoke", "Dance"])
+    for (const name of ["Share video", "Open wavemaker", "Study", "Karaoke", "Dance"])
       await expect(await first.findByRole("button", { name })).toBeVisible();
     await expect(
       first.getByRole("button", { name: "Midnight Waves" }),
