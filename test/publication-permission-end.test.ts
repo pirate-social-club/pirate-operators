@@ -32,9 +32,13 @@ async function assertNotResumable(f: Fixture, jobId: string, code: string, phase
   const session = await app.signIn(), remote = app.f.remoteRequests(), asked = { ...f.counts };
   const response = await session.write(`/api/jobs/${jobId}/resume`, "POST", "{}", { "content-type": "application/json" });
   assert.equal(response.status, 409);
-  assert.match(await response.text(), new RegExp(`"${code}"`), "the refusal names the code its author sees");
+  // A song that waits at its step is refused like any running song. Its author
+  // reads the reason in the song's own answer, which offers no resume at all.
+  assert.match(await response.text(), new RegExp(`"${phase === "uncertain" ? code : "job_not_reconcilable"}"`));
   assert.deepEqual(await loadJob(db, jobId), before, "code, due time, lease and every other field stay");
   assert.deepEqual([app.f.remoteRequests(), f.counts], [remote, asked], "no service is asked");
+  const answer = await (await app.call(`/api/jobs/${jobId}`, { headers: { cookie: session.cookie } })).json() as Record<string, unknown>;
+  assert.deepEqual([answer.phase, answer.errorCode, answer.resumable], [phase, code, false], "what its author sees");
 }
 /** Runs `other` once, just before the first statement containing `needle` runs. */
 function interrupted(db: D1Database, needle: string, other: () => Promise<void>) {
