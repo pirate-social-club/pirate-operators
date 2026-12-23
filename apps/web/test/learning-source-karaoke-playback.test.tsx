@@ -357,8 +357,12 @@ test("a song file that fails while singing stops the take, and Try again loads i
   const audio = host.querySelector("audio")!;
   audio.currentTime = 12;
   Object.defineProperty(audio, "error", { configurable: true, value: { code: 2 } });
+  // The browser also reports a pause, before or after the failure.
+  audio.dispatchEvent(new Event("pause"));
   audio.dispatchEvent(new Event("error"));
+  audio.dispatchEvent(new Event("pause"));
   await vi.waitFor(() => expect(button(host, "Try again")).toBeDefined());
+  expect(button(host, "Resume")).toBeUndefined();
   expect(onPause).toHaveBeenCalled();
   button(host, "Try again")!.click();
   expect(order).toEqual(["play", "load", "play"]);

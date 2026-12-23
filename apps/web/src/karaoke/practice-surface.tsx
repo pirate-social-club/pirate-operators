@@ -408,13 +408,15 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
           if (props.singingStatus !== "active") return;
           playRequest += 1;
           setIsPlaying(false);
+          setMediaPaused(false);
           setPlaybackIssue(true);
           props.onPause?.(currentTimeMs());
         }}
         onPause={(event) => {
           setIsPlaying(false);
-          // The track's end also fires pause, and access renewal owns its pauses.
-          setMediaPaused(!playbackRenewal && !event.currentTarget.ended);
+          // The track's end and a failed file also fire pause, and access renewal
+          // owns its pauses.
+          setMediaPaused(!playbackRenewal && !event.currentTarget.ended && !event.currentTarget.error);
           props.onPause?.(syncTime());
         }}
         onPlay={() => { setIsPlaying(true); setMediaPaused(false); }}
