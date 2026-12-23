@@ -6,7 +6,7 @@ import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { pinnedJSON } from "./launch-cli.ts";
 import { check, evidence, fresh, parsePlan, read, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
 import { withBreakJournal, type Step } from "./launch-break-journal.ts";
-import { terminal } from "./launch-break-terminal.ts";
+import { endOnSignals, endTerminal, terminal } from "./launch-break-terminal.ts";
 import { comparisons, learningContract, migrations, rolesOf, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { registrationWindow, type RegistrationWindow } from "./launch-registration-window.ts";
@@ -217,7 +217,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const trust = pins.serviceTrust.path;
     const sign = async (action: string, args: string[]) => {
       const output = path("signed-" + action);
-      await createJSON(dir, "sent-sign-" + action, { review });
+      await remember(dir, "sent-sign-" + action, { review });
       const reply = await io.command("launch-key-custody", [action, ...custody, "--trust", trust, ...args, "--output", output]);
       check(reply.ok === true && reply.command === action && reply.keyRemoved === true &&
         reply.commandProcesses === "stopped" && reply.digest === hashJson(await read(output)));
@@ -233,14 +233,16 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       moderation: { budgetPeriod: plan.period, requestCap: terms.requestCap },
     };
     await step("registration-input", "repeat", () => remember(dir, "registration", issuerInput), evidence(path("registration")));
-    await step("sign-registration", "recover", async uncertain => {
+    await step("sign-registration", "recover", async () => {
       windowOpen(terms);
       const comparison = await io.command("launch-terms", ["registration", ...termsArgs,
         "--registration", path("registration"), "--registration-sha256", await sha(path("registration"))]);
       check(comparison.ok === true && comparison.termsDigest === hashJson(terms));
-      if (!uncertain || !await lstat(path("sent-sign-registration")).catch(e => { if (e.code !== "ENOENT") throw e; }))
+      // The input is saved, so signing again gives the same bytes. The output is
+      // saved whole or not at all, and never replaced.
+      if (!await exists("signed-registration"))
         await sign("registration", ["--input", path("registration")]);
-      else io.notice("Do not sign again. Check issuer key cleanup and verify the saved output.");
+      else io.notice("Already signed. Verifying the saved registration.");
       const output = await read(signed);
       const verified = await io.command("managed-registration-cli", ["verify", "--record", signed, "--trust", trust]);
       check(verified.ok === true && verified.command === "verify" && verified.communityId === community &&
@@ -256,7 +258,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const proof = { trust: hashJson(await source("serviceTrust")), registration: hashJson(registration),
       binding: hashJson(catalog), body: hashJson(await read(body)) };
     const record = path("signed-recognition");
-    await step("sign-recognition", "recover", async uncertain => {
+    await step("sign-recognition", "recover", async () => {
       windowOpen(terms);
       const compared = await io.command("launch-terms", ["recognition", ...termsArgs, "--configuration", body,
         "--configuration-sha256", await sha(body)]);
@@ -266,12 +268,12 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
         check(digest.ok === true && digest.canonicalDigest === Object.values(proof)[index]);
       }
       io.notice("Sign the recognition settings. Verified digests " + JSON.stringify(proof));
-      if (!uncertain || !await lstat(path("sent-sign-recognition")).catch(e => { if (e.code !== "ENOENT") throw e; }))
+      if (!await exists("signed-recognition"))
         await sign("recognition", ["--trust-digest", proof.trust, "--registration", signed,
         "--registration-digest", proof.registration, "--body", body, "--body-digest", proof.body.slice(2),
         "--binding-digest", proof.binding, "--community", community, "--project-id", String(catalog.projectId),
         "--bucket-id", String(catalog.bucketId)]);
-      else io.notice("Do not sign again. Check recognition key cleanup and verify the saved output.");
+      else io.notice("Already signed. Verifying the saved recognition settings.");
       const recognition = await read(record);
       const verified = await io.command("launch-recognition-check", ["--record", record, "--record-digest", hashJson(recognition),
         "--trust", trust, "--trust-digest", proof.trust, "--body-digest", proof.body.slice(2)]);
@@ -333,6 +335,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
 
 if (import.meta.main) {
   process.umask(0o077);
+  endOnSignals();
   const args = process.argv.slice(2);
   const checkOnly = args[0] === "--check";
   if (checkOnly) args.shift();
@@ -345,5 +348,5 @@ if (import.meta.main) {
     process.stderr.write(checkOnly ? "Check failed. Do not arm. Verify the SSH alias, server.env and saved state.\n" :
       "Stopped. Keep all records. Review the last step. Never repeat a send. " + closeRegistration + "\n");
     process.exitCode = 1;
-  }
+  } finally { endTerminal(); }
 }

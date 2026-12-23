@@ -1,4 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
+import { lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
@@ -25,16 +26,26 @@ import { startGuard } from "./launch-registration-guard.ts";
 import { unanswered, unopened } from "./launch-registration-window.ts";
 import type { Ports } from "./launch-break-inputs.ts";
 
-/** Every question to the server uses one connection while it is open. It ends
- * by itself a minute after the last one. Its socket is in the private memory
- * folder of this login; without that folder each question connects anew.
+/** Every question of one run to its server uses one connection while it is
+ * open. Its socket is in a new private folder, so no other run and no other
+ * server can meet it. `end` closes it. After a kill it ends within a minute.
  * `stage` changes the server, so it never relies on a connection that may have
  * died unnoticed: a lost reply there would leave the result unknown. */
-export function sshOptions(action: string, runtime: string | undefined) {
-  const shared = action !== "stage" && runtime !== undefined && /^\/[A-Za-z0-9_/.-]{1,40}$/.test(runtime);
-  return ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no",
-    "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3",
-    ...(shared ? ["-oControlMaster=auto", "-oControlPersist=60", "-oControlPath=" + join(runtime, "pirate-%C")] : ["-oControlMaster=no", "-oControlPath=none"])];
+export function sharedConnection(destination: string[], runtime: string | undefined) {
+  const common = ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no",
+    "-oConnectTimeout=15", "-oServerAliveInterval=5", "-oServerAliveCountMax=3"];
+  // Without the private memory folder of this login each question connects anew.
+  const info = runtime && /^\/[A-Za-z0-9_/-]{1,40}$/.test(runtime) ? lstatSync(runtime, { throwIfNoEntry: false }) : undefined;
+  let folder = info?.isDirectory() && info.uid === process.getuid!() && !(info.mode & 0o077) ? mkdtempSync(join(runtime!, "pirate-")) : undefined;
+  const options = (action: string) => [...common, ...(folder && action !== "stage"
+    ? ["-oControlMaster=auto", "-oControlPersist=60", "-oControlPath=" + join(folder, "c")] : ["-oControlMaster=no", "-oControlPath=none"])];
+  return { options, end() {
+    if (!folder) return;
+    spawnSync("/usr/bin/ssh", [...options("end"), "-O", "exit", ...destination],
+      { env: { PATH: "/usr/bin:/bin", ...(process.env.HOME ? { HOME: process.env.HOME } : {}) }, timeout: 5000, stdio: "ignore" });
+    rmSync(folder, { recursive: true, force: true });
+    folder = undefined;
+  } };
 }
 
 const folder = fileURLToPath(new URL("../", import.meta.url)).slice(0, -1);
@@ -78,7 +89,10 @@ async function invoke(who: string, program: string, args: string[], env: NodeJS.
     if (firstRow) child.stdout!.on("data", part => {
       if (seen.includes("\n")) return;
       seen += part;
-      if (seen.includes("\n")) firstRow(lastReply(seen.slice(0, seen.indexOf("\n"))));
+      if (!seen.includes("\n")) return;
+      // A refusal is no plan. It is reported when the command ends.
+      const row = lastReply(seen.slice(0, seen.indexOf("\n")));
+      if (row.phase !== undefined) firstRow(row);
     });
   });
   if (readOnly && lostRead(result))
@@ -105,6 +119,20 @@ export function conversation(args: string[], env: NodeJS.ProcessEnv): ReturnType
   // Without an answer nobody waits for its end.
   finished.catch(() => {});
   return { planned: Promise.race([row, finished]), arm(review) { answer(review + "\n"); return finished; }, drop: () => answer("") };
+}
+
+const connections = new Map<string, ReturnType<typeof sharedConnection>>();
+/** At every end of the program. */
+export function endTerminal() {
+  for (const connection of connections.values()) connection.end();
+  connections.clear();
+}
+/** The same after Ctrl-C, a closed terminal or a request to stop. The signal then ends the program as before. */
+export function endOnSignals() {
+  for (const signal of ["SIGINT", "SIGHUP", "SIGTERM"] as const) process.once(signal, () => {
+    endTerminal();
+    process.kill(process.pid, signal);
+  });
 }
 
 export const terminal: Ports = {
@@ -204,7 +232,9 @@ export const terminal: Ports = {
   async host(plan, action, data) {
     const env = environment();
     const script = serverScript(plan, action, data);
-    const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", [...sshOptions(action, env.XDG_RUNTIME_DIR), "--", plan.admin,
+    const connection = connections.get(plan.admin) ?? sharedConnection(["--", plan.admin], env.XDG_RUNTIME_DIR);
+    connections.set(plan.admin, connection);
+    const result = await invoke("The server (" + action + ")", "/usr/bin/ssh", [...connection.options(action), "--", plan.admin,
       "/bin/bash -c " + quote(script)], env, action === "stage" && data
         ? JSON.stringify(data.receiver) + "\n" + JSON.stringify(data.packet) + "\n" : "", action !== "stage");
     if ("connectionLost" in result) check(action !== "stage");

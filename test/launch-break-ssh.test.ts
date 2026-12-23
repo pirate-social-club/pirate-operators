@@ -1,18 +1,19 @@
 // The connection to the server, with a real SSH server. How it could fail:
 // 1. A question waits until the shared connection ends, not until its answer.
 // 2. The connection dies between two questions, and the next one hangs or fails.
-// 3. The step that changes the server uses a connection that may be dead.
+// 3. The shared connection stays open after the program has ended, or another run uses it.
+// 4. The step that changes the server uses a connection that may be dead.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { sshOptions } from "../harness/launch-break-terminal.ts";
+import { sharedConnection } from "../harness/launch-break-terminal.ts";
 
 const sshd = "/usr/sbin/sshd", missing = await readdir("/usr/sbin").then(names => names.includes("sshd") ? false : "needs " + sshd);
 
-test("questions share one connection, survive its loss, and the change of the server has its own", { skip: missing, timeout: 60_000 }, async t => {
+test("questions share one connection, survive its loss, and the change of the server has its own", { skip: process.env.CI ? false : missing, timeout: 60_000 }, async t => {
   // A socket path may have about 100 letters.
   const dir = await mkdtemp("/tmp/ssh-"), at = (name: string) => join(dir, name);
   const port = await new Promise<number>(done => { const probe = createServer().listen(0, "127.0.0.1", () => {
@@ -27,13 +28,15 @@ test("questions share one connection, survive its loss, and the change of the se
   let log = "";
   server.stderr.on("data", part => { log += part; });
   const own = ["-F", "none", "-i", at("user"), "-oUserKnownHostsFile=" + at("known"), "-p", String(port)];
+  const run = (runtime: string) => sharedConnection([...own, "--", "127.0.0.1"], runtime);
+  const other = run(dir);
+  let shared = run(dir);
   const connections = () => log.split("Accepted publickey").length - 1;
   const ask = (action: string) => new Promise<{ code: unknown; out: string }>(done => {
-    execFile("/usr/bin/ssh", [...own, ...sshOptions(action, dir), "--", "127.0.0.1", "echo $PPID"], { timeout: 20_000 },
+    execFile("/usr/bin/ssh", [...own, ...shared.options(action), "--", "127.0.0.1", "echo $PPID"], { timeout: 20_000 },
       (error, out) => done({ code: error?.code ?? 0, out: out.trim() }));
   });
-  const end = () => { try { execFileSync("/usr/bin/ssh", [...own, ...sshOptions("records", dir), "-O", "exit", "127.0.0.1"], { stdio: "ignore" }); } catch {} };
-  t.after(async () => { end(); server.kill(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { shared.end(); other.end(); server.kill(); await rm(dir, { recursive: true, force: true }); });
   for (let i = 0; !log.includes("Server listening"); i++) { assert(i < 50, log); await new Promise(done => setTimeout(done, 100)); }
 
   const first = await ask("registration");
@@ -51,4 +54,27 @@ test("questions share one connection, survive its loss, and the change of the se
   assert.equal(later.code, 0);
   assert.notEqual(later.out, first.out);
   assert.equal(connections(), 3);
+
+  const folders = async () => (await readdir(dir)).filter(name => name.startsWith("pirate-"));
+  assert.equal((await folders()).length, 2);
+  for (const name of await folders()) assert.equal((await stat(join(dir, name))).mode & 0o777, 0o700);
+  shared.end();
+  other.end();
+  assert.deepEqual(await folders(), []);
+  // The server's side is gone as well, and a question after the end connects anew.
+  for (let i = 0; ; i++) {
+    try { process.kill(Number(later.out), 0); } catch { break; }
+    assert(i < 50, "still open");
+    await new Promise(done => setTimeout(done, 50));
+  }
+  assert.equal((await ask("records")).code, 0);
+  assert.equal(connections(), 4);
+
+  // Another run has its own, and a folder that others can enter is never used.
+  shared = run(dir);
+  await ask("records");
+  assert.equal(connections(), 5);
+  shared.end();
+  shared = run("/tmp");
+  assert(shared.options("records").includes("-oControlPath=none"));
 });

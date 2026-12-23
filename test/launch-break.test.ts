@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,7 +41,8 @@ import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
 // have ended. The deployment may stop after its claim and before its intent, with
 // or without files that a power cut leaves, or after its intent and before it creates
 // anything: nothing was deployed, and it begins again.
-// It may also outlive the program and deploy later: then it only recovers. The killed command may have left the signing key in memory.
+// It may also outlive the program, and save its intent and outcome while the next
+// start already looks, or deploy later: then it only recovers. The killed command may have left the signing key in memory.
 const forbidden: Record<string, string> = {
   tested: "sign", folder: "sign", owner: "sign", publisher: "sign", origin: "sign", configuration: "sign",
   learning: "sign", tracks: "sign", others: "sign", name: "sign", release: "sign", trust: "sign", package: "deploy", occupied: "deploy", stale: "deploy",
@@ -52,8 +54,8 @@ const forbidden: Record<string, string> = {
 };
 for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
-  "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-running", "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
-  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-plan-unanswered",
+  "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "setup", "setup-interrupted", "setup-late", "setup-changed",
+  "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal",
   ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
@@ -79,7 +81,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const resealed = ["lost-preparation", "absent-seal", "seal-tomorrow", "paste-tomorrow"].includes(scenario);
   const setup = scenario.startsWith("setup"), work = join(dir, "work");
   const attempt = join(work, scenario === "setup-interrupted" ? "attempt-3" :
-    ["setup-late", "setup-offline", "setup-cut", "setup-lost-opening", "setup-no-opening"].includes(scenario) ? "attempt-2" : "attempt-1");
+    ["setup-planned", "setup-late", "setup-offline", "setup-cut", "setup-lost-opening", "setup-no-opening"].includes(scenario) ? "attempt-2" : "attempt-1");
   const origin = setup ? join(attempt, "journal") : dir;
   if (setup) await mkdir(work, { mode: 0o700 });
   else await save(join(dir, "preview.json"), preview);
@@ -143,7 +145,6 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   };
   let commitment = "", seal = "", handback = "", exports = 0, reads = 0;
   let activated = false, losses = 10, pastes = 0, observations = 0;
-  let restore: (() => Promise<string>) | undefined;
   let deployed!: () => void;
   const deployment = new Promise<void>(resolve => { deployed = resolve; });
   let signed!: () => void, captures = 0, looks = 0;
@@ -155,15 +156,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   const timedOut = late || scenario === "setup-sent" || scenario === "setup-unsettled", sent = timedOut && !late;
   const intents = new Set<string>(), guards: number[] = [];
   const output = async (operation: string, file: string, data: unknown) => {
-    if (scenario === "absent-" + operation) {
-      restore = () => save(file, data);
-      throw Error("absent");
-    }
+    // Signed or not, nothing was saved. The same command signs the same input again.
+    if (scenario === "absent-" + operation && !absences++) throw Error("absent");
     await save(file, data);
     if (scenario === "lost-" + operation) throw Error("lost");
   };
   const interruptions = new Set<string>();
-  let stateDir = "";
+  let stateDir = "", absences = 0, planned = 0;
   let opened = 0, dropped = false;
   const ports: Ports = {
     wait: async ms => {
@@ -179,6 +178,9 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     },
     notice(line) {
       notices.push(line);
+      if (scenario === "deploy-late" && line.includes("stopped before it created anything"))
+        for (const [name, body] of [["deploy-intent", { phase: "dispatching", marksCreation: true }], ["bootstrap-outcome", {}]] as const)
+          writeFileSync(join(stateDir, name + ".json"), saved(body), { mode: 0o600 });
       if (scenario === "setup-interrupted" && /^(Preparing|Prepared|Opening|Registration is open)/.test(line)) {
         const point = line.split(" ").slice(0, 3).join(" ");
         if (!interruptions.has(point)) {
@@ -303,6 +305,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
           const request = await read(args[1]!);
           assert.equal(request.deployment, "/service");
           if (!await lstat(join(request.journal, "preview.json")).catch(() => null)) await save(join(request.journal, "preview.json"), preview);
+          // The program is stopped after the plan was saved and before it opens.
+          if (scenario === "setup-planned" && !planned++) throw Error("stopped");
           return { phase: "disarmed", review };
         }
         if (action === "arm-service") {
@@ -494,10 +498,6 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       look = join(dir, "look-2.json");
       lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
     }
-    if (restore) {
-      await assert.rejects(run());
-      await restore();
-    }
   }
   if (scenario === "before" || scenario === "after") {
     for (let i = 0; i < 80; i++) {
@@ -546,6 +546,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     assert.equal(armed, false);
     assert.equal(events.filter(x => x === "arm-service").length, 1);
   }
+  if (scenario === "setup-planned") {
+    await assert.rejects(run(), /stopped/);
+    assert(!events.includes("arm-service"));
+  }
   if (scenario === "setup-changed") {
     await assert.rejects(runSetup(settingsFile, look, { ...ports, notice(line) { if (line.startsWith("Preparing")) throw Error("stop"); } }), /stop/);
     const changed = join(dir, "changed.json");
@@ -568,7 +572,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     // Closing runs beside the deployment and may finish on either side of it.
     assert.equal(events.filter(x => x !== "closed").at(-1), "deploy");
   }
-  const again = ["deploy-unbegun", "deploy-killed", "deploy-planless"].includes(scenario), running = scenario === "deploy-running";
+  const again = ["deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late"].includes(scenario), running = scenario === "deploy-running";
   if (again) {
     await assert.rejects(run());
     assert.equal(grants.size, 0);
@@ -609,11 +613,17 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   assert.equal(events.filter(x => x === "seal").length, resealed ? 2 : 1);
   assert.equal(events.filter(x => x === "closed").length,
     scenario === "setup-interrupted" || scenario === "setup-lost-opening" ? 2 : 1);
+  if (scenario === "setup-planned") {
+    assert.equal(events.filter(x => x === "plan").length, 2);
+    await lstat(join(work, "attempt-1", "unused.json"));
+    await lstat(join(work, "attempt-2", "opened.json"));
+  }
   if (setup) assert(opened > 0 && !armed && guards.length === events.filter(x => x === "arm-service").length + (scenario === "setup-interrupted" ? 1 : 0));
   if (scenario === "close-slow") assert(events.indexOf("deploy") < events.indexOf("closed"));
   if (scenario === "close-slow" || scenario === "close-lost" || setup && !["setup", "setup-changed", "setup-outage"].includes(scenario)) return;
   assert.deepEqual(events.filter(x => ["disarm", "observe-inclusion", "registration", "recognition", "deploy",
     "recover", "seal", "stage", "receipt", "activation", "attach", "health"].includes(x)),
-    ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", "recognition", "deploy", ...(again ? ["deploy"] : []), ...(lost || running ? ["recover"] : []),
+    ["registration", "observe-inclusion", "disarm", "observe-inclusion", "registration", ...(scenario === "absent-registration" ? ["registration"] : []),
+      "recognition", ...(scenario === "absent-recognition" ? ["recognition"] : []), "deploy", ...(again ? ["deploy"] : []), ...(lost || running ? ["recover"] : []),
       ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", "attach", "health"]);
 });
