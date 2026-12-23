@@ -5,6 +5,7 @@ import {
   type MediaRecord,
   type MediaReviewWitness,
 } from "./contracts.ts";
+import { PUBLIC_CLIP as publication, UNFINISHED_PUBLIC_REMOVAL } from "./public-removal.ts";
 import { requireMedia } from "./validation.ts";
 
 /** A fixed predicate from the admitted runtime, never from browser input. */
@@ -19,7 +20,6 @@ const defaultQuota = {
 };
 const active =
   "(state NOT IN ('withdrawn','revoked','expired') OR json_extract(body,'$.erasePending')=1)";
-const publication = `purpose='public-feed' AND json_extract(body,'$.publicationConsent') IS '${VIDEO_CONSENT}'`;
 const confirmed = `${publication} AND state IN ('ready','withdrawn','revoked','expired')
   AND json_extract(body,'$.videoPost.transactionHash') IS NOT NULL`;
 
@@ -193,15 +193,13 @@ export class MediaRepository {
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }
-  /** Public clips taken down by a person whose files, pins or post are not all
-   * gone yet. Every attempt raises the row's revision, so one that keeps failing
+  /** Every attempt raises the row's revision, so a removal that keeps failing
    * falls behind the others. */
   async unfinishedPublicRemovals(limit: number): Promise<MediaRecord[]> {
     const rows = await this.db
       .prepare(
         `SELECT body FROM community_media
-         WHERE community_id=? AND ${publication} AND state IN ('withdrawn','revoked')
-           AND json_extract(body,'$.erasePending')=1
+         WHERE community_id=? AND ${UNFINISHED_PUBLIC_REMOVAL}
          ORDER BY revision, id LIMIT ?`,
       )
       .bind(this.communityId, limit)

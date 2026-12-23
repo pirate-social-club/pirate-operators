@@ -368,13 +368,20 @@ async function requireCurrentHide(
   const { publication } = JSON.parse(journal.hide!.request_json) as {
     publication: { configurationRevision: number };
   };
-  if (publication.configurationRevision === posting.config.configurationRevision)
-    return;
-  if (!journal.hideOutdated) {
+  const present = posting.config.configurationRevision;
+  if (publication.configurationRevision === present) return;
+  // A node that lags behind can answer with an earlier revision. The hide is
+  // still good then, so this run only waits.
+  insist(
+    publication.configurationRevision < present,
+    "video_configuration_behind",
+    503,
+  );
+  if (typeof journal.hideOutdated !== "number") {
     await service.ports.repository.save(record, {
-      videoPost: { ...journal, hideOutdated: true },
+      videoPost: { ...journal, hideOutdated: present },
     });
-    console.warn(
+    if (!journal.hideOutdated) console.warn(
       JSON.stringify({
         event: "public_video_removal_unfinished",
         code: "video_hide_outdated",
