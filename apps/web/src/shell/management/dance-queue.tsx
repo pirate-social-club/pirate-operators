@@ -23,6 +23,10 @@ export interface QueuedDance {
   readonly song: string;
   /** The line under the song: when the review is due. Never who danced. */
   readonly detail: string;
+  /** When it is due, for machines. */
+  readonly dueAt?: string;
+  /** What became of a choice already made. A saved one has nothing left to open. */
+  readonly status?: "saving" | "saved" | "failed";
   readonly thumbnailSrc?: string;
   /** What counts, in the words the dancer saw. */
   readonly rules?: string;
@@ -38,6 +42,44 @@ export interface DanceQueueProps {
   readonly onRetry?: () => void;
   readonly onLoadMore?: () => void;
   readonly onOpen: (id: string) => void;
+}
+
+const STATUS_LINE = {
+  saving: "Saving…",
+  saved: "Saved",
+  failed: "Couldn’t save. Choose again.",
+} as const;
+
+function DanceRow(props: { dance: QueuedDance }) {
+  return (
+    <>
+      <span class="size-12 shrink-0 overflow-hidden rounded-lg bg-muted">
+        <Show when={props.dance.thumbnailSrc}>
+          {(src) => <img src={src()} alt="" class="size-full object-cover" />}
+        </Show>
+      </span>
+      <span class="flex min-w-0 flex-1 flex-col">
+        <span class="truncate font-medium">{props.dance.song}</span>
+        <Show
+          when={props.dance.status}
+          fallback={
+            <time datetime={props.dance.dueAt} class="truncate text-sm text-muted-foreground">
+              {props.dance.detail}
+            </time>
+          }
+        >
+          {(status) => (
+            <span
+              role={status() === "failed" ? "alert" : "status"}
+              class={`truncate text-sm ${status() === "failed" ? "text-destructive-text" : "text-muted-foreground"}`}
+            >
+              {STATUS_LINE[status()]}
+            </span>
+          )}
+        </Show>
+      </span>
+    </>
+  );
 }
 
 /** Oldest first; the caller supplies the order. */
@@ -65,22 +107,23 @@ export function DanceQueue(props: DanceQueueProps) {
             <For each={props.dances}>
               {(dance) => (
                 <li>
-                  <button
-                    type="button"
-                    class="flex w-full items-center gap-3 py-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={() => props.onOpen(dance.id)}
+                  <Show
+                    when={dance.status !== "saved"}
+                    fallback={
+                      <div class="flex w-full items-center gap-3 py-3">
+                        <DanceRow dance={dance} />
+                      </div>
+                    }
                   >
-                    <span class="size-12 shrink-0 overflow-hidden rounded-lg bg-muted">
-                      <Show when={dance.thumbnailSrc}>
-                        {(src) => <img src={src()} alt="" class="size-full object-cover" />}
-                      </Show>
-                    </span>
-                    <span class="flex min-w-0 flex-1 flex-col">
-                      <span class="truncate font-medium">{dance.song}</span>
-                      <span class="truncate text-sm text-muted-foreground">{dance.detail}</span>
-                    </span>
-                    <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
-                  </button>
+                    <button
+                      type="button"
+                      class="flex w-full items-center gap-3 py-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={() => props.onOpen(dance.id)}
+                    >
+                      <DanceRow dance={dance} />
+                      <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
+                    </button>
+                  </Show>
                 </li>
               )}
             </For>
