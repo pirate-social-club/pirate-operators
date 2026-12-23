@@ -21,10 +21,10 @@ import { formatSubmittedDay } from "./dance-review-page.tsx";
 import type { AnyDanceReview } from "../capture.ts";
 import { createDanceReviewController } from "./dance-review-controller.ts";
 import {
+  danceAwaitingReview,
   danceCanTryAgain,
   danceResultPresentation,
   danceReviewEditable,
-  danceReviewPending,
   type DanceResult,
 } from "./dance-review-api.ts";
 
@@ -216,40 +216,28 @@ export function DanceResultPage(props: {
                   <Type as="h2" variant="h3">
                     {danceResultPresentation(value).title}
                   </Type>
-                <Show when={review()} keyed>
-                  {(r) => (
-                    <>
-                      <p class="text-muted-foreground">
-                        <Show when={props.songLabel?.trim()}>
-                          {(label) => <>{label()} · </>}
-                        </Show>
-                        {props.songLabel?.trim() ? "sent" : "Sent"}{" "}
-                        <time
-                          datetime={new Date(
-                            r.receipt.trustedSubmittedAtMs,
-                          ).toISOString()}
-                        >
-                          {formatSubmittedDay(r.receipt.trustedSubmittedAtMs)}
-                        </time>
-                      </p>
-                      <Show when={danceReviewPending(value)}>
-                        <p class="text-sm text-muted-foreground">
-                          Review deadline:{" "}
+                <Show
+                  when={!danceAwaitingReview(value) && danceResultPresentation(value).detail}
+                  fallback={
+                    <Show when={review()} keyed>
+                      {(r) => (
+                        <p class="text-muted-foreground">
+                          <Show when={props.songLabel?.trim()}>
+                            {(label) => <>{label()} · </>}
+                          </Show>
+                          {props.songLabel?.trim() ? "sent" : "Sent"}{" "}
                           <time
                             datetime={new Date(
-                              r.receipt.reviewDeadlineMs,
+                              r.receipt.trustedSubmittedAtMs,
                             ).toISOString()}
                           >
-                            {new Date(
-                              r.receipt.reviewDeadlineMs,
-                            ).toLocaleString()}
+                            {formatSubmittedDay(r.receipt.trustedSubmittedAtMs)}
                           </time>
                         </p>
-                      </Show>
-                    </>
-                  )}
-                </Show>
-                <Show when={danceResultPresentation(value).detail}>
+                      )}
+                    </Show>
+                  }
+                >
                   {(detail) => (
                     <p class="max-w-md text-muted-foreground">{detail()}</p>
                   )}

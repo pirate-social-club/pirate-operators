@@ -235,15 +235,10 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
                 {songWaitText(props.item.view) ?? SONG_PUBLISHING_TEXT}
               </Type>
               <Type class="text-muted-foreground" variant="body">
-                You can leave this page.
+                {props.item.slow ? SONG_UNREACHABLE_TEXT : "You can leave this page."}
               </Type>
             </div>
             <SongProgressBar class="w-56 max-w-full" view={props.item.view} />
-            <Show when={props.item.slow}>
-              <Type class="text-muted-foreground" variant="caption">
-                {SONG_UNREACHABLE_TEXT}
-              </Type>
-            </Show>
           </div>
         </Match>
       </Switch>

@@ -978,23 +978,12 @@ test(
     const reviewHeading = (
       await memberPage.locator('[data-dance-review="ready"] h2').first().textContent()
     )?.trim();
-    const reviewMeta = (
-      await memberPage.locator("[data-dance-submitted-meta]").textContent()
-    )?.trim();
-    const reviewTimeIso = await memberPage
-      .locator("[data-dance-submitted-meta] time")
-      .first()
-      .getAttribute("datetime");
     const expectedReleasedDetail =
       "Your video is posted.";
     await memberPage
       .getByText(expectedReleasedDetail, { exact: true })
       .waitFor({ state: "visible", timeout: 10_000 });
     assert.equal(reviewHeading, "Passed");
-    assert.equal(
-      reviewTimeIso,
-      new Date(storedReceipt.trustedSubmittedAtMs).toISOString(),
-    );
     await recordUiAction({
       page: memberPage,
       actor: "member",
@@ -1003,8 +992,6 @@ test(
       observedDom: {
         verdictPillText,
         reviewHeading,
-        reviewMeta,
-        reviewTimeIso,
         releaseExplanation: expectedReleasedDetail,
       },
       verifiedFacts: {

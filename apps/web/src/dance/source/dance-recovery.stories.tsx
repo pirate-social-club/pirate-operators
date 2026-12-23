@@ -33,12 +33,12 @@ const explicitPlay = async ({
 }: {
   canvasElement: HTMLElement;
 }) => {
-  await until(root, () => !!findButton(root, "Cancel review"));
+  await until(root, () => !!findButton(root, "Cancel"));
   if (root.querySelector("details") || root.querySelector("summary"))
-    throw new globalThis.Error("Cancel review must be directly visible");
+    throw new globalThis.Error("Cancel must be directly visible");
   if (findButton(root, "Submit for review"))
     throw new globalThis.Error("Explicit review A exposed local B submit");
-  findButton(root, "Cancel review")!.click();
+  findButton(root, "Cancel")!.click();
   const confirmation = () =>
     within(root.ownerDocument.body).queryByRole("dialog", {
       name: "Cancel review of this video?",
@@ -47,7 +47,7 @@ const explicitPlay = async ({
     const dialog = confirmation();
     return dialog !== null && !!findButton(dialog, "Keep waiting");
   });
-  const confirm = findButton(confirmation()!, "Cancel review")!;
+  const confirm = findButton(confirmation()!, "Cancel")!;
   confirm.click();
   await until(
     root,
@@ -162,7 +162,7 @@ const refusalPlay = async ({
   }
   if (
     root.querySelector("video") ||
-    findButton(root, "Cancel review") ||
+    findButton(root, "Cancel") ||
     root.querySelector('[aria-label="Dance review result"]')
   )
     throw new globalThis.Error(

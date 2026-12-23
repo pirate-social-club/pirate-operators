@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, userEvent, within, waitFor } from "storybook/test";
 import { ShellCompositionPreview, songEarnActivities, songPostComment } from "../../test/shell-composition-inputs.tsx";
 import { createDiscussion, PlannedSong, type PostComment } from "../../test/song-engagement.tsx";
 import { VerifySheet, type VerifyDevice, type VerifyState } from "../verification/verify-sheet.tsx";
@@ -121,6 +121,13 @@ function StoryVerification(props: { onCancel: () => void; onVerified: () => void
   );
 }
 
+// Stands in for the sign-in window, which opens by itself.
+function StorySignIn(props: { onSignedIn: () => void }) {
+  const timer = window.setTimeout(() => props.onSignedIn(), 1500);
+  onCleanup(() => window.clearTimeout(timer));
+  return <SignInSheet state="working" />;
+}
+
 function SongPostStoryFrame(props: SongPostStoryProps) {
   const [signedIn, setSignedIn] = createSignal(props.signedIn ?? true);
   const [joined, setJoined] = createSignal(props.signedIn !== false && props.member === true);
@@ -172,8 +179,7 @@ function SongPostStoryFrame(props: SongPostStoryProps) {
           <PlannedSong {...props} thread={thread} earnActivities={EARN_ACTIVITIES} />
         </Show>
         <Show when={dialog() === "sign-in"}>
-          <SignInSheet open state="choose" onContinue={afterSignIn}
-            onOpenChange={open => { if (!open) finish(false); }} />
+          <StorySignIn onSignedIn={afterSignIn} />
         </Show>
         <Show when={dialog() === "verify"}>
           <StoryVerification onCancel={() => finish(false)} onVerified={() => finish(true)} />
@@ -204,7 +210,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "The app route uses CommunityPages. Planned engagement examples supply optional inputs to SongDetailScreen for Paper’s Screens/Posts/Post and Parts/Rewards/SongEarnSheet. The planned examples use the kit pills. Continue simulates sign-in with a handle. Reading and listening stay open. Joining gates votes, comments and replies and opens the shared VerifySheet, where a story-only timer stands in for the check. No identity or comment leaves this story.",
+          "The app route uses CommunityPages. Planned engagement examples supply optional inputs to SongDetailScreen for Paper’s Screens/Posts/Post and Parts/Rewards/SongEarnSheet. The planned examples use the kit pills. A short wait simulates sign-in with a handle. Reading and listening stay open. Joining gates votes, comments and replies and opens the shared VerifySheet, where a story-only timer stands in for the check. No identity or comment leaves this story.",
       },
     },
   },
@@ -307,9 +313,12 @@ export const Visitor: Story = {
     await expect(page.getByText("Same. The second verse.")).toBeVisible();
     await expect(page.queryByRole("textbox", { name: "Add a comment" })).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Join to comment" }));
-    const dialog = await within(document.body).findByRole("dialog", { name: "Sign in" });
-    await expect(within(dialog).getByRole("button", { name: "Continue" })).toBeVisible();
+    const dialog = await within(document.body).findByRole("dialog", { name: "Signing in…" });
+    await expect(dialog).toBeVisible();
+    // Joining goes on to the check, which can be left.
+    await within(document.body).findByText("Prove you're human", {}, { timeout: 5000 });
     await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(within(document.body).queryByRole("dialog")).toBeNull());
   },
 };
 

@@ -731,11 +731,12 @@ function SponsoredSendSheet(
               Review
             </Type>
           </Show>
-          <Show when={dependencies.hosted}>
+          <Show when={dependencies.hosted && step() !== "status" && !error()}>
             <ModalDescription>{network.feeDescription}</ModalDescription>
           </Show>
         </ModalHeader>
-        <Show when={error()}>
+        {/* A recorded send shows it in place of its own line. */}
+        <Show when={step() === "status" && record() ? null : error()}>
           {(message) => (
             <Type role="alert" class="text-destructive-text break-words">
               {message()}
@@ -747,9 +748,11 @@ function SponsoredSendSheet(
             <Type role="status">Loading your wallet…</Type>
           </Match>
           <Match when={step() === "unavailable"}>
-            <Type role="alert">
-              Your wallet or send record could not be loaded.
-            </Type>
+            <Show when={!error()}>
+              <Type role="alert">
+                Your wallet or send record could not be loaded.
+              </Type>
+            </Show>
             <Show when={reloadRequired()}>
               <Button
                 onClick={() =>
@@ -764,10 +767,12 @@ function SponsoredSendSheet(
             <Button onClick={requestClose}>Close</Button>
           </Match>
           <Match when={step() === "verification"}>
-            <Type>
-              Verify your palm with Very before sending. Your send details will
-              be kept for your return.
-            </Type>
+            <Show when={!error()}>
+              <Type>
+                Verify your palm with Very before sending. Your send details
+                will be kept for your return.
+              </Type>
+            </Show>
             <Button disabled={busy()} onClick={() => void verify()}>
               Verify palm
             </Button>
@@ -862,10 +867,12 @@ function SponsoredSendSheet(
             </div>
           </Match>
           <Match when={step() === "authorization"}>
-            <Type>
-              Your wallet authorization has ended. Use the usual sign-in to
-              reconnect it before sending.
-            </Type>
+            <Show when={!error()}>
+              <Type>
+                Your wallet authorization has ended. Use the usual sign-in to
+                reconnect it before sending.
+              </Type>
+            </Show>
             <Button disabled={busy()} onClick={() => void signIn()}>
               Sign in
             </Button>
@@ -920,6 +927,8 @@ function SponsoredSendSheet(
               <Show when={record()}>
                 {(current) => {
                   const result = () => resultOf(current());
+                  // A send nobody can confirm keeps its own warning.
+                  const reason = () => (result().tone === "uncertain" ? "" : error());
                   const ready = () =>
                     !busy() &&
                     (current().status !== "reserved" ||
@@ -931,8 +940,16 @@ function SponsoredSendSheet(
                         headingLevel="h2"
                         tone={result().tone}
                         title={result().title}
-                        description={result().line}
-                      />
+                        description={reason() ? undefined : result().line}
+                      >
+                        <Show when={reason()}>
+                          {(message) => (
+                            <Type role="alert" class="text-destructive-text break-words">
+                              {format(BigInt(current().amount_atomic))} to {short(current().recipient_address)}. {message()}
+                            </Type>
+                          )}
+                        </Show>
+                      </ErrorState>
                       <Show when={current().transaction_hash}>
                         {(hash) => (
                           <Show
@@ -1017,7 +1034,7 @@ function SponsoredSendSheet(
                             disabled={busy()}
                             onClick={() => void cancelSend()}
                           >
-                            Cancel send
+                            Cancel
                           </Button>
                         </Match>
                       </Switch>

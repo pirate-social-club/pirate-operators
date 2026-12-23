@@ -88,9 +88,13 @@ function Preview(props: {
 }
 
 const body = (canvasElement: HTMLElement) => within(canvasElement.ownerDocument.body);
-async function sheet(canvasElement: HTMLElement) {
-  const dialog = await body(canvasElement).findByRole("dialog", { name: "Choose your handle" });
+async function sheet(canvasElement: HTMLElement, name = "Choose your handle") {
+  const dialog = await body(canvasElement).findByRole("dialog", { name });
   return within(dialog);
+}
+/** Nothing jumps when the state changes. */
+async function expectOneHeight(canvasElement: HTMLElement) {
+  await expect(body(canvasElement).getByRole("dialog").offsetHeight).toBe(252);
 }
 async function retype(canvasElement: HTMLElement, value: string) {
   const dialog = await sheet(canvasElement);
@@ -108,7 +112,8 @@ export const Suggested: Story = {
     await expect(await dialog.findByText("Available.")).toBeVisible();
     await expect(dialog.getByLabelText("Handle")).toHaveValue("quiet-harbor-4821");
     await expect(dialog.getByText(".pirate")).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "Get handle" })).toBeEnabled();
+    await expectOneHeight(canvasElement);
+    await expect(dialog.getByRole("button", { name: "Claim handle" })).toBeEnabled();
   },
 };
 
@@ -117,7 +122,7 @@ export const Typing: Story = {
   play: async ({ canvasElement }) => {
     const { dialog } = await retype(canvasElement, "nightow");
     await expect(dialog.getByText("8–63 characters.")).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "Get handle" })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "Claim handle" })).toBeDisabled();
   },
 };
 
@@ -126,7 +131,7 @@ export const Checking: Story = {
   play: async ({ canvasElement }) => {
     const { dialog } = await retype(canvasElement, "nightowl");
     await expect(await dialog.findByText("Checking…")).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "Get handle" })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "Claim handle" })).toBeDisabled();
   },
 };
 
@@ -135,7 +140,7 @@ export const Available: Story = {
   play: async ({ canvasElement }) => {
     const { dialog } = await retype(canvasElement, "nightowl");
     await expect(await dialog.findByText("Available.")).toBeVisible();
-    await expect(dialog.getByRole("button", { name: "Get handle" })).toBeEnabled();
+    await expect(dialog.getByRole("button", { name: "Claim handle" })).toBeEnabled();
   },
 };
 
@@ -145,7 +150,7 @@ export const Taken: Story = {
     const { dialog, field } = await retype(canvasElement, "nightowl");
     await expect(await dialog.findByText("That handle is taken. Try another.")).toBeVisible();
     await expect(field).toHaveAttribute("aria-invalid", "true");
-    await expect(dialog.getByRole("button", { name: "Get handle" })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "Claim handle" })).toBeDisabled();
   },
 };
 
@@ -155,7 +160,31 @@ export const NotAllowed: Story = {
     const { dialog, field } = await retype(canvasElement, "Night_Owl");
     await expect(dialog.getByText("Use lowercase letters, numbers and hyphens.")).toBeVisible();
     await expect(field).toHaveAttribute("aria-invalid", "true");
-    await expect(dialog.getByRole("button", { name: "Get handle" })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: "Claim handle" })).toBeDisabled();
+  },
+};
+
+const cannotCheck = () => port({ quote: () => Promise.reject(new PirateNamesError("unavailable", 503)) });
+
+export const CouldNotCheck: Story = {
+  render: () => <Preview names={cannotCheck()} mode="offer" />,
+  play: async ({ canvasElement }) => {
+    const { dialog } = await retype(canvasElement, "nightowl");
+    await expect(await dialog.findByText("Couldn’t check that handle.")).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Try again" })).toBeEnabled();
+    await expect(dialog.queryByRole("button", { name: "Continue without a handle" })).toBeNull();
+    await expectOneHeight(canvasElement);
+  },
+};
+
+/** A failed check may not hold up the first public action. */
+export const RequiredCouldNotCheck: Story = {
+  render: () => <Preview names={cannotCheck()} mode="required" backdrop="New post" />,
+  play: async ({ canvasElement }) => {
+    const { dialog } = await retype(canvasElement, "nightowl");
+    await expect(await dialog.findByRole("button", { name: "Try again" })).toBeEnabled();
+    await userEvent.click(dialog.getByRole("button", { name: "Continue without a handle" }));
+    await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
   },
 };
 
@@ -164,9 +193,27 @@ export const GettingIt: Story = {
   play: async ({ canvasElement }) => {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
-    await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
-    await expect(await dialog.findByRole("button", { name: "Getting your handle…" })).toBeDisabled();
-    await expect(dialog.getByLabelText("Handle")).toBeDisabled();
+    await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
+    await expect(await dialog.findByRole("heading", { name: "Claiming handle…" })).toBeVisible();
+    await expect(dialog.getByText("quiet-harbor-4821.pirate")).toBeVisible();
+    await expect(dialog.queryAllByRole("button")).toHaveLength(0);
+    await expect(dialog.queryByRole("textbox")).toBeNull();
+    await expectOneHeight(canvasElement);
+  },
+};
+
+/** An earlier claim ran out. The sheet names the handle being claimed now. */
+export const GettingAnother: Story = {
+  render: () => <Preview mode="profile" names={port({
+    mine: async () => fixtureMine(fixtureClaim("tide-pool-1234", "expired-unconsumed")),
+    claim: () => never(),
+  })} />,
+  play: async ({ canvasElement }) => {
+    const dialog = await sheet(canvasElement);
+    await dialog.findByText("Available.");
+    await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
+    await expect(await dialog.findByText("quiet-harbor-4821.pirate")).toBeVisible();
+    await expect(dialog.queryByText("tide-pool-1234.pirate")).toBeNull();
   },
 };
 
@@ -181,10 +228,11 @@ export const StillConfirming: Story = {
   play: async ({ canvasElement }) => {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
-    await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
-    await expect(await dialog.findByText("Still confirming your handle…", undefined, { timeout: 3000 })).toBeVisible();
-    await expect(dialog.queryByText("Couldn’t get it. Try later from your profile.")).toBeNull();
-    await userEvent.click(dialog.getByRole("button", { name: "Continue without waiting" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
+    await expect(await dialog.findByText("Still claiming handle…", undefined, { timeout: 3000 })).toBeVisible();
+    await expect(dialog.queryByText("Couldn’t claim handle")).toBeNull();
+    await expectOneHeight(canvasElement);
+    await userEvent.click(dialog.getByRole("button", { name: "Continue" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
   },
 };
@@ -194,11 +242,11 @@ export const RequiredStillConfirming: Story = {
   play: async ({ canvasElement }) => {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
-    await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
-    await expect(await dialog.findByText("Still confirming your handle…", undefined, { timeout: 3000 })).toBeVisible();
-    await expect(dialog.queryByRole("button", { name: "Continue without waiting" })).toBeNull();
+    await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
+    await expect(await dialog.findByText("Still claiming handle…", undefined, { timeout: 3000 })).toBeVisible();
+    await expect(dialog.queryByRole("button", { name: "Continue" })).toBeNull();
     await userEvent.keyboard("{Escape}");
-    await expect(body(canvasElement).getByRole("dialog", { name: "Choose your handle" })).toBeVisible();
+    await expect(body(canvasElement).getByRole("dialog", { name: "Still claiming handle…" })).toBeVisible();
   },
 };
 
@@ -207,10 +255,11 @@ export const Done: Story = {
   play: async ({ canvasElement }) => {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
-    await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
     // Pending is never shown as yours; only the settled claim says ready.
-    const ready = await body(canvasElement).findByRole("dialog", { name: "Your handle is ready" });
-    await expect(within(ready).getByText("quiet-harbor-4821.pirate")).toBeVisible();
+    const ready = await body(canvasElement).findByRole("dialog", { name: "quiet-harbor-4821.pirate" });
+    await expect(within(ready).getByText("Your handle is ready.")).toBeVisible();
+    await expectOneHeight(canvasElement);
     await userEvent.click(within(ready).getByRole("button", { name: "Done" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
   },
@@ -223,8 +272,8 @@ export const CouldNotGetIt: Story = {
     })} />
   ),
   play: async ({ canvasElement }) => {
-    const dialog = await sheet(canvasElement);
-    await expect(await dialog.findByText("Couldn’t get it. Try later from your profile.")).toBeVisible();
+    const dialog = await sheet(canvasElement, "Couldn’t claim handle");
+    await expect(await dialog.findByText("Couldn’t claim handle")).toBeVisible();
     await userEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
   },
@@ -242,7 +291,7 @@ export const RequiredAtFirstPost: Story = {
     await expect(dialog.queryByRole("button", { name: "Close" })).toBeNull();
     await userEvent.keyboard("{Escape}");
     await expect(body(canvasElement).getByRole("dialog", { name: "Choose your handle" })).toBeVisible();
-    await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
+    await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
     // Once the handle settles, the post continues without a second press.
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
     await expect(within(canvasElement).getByText("Posting as quiet-harbor-4821.pirate")).toBeVisible();
@@ -258,8 +307,8 @@ export const RequiredFallback: Story = {
   play: async ({ canvasElement }) => {
     const dialog = await sheet(canvasElement);
     await dialog.findByText("Available.");
-    await userEvent.click(dialog.getByRole("button", { name: "Get handle" }));
-    await expect(await dialog.findByText("Couldn’t get it. Try later from your profile.")).toBeVisible();
+    await userEvent.click(dialog.getByRole("button", { name: "Claim handle" }));
+    await expect(await dialog.findByText("Couldn’t claim handle")).toBeVisible();
     await userEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(body(canvasElement).queryByRole("dialog")).toBeNull());
     await expect(within(canvasElement).getByText("Posting continues without a handle")).toBeVisible();

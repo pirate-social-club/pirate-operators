@@ -37,6 +37,6 @@ export const ActivityUnavailableOnce: Story = {
 export const GetHandle: Story = {
   args: { scenario: "empty", canGetHandle: true },
   play: async ({ canvasElement }) => {
-    await expect(await within(canvasElement).findByRole("button", { name: "Get handle" })).toBeVisible();
+    await expect(await within(canvasElement).findByRole("button", { name: "Claim handle" })).toBeVisible();
   },
 };
