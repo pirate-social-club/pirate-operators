@@ -11,6 +11,7 @@ import {
 import { compactRelativeTime } from "../shell/reference/relative-time.ts";
 import { danceUrl } from "../shell/routing.ts";
 import { get } from "./api.ts";
+import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
 
 /** For the operator only. */
 const jobNames: Partial<Record<MaintenanceJob, string>> = {
@@ -27,21 +28,6 @@ const jobNames: Partial<Record<MaintenanceJob, string>> = {
   karaoke: "Karaoke timing",
   rewards: "Checking prize payments",
 };
-
-const mark = (item: CommunityNotification) => `${item.kind}:${item.id}`;
-
-/** Which of these this device has not shown before. It then has. */
-function unseen(owner: string, items: readonly CommunityNotification[]): ReadonlySet<string> {
-  const key = "pirate.notifications-seen/1:" + owner,
-    marks = items.map(mark);
-  try {
-    const seen = new Set((localStorage.getItem(key) ?? "").split(" "));
-    localStorage.setItem(key, marks.join(" "));
-    return new Set(marks.filter((entry) => !seen.has(entry)));
-  } catch {
-    return new Set(); // Without storage nothing could ever stop being new.
-  }
-}
 
 export function LiveNotifications(props: {
   communityId: string;
@@ -87,7 +73,8 @@ export function LiveNotifications(props: {
         signal: left.signal,
       });
       if (left.signal.aborted) return;
-      const fresh = unseen(JSON.stringify([props.communityId, props.authorId]), items);
+      const fresh = unseenNotifications(props.communityId, props.authorId, items);
+      rememberNotifications(props.communityId, props.authorId, items);
       setView({
         status: "ready",
         todos: [],

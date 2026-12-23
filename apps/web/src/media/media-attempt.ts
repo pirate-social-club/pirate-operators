@@ -55,10 +55,46 @@ const definitive = (error: unknown) =>
   error.status >= 400 &&
   error.status < 500 &&
   ![401, 403, 408, 409, 429].includes(error.status);
-/** The host answers this only after finding nothing kept for the request, so it
- * settles the reservation, also one whose earlier answer was lost. */
-const noRoom = (error: unknown) =>
-  error instanceof MediaHttpError && error.code.startsWith("media_capacity_full");
+/** The community or the song allows no video. No sign-in changes that. */
+const NOT_ALLOWED = new Set([
+  "media_public_posting_not_permitted",
+  "derivative_video_blocked",
+  "media_public_consent_required",
+  "media_wrong_community",
+]);
+/** Every limit the host names begins so: room, unfinished, community, today. */
+const noRoom = (code: string) => code.startsWith("media_capacity_full");
+/** Refusals that can pass. The video is kept and can be sent again. */
+const mayPass = (code: string) =>
+  noRoom(code) || code === "media_public_posting_not_permitted";
+/** The same bytes would fail again. */
+const UNFIT = new Set([
+  "media_video_invalid",
+  "media_video_too_short",
+  "media_source_too_short",
+]);
+/** These settle a reservation, also one whose earlier answer was lost: the host
+ * is full only after finding nothing kept for the request, and no byte is sent
+ * before a reservation is answered, so nothing can have been posted. */
+const settles = (command: MediaCommand, code: string) =>
+  NOT_ALLOWED.has(code) ||
+  (command === "reserve" && noRoom(code));
+/** Signed out, or signed in as another account. It says nothing about the video. */
+const notSignedIn = (error: unknown) =>
+  error instanceof MediaHttpError &&
+  ([401, 403].includes(error.status) || error.code === "media_account_changed");
+/** A reservation the host will not make. No byte is sent before one is answered,
+ * so even if an earlier one was made, nothing was posted and it runs out alone. */
+const neverReserved = (error: unknown): error is MediaHttpError =>
+  error instanceof MediaHttpError &&
+  (settles("reserve", error.code) ||
+    definitive(error) ||
+    (error.status === 409 && !notSignedIn(error)));
+/** The host has no such video of this account: each request names the account. */
+const unknownToHost = (error: unknown) =>
+  error instanceof MediaHttpError &&
+  error.status === 404 &&
+  error.code === "media_not_found";
 const terminal = (status: MediaStatus | null) =>
   status && ["withdrawn", "revoked", "expired"].includes(status.state);
 
@@ -85,20 +121,56 @@ interface OperationFence {
   assert(): void;
 }
 
-/** Refused for want of room. The video is kept and can be sent again. */
-export function mediaHasNoRoom(record: MediaAttempt | null): boolean {
+/** Refused for a reason that can pass. The video is kept and can be sent again. */
+export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
   return Boolean(
-    record?.rejection?.startsWith("media_capacity_full") && !record.pending && !record.status,
+    record?.rejection && mayPass(record.rejection) && !record.pending &&
+      (!record.status || record.status.canRetry),
   );
+}
+/** The host never had this recording, lost it, or could not post it before the
+ * community's settings changed. The old reservation is of no use any more. The
+ * copy here is all there is, so it can go under a new one. */
+export function mediaMaySendAnew(record: MediaAttempt | null): boolean {
+  return Boolean(
+    record &&
+      !record.pending &&
+      ((record.status?.state === "expired" && record.status.posted === false) ||
+        (record.status?.state === "failed" && record.status.error === "media_source_missing") ||
+        record.rejection === "media_upload_expired"),
+  );
+}
+const held = (status: MediaStatus | null | undefined) =>
+  ["queued", "processing", "ready"].includes(status?.state ?? "");
+/** The host has the whole video, so the author is done here. A later failure is
+ * announced in Notifications. */
+export function mediaHeldByHost(record: MediaAttempt | null): boolean {
+  return Boolean(record && !record.pending && held(record.status));
 }
 /** Presentation projection only; the copied XState chart still owns flow. */
 export function mediaNeedsStartOver(record: MediaAttempt | null): boolean {
   return Boolean(
     record &&
+      !mediaMaySendAnew(record) &&
       (record.pending === "withdraw" ||
         terminal(record.status) ||
-        (record.status?.state === "failed" && !record.status.canRetry) ||
-        (record.rejection && !record.pending && !record.authenticationHold && !mediaHasNoRoom(record))),
+        (record.status?.state === "failed" &&
+          (!record.status.canRetry || UNFIT.has(record.status.error ?? ""))) ||
+        (record.rejection && !record.pending && !record.authenticationHold && !mediaMaySendAgain(record))),
+  );
+}
+/** Start over is offered beside Try again: the author stopped, or what is left may
+ * never go through. */
+export function mediaMayStartOver(record: MediaAttempt | null): boolean {
+  return Boolean(
+    record &&
+      !mediaNeedsStartOver(record) &&
+      (record.stopped ||
+        mediaMaySendAgain(record) ||
+        // Not while signed out: the copy is asked about first.
+        (mediaMaySendAnew(record) && !record.authenticationHold) ||
+        record.status?.state === "failed" ||
+        record.pending),
   );
 }
 
@@ -196,8 +268,11 @@ export class MediaAttemptController {
     )
       throw new Error("Retained video identity or digest changed");
   }
+  /** `adopt` is false for a new video: what is stored then is another tab's, and
+   * must not become this page's video. */
   private async exclusive<T>(
-    work: (active: OperationFence) => Promise<T>,
+    work: (active: OperationFence, stored: MediaAttempt | null) => Promise<T>,
+    adopt = true,
   ): Promise<T> {
     if (this.busy) throw new Error("A video command is already in progress");
     this.busy = true;
@@ -212,17 +287,17 @@ export class MediaAttemptController {
         try {
           const stored = await this.ports.storage.load();
           if (stored) await this.validate(stored);
-          this.record = stored;
+          if (adopt) this.record = stored;
           this.loaded = true;
-          if (this.withdrawalRequested && stored && !terminal(stored.status))
+          if (adopt && this.withdrawalRequested && stored && !terminal(stored.status))
             await this.update(
               (current) => ({ ...current!, pending: "withdraw" }),
               active,
             );
-          if (active.current())
+          if (adopt && active.current())
             this.ports.onChange?.(this.record, active.current);
           active.assert();
-          return await work(active);
+          return await work(active, stored);
         } finally {
           while (true) {
             const tail = this.writes;
@@ -330,8 +405,8 @@ export class MediaAttemptController {
     active: OperationFence,
   ) {
     if (!(error instanceof MediaHttpError)) return;
-    const hold = error.status === 401 || error.status === 403;
-    const settled = command === "reserve" && noRoom(error);
+    const settled = settles(command, error.code);
+    const hold = !settled && notSignedIn(error);
     const uncertain = priorUnknown && !settled;
     if (hold || settled || definitive(error))
       await this.update(
@@ -371,7 +446,7 @@ export class MediaAttemptController {
     try {
       let status: MediaStatus;
       if (command === "reserve")
-        status = await this.ports.client.reserve(record.intent);
+        status = await this.ports.client.reserve(record.intent, record.accountId);
       else {
         if (!record.status)
           throw new Error("Reservation acknowledgement is missing");
@@ -382,13 +457,15 @@ export class MediaAttemptController {
               record.status.id,
               record.file,
               this.abort.signal,
+              record.accountId,
             );
           } finally {
             this.abort = undefined;
           }
         } else if (command === "retry")
-          status = await this.ports.client.retry(record.status.id);
-        else status = await this.ports.client.withdraw(record.status.id);
+          status = await this.ports.client.retry(record.status.id, record.accountId);
+        else
+          status = await this.ports.client.withdraw(record.status.id, undefined, record.accountId);
       }
       await this.accept(status, active); // Persist late replies even if paused meanwhile.
       active.assert();
@@ -419,17 +496,44 @@ export class MediaAttemptController {
       active.assert();
       try {
         await this.accept(
-          await this.ports.client.reserve(this.require().intent),
+          await this.ports.client.reserve(this.require().intent, this.ports.accountId),
           active,
         );
       } catch (error) {
-        await this.refusal(error, "withdraw", true, active);
-        throw error;
+        if (!neverReserved(error)) {
+          await this.refusal(error, "withdraw", true, active);
+          throw error;
+        }
+        // Nothing to withdraw. The copy is left as one that was refused.
+        this.withdrawalRequested = false;
+        await this.update(
+          (current) => ({
+            ...current!,
+            pending: null,
+            commandDispatched: false,
+            authenticationHold: false,
+            rejection: error.code,
+          }),
+          active,
+        );
+        return;
       }
       active.assert();
     }
     if (!terminal(this.require().status))
-      await this.execute("withdraw", active);
+      try {
+        await this.execute("withdraw", active);
+      } catch (error) {
+        if (!unknownToHost(error)) throw error;
+        await this.over(active);
+      }
+  }
+  private async over(active: OperationFence) {
+    const { id, purpose, expiresAt } = this.require().status!;
+    await this.accept(
+      { id, purpose, expiresAt, state: "expired", canRetry: false, posted: false },
+      active,
+    );
   }
   private async reconcile(active: OperationFence) {
     const record = this.require();
@@ -447,12 +551,10 @@ export class MediaAttemptController {
     // receiving/queued/processing response never triggers another upload.
     let status: MediaStatus;
     try {
-      status = await this.ports.client.status(record.status.id);
+      status = await this.ports.client.status(record.status.id, record.accountId);
     } catch (error) {
-      if (
-        error instanceof MediaHttpError &&
-        [401, 403].includes(error.status)
-      ) {
+      if (unknownToHost(error)) return this.over(active);
+      if (notSignedIn(error)) {
         // A refused read says nothing about the pending mutation's outcome.
         // Preserve its exact command/dispatch witness, bytes and identity.
         await this.update(
@@ -489,7 +591,31 @@ export class MediaAttemptController {
       return this.record;
     });
   }
-  begin(input: {
+  /** Open the page for a new video. The last one's copy is let go once the host
+   * says now that it holds it; a saved answer can be old, and the copy is what a
+   * failure is retried from. Without an answer it stays stored and Post asks
+   * again. Nothing is withdrawn: that would take down the post. */
+  openNew() {
+    return this.exclusive(async (active) => {
+      let answered = false;
+      // A reconnect hold is not retried here, as in an automatic restore. For a
+      // video the host had, asking retries nothing, and the answer ends the hold.
+      if (this.record && (!this.record.authenticationHold || mediaHeldByHost(this.record)))
+        try {
+          await this.reconcile(active);
+          answered = true;
+        } catch (error) {
+          if (!mediaHeldByHost(this.record)) throw error;
+        }
+      if (!mediaHeldByHost(this.record)) return this.record;
+      active.assert();
+      if (answered) await this.ports.storage.remove();
+      this.record = null;
+      if (active.current()) this.ports.onChange?.(null, active.current);
+      return null;
+    });
+  }
+  async begin(input: {
     file: File;
     rating: "general" | "adult_18";
     song: PublishedMediaSong;
@@ -499,9 +625,23 @@ export class MediaAttemptController {
     publicConsent: boolean;
     danceIntent?: MediaDanceIntent;
   }) {
-    return this.exclusive(async (active) => {
-      if (this.record)
-        throw new Error("Resolve the retained video before starting another");
+    if (this.record)
+      throw new Error("Resolve the retained video before starting another");
+    return this.exclusive(async (active, stored) => {
+      if (stored) {
+        // Only while the host says now that it has that one is its copy spare.
+        // Otherwise it is what the video is finished or retried from, and stays.
+        const id = mediaHeldByHost(stored) ? stored.status!.id : undefined;
+        const answer = id
+          ? await this.ports.client.status(id, stored.accountId).catch(() => undefined)
+          : undefined;
+        active.assert();
+        if (answer?.id !== id || !held(answer))
+          throw new ShownError(
+            "Your last video isn’t finished. Open New video in another tab to finish it first.",
+          );
+        await this.ports.storage.remove();
+      }
       // Direct owner rights decision is a separate gate from technical upload
       // capability. No public consent or permission is inferred here.
       if (input.publicConsent !== true)
@@ -564,7 +704,20 @@ export class MediaAttemptController {
       );
       await this.execute("reserve", active);
       this.justReserved = true;
-    });
+    }, false);
+  }
+  /** The same recording under a new request. The old one stays over. */
+  private async renew(active: OperationFence) {
+    const intent: MediaIntent = {
+      ...this.require().intent,
+      requestId: this.ports.createId?.() ?? crypto.randomUUID(),
+    };
+    const intentDigest = await digestIntent(intent);
+    active.assert();
+    await this.update((current) => {
+      const { rejection: _rejection, stopped: _stopped, authenticationHold: _hold, ...kept } = current!;
+      return { ...kept, intent, intentDigest, status: null, pending: "reserve", commandDispatched: false };
+    }, active);
   }
   submit() {
     return this.exclusive(async (active) => {
@@ -582,12 +735,16 @@ export class MediaAttemptController {
           const { stopped: _stopped, ...resumed } = current!;
           return resumed;
         }, active);
-      if (mediaHasNoRoom(this.record))
+      if (mediaMaySendAgain(this.record) && !this.record?.status)
         await this.update((current) => {
           const { rejection: _rejection, ...again } = current!;
           return { ...again, pending: "reserve", commandDispatched: false };
         }, active);
       if (!known) await this.reconcile(active);
+      if (mediaMaySendAnew(this.record)) {
+        await this.renew(active);
+        await this.execute("reserve", active);
+      }
       const record = this.require();
       if (record.rejection)
         throw new ShownError("That video didn’t work. Choose another.");
@@ -689,22 +846,5 @@ export class MediaAttemptController {
     if (!terminal(record.status) && !rejectedBeforeCommit)
       await this.withdraw();
     await this.discard();
-  }
-  /** Clear local retention once the exact ready item is live on the public feed. */
-  completePublished() {
-    return this.exclusive(async (active) => {
-      const record = this.require();
-      if (
-        record.pending ||
-        record.authenticationHold ||
-        record.status?.state !== "ready"
-      )
-        throw new Error("Video is not yet confirmed ready");
-      active.assert();
-      await this.ports.storage.remove();
-      this.record = null;
-      this.withdrawalRequested = false;
-      if (active.current()) this.ports.onChange?.(null, active.current);
-    });
   }
 }

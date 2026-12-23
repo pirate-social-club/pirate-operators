@@ -32,6 +32,7 @@ type JourneyEvent =
   | {
       readonly type:
         | "RECORD"
+        | "FLIP"
         | "RESUME"
         | "RETRY"
         | "NEW_ATTEMPT"
@@ -106,6 +107,7 @@ export function createDanceRecorderMachine(operations: Operations) {
           );
         },
       ),
+      flip: fromPromise<DanceRecorderView>(({ signal }) => recorder().flip(signal)),
       record: fromPromise<
         DanceRecorderView,
         { readonly report: (event: JourneyEvent) => void }
@@ -246,7 +248,14 @@ export function createDanceRecorderMachine(operations: Operations) {
           onError: { actions: "failure", target: "recovery" },
         },
       },
-      camera: { on: { RECORD: "capturing" } },
+      camera: { on: { RECORD: "capturing", FLIP: "flipping" } },
+      flipping: {
+        invoke: {
+          src: "flip",
+          onDone: { actions: "saveView", target: "route" },
+          onError: { actions: "failure", target: "recovery" },
+        },
+      },
       capturing: {
         entry: assign({ elapsed: 0, stage: "preparing_audio", fresh: false }),
         invoke: {

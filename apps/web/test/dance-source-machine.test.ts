@@ -36,6 +36,7 @@ function harness() {
       enterTerms.push(termsHash);
       return camera;
     },
+    flip: async () => camera,
     record: async () => {
       calls.push("record");
       return processing;

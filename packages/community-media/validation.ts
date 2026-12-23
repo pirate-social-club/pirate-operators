@@ -39,6 +39,19 @@ export function returnedTry(
     ? { attempts, interruptions }
     : {};
 }
+/** What is wrong with the recording itself. Any other end is the host's. */
+const RECORDING_FAULTS: ReadonlySet<string> = new Set([
+  "media_video_invalid",
+  "media_video_too_short",
+  "media_source_too_short",
+]);
+/** A failed public video that nothing is wrong with: its author can start a new
+ * round of tries. A private recording is retried by its page without a press, so
+ * it keeps its bound. */
+export const startsAfresh = (record: Pick<MediaRecord, "purpose" | "error">) =>
+  record.purpose === "public-feed" && !RECORDING_FAULTS.has(record.error ?? "");
+export const mayRetry = (record: Pick<MediaRecord, "purpose" | "error" | "attempts">) =>
+  record.attempts < MAX_ATTEMPTS || startsAfresh(record);
 export function isRetryableMediaRenderError(code: string): boolean {
   return RETRYABLE_MEDIA_RENDER_ERRORS.has(code);
 }

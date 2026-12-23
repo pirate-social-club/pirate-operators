@@ -5,7 +5,7 @@ import {
   type DanceSourcePorts,
 } from "./ports.ts";
 import { danceSession } from "./dance-preparation-api.ts";
-import { openCameraPreview } from "./platform/capture.ts";
+import { openCameraPreview, type CameraFacing } from "./platform/capture.ts";
 import {
   startDanceCapture,
   type DanceCaptureHandle,
@@ -115,7 +115,8 @@ export function createDanceRecorder(
       readonly take: DanceRecordedTake;
     } | null = null;
   let uploadSession: string | null = null,
-    busy = false;
+    busy = false,
+    facing: CameraFacing = "user";
   let lease: DanceCaptureLease | null = null;
   let leaseReleased: Promise<void> = Promise.resolve();
   const releaseLease = () => {
@@ -310,7 +311,7 @@ export function createDanceRecorder(
           throw error;
         }
         ready = ownedView;
-        const opened = await (options.openCamera ?? openCameraPreview)().catch(
+        const opened = await (options.openCamera ?? openCameraPreview)(facing).catch(
           (error) => {
             releaseLease();
             ready = null;
@@ -365,6 +366,43 @@ export function createDanceRecorder(
           releaseLease();
           for (const track of opened.getTracks()) track.stop();
           ready = null;
+          throw error;
+        }
+      });
+    },
+    /** Before a take: the phone's other camera, or the same one again when the
+     * other does not open. A phone runs one at a time, so the first stops first. */
+    flip(signal: AbortSignal): Promise<DanceRecorderView> {
+      return exclusive(signal, async () => {
+        const selected = ready;
+        if (!selected || !stream || !guide || original || uploadSession)
+          throw new Error("dance_recorder_original_required");
+        const open = options.openCamera ?? openCameraPreview;
+        const before = facing;
+        for (const track of stream.getTracks()) track.stop();
+        let opened: MediaStream | undefined;
+        try {
+          facing = before === "user" ? "environment" : "user";
+          opened = await open(facing).catch((error) => {
+            facing = before;
+            current(signal);
+            if (ready !== selected) throw error;
+            return open(before);
+          });
+          current(signal);
+          selected.assertCurrent();
+          if (ready !== selected || !guide)
+            throw new Error("dance_preparation_capture_superseded");
+          stream = opened;
+          return { kind: "camera", ready: selected, stream: opened };
+        } catch (error) {
+          for (const track of opened?.getTracks() ?? []) track.stop();
+          // A return from the background may already have prepared again.
+          if (ready === selected) {
+            release();
+            releaseLease();
+            ready = null;
+          }
           throw error;
         }
       });

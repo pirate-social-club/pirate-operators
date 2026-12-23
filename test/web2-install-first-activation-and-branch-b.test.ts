@@ -175,7 +175,7 @@ import {
   LAUNCH1_WINDOW_ROTATION_MIGRATION_NAME,
   runAlchemyD1Migrations,
 } from "./fixtures/alchemy-d1-migrations.ts";
-import { allocateDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
+import { leaseDistinctLoopbackPortTriplet } from "./fixtures/distinct-loopback-ports.ts";
 import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
@@ -4534,8 +4534,11 @@ test(
     const hostInstallationId = "branch-b-host-1";
     const daemonId = "branch-b-daemon-1";
     const networkId = "4".repeat(64);
-    const [httpsPort, httpPort, upstreamPort] =
-      await allocateDistinctLoopbackPorts(3) as [number, number, number];
+    // They stay vacant until the install, which refuses a port that anybody
+    // listens on. A test beside this one must not get them meanwhile.
+    const leasedPorts = await leaseDistinctLoopbackPortTriplet();
+    t.after(() => leasedPorts.release());
+    const [upstreamPort, httpPort, httpsPort] = leasedPorts.ports;
 
     let startUpstream!: () => Promise<void>;
     let stopUpstream!: () => Promise<void>;

@@ -14,6 +14,9 @@
 // 11. A question about an old review (who may see it, or take it back) that was
 //     refused or not answered blocks every song.
 // 12. A reservation is refused for a reason other than time or a closed offer.
+// 13. A choice of who may see a dance is dropped with its lost answer, and the
+//     dance is posted although the member said no. Or it is sent without end.
+// 14. A camera that the member discarded is asked for again behind their back.
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { MediaStatus } from "../../../packages/community-media/contracts.ts";
@@ -212,20 +215,58 @@ for (const answer of ["refused", "none"] as const) {
 test("a choice of who may see a dance still succeeds when another song started before its answer", async () => {
   const t = setup();
   t.x.cB.expiresAtMs = t.x.cA.expiresAtMs;
-  let answer!: () => void, asked!: () => void;
+  const answers: (() => void)[] = [];
+  let asked!: () => void;
   const waiting = new Promise<void>((resolve) => { asked = resolve; });
   t.x.transport.reviewCommand = (commandId) => new Promise<Response>((resolve) => {
-    answer = () => resolve(Response.json({
+    answers.push(() => resolve(Response.json({
       version: "pirate.dance/1", commandId, reviewId: "earlier", revision: 2, state: "awaiting_review", intentId: null,
-    }));
+    })));
     asked();
   });
   const choice = t.x.select(scope).client.updateVisibility!("earlier", 1, true);
   await waiting;
   assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
-  answer();
+  answers.forEach((answer) => answer());
   assert.equal((await choice).revision, 2);
 });
+
+for (const end of ["taken", "refused"] as const)
+  test(`a choice without an answer is sent again until it is ${end}, and then no more`, async () => {
+    const t = setup();
+    t.x.cB.expiresAtMs = t.x.cA.expiresAtMs;
+    const sent: string[] = [];
+    let respond: ((commandId: string) => Response) | null = null;
+    t.x.transport.reviewCommand = async (commandId) => {
+      sent.push(commandId);
+      if (!respond) throw new TypeError("Failed to fetch");
+      return respond(commandId);
+    };
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    await assert.rejects(t.x.select(scope).client.updateVisibility!("earlier", 1, false));
+    assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
+    await settle();
+    const lost = sent.length;
+    assert.ok(lost > 1);
+    // A review page reads on while it waits, and does not send each time.
+    const waiting = t.x.select(t.x.scopeB).client;
+    for (let read = 0; read < 5; read++) {
+      await waiting.retained!();
+      await settle();
+    }
+    assert.equal(sent.length, lost + 1);
+    respond = (commandId) => end === "refused" ? refusedCommand() : Response.json({
+      version: "pirate.dance/1", commandId, reviewId: "earlier", revision: 2, state: "awaiting_review", intentId: null,
+    });
+    // Dance is opened again.
+    await t.x.select(t.x.scopeB).client.retained!();
+    await settle();
+    assert.equal(sent.length, lost + 2);
+    await t.x.select(t.x.scopeB).client.retained!();
+    await settle();
+    assert.equal(sent.length, lost + 2);
+    assert.equal(new Set(sent).size, 1);
+  });
 
 test("an earlier withdrawal that is refused when it is asked again leaves that dance sent", async () => {
   const t = setup();
@@ -262,6 +303,11 @@ for (const [status, error, closes] of [
     assert.equal(await discard, "discarded");
     assert.equal((await t.entry()).captureUnknown, false);
     t.x.transport.captureRefusal = null;
+    // Dance is opened again: what was discarded is not asked for once more.
+    const posts = t.x.requests.filter(({ body }) => body).length;
+    await t.x.select(t.x.scopeB).client.retained!();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(t.x.requests.filter(({ body }) => body).length, posts);
     assert.equal((await t.start(t.x.scopeB)).kind, "capture_ready");
   });
 

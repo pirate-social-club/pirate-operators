@@ -61,6 +61,8 @@ export interface WalletHubProps {
   walletActionsPending?: boolean;
   /** Runs before Receive or Send opens. */
   beforeOpen?: () => Promise<void>;
+  /** Another account may be signed in by now: this address is not shown. */
+  accountInDoubt?: boolean;
   onChangeWallet?: () => void;
   totalBalanceUsd?: string | null;
   claimableDataWei?: string;

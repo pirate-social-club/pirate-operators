@@ -21,7 +21,11 @@ export interface CreditRow {
   /** What the wallet was last opened for: to pay, or to cancel the payment. */
   payment_action?: "pay" | "cancel" | null;
   claim_start_at?: number | null;
+  song_key: string;
+  won_at: number;
 }
+/** Needs the offer as `o`. */
+export const WON_WITH = "o.song_key,o.cutoff_at AS won_at";
 /** Needs the payment as `p`. */
 export const PAYMENT_ACTION = `(SELECT a.action FROM reward_payment_attempts a
   WHERE a.payment_id=p.payment_id AND a.attempt_id=p.latest_attempt_id) AS payment_action`;
@@ -214,7 +218,7 @@ export class RewardStore {
     limit = 100,
   ): Promise<CreditRow[]> {
     const rows = await this.statement(
-      `SELECT c.*,p.state AS payment_state,${PAYMENT_ACTION},o.${this.claimStartColumn} AS claim_start_at FROM reward_credits c
+      `SELECT c.*,p.state AS payment_state,${PAYMENT_ACTION},${WON_WITH},o.${this.claimStartColumn} AS claim_start_at FROM reward_credits c
       JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
       LEFT JOIN reward_payments p ON p.payment_id=c.payment_id
       WHERE c.program_id=? AND c.account_id=? AND c.credit_id>? ORDER BY c.credit_id LIMIT ?`,
@@ -260,6 +264,8 @@ export class RewardStore {
       token_decimals: this.profile.decimals,
       amount_atomic: row.amount_atomic,
       paid_atomic: row.paid_atomic,
+      song_key: row.song_key,
+      won_at: row.won_at,
       claim: {
         status,
         payout_status:

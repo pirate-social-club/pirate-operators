@@ -43,7 +43,7 @@ import {
   type Web2ActivationHostPort,
   type Web2ActivationView,
 } from "./web2-activation-setup.ts";
-import { createPostingWallet, type Web2PostingWalletView } from "./web2-posting-wallet.ts";
+import { createPostingWallet, type WaitingSongs, type Web2PostingWalletView } from "./web2-posting-wallet.ts";
 import {
   createWeb2StorageSetup,
   type Web2MediaStorageView,
@@ -325,7 +325,7 @@ export interface Web2SetupInputs {
   /** Community-owned Telegram bot connection and 0600 secret custody. */
   telegram?: Web2TelegramSetup;
   /** Songs of this community that wait for funds, from the site's own tables. */
-  waitingSongs?(communityId: Hex): Promise<number>;
+  waitingSongs?(communityId: Hex): Promise<WaitingSongs>;
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
   ensMirrorDown?: boolean;

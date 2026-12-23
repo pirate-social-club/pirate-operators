@@ -51,7 +51,7 @@ test("coordinator's fully paid 0.03 credit is earned, pending zero and never cla
   assert.equal(port.summary.pending, "0");
   assert.equal(port.summary.claimable, "0");
   assert.equal(port.balance, "$0.023204550198600016");
-  assert.equal(winningViews([closedCredit])[0].status, "Sent to your wallet");
+  assert.equal(winningViews([closedCredit])[0].status, "Paid");
   assert.equal(winningViews([closedCredit])[0].canClaim, false);
   assert.equal(port.sections.length, 1);
   assert.equal(port.sections[0].chainId, "megaeth");
