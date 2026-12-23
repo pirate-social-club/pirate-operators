@@ -69,7 +69,13 @@ const messages: Record<string, string> = {
   media_retry_unavailable:
     "That video didn’t work. Choose another.",
   media_capacity_full:
-    "The community's video storage allowance is full. Withdraw an unused recording or try later.",
+    "There’s no room for another video. Remove one in Settings, or try later.",
+  media_capacity_full_unfinished:
+    "You have too many unfinished videos. Finish one, or try later.",
+  media_capacity_full_community:
+    "Too many videos are being posted here. Try later.",
+  media_capacity_full_today:
+    "You’ve posted the most videos for one day. Try tomorrow.",
 };
 export function mediaErrorText(code: string) {
   return messages[code] ?? "That didn’t work. Try again.";

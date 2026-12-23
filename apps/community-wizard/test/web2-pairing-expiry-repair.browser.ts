@@ -12,7 +12,7 @@ import {
   OPERATOR_SESSION_TTL_MS,
   PAIRING_CODE_TTL_MS,
 } from "../../../deploy/linux/paired-operator-session.ts";
-import { availablePort } from "../../../test/fixtures/linux-web2-installation.ts";
+import { availablePorts } from "../../../test/fixtures/linux-web2-installation.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { createManualClock } from "../../../test/fixtures/wizard-pairing.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
@@ -131,6 +131,7 @@ async function assertClean403HtmlRecovery(
   page: Page,
   response: PlaywrightResponse,
   label: string,
+  title = "Pairing code required",
 ) {
   expect(response.status(), `${label} HTTP status`).toBe(403);
   const headers = response.headers();
@@ -142,7 +143,7 @@ async function assertClean403HtmlRecovery(
     `${label} must not expose session headers`,
   ).toEqual([]);
   await expect(
-    page.getByRole("heading", { level: 1, name: "Pairing code required", exact: true }),
+    page.getByRole("heading", { level: 1, name: title, exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("link", { name: "Open pairing page", exact: true })).toHaveAttribute(
     "href",
@@ -190,8 +191,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const broadcastsBefore = f.broadcasts();
 
       const { clock, advance } = createManualClock();
-      const frontPort = await availablePort();
-      const innerPort = await availablePort();
+      const [frontPort, innerPort] = await availablePorts(2) as [number, number];
       const pairingSecret = randomBytes(32);
       const initialCode = pairingSecret.toString("base64url");
       const issuedCodes = [initialCode];
@@ -254,7 +254,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
         ),
         button("Connect").click(),
       ]);
-      await assertClean403HtmlRecovery(page, expiredSubmitResponse, "expired-pair-submit");
+      await assertClean403HtmlRecovery(page, expiredSubmitResponse, "expired-pair-submit", "Code expired");
 
       // Clicking Open pairing page before typing pair keeps showing the clean 403 HTML recovery page.
       const [beforeFirstReissueResponse] = await Promise.all([
@@ -263,7 +263,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
         ),
         openPairingLink().click(),
       ]);
-      await assertClean403HtmlRecovery(page, beforeFirstReissueResponse, "before-first-reissue");
+      await assertClean403HtmlRecovery(page, beforeFirstReissueResponse, "before-first-reissue", "Code expired");
 
       // Reissue via the private foreground TTY, re-open pairing form, and connect.
       const freshCode1 = await requestFreshCodeFromTty(ttyInput, ttyOutput);

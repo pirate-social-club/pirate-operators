@@ -485,6 +485,8 @@ export interface StubContainerRecord {
     PidMode: string;
     RestartPolicy: { Name: string };
     CapDrop: string[];
+    NetworkMode?: string;
+    PortBindings?: Record<string, Array<{ HostIp: string; HostPort: string }>>;
   };
   Mounts: Array<{ Source: string; Destination: string; RW: boolean }>;
   State: {
@@ -509,6 +511,8 @@ export interface UpgradeDockerState {
   counts: { create: number; start: number; stop: number; rm: number };
   injectLostReply?: "stop" | "rm" | "create" | "start" | null;
   injectRefusalNoEffect?: "stop" | "rm" | "create" | "start" | null;
+  /** Docker is cut inside its next removal and calls the container dead. */
+  injectCutRemoval?: boolean;
   injectConfigDriftImage?: string | null;
   injectStartFailure?: boolean;
   /** What Docker reports for a container that had to be killed, until reset. */
@@ -632,6 +636,11 @@ if (args[0] === "inspect") {
 if (args[0] === "container" && args[1] === "create") {
   let name = "", hostname = "", user = "", entrypoint = "";
   const labels = {}, mounts = [];
+  const ports = {};
+  for (const [i, a] of args.entries()) if (a === "--publish") {
+    const [ip, host, inside] = args[i + 1].split(":");
+    (ports[inside + "/tcp"] ??= []).push({ HostIp: ip, HostPort: host });
+  }
   let i = 2;
   for (; i < args.length; i++) {
     const a = args[i];
@@ -683,7 +692,7 @@ if (args[0] === "container" && args[1] === "create") {
     Name: "/" + name,
     Image: image,
     Config: cfgObj,
-    HostConfig: { Privileged: false, ReadonlyRootfs: true, PidMode: "", RestartPolicy: { Name: "no" }, CapDrop: ["ALL"] },
+    HostConfig: { Privileged: false, ReadonlyRootfs: true, PidMode: "", RestartPolicy: { Name: "no" }, CapDrop: ["ALL"], NetworkMode: args[args.indexOf("--network") + 1], PortBindings: ports },
     Mounts: mounts,
     State: { Status: "created", Running: false, Paused: false, Restarting: false, Dead: false, Pid: 0, ExitCode: 0, StartedAt: "" },
   });
@@ -737,6 +746,13 @@ if (args[0] === "container" && args[1] === "rm") {
     process.stderr.write("simulated no-effect rm refusal\\n");
     process.exit(1);
   }
+  if (!isPreflightProbe && state.injectCutRemoval) {
+    state.injectCutRemoval = false;
+    Object.assign(state.containers[idx].State, { Status: "dead", Dead: true });
+    write(state);
+    process.stderr.write("simulated cut removal\\n");
+    process.exit(1);
+  }
   if (!isPreflightProbe) state.counts.rm++;
   state.containers.splice(idx, 1);
   const lost = !isPreflightProbe && state.injectLostReply === "rm";
@@ -750,6 +766,10 @@ if (args[0] === "container" && args[1] === "start") {
   const id = args[args.length - 1];
   const row = state.containers.find((c) => c.Id === id);
   if (!row) process.exit(1);
+  if (row.State.Dead) {
+    process.stderr.write("container is marked for removal and cannot be started\\n");
+    process.exit(1);
+  }
   if (state.injectStartFailure || state.injectRefusalNoEffect === "start") {
     state.injectStartFailure = false;
     if (state.injectRefusalNoEffect === "start") state.injectRefusalNoEffect = null;

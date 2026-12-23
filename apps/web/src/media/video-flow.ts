@@ -11,7 +11,6 @@ import {
 import {
   MediaAttemptController,
   mediaHeldByHost,
-  mediaMaySendAgain,
   mediaMayStartOver,
   mediaNeedsStartOver,
   type MediaAttemptStorage,
@@ -558,8 +557,6 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
           ? "This video is being withdrawn. Playback is unavailable."
           : stopped()
             ? "Stopped. Your video is saved here."
-          : record()?.rejection === "media_capacity_full" && mediaMaySendAgain(record())
-            ? "There’s no room for another video. Remove one in Settings, or try later."
           : record()?.pending
             ? snapshot().matches("submitting")
               ? "Uploading video…"

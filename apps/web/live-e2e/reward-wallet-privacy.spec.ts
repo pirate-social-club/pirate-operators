@@ -213,7 +213,7 @@ for (const width of [1440, 390])
         page
           .locator("[data-learner-wallet] [data-wallet-hub]")
           .getByText(
-            "Pending rewards: $0.03. Verify with a palm scan to claim it.",
+            "Pending rewards: $0.03",
             { exact: true },
           ),
       ).toBeVisible();

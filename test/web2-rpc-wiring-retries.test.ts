@@ -317,6 +317,43 @@ test("TelegramSignupFreeStateImplementation routes JSON-RPC requests to configur
   }
 });
 
+test("a Telegram message is taken in while the chain cannot be read", async () => {
+  const { deployment } = makeCommunityFixture("https://down-rpc.example/rpc");
+  const sqlite = openSqliteD1(":memory:");
+  const taken: string[] = [];
+  try {
+    const env = {
+      DB: sqlite as unknown as D1Database,
+      COMMUNITY_NAME: "Test Community",
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      TELEGRAM_SIGNUP_FREE: {
+        getByName: (name: string) => ({
+          async fetch() {
+            taken.push(name);
+            return Response.json({ ok: true });
+          },
+        }),
+      },
+    } as unknown as CommunityEnv;
+    const response = await communityFetch(
+      new Request(`${deployment.origin}/api/telegram/webhook`, { method: "POST", body: "{}" }),
+      env,
+      {
+        deployment,
+        configuration: async () => {
+          throw new Error("chain_unreachable");
+        },
+        verifyLogin: async () => false,
+        creatorHealth: async () => false,
+      },
+    );
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.deepEqual(taken, [deployment.directoryProfile.communityId]);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("configuredHostedRuntime retries transient 503/429 on read methods and never retries eth_sendRawTransaction", async () => {
   const rpcUrl = "https://hosted-rpc.example/rpc";
   const sqlite = openSqliteD1(":memory:");

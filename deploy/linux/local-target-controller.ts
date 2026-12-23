@@ -346,8 +346,10 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           continue;
         }
         const actual=await owned(spec,rows,signal);
+        // Docker calls a container dead when its removal was cut. It can never
+        // start again, and a second removal finishes the first.
         assert(actual && !actual.State.Running && actual.State.Pid===0 &&
-          !actual.State.Paused && !actual.State.Restarting && !actual.State.Dead,"writers_not_cleanly_stopped");
+          !actual.State.Paused && !actual.State.Restarting,"writers_not_cleanly_stopped");
         await lease.record("container-retire-intent",{resourceKey:spec.key,name:spec.name,id:actual.Id});
         await command(["container","rm",actual.Id],signal,45,assertCurrent);
         await unlink(resourcePath).catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
@@ -550,7 +552,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         const row=found[0];
         assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
           row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
-        assert(row.State.Status==="created" && !row.State.Running && row.State.Pid===0 &&
+        assert((row.State.Status==="created" || row.State.Dead) && !row.State.Running && row.State.Pid===0 &&
           (!row.State.StartedAt || row.State.StartedAt.startsWith("0001-01-01")),
           "rollback_successor_already_started");
         toRemove.push({spec,row,resourcePath});
@@ -585,6 +587,14 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
         const identity=await resolveSpecImage(spec,signal);
         const found=rows.filter(x=>x.Name==="/"+spec.name);
         assert(found.length<=1,"ambiguous_container_name");
+        if(found[0]?.State.Dead) {
+          const [row]=found.splice(0);
+          assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
+            row.Config.Labels["io.pirate.resource"]===spec.key && !row.State.Running && row.State.Pid===0,"container_identity_or_config_conflict");
+          if(row.State.StartedAt && !row.State.StartedAt.startsWith("0001-01-01"))anyAlreadyStarted=true;
+          await lease.record("container-finish-removal-intent",{resourceKey:spec.key,name:spec.name,id:row.Id});
+          await command(["container","rm",row.Id],signal,45,assertCurrent);
+        }
         if(found.length===1) {
           const row=found[0];
           assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
@@ -613,12 +623,21 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
           if(existing) {
             assert(existing.id===row.Id && existing.key===spec.key,"original_resource_binding_changed");
           } else {
+            // Its configuration digest covers neither. Another binding could open the internal port to everyone.
+            const ports:Record<string,{HostIp:string;HostPort:string}[]>={};
+            for(const p of spec.ports)(ports[p.container+"/tcp"]??=[]).push({HostIp:p.ip,HostPort:String(p.host)});
+            assert(row.HostConfig.NetworkMode===spec.network && canonicalDigest(row.HostConfig.PortBindings ?? {})===canonicalDigest(ports),
+              "container_network_or_ports_changed");
             await createJSON(config.resourceDirectory,evidenceId(spec.key),{id:row.Id,key:spec.key,name:spec.name,
               installationId:config.installationId,configurationDigest:spec.configurationDigest,operationId:lease.operationId});
           }
           continue;
         }
         // Create missing container spec one at a time so partial multi-container creates recover cleanly.
+        // A cut right after `docker rm` leaves the record of the container that is gone.
+        await unlink(join(config.resourceDirectory,evidenceId(spec.key)+".json"))
+          .catch((err)=>{if((err as NodeJS.ErrnoException).code!=="ENOENT")throw err;});
+        await syncDirectory(config.resourceDirectory);
         assert(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(spec.name) && /^sha256:[a-f0-9]{64}$/.test(spec.imageId));
         assert(/^[0-9]+:[0-9]+$/.test(spec.user) && spec.user.split(":").every(x=>Number(x)>0) && spec.argv.length>0 && spec.roles.length>0);
         assert(/^[a-f0-9]{64}$/.test(spec.network),"explicit_private_bridge_network_id_required");

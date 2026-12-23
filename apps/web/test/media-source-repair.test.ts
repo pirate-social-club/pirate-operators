@@ -657,10 +657,17 @@ const COPIES: readonly Row[] = (() => {
     ["reserve, answer lost, song withdrawn since", lost, { reserve: "410 media_unavailable" }, "kept", "waits", "refused", "gone"],
     ["reserve, answer lost, song changed since", lost, { reserve: "409 media_song_publication_required" }, "kept", "waits", "refused", "gone"],
     ["reserve, answer lost, not allowed", lost, { reserve: "403 derivative_video_blocked" }, "kept", "waits", "-", "gone"],
-    ["reserve, answer lost, host full", lost, { reserve: "429 media_capacity_full" }, "kept", "waits", "refused", "gone"],
+    // Each limit of the host: no room, unfinished videos, the community's, today's.
+    ...["", "_unfinished", "_community", "_today"].flatMap((limit): Row[] => {
+      const code = `media_capacity_full${limit}`;
+      return [
+        [`reserve, answer lost, ${code}`, lost, { reserve: `429 ${code}` }, "kept", "waits", "refused", "gone"],
+        [`reserve refused, was ${code}`, { ...lost, pending: null, commandDispatched: false, rejection: code }, {}, "kept", "waits", "sent", "gone"],
+        [`withdraw of a lost reserve, ${code}`, { status: null, ...deleting }, { reserve: `429 ${code}` }, "kept", "waits", "refused", "gone"],
+      ];
+    }),
     ["reserve, signed out then", { ...lost, ...hold }, {}, "kept", "waits", "sent", "gone"],
     ["reserve refused", { ...lost, pending: null, commandDispatched: false, rejection: "media_unavailable" }, {}, "kept", "waits", "-", "gone"],
-    ["reserve refused, host was full", { ...lost, pending: null, commandDispatched: false, rejection: "media_capacity_full" }, {}, "kept", "waits", "sent", "gone"],
 
     // Sending.
     ["uploading", at("uploading"), {}, "kept", "waits", "sent", "-"],

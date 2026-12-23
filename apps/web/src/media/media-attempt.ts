@@ -62,8 +62,11 @@ const NOT_ALLOWED = new Set([
   "media_public_consent_required",
   "media_wrong_community",
 ]);
+/** Every limit the host names begins so: room, unfinished, community, today. */
+const noRoom = (code: string) => code.startsWith("media_capacity_full");
 /** Refusals that can pass. The video is kept and can be sent again. */
-const MAY_PASS = new Set(["media_capacity_full", "media_public_posting_not_permitted"]);
+const mayPass = (code: string) =>
+  noRoom(code) || code === "media_public_posting_not_permitted";
 /** The same bytes would fail again. */
 const UNFIT = new Set([
   "media_video_invalid",
@@ -76,7 +79,7 @@ const UNFIT = new Set([
  * before a reservation is answered, so nothing can have been posted. */
 const settles = (command: MediaCommand, code: string) =>
   NOT_ALLOWED.has(code) ||
-  (command === "reserve" && code === "media_capacity_full");
+  (command === "reserve" && noRoom(code));
 /** A reservation the host will not make. No byte is sent before one is answered,
  * so even if an earlier one was made, nothing was posted and it runs out alone. */
 const neverReserved = (error: unknown): error is MediaHttpError =>
@@ -116,7 +119,7 @@ interface OperationFence {
 /** Refused for a reason that can pass. The video is kept and can be sent again. */
 export function mediaMaySendAgain(record: MediaAttempt | null): boolean {
   return Boolean(
-    record?.rejection && MAY_PASS.has(record.rejection) && !record.pending &&
+    record?.rejection && mayPass(record.rejection) && !record.pending &&
       (!record.status || record.status.canRetry),
   );
 }

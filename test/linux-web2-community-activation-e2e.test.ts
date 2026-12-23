@@ -74,6 +74,7 @@ import {
 } from "../harness/karaoke-elevenlabs-simulator.ts";
 import { firstSongFixture } from "../harness/karaoke-live.ts";
 import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
+import { allocateDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import {
   acquireOperation,
   hash as sha256Hex,
@@ -1952,9 +1953,8 @@ test(
       //    and privatePracticeTemplate — NO privatePractice at rev 1!), real-process Docker
       //    harness, pinned Caddy, managed key agent, and speech socket.
       const durableScope = "a".repeat(64);
-      const upstreamHttpsPort = await pickFreePort();
-      const ingressHttpsPort = await pickFreePort();
-      const ingressHttpPort = await pickFreePort();
+      const [upstreamHttpsPort, ingressHttpsPort, ingressHttpPort] =
+        await allocateDistinctLoopbackPorts(3) as [number, number, number];
       const networkId = "b".repeat(64);
       const daemonId = "offline-activation-e2e-daemon";
 
@@ -2922,11 +2922,11 @@ test(
           nonce.fill(0);
         }
       }
-      const innerPort = await pickFreePort();
+      const [frontPort, innerPort] = await allocateDistinctLoopbackPorts(2) as [number, number];
       const { operator, ui } = await pair(async (pairingSecret) => startPairedOperator({
         installationId,
         setup: "linux-web2",
-        frontPort: await pickFreePort(),
+        frontPort,
         innerPort,
         pairingSecret,
         pairingNonceDirectory: sandbox,

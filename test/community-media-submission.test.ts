@@ -130,6 +130,14 @@ test("accepted submission anchors full seven days at trusted commit, with exact 
   assert.equal((await f.repository.get(retained.id)).state, "expired");
 });
 
+test("a dance that waits for a reviewer leaves the member room for the next one", async (t) => {
+  const f = await submissionFixture(t);
+  f.ports.quota.perAccount = 1;
+  await assert.rejects(f.reserve({ requestId: "next_dance" }), /media_capacity_full_unfinished/);
+  await f.commit();
+  assert.equal((await f.reserve({ requestId: "next_dance" })).state, "uploading");
+});
+
 test("retention rolls back without actual accepted Dance receipt or on acceptance failure", async (t) => {
   const f = await submissionFixture(t),
     p = f.plan();

@@ -140,6 +140,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               rewardsSummary={current().rewards}
               showChangeWalletAction={false}
               walletActionsPending={wallet.busy()}
+              beforeOpen={props.checkSession}
               onRefresh={() => void wallet.run(wallet.refresh)}
               chainSections={current().sections}
               renderReceiveSheet={(controls) => (
@@ -150,14 +151,18 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
                 />
               )}
               renderSendSheet={(controls) =>
-                controls.open && wallet.view() ? (
-                  <WalletSendPanel
-                    view={wallet.view()!}
-                    adapter={props.sendAdapter}
-                    send={props.send}
-                    onConfirmed={() => void wallet.run(wallet.refresh)}
-                    onClose={() => controls.onOpenChange(false)}
-                  />
+                controls.open ? (
+                  // Read inside Show: a new balance must not start the send
+                  // over, because the empty form would offer a second one.
+                  <Show when={wallet.view()}>
+                    <WalletSendPanel
+                      view={wallet.view()!}
+                      adapter={props.sendAdapter}
+                      send={props.send}
+                      onConfirmed={wallet.refreshAfterSend}
+                      onClose={() => controls.onOpenChange(false)}
+                    />
+                  </Show>
                 ) : null
               }
             />

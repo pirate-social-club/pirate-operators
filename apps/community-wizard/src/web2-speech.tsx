@@ -165,7 +165,11 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
         setError({
           declined: { reason: outcome.reason, ...(outcome.missing ? { missing: outcome.missing } : {}) },
         });
-      else setError("unreachable");
+      else {
+        // ElevenLabs did not answer, so nothing was saved. The key stays to try again.
+        setKey(entered);
+        setError("unreachable");
+      }
     },
     async checkSaved() {
       if (ports.busy()) return;
