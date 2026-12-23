@@ -45,6 +45,8 @@ export interface CommunityPinExecutorInputs {
   lease: OperationLease;
   installationId: string;
   send?: IpfsTransport;
+  /** Milliseconds; when a removal without an answer is over. */
+  now?: () => number;
 }
 
 const SCHEMA = `
@@ -282,9 +284,9 @@ export async function openCommunityPinExecutor(
           mode,
           async () => {
             // A removal whose answer was lost can still arrive, and would take
-            // this file away. Nothing is sent before a repeat has finished it.
+            // this file away. Nothing is sent before it is over.
             insist(
-              !(await openRemoval(db as unknown as D1Database, intent.uri)),
+              !(await openRemoval(db as unknown as D1Database, intent.uri, (input.now ?? Date.now)())),
               "community_pin_removal_open",
               503,
             );

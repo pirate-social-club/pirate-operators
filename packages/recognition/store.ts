@@ -8,8 +8,8 @@ import {
   integer,
   token,
 } from "../community/common.ts";
+import type { ProviderResponse } from "../moderation/provider-http.ts";
 import {
-  ACCESS_REFUSALS,
   associationId,
   recordingId,
   verifiedPublication,
@@ -21,31 +21,19 @@ import {
   type RecordingState,
   type VerifiedPublication,
 } from "./model.ts";
+import { FAULT_ENDS_AFTER_MS, FAULT_LOOKS, LONGEST_PAUSE_MS, LOOKS_UNBROKEN_MS, servicePause, type FileFault } from "./provider-answers.ts";
 import { verificationFromReceipt } from "./verification.ts";
 
 /** Paid verifications that may follow a first inconclusive one at the quick
  * pace. After these the minute cron decides. */
 const QUICK_VERIFICATIONS = 5;
 
-/** A request/worker-local primary session; no global mutable database state. */
-/** A song whose upload or check got no answer ends after this long, on a look
- * at which the provider answers and shows no finished file. */
-export const UNANSWERED_ENDS_AFTER_MS = 60 * 60_000;
-/** The pause after a check without a usable answer. It doubles each time. */
-export const CHECK_REPEATS_AFTER_MS = 2 * 60_000;
-/** No repeat sooner: the claim lease of 120 s and the request's own 30 s. A
- * check that was sent at the end of its lease is over by then. */
-export const EARLIER_CHECK_OVER_AFTER_MS = 150_000;
 export const CHECK_REPEATED = "verification_repeated";
-/** The service's access was refused, so nothing was stored. The upload is sent
- * again after a pause, without an end. */
-export const UPLOAD_REFUSED = "catalog_access_refused";
-const REFUSED_UPLOAD_PAUSE_MS = 10 * 60_000;
-/** For one file in all. The provider may count each repeat. */
-export const CHECK_REPEATS = 12;
-/** The service looks each minute. After a longer gap, such as an outage, nobody
- * knows what the provider did meanwhile. */
-const LOOKS_UNBROKEN_MS = 10 * 60_000;
+/** The provider refused the service, not the song. */
+export const SERVICE_FAILING = "catalog_service_failing";
+/** An upload that may have been stored is not listed after a pause. */
+export const UPLOAD_REPEATED = "catalog_upload_repeated";
+/** A request/worker-local primary session; no global mutable database state. */
 export class RecognitionStore {
   readonly database: D1Database;
   readonly db: D1DatabaseSession;
@@ -301,8 +289,8 @@ export class RecognitionStore {
   /** The run a quick re-check would follow, or null when the minute cron should
    * decide. The Console can report a file ready before identification can see
    * it, so a verification may answer "not found" for a few seconds. Only while
-   * every retained answer says exactly that may a few more follow quickly; each
-   * is still charged and authorized as its own verification. Any other answer,
+   * every retained answer says exactly that may a few more follow quickly, under
+   * the song's one charge. Any other answer,
    * an unclear send, a withdrawal and every settled recording keep the cron's
    * pace. */
   async quickCheckAttempt(id: string): Promise<number | null> {
@@ -401,67 +389,58 @@ export class RecognitionStore {
     insist(row, "recognition_enrollment_unavailable", 503);
     return row.n;
   }
+  /** The part of the journal that belongs to the song that has the recording. */
+  private static readonly own = `own AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1
+    AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0))`;
+  /** After an upload that was refused because the service is at fault. */
   async uploadPaused(r: Recording): Promise<boolean> {
-    return await this.database.withSession("first-primary")
-      .prepare(`SELECT 1 FROM shared_recognition_events WHERE recording_id=? AND kind='pending'
-        AND json_extract(evidence_json,'$.reason')='${UPLOAD_REFUSED}' AND created_at>? LIMIT 1`)
-      .bind(r.recording_id, this.now() - REFUSED_UPLOAD_PAUSE_MS).first() !== null;
-  }
-  /** Whether this song's upload was sent an hour ago or more and got no usable
-   * answer. An earlier song of the same recording ended with "deleted". */
-  async unansweredUpload(r: Recording) {
     const row = await this.database.withSession("first-primary")
-      .prepare(
-        `SELECT e.created_at AS sent, EXISTS(SELECT 1 FROM shared_recognition_events a WHERE a.recording_id=e.recording_id AND a.event_id>e.event_id
-          AND a.kind='receipt:upload' AND json_extract(a.evidence_json,'$.receipt.status') BETWEEN 200 AND 299) AS answered
-        FROM shared_recognition_events e WHERE e.recording_id=? AND e.kind='upload_unknown'
-          AND e.event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=? AND kind='deleted'),0)
-        ORDER BY e.event_id DESC LIMIT 1`,
-      )
-      .bind(r.recording_id, r.recording_id)
-      .first<{ sent: number; answered: number }>();
-    return row !== null && row.answered === 0 && this.now() - row.sent >= UNANSWERED_ENDS_AFTER_MS;
+      .prepare(`WITH ${RecognitionStore.own} SELECT count(*) AS n,max(created_at) AS at FROM own
+        WHERE kind='pending' AND json_extract(evidence_json,'$.reason')='${SERVICE_FAILING}'`)
+      .bind(r.recording_id).first<{ n: number; at: number | null }>();
+    return !!row?.at && this.now() - row.at < servicePause(row.n);
   }
-  /** Whether the provider has listed this song's own file for an hour without
-   * finishing it. The hour starts when this song first saw the file, and again
-   * after every gap in the looks. */
-  async neverFinished(r: Recording) {
+  /** The song's last upload: when it was sent, and the answer saved for it. A
+   * stop after the answer was saved changes nothing. */
+  async lastUpload(r: Recording): Promise<{ sentAt: number; receipt: ProviderResponse | null } | null> {
     const row = await this.database.withSession("first-primary")
-      .prepare(
-        `WITH own AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1 AND event_id>
-          COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0)),
-        looks AS (SELECT created_at,created_at-lag(created_at) OVER (ORDER BY event_id) AS gap FROM own
-          WHERE kind='receipt:lookup' AND json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299)
-        SELECT min(created_at) AS seen,(SELECT max(created_at) FROM looks WHERE gap>?2) AS resumed
-        FROM own WHERE kind='processing' AND json_extract(evidence_json,'$.file') IS NOT NULL`,
-      )
-      .bind(r.recording_id, LOOKS_UNBROKEN_MS)
-      .first<{ seen: number | null; resumed: number | null }>();
-    return !!row?.seen && this.now() - Math.max(row.seen, row.resumed ?? 0) >= UNANSWERED_ENDS_AFTER_MS;
+      .prepare(`WITH ${RecognitionStore.own}, sent AS (SELECT event_id,created_at FROM own u WHERE kind='upload_unknown'
+          AND NOT EXISTS(SELECT 1 FROM own x WHERE x.kind='upload_released' AND json_extract(x.evidence_json,'$.attempt')=json_extract(u.evidence_json,'$.attempt'))
+          ORDER BY event_id DESC LIMIT 1)
+        SELECT created_at AS sent,(SELECT evidence_json FROM own a WHERE a.kind='receipt:upload' AND a.event_id>sent.event_id ORDER BY a.event_id DESC LIMIT 1) AS answer FROM sent`)
+      .bind(r.recording_id).first<{ sent: number; answer: string | null }>();
+    return row && { sentAt: row.sent, receipt: row.answer === null ? null : JSON.parse(row.answer).receipt as ProviderResponse };
   }
-  /** When a check without a usable answer is due again, from the journal alone.
-   * The pause doubles with every send since the last answer that counted, up to
-   * an hour, and runs from the later of the send and a listing read after it. */
-  async repeatCheck(r: Recording): Promise<{ due: boolean; anHour: boolean; usedUp: boolean }> {
-    const row = await this.database.withSession("first-primary")
-      .prepare(
-        `WITH since AS (SELECT event_id,kind,evidence_json,created_at FROM shared_recognition_events WHERE recording_id=?1 AND event_id>
-          COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='processing'),0))
-        SELECT sum(kind='verification_unknown')-sum(kind='verify_released') AS sends,
-          max(CASE WHEN kind='verification_unknown' THEN created_at END) AS sent,
-          max(CASE WHEN kind='receipt:lookup' AND json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299 THEN created_at END) AS looked,
-          (SELECT count(*) FROM shared_recognition_events v WHERE recording_id=?1 AND kind='verification_unknown' AND json_extract(evidence_json,'$.reason')='${CHECK_REPEATED}'
-            AND event_id>COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='deleted'),0)
-            AND NOT EXISTS(SELECT 1 FROM shared_recognition_events x WHERE x.recording_id=?1 AND x.kind='verify_released'
-              AND json_extract(x.evidence_json,'$.attempt')=json_extract(v.evidence_json,'$.attempt'))) AS repeats
-        FROM since`,
-      )
-      .bind(r.recording_id)
-      .first<{ sends: number | null; sent: number | null; looked: number | null; repeats: number }>();
-    if (!row?.sent) return { due: false, anHour: false, usedUp: false };
+  uploadOver(sentAt: number) {
+    return this.now() - sentAt >= LONGEST_PAUSE_MS;
+  }
+  /** Notes one look at which this song's own file was not right, and tells
+   * whether the song has had its twelve looks and its hour. The hour counts from
+   * the first such look since the last gap between two of them. */
+  async fileFault(r: Recording, fault: FileFault): Promise<boolean> {
     const now = this.now(),
-      pause = Math.min(UNANSWERED_ENDS_AFTER_MS, Math.max(EARLIER_CHECK_OVER_AFTER_MS, CHECK_REPEATS_AFTER_MS * 2 ** Math.min(10, Math.max(0, (row.sends ?? 1) - 1))));
-    return { due: now - Math.max(row.sent, row.looked ?? 0) >= pause, anHour: now - row.sent >= UNANSWERED_ENDS_AFTER_MS, usedUp: row.repeats >= CHECK_REPEATS };
+      saved = await this.db.prepare(`INSERT INTO shared_recognition_events(recording_id,kind,evidence_json,created_at)
+        SELECT recording_id,'file_fault',?,? FROM shared_recognition_recordings WHERE recording_id=? AND namespace=? AND claim_token=? AND attempt=? AND state=?`)
+        .bind(canonical({ attempt: r.attempt, fault }), now, r.recording_id, this.namespace, r.claim_token, r.attempt, r.state).run();
+    insist(saved.meta.changes === 1, "recognition_claim_lost", 409);
+    const row = await this.database.withSession("first-primary")
+      .prepare(`WITH ${RecognitionStore.own}, looks AS (SELECT event_id,created_at,json_extract(evidence_json,'$.fault') AS fault,
+          created_at-lag(created_at) OVER (ORDER BY event_id) AS gap FROM own WHERE kind='file_fault')
+        SELECT count(*) AS n,min(created_at) AS since FROM looks WHERE fault=?2
+          AND event_id>=COALESCE((SELECT max(event_id) FROM looks WHERE gap>?3),0)`)
+      .bind(r.recording_id, fault, LOOKS_UNBROKEN_MS).first<{ n: number; since: number }>();
+    return !!row && row.n >= FAULT_LOOKS && now - row.since >= FAULT_ENDS_AFTER_MS;
+  }
+  /** Whether a check without a usable answer is due again. The pause grows with
+   * every send since the last answer that counted. */
+  async checkDue(r: Recording): Promise<boolean> {
+    const row = await this.database.withSession("first-primary")
+      .prepare(`SELECT sum(kind='verification_unknown')-sum(kind='verify_released') AS sends,
+          max(CASE WHEN kind='verification_unknown' THEN created_at END) AS sent
+        FROM shared_recognition_events WHERE recording_id=?1 AND event_id>
+          COALESCE((SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=?1 AND kind='processing'),0)`)
+      .bind(r.recording_id).first<{ sends: number | null; sent: number | null }>();
+    return !!row?.sent && this.now() - row.sent >= servicePause(row.sends ?? 1);
   }
   async requireClaim(r: Recording) {
     const live = await this.get(r.recording_id);
@@ -564,32 +543,21 @@ export class RecognitionStore {
     // after expiry and accidentally let this worker adopt another worker's claim.
     return results[1]!.results[0]!;
   }
-  /** The spending identity of one logical upload or verification. It is
-   * derived from persisted state, so a new process recovers it before any
-   * charge: it changes only when a response about the song is retained
-   * (a new verification after a known inconclusive one) or the source
-   * changes. An answer about the request or our own access is none. Proven pre-send failures and released dispatches reuse it. The
-   * claim attempt stays the fence for transitions and receipts. */
+  /** The spending identity of a song's upload, and of its check. Each is charged
+   * once, however often it is sent: it changes only with the song that has the
+   * recording, or with the source. It comes from persisted state, so a new
+   * process finds it again before any charge. The claim attempt stays the fence
+   * for transitions and receipts. */
   async effectOperation(
     r: Recording,
     effect: "upload" | "verify",
     source: unknown,
   ) {
-    const row = await this.db
-      .prepare(
-        `SELECT count(*) AS received FROM shared_recognition_events WHERE recording_id=? AND kind=? AND ${effect === "upload"
-          ? `json_extract(evidence_json,'$.receipt.status') NOT IN (${ACCESS_REFUSALS.join(",")})`
-          : `json_extract(evidence_json,'$.receipt.status') BETWEEN 200 AND 299 AND CASE WHEN json_valid(json_extract(evidence_json,'$.receipt.body'))
-              THEN json_extract(json_extract(evidence_json,'$.receipt.body'),'$.status.code') IN (0,1001,2004) ELSE 0 END`}`,
-      )
-      .bind(r.recording_id, `receipt:${effect}`)
-      .first<{ received: number }>();
-    insist(row, "recognition_effect_identity_unavailable", 503);
     return hashJson({
       purpose: "recognition-effect/2",
       recordingId: r.recording_id,
       effect,
-      round: integer(row.received, 0, Number.MAX_SAFE_INTEGER),
+      round: integer(await this.enrollment(r.recording_id), 0, Number.MAX_SAFE_INTEGER),
       sourceSha256: hashJson(source),
     });
   }

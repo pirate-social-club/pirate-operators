@@ -139,7 +139,8 @@ export interface CatalogFile {
   state: "processing" | "ready" | "error";
 }
 export type CatalogLookup =
-  | { outcome: "none" }
+  /** `unproven`: one with the title is listed, but it is not provably ours. */
+  | { outcome: "none"; unproven?: true }
   /** `files`: those listed that carry exactly this recording's marker. */
   | { outcome: "ambiguous"; files: CatalogFile[] }
   | { outcome: "retryable" }
@@ -148,11 +149,9 @@ export type CatalogUpload =
   | { outcome: "unknown" }
   /** About this file. */
   | { outcome: "rejected" }
-  /** About the service's own access. Nothing was stored. */
+  /** The service is at fault, and nothing was stored. */
   | { outcome: "refused" }
   | { outcome: "accepted"; file: CatalogFile };
-/** Upload answers that say nothing about the song, only about our access. */
-export const ACCESS_REFUSALS: readonly number[] = [401, 402, 403, 404, 405];
 export interface RecognitionCatalog {
   /** Only files of this `enrollment` are found, unless one is known by its
    * identity. A file that an earlier song of the recording left is no match. */

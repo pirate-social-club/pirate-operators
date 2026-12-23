@@ -154,7 +154,7 @@ test("a song the recognition service gives up ends on the site and takes its ear
   assert.equal(await shown(f), 0);
 });
 
-test("a file is stored again only after its removal without an answer is over, also after a restart", { timeout: 240_000 }, async (t) => {
+for (const repeated of [false, true]) test(`a file is stored again only after its removal without an answer is over, also after a restart${repeated ? " and after a repeat succeeded" : ""}`, { timeout: 240_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
   t.after(f.close);
   t.mock.method(console, "warn", () => {});
@@ -180,10 +180,18 @@ test("a file is stored again only after its removal without an answer is over, a
     await f.restartLocalPinner!();
     await run();
     assert.equal(sent(), 1, "nor after a restart");
-    // The removal lands late, and the next look finds that it is over.
-    assert.ok(f.chain.contents.delete(cid));
+    // Either the removal lands and the next look finds the file gone, or a
+    // repeat removes it while the first request is still under way.
+    if (!repeated) assert.ok(f.chain.contents.delete(cid));
     await communityScheduled(f.application.env).catch(() => {});
+    assert.ok(!f.chain.contents.has(cid));
     assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
+    // Changed: the first request can still arrive for an hour.
+    f.pinnerClock(59);
+    await f.restartLocalPinner!();
+    await run();
+    assert.equal(sent(), 1, "nor within the hour after the last request without an answer");
+    f.pinnerClock(61);
   } });
   assert.ok(met, "the second song never met the open removal");
   assert.equal(again.job.phase, "published");

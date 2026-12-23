@@ -12,12 +12,12 @@ import {
 import {
   exactCatalogFile,
   type CatalogFile,
-  type CatalogLookup,
   type RecognitionCatalog,
   type Recording,
   type VerifiedPublication,
 } from "./model.ts";
-import { CHECK_REPEATED, RecognitionStore, UPLOAD_REFUSED } from "./store.ts";
+import { isOfCommunity, markCommunity, ofCommunity, uploadOutcome, type FileFault } from "./provider-answers.ts";
+import { CHECK_REPEATED, RecognitionStore, SERVICE_FAILING, UPLOAD_REPEATED } from "./store.ts";
 import {
   endedRecording,
   FILE_LEFT,
@@ -91,10 +91,9 @@ export interface EnrollmentDependencies {
   ): Promise<Verification>;
   recoverVerification(recording: Recording): Promise<Verification | null>;
   /** Reserve/check service and community quotas without resetting prior
-   * allowances. Lookups and deletes are charged per claim attempt. An upload
-   * or verification is charged under operationId, its spending identity for
-   * this source, so a retry after a proven pre-send failure replays the same
-   * charges. A verification also reserves host authorization under it and
+   * allowances. Lookups and deletes cost nothing. An upload or verification is
+   * charged under operationId, its spending identity for this song and source,
+   * so every repeat replays the same charges. A verification also reserves host authorization under it and
    * returns its synchronous final window check. */
   authorizeEffect(
     effect: RecognitionEffect,
@@ -165,6 +164,13 @@ export async function advanceEnrollment(
   ): EffectDispatch => {
     let operation: string | undefined,
       inside: (() => void) | undefined;
+    const checkWindow = () => {
+      try {
+        inside?.();
+      } catch (error) {
+        throw markCommunity(error);
+      }
+    };
     // A repeated check leaves its unknown state only with an answer.
     const repeated = effect === "verify" && r!.state === "verification_unknown";
     return {
@@ -185,15 +191,15 @@ export async function advanceEnrollment(
             // For an accepted intent the owner check of either effect is itself a
             // live question for exactly this intent: above for a verification,
             // below for an upload.
-            if (!("schema" in source)) await scope.authorizeSource?.(source);
+            if (!("schema" in source)) await ofCommunity(() => scope.authorizeSource?.(source));
             if (effect === "upload") {
               if ("schema" in source) insist(scope.authorizeUpload, "recognition_upload_authorization_unconfigured", 503);
-              inside = await scope.authorizeUpload?.(source);
+              inside = await ofCommunity(() => scope.authorizeUpload?.(source));
             } else inside = verifyWindow || undefined;
             if ("schema" in source) insist(inside, `recognition_${effect}_authorization_unconfigured`, 503);
             const freshStarted = store.now();
             try {
-              await scope.verifyFreshAuthority();
+              await ofCommunity(() => scope.verifyFreshAuthority());
             } finally {
               stages.freshAuthorityMs += Math.max(0, store.now() - freshStarted);
             }
@@ -201,7 +207,7 @@ export async function advanceEnrollment(
             insist(canonical(await store.source(id)) === canonical(source), "recognition_source_changed", 409);
             await store.requireClaim(r!);
             signal.throwIfAborted();
-            inside?.();
+            checkWindow();
           } finally {
             stages.preflightMs += Math.max(0, store.now() - preflightStarted);
           }
@@ -219,7 +225,7 @@ export async function advanceEnrollment(
       handoff: () =>
         atStageSync("handoff_window", () => {
           signal.throwIfAborted();
-          inside?.();
+          checkWindow();
           insist(store.leaseLive(r!), "recognition_claim_lost", 409);
         }),
       release: () =>
@@ -232,7 +238,7 @@ export async function advanceEnrollment(
     publication: VerifiedPublication | AcceptedIntent,
   ): Promise<EnrollmentAttemptScope> =>
     deps.beginAttempt
-      ? await deps.beginAttempt(publication, observer)
+      ? await ofCommunity(() => deps.beginAttempt!(publication, observer))
       : {
           authorizeSource: deps.authorizeSource,
           authorizeUpload: deps.authorizeUpload,
@@ -254,9 +260,17 @@ export async function advanceEnrollment(
       file,
     );
   };
-  const unanswered = async () => {
-    r = await store.transition(r!, "failed", { reason: "catalog_unanswered" });
+  /** The provider answers, or could be asked, but this one song cannot go on. */
+  const notRight = async (fault: FileFault) => {
+    if (!await store.fileFault(r!, fault)) return "waiting" as const;
+    r = await store.transition(r!, "failed", { reason: "catalog_unanswered", fault });
     return "failed" as const;
+  };
+  const notTaken = async (outcome: "refused" | "rejected") => {
+    r = outcome === "refused"
+      ? await store.transition(r!, "pending", { reason: SERVICE_FAILING })
+      : await store.transition(r!, "failed", { reason: "catalog_upload_rejected" });
+    return outcome === "refused" ? ("waiting" as const) : ("failed" as const);
   };
   try {
     signal.throwIfAborted();
@@ -295,7 +309,7 @@ export async function advanceEnrollment(
         if (ended && found.outcome === "none") {
           // Not listed an hour after an unclear or unanswered upload: a file may
           // still turn up. After several files were removed, there is none.
-          if (ended.reason === "catalog_unclear" || ended.reason === "catalog_unanswered") return await leave();
+          if (found.unproven || ended.reason === "catalog_unclear" || (ended.reason === "catalog_unanswered" && await store.lastUpload(r))) return await leave();
           r = await store.transition(r, "deleted", { reason: "catalog_files_removed" });
           return "deleted";
         }
@@ -317,6 +331,10 @@ export async function advanceEnrollment(
     }
     if (r.state === "pending" && await store.uploadPaused(r)) return "waiting";
     if (r.state === "pending" || r.state === "upload_unknown") {
+      const sent = r.state === "upload_unknown" ? await store.lastUpload(r) : null,
+        answered = sent?.receipt ? uploadOutcome(sent.receipt) : "unknown";
+      // The answer was saved, and the run stopped before it could act on it.
+      if (answered === "refused" || answered === "rejected") return await notTaken(answered);
       const lookupStarted = store.now();
       const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
       stages.lookupMs += Math.max(0, store.now() - lookupStarted);
@@ -325,19 +343,29 @@ export async function advanceEnrollment(
         return found.file.state === "error" ? "failed" : "progress";
       }
       if (found.outcome === "ambiguous") {
+        // An upload that was sent again can leave two files of this song. Either
+        // is its own, and the other one counts as a copy of the same recording.
+        const file = found.files.find((f) => f.state === "ready") ?? found.files.find((f) => f.state === "processing");
+        if (file) {
+          await accept(file);
+          return "progress";
+        }
         r = await store.transition(r, "failed", {
           reason: "ambiguous_catalog_record",
         });
         return "failed";
       }
-      if (found.outcome === "none" && r.state === "upload_unknown" && await store.unansweredUpload(r))
-        return await unanswered();
-      if (found.outcome === "retryable" || r.state === "upload_unknown")
-        return "waiting";
+      if (found.outcome === "retryable") return "waiting";
+      if (r.state === "upload_unknown") {
+        // The provider took the file and does not show it.
+        if (answered === "accepted") return await notRight("not_listed");
+        if (!sent || !store.uploadOver(sent.sentAt)) return "waiting";
+        r = await store.transition(r, "pending", { reason: UPLOAD_REPEATED });
+      }
       timedEffect = "upload";
       const scope = await openScope(publication);
       const audioStarted = store.now();
-      const audio = await scope.readAudio(publication, signal);
+      const audio = await ofCommunity(() => scope.readAudio(publication, signal));
       stages.audioMs += Math.max(0, store.now() - audioStarted);
       insist(
         audio.byteLength === r.audio_bytes && sha256(audio) === r.audio_sha256,
@@ -345,8 +373,8 @@ export async function advanceEnrollment(
         409,
       );
       // The upload is journaled as unknown after every check, immediately
-      // before the request. A proven pre-send failure releases it; death or
-      // any failure after the journal cannot authorize a duplicate.
+      // before the request. A proven pre-send failure releases it. After any
+      // other failure it is sent again only when it is over and not listed.
       const providerStarted = store.now();
       const preflightBefore = stages.preflightMs;
       let result;
@@ -366,18 +394,7 @@ export async function advanceEnrollment(
         outcome = "waiting";
         return "waiting";
       }
-      if (result.outcome === "refused") {
-        r = await store.transition(r, "pending", { reason: UPLOAD_REFUSED });
-        outcome = "waiting";
-        return "waiting";
-      }
-      if (result.outcome === "rejected") {
-        r = await store.transition(r, "failed", {
-          reason: "catalog_upload_rejected",
-        });
-        outcome = "failed";
-        return "failed";
-      }
+      if (result.outcome !== "accepted") return (outcome = await notTaken(result.outcome));
       await accept(result.file);
       outcome = result.file.state === "error" ? "failed" : "progress";
       return outcome;
@@ -387,8 +404,7 @@ export async function advanceEnrollment(
         r = await store.transition(r!, "processing", {
           reason: "known_inconclusive_verification",
         });
-        outcome = "waiting";
-        return "waiting" as const;
+        return (outcome = await notRight("not_heard"));
       }
       if (verified.outcome !== "match") {
         r = await store.transition(r!, "failed", {
@@ -407,44 +423,31 @@ export async function advanceEnrollment(
       outcome = "ready";
       return "ready" as const;
     };
-    let found: CatalogLookup | undefined;
     const repeating = r.state === "verification_unknown";
-    const look = async () => {
-      const lookupStarted = store.now();
-      const listed = await deps.catalog.find(r!, signal, beforeSend("lookup"), enrollment);
-      stages.lookupMs += Math.max(0, store.now() - lookupStarted);
-      return listed;
-    };
     if (repeating) {
       const retained = await deps.recoverVerification(r);
       if (retained) return await finishVerification(retained);
-      // The check only listens, so it is asked again while our finished file is
-      // listed. With no file the song ends after an hour, and so it does an hour
-      // after the last repeat. A file that is being processed again waits.
-      const again = await store.repeatCheck(r);
-      if (!again.due) return "waiting";
-      found = await look();
-      if (found.outcome === "none" && again.anHour) return await unanswered();
-      if (found.outcome !== "exact" || found.file.state === "processing") return "waiting";
-      if (again.usedUp && found.file.state === "ready") return again.anHour ? await unanswered() : "waiting";
     } else if (r.state !== "processing") return "waiting";
-    found ??= await look();
-    if (found.outcome !== "exact") return "waiting";
-    insist(
-      found.file.fileId === r.provider_file_id &&
-        found.file.matchId === r.provider_match_id &&
-        exactCatalogFile(r, found.file),
-      "recognition_catalog_identity_changed",
-      409,
-    );
-    if (found.file.state === "processing")
-      return await store.unansweredUpload(r) && await store.neverFinished(r) ? await unanswered() : "waiting";
+    const lookupStarted = store.now();
+    const found = await deps.catalog.find(r, signal, beforeSend("lookup"), enrollment);
+    stages.lookupMs += Math.max(0, store.now() - lookupStarted);
+    if (found.outcome === "retryable") return "waiting";
+    if (
+      found.outcome !== "exact" ||
+      found.file.fileId !== r.provider_file_id ||
+      found.file.matchId !== r.provider_match_id ||
+      !exactCatalogFile(r, found.file)
+    )
+      return await notRight("not_listed");
+    if (found.file.state === "processing") return await notRight("not_finished");
     if (found.file.state === "error") {
       r = await store.transition(r, "failed", {
         reason: "catalog_processing_failed",
       });
       return "failed";
     }
+    // The check only listens, so it is asked again while our file is finished.
+    if (repeating && !await store.checkDue(r)) return "waiting";
     timedEffect = "verify";
     const scope = await openScope(publication);
     const verifyStarted = store.now();
@@ -467,6 +470,11 @@ export async function advanceEnrollment(
     }
     return await finishVerification(verified);
   } catch (error) {
+    // The song's own community is in the way, and nothing was sent. It has the
+    // same looks and the same hour, so that it does not hold up the others.
+    if (isOfCommunity(error) && !signal.aborted && ["pending", "processing", "verification_unknown"].includes(r.state) &&
+      await notRight("community").catch(() => "waiting") === "failed")
+      return (outcome = "failed");
     failureError = error;
     outcome = "error";
     throw error;

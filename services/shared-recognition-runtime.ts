@@ -11,6 +11,7 @@ import { catalogVerification, savedVerification } from "../packages/recognition/
 import { originalIdentification } from "../packages/recognition/original-identification.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import { recognitionEffectBudget } from "../packages/recognition/effect-budget.ts";
+import { ofCommunity } from "../packages/recognition/provider-answers.ts";
 import { recognitionAuthority } from "../packages/recognition/authorization.ts";
 import { recognitionProfile, type AcceptedIntent, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import type { ReservationAttempt } from "./shared-recognition-reservations.ts";
@@ -89,12 +90,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
   const source=(p:AcceptedIntent|VerifiedPublication)=>community(p.communityId).source(p);
   const readAudio=(p:AcceptedIntent|VerifiedPublication,signal:AbortSignal)=>readAudioFrom(community(p.communityId),p,signal);
   const sample=(p:AcceptedIntent|VerifiedPublication,signal=new AbortController().signal)=>sampleFrom(community(p.communityId))(p,signal);
-  const quota=recognitionEffectBudget(inputs.db,profile.namespace,inputs.quotas,async(r:Recording)=>{
-    const row=await inputs.db.withSession('first-primary').prepare(`SELECT community_id FROM shared_recognition_reservations WHERE recording_id=?
-      UNION ALL SELECT community_id FROM shared_recognition_publications WHERE recording_id=? LIMIT 1`)
-      .bind(r.recording_id,r.recording_id).first<{community_id:string}>();
-    insist(row,'recognition_quota_owner_missing',503);return row.community_id;
-  });
+  const quota=recognitionEffectBudget(inputs.db,profile.namespace,inputs.quotas);
   const loadAuthority=async(id:string)=>{
     await installation();
     if(!inputs.communities.has(id))return null;
@@ -133,8 +129,10 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       // retried verification replays it; the window is checked at the send.
       // The owner check comes after the host's answer: an intent or owner record
       // that was replaced meanwhile must still stop the paid request.
-      const ports=getPorts(p.communityId),host=await ports.authorize(p,operationId),own=await ownerAndGrantFrom(ports,p);
-      return inside({validFrom:Math.max(host.validFrom,own.validFrom),expiresAt:Math.min(host.expiresAt,own.expiresAt)});}
+      return ofCommunity(async()=>{
+        const ports=getPorts(p.communityId),host=await ports.authorize(p,operationId),own=await ownerAndGrantFrom(ports,p);
+        return inside({validFrom:Math.max(host.validFrom,own.validFrom),expiresAt:Math.min(host.expiresAt,own.expiresAt)});
+      });}
   };
   const beginEnrollmentAttempt=async(
     publication:AcceptedIntent|VerifiedPublication,

@@ -5,6 +5,7 @@ import { atStage, atStageSync } from "../moderation/failure-stage.ts";
 import { providerFetch, providerJson, type ProviderDeadlineTimer, type ProviderResponse, type ProviderTransport } from "../moderation/provider-http.ts";
 import type { RecognitionWindow } from "./canonical-intent.ts";
 import type { AcceptedIntent } from "./intent.ts";
+import { REPEATED_LOOKUP } from "./provider-answers.ts";
 import type { RecognitionStore } from "./store.ts";
 /** Raw receipt is durably retained by identifyMp3's receipt callback before interpretation. */
 export interface OriginalIdentification {
@@ -56,8 +57,8 @@ export function originalIdentification(options:{credentials:AcrCredentials;trans
 }
 /** What one saved identification answer establishes.
  * conclusive: the provider reported a match or no match.
- * transient: 429, any 5xx, or a success that is not JSON. It says nothing about
- *   the song, and an identification changes nothing at the provider, so the same
+ * transient: 401, 403, 429, any 5xx, code 3003, or a success that is not JSON.
+ *   It says nothing about the song, and an identification changes nothing at the provider, so the same
  *   lookup may be repeated.
  * inconclusive: a definite answer without an identification, such as code 2004.
  * invalid: altered or unreadable. It supports no decision. */
@@ -65,12 +66,13 @@ export type IdentificationAnswer = "conclusive" | "transient" | "inconclusive" |
 export function identificationAnswer(receipt:ProviderResponse):IdentificationAnswer {
   if(!Number.isInteger(receipt.status) || typeof receipt.contentType!=="string" || typeof receipt.body!=="string" ||
     hashText(receipt.body)!==receipt.bodySha256) return "invalid";
-  if(receipt.status===429 || (receipt.status>=500 && receipt.status<=599)) return "transient";
+  if((REPEATED_LOOKUP.statuses as readonly number[]).includes(receipt.status) || (receipt.status>=500 && receipt.status<=599)) return "transient";
   if(receipt.status<200 || receipt.status>=300) return "inconclusive";
   let body:Record<string,unknown>;
   try {body=providerJson(receipt);} catch {return "transient";}
   const status=body.status, code=typeof status==="object" && status!==null ? (status as {code?:unknown}).code : undefined;
   if(code===0 || code===1001) return "conclusive";
+  if((REPEATED_LOOKUP.codes as readonly unknown[]).includes(code)) return "transient";
   return Number.isSafeInteger(code) ? "inconclusive" : "invalid";
 }
 /** An answer superseded by a repeat of the same lookup, kept beside the newer one. */

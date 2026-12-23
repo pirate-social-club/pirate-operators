@@ -369,7 +369,8 @@ test("verify: an ambiguous send waits for its receipt and is never repeated", as
   } finally { await h.f.dispose(); }
 });
 
-test("verify: a known inconclusive verification is followed by a fresh, separately billed verification", async () => {
+// Changed: a further check used to be billed separately. A song pays for one.
+test("verify: a known inconclusive verification is followed by a fresh one under the same charge", async () => {
   const h = await harness();
   try {
     await toVerify(h);
@@ -384,10 +385,9 @@ test("verify: a known inconclusive verification is followed by a fresh, separate
     assert.equal(h.sends().identifies, 2);
     const journals = (await h.events("verification_unknown")).map(evidence);
     assert.equal(journals.length, 2);
-    assert.notEqual(journals[0]!.operationId, journals[1]!.operationId, "a new verification has a new identity");
-    const paid = await h.paid();
-    for (const j of journals) assert.equal(paid.get(j.operationId), 2);
-    assert.deepEqual((await h.ownerReservations()).slice(reservedBefore), journals.map(j => j.operationId));
+    assert.equal(journals[0]!.operationId, journals[1]!.operationId);
+    assert.equal((await h.paid()).get(journals[0]!.operationId), 2, "once for the service and once for the community");
+    assert.deepEqual((await h.ownerReservations()).slice(reservedBefore), [journals[0]!.operationId]);
   } finally { await h.f.dispose(); }
 });
 
