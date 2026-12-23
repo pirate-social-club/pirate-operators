@@ -265,23 +265,24 @@ test("another account is named before Pay is offered, and switching back offers 
 
 async function wallet(page: Page, buy = () => Promise.resolve(purchase)) {
   const calls: {method: string; params?: Record<string, string>[]}[] = [];
-  let approved = false;
+  let approved = false, allowed = false;
   // Transactions stay unmined while this is false.
   const chain = { mined: true, account: payer };
   await page.exposeFunction("simulateWallet", (req: typeof calls[number]) => {
     calls.push(req);
+    allowed ||= approved && chain.mined;
     const tx = req.params?.[0];
     switch (req.method) {
       case "eth_requestAccounts": case "eth_accounts": return [chain.account];
       case "eth_chainId": return "0x64";
       case "eth_getCode": return "0x";
-      case "eth_call": return "0x" + word((approved && chain.mined) || tx?.data?.startsWith("0x70a08231") ? total : 0n);
+      case "eth_call": return "0x" + word(allowed || tx?.data?.startsWith("0x70a08231") ? total : 0n);
       case "eth_estimateGas": return "0xc350";
       case "eth_gasPrice": return "0x77359400";
       case "eth_getBalance": return "0x1000000000000000";
       case "eth_getTransactionReceipt": {
         const hash: unknown = req.params?.[0];
-        if (!chain.mined || (hash !== approval && hash !== purchase)) return null;
+        if (hash === approval ? !allowed : !chain.mined || hash !== purchase) return null;
         return { status: "0x1", transactionHash: hash, from: payer, to: hash === approval ? token : postage };
       }
       case "eth_sendTransaction":

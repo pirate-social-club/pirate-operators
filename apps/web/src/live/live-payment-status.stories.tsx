@@ -143,8 +143,10 @@ const unexpected = async (): Promise<never> => {
 
 function HostOrder(props: { client: LiveCheckout }) {
   return (
-    <LiveOrder handle={handle} community={community} client={props.client} payer={payer}
-      current={() => "fixture"} ready={fn()} leave={fn()} share={{ title: "Saturday studio session" }} />
+    <main class="min-h-screen">
+      <LiveOrder handle={handle} community={community} client={props.client} payer={payer}
+        current={() => "fixture"} ready={fn()} leave={fn()} share={{ title: "Saturday studio session" }} />
+    </main>
   );
 }
 
@@ -203,7 +205,7 @@ export const AwaitingPayment: StoryObj<typeof meta> = {
     return () => { window.fetch = original; };
   },
   render: () => (
-    <main>
+    <main class="min-h-screen">
       <LivePaymentPage
         route={"#/live-payment/" + handle}
         community={community}
@@ -402,7 +404,7 @@ export const ReserveWaitingForPriceUpdate: StoryObj<typeof meta> = {
     };
   },
   render: () => (
-    <main>
+    <main class="min-h-screen">
       <LivePaymentPage
         route={inviteRoute}
         community={community}
@@ -432,7 +434,7 @@ export const ReleasedOrder: StoryObj<typeof meta> = {
     return () => { window.fetch = original; };
   },
   render: () => (
-    <main>
+    <main class="min-h-screen">
       <LivePaymentPage
         route={"#/live-payment/" + handle}
         community={community}

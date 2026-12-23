@@ -73,7 +73,7 @@ export type PayStep =
   | { kind: "looking" }
   | { kind: "ready" }
   /** Reading the order, or a request is open in the wallet. */
-  | { kind: "working"; on?: "price" | "connect" | "wallet" }
+  | { kind: "working"; on?: "payment" | "price" | "connect" | "wallet" }
   | { kind: "offer"; action: Spend; feeWei: bigint; replaces?: bigint }
   | { kind: "approval"; hash: string; stopped: boolean }
   /** Reserved by another account: its payer pays, not this one. */
@@ -186,7 +186,9 @@ export function createStoragePayer(props: PayProps) {
     if (!props.canPay()) return;
     const before = step();
     const asked = before.kind === "problem" && before.about === problems.no_wallet;
-    settled({ kind: "working" });
+    // After a request without an answer the price stays away until that is known.
+    const sent = before.kind === "problem" && before.about.sent;
+    settled({ kind: "working", on: sent ? "payment" : undefined });
     // A payment made elsewhere counts, so the service is asked first.
     if (!await props.look()) { looking(); return; }
     let order: WalletOrder;
@@ -258,7 +260,8 @@ export function createStoragePayer(props: PayProps) {
     if (found) problem(found);
     else settled({ kind: "ready" });
   }
-  createEffect(() => props.canPay() && step().kind === "looking", wanted => { if (wanted) void look(); });
+  const unlooked = createMemo(() => props.canPay() && step().kind === "looking");
+  createEffect(unlooked, wanted => { if (wanted) void look(); });
   /** What a changed wallet can put right or wrong while nothing is going on. */
   const follows = () => {
     const now = step();

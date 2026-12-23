@@ -291,7 +291,7 @@ export function LiveOrder(props: {
     if (!what) return;
     const checks = checkUntilAnswered({
       async ask() {
-        const previous = view();
+        const previous = untrack(view);
         if (stopped || !previous || previous.checking || payerActive) return false;
         let result: Awaited<ReturnType<typeof confirm>>;
         try { result = await confirm(true, previous.recorded); }
@@ -307,7 +307,7 @@ export function LiveOrder(props: {
         if (result.phase === "ready" || result.phase === "released") return true;
         if (!result.tx && previous.receiptOf) await payer()?.readReceipt();
         flush();
-        return view()?.unclear ? "quiet" : false;
+        return untrack(view)?.unclear ? "quiet" : false;
       },
       justAsked: untrack(() => view()?.answered),
       patienceMs: confirmationWindowMs,
@@ -355,6 +355,7 @@ export function LiveOrder(props: {
       case "ready": return price(value, { label: "Pay", press: () => void current.pay() });
       case "elsewhere": return props.share ? price(value) : notYours;
       case "working":
+        if (step.on === "payment") return { mark: "waiting", title: "Checking your payment", detail: youCanLeave };
         if (step.on === "price") return { mark: "waiting", title: "Getting the price", detail: "Nothing was sent." };
         if (step.on) return { mark: "waiting", title: "Confirm in your wallet", detail: step.on === "wallet" ? amount : undefined };
         return price(value, { label: "Pay" });

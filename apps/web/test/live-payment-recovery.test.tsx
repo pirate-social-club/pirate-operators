@@ -176,7 +176,7 @@ test("after a reload a sent purchase is followed without a press and never offer
 
   // A mined receipt is display only. The service has not said it is paid.
   receipt = receiptOf("0x1");
-  await advance(20_000);
+  await advance(6_000);
   expect(wallet.methods).toContain("eth_getTransactionReceipt");
   expect(ui.line()).toBe(checking);
   script[confirmPath] = [reply("waiting", false)];
@@ -220,6 +220,8 @@ test("only a reverted receipt says the payment failed, and the service still has
   const wallet = stubWallet(() => receiptOf("0x0"));
   const script: Record<string, Reply[]> = {};
   const ui = openPayment(script);
+  await appears(() => ui.line() === checking, "the sent purchase is recognised");
+  await advance(6_000);
   await appears(() => failed.test(ui.line()), "reverted receipt");
   expect(ui.details()).toEqual(purchaseDetails);
   expect(ui.button("Done")?.disabled).toBe(false);
@@ -338,9 +340,10 @@ test("malformed and unhashed stored values block the review and match case-insen
     await appears(() => ui.line() === notFound, stored);
     expectNothingToPay(ui.button);
     await advance(10_000);
-    if (ui.button("Check again")) await ui.click("Check again");
-    await advance(1_000);
-    expect(ui.line()).toBe(notFound);
+    // Checking again never brings the price back on the way.
+    await ui.click("Check again");
+    expectNothingToPay(ui.button);
+    await appears(() => ui.line() === notFound, stored + " after a check");
     expect(wallet.methods).toEqual([]);
     expect(localStorage.getItem(slot)).toBe(stored);
     unmount();
