@@ -372,6 +372,7 @@ export async function openProductionWeb2EnsMirror(input: {
     },
     ensConfig: admission.ensConfig,
     mirrorAdmission,
+    signedMirrors: async () => extractConfiguredMirrors(input.bindingPolicy.graph),
     onEmptyState: () => reportEnsMirror("info", "ens_mirror_state_created",
       "web2_ens_mirror_original_missing", "confirm_publication_in_wizard"),
     async verifyAdmission() {

@@ -104,6 +104,9 @@ export interface Web2EnsMirrorView {
     ttlSeconds?: number;
   } | null;
   publishedStale?: boolean;
+  /** Whole seconds that the published record stays valid, 0 once it ran out.
+   * By the server's clock. Absent before the first publish. */
+  validForSeconds?: number;
   renewal?: EnsMirrorRenewalState | null;
   mirrorAdmission: MirrorAdmissionState;
   activeMirrors?: readonly string[];
@@ -175,6 +178,10 @@ export interface Web2EnsMirrorInputs {
   };
   ensConfig: Web2EnsMirrorConfig;
   mirrorAdmission?: MirrorAdmissionVerifier;
+  /** The pages that the host's signed policy lists. After an upgrade it names
+   * the published page too, which is then renewed until the owner publishes the
+   * installed one. Without it only the installed page is renewed. */
+  signedMirrors?: () => Promise<readonly string[]>;
   verifyAdmission?: () => Promise<void>;
   provider?: EnsListenerProvider;
   fetcher?: typeof fetch;
@@ -423,8 +430,34 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     );
   }
 
+  function validity(published: PersistedEnsMirrorJournal["published"]) {
+    if (!published) return {};
+    const ttl = published.ttlSeconds ?? LEGACY_IPNS_PUBLISH_TTL_SECONDS;
+    return {
+      validForSeconds: Math.max(0, Math.floor(published.publishedAt + ttl - clock())),
+    };
+  }
+
+  /** The published page is the installed one, or an earlier one that the host's
+   * signed policy still lists. The saved state alone is no proof. */
+  async function mayRenew(
+    published: NonNullable<PersistedEnsMirrorJournal["published"]>,
+  ): Promise<boolean> {
+    if (published.rootCid === receipt.rootCid)
+      return (
+        published.carSha256 === receipt.carSha256 &&
+        published.sourceCommit === receipt.sourceCommit
+      );
+    try {
+      return (await input.signedMirrors?.())?.includes(published.rootCid) ?? false;
+    } catch {
+      return false;
+    }
+  }
+
   async function readAdmission(
     selection: Web2EnsMirrorSelection | null,
+    rootCid = receipt.rootCid,
   ): Promise<MirrorAdmissionResult> {
     if (!selection) return { state: "pending" };
     if (
@@ -437,7 +470,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     return mirrorAdmission.checkAdmission({
       origin: selection.origin,
       communityId: selection.communityId,
-      rootCid: receipt.rootCid,
+      rootCid,
     });
   }
 
@@ -477,6 +510,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         : null,
       published: published ? { ...published } : null,
       publishedStale,
+      ...validity(published),
       renewal: renewal ? { ...renewal } : null,
       mirrorAdmission: admission.state,
       ...(admission.activeMirrors
@@ -534,6 +568,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       ipns: published?.ipns ?? null,
       published: published ? { ...published } : null,
       publishedStale,
+      ...validity(published),
       renewal: renewal ? { ...renewal } : null,
       check: check ? { ...check } : null,
     };
@@ -920,9 +955,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         state.canonicalOrigin !== receipt.canonicalOrigin ||
         state.communityId.toLowerCase() !==
           receipt.expectedCommunityId.toLowerCase() ||
-        state.published.rootCid !== receipt.rootCid ||
-        state.published.carSha256 !== receipt.carSha256 ||
-        state.published.sourceCommit !== receipt.sourceCommit
+        !(await mayRenew(state.published))
       ) {
         return { outcome: "skipped", reason: "receipt_mismatch" };
       }
@@ -948,10 +981,10 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         }
       }
 
-      const admission = await readAdmission({
-        communityId: state.communityId,
-        origin: state.canonicalOrigin,
-      });
+      const admission = await readAdmission(
+        { communityId: state.communityId, origin: state.canonicalOrigin },
+        state.published.rootCid,
+      );
       if (admission.state !== "admitted") {
         return {
           outcome: "skipped",

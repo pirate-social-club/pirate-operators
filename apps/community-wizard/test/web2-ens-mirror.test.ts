@@ -2236,3 +2236,102 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
     "Filebase allows no further name on this plan.",
   );
 });
+
+test("after an upgrade the published page is renewed until the owner publishes the new one", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-ens-successor-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fx = await makeFixtureArtifacts(),
+    car = new TextEncoder().encode("fixture-checked-listener-car-bytes-v2"),
+    next: CheckedListenerReceipt = {
+      ...fx.receipt,
+      sourceCommit: "abcdef1234567890abcdef1234567890abcdef12",
+      rootCid: CID.createV1(0x70, await sha256.digest(car)).toString(),
+      carSha256: createHash("sha256").update(car).digest("hex"),
+    },
+    day = 86_400;
+  let now = 1_765_000_000,
+    signed: string[] | undefined = [fx.rootCid],
+    refuse = false;
+  const published: string[] = [],
+    renewed: string[] = [],
+    provider: EnsListenerProvider = {
+      async publishEnsListener({ rootCid }) {
+        if (refuse) throw new Error("ens_ipns_resolve_mismatch");
+        published.push(rootCid);
+        return { ipns: fx.ipnsKey, rootCid };
+      },
+      async republishEnsListener({ rootCid, expectedIpns }) {
+        assert.equal(expectedIpns, fx.ipnsKey);
+        renewed.push(rootCid);
+        return { ipns: fx.ipnsKey, rootCid };
+      },
+      async checkEnsContent() {
+        throw new Error("renewal asks no chain");
+      },
+    };
+  const open = (receipt: CheckedListenerReceipt, bytes: Uint8Array, withList = true) =>
+    createWeb2EnsMirrorSetup({
+      directory: dir,
+      ipnsCredential: makeIpnsCredential(SECRET_TOKEN),
+      checkedListener: { receipt, loadCar: async () => bytes },
+      ensConfig: { rpcUrl: RPC_URL, keyLabel: "community-listener", allowCreate: true, ens: "harbor.eth" },
+      mirrorAdmission: { checkAdmission: async ({ rootCid }) =>
+        ({ state: signed?.includes(rootCid) ? "admitted" : "pending" }) },
+      ...(withList ? { signedMirrors: async () => {
+        if (!signed) throw new Error("policy unreadable");
+        return signed;
+      } } : {}),
+      provider,
+      clock: () => now,
+    });
+  const publish = (setup: Awaited<ReturnType<typeof open>>, receipt: CheckedListenerReceipt) =>
+    setup.act("ens-publish", { confirmPublish: true, expectedEns: "harbor.eth",
+      expectedRootCid: receipt.rootCid, expectedCarSha256: receipt.carSha256 }, fx.selection);
+
+  const before = await open(fx.receipt, fx.car);
+  assert.equal((await before.read(fx.selection)).validForSeconds, undefined);
+  assert.equal((await publish(before, fx.receipt)).state, "published");
+
+  // The upgrade: the new page is installed, and the signed list names both.
+  signed = [fx.rootCid, next.rootCid];
+  const after = await open(next, car);
+  for (let n = 1; n <= 8; n++) {
+    now += day;
+    assert.equal((await after.renewIfDue()).outcome, "renewed", `day ${n}`);
+  }
+  assert.deepEqual(renewed, Array(8).fill(fx.rootCid));
+  assert.deepEqual(published, [fx.rootCid], "nothing was published without the owner");
+  const waiting = await after.read(fx.selection);
+  assert.equal(waiting.published?.rootCid, fx.rootCid);
+  assert.equal(waiting.checkedListener?.rootCid, next.rootCid);
+  assert.equal(waiting.validForSeconds, IPNS_PUBLISH_TTL_SECONDS);
+
+  // The record did not read back as the new page, so the old one still counts.
+  refuse = true;
+  assert.equal((await publish(after, next)).state, "unavailable");
+  refuse = false;
+  now += day;
+  await after.renewIfDue();
+  assert.equal(renewed.at(-1), fx.rootCid);
+
+  // Neither the saved state alone nor an unreadable policy renews a page.
+  now += day;
+  const count = renewed.length;
+  assert.equal((await (await open(next, car, false)).renewIfDue()).outcome, "skipped");
+  for (const list of [[next.rootCid], undefined]) {
+    signed = list;
+    assert.deepEqual(await after.renewIfDue(), { outcome: "skipped", reason: "receipt_mismatch" });
+  }
+  assert.equal(renewed.length, count);
+  now += 7 * day;
+  assert.equal((await after.read(fx.selection)).validForSeconds, 0);
+
+  signed = [fx.rootCid, next.rootCid];
+  assert.equal((await publish(after, next)).state, "published");
+  renewed.length = 0;
+  for (let n = 0; n < 2; n++) {
+    now += day;
+    assert.equal((await after.renewIfDue()).outcome, "renewed");
+  }
+  assert.deepEqual(renewed, [next.rootCid, next.rootCid]);
+});
