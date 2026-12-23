@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { signRecord } from "../deploy/linux/installed-records.ts";
+import { isStaleSafeError } from "../deploy/linux/web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import { executeWeb2StatePreservingUpgrade } from "../deploy/linux/web2-state-preserving-upgrade.ts";
@@ -113,4 +114,40 @@ test("the upgrade refuses a full disk before it changes anything, and never once
   await assert.rejects(upgrade(roomy, "stopped"), /injected_crash/);
   assert.equal(await phase(), "stopped");
   assert.equal((await upgrade(full)).generation, 2);
+});
+
+// Ways the wait for a late network can fail:
+// 1. A late safe block ends the upgrade at once, although there is time.
+// 2. The wait goes past the last moment that was signed, or begins unasked.
+// 3. Something changed on the server before the network was recent enough.
+test("the upgrade waits for a late safe block before it changes anything, and only within its time", async t => {
+  const f = await createDisposableInstallationFixture(t);
+  const sign = async <T>(body: T) => signRecord(body, f.trust, f.signingKey);
+  const upgrade = async (waitForChainUntil?: number) => {
+    // The clock is ahead of the chain for three seconds from the first question,
+    // so the newest safe block is too old. Whoever asks again after five gets in.
+    let asked: number | undefined;
+    const now = () => f.chain.now() + (Date.now() - (asked ??= Date.now()) < 3000 ? 10_000n : 0n);
+    const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      return await executeWeb2StatePreservingUpgrade({
+        lease: control.lease, trust: f.trust, now: Date.now,
+        chain: { ...f.chain, now },
+        ...(waitForChainUntil === undefined ? {} : { waitForChainUntil }),
+        priorPolicy: f.priorPolicy, successorBootstrap: f.gen2Bootstrap, successorPolicy: f.successorPolicy,
+        controllerApproval: f.gen2Approval, allowHeadlessWithoutServiceBoot: true,
+        readback: { expectedPostId: f.postId, timeoutMs: 25_000 },
+        signRelease: sign, signApplicationRelease: sign, signAdmission: sign, signProfile: sign,
+      });
+    } finally {
+      await control.closeControl();
+    }
+  };
+  const before = (await f.docker.readState()).counts;
+  for (const until of [undefined, Date.now()]) {
+    await assert.rejects(upgrade(until), isStaleSafeError);
+    assert.deepEqual((await f.docker.readState()).counts, before);
+    await assert.rejects(lstat(join(f.dirs.plan, "web2-upgrade-journal.json")), { code: "ENOENT" });
+  }
+  assert.equal((await upgrade(Date.now() + 120_000)).generation, 2);
 });

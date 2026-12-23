@@ -64,7 +64,7 @@ export async function readShippedRelease(release: Web2ShippedRelease) {
   };
   const index = object(await pinned("shipment.json", release.shipmentSha256));
   exact(index, ["schema", "files"]);
-  // Kind 2 also carries the client of paid Live, which needs its own approval.
+  // Kind 2 also carries a staged client, which needs its own approval. Paid Live does not use it.
   insist(index.schema === "pirate.web2-release-shipment/1", "web2_prepare_shipment_kind_unsupported", 409);
   exact(object(index.files), FILES);
   const files = index.files as Record<string, { sha256: string }>;

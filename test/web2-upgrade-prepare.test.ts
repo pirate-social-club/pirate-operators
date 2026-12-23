@@ -3341,6 +3341,16 @@ describe("Web2 owner upgrade approval", () => {
 
     assert.equal((await approval.approve(body)).state, "approved");
     const saved = await verifyOwnerUpgradeApproval(cfg, options);
+    // The command waits by itself while the safe block is too old.
+    let asked = 0;
+    const late = Object.assign(Object.create(client) as typeof client, {
+      getBlock: async (which: Parameters<typeof client.getBlock>[0]) => {
+        const block = await client.getBlock(which);
+        return ++asked <= 4 ? { ...block, timestamp: block.timestamp - 1_000_000n } : block;
+      },
+    });
+    assert.deepEqual(await verifyOwnerUpgradeApproval(cfg, { ...options, client: late, retryMs: 1 }), saved);
+    assert.equal(asked, 6, "two late answers of two reads, then a good one");
     now = fx.approvalBody.restartDeadlineAt;
     await assert.rejects(verifyOwnerUpgradeApproval(cfg, options), /web2_upgrade_approval_expired/);
     now = BASE_TIME;

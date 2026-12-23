@@ -150,6 +150,7 @@ import {
   authenticateWeb2InstallEnrollment,
   registrationRecordedOnInclusion,
   ownWeb2ChainAuthority,
+  waitForSafeBlock,
   type Web2ChainAuthority,
   type Web2HostAdmission,
   type Web2InstallPlan,
@@ -319,6 +320,8 @@ export interface Web2StatePreservingUpgradeInputs {
   trust: TrustAnchor;
   chain: Web2ChainAuthority;
   now: () => number;
+  /** Until when a safe block that is too old is waited for. Absent: not at all. */
+  waitForChainUntil?: number;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -3457,92 +3460,100 @@ async function runWeb2StatePreservingUpgrade(
       ? web2PrivatePracticeRevisionBinding(activePrivatePractice.body.privatePractice)
       : undefined;
   let registrationWitness: Hex | undefined;
-  const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
-    {
-      ...chain,
-      initialSetup: false,
-      registrationMayMove: registrationRecordedOnInclusion(originalPlan),
-      ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
-    },
-    originalPlan.draft,
-    (raw) => {
-      if (needsRegistrationWitness(originalPlan.draft))
-        registrationWitness = raw;
-    },
-  );
-  insist(
-    freshInstallEnrollment.schema === "pirate.linux-web2-enrollment-evidence/1",
-    "web2_upgrade_registration_not_confirmed",
-    409,
-  );
-  const freshEvidence = freshInstallEnrollment;
-  if (activePrivatePractice) {
+  // Both reads belong together: the approval is checked at the block that the
+  // registration was read at, so a late safe block needs both again.
+  const authorize = async () => {
+    const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
+      {
+        ...chain,
+        initialSetup: false,
+        registrationMayMove: registrationRecordedOnInclusion(originalPlan),
+        ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
+      },
+      originalPlan.draft,
+      (raw) => {
+        if (needsRegistrationWitness(originalPlan.draft))
+          registrationWitness = raw;
+      },
+    );
     insist(
-      freshEvidence.configurationRevision ===
-        activePrivatePractice.body.configurationRevision &&
-        /^[a-f0-9]{64}$/.test(freshEvidence.configurationSha256) &&
-        `0x${freshEvidence.configurationSha256}` ===
-          activePrivatePractice.body.configurationSha256,
-      "web2_upgrade_private_practice_activation_changed",
+      freshInstallEnrollment.schema === "pirate.linux-web2-enrollment-evidence/1",
+      "web2_upgrade_registration_not_confirmed",
       409,
     );
-  }
-  if (
-    originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
-  ) {
-    const revMatches = privatePracticeRevision
-      ? freshEvidence.configurationRevision ===
-          originalPlan.enrollment.configurationRevision
-        ? freshEvidence.configurationSha256 ===
-          originalPlan.enrollment.configurationSha256
-        : Number.isSafeInteger(freshEvidence.configurationRevision) &&
-          freshEvidence.configurationRevision >= 2 &&
-          freshEvidence.configurationRevision >
-            originalPlan.enrollment.configurationRevision &&
-          (privatePracticeRevision.configurationRevision === undefined ||
-            freshEvidence.configurationRevision ===
-              privatePracticeRevision.configurationRevision) &&
-          freshEvidence.configurationSha256 !==
+    const freshEvidence = freshInstallEnrollment;
+    if (activePrivatePractice) {
+      insist(
+        freshEvidence.configurationRevision ===
+          activePrivatePractice.body.configurationRevision &&
+          /^[a-f0-9]{64}$/.test(freshEvidence.configurationSha256) &&
+          `0x${freshEvidence.configurationSha256}` ===
+            activePrivatePractice.body.configurationSha256,
+        "web2_upgrade_private_practice_activation_changed",
+        409,
+      );
+    }
+    if (
+      originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
+    ) {
+      const revMatches = privatePracticeRevision
+        ? freshEvidence.configurationRevision ===
+            originalPlan.enrollment.configurationRevision
+          ? freshEvidence.configurationSha256 ===
             originalPlan.enrollment.configurationSha256
-      : freshEvidence.configurationRevision ===
-          originalPlan.enrollment.configurationRevision &&
-        freshEvidence.configurationSha256 ===
-          originalPlan.enrollment.configurationSha256;
-    insist(
-      freshEvidence.transactionHash === originalPlan.enrollment.transactionHash &&
-        freshEvidence.registrationBlock ===
-          originalPlan.enrollment.registrationBlock &&
-        freshEvidence.registrationBlockHash ===
-          originalPlan.enrollment.registrationBlockHash &&
-        revMatches,
-      "web2_upgrade_registration_lineage_changed",
-      409,
-    );
-  }
+          : Number.isSafeInteger(freshEvidence.configurationRevision) &&
+            freshEvidence.configurationRevision >= 2 &&
+            freshEvidence.configurationRevision >
+              originalPlan.enrollment.configurationRevision &&
+            (privatePracticeRevision.configurationRevision === undefined ||
+              freshEvidence.configurationRevision ===
+                privatePracticeRevision.configurationRevision) &&
+            freshEvidence.configurationSha256 !==
+              originalPlan.enrollment.configurationSha256
+        : freshEvidence.configurationRevision ===
+            originalPlan.enrollment.configurationRevision &&
+          freshEvidence.configurationSha256 ===
+            originalPlan.enrollment.configurationSha256;
+      insist(
+        freshEvidence.transactionHash === originalPlan.enrollment.transactionHash &&
+          freshEvidence.registrationBlock ===
+            originalPlan.enrollment.registrationBlock &&
+          freshEvidence.registrationBlockHash ===
+            originalPlan.enrollment.registrationBlockHash &&
+          revMatches,
+        "web2_upgrade_registration_lineage_changed",
+        409,
+      );
+    }
 
-  const successorPlanBody: Web2InstallPlan = {
-    schema: "pirate.linux-web2-install-plan/1",
-    planId: originalPlan.planId,
-    installationId: lease.installationId,
-    durableScope: successorPolicy.graph.durableScope,
-    generation: successorPolicy.generation,
-    draft: originalPlan.draft,
-    releaseArtifactDigest: bootstrap.artifactDigest,
-    releaseSourceDigest: bootstrap.sourceDigest,
-    ...(originalPlan.publishingAttachmentDigest
-      ? { publishingAttachmentDigest: originalPlan.publishingAttachmentDigest }
-      : {}),
-    targetDigest,
-    hostFingerprint: successorPolicy.hostFingerprint,
-    enrollment: freshEvidence,
-    registrationAuthority: originalPlan.registrationAuthority,
+    const successorPlanBody: Web2InstallPlan = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId: originalPlan.planId,
+      installationId: lease.installationId,
+      durableScope: successorPolicy.graph.durableScope,
+      generation: successorPolicy.generation,
+      draft: originalPlan.draft,
+      releaseArtifactDigest: bootstrap.artifactDigest,
+      releaseSourceDigest: bootstrap.sourceDigest,
+      ...(originalPlan.publishingAttachmentDigest
+        ? { publishingAttachmentDigest: originalPlan.publishingAttachmentDigest }
+        : {}),
+      targetDigest,
+      hostFingerprint: successorPolicy.hostFingerprint,
+      enrollment: freshEvidence,
+      registrationAuthority: originalPlan.registrationAuthority,
+    };
+    await checkRegisteredInstallApproval(
+      chain,
+      originalPlan.draft,
+      buildPlanSummary(successorPlanBody),
+      captured.controllerApproval,
+      freshEvidence,
+    );
+    return { freshEvidence, successorPlanBody };
   };
-  await checkRegisteredInstallApproval(
-    chain,
-    originalPlan.draft,
-    buildPlanSummary(successorPlanBody),
-    captured.controllerApproval,
-    freshEvidence,
+  const { freshEvidence, successorPlanBody } = await waitForSafeBlock(
+    authorize, inputs.waitForChainUntil, checkLive,
   );
 
   // Verify previous generation continuity (either gen 1 original or an existing committed upgrade).
