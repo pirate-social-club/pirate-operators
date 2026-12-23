@@ -35,6 +35,7 @@ const actions = [
   "audio",
   "authorize",
   "ready",
+  "wake",
 ] as const;
 export type CanonicalAction = (typeof actions)[number];
 interface RequestPayload {
@@ -183,6 +184,8 @@ export async function authorizeCanonicalRequest(
     insist(payload.signer === profile.signer || payload.signer === config.policies.moderationSigner,
       "canonical_caller_forbidden", 403);
     insist(payload.action !== "ready" || payload.signer === config.policies.moderationSigner,
+      "canonical_caller_forbidden", 403);
+    insist(payload.action !== "wake" || payload.signer === profile.signer,
       "canonical_caller_forbidden", 403);
   }
   insist(

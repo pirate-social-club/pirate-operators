@@ -196,7 +196,7 @@ import { createPublicResults, publicConfiguration, publicSongFeed } from "./publ
 import { saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
 import { warmDuring, warmPublicResults } from "./public-result-warmup.ts";
-import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
+import { runCommunityJob, recoverCommunityJobs, wakeAfterRecognition } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
 import {
   instrumentalResponse,
@@ -1387,7 +1387,8 @@ async function communityFetchBusiness(
       const runtime = ports.releaseRuntime?.(config) ??
         firstSongRuntime(env, config, () => configuration(true), deployment);
       insist(runtime.catalog, "canonical_community_unconfigured", 503);
-      return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed", config);
+      return communityCanonicalFetch(request, runtime.catalog, local ? "community-pinner" : "managed", config,
+        (jobId) => wakeAfterRecognition(env.DB, env.JOBS, jobId));
     }
     if (
       ports.privateDance &&
