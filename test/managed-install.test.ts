@@ -406,8 +406,8 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   await f.db.prepare("DROP TABLE unexpected").run();
   loseReadiness = true;
   await assert.rejects(run("init-seal"), /interrupted after provisioning/);
-  const empty_ = JSON.parse(await readFile(join(stateDir, "empty-databases.json"), "utf8"));
-  assert(empty_.publishing.includes("spending_budgets") && empty_.recognition.includes("shared_recognition_reservations"));
+  const proven = JSON.parse(await readFile(join(stateDir, "empty-databases.json"), "utf8"));
+  assert(proven.publishing.includes("spending_budgets") && proven.recognition.includes("shared_recognition_reservations"));
   for (const name of ["initialized", "sealed"])
     await assert.rejects(lstat(join(stateDir, name + ".json")), { code: "ENOENT" });
   assert.equal((await f.db.prepare("SELECT count(*) n FROM spending_budgets").first())?.n, 5);

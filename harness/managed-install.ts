@@ -107,6 +107,7 @@ async function custodyProof(config: InstallConfig, loaded: LoadedManagedWeb2Pack
 /** The signed package says that both journals start from an empty database.
  * Prove it for every table, not only for those that the preparation fills. */
 async function proveEmpty(pub: D1Database, rec: D1Database, loaded: LoadedManagedWeb2Package) {
+  insist(loaded.publishing.journal.epoch !== loaded.recognition.journal.epoch, "install_journal_epoch_reused", 409);
   const prove = async (service: "publishing" | "recognition", db: D1Database) => {
     const { epoch, restoreAnchorSha256 } = loaded[service].journal, session = db.withSession("first-primary");
     insist(restoreAnchorSha256 === emptyStartAnchor(service, epoch), "install_restore_anchor_changed", 409);
