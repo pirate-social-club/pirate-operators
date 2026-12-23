@@ -5,7 +5,7 @@ import type {
 } from "../api-contract.ts";
 import type { SongSubmissionView } from "./reference/src/features/posts/media-submission/projection.ts";
 import type { SongObservationSource } from "./reference/src/features/posts/song-submission/song-observation-machine.ts";
-import { RUNNING_PHASES, songSavedOnServer, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
+import { RUNNING_PHASES, songFailureSentence, songSavedOnServer, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 export type { SongUploadProgress };
 import {
@@ -39,6 +39,7 @@ import {
   savedCover,
   storeCover,
   validCover,
+  type CoverSource,
   type SavedCover,
 } from "./community-song-cover.ts";
 
@@ -68,6 +69,7 @@ export interface SongReleaseInput {
   instrumental: File;
   vocals: File;
   cover?: File | null;
+  coverSource?: CoverSource;
   allowsDerivatives?: boolean | null;
 }
 export type SongCommand =
@@ -108,6 +110,9 @@ export interface CommunitySongDraft {
   stems: { instrumental: boolean; vocals: boolean };
   pending: SongCommand | null;
   job?: CommunityJobView;
+  /** Edit song was pressed: only what the form held, with nothing sent under
+   * this request key. The form is open, and the next Post saves it anew. */
+  editing?: true;
 }
 type StoredSongCover = Omit<SavedCover, "file"> & {
   file: File | StoredFileBytes | null;
@@ -747,10 +752,10 @@ export class CommunitySongController {
   }
   /** Save the song in this browser, or check the form against the saved copy. */
   private async saveInput(input?: SongReleaseInput) {
-    if (!this.record) {
+    if (!this.record || this.record.editing) {
       if (!input) throw new SongFormError("Add the full song, instrumental and vocals.");
       const captured = await this.capture(input);
-      const cover = await savedCover(undefined, input.cover);
+      const cover = await savedCover(undefined, input.cover, input.coverSource);
       this.assertActive();
       await this.save({
         version: "pirate.community-song-draft/1",
@@ -772,19 +777,22 @@ export class CommunitySongController {
         next.hashes.vocals !== this.record.hashes.vocals
       )
         throw new SongFormError(
-          "Finish your saved song, or start again.",
+          "Finish your saved song, or edit it.",
         );
-      const cover = await savedCover(this.record.cover, input.cover);
+      const cover = await savedCover(this.record.cover, input.cover, input.coverSource);
       if (cover !== this.record.cover && !this.record.jobId)
         await this.save({ ...this.record, cover });
     }
   }
   /** Run one step that writes. `held` is whether the caller was looking at a
-   * saved copy: if it has gone since, nothing new is started from that form. */
+   * saved copy: if it has gone since, or another tab has given it up to edit
+   * the song, nothing new is started by that press. */
   private write<T>(work: () => Promise<T>) {
-    const held = this.record !== null;
+    const held = this.record;
     return this.exclusive(async () => {
       if (held && !this.record) throw new SavedCopyGone();
+      if (held && !held.editing && this.record?.editing)
+        throw new SongFormError("This song was changed in another tab.");
       if (this.record) this.reportUploadProgress(this.record);
       else this.progress({ completedFiles: 0, totalFiles: 3 });
       try {
@@ -834,7 +842,7 @@ export class CommunitySongController {
   }
   publish() {
     return this.exclusive(async () => {
-      if (!this.record) throw new Error("Prepare the saved release first.");
+      if (!this.record || this.record.editing) throw new Error("Prepare the saved release first.");
       if (!this.require().jobId) await this.publishSaved();
       return this.observeSaved();
     });
@@ -1032,22 +1040,42 @@ export class CommunitySongController {
       retry: (signal) => this.resume(signal),
     };
   }
-  /** Give up a saved song that was never sent to be published. */
-  discard() {
+  /** Edit song: give up what was sent, and keep what the form holds, so that a
+   * reload finds it. Only for a song that was never sent to be published, or
+   * that ended with a reason proving it was not. Another tab may have finished
+   * with it since, or saved a newer song: neither is this tab's to edit. */
+  edit(cover: File | null | undefined, source?: CoverSource) {
+    const held = this.record;
     return this.exclusive(async () => {
-      if (!this.record) return;
+      if (!this.record) throw new SavedCopyGone();
+      if (held && held.requestId !== this.record.requestId)
+        throw new SongFormError("This song was changed in another tab.");
+      const { submissionId, postId, jobId, job, cover: before, ...kept } = this.record;
+      const refused =
+        !!job && ["held", "failed"].includes(job.phase) && job.posted !== true &&
+        !kept.pending && songFailureSentence(job.errorCode) !== null;
       // A publish request whose reply was lost may still post the song.
-      if (this.record.jobId || this.record.pending === "seal")
-        throw new SongFormError("This song was already sent. Check it again.");
-      await this.store.remove();
-      this.record = null;
-      if (this.owner.active() && this.operationGeneration === this.generation)
-        this.changed(null);
+      if (jobId ? !refused : kept.pending === "seal")
+        throw new SongFormError("This song was already sent.");
+      const chosen = await savedCover(undefined, cover, source);
+      await this.save({
+        ...kept,
+        requestId: crypto.randomUUID(),
+        ...(chosen ? { cover: chosen } : {}),
+        master: false,
+        stems: { instrumental: false, vocals: false },
+        pending: null,
+        editing: true,
+      });
     });
   }
   close() {
+    const held = this.record;
     return this.exclusive(async () => {
-      const draft = this.require();
+      if (!this.record) throw new SavedCopyGone();
+      const draft = this.record;
+      // Another tab's newer song stays where it is.
+      if (held && held.requestId !== draft.requestId) throw new SavedCopyGone();
       const ended =
         !!draft.job && ["held", "failed", "published"].includes(draft.job.phase) && !draft.pending;
       // A song that is already on the chain needs nothing more from this browser.

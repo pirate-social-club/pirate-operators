@@ -80,6 +80,13 @@ export function validateSendIntent(
   checkRewardPayment(p, "pay");
   return intent;
 }
+/** The wallet was opened for this send, and not every request in it was
+ * declined without a transaction. It may have been sent. */
+export function sendUnsettled(p: WalletSendIntentV1["payment"]) {
+  return p.everDispatched &&
+    !(p.transactionHash === null && p.attempts.length > 0 &&
+      p.attempts.every((each) => each.outcome === "cancelled" && each.transactionHash === null));
+}
 export function sameSendIntent(
   view: RewardWalletView,
   before: WalletSendIntentV1,

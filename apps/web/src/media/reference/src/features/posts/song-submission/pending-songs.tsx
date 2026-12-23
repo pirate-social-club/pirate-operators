@@ -9,23 +9,20 @@ import {
   Type,
   cn,
 } from "../../../../../../design-system.ts";
-import type {
-  SongPublishProgress,
-  SongSubmissionView,
-} from "../media-submission/projection.ts";
+import type { SongSubmissionView } from "../media-submission/projection.ts";
 import {
+  SONG_FAILED_HEADING,
   SONG_ON_HOLD_HEADING,
   SONG_ON_HOLD_TEXT,
   SONG_PAUSED_HEADING,
   SONG_PAUSED_TEXT,
   SONG_POSTED_HEADING,
   SONG_POSTED_TEXT,
-  SONG_SAVED_HEADING,
-  SONG_SAVED_TEXT,
+  SONG_UNCONFIRMED_HEADING,
+  SONG_UNKNOWN_END_TEXT,
   songFailureMessage,
   songOnHold,
   songPaused,
-  songPosted,
   songSaved,
 } from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
@@ -33,7 +30,6 @@ import type { SongSubmissionItem } from "./song-submission-store.tsx";
 export interface PendingSongsProps {
   readonly items: readonly SongSubmissionItem[];
   readonly onCheck: (submissionId: string) => void;
-  readonly onRetry: (submissionId: string) => void;
   readonly onRetryOriginal?: (submissionId: string) => void;
   readonly onBindOriginal?: (submissionId: string, link: string) => void;
   readonly onDismiss: (submissionId: string) => void;
@@ -53,16 +49,16 @@ export function pendingSongStatusSelector(submissionId: string): string {
 /**
  * What a submitted song says until it is public. One plain line: the server's
  * steps are not steps the author takes, and a pause the server clears by itself
- * is not news. Only the progress bar moves.
+ * is not news.
  */
-export const SONG_PUBLISHING_TEXT = "Publishing your song";
+export const SONG_PUBLISHING_TEXT = "Posting your song";
 
 /** Reads of the song's state are going unanswered; they repeat by themselves. */
 export const SONG_UNREACHABLE_TEXT = "Can’t reach the server. Still trying.";
 
 export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower fees.";
 
-export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
+export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for funds to post.";
 
 /** The community was set up minutes ago. Nothing is published before the network
  * confirms it for good, and then the song goes on by itself. */
@@ -92,71 +88,9 @@ export function songProcessingStatusText(view: SongSubmissionView): string {
   return songWaitText(view) ?? `${SONG_PUBLISHING_TEXT}.`;
 }
 
-export function songProcessingAriaValueText(view: SongSubmissionView): string {
-  return songWaitText(view) ?? SONG_PUBLISHING_TEXT;
-}
-
 /** The song is with the server and will be public without the author acting. */
 export function songPublishing(view: SongSubmissionView): boolean {
   return view.status === "processing" || view.status === "reconciling";
-}
-
-/** How many phases stand in for a server that sends no step count. */
-const SONG_PROCESSING_PHASES = 4;
-
-/**
- * How far the server is with this song, or null when that is not known. A
- * server that sends no step count still names a coarse phase while it works.
- */
-export function songProgress(
-  view: SongSubmissionView,
-): SongPublishProgress | null {
-  if (view.status !== "processing" && view.status !== "reconciling")
-    return null;
-  if (view.progress !== undefined) return view.progress;
-  if (view.status === "reconciling") return null;
-  const total = SONG_PROCESSING_PHASES;
-  switch (view.phase) {
-    case "reserve":
-    case "awaiting_upload":
-    case "finalize":
-      return { completed: 0, total };
-    case "analysis":
-      return { completed: 1, total };
-    case "decision":
-      return { completed: 2, total };
-    case "publish":
-      return { completed: 3, total };
-  }
-}
-
-/** The server's progress on one song. Nothing is drawn while it is unknown. */
-export function SongProgressBar(props: {
-  readonly view: SongSubmissionView;
-  readonly class?: string;
-}): JSX.Element {
-  return (
-    <Show when={songProgress(props.view)}>
-      {(progress) => (
-        <div
-          aria-label="Song publishing"
-          aria-valuemax={progress().total}
-          aria-valuemin={0}
-          aria-valuenow={progress().completed}
-          aria-valuetext={songProcessingAriaValueText(props.view)}
-          class={cn("h-1 overflow-hidden rounded-full bg-muted", props.class)}
-          role="progressbar"
-        >
-          <div
-            class="h-full rounded-full bg-primary"
-            style={{
-              width: `${(progress().completed / progress().total) * 100}%`,
-            }}
-          />
-        </div>
-      )}
-    </Show>
-  );
 }
 
 function songTitle(title: string): string {
@@ -167,12 +101,11 @@ function songTitle(title: string): string {
 function attention(
   view: SongSubmissionView,
 ): { readonly text: string; readonly tone: "status" | "alert" } | null {
-  if (songPosted(view))
-    return { text: `${SONG_POSTED_HEADING}. ${SONG_POSTED_TEXT}`, tone: "status" };
   if (songSaved(view))
-    return { text: `${SONG_SAVED_HEADING}. ${SONG_SAVED_TEXT}`, tone: "status" };
+    return { text: `${SONG_POSTED_HEADING}. ${SONG_POSTED_TEXT}`, tone: "status" };
   if (songPaused(view))
     return { text: `${SONG_PAUSED_HEADING}. ${SONG_PAUSED_TEXT}`, tone: "status" };
+  const failed = songFailureMessage(view);
   switch (view.status) {
     case "manual_review":
       // Never reached here: a held song is reported as failed.
@@ -187,11 +120,11 @@ function attention(
       };
     case "processing_failed":
       return {
-        text: view.retryable
-          ? "Publishing stopped before this song was public."
-          : songOnHold(view)
-            ? `${SONG_ON_HOLD_HEADING}. ${SONG_ON_HOLD_TEXT}`
-            : songFailureMessage(view) ?? "This song couldn’t be published.",
+        text: songOnHold(view)
+          ? `${SONG_ON_HOLD_HEADING}. ${SONG_ON_HOLD_TEXT}`
+          : failed
+            ? `${SONG_FAILED_HEADING}. ${failed}`
+            : `${SONG_UNCONFIRMED_HEADING}. ${SONG_UNKNOWN_END_TEXT}`,
         tone: "alert",
       };
     case "blocked":
@@ -211,8 +144,7 @@ function attention(
 
 /**
  * The author's own songs that the server has accepted and not yet published,
- * shown at the top of the feed where the song will be. Each shows how far the
- * server is.
+ * shown at the top of the feed where the song will be.
  */
 export function PendingSongs(props: PendingSongsProps): JSX.Element {
   return (
@@ -232,10 +164,6 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
         const postHref = () => {
           const view = item().view;
           return view.status === "published" ? view.postHref : null;
-        };
-        const retryable = () => {
-          const view = item().view;
-          return view.status === "processing_failed" && view.retryable;
         };
         const publishing = () =>
           songPublishing(item().view) && !songSaved(item().view) && !songPaused(item().view);
@@ -306,7 +234,6 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                   >
                     {songProcessingStatusText(item().view)}
                   </Type>
-                  <SongProgressBar class="mt-2" view={item().view} />
                 </Show>
               </div>
             </div>
@@ -415,18 +342,6 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                   <Type id={statusId} variant="caption">
                     {current().text}
                   </Type>
-                  <Show when={retryable()}>
-                    <Button
-                      disabled={item().rerunning}
-                      loading={item().rerunning}
-                      onClick={() => props.onRetry(item().submissionId)}
-                      size="sm"
-                      type="button"
-                      variant="outline"
-                    >
-                      Try again
-                    </Button>
-                  </Show>
                   <Show when={item().view.status !== "manual_review"}>
                     <Button
                       onClick={() => props.onDismiss(item().submissionId)}

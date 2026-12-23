@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, onSettled, Show } from "solid-js";
+import { createMemo, createSignal, onCleanup, onSettled, Show, untrack } from "solid-js";
 import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
 import { Button, Input } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
@@ -84,6 +84,7 @@ function PaidLiveHost(props: HostProps) {
   const [problem, setProblem] = createSignal("");
   const [waiting, setWaiting] = createSignal("");
   const [releaseNotice, setReleaseNotice] = createSignal("");
+  const [released, setReleased] = createSignal<string>();
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
   const [reservation, setReservation] = createSignal<Reservation>();
@@ -136,7 +137,13 @@ function PaidLiveHost(props: HostProps) {
     setLoaded(true);
   }
   onSettled(() => { void run(() => recover(true)); });
+  /** The order being paid has the whole screen. A released one gives it back. */
+  const paying = createMemo(() => {
+    const handle = reservation()?.handle;
+    return handle !== undefined && handle !== released() ? handle : undefined;
+  });
   function renew() {
+    setReleased(reservation()?.handle);
     setReleaseNotice("Your storage no longer covers a replay. Your payment is still recorded.");
     void perform(() => recover());
   }
@@ -196,7 +203,7 @@ function PaidLiveHost(props: HostProps) {
       }} />;
   }
 
-  return <Show when={capture()} keyed fallback={
+  return <Show when={capture()} keyed fallback={<Show when={paying()} keyed fallback={
     <section aria-label="Live setup" class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
       <div class="flex items-center justify-between gap-3">
         <h1 class="text-xl font-semibold">Set up a live stream</h1>
@@ -233,16 +240,10 @@ function PaidLiveHost(props: HostProps) {
         }>
           {row => <>
             <h2 class="break-words font-semibold">{row.setup.title}</h2>
-            <Show when={row.handle} keyed fallback={
-              <Button disabled={busy()} onClick={() => void perform(() => issue(row.setup))}>Show payment link</Button>
+            <Show when={!row.handle} fallback={
+              <Button disabled={busy()} onClick={() => void perform(() => recover())}>Try again</Button>
             }>
-              {handle => <>
-                <ShareLink label="Payment link" route="live-payment" handle={handle} />
-                <LiveOrder handle={handle} community={row.setup.communityId} client={client}
-                  payer={props.host.mossAddress} current={currentToken}
-                  released={renew}
-                  ready={tx => setCapture({setup: row.setup, handle, tx})} />
-              </>}
+              <Button disabled={busy()} onClick={() => void perform(() => issue(row.setup))}>Show payment link</Button>
             </Show>
           </>}
         </Show>
@@ -251,5 +252,14 @@ function PaidLiveHost(props: HostProps) {
       <Show when={!problem() && line()}><p role="status">{line()}</p></Show>
       <Show when={problem()}><p role="alert">{problem()}</p></Show>
     </section>
-  }>{camera}</Show>;
+  }>
+    {handle => {
+      const { setup } = untrack(reservation)!;
+      return <LiveOrder handle={handle} community={setup.communityId} client={client}
+        payer={props.host.mossAddress} current={currentToken} leave={props.onClose}
+        share={{ title: setup.title, warning: captureNotice() }}
+        released={renew}
+        ready={tx => setCapture({setup, handle, tx})} />;
+    }}
+  </Show>}>{camera}</Show>;
 }

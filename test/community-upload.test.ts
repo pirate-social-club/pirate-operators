@@ -204,6 +204,24 @@ test("R2 checksum-validated upload seals once and retries never allocate another
   }
 });
 
+test("the same Post sent again after every lost answer is one song and one job", async () => {
+  const f = await fixture();
+  try {
+    // The whole Post, as the page repeats it: each request, with the same key.
+    const post = async (now: number) => {
+      const row = await reserveSubmission(f.db, f.session, profile, input, "one-post-one-key", now);
+      await uploadAudio(f.db, f.media, f.session.account_id, row.submission_id, request(), now);
+      return sealSubmission(f.db, f.media, f.session, profile, row.submission_id, now);
+    };
+    const first = await post(1001);
+    for (const later of [1002, 1060, 4000]) assert.deepEqual(await post(later), first);
+    for (const table of ["media_submissions", "publication_jobs"])
+      assert.equal(await f.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<number>("n"), 1, table);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("wrong bytes, truncated bodies and cross-account uploads cannot be sealed", async () => {
   const f = await fixture();
   try {

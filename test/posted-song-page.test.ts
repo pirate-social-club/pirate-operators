@@ -9,7 +9,7 @@
 // - the link does not appear once the community lists the song.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { songPosted } from "../apps/web/src/media/reference/src/features/posts/song-submission/song-failure.ts";
+import { songSaved } from "../apps/web/src/media/reference/src/features/posts/song-submission/song-failure.ts";
 import { page } from "./fixtures/song-page.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -39,7 +39,7 @@ test("the page says posted from the confirmed receipt on, and links the song onc
       const now = await answer(jobId), { controller } = await open(jobId), view = await controller.observe();
       if (!("posted" in now)) {
         seen.before++;
-        assert.equal(songPosted(view), false, `${now.phase}: not posted before the receipt`);
+        assert.equal(songSaved(view), false, `${now.phase}: not posted before the receipt`);
         assert.notEqual(view.status, "published", now.phase);
         return run();
       }
