@@ -912,8 +912,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     navigateInApp("/#/");
   }
-  /** `keep: false` is for a sign-in that has just replaced the old session. */
-  async function refreshSession({ keep = true } = {}) {
+  let newestRead: Promise<void> | undefined;
+  /** A later read takes the place of this one, so whoever waits, waits for it.
+   * `keep: false` is for a sign-in that has just replaced the old session. */
+  async function refreshSession(options?: { keep?: boolean }) {
+    let read = (newestRead = readSession(options));
+    await read;
+    while (read !== newestRead) await (read = newestRead);
+  }
+  async function readSession({ keep = true } = {}) {
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
