@@ -185,8 +185,10 @@ export class RewardPayments {
         this.store.profile.payoutWallet,
       ),
     );
+    // The ID is proven unused at a safe block. A newer block can be replaced, and
+    // the payment then lands at a height that this record would refuse for good.
     const minimumBlock = (
-      rewardAmount(await this.chain.position(this.store.profile)) + 1n
+      rewardAmount(await this.chain.confirmedPosition(this.store.profile)) + 1n
     ).toString();
     const guardNonce = paymentGuardNonce(
       this.store.program,

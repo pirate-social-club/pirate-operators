@@ -6,9 +6,10 @@ import {
   rewardTestProfile,
 } from "./manual-rewards-fixture.ts";
 
-async function ready() {
+async function ready(latest?: string) {
   const f = await manualRewardsFixture();
   try {
+    if (latest) f.chain.position = async () => latest;
     const [learner] = f.principals;
     await f.settle("offer_0001", "1");
     const intent = await f.claims.intent(learner);
@@ -178,6 +179,28 @@ test("a payment prepared for the old account call is refused by name before any 
     );
     const next = await f.payments.prepare("payment_002", learner.accountId);
     assert.equal(BigInt(next.guardNonce) >> 240n, 0x5053n);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a payment that lands below a replaced latest block still settles and frees the payout account", async () => {
+  // Safe is 100. The latest block was 105 when the payment was prepared.
+  const { f, learner, payment } = await ready("105");
+  try {
+    await f.payments.dispatch(payment.paymentId, "pay", "attempt_001");
+    const hash = rewardHash(250);
+    f.guard(payment, hash, [
+      f.receipt(hash, learner.wallet, payment.amountAtomic),
+    ]);
+    const paid = await f.payments.outcome(
+      payment.paymentId, "attempt_001", "approved", hash,
+    );
+    assert.equal(paid.state, "confirmed");
+    await assert.rejects(
+      f.payments.prepare("payment_002", learner.accountId),
+      /reward_payment_credit_limit/,
+    );
   } finally {
     await f.dispose();
   }
