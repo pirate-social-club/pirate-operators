@@ -1037,8 +1037,12 @@ function dependencies(
       return config;
     },
     ...(isWeb2Deployment(deployment) ? {
-      planningConfiguration:async()=> (await sharedViews.read(client,{communityId:deployment.directoryProfile.communityId,
-        configuration:hashJson(deployment.directoryProfile),endpoint:deployment.rpcUrl},readHistorySnapshot)).history.at(-1)!,
+      planningConfiguration:async()=> {
+        const config=(await sharedViews.read(client,{communityId:deployment.directoryProfile.communityId,
+          configuration:hashJson(deployment.directoryProfile),endpoint:deployment.rpcUrl},readHistorySnapshot)).history.at(-1)!;
+        sharedViews.planned(config.communityId,hashJson(config));
+        return config;
+      },
     } : {}),
     privateDance: isWeb2Deployment(deployment)
       ? env.DANCE_PRODUCTION_INPUTS

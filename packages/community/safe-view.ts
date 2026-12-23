@@ -228,6 +228,10 @@ export function safeViews(now: () => number = Date.now) {
       }
       if (before) this.forget(communityId);
     },
+    /** A planning read only fills the place of a live one that has not come yet. */
+    planned(communityId: string, configuration: string) {
+      if (!configurations.has(communityId)) this.seen(communityId, configuration);
+    },
     /** After a broadcast of our own, or once a newer configuration was seen. */
     forget(communityId: string) {
       forgotten++;

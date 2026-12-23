@@ -236,23 +236,25 @@ export async function observeWeb2Registration(
     "original_directory_transaction_mismatch",
   );
   const p = operation.plan.profile;
-  insist((await client.getChainId()) === p.chainId, "wrong_application_chain");
-  let receipt: Awaited<ReturnType<PublicClient["getTransactionReceipt"]>>;
-  try {
-    receipt = await client.getTransactionReceipt({
-      hash: operation.transactionHash,
-    });
-  } catch (error) {
-    if (error instanceof TransactionReceiptNotFoundError)
-      return { status: "pending" as const, original: operation };
-    throw error;
-  }
-  // Only setup opts into inclusion. A failed safe read never changes the selected tag.
-  const [safe, block, code] = await Promise.all([
+  // Asked together, judged in the order they were asked before. A head asked for
+  // beside the receipt can only be older, so it says "pending" or it is enough.
+  const [chainId, receiptResult, head] = await Promise.allSettled([
+    client.getChainId(),
+    client.getTransactionReceipt({ hash: operation.transactionHash }),
+    // Only setup opts into inclusion. A failed safe read never changes the selected tag.
     client.getBlock({ blockTag }),
-    client.getBlock({ blockNumber: receipt.blockNumber }),
-    client.getCode({ address: p.directory, blockNumber: receipt.blockNumber }),
   ]);
+  if (chainId.status === "rejected") throw chainId.reason;
+  insist(chainId.value === p.chainId, "wrong_application_chain");
+  if (receiptResult.status === "rejected") {
+    // Without a receipt nothing is known, whatever became of the head.
+    if (receiptResult.reason instanceof TransactionReceiptNotFoundError)
+      return { status: "pending" as const, original: operation };
+    throw receiptResult.reason;
+  }
+  const receipt = receiptResult.value;
+  if (head.status === "rejected") throw head.reason;
+  const safe = head.value;
   insist(
     typeof safe.number === "bigint" &&
       safe.number >= 0n &&
@@ -261,6 +263,18 @@ export async function observeWeb2Registration(
   );
   const safeNumber = safe.number,
     safeHash = sharedBytes32(safe.hash);
+  const [blockResult, codeResult, canonicalResult] = await Promise.allSettled([
+    client.getBlock({ blockNumber: receipt.blockNumber }),
+    client.getCode({ address: p.directory, blockNumber: receipt.blockNumber }),
+    receipt.blockNumber > safeNumber
+      ? undefined
+      : canonicalReceiptTransaction(client, {
+          hash: operation.transactionHash, receipt, head: safeNumber,
+        }),
+  ]);
+  if (blockResult.status === "rejected") throw blockResult.reason;
+  if (codeResult.status === "rejected") throw codeResult.reason;
+  const block = blockResult.value, code = codeResult.value;
   insist(
     code &&
       keccak256(code) === p.directoryCodeHash &&
@@ -274,9 +288,7 @@ export async function observeWeb2Registration(
   );
   if (receipt.blockNumber > safeNumber)
     return { status: "pending" as const, original: operation };
-  await canonicalReceiptTransaction(client, {
-    hash: operation.transactionHash, receipt, head: safeNumber,
-  });
+  if (canonicalResult.status === "rejected") throw canonicalResult.reason;
   async function finish() {
     const [originalBlock, confirmation] = await Promise.all([
       client.getBlock({ blockNumber: receipt.blockNumber }),

@@ -235,9 +235,13 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
       return config;
     };
     // The database's own checks run every time. Only the chain is shared.
-    const planningConfiguration = () => configurationWith((options) =>
-      sharedViews.read(client, { communityId: r.scope.communityId, configuration: hashJson(d.directoryProfile), endpoint: d.rpcUrl },
-        (reader) => readPinnedManagedCommunity(r, { ...options, client: reader })));
+    const planningConfiguration = async () => {
+      const config = await configurationWith((options) =>
+        sharedViews.read(client, { communityId: r.scope.communityId, configuration: hashJson(d.directoryProfile), endpoint: d.rpcUrl },
+          (reader) => readPinnedManagedCommunity(r, { ...options, client: reader })));
+      sharedViews.planned(config.communityId, hashJson(config));
+      return config;
+    };
     const live = { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
       maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) };
     grants.set(r.scope.communityId, {

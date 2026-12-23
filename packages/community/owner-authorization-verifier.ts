@@ -81,6 +81,10 @@ async function prove(
       503,
     );
     fresh();
+    // Only a proof that plans asks beside the signature. Before an effect the
+    // configuration stays the last look, after everything else has answered.
+    const early = v.view && v.currentConfiguration();
+    early?.catch(() => {});
     const valid = await verifyAccountTypedData(v.client,{
       data:ownerAuthorizationTypedData(record.authorization, config),
       address: config.controller as `0x${string}`,
@@ -94,7 +98,7 @@ async function prove(
       503,
     );
     insist(
-      canonical(await v.currentConfiguration()) === canonical(config),
+      canonical(await (early ?? v.currentConfiguration())) === canonical(config),
       "owner_authorization_authority_changed",
       403,
     );
