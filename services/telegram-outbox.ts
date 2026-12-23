@@ -58,6 +58,9 @@ const unconfirmedPause = (row: TelegramOutbound) =>
     ? undefined
     : UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)];
 
+/** Members whose reply was due while the bot's token no longer worked. */
+export const LOST_REPLY = "lost-reply:";
+
 export const isTerminalOutboxRow = (row: TelegramOutbound) =>
   row.state === "sent" ||
   row.state === "cancelled" ||
@@ -275,6 +278,7 @@ export class TelegramOutbox {
           break;
         }
         this.grants.store.set(key, { ...stored, state: "cancelled" });
+        if (laterToken(scope, stored.actor)) this.noteLostReply(stored);
         this.grants.store.set(headKey, head + 1);
       }
       if (!currentActor) {
@@ -302,6 +306,31 @@ export class TelegramOutbox {
       kind: "text",
       text: "The song may not have arrived. Send /download to try again, or play it on the website.",
     });
+  }
+  /** The token no longer works, so nothing can be said now. */
+  private noteLostReply(row: TelegramOutbound) {
+    if (row.payload.kind !== "pin")
+      this.grants.store.set(LOST_REPLY + actorKey(row.actor), row.actor);
+  }
+  private tellLostReply(actor: ChatActor) {
+    this.grants.store.delete(LOST_REPLY + actorKey(actor));
+    this.enqueue(actor, `lost-reply:${actor.generation}`, {
+      kind: "text",
+      text: "Send /resume to go on.",
+    });
+  }
+  /** Once the bot has a new token, tells each of these members how to go on. */
+  tellLostReplies(scope: BotScope) {
+    return this.grants.store.transaction(() =>
+      this.grants.store
+        .entries<ChatActor>(LOST_REPLY)
+        .filter(({ value }) => laterToken(scope, value))
+        .map(({ value }) => {
+          const actor = { ...value, generation: scope.generation };
+          this.tellLostReply(actor);
+          return actor;
+        }),
+    );
   }
   private cancelDependentPin(
     actor: ChatActor,
@@ -414,6 +443,7 @@ export class TelegramOutbox {
       if (scope && laterToken(value.actor, scope)) break;
       if (scope && !sameScope(value.actor, scope)) {
         this.grants.store.set(key, { ...value, state: "cancelled" });
+        if (laterToken(scope, value.actor)) this.noteLostReply(value);
         this.grants.store.set(headKey, head + 1);
         continue;
       }
@@ -554,7 +584,12 @@ export class TelegramOutbox {
               failure,
               resolvedAt: now,
             });
-            this.tellSongUnsent(row);
+            if (
+              failure === "telegram_generation_inactive" ||
+              failure === "telegram_not_connected"
+            )
+              this.noteLostReply(row);
+            else this.tellSongUnsent(row);
             const pinCancelled = this.cancelDependentPin(
               row.actor,
               row.effectId,
@@ -598,7 +633,7 @@ export class TelegramOutbox {
                 escalatedAt: now,
               },
             );
-            this.tellSongUnsent(row);
+            this.noteLostReply(row);
             const pinCancelled = this.cancelDependentPin(
               row.actor,
               row.effectId,
@@ -730,6 +765,9 @@ export class TelegramOutbox {
       // Retention can scrub a payload while a delivery is in flight. Never
       // restore a stale captured private body when its receipt returns.
       const current = this.grants.store.get<TelegramOutbound>(key)!;
+      const lost = this.grants.store.get<ChatActor>(LOST_REPLY + actorKey(row.actor));
+      // The same token works again.
+      if (lost && sameScope(lost, row.actor)) this.tellLostReply(row.actor);
       this.grants.store.set(key, {
         ...current,
         state: "sent",

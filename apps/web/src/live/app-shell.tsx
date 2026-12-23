@@ -41,6 +41,8 @@ export function CommunityAppShell(props: {
   walletPage: boolean;
   practiceOpen: boolean;
   signedIn: boolean;
+  /** Something new waits on the Notifications page. */
+  notificationsUnread?: boolean;
   ready: boolean;
   busy: boolean;
   canSignIn: boolean;
@@ -137,6 +139,7 @@ export function CommunityAppShell(props: {
       label: "Notifications",
       href: "/#/notifications",
       iconKind: "notifications",
+      unread: props.notificationsUnread,
     },
     {
       id: "profile",
@@ -388,6 +391,7 @@ export function CommunityAppShell(props: {
               <MobileFooterNav
                 forceMobile
                 showNotifications
+                notificationsUnread={props.notificationsUnread}
                 signedIn={props.signedIn}
                 accountHandle={memberHandle()}
                 userAvatarSrc={props.accountAvatarSrc}

@@ -81,7 +81,7 @@ function port(): OperatorKaraokePort {
   };
 }
 function captureDouble(initialStatus: "idle" | "error" = "error") {
-  const started = vi.fn(),
+  const started = vi.fn<() => "refused" | void>(),
     disposed = vi.fn();
   let updateState: (state: KaraokeCaptureState) => void = () => {};
   let receive: UseKaraokeCaptureOptions["onMessage"];
@@ -92,6 +92,12 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
     micError: null,
     error: { code: "connection_lost", message: "Connection lost" },
   });
+  const refuseMicrophone = () =>
+    updateState({
+      ...errored(),
+      micError: { code: "permission_denied", message: "Permission denied" },
+      error: null,
+    });
   const createCapture = (
     options: UseKaraokeCaptureOptions,
   ): UseKaraokeCaptureResult => {
@@ -110,7 +116,7 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
       readyFor: (id) => options.enabled && id === options.ticketId,
       controls: {
         start: async () => {
-          started();
+          if (started() === "refused") return refuseMicrophone();
           if (refusals > 0) {
             refusals--;
             setState({ status: "connecting", phase: "connecting", micError: null, error: null });
@@ -149,6 +155,7 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
      * ended and is not settled yet. */
     refuse: (times: number) => { refusals = times; },
     fail: () => updateState(errored()),
+    refuseMicrophone,
     message: (value: { type: string; code?: string }) => receive?.(value as never),
   };
 }
@@ -357,6 +364,32 @@ test("a new take consumes the actual flat operator ticket without replacing its 
   await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
   expect(service.ticket).toHaveBeenCalledOnce();
   expect(host.textContent).not.toContain("Couldn’t use the microphone");
+});
+
+// Refused before a note is sung: the words stay and Start asks again. Refused
+// once singing has begun, the take is what matters and the words make way.
+test("a refused microphone keeps the words on screen, and Start asks again on the same take", async () => {
+  const service = port();
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce({ state: "none" })
+    .mockResolvedValue({ ...opened, ticket: { body: { ticketId: "new-ticket" } } });
+  const { host, capture } = mount(service, "idle");
+  capture.started.mockReturnValueOnce("refused");
+  await start(host);
+  await vi.waitFor(() =>
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      "Microphone is off. Allow it, then try again.",
+    ),
+  );
+  expect(host.textContent).toContain("Meet me by the old harbor");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(host.textContent).not.toContain("Microphone is off"));
+  expect(service.ticket).toHaveBeenCalledOnce();
+
+  capture.refuseMicrophone();
+  await vi.waitFor(() => expect(host.textContent).toContain("Microphone is off"));
+  expect(host.textContent).not.toContain("Meet me by the old harbor");
 });
 
 test("a scoring-failure retry re-arms playback on the same take and element", async () => {

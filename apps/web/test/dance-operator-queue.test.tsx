@@ -46,10 +46,13 @@ interface Sent {
   readonly init: RequestInit;
 }
 /** `answer` plays the server: it may store the decision, then still fail. */
-function mount(answer: (sent: Sent, store: () => void) => Response | Promise<Response>) {
+function mount(
+  answer: (sent: Sent, store: () => void) => Response | Promise<Response>,
+  more: null | (() => Response) = null,
+) {
   const open = new Map([first, second].map((id) => [id, review(id)]));
   const sent: Sent[] = [];
-  const service = { readable: true };
+  const service = { readable: true, more };
   const producer = createProductionDanceProducer({
     session: {
       current: () => ({ communityId, generation: "g", csrf: "c", authorId }),
@@ -71,11 +74,13 @@ function mount(answer: (sent: Sent, store: () => void) => Response | Promise<Res
           },
           capabilities: { metadata: true, publicMedia: false, handles: false },
         });
+      if (path === "/api/dance/queue" && String(input).includes("cursor="))
+        return service.more!();
       if (path === "/api/dance/queue")
         return Response.json({
           version: "pirate.dance-operator-queue/1",
           items: [...open.values()],
-          cursor: null,
+          cursor: service.more ? "next" : null,
           skipped: { count: 0, reasons: {} },
         });
       const detail = /^\/api\/dance\/queue\/(.+)$/.exec(decodeURIComponent(path))?.[1];
@@ -159,8 +164,9 @@ test("a second Pass while the first one publishes is saved, not failed", async (
   await vi.waitFor(() => expect(root.textContent).toContain("Saving… You can leave."));
   goBack(root);
   await vi.waitFor(() => expect(rows(root)).toHaveLength(2));
-  const other = rows(root).find((row) => !row.textContent?.includes("Saving…"))!;
-  other.querySelector("button")!.click();
+  // The one being saved is still listed, as a dance like any other.
+  expect(root.textContent).not.toContain("Saving…");
+  rows(root)[1]!.querySelector("button")!.click();
   const video = await vi.waitFor(() => {
     const element = root.querySelector("[data-dance-operator-video]");
     expect(element).not.toBeNull();
@@ -169,13 +175,11 @@ test("a second Pass while the first one publishes is saved, not failed", async (
   video.dispatchEvent(new Event("loadeddata"));
   await choose(root, "Pass");
 
-  await vi.waitFor(() => expect(root.textContent).toContain("Saved"));
-  expect(root.textContent).toContain("Saving…");
+  await vi.waitFor(() => expect(rows(root)).toHaveLength(1));
   expect(root.textContent).not.toContain("Couldn’t save");
   expect(sent.map((item) => item.id)).toEqual([first, second]);
   publish();
-  await vi.waitFor(() => expect(root.textContent).not.toContain("Saving…"));
-  expect(rows(root)).toHaveLength(1);
+  await vi.waitFor(() => expect(root.textContent).toContain("Nothing to review"));
 });
 
 test("the same error before anything is stored asks for the choice again", async () => {
@@ -199,7 +203,7 @@ test("an opposite choice is never sent while the first one may be stored", async
 
   service.readable = true;
   await choose(root, "Not passed");
-  await vi.waitFor(() => expect(root.textContent).toContain("Saved"));
+  await vi.waitFor(() => expect(rows(root)).toHaveLength(1));
   expect(root.textContent).not.toContain("Already reviewed");
   expect(sent.map((item) => item.verdict)).toEqual(["pass"]);
 });
@@ -240,4 +244,24 @@ test("Pass and Not passed wait for the recording, and a failed one can be retrie
   video.dispatchEvent(new Event("loadeddata"));
   await vi.waitFor(() => expect(off()).toEqual([false, false]));
   expect(root.textContent).not.toContain("Couldn’t load the video.");
+});
+
+test("a page that cannot be loaded says so, keeps the list, and is asked for again", async () => {
+  const third = "0x" + "3".repeat(64);
+  let down = true;
+  const { root } = mount(receipt, () => {
+    if (down) throw new TypeError("Failed to fetch");
+    return Response.json({
+      version: "pirate.dance-operator-queue/1",
+      items: [review(third)], cursor: null, skipped: { count: 0, reasons: {} },
+    });
+  });
+  await vi.waitFor(() => expect(button(root, "Load more")).toBeDefined());
+  button(root, "Load more")!.click();
+  await vi.waitFor(() => expect(root.textContent).toContain("Couldn’t load more."));
+  expect(rows(root)).toHaveLength(2);
+  down = false;
+  button(root, "Try again")!.click();
+  await vi.waitFor(() => expect(rows(root)).toHaveLength(3));
+  expect(root.textContent).not.toContain("Couldn’t load more.");
 });

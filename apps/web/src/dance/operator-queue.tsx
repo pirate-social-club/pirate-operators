@@ -45,9 +45,9 @@ export function DanceOperatorQueueView(props: {
   onAccessLost(): void;
 }) {
   const [reviews, setReviews] = createSignal<readonly DanceOperatorReview[]>([]);
-  const [saved, setSaved] = createSignal<readonly DanceOperatorReview[]>([]);
   const [cursor, setCursor] = createSignal<string | null>(null);
   const [state, setState] = createSignal<"ready" | "loading" | "failed">("loading");
+  const [more, setMore] = createSignal<"reading" | "failed" | null>(null);
   const [someGone, setSomeGone] = createSignal(false);
   const [openId, setOpenId] = createSignal<string | null>(null);
   const [savingIds, setSavingIds] = createSignal<readonly string[]>([]);
@@ -80,7 +80,6 @@ export function DanceOperatorQueueView(props: {
     listing?.abort();
     show(null);
     setReviews([]);
-    setSaved([]);
     setSongs({});
     setAlreadyReviewed(false);
     setDenied(true);
@@ -113,26 +112,29 @@ export function DanceOperatorQueueView(props: {
     }));
   }
 
-  async function load(more: string | null = null) {
+  async function load(after: string | null = null) {
     if (lifetime.signal.aborted) return;
     listing?.abort();
     const request = (listing = new AbortController());
-    if (!more) setState("loading");
+    setMore(after ? "reading" : null);
+    if (!after) setState("loading");
     try {
-      const page: DanceOperatorQueue = await props.producer.queue(more, request.signal);
+      const page: DanceOperatorQueue = await props.producer.queue(after, request.signal);
       if (request.signal.aborted) return;
       const items = page.items.filter((item) => !settled.has(item.reviewId));
-      setReviews((current) => (more ? [...current, ...items] : items));
+      setReviews((current) => (after ? [...current, ...items] : items));
       setCursor(page.cursor);
       setSomeGone((gone) =>
-        (!!more && gone) || Object.keys(page.skipped.reasons).some((reason) => GONE.has(reason)));
+        (!!after && gone) || Object.keys(page.skipped.reasons).some((reason) => GONE.has(reason)));
       setState("ready");
+      setMore(null);
       void nameSongs(items);
     } catch (error) {
       if (request.signal.aborted) return;
       if (privateAccessLost(error)) deny();
-      // What is listed stays, and Load more is still there to press.
-      else if (!more) setState("failed");
+      // What is listed stays, and the button asks for the same page again.
+      else if (after) setMore("failed");
+      else setState("failed");
     }
   }
 
@@ -145,7 +147,6 @@ export function DanceOperatorQueueView(props: {
   /** Decided for good, though its publication may still be running. */
   function stored(review: DanceOperatorReview) {
     remove(review.reviewId);
-    setSaved((items) => [...items, review]);
     if (shown === review.reviewId) show(null);
   }
   /** It needs no decision any more: ours was stored, someone else decided
@@ -247,17 +248,11 @@ export function DanceOperatorQueueView(props: {
       ruleNote: `Judge 0:00 to ${clock(review.durationSamples)}. No count-in needed.`,
     };
   };
-  const rows = createMemo((): readonly QueuedDance[] => [
-    ...saved().map((review) => ({ ...describe(review), status: "saved" as const })),
-    ...reviews().map((review) => ({
+  const rows = createMemo((): readonly QueuedDance[] =>
+    reviews().map((review) => ({
       ...describe(review),
-      status: savingIds().includes(review.reviewId)
-        ? ("saving" as const)
-        : failedIds().includes(review.reviewId)
-          ? ("failed" as const)
-          : undefined,
-    })),
-  ]);
+      failed: failedIds().includes(review.reviewId),
+    })));
   const current = createMemo(() => reviews().find((item) => item.reviewId === openId()));
 
   const reference = (review: DanceOperatorReview) =>
@@ -318,6 +313,8 @@ export function DanceOperatorQueueView(props: {
                   state={state()}
                   someGone={someGone()}
                   onRetry={() => void load()}
+                  loadingMore={more() === "reading"}
+                  moreFailed={more() === "failed"}
                   onLoadMore={cursor() ? () => void load(cursor()) : undefined}
                   onOpen={open}
                 />

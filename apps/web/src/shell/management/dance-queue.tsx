@@ -25,8 +25,8 @@ export interface QueuedDance {
   readonly detail: string;
   /** When it is due, for machines. */
   readonly dueAt?: string;
-  /** What became of a choice already made. A saved one has nothing left to open. */
-  readonly status?: "saving" | "saved" | "failed";
+  /** A choice made here was not saved, so it is still to be made. */
+  readonly failed?: boolean;
   readonly thumbnailSrc?: string;
   /** What counts, in the words the dancer saw. */
   readonly rules?: string;
@@ -41,14 +41,10 @@ export interface DanceQueueProps {
   readonly someGone?: boolean;
   readonly onRetry?: () => void;
   readonly onLoadMore?: () => void;
+  readonly loadingMore?: boolean;
+  readonly moreFailed?: boolean;
   readonly onOpen: (id: string) => void;
 }
-
-const STATUS_LINE = {
-  saving: "Saving…",
-  saved: "Saved",
-  failed: "Couldn’t save. Choose again.",
-} as const;
 
 function DanceRow(props: { dance: QueuedDance }) {
   return (
@@ -61,21 +57,16 @@ function DanceRow(props: { dance: QueuedDance }) {
       <span class="flex min-w-0 flex-1 flex-col">
         <span class="truncate font-medium">{props.dance.song}</span>
         <Show
-          when={props.dance.status}
+          when={props.dance.failed}
           fallback={
             <time datetime={props.dance.dueAt} class="truncate text-sm text-muted-foreground">
               {props.dance.detail}
             </time>
           }
         >
-          {(status) => (
-            <span
-              role={status() === "failed" ? "alert" : "status"}
-              class={`truncate text-sm ${status() === "failed" ? "text-destructive-text" : "text-muted-foreground"}`}
-            >
-              {STATUS_LINE[status()]}
-            </span>
-          )}
+          <span role="alert" class="truncate text-sm text-destructive-text">
+            Couldn’t save. Choose again.
+          </span>
         </Show>
       </span>
     </>
@@ -107,23 +98,14 @@ export function DanceQueue(props: DanceQueueProps) {
             <For each={props.dances}>
               {(dance) => (
                 <li>
-                  <Show
-                    when={dance.status !== "saved"}
-                    fallback={
-                      <div class="flex w-full items-center gap-3 py-3">
-                        <DanceRow dance={dance} />
-                      </div>
-                    }
+                  <button
+                    type="button"
+                    class="flex w-full items-center gap-3 py-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => props.onOpen(dance.id)}
                   >
-                    <button
-                      type="button"
-                      class="flex w-full items-center gap-3 py-3 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      onClick={() => props.onOpen(dance.id)}
-                    >
-                      <DanceRow dance={dance} />
-                      <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
-                    </button>
-                  </Show>
+                    <DanceRow dance={dance} />
+                    <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
+                  </button>
                 </li>
               )}
             </For>
@@ -134,8 +116,19 @@ export function DanceQueue(props: DanceQueueProps) {
             </p>
           </Show>
           <Show when={props.onLoadMore}>
-            <Button class="self-center" variant="secondary" onClick={() => props.onLoadMore?.()}>
-              Load more
+            <Show when={props.moreFailed}>
+              <p role="alert" class="text-center text-sm text-destructive-text">
+                Couldn’t load more.
+              </p>
+            </Show>
+            <Button
+              class="self-center"
+              variant="secondary"
+              loading={props.loadingMore}
+              disabled={props.loadingMore}
+              onClick={() => props.onLoadMore?.()}
+            >
+              {props.moreFailed ? "Try again" : "Load more"}
             </Button>
           </Show>
         </div>

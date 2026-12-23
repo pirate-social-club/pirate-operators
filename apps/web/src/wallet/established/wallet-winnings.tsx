@@ -7,7 +7,15 @@ import {
   onCleanup,
   onSettled,
 } from "solid-js";
-import { Button, Type } from "../../design-system.ts";
+import {
+  Button,
+  Modal,
+  ModalContent,
+  ModalDescription,
+  ModalHeader,
+  ModalTitle,
+  Type,
+} from "../../design-system.ts";
 import type {
   ClaimOutcome,
   RewardCredit,
@@ -18,7 +26,12 @@ type RewardClaimData = {
   credits(): Promise<{ items: readonly RewardCredit[] }>;
   claim(id: string): Promise<{ outcome: ClaimOutcome; credit: RewardCredit }>;
 };
-import { claimStep, verifyToClaimUrl, winningViews } from "./winnings-model.ts";
+import {
+  claimStep,
+  verifyToClaimUrl,
+  winningViews,
+  type WinningView,
+} from "./winnings-model.ts";
 
 const TERMINAL_CLAIM_ERROR_CODES = new Set([
   "reward_credit_expired",
@@ -45,6 +58,8 @@ export type WalletWinningsProps = Readonly<{
   disabled?: boolean;
   /** Called once the resumed claim starts, so the caller can drop it from the URL. */
   onResumeConsumed?: () => void;
+  /** Whose wallet is paid. Asked on the sheet before a claim. */
+  walletLabel: string;
   /** Show only winnings belonging to the selected wallet persona. */
   personaId?: string;
   /** Show only winnings on this chain, the row's own. */
@@ -59,6 +74,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
   const [leaving, setLeaving] = createSignal(false);
   const [busy, setBusy] = createSignal<string>();
   const [notice, setNotice] = createSignal("");
+  const [confirming, setConfirming] = createSignal<WinningView>();
   let alive = true;
   let lastResumed: string | undefined;
   onCleanup(() => {
@@ -189,7 +205,10 @@ export function WalletWinnings(props: WalletWinningsProps) {
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="flex flex-col gap-1">
                 <Type class="font-semibold">{view.amount}</Type>
-                <Type>{view.status}</Type>
+                <Type>{view.source}</Type>
+                <Show when={view.status}>
+                  <Type>{view.status}</Type>
+                </Show>
                 <Show when={view.detail}>
                   {(detail) => <Type class="text-sm">{detail()}</Type>}
                 </Show>
@@ -197,7 +216,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
               <Show when={view.canClaim}>
                 <Button
                   disabled={props.disabled || busy() !== undefined || leaving()}
-                  onClick={() => void claim(view.creditId, false)}
+                  onClick={() => setConfirming(view)}
                 >
                   {busy() === view.creditId ? "Claiming…" : "Claim"}
                 </Button>
@@ -217,6 +236,47 @@ export function WalletWinnings(props: WalletWinningsProps) {
           <Type role="alert" class="text-destructive-text">
             {notice()}
           </Type>
+        </Show>
+        <Show when={confirming()}>
+          {(view) => (
+            <Modal
+              open
+              onOpenChange={(open) => {
+                if (!open) setConfirming(undefined);
+              }}
+            >
+              <ModalContent
+                mobileSide="bottom"
+                class="flex w-full flex-col gap-4 px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
+              >
+                <ModalHeader class="gap-1.5 text-start">
+                  <ModalTitle>Claim {view().amount}</ModalTitle>
+                  <ModalDescription>
+                    Pays to {props.walletLabel}’s wallet.
+                  </ModalDescription>
+                </ModalHeader>
+                <div class="flex w-full flex-col gap-2">
+                  <Button
+                    class="h-12 w-full"
+                    onClick={() => {
+                      const { creditId } = view();
+                      setConfirming(undefined);
+                      void claim(creditId, false);
+                    }}
+                  >
+                    Claim
+                  </Button>
+                  <Button
+                    variant="outline"
+                    class="h-12 w-full"
+                    onClick={() => setConfirming(undefined)}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              </ModalContent>
+            </Modal>
+          )}
         </Show>
       </div>
     </Show>

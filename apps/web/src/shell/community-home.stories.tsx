@@ -55,6 +55,20 @@ export const NoSongsYet: Story = { args: { scenario: "community-empty" } };
 export const SignedInPublisher: Story = {
   args: { scenario: "community-publisher" },
 };
+/** The link is there only while a bot is connected. Phones keep it under About. */
+export const TelegramConnected: Story = {
+  args: { scenario: "community-telegram" },
+  play: async ({ canvasElement, userEvent }) => {
+    const page = within(canvasElement);
+    await page.findAllByRole("article");
+    const about = page.queryByRole("tab", { name: "About" }) ?? page.queryByRole("button", { name: "About" });
+    if (about) await userEvent.click(about);
+    await expect(await page.findByRole("link", { name: "Open Practice on Telegram" })).toHaveAttribute(
+      "href",
+      "https://t.me/harborlightsbot",
+    );
+  },
+};
 /** The host's broadcast is still on: one way back to its controls. */
 export const YourLivestream: Story = {
   args: { scenario: "community-live" },
