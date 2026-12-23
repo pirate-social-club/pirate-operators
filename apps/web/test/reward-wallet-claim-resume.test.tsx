@@ -705,29 +705,34 @@ describe("Wallet claim expiry and opening-state recovery", () => {
   });
 
   test("a balance read after a send leaves the message of a claim on screen", async () => {
-    let held = false;
+    let reads = 0;
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
     const wallet = createRoot((dispose) => {
       disposers.push(dispose);
       return useRewardWalletController({
         csrf: "csrf-message",
         onExit: () => {},
         data: {
-          wallet: async () => makeView({ balanceAtomic: held ? "40" : "100" }),
+          wallet: async () => { reads++; return makeView(); },
           credits: async () => [makeCredit(false)],
-          claim: async () => ({ outcome: "subject_conflict", credit: makeCredit(false) }),
+          claim: async () => {
+            await answered;
+            return { outcome: "subject_conflict", credit: makeCredit(false) };
+          },
         } as unknown as RewardsData,
       });
     });
-    await vi.waitFor(() => expect(wallet.view()?.balanceAtomic).toBe("100"));
-    await vi.waitFor(() => expect(wallet.busy()).toBe(false));
+    await vi.waitFor(() => expect([wallet.busy(), reads]).toEqual([false, 1]));
     const claiming = wallet.run(() => wallet.claim("credit_0001"));
-    held = true;
+    await vi.waitFor(() => expect(wallet.busy()).toBe(true));
     wallet.refreshAfterSend();
+    answer();
     await claiming;
     const message = wallet.notice();
     expect(message).not.toBe("");
-    await vi.waitFor(() => expect([wallet.busy(), wallet.view()?.balanceAtomic]).toEqual([false, "40"]));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The claim reads once itself; the one after the send follows.
+    await vi.waitFor(() => expect([wallet.busy(), reads]).toEqual([false, 3]));
     expect(wallet.notice()).toBe(message);
   });
 
