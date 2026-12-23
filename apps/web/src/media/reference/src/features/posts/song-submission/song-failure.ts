@@ -50,12 +50,17 @@ export function songOnHold(view: SongSubmissionView): boolean {
 export const SONG_SAVED_HEADING = "Your song is saved";
 export const SONG_SAVED_TEXT = "It doesn’t show here yet. You don’t need to post it again.";
 const SAVED_CODE = "publication_outdated_posted";
-const ENDED_PHASES = ["published", "held", "failed"];
+/** The phases this page knows of a job that has not ended. */
+const RUNNING_PHASES = [
+  "catalog_reserve", "admission", "pin_audio", "pin_lyrics", "registration",
+  "pin_manifest", "publication", "catalog_confirm", "uncertain",
+];
 
 /** The job's answer that says so. The code comes with whatever phase the job was
- * in, most often catalog_confirm, so only a phase that has ended overrides it. */
+ * in, most often catalog_confirm, so a phase that has ended overrides it. A phase
+ * this page does not know may be an end too, so it does not count. */
 export function songSavedOnServer(job: { readonly phase: string; readonly errorCode: string | null }): boolean {
-  return job.errorCode === SAVED_CODE && !ENDED_PHASES.includes(job.phase);
+  return job.errorCode === SAVED_CODE && RUNNING_PHASES.includes(job.phase);
 }
 
 export function songSaved(view: SongSubmissionView): boolean {
