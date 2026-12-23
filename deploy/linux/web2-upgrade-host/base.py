@@ -1,0 +1,185 @@
+"""What every part of the upgrade program shares: refusals, digests and safe files."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import threading
+
+UID = 1000
+SETUP, KEYS = Path("/var/lib/pirate-web2-setup"), Path("/var/lib/pirate-web2-keys")
+RECORDS = Path("/var/lib/pirate-web2-upgrade")  # Only root can enter.
+SYSTEM, RUNTIME = Path("/etc/systemd/system"), Path("/run/systemd/system")
+WANTS = SYSTEM / "multi-user.target.wants"
+SRV = Path("/srv")  # Every release has its own folder below it.
+LOCK = "active-web2-service.json"
+SOCKETS = ("pin", "speech")  # A clean stop removes these.
+KEPT_SOCKETS = ("telegram", "dance-renderer")  # The release never removes these. Dead ones refuse connections.
+DOCKER, DOCKER_SOCKET = "/usr/bin/docker", "/run/docker.sock"
+PYTHON = "/usr/bin/python3"
+MAX = 16 * 1024 ** 2  # The release's own limit for a private record.
+UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # web2-host-provision.ts
+SPACE_LEFT = 2 * 1024 ** 3  # For the running site on every disk, as in web2-upgrade-space.ts.
+SPACE_MARGIN = 512 * 1024 ** 2  # The release checks again after the stop. It must not refuse what was accepted here.
+HEX, IMAGE = re.compile("[0-9a-f]{64}"), re.compile("sha256:[0-9a-f]{64}")
+
+
+class Stop(Exception):
+    def __init__(self, reason, status=1, **facts):
+        super().__init__(reason)
+        self.reason, self.status, self.facts = reason, status, facts
+
+
+def require(ok, reason, status=1, **facts):
+    if not ok:
+        raise Stop(reason, status, **facts)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def digest(data):
+    return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()
+
+
+def plain_path(value):
+    return isinstance(value, str) and os.path.isabs(value) and os.path.normpath(value) == value and not UNSAFE.search(value)
+
+
+def same(a, b):
+    """As JSON, where true is not 1 and false is not 0."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def canonical_digest(value):
+    """As in profile-canonical.ts: keys in UTF-16 order and no spaces."""
+    def ordered(v):
+        if isinstance(v, dict):
+            return {k: ordered(v[k]) for k in sorted(v, key=lambda k: k.encode("utf-16-be"))}
+        return [ordered(x) for x in v] if isinstance(v, list) else v
+    return hashlib.sha256(json.dumps(ordered(value), ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def disk(path):
+    """The disk that holds this path, which may not exist yet, and what an ordinary
+    account may still write there."""
+    path = Path(path)
+    while True:
+        try:
+            return os.stat(path).st_dev, shutil.disk_usage(path).free
+        except FileNotFoundError:  # Any other error is no answer.
+            if path == path.parent:
+                raise
+        path = path.parent
+
+
+def require_space(needs, margin=0):
+    """`needs` gives (folder, bytes) pairs. Folders on one disk share its space."""
+    disks = {}
+    for folder, size in needs:
+        try:
+            device, free = disk(folder)
+        except OSError:
+            raise Stop("disk_space_unknown", folder=str(folder),
+                       next="The free space there cannot be read. The site keeps running on the old version.") from None
+        row = disks.setdefault(device, {"folders": [], "freeBytes": free, "requiredBytes": SPACE_LEFT + margin})
+        if str(folder) not in row["folders"]:
+            row["folders"].append(str(folder))
+        row["requiredBytes"] += size
+    short = [{**row, "missingBytes": row["requiredBytes"] - row["freeBytes"]} for row in disks.values()
+             if row["freeBytes"] < row["requiredBytes"]]
+    room = ", ".join(f"{-(-row['missingBytes'] * 10 // 1024 ** 3) / 10} GiB on the disk of {row['folders'][0]}" for row in short)
+    require(not short, "disk_space_insufficient", disks=short,
+            next=f"Not enough disk space for the upgrade. The site keeps running on the old version. Free or add at least {room}, "
+                 "then repeat the command. Do not delete files of the site or of this upgrade.")
+    say(check="disk_space", disks=list(disks.values()))
+
+
+def utc(milliseconds):
+    return datetime.fromtimestamp(milliseconds / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def say(**row):
+    # A lost terminal must not stop the switch halfway. The receipts remain.
+    try:
+        print(json.dumps(row), flush=True)
+    except OSError:
+        pass
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write(path, data, mode=0o600):
+    """Replace a file so that a power loss leaves the old or the new bytes. `data`
+    is text, bytes, or chunks from a generator, which can still refuse at its end."""
+    path = Path(path)
+    temporary = path.with_name(f".{path.name}.write")
+    temporary.unlink(missing_ok=True)  # From a run that was killed.
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            for chunk in [data.encode()] if isinstance(data, str) else [data] if isinstance(data, bytes) else data:
+                f.write(chunk)
+            os.fchmod(f.fileno(), mode)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+        sync_dir(path.parent)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def bounded(argv, limit, **options):
+    """`subprocess.run` that keeps at most `limit` + 1 bytes of each stream. It
+    reads on and drops the rest, so much output neither fills the memory nor
+    stops a program halfway."""
+    kept, pipes, readers = (bytearray(), bytearray()), [os.pipe(), os.pipe()], []
+    def drain(fd, data):
+        with os.fdopen(fd, "rb", buffering=0) as f:
+            while chunk := f.read(65536):
+                data += chunk[:limit + 1 - len(data)]
+    for (reading, _), data in zip(pipes, kept):
+        readers.append(threading.Thread(target=drain, args=(reading, data), daemon=True))
+        readers[-1].start()
+    try:
+        code = subprocess.run(argv, stdout=pipes[0][1], stderr=pipes[1][1], **options).returncode
+    finally:
+        for _, writing in pipes:
+            os.close(writing)
+    for reader in readers:
+        reader.join(10)  # A process that outlives the program can keep the pipe open.
+    return (code, *map(bytes, kept))
+
+
+def give(folder):
+    """An empty private folder for the service account, inside a folder that only
+    root can change. So nobody can swap it between the two calls."""
+    above = folder.parent.lstat()
+    require(stat.S_ISDIR(above.st_mode) and folder.parent.resolve() == folder.parent and above.st_uid == os.geteuid()
+            and not above.st_mode & 0o022, "directory_unsafe", path=str(folder.parent))
+    if not os.path.lexists(folder):
+        folder.mkdir(mode=0o700)
+    info = folder.lstat()
+    # A crash between the two calls leaves an empty folder that root owns.
+    if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() != UID and not any(folder.iterdir()):
+        os.chown(folder, UID, UID)
+        info = folder.lstat()
+    require(stat.S_ISDIR(info.st_mode) and folder.resolve() == folder and info.st_uid == UID and stat.S_IMODE(info.st_mode) == 0o700,
+            "directory_unsafe", path=str(folder))
+    sync_dir(folder.parent)

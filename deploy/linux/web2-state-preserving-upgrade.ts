@@ -58,8 +58,6 @@ import {
   hash,
   privateDirectory,
   privateFile,
-  processIdentity,
-  sameProcess,
   syncDirectory,
   type OperationLease,
   type ProcessIdentity,
@@ -117,6 +115,7 @@ import {
   type Web2TelegramOptIn,
 } from "./web2-telegram-release.ts";
 import { assertStartAllowed, createMaintenanceGuard } from "./maintenance-guard.ts";
+import { assertProcessAbsent } from "./web2-service-takeover.ts";
 import {
   publicIngressFrom,
   renderPublicIngress,
@@ -2783,11 +2782,7 @@ async function reclaimMaintenanceGuardForRetry(
     return;
   }
   if (prior.holder && prior.holder.hostPid !== process.pid) {
-    const current = await processIdentity(prior.holder.hostPid);
-    assert(
-      !sameProcess(prior.holder, current),
-      "maintenance_original_owner_still_active",
-    );
+    await assertProcessAbsent(prior.holder);
   }
   await writeAtomicPrivateJson(guardPath, {
     schema: "pirate.maintenance-guard/1",
@@ -2800,6 +2795,28 @@ async function reclaimMaintenanceGuardForRetry(
     previousOperationId: prior.operationId ?? null,
     operationId: lease.operationId,
   });
+}
+
+/** The containers of an upgrade that has its receipt. Docker never restarts them,
+ * so after a power cut they are stopped and only this operation can start them.
+ * It starts the existing ones and never creates one. */
+async function runningCompletedSuccessor(
+  controller: Awaited<ReturnType<typeof createLocalController>>,
+  beforeStart: () => Promise<void>,
+  checkCurrent: () => Promise<void>,
+  signal?: AbortSignal,
+): Promise<ContainerInstance[]> {
+  const refusal = "web2_upgrade_completed_container_not_running";
+  let { resources } = await controller.inspect(signal ?? AbortSignal.timeout(45_000));
+  assert(resources.every((row) => row.actual), refusal);
+  if (!resources.every((row) => row.actual.State.Running === true)) {
+    await beforeStart();
+    ({ resources } = await controller.start(
+      signal ?? AbortSignal.timeout(CONTAINER_START_BUDGET_MS * 2),
+      checkCurrent,
+    ));
+  }
+  return extractRunningContainerInstances(resources, refusal);
 }
 
 async function cleanupStagingFiles(
@@ -3352,16 +3369,11 @@ async function runWeb2StatePreservingUpgrade(
       );
       let completedRunning: ContainerInstance[] = [];
       try {
-        const state = await successorController.inspect(
-          signal ?? AbortSignal.timeout(45_000),
-        );
-        assert(
-          state.resources.every((r) => r.actual?.State.Running === true),
-          "web2_upgrade_completed_container_not_running",
-        );
-        completedRunning = extractRunningContainerInstances(
-          state.resources,
-          "web2_upgrade_completed_container_not_running",
+        completedRunning = await runningCompletedSuccessor(
+          successorController,
+          () => danceRenderer.require(captured.successorPolicy, captured.trust),
+          checkLeaseAndSignal,
+          signal,
         );
       } finally {
         await successorController.dispose();
@@ -4135,6 +4147,7 @@ async function runWeb2StatePreservingUpgrade(
       await priorController.stop(
         signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
         checkLive,
+        { acceptKilled: true },
       );
     } finally {
       await priorController.dispose();
@@ -4443,17 +4456,12 @@ async function runWeb2StatePreservingUpgrade(
       );
     } else {
       // Tail recovery when journal.phase === "completed" was persisted before
-      // durable receipt/cleanup finished: confirm container is still running.
-      const state = await successorController.inspect(
-        signal ?? AbortSignal.timeout(45_000),
-      );
-      assert(
-        state.resources.every((r) => r.actual?.State.Running === true),
-        "web2_upgrade_completed_container_not_running",
-      );
-      successorRunning = extractRunningContainerInstances(
-        state.resources,
-        "web2_upgrade_completed_container_not_running",
+      // durable receipt/cleanup finished.
+      successorRunning = await runningCompletedSuccessor(
+        successorController,
+        () => danceRenderer.require(captured.successorPolicy, captured.trust),
+        checkLive,
+        signal,
       );
     }
   } finally {
@@ -5044,26 +5052,46 @@ async function runStoppedWeb2Rollback(
  * Used before opening remote RPC / key-agent channels so lost replies and
  * cleanup-tail retries recover deterministically with zero repeated effects. */
 export async function tryRecoverCompletedWeb2Upgrade(
-  inputs: Pick<
-    Web2StatePreservingUpgradeInputs,
-    | "lease"
-    | "trust"
-    | "priorPolicy"
-    | "successorBootstrap"
-    | "successorPolicy"
-    | "controllerApproval"
-    | "serviceConfigurationFile"
-    | "serviceSpeech"
-    | "allowHeadlessWithoutServiceBoot"
-    | "wizardDirectory"
-    | "readback"
-  >,
+  inputs: CompletedWeb2UpgradeRecoveryInputs,
+  signal?: AbortSignal,
+) {
+  return withDanceRenderer(inputs.openDanceRenderer, (renderer) =>
+    recoverCompletedWeb2Upgrade(inputs, renderer, signal),
+  );
+}
+
+type CompletedWeb2UpgradeRecoveryInputs = Pick<
+  Web2StatePreservingUpgradeInputs,
+  | "lease"
+  | "trust"
+  | "priorPolicy"
+  | "successorBootstrap"
+  | "successorPolicy"
+  | "controllerApproval"
+  | "serviceConfigurationFile"
+  | "serviceSpeech"
+  | "allowHeadlessWithoutServiceBoot"
+  | "wizardDirectory"
+  | "readback"
+  | "openDanceRenderer"
+> & {
+  /** Called before a stopped container starts. Its launcher needs the socket. */
+  openTelegram?: () => Promise<void>;
+};
+
+async function recoverCompletedWeb2Upgrade(
+  inputs: CompletedWeb2UpgradeRecoveryInputs,
+  danceRenderer: Web2UpgradeDanceRendererCustody,
   signal?: AbortSignal,
 ): Promise<
   | { recovered: true; outcome: Web2StatePreservingUpgradeOutcome }
   | { recovered: false }
 > {
   const { lease } = inputs;
+  const checkHeld = async () => {
+    assert(!signal?.aborted, "web2_upgrade_cancelled");
+    await lease.assertHeld();
+  };
   await lease.assertHeld();
   const captured = structuredClone({
     trust: inputs.trust,
@@ -5373,16 +5401,14 @@ export async function tryRecoverCompletedWeb2Upgrade(
   );
   let completedRunning: ContainerInstance[] = [];
   try {
-    const state = await successorController.inspect(
-      signal ?? AbortSignal.timeout(45_000),
-    );
-    assert(
-      state.resources.every((r) => r.actual?.State.Running === true),
-      "web2_upgrade_completed_container_not_running",
-    );
-    completedRunning = extractRunningContainerInstances(
-      state.resources,
-      "web2_upgrade_completed_container_not_running",
+    completedRunning = await runningCompletedSuccessor(
+      successorController,
+      async () => {
+        await inputs.openTelegram?.();
+        await danceRenderer.require(captured.successorPolicy, captured.trust);
+      },
+      checkHeld,
+      signal,
     );
   } finally {
     await successorController.dispose();
@@ -5485,10 +5511,7 @@ export async function tryRecoverCompletedWeb2Upgrade(
     expectedSessionAuthorId: captured.readback?.expectedSessionAuthorId,
     expectedProfileDisplayName: captured.readback?.expectedProfileDisplayName,
     timeoutMs: captured.readback?.timeoutMs ?? SUCCESSOR_READBACK_TIMEOUT_MS,
-    checkLive: async () => {
-      assert(!signal?.aborted, "web2_upgrade_cancelled");
-      await lease.assertHeld();
-    },
+    checkLive: checkHeld,
   });
   if (serviceBootPromotion) await serviceBootPromotion.promote(lease);
   await cleanupStagingFiles(planDirectory, transientPaths);
@@ -6090,9 +6113,6 @@ async function runWeb2BackupRestore(
     "web2_restore_installation_mismatch",
     409,
   );
-  // An archive would rewind order pins and consumed batches that remain spent
-  // on chain. Decide from the installed policy, even without a successor's.
-  insist(!selectsPaidLive(priorPolicy.live), "web2_restore_paid_live_forward_only", 409);
   // The database archive cannot rewind the separate scheduler namespace.
   // Never swap a database beneath a worker expecting a different identity.
   if (successorPolicy) {
@@ -6162,6 +6182,14 @@ async function runWeb2BackupRestore(
     await optionalWeb2Record<Web2RestoreJournal>(restoreJournalPath);
   const existingRestoreCompleted =
     await optionalWeb2Record<Web2RestoreCompletedReceipt>(restoreCompletedPath);
+  // An archive would rewind order pins and consumed batches that remain spent on
+  // chain. Decide from the installed policy, even without a successor's. Only an
+  // upgrade that never passed its check may go back, to the backup it made after
+  // its stop: the service refuses to open the site while the journal exists, so
+  // no order can be newer. A restore that began under this rule may finish.
+  insist(!selectsPaidLive(priorPolicy.live) || (!upgradeCompleted &&
+    (upgradeJournal ? upgradeJournal.phase === "starting" : Boolean(restoreJournal ?? existingRestoreCompleted))),
+    "web2_restore_paid_live_forward_only", 409);
 
   // Never take a path from one operation and a digest from another. An
   // active upgrade without a verified backup cannot borrow an older one.

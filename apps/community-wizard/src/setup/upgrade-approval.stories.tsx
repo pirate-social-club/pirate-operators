@@ -59,3 +59,10 @@ export const MossAccountChanged: Story = {
     />
   ),
 };
+const { reviewer: _reviewer, ...shipped } = view;
+export const ReleaseDigest: Story = {
+  name: "release-digest",
+  render: () => (
+    <UpgradeApprovalPage view={{ ...shipped, release: { version: "6f5e4d3c2b1a", digest: "5".repeat(64) } }} />
+  ),
+};
