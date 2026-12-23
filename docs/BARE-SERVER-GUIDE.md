@@ -1389,6 +1389,8 @@ The recorded deployment took 59 seconds. The command gives up after at most 25 m
 
 ### Initialize and seal
 
+For the [attended handoff](self-hosting/launch-break.md), use its two groups and short lifetimes. Do not mix its commands with the manual path below. Its second health check after approval 4 uses the same health approval. Stop with less than 16 minutes left, including when the owner returns a day later.
+
 These actions go through a launcher that signs in as the machine identity from step 4. Each action needs its own approval, saved in Infisical. The operator and reviewer both print the values. `VALID_HOURS` is 720 here, 30 days, so that one set of approvals serves this step and step 10, also when the owner returns another day. They are deleted at the end of step 10.
 
 ```sh
@@ -1418,7 +1420,7 @@ export INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
 MACHINE_ARGS=(--config "$CONFIG" --commitment "$MANAGED_COMMITMENT" --project "$AUTOMATION_PROJECT")
 ```
 
-Typing the login is the normal way here. `harness/launch-managed-login.ts` can read it from Infisical instead, but only for an installation ID that begins with `pirate-`. [Read the machine login from Infisical](BARE-SERVER-REFERENCE.md#read-the-machine-login-from-infisical) has its rules.
+Typing the login is the normal way here. `harness/launch-managed-login.ts` can read it from Infisical for the installation ID made from the hostname. [Read the machine login from Infisical](BARE-SERVER-REFERENCE.md#read-the-machine-login-from-infisical) has its rules.
 
 Only if the deployment’s reply was lost or unclear, read it back now. This creates nothing.
 
@@ -1591,7 +1593,7 @@ node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT
 
 `observe` must report `closed`. The Wizard reads the settlement every 30 seconds, or up to every 10 minutes if the service was unreachable. `health` must pass again, now against a safe block. Use a new output name for each try. Expect 2 to 10 minutes after the activation, and usually less for the registration because it is older. After 20 minutes without `closed`, call the reviewer.
 
-Once both have passed, the machine approvals have done their work. The Infisical administrator deletes these five values from the automation folder, so that they end with setup and not after 30 days: `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
+Once both have passed, the machine approvals have done their work. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
 
 ```sh
 unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
@@ -1763,7 +1765,7 @@ The tested archive was a test build from commit `9c534f86d04192654be553d504ccb68
 | 9 and 10, later actions | `managed-machine.ts` |  | Yes | `machine_existing_operation_required` |
 | 10, approval 4 | `launch-approval4.ts` |  | Yes | `launch_arguments_invalid` |
 | Repair of a stalled song | `recognition-recovery-cli.ts` | `managed-machine.ts` starts it | Yes | `recognition_recovery_arguments_required` |
-| 9 and 10, optional | `launch-managed-login.ts` | Only for an installation ID that begins with `pirate-` | Yes | `managed_login_arguments_refused` |
+| 9 and 10, optional | `launch-managed-login.ts` | Requires the separate login project and an approved publishing prefix | Yes | `managed_login_arguments_refused` |
 
 `operator-signing-helper-cli.ts` is not in the archive, and no step here needs it. It deploys a signing site. The operator of that site runs it from a source checkout, because it needs the `alchemy` program and a retained dependency folder. That folder exists in the home of one workstation only, and a checkout alone does not replace it. You receive the site’s address and `closureSha256` from them. [Its own page](self-hosting/operator-signing-helper-cli.md) has the steps.
 

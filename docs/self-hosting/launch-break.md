@@ -1,20 +1,20 @@
 # Run the attended publishing handoff
 
-This is a rehearsal path for the [bare server guide](../BARE-SERVER-GUIDE.md). The guide's restrictions on service keys and recognition signing still apply. The program has no authority to approve for an owner. The operator must already have authority for the existing issuer commands and for the five machine approvals. Never widen a login to get past a refusal.
+This is a rehearsal path for the [bare server guide](../BARE-SERVER-GUIDE.md). The guide's restrictions on service keys and recognition signing still apply. The program has no authority to approve for an owner. The operator must already have authority for the existing issuer commands. Never widen a login to get past a refusal.
 
 Run from the verified operator tools directory, with the guide's `clean_env`, signed-in operator profile, core dumps disabled and private files. Use an administrator SSH alias with a verified host key. Batch access must already work without agent forwarding, passwords or new privileges. The administrator must have prepared `$HOME/server.env` for the same site and be able to run the guide's noninteractive commands. The two machine login values must already be in the operator project's bootstrap folder for the publishing prefix. Keep them out of the shell.
 
 Complete steps 1 through 7, approval 1 and the registration plan as usual. Get the review of the registration preview before arming. Prepare the file below and check every input before opening registration. Only after the normal arm and observation succeed, start the command in an attended terminal while the owner completes approval 2.
 
 ```sh
-clean_env node harness/launch-break.ts "$BREAK_PLAN" "$BREAK_PLAN_SHA256"
+clean_env node harness/launch-break.ts "$BREAK_PLAN" "$BREAK_PLAN_SHA256" "$LOOK" "$LOOK_SHA256"
 ```
 
-The second argument is the reviewed SHA-256 of the exact private plan file, 64 lowercase hex digits without a prefix. Obtain it independently. Use the same two arguments for a permitted resume. Do not mix this run with the manual commands or start another run for the same registration.
+The second argument is the reviewed SHA-256 of the exact private plan file, 64 lowercase hex digits without a prefix. Obtain it independently. Keep the plan and its digest unchanged on resume. The last two arguments name the administrator’s rights statement and its independently provided digest. Do not mix this run with the manual commands or start another run for the same registration.
 
 ## Prepare the plan
 
-Use a mode 0600 JSON object with these fields. The table names values from the guide. All fields except `pins` are strings.
+Use a mode 0600 JSON object with these fields. The table names values from the guide. All fields except `pins` and `rules` are strings.
 
 | Field | Value |
 | --- | --- |
@@ -25,7 +25,7 @@ Use a mode 0600 JSON object with these fields. The table names values from the g
 | `publishingOrigin`, `rpcOrigin` | HTTPS origins without a trailing slash, path or credentials |
 | `projectId`, `automationProject` | Distinct staging Infisical project IDs from the approved role plan |
 | `accountId`, `cloudTokenId`, `bootstrapTokenId` | Cloudflare account and token identifiers only |
-| `pins` | The file map below |
+| `pins`, `rules` | Exact file map and reviewed rules below |
 
 Every entry of `pins` contains exactly `path` and `sha256`. Use absolute paths and independently reviewed plain file hashes. For example, an entry for the release Worker file has the form `{"path":"/private/workers.json","sha256":"<reviewed hash>"}`. Never put a credential in this map.
 
@@ -37,23 +37,69 @@ Every entry of `pins` contains exactly `path` and `sha256`. Use absolute paths a
 | `credential` | Public credential reference and hash from step 8 |
 | `services`, `binding`, `values` | `SERVICES`, final `BINDING_FILE`, `JOURNAL_VALUES` |
 | `terms` | `TERMS` accepted by both the owner and reviewer |
+| `tools` | Private copy of the release operator tools report, including commit, tree and checksum list digest |
 | `others`, `catalog`, `workers` | Reviewed `OTHER_CATALOGS`, original `ACRCLOUD_READBACK`, release `WORKERS` |
 
 Have the reviewer verify the file hashes against the accepted terms digest, trust records, approved role plan, release and dedicated catalog assignment. Keep the signed list of all outside writers. The program cannot observe outside access. Pinning the whole file map authorizes applying the guide's registration and recognition recipes to this one registration. If that review has not happened, stop before arming.
 
+## Seal the rules before approval 2
+
+The reviewer supplies the plan digest by a separate route. The command cannot make or update the plan. Use the complete synthetic structure in [the integration test](../../test/launch-break.test.ts) to check the shape. Never use fixture identities. The exact lists, migration names and source labels are in [the comparisons](../../harness/launch-break-rules.ts). Review the release and each fixed value independently before using those lists.
+
+| Field in `rules` | Required source |
+| --- | --- |
+| `release` | Operator report `sourceHead`, `sourceTree`, `listSha256`. Host release `artifactDigest`, `sourceDigest`. Canonical text hashes of `alchemy` (the managed stack source), `publishing` and `recognition` (unconfigured Worker modules), including `0x`. |
+| `name`, `origin`, `communityId`, `owner`, `publisher`, `policy` | Reviewed site and registration preview, controller wallet and full admission policy from the pinned request |
+| `learning`, `termsDigest` | Exact learning contract from the pinned services file and canonical digest of accepted terms |
+| `fixed` | Guide CONFIG with all trust, policy, ID and path fields and confirmation `included`. Omit only `profileHash`, `registrationDigest`, `planId`, `planDigest`, `draftDigest` and `custody`. |
+| `catalog` | Exact binding and canonical bindingDigest, sole recognition writer, complete others document, exclusive true, tracks zero, seenAtMs from the original bucket read, list of access roles and maxAgeMs 900000 |
+| `cloud`, `bindings`, `migrations` | All nine exact create resources under the stack, sorted binding names for each Worker, four migration names |
+| `bootstrap` | Guide bootstrap plan including schema, operation, config path, target and all seven locations in secrets. Omit commitment, planDigest, validUntilMs and target.profileHash. |
+| `receiver` | Full receiver with the exact service-auth reference, generation one and credential hash. Omit planDigest, registrationHash and sealDigest. |
+| `runtime` | Every source label from the reviewed recipe. No substitutions or expressions. |
+| `machine`, `accounts` | Exact [machine policy](../../harness/launch-break-approvals.ts), clientId, identityId, operatorAccount and operatorProfile. Use identifiers only. |
+
+Use `$ORIGIN_JOURNAL/publishing-break` as the working directory for generated records. The reviewed paths below it are `package/deployment`, `state` and `config.json`. The package ID is drawn once. Signed host data must match the pinned host trust, release and request. The program checks every registration and package input, verifies both signatures, reloads the package and compares its configured Worker bytes. It checks the captured catalog, rechecks emptiness, validates fresh writer evidence and lists account resources. Missing read rights, incomplete lists, any existing name or evidence older than 15 minutes stop deployment. The stock no-adoption checks remain in force. The bootstrap window is two hours.
+
+## Administrator statement
+
+File 2 is private. This is its complete shape for a first look, with placeholders for the plan hash and the UTC time of inspection in milliseconds.
+
+```json
+{
+  "schema": "pirate.launch-rights/1",
+  "pin": "<plan SHA-256>",
+  "number": 1,
+  "previous": null,
+  "lookedAtMs": 0,
+  "role": "administrator",
+  "machine": {
+    "roles": ["read-this-folder"],
+    "groupRoles": [],
+    "additionalPrivileges": [],
+    "folderGrants": [],
+    "temporary": []
+  },
+  "canCreate": false
+}
+```
+
+The administrator verifies all sources of rights for the exact automation project, staging folder and separate accounts in file 1. Only set `canCreate` true with proof that the existing operator login can create shared values there. A valid login alone proves no permission. The program checks the CLI profile and the actual machine client ID. It cannot compare the operator account ID. The operator can read the machine login from the bootstrap folder, so a stolen operator login can also act as the machine.
+
+Allow at most 22 hours since inspection when deploying and 24 hours at a write. For an older statement, stop and obtain the next independently reviewed statement. Increment the number by one, put the previous statement’s file hash in `previous` and use a later inspection time. Keep the same plan. The numbered statements cannot clear an uncertain result.
+
 ## During the handoff
 
-The program watches only the saved registration for this enrollment. It closes registration with the same request and review, and requires the separate inclusion witness. If it stops before reporting containment, registration may still be open. Use the guide's immediate disarm procedure. Never arm again after a send.
+The program waits for saved registration from this enrollment. Until containment is confirmed, registration may be open. On interruption follow the guide’s immediate disarm procedure. Never rearm after a send. Keep all four owner approvals separate. The program never opens an owner session.
 
-All new operator records are under `$ORIGIN_JOURNAL/publishing-break`. Keep the entire directory private. The original install plan may contain a signature. The deployment directory is `state` under this folder. Preserve the package, original release and exact paths. The progress line numbers refer to the guide at `3af61519`.
+The operator can create only the exact absent approvals under the reviewed rules. The machine login lists and reads back each value at version one. Without an existing write right, arrange for the administrator to be available before the group starts. Obtain t5gz approval of the printed block digest before pasting. Create only the missing names at the displayed destination. Never import with overwrite enabled. The digest covers the single JSON line without the newline. Do not log the block. The program waits for exact readback. A held request or unclear response requires reconciliation, with no second write.
 
-1. Before deployment, the reviewer independently compares the four recognition digests, empty dedicated catalog and other writers, repeats custody, and checks the nine resources, deployment plan and five machine approvals. Compare the evidence in `review.json`, `empty.json`, `inventory.json`, `bootstrap.json` and `state/installation.json`. Use the canonical digest of the reviewed `review.json` at the first prompt. The command refuses a first deployment more than 15 minutes after recording the inventory review inputs. A stale review requires fresh evidence and reconciliation with the reviewer.
-2. Once deployment is verified, revoke the creation token. The program creates the five approved values only in the automation folder and checks version one. A permissions failure, an existing name or an unclear reply stops the run. The administrator reconciles any partial set. Both database readbacks and the journal comparison must succeed before initialization.
-3. After sealing, the reviewer compares every field of `receiver.json` against independent host records. Enter its canonical digest at the second prompt. After staging, ask the owner to select Review limits and wait. The program saves `state/delivery.json` and checks that approval 3 has not already been recorded. Compare all displayed limits and dates with the accepted terms before telling the owner to approve.
-4. Leave the owner at approval 4 while the program reads the activation records and runs attach and health. Continue with the guide's batch comparison before approval 4. Use `registration-input.json` as `REGISTRATION_INPUT`. Keep the guide's remaining activation checks, machine approval removal, permanent handover and opening the site separate.
+Recovery alone can need a separate three-hour approval after an uncertain dispatch. After deployment verification, revoke the creation token. Init and seal then have three hours, leaving at most 2 hours 44 minutes for the first paste. The database journal must pass before initialization. Staging uses the signed packet and a receiver checked against the host, inclusion witness and actual sealed packet digest.
+
+The owner may select Review limits. The command saves the delivery receipt and notes if approval 3 already arrived. Compare all displayed limits with accepted terms. Only after authenticated activation does the second group allow attach and health for 24 hours. Less than 16 minutes left stops an action before it starts. Never replace or renew expired approvals.
+
+The program ends before approval 4. Continue at the guide’s batch comparison. Use `registration-input.json` for the registration input. Keep approval 4, the second health check with the same unexpired grant, administrator removal and verification of absence of all five names, handover and opening the site in the guide. Recovery can already be absent.
 
 ## If a reply is lost
 
-Keep `break.jsonl`, the start records and all evidence. The program locks the directory and checks the saved sequence and file hashes. A changed input, torn record or uncertain one-time action stops it. Never delete a marker or edit a journal to make progress.
-
-A resume can repeat containment, observations, export to fresh paths, database reads, initialization and health. Only a matching dispatch record allows recovery after an uncertain deployment. The deployment command never runs twice. A missing dispatch record, uncertain signature, approval write, seal, stage or attach requires reconciliation. Follow the guide's custody cleanup instructions if a signing command did not confirm key removal. No automatic retry grants consent or starts another owner transaction.
+Keep the private journal, numbered attempts, comparisons, original package, dispatch claim and evidence. Never delete a marker. Use the same invocation after review. Read-only SSH queries tolerate ten consecutive connection errors. Local work may repeat with a fresh output. A new inventory attempt is allowed only before an exclusive bootstrap dispatch claim exists. After that, recovery only reads back the deployment. A signature or seal can be verified from its saved output. Missing output requires a person. Check key cleanup separately on a lost reply. A stage retry must use identical bytes. The owner’s page alone sends the attachment. Operator attach and health check the resulting state.
