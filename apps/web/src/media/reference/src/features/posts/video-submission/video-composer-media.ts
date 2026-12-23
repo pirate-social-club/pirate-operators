@@ -227,6 +227,13 @@ export class VideoComposerMedia {
     const facingMode = this.facingMode;
     const request = Promise.resolve()
       .then(() => open({ facingMode }))
+      .catch((failure: unknown) => {
+        // A second camera that will not open must not end recording.
+        if (facingMode === "user" || this.disposed || !shouldKeep())
+          throw failure;
+        this.facingMode = "user";
+        return open({ facingMode: "user" });
+      })
       .then(
         (media) => {
           this.previewOpening = false;
@@ -239,8 +246,6 @@ export class VideoComposerMedia {
         },
         (failure) => {
           this.previewOpening = false;
-          // A retry goes back to the camera every phone has.
-          this.facingMode = "user";
           if (this.disposed || !shouldKeep()) return;
           this.options.onFailure(
             failure instanceof VideoCaptureError &&
