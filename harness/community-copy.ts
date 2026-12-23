@@ -71,7 +71,7 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
     `sudo -n bash -s -- ${site} ${publicKeyArgument(publicKey)}`], { stdio: ["pipe", "pipe", "pipe"] });
   try {
     let said = "", header: CopyHeader | undefined, bytes = 0;
-    child.stderr.on("data", (part: Buffer) => { said = (said + part).slice(-1024 ** 2); });
+    child.stderr.on("data", (part: Buffer) => { said = (said + part).slice(-(1024 ** 2)); });
     child.stdin.on("error", () => {}); // The exit code tells.
     child.stdin.end(SERVER_SCRIPT);
     const exit = new Promise<number | null>((done, fail) => { child.once("error", fail); child.once("close", done); });

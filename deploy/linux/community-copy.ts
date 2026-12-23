@@ -58,6 +58,8 @@ export async function snapshotDatabase(source: string, target: string) {
   } finally { db.close(); }
 }
 
+const REMOVED = "removed by the site meanwhile";
+
 /** Opens first, so that a file which the site removes is still read to its end. */
 async function opened<T>(path: string, use: (size: number, content: AsyncGenerator<Buffer>) => Promise<T>) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -114,8 +116,12 @@ export async function writeCommunityCopy(input: {
         else await visit(path, at, below && below + "/");
       } else if (!entry.isFile()) leftOut.push({ path: at, reason: entry.isSymbolicLink() ? "link" : "socket or device" });
       else if (/-(wal|shm|journal)$/.test(entry.name)) continue; // Part of the database beside it.
-      else if (await isDatabase(path)) databases.push({ path, name: at });
-      else files.push({ path, name: at });
+      else try {
+        (await isDatabase(path) ? databases : files).push({ path, name: at });
+      } catch (error) {
+        if (!absent(error)) throw error;
+        leftOut.push({ path: at, reason: REMOVED });
+      }
     }
   }
   await visit(state, "state", "");
@@ -150,7 +156,7 @@ export async function writeCommunityCopy(input: {
           return Buffer.concat(parts);
         });
       } catch (error) {
-        if (absent(error)) { leftOut.push({ path: name, reason: "removed by the site meanwhile" }); return; }
+        if (absent(error)) { leftOut.push({ path: name, reason: REMOVED }); return; }
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
         continue;
       }
