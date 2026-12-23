@@ -8,10 +8,12 @@ import type { AcceptedIntent } from "./intent.ts";
 import type { RecognitionStore } from "./store.ts";
 /** Raw receipt is durably retained by identifyMp3's receipt callback before interpretation. */
 export interface OriginalIdentification {
-  /** beforeSend runs as the freshness and final freshness checks. journal
-   * records the call just before the provider request, and release undoes it
-   * only when the request provably never reached the transport. */
-  identify(intent:AcceptedIntent,operationId:string,received:(receipt:ProviderResponse)=>Promise<void>,beforeSend:()=>Promise<void>,
+  /** beforeSend runs as the freshness and final freshness checks. The host's
+   * authorization in between proves the intent itself, so only the final one
+   * has to ask for it. journal records the call just before the provider
+   * request, and release undoes it only when the request provably never
+   * reached the transport. */
+  identify(intent:AcceptedIntent,operationId:string,received:(receipt:ProviderResponse)=>Promise<void>,beforeSend:(check:'freshness'|'final')=>Promise<void>,
     journal:{dispatching:()=>Promise<void>;release:()=>Promise<void>}):Promise<void>;
   recover(operationId:string):Promise<ProviderResponse|null>;
 }
@@ -42,9 +44,9 @@ export function originalIdentification(options:{credentials:AcrCredentials;trans
     };
     await identifyMp3(sample.bytes,options.credentials,received,options.transport??providerFetch,undefined,{timer:options.timer,
       async before() {
-        await atStage("freshness",beforeSend);
+        await atStage("freshness",()=>beforeSend('freshness'));
         window=await atStage("authorization",()=>options.authorize(p,id));
-        await atStage("final_freshness",beforeSend);
+        await atStage("final_freshness",()=>beforeSend('final'));
         atStageSync("authorization_window",inside);
       },
       commit:()=>atStage("journal_dispatch",journal.dispatching),

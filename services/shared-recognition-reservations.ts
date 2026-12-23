@@ -119,10 +119,17 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         await fresh(a,p);
       }
     };
-    if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
-    else await fresh(a,p);
+    // Before the provider: the site proves the intent within its authorization,
+    // and the final check asks for it again. The pairing is this service's own.
+    const beforeProvider=async(check:'freshness'|'final')=>{
+      if(attempt&&check==='freshness') await attempt.verifyFreshAuthority();
+      else await verifyIntentAndAuthority();
+    };
     let refreshedBeforeReady=false;
+    // Any other state goes straight to the live question before refreshReady.
     if(r.state==='queued'||r.state==='identification_unknown') {
+      if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
+      else await fresh(a,p);
       stage='journal_begin';
       let call=await s.call(id);operationId=call?.operation_id;
       if(!call) {
@@ -157,12 +164,12 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // leaves this reservation queued for the next run under the same
         // operation. After it, only a failure to arm the deadline (before the
         // transport call) releases the journal; anything else stays unknown.
-        await (attempt?.original??ports.original).identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt,now()),async()=>{
+        await (attempt?.original??ports.original).identify(p,start.operation_id,receipt=>s.received(id,start.operation_id,receipt,now()),async check=>{
           // Accepted gap: if the permission is replaced between this check and
           // dispatch() while the gate is free, this song can still send its one
           // lookup. It is read-only, already charged to this song, never sent
           // twice, and publishing needs a valid permission of its own.
-          await verifyIntentAndAuthority();
+          await beforeProvider(check);
           insist(!(await s.call(id)),"recognition_original_journal_changed",409);
         },{dispatching:()=>s.dispatch(id,start.operation_id,start.request_sha256,now()),release:()=>s.release(id,start.operation_id)});
         call=await s.call(id);
@@ -175,8 +182,8 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         stage='identification';
         // The same operation, authorization and charges as the first send.
         const operation=call.operation_id,before=canonical(call),repeat=s.repeat(id,call,again.attempts,at);
-        await (attempt?.original??ports.original).identify(p,call.operation_id,receipt=>s.received(id,operation,receipt,now()),async()=>{
-          await verifyIntentAndAuthority();
+        await (attempt?.original??ports.original).identify(p,call.operation_id,receipt=>s.received(id,operation,receipt,now()),async check=>{
+          await beforeProvider(check);
           insist(canonical(await s.call(id))===before,"recognition_original_journal_changed",409);
         },{dispatching:repeat.dispatching,release:repeat.release});
         call=await s.call(id);
@@ -277,8 +284,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         stage='intent_read';
         // Once a song is ready, its stored intent stands in for the first of two
         // equal questions to the community. The receipt fence still asks the last
-        // one, for exactly this intent, and until then nothing is written.
-        const jobId=text(body.jobId,128),past=action==='intent_status'?await s.pastRecognition(a.communityId,jobId):null;
+        // one, for exactly this intent, and until then nothing is written. A bind
+        // compares it with the live one in the posting and again before its write.
+        const jobId=text(body.jobId,128),stored=action==='intent_status'||action==='intent_bind'?await s.pastRecognition(a.communityId,jobId):null,
+          past=action==='intent_bind'&&stored?.state==='committed'?null:stored;
         const p=acceptedIntent(past?JSON.parse(past.intent_json):await measure('intentMs',()=>readIntent(jobId)));
         insist(p.communityId===a.communityId&&p.communityOrigin===a.communityOrigin&&p.configurationRevision===a.configurationRevision&&
           p.namespace===profile.namespace&&p.profileSha256===profile.sha256,"recognition_intent_scope_mismatch",403);

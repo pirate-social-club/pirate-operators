@@ -452,6 +452,15 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     assert.equal(h.f.counts.identifies, beforeIdentifies + 1);
     assert.equal(h.configReads, 5);
     assert.equal(h.admissionChecks, 10);
+    // The authorization proves the intent at the host, so nothing asks for it just before.
+    assert.deepEqual(h.hostActions, ["read", "audio", "authorize", "read", "read"]);
+
+    // A run with nothing left to look up asks once, right before it may record "ready".
+    h.resetCounters();
+    await h.f.runShared(id);
+    assert.equal(h.f.counts.identifies, beforeIdentifies + 1);
+    assert.equal(h.configReads, 2);
+    assert.deepEqual(h.hostActions, ["read"]);
 
     // Finish recording enrollment (upload + verify) to reach ready.
     const [recording] = await rows(h.f.db, "shared_recognition_recordings");
@@ -500,11 +509,11 @@ test("attempt-scoped reservation HTTP & queue reuse cuts config reads across all
     assert.equal(bindResp.status, 200, await bindResp.clone().text());
     assert.equal(h.configReads, 3);
     assert.equal(h.admissionChecks, 6);
-    assert.deepEqual(h.hostActions, ["read", "posting", "read", "read"]);
+    assert.deepEqual(h.hostActions, ["posting", "read", "read"]);
     assertAllowlistedReservationTiming(h.timings[0]!);
     assert.equal(h.timings[0]!.action, "intent_bind");
     assert.equal(h.timings[0]!.configReads, 3);
-    assert.equal(h.timings[0]!.hostCalls, 4);
+    assert.equal(h.timings[0]!.hostCalls, 3);
 
     // Broadcast & mine on-chain publication, stopping right before catalog_confirm sends commit.
     for (let i = 0; i < 8; i++) {
@@ -947,6 +956,133 @@ test("simulated realistic WAN latencies keep every reservation route well below 
     }
     for (const [route, ms] of Object.entries(measured)) {
       assert.ok(ms < 24_000, `${route} exceeded 24s total WAN+wall budget: ${ms}ms`);
+    }
+  } finally {
+    await h.f.dispose();
+  }
+});
+
+/** The sealed audio is part of the intent: replacing it changes the live one. */
+async function changeIntent(song: Awaited<ReturnType<typeof submit>>) {
+  const changed = new Uint8Array(song.audio);
+  changed[4] = 99;
+  await song.app.f.community.media.put(song.intent.audioObjectKey, changed, {
+    customMetadata: { sha256: song.intent.audioSha256 },
+  });
+}
+
+for (const [moment, after] of [["before", "audio"], ["after", "authorize"]] as const) {
+  test(`an intent changed ${moment} the authorization is never looked up`, async () => {
+    const h = await reservationHttpHarness();
+    try {
+      const song = await submit(h.f), id = reservationId(song.intent);
+      assert.equal((await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"))).status, 202);
+      const allowance = async () => (await rows(song.app.f.community.db, "spending_reservations")).length;
+      const used = await allowance(), identifies = h.f.counts.identifies;
+      let changed = false;
+      h.setOnHostReply(async (action) => {
+        if (action !== after || changed) return;
+        changed = true;
+        await changeIntent(song);
+      });
+      h.resetCounters();
+      await h.f.runShared(id);
+      assert.equal(changed, true);
+      assert.deepEqual(h.hostActions, moment === "before" ? ["read", "audio", "authorize"] : ["read", "audio", "authorize", "read"]);
+      assert.equal(await allowance(), moment === "before" ? used : used + 1, "the owner's allowance is used only for an unchanged intent");
+      assert.equal(h.f.counts.identifies, identifies);
+      assert.equal((await rows(h.f.db, "shared_recognition_original_calls")).length, 0);
+      assert.equal((await rows(h.f.db, "shared_recognition_reservations"))[0]!.state, "queued");
+    } finally {
+      await h.f.dispose();
+    }
+  });
+}
+
+test("a community read in the same process also proves the intent within the authorization", async () => {
+  const f = await reservationFixture();
+  try {
+    const song = await submit(f), communityId = song.app.f.configuration.communityId;
+    await song.app.deliver(song.jobId);
+    const [reservation] = await rows(f.db, "shared_recognition_reservations");
+    const actual = f.communities.get(communityId)!;
+    const allowance = async () => (await rows(song.app.f.community.db, "spending_reservations")).length;
+    const used = await allowance(), identifies = f.counts.identifies;
+    let changed = false;
+    const media = new Proxy(actual.media, {
+      get(target, name) {
+        const value = Reflect.get(target, name, target);
+        if (name !== "get") return typeof value === "function" ? value.bind(target) : value;
+        return async (key: string) => {
+          const object = await target.get(key);
+          if (key !== song.intent.audioObjectKey || changed) return object;
+          const bytes = await object!.arrayBuffer();
+          changed = true;
+          await changeIntent(song);
+          return { arrayBuffer: async () => bytes };
+        };
+      },
+    });
+    f.communities.set(communityId, { ...actual, media });
+    await f.runShared(String(reservation!.reservation_id));
+    assert.equal(changed, true);
+    assert.equal(await allowance(), used, "no allowance for an intent that changed while its audio was read");
+    assert.equal(f.counts.identifies, identifies);
+    assert.equal((await rows(f.db, "shared_recognition_original_calls")).length, 0);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("a run without a lookup records nothing for a changed intent", async () => {
+  const h = await reservationHttpHarness();
+  try {
+    const song = await submit(h.f), id = reservationId(song.intent);
+    assert.equal((await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"))).status, 202);
+    await h.f.runShared(id);
+    const [recording] = await rows(h.f.db, "shared_recognition_recordings");
+    await h.f.runRecording(String(recording!.recording_id));
+    await h.f.runRecording(String(recording!.recording_id));
+    assert.equal((await rows(h.f.db, "shared_recognition_recordings"))[0]!.state, "ready");
+    await changeIntent(song);
+    h.resetCounters();
+    await h.f.runShared(id);
+    assert.deepEqual(h.hostActions, ["read"]);
+    assert.equal((await rows(h.f.db, "shared_recognition_reservations"))[0]!.state, "enrollment_pending");
+  } finally {
+    await h.f.dispose();
+  }
+});
+
+test("a stored intent never binds a post once the live one has changed", async () => {
+  const h = await reservationHttpHarness();
+  try {
+    const song = await submit(h.f), id = reservationId(song.intent), app = h.f.apps[0]!;
+    assert.equal((await h.send("/v1/reservations", await h.wire(song.jobId, "intent_reserve"))).status, 202);
+    await h.f.runShared(id);
+    const [recording] = await rows(h.f.db, "shared_recognition_recordings");
+    await h.f.runRecording(String(recording!.recording_id));
+    await h.f.runRecording(String(recording!.recording_id));
+    const transport = app.f.ports.catalog!.transport;
+    app.f.ports.catalog!.transport = async (req) => new URL(req.url).pathname === "/v1/reservations/bind"
+      ? Response.json({ error: "simulated_pause_before_bind" }, { status: 503 })
+      : transport!(req);
+    for (let i = 0; i < 20 && !(await catalogObligation(app.f.community.db, song.jobId)).posting_json; i++)
+      await app.deliver(song.jobId);
+    app.f.ports.catalog!.transport = transport;
+    const { posting_json } = await catalogObligation(app.f.community.db, song.jobId);
+    assert.ok(posting_json);
+    // Once before the site has compared the posting, once after it.
+    for (const after of [null, "posting"]) {
+      if (after) await song.app.f.community.media.put(song.intent.audioObjectKey, song.audio, {
+        customMetadata: { sha256: song.intent.audioSha256 },
+      });
+      else await changeIntent(song);
+      h.setOnHostReply(async (action) => { if (action === after) await changeIntent(song); });
+      const response = await h.send("/v1/reservations/bind", await h.wire(song.jobId, "intent_bind", JSON.parse(posting_json)));
+      assert.notEqual(response.status, 200);
+      const [row] = await rows(h.f.db, "shared_recognition_reservations");
+      assert.deepEqual([row!.state, row!.posting_json], ["ready", null]);
     }
   } finally {
     await h.f.dispose();

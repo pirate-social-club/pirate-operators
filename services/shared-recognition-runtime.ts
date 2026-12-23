@@ -108,7 +108,9 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
   // The verified owner record of this source's intent, read in this wake,
   // narrowed by the service's own grant. Never learned from a community reply.
   const ownerAndGrantFrom=async(ports:CanonicalCommunity,p:AcceptedIntent|VerifiedPublication):Promise<RecognitionWindow>=>{
-    const accepted=await ports.source(p),snapshot=await ports.read(accepted.jobId);
+    // One live question for an accepted intent. `read` is never answered from
+    // the attempt's memory; only a published source has to be looked up first.
+    const accepted="schema" in p?p:await ports.source(p),snapshot=await ports.read(accepted.jobId);
     // The trusted canonical read verifies the current controller signature,
     // scope, account and original intent through the pinned local/HTTP reader.
     insist(canonical(snapshot.intent)===canonical(accepted),"recognition_source_changed",409);
