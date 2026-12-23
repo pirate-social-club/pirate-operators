@@ -30,6 +30,7 @@ const both: HostNamesView = {
 };
 
 export const Choose: Story = { name: "choose", render: () => <ChooseNamesPage ens="" hns="" view={view} /> };
+export const Upgrade: Story = { name: "upgrade", render: () => <ChooseNamesPage ens="" hns="" view={{ ...view, upgrade: true }} /> };
 export const KeyInUse: Story = {
   name: "ens-key-in-use",
   render: () => (
@@ -42,4 +43,8 @@ export const KeyInUse: Story = {
   ),
 };
 export const Saved: Story = { name: "saved", render: () => <SavedNamesPage view={{ ...both, portsClosed: true }} /> };
+export const SavedInUpgrade: Story = {
+  name: "saved-in-upgrade",
+  render: () => <SavedNamesPage view={{ ...both, portsClosed: true, upgrade: true }} />,
+};
 export const Finished: Story = { name: "finished", render: () => <SavedNamesPage view={{ ...both, state: "done" }} /> };

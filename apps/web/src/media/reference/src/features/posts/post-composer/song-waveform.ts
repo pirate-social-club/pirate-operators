@@ -7,6 +7,8 @@ export const WAVEFORM_SLICE_MS = 750;
 
 /** Longer songs would hold too much decoded sound in a phone's memory. */
 const MAX_SONG_MS = 20 * 60_000;
+export const canDrawSong = (songDurationMs: number): boolean =>
+  songDurationMs > 0 && songDurationMs <= MAX_SONG_MS;
 
 export const waveformSlices = (songDurationMs: number): number =>
   Math.max(1, Math.round(songDurationMs / WAVEFORM_SLICE_MS));
@@ -42,12 +44,12 @@ function decoder(): OfflineAudioContext | null {
   return null;
 }
 
+/** Reads and decodes the whole song, so ask once for each song. The slices come
+ * from the decoded sound: a length learned later needs no second decode. */
 export async function readSongHeights(
   readBytes: (signal: AbortSignal) => Promise<Blob>,
-  songDurationMs: number,
   signal: AbortSignal,
 ): Promise<readonly number[] | null> {
-  if (songDurationMs <= 0 || songDurationMs > MAX_SONG_MS) return null;
   const context = decoder();
   if (!context) return null;
   try {
@@ -59,7 +61,7 @@ export async function readSongHeights(
       Array.from({ length: song.numberOfChannels }, (_, channel) =>
         song.getChannelData(channel),
       ),
-      waveformSlices(songDurationMs),
+      waveformSlices(song.duration * 1_000),
     );
   } catch {
     return null;

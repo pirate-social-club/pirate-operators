@@ -1,6 +1,7 @@
 import { ServiceRefusal as ApiClientError } from "../../../service-refusal.ts";
 import {
   createEffect,
+  createMemo,
   createSignal,
   onCleanup,
   onSettled,
@@ -33,7 +34,7 @@ import {
   type SongExcerptDraftStore,
 } from "./song-excerpt-draft.ts";
 import { parseSongLink } from "./song-excerpt-link.ts";
-import { readSongHeights } from "./song-waveform.ts";
+import { canDrawSong, readSongHeights } from "./song-waveform.ts";
 import { SongPicker, type SongPickerSource } from "./song-picker.tsx";
 import {
   loadSongSource,
@@ -238,27 +239,25 @@ export function SongExcerptComposer(props: {
     lengthMs() > 0 &&
     canHoldExcerpt(lengthMs());
 
-  // The drawing follows the song, and never holds the choice up.
+  // The drawing follows the song, and never holds the choice up. The memo holds
+  // it to one decode for each song: every check of the chosen part brings the
+  // song's timing again, in a new object with the same length.
+  const songBytes = createMemo(() => {
+    const state = source();
+    return state.kind === "ready" && canDrawSong(lengthMs())
+      ? state.readBytes
+      : undefined;
+  });
   const [heights, setHeights] = createSignal<readonly number[] | null>(null);
-  createEffect(
-    () => {
-      const state = source();
-      return state.kind === "ready" && lengthMs() > 0
-        ? { readBytes: state.readBytes, songMs: lengthMs() }
-        : null;
-    },
-    (song) => {
-      setHeights(null);
-      if (!song?.readBytes) return;
-      const reading = new AbortController();
-      void readSongHeights(song.readBytes, song.songMs, reading.signal).then(
-        (next) => {
-          if (!reading.signal.aborted) setHeights(next);
-        },
-      );
-      return () => reading.abort();
-    },
-  );
+  createEffect(songBytes, (readBytes) => {
+    setHeights(null);
+    if (!readBytes) return;
+    const reading = new AbortController();
+    void readSongHeights(readBytes, reading.signal).then((next) => {
+      if (!reading.signal.aborted) setHeights(next);
+    });
+    return () => reading.abort();
+  });
 
   const stopPlayback = () => {
     stopWatching();

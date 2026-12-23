@@ -139,8 +139,10 @@ export async function runHostCompose(action: string, requestFile: string): Promi
   }
   if (action === "compose") return compose(await readPrivateJSON<ComposeRequest>(requestFile, LIMIT));
   if (action === "ens") {
-    const { identities, ...request } = await readPrivateJSON<Omit<HostEnsRequest, "communityId"> & { identities: string }>(requestFile);
-    return prepareHostEns({ ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId });
+    // An upgrade names the community itself. It reads the installed plan.
+    const { identities, ...request } = await readPrivateJSON<HostEnsRequest & { identities?: string }>(requestFile);
+    return prepareHostEns(identities === undefined ? request
+      : { ...request, communityId: (await readPrivateJSON<HostIdentities>(identities)).communityId });
   }
   if (action === "recognition") return hostRecognitionCheck(await readPrivateJSON<RecognitionRequest>(requestFile));
   if (action === "funding") return fundingStatus(await readPrivateJSON<Funding>(requestFile));

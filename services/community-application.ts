@@ -1,5 +1,5 @@
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
-import { requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
+import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
   isRetryableMediaRenderError,
@@ -243,7 +243,7 @@ import {
 } from "./rewards-community-api.ts";
 import { rewardProfile } from "../packages/rewards/validation.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
-import { quicknetRewards } from "./quicknet-rewards.ts";
+import { quicknetRewards, settledQuicknetRewards } from "./quicknet-rewards.ts";
 import { quicknetKaraokeReads } from "./quicknet-karaoke.ts";
 import { repairKaraokeRewardResults } from "./karaoke-reward-repair.ts";
 import { rewardChain } from "../packages/rewards/chain.ts";
@@ -410,7 +410,7 @@ export interface CommunityDependencies {
    * public clip, the public feed or the published verdicts. The opening check does
    * not read it from the chain again, and the runtime serves those alone, with
    * the removal of public clips, without the Dance policy. */
-  privateDance?(config: CommunityConfig, opened?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
+  privateDance?(config: CommunityConfig, opened?: boolean, justRead?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
 export function communityPrivateDanceDefaults(
   env: CommunityEnv,
@@ -806,7 +806,7 @@ function web2PrivateDanceV2Factory(
   freshConfig: () => Promise<CommunityConfig>,
   now?: () => number,
 ) {
-  return async (config: CommunityConfig, opened = false) => {
+  return async (config: CommunityConfig, opened = false, justRead = false) => {
     const currentProfile = communityPrivatePractice(env, deployment);
     insist(
       currentProfile?.activities.dance?.kind === "private-v2" &&
@@ -822,7 +822,9 @@ function web2PrivateDanceV2Factory(
     const checkedConfig = opened
       ? async () => structuredClone(captured)
       : freshConfig;
-    let opening = opened;
+    // The first check may stand on the caller's own read of a moment ago. Every
+    // later one, and the closing one, reads again.
+    let opening = opened || justRead;
     const current = async () => {
       const liveProfile = communityPrivatePractice(env, deployment);
       insist(
@@ -1469,7 +1471,8 @@ async function communityFetchBusiness(
           409,
         );
       }
-      const runtime = await ports.privateDance(currentConfig, withoutPolicy);
+      const runtime = await ports.privateDance(currentConfig, withoutPolicy,
+        privateDanceV2Route && !publicRead && url.pathname.startsWith("/api/media"));
       if (privateDanceV2Route && !withoutPolicy) {
         insist(
           runtime.privateV2 &&
@@ -1834,9 +1837,13 @@ async function communityFetchBusiness(
         /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
       const sourcesOptional = url.pathname === "/api/operator/rewards" ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
+      // What paying an accepted claim needs. Only these go on after the
+      // community changed its publisher.
+      const paying = request.method === "POST" &&
+        /^\/api\/operator\/rewards\/(?:payments(?:\/[^/]+\/dispatch)?|funding|audit|costs)$/.test(url.pathname);
       let sourcesError: unknown;
       const groupSources = group && !withoutSources
-        ? await installedQuicknet(env, config, privatePractice, profile, ports, chain)
+        ? await installedQuicknet(env, config, privatePractice, profile, ports, chain, paying)
           .catch((error: unknown) => {
             if (!sourcesOptional) throw error;
             sourcesError = error;
@@ -3412,6 +3419,7 @@ async function installedQuicknet(
   profile: RewardsProfile,
   ports: CommunityDependencies,
   chain = ports.rewards?.chain ?? rewardChain(),
+  paying = false,
 ) {
   insist(selection?.activities.rewards && !ports.rewards?.sources &&
     !ports.rewards?.verification && !ports.rewards?.megapotFetch,
@@ -3424,6 +3432,16 @@ async function installedQuicknet(
   insist(reads && typeof reads.client?.getBlock === "function" &&
     typeof reads.client.getChainId === "function" && typeof chain.balanceAt === "function",
     "reward_karaoke_cutoff_unavailable", 503);
+  const operatorAddress = env.KARAOKE_OPERATOR_ADDRESS!.toLowerCase() as Address;
+  const signatureChainId = Number(env.KARAOKE_SIGNATURE_CHAIN_ID);
+  const history = reads.configurationHistory;
+  const earlier = paying && history
+    ? await earlierQuicknetPublisher(env, config, profile, history) : undefined;
+  // The `offchain` reader selects the evidence format. It is never read here.
+  if (earlier)
+    return settledQuicknetRewards({
+      db: env.DB, config: { ...config, publisher: earlier }, profile, reads, operatorAddress, signatureChainId,
+    }, chain, input => ({ ...quicknetKaraokeReads(input), offchain: async () => [] }), ports.rewards?.quicknetFetch);
   // Keep Karaoke chain and token checks inside the shared admission gate.
   // A failed gate still allows scheduled recovery of existing payment guards.
   await requireQuicknetAuthority(env, config, profile);
@@ -3444,8 +3462,7 @@ async function installedQuicknet(
       await requireQuicknetAuthority(env, current, profile);
     },
     db: env.DB, config, profile, reads,
-    operatorAddress: env.KARAOKE_OPERATOR_ADDRESS!.toLowerCase() as Address,
-    signatureChainId: Number(env.KARAOKE_SIGNATURE_CHAIN_ID),
+    operatorAddress, signatureChainId,
   }, chain, input => ({
     ...quicknetKaraokeReads(input),
     offchain: offer => repairKaraokeRewardResults({ env, db: env.DB, config }, offer),

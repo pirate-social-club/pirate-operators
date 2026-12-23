@@ -1,5 +1,5 @@
-/** The names page of host setup: what it shows, and the two spellings that both
- * the page's server and web2-host-setup/choices.py accept. */
+/** The names page of host setup: what it shows, and the two spellings that the
+ * page's server, web2-host-setup/choices.py and web2-upgrade-host/names.py accept. */
 export type HostNameKind = "hns" | "ens";
 
 export interface HostNamesView {
@@ -14,6 +14,8 @@ export interface HostNamesView {
   records: { type: "A" | "TLSA"; at: string; value: string }[];
   /** Ports 80 and 443 are still closed to the site, so the name cannot work. */
   portsClosed: boolean;
+  /** The site already runs, and an upgrade adds the names. */
+  upgrade?: true;
 }
 
 const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";

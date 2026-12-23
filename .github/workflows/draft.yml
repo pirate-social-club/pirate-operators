@@ -117,8 +117,11 @@ jobs:
         run: harness/ci/install-caddy.sh
       - name: Run the chosen root tests without external networking
         if: steps.near.outputs.root == 'true'
+        env:
+          # The shipment tests accept the hosted temporary folder only with a shard.
+          TEST_SHARD: 1/1
         run: |
-          sudo --preserve-env=PATH,HOME,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
             set -euo pipefail
             ip link set lo up
             TMPDIR="$(mktemp -d)"

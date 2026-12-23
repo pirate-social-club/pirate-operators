@@ -5,6 +5,7 @@ import type {
   RewardChain, RewardCreditList, RewardPayment, RewardWalletView, VerificationIntent,
 } from "../packages/rewards/contracts.ts";
 import { minedPaymentGuard } from "./fixtures/quicknet-payment-guard.ts";
+import { publisherChangeJourney, type PublisherChange } from "./quicknet-publisher-change-journey.ts";
 
 type Session = { accountId: string; wallet: string; cookie: string; csrf: string };
 
@@ -13,6 +14,8 @@ export async function walletJourney(input: {
   cutoffAt: number; state: { now: number }; pool: RewardChain; veryUrls: string[];
   checkPending: (chain: RewardChain, nonce: string) => Promise<void>;
   db: D1Database; send: (request: Request, chain: RewardChain, away: boolean) => Promise<Response>;
+  /** Set when the community changes its publisher after the claim is accepted. */
+  publisherChange?: PublisherChange;
 }) {
   const { origin, signer, learner, peer, offerId, cutoffAt, state, veryUrls, db } = input;
   let mined: RewardChain["guard"] | undefined;
@@ -98,6 +101,11 @@ export async function walletJourney(input: {
     assert.equal((await call<VerificationIntent>(learner, read + "/complete", {})).state, "verified");
   for (let n = 0; n < 2; n++) assert.equal((await submit()).outcome, "accepted");
   assert.equal((await credit(learner)).claim.status, "accepted");
+  if (input.publisherChange)
+    return publisherChangeJourney({
+      origin, signer, learner, peer, db, pool: input.pool, change: input.publisherChange,
+      creditId: first.credit_id, unclaimedId: omitted.credit_id,
+    });
   const payments = "/api/operator/rewards/payments";
   const prepare = { id: "pay_group_001", accountId: learner.accountId };
   await call(learner, payments, prepare, 403);

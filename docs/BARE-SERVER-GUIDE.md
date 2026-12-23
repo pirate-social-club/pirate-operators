@@ -424,7 +424,7 @@ Never use one Filebase bucket for a test server and a live name. The key of a bu
 
 #### Add a name later
 
-Both names are part of the policy that the host signs. Until setup shows the review, the owner can change them on [the names page](#choose-the-names). After that, a name can only be added together with a new release, and no command does that yet. Setup then refuses with `names_fixed_after_prepare`, or with `inputs_changed_after_prepare` for a change in `choices.json`. Ask the release builder before you promise a name to anyone.
+Both names are part of the policy that the host signs. Until setup shows the review, the owner can change them on [the names page](#choose-the-names). After that, a name can only be added together with a new release, by `community-upgrade` with `--names`. See [add a name](self-hosting/upgrade.md#add-a-name). The release that is already installed cannot add one. Setup then refuses with `names_fixed_after_prepare`, or with `inputs_changed_after_prepare` for a change in `choices.json`. Ask the release builder when the next release comes before you promise a name to anyone.
 
 ### Open the low ports for a Handshake name
 
@@ -1653,6 +1653,8 @@ These checks do not cover videos that are still being published, or a move to an
 If the configuration changes all the same while a post or a removal is on its way, the schedule repairs it: it sends a lost transaction once more so that the contract refuses it, then signs a removal again. The log names each such send as `publication_bytes_resent`. A lost song fails with `publication_configuration_outdated`, and its author can post it again. If the chain accepted the song before the change, its author is told that it is saved but does not show yet (`publication_outdated_posted`), and must not post it again.
 
 If the log says `publication_nonce_fee_too_low`, the network fee is above what that transaction may pay, and nobody can post until it falls. If you cannot wait, change the publisher address in a new configuration. Leave the old address its money until everything it sent is settled.
+
+With Rewards, a new publisher address ends the current prize program. Before you change it, finish every open drawing and let the winners claim: no drawing can be opened, closed or settled afterwards, and no further prize can be claimed. Claims that were accepted before the change are still paid at `/operator/rewards`. Keep the signed Rewards profile as it is in the next release, or those claims cannot be paid. While the operator address or the learning contract differs from before, paying them is refused too, but they are not lost: they can be paid once both are the same as before.
 
 ### Wait for the network to settle
 

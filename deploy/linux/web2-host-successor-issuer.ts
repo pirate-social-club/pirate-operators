@@ -39,6 +39,7 @@ function protectedRoots(policy: Web2RuntimeBindingPolicy) {
     target.resourceDirectory, target.outputDirectory, target.dockerConfig,
     ...target.containers.flatMap(c => c.mounts.map(m => m.source)),
     ...(policy.telegram?.enabled ? [policy.telegram.stateRoot] : []),
+    ...(ingress.hnsRedirect ? [dirname(ingress.hnsRedirect.tlsCertFile), dirname(ingress.hnsRedirect.tlsKeyFile)] : []),
   ];
 }
 
