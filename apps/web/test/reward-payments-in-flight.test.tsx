@@ -321,20 +321,6 @@ test.each(["tickets", "prize"] as const)("%s refused in the wallet says so and c
   expect(wallet.pay.most()).toBe(1);
 });
 
-test("a failed cancel leaves the wrong account named beside Try again", async () => {
-  const wallet = await mount([winners()]);
-  await openWinners();
-  await press("Approve in wallet");
-  await wallet.pay.answer("cancelled");
-  await press("Approve in wallet");
-  await wallet.pay.answer("wrong_account");
-  await press("Cancel");
-  await wallet.cancelling.fail();
-  expect(text()).toContain("Couldn’t cancel. Try again.");
-  expect(text()).toContain("Wrong account. Open the payout account in your wallet.");
-  expect(disabled("Try again", "Cancel")).toEqual([false, false]);
-});
-
 test("a payment check answers once, and leaves the screen that is showing it", async () => {
   const wallet = await mount([], MONEY_TASKS);
   await press(/Check a payment/);

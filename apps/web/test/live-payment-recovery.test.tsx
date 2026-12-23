@@ -732,12 +732,18 @@ test("a released order on the paid host preserves the browser streaming warning 
 
 test("a failed read after a release still says the payment is recorded", async () => {
   const setup = { id: setupId, communityId: community, title: "Studio stream", createdAtMs: 1 };
+  const funding = {
+    method: "contract", network: "Gnosis", community, contractAddress: postage,
+    amountDisplay: amount, expiresAtMs: Date.now() + 600_000, phase: "preparing",
+    transactions: [{ kind: "purchase", href: "https://gnosisscan.io/tx/" + purchaseHash }],
+  };
   const ui = mountView(
     () => <LiveBroadcastMount csrf={() => "csrf"} host={{ mossAddress: payer, livePaid: true }} onClose={() => {}} />,
     {
       "GET /api/live/reserved-setup": [[200, { setupId }], [503, {}]],
       ["GET /api/live/setup/" + setupId]: [[200, { setup }]],
       ["GET /api/live/setup/" + setupId + "/payment-link"]: [[200, { sponsorUrl: "/api/public/live-payment/" + handle }]],
+      ["GET /api/public/live-payment/" + handle]: [[200, { funding }]],
       [confirmPath]: [[200, { handle, chainId: 100, phase: "released", tx: purchaseHash, validUntilMs: Date.now() + 60_000 }]],
     },
   );

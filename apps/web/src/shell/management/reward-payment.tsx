@@ -193,9 +193,9 @@ export function RewardPayment(props: RewardPaymentProps) {
           {cancelButton()}
         </Match>
         <Match when={step() === "wrong_account"}>
-          {/* Try again needs the right account, whatever became of Cancel. */}
-          <p role="alert" class="text-center text-sm text-destructive-text">{wrongAccount()}</p>
-          <Show when={cancelFailed()}>{cancelFailedLine()}</Show>
+          <Show when={!cancelFailed()} fallback={cancelFailedLine()}>
+            <p role="alert" class="text-center text-sm text-destructive-text">{wrongAccount()}</p>
+          </Show>
           <CopyValue
             label={winners() ? "Payout account" : "Ticket wallet"}
             value={winners() ? props.accounts.payoutAccount : props.accounts.ticketWallet}
