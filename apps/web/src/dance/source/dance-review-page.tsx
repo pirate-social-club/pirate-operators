@@ -24,6 +24,7 @@ import {
   IconPlay,
 } from "../../design-system.ts";
 import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
+import type { AnyDanceReview } from "../capture.ts";
 import { DanceMediaHeader, DanceStatusHeader } from "./dance-media-header.tsx";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
 import { isDefiniteCaptureRefusal, privateAccessLost } from "../client.ts";
@@ -38,6 +39,7 @@ import {
 } from "./dance-review-controller.ts";
 import {
   dancePublicationPending,
+  danceCanTryAgain,
   danceResultPresentation,
   danceReviewEditable,
   danceReviewPending,
@@ -73,7 +75,7 @@ function danceReviewStatusIcon(result: DanceResult): StatusGlyphKind | "clock" {
   return "clock";
 }
 
-function formatSubmittedDay(timestampMs: number): string {
+export function formatSubmittedDay(timestampMs: number): string {
   try {
     return new Intl.DateTimeFormat(undefined, {
       day: "numeric",
@@ -92,6 +94,8 @@ export function DanceReviewPage(props: {
   readonly rewards?: readonly DanceSubmittedReward[];
   readonly journey?: DanceJourneyActor;
   readonly onBack: () => void;
+  /** Opens the same dance for a new take; a settled take without a pass offers it. */
+  readonly onTryAgain?: (review: AnyDanceReview) => void;
   readonly onAccessLost: () => void;
   readonly onSignIn?: () => void;
   readonly assertFreshPosting?: () => void;
@@ -887,7 +891,13 @@ export function DanceReviewPage(props: {
               <Show when={view().result.kind === "review" && danceReviewEditable(view().result)}>
                 <Button variant="secondary" class="h-12 w-full rounded-xl md:w-auto md:px-5" disabled={writeBlocked()} onClick={() => setConfirmCancel(true)}>Cancel review</Button>
               </Show>
-              <Show when={expired() || view().result.state !== "uploaded" || privatePractice()}>
+              <Show when={provided.onTryAgain && danceCanTryAgain(view().result)}>
+                <Button class="h-12 w-full rounded-xl md:w-auto md:px-6" onClick={() => {
+                  const settled = view().result;
+                  if (settled.kind === "review") provided.onTryAgain?.(settled.review);
+                }}>Try again</Button>
+              </Show>
+              <Show when={(expired() || view().result.state !== "uploaded" || privatePractice()) && !(provided.onTryAgain && danceCanTryAgain(view().result))}>
                 <Button
                   data-dance-submitted-done={privatePractice() ? undefined : ""}
                   class={

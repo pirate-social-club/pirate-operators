@@ -535,7 +535,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }, "", next);
     lastLocation = location.href;
     setView(appView(location.hash)); setFragment(location.hash);
-    setDancing(danceRoute(next));
+    // The address has no room for a chosen dance, so carry it beside the route.
+    const opened = danceRoute(next);
+    setDancing(
+      opened.kind === "dance" && opened.route.kind === "song" && route.kind === "song"
+        ? { ...opened, route: { ...opened.route, danceId: route.danceId } }
+        : opened,
+    );
   }
   const videoPublishing = () =>
     capabilities()?.publicVideo === true && capabilities()?.publicVideoPublishing !== false;
@@ -2332,6 +2338,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 openDance({ kind: "review", reviewId: review.reviewId })
               }
               onManage={(reviewId) => openDance({ kind: "review", reviewId })}
+              onTryAgain={(review) =>
+                openDance({
+                  kind: "song",
+                  songKey: review.capture.songKey,
+                  danceId: review.capture.reference?.id ?? null,
+                })
+              }
               onAccessLost={danceAccessLost}
             />
           </DancePublicationAvailable>

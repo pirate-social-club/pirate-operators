@@ -352,7 +352,7 @@ for (const width of [390, 1280] as const)
   });
 
 // Actual default App -> normal song action -> existing production Dance stack.
-for (const scenario of ["private", "legacy", "malformed", "denied", "profile-change"] as const)
+for (const scenario of ["private", "legacy", "malformed", "denied", "profile-change", "try-again"] as const)
   test(`actual normal Dance capability ${scenario} uses its selected owner/profile`, async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const result = await sourceFixture(page, `fixture=dance-private-normal-entry&scenario=${scenario}`);

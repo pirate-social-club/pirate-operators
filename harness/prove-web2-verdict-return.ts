@@ -1754,7 +1754,7 @@ test(
     await takeA.page.goto(`${origin}/dance/${encodeURIComponent(config.communityId)}/reviews/${takeA.capture.captureId}/recording`);
     await takeA.page.reload();
     await takeA.page.getByRole("heading", { name: "Passed" }).waitFor({ state: "visible", timeout: 15_000 });
-    await takeA.page.getByText("Your dance passed review. Your video stays private.").waitFor({ state: "visible" });
+    await takeA.page.getByText("Your video stays private.").waitFor({ state: "visible" });
     const shotDancerAPassed = join(evidenceDir, "02-dancer-public-off-passed-after-reload.png");
     await takeA.page.screenshot({ path: shotDancerAPassed });
     await takeA.ctx.close();
@@ -1774,7 +1774,7 @@ test(
     await takeB.page.reload();
     await takeB.page.getByRole("heading", { name: "Passed" }).waitFor({ state: "visible", timeout: 15_000 });
     await takeB.page
-      .getByText("Your dance passed review. Your video was posted to the community feed.")
+      .getByText("Your video is posted.")
       .waitFor({ state: "visible" });
     const shotDancerBPassed = join(evidenceDir, "03-dancer-public-on-passed-after-reload.png");
     await takeB.page.screenshot({ path: shotDancerBPassed });

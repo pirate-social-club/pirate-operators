@@ -193,7 +193,7 @@ export async function claimBrowserReward(input: {
       assert.equal(review.canonical.verdict, "pass");
       assert.equal(review.canonical.finality, "safe");
       await page.getByRole("heading", { name: "Passed", exact: true }).waitFor();
-      await page.getByText("Your dance passed review. Your video stays private.", { exact: true }).waitFor();
+      await page.getByText("Your video stays private.", { exact: true }).waitFor();
       assert.equal(blocked, 0);
       assert.equal(unexpectedResponses, 0, "paired_learner_http_error");
       console.log(JSON.stringify({ event: "paired-browser-dance", postId, verdict, visibility: "private" }));

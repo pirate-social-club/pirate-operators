@@ -500,7 +500,7 @@ test("canonical safe pass with pending public release keeps observing until term
   await vi.waitFor(() => expect(observeCalls).toBe(1));
   expect(host.textContent).toContain("Passed");
   expect(host.textContent).toContain(
-    "Your dance passed review. Your video is being posted to the community feed.",
+    "Your video is being posted.",
   );
   expect(host.textContent).not.toContain("Review deadline");
   expect(host.textContent).not.toContain("If your dance passes, you get");
@@ -514,7 +514,7 @@ test("canonical safe pass with pending public release keeps observing until term
   expect(observeCalls).toBe(3);
   await vi.waitFor(() =>
     expect(host.textContent).toContain(
-      "Your dance passed review. Your video was posted to the community feed.",
+      "Your video is posted.",
     ),
   );
 
