@@ -38,9 +38,10 @@ class Server:
         self.files, self.loaded, self.running = dict(WHOLE[0]), dict(WHOLE[0]), dict(WHOLE[0])
         self.on, self.boot, self.journal, self.moving = {WEB, AGENT}, 1, None, None
         self.phases, self.fail_at, self.always, self.cut, self.after = phases, fail_at, always, cut, after
-        self.count, self.trace, self.lock, self.armed = 0, [], True, False
+        self.count, self.trace, self.lock, self.armed = 0, [], "service", False
         self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2}, "/", Path("/")
         self.done["facts"] = self.facts
+        self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
 
     def effect(self, name, change):
@@ -65,7 +66,8 @@ class Server:
             assert self.files == WHOLE[self.boot - 1] and self.journal is None, ("the site would start wrongly", self.files, self.boot, self.journal)
         for unit in started:
             self.running[unit] = self.files[unit]
-        self.lock = WEB in started
+        if WEB in started and self.lock != "tool":
+            self.lock = "service"
 
     # What the command uses of Host.
     def open(self): pass
@@ -84,6 +86,8 @@ class Server:
     def verify_owner(self): pass
     def check_docker(self): pass
     def check_space(self): pass
+    def reachable(self): return False  # As behind some routers.
+    def site_answers(self): return WEB in self.running and self.lock == "service"
     def sync_enablement(self): self.effect("sync", lambda: None)
     def arm(self): self.effect("arm", lambda: setattr(self, "armed", True))
     def disarm(self): self.effect("disarm", lambda: setattr(self, "armed", False))
@@ -112,13 +116,15 @@ class Server:
             elif action == "start":
                 assert self.loaded[unit] == self.files[unit], "started from a stale definition"
                 self.running[unit] = self.loaded[unit]
-                self.lock = self.lock or unit == WEB
+                if unit == WEB and self.lock != "tool":
+                    self.lock = "service"  # It takes over only a lock of its own kind.
         self.effect(f"{action} {unit}", change)
 
     def terminate(self, unit):
         def change():
             self.running.pop(unit, None)
-            self.lock = self.lock and unit != WEB
+            if unit == WEB and self.lock == "service":
+                self.lock = None
         self.effect("terminate " + unit, change)
 
     def write_unit(self, unit, data):
@@ -131,8 +137,17 @@ class Server:
                 "forwardOnlyBoundaryCrossed": self.boot == 2 or self.journal == "starting"}
 
     def tool(self, action, *flags):
-        """As web2-upgrade-cli.ts: what it refuses, and what a cut leaves behind."""
-        assert WEB not in self.running, "the upgrade needs the control lock"
+        """As web2-upgrade-cli.ts: a cut also leaves the lock of the tool."""
+        if action == "release-control" and self.lock != "tool":
+            return True
+        assert self.lock != "service", "the upgrade needs the control lock"
+        self.effect(action + " takes the lock", lambda: setattr(self, "lock", "tool"))
+        done = action == "release-control" or self.work(action, flags)
+        self.effect(action + " releases the lock", lambda: setattr(self, "lock", None))
+        return done
+
+    def work(self, action, flags):
+        """What the tool refuses, and what a cut leaves behind."""
         if action in self.refuse:
             return False
         if action in ("rollback", "restore-backup"):
@@ -147,6 +162,7 @@ class Server:
             self.effect(action + " ends", finish)
             return True
         assert self.running.get(AGENT) == "agent-2", "only the new agent can sign"
+        assert flags == ("--wait-for-chain-until", "1234567890123"), "the site would stay closed past the signed moment"
         if self.moving:
             return False
         if self.boot == 2:
@@ -171,8 +187,7 @@ class Owner:
 
 
 def command(server, *flags):
-    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(host, "site_ok", lambda _: True),
-          mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
+    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
           mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO())):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
@@ -189,6 +204,7 @@ class Upgrade(unittest.TestCase):
     def ends(self, s, generation):
         self.assertEqual((s.files, s.running, s.on, s.boot, s.journal, s.armed),
                          (WHOLE[generation - 1],) * 2 + ({WEB, AGENT}, generation, None, False))
+        self.assertTrue(s.site_answers(), "the site runs but does not answer")
 
     def every_cut(self, go_on, **options):
         whole = Server(**options)
@@ -263,6 +279,38 @@ class Upgrade(unittest.TestCase):
         s = Server()
         s.left = ["control-lock"]
         self.assertEqual(command(s), 1)
+        self.ends(s, 1)
+
+    def test_a_tool_that_was_killed_leaves_no_lock_for_the_old_site(self):
+        for name in ("upgrade takes the lock", "rollback ends", "restore-backup ends"):
+            s = Server(fail_at="starting" if "restore" in name else "created", always=True)
+            whole = Server(fail_at=s.fail_at, always=True)
+            command(whole)
+            s.cut, s.after = whole.trace.index(name) + 1, True
+            with self.subTest(name=name), self.assertRaises(Cut):
+                command(s)
+            self.assertEqual((s.lock, s.status()["state"]), ("tool", "idle"))
+            s.cut, s.expired = None, True  # Too late to begin, so no other run of the tool follows.
+            nobody(s)
+            self.ends(s, 1)
+
+    def test_an_old_site_that_does_not_answer_keeps_the_boot_unit(self):
+        s = Server(fail_at="created", always=True)
+        with mock.patch.object(Server, "site_answers", lambda _: False):
+            self.assertEqual(command(s), 5)
+        self.assertEqual((s.stage(), s.armed), ("back", True))
+        self.assertEqual(command(s, "--continue"), 4)
+        self.ends(s, 1)
+
+    def test_the_boot_unit_has_a_fixed_number_of_rounds_after_each_start(self):
+        s = Server(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        self.assertEqual(command(s), 5)
+        self.assertEqual([command(s, "--continue") for _ in range(8)], [5] * 6 + [1] * 2)
+        self.assertTrue(s.armed)
+        s.refuse.clear()
+        with mock.patch.object(cli, "boot_id", lambda: "the next start"):
+            self.assertEqual(command(s, "--continue"), 4)
         self.ends(s, 1)
 
     def test_a_restart_never_opens_the_page_or_begins_an_upgrade(self):

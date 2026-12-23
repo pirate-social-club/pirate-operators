@@ -11,7 +11,11 @@
  * 4. The new version never changed the database. The restore then calls the
  *    state ambiguous, and neither the restore nor its abort can go on.
  * 5. The old container was killed because it stopped too slowly. Every repeat
- *    then refuses its exit code. */
+ *    then refuses its exit code.
+ * 6. Power fails while the restored old version is being checked. Nobody starts
+ *    its container again, and every repeat waits for it in vain.
+ * 7. The tool was killed after its last journal was gone. Its lock stays, and
+ *    the old service does not take over a lock of the upgrade tool. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -47,7 +51,7 @@ const serves = (f: Fixture) => waitForUpstreamReady(f.upstreamPort, f.upstreamCa
 /** The machine lost power: the application is gone and Docker reports 137. */
 async function loseContainer(f: Fixture) {
   const state = await f.docker.readState();
-  for (const row of state.containers) {
+  for (const row of state.containers.filter((row) => row.State.Running)) {
     if (row.State.Pid > 0) try { process.kill(row.State.Pid, "SIGKILL"); } catch {}
     Object.assign(row.State, { Status: "exited", Running: false, Pid: 0, ExitCode: 137 });
   }
@@ -144,6 +148,60 @@ test("a restore cut before the swap finishes when the unused new container is go
   const { containers } = await f.docker.readState();
   assert.deepEqual(containers.map((row) => [row.Name, row.State.Running]), [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
   await serves(f);
+});
+
+test("a restore cut by a power loss after every step ends with the old version alone", async (t) => {
+  const f = await createDisposableInstallationFixture(t), paths = at(f);
+  await inject(f, { injectRefusalNoEffect: "start" });
+  await assertInjectedDockerFailureReached({ label: "failed start", result: await runOperatorCli(f.cliConfigPath, "upgrade"),
+    docker: f.docker, injectedField: "injectRefusalNoEffect", journalPath: paths.journal, expectedJournalPhase: "starting" });
+  for (const cut of ["validating", "stopping_successor", "preserving_successor", "swapping_database", "removing_successor",
+    "restoring_control_files", "starting_predecessor", "verifying_predecessor", "completed"]) {
+    const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    try {
+      await assert.rejects(restoreWeb2PreMigrationBackup({
+        lease: control.lease, trust: f.trust, priorPolicy: f.priorPolicy, successorPolicy: f.successorPolicy, now: Date.now,
+        onRestorePhasePersisted: (phase) => { if (phase === cut) throw new Error("restore_cut"); },
+      }), /restore_cut/, cut);
+    } finally { await control.closeControl(); }
+    assert.equal((await readPrivateJSON<{ phase: string }>(paths.restoring)).phase, cut);
+    await loseContainer(f);
+    // This process stood in for the command that was cut.
+    const guard = await readPrivateJSON<{ holder: { hostPid: number } }>(paths.guard).catch(() => null);
+    if (guard) await writeFile(paths.guard, JSON.stringify({ ...guard, holder: { ...guard.holder, hostPid: 1 } }));
+  }
+  const restored = await runOperatorCli(f.cliConfigPath, "restore-backup");
+  assert.equal(restored.exitCode, 0, restored.stderr);
+  for (const path of [paths.restoring, paths.journal, paths.guard, paths.lock]) await assert.rejects(lstat(path), { code: "ENOENT" });
+  const { containers } = await f.docker.readState();
+  assert.deepEqual(containers.map((row) => [row.Name, row.State.Running]), [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
+  await serves(f);
+});
+
+test("the lock of a killed upgrade tool is released only when its owner is gone", async (t) => {
+  const f = await createDisposableInstallationFixture(t), paths = at(f);
+  const release = () => runOperatorCli(f.cliConfigPath, "release-control");
+  const answer = async (released: boolean) => {
+    const result = await release();
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { controlReleased: released });
+  };
+  await answer(false);
+
+  const running = await acquireWeb2ServiceControl(f.dirs.control, f.installationId, { ownerKind: "web2-upgrade-cli" });
+  const lock = await readPrivateJSON<{ holder: { hostPid: number } }>(paths.lock);
+  assert.notEqual((await release()).exitCode, 0, "its owner still runs");
+  await running.lease.assertHeld();
+  await running.closeControl();
+
+  await writeFile(paths.lock, JSON.stringify({ ...lock, holder: { ...lock.holder, hostPid: 1 } }) + "\n", { mode: 0o600 });
+  await answer(true);
+  await assert.rejects(lstat(paths.lock), { code: "ENOENT" });
+
+  const service = JSON.stringify({ ...lock, ownerKind: "web2-service" });
+  await writeFile(paths.lock, service, { mode: 0o600 });
+  await answer(false);
+  assert.equal(await readFile(paths.lock, "utf8"), service, "a service takes over its own lock");
 });
 
 const source = (name: string) => JSON.stringify(new URL("../deploy/linux/" + name, import.meta.url).href);

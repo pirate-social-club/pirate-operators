@@ -49,6 +49,7 @@ const APPROVAL = "owner-approval";
 const CONFIG = "pirate.web2-upgrade-approval-page/1";
 const ENVELOPE = "pirate.web2-upgrade-owner-approval/1";
 export { OWNER_ACCESS_FILE } from "./web2-paired-page.ts";
+const CHAIN_LATE = "web2_upgrade_approval_chain_late";
 /** A tracked file, so every build ships it and the release digest covers it. */
 export const RELEASE_NOTE = "source/deploy/linux/RELEASE-NOTE.txt";
 
@@ -90,6 +91,8 @@ interface Options {
   client?: PublicClient;
   /** A review that this process has just loaded. */
   review?: Review;
+  /** Pause before the chain is asked again, if its safe block is too old. */
+  retryMs?: number;
 }
 
 const hex64 = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
@@ -370,7 +373,7 @@ async function requireOwnerSignature(review: Review, signature: Hex, now: number
   const block = await chain.getBlock({ blockNumber: safe.number }), seconds = BigInt(Math.floor(now / 1000));
   insist(
     block.hash === safe.hash && block.timestamp <= seconds && seconds - block.timestamp <= BigInt(review.maxSafeBlockAgeSeconds),
-    "web2_upgrade_approval_chain_late", 503);
+    CHAIN_LATE, 503);
   insist(valid, "web2_upgrade_approval_signature_invalid", 403);
 }
 
@@ -405,7 +408,18 @@ export async function verifyOwnerUpgradeApproval(cfg: Web2UpgradeApprovalConfigu
   const saved = await savedApproval(cfg);
   insist(saved !== null, "web2_upgrade_approval_missing", 409);
   const envelope = checkEnvelope(saved, cfg, review);
-  await requireOwnerSignature(review, envelope.commitment.controllerSignature, now(), options.client);
+  // The safe block is sometimes a little too old. Nobody watches this command,
+  // so wait up to ten minutes here. The owner's page does the same by itself.
+  for (let left = 40; ; left--) {
+    try {
+      await requireOwnerSignature(review, envelope.commitment.controllerSignature, now(), options.client);
+      break;
+    } catch (error) {
+      if (left === 0 || (error as Error).message !== CHAIN_LATE) throw error;
+      await new Promise((resolve) => setTimeout(resolve, options.retryMs ?? 15_000));
+      requireOpen(review, now());
+    }
+  }
   await review.current();
   requireOpen(review, now());
   return envelope;

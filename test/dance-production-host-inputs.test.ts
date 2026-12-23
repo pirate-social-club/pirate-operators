@@ -90,7 +90,7 @@ import { type DanceCapture } from "../packages/dance/contracts.ts";
 function hostSimulation() {
   const db = new MemorySqliteD1();
   db.sqlite.exec("CREATE TABLE setup_schema(version INTEGER)");
-  for (const name of ["0002_first_song.sql", "0013_learning_authorization.sql", "0015_community_media.sql", "0018_learning_authority.sql"])
+  for (const name of ["0002_first_song.sql", "0008_karaoke.sql", "0013_learning_authorization.sql", "0015_community_media.sql", "0018_learning_authority.sql"])
     db.sqlite.exec(readFileSync(new URL("../apps/community-wizard/infra/migrations/" + name, import.meta.url), "utf8"));
   db.sqlite.exec(readFileSync(new URL("../packages/dance/schema.sql", import.meta.url), "utf8"));
   db.sqlite.exec(DANCE_HOST_INPUTS_SCHEMA_PROPOSAL);

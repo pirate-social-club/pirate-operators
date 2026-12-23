@@ -150,6 +150,7 @@ import {
   authenticateWeb2InstallEnrollment,
   registrationRecordedOnInclusion,
   ownWeb2ChainAuthority,
+  waitForSafeBlock,
   type Web2ChainAuthority,
   type Web2HostAdmission,
   type Web2InstallPlan,
@@ -319,6 +320,8 @@ export interface Web2StatePreservingUpgradeInputs {
   trust: TrustAnchor;
   chain: Web2ChainAuthority;
   now: () => number;
+  /** Until when a safe block that is too old is waited for. Absent: not at all. */
+  waitForChainUntil?: number;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -2797,16 +2800,16 @@ async function reclaimMaintenanceGuardForRetry(
   });
 }
 
-/** The containers of an upgrade that has its receipt. Docker never restarts them,
- * so after a power cut they are stopped and only this operation can start them.
- * It starts the existing ones and never creates one. */
-async function runningCompletedSuccessor(
+/** The containers of a version that this operation already started once. Docker
+ * never restarts them, so after a power cut they are stopped and only this
+ * operation can start them. It starts the existing ones and never creates one. */
+async function runningStartedContainers(
   controller: Awaited<ReturnType<typeof createLocalController>>,
   beforeStart: () => Promise<void>,
   checkCurrent: () => Promise<void>,
   signal?: AbortSignal,
+  refusal = "web2_upgrade_completed_container_not_running",
 ): Promise<ContainerInstance[]> {
-  const refusal = "web2_upgrade_completed_container_not_running";
   let { resources } = await controller.inspect(signal ?? AbortSignal.timeout(45_000));
   assert(resources.every((row) => row.actual), refusal);
   if (!resources.every((row) => row.actual.State.Running === true)) {
@@ -3369,7 +3372,7 @@ async function runWeb2StatePreservingUpgrade(
       );
       let completedRunning: ContainerInstance[] = [];
       try {
-        completedRunning = await runningCompletedSuccessor(
+        completedRunning = await runningStartedContainers(
           successorController,
           () => danceRenderer.require(captured.successorPolicy, captured.trust),
           checkLeaseAndSignal,
@@ -3457,92 +3460,100 @@ async function runWeb2StatePreservingUpgrade(
       ? web2PrivatePracticeRevisionBinding(activePrivatePractice.body.privatePractice)
       : undefined;
   let registrationWitness: Hex | undefined;
-  const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
-    {
-      ...chain,
-      initialSetup: false,
-      registrationMayMove: registrationRecordedOnInclusion(originalPlan),
-      ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
-    },
-    originalPlan.draft,
-    (raw) => {
-      if (needsRegistrationWitness(originalPlan.draft))
-        registrationWitness = raw;
-    },
-  );
-  insist(
-    freshInstallEnrollment.schema === "pirate.linux-web2-enrollment-evidence/1",
-    "web2_upgrade_registration_not_confirmed",
-    409,
-  );
-  const freshEvidence = freshInstallEnrollment;
-  if (activePrivatePractice) {
+  // Both reads belong together: the approval is checked at the block that the
+  // registration was read at, so a late safe block needs both again.
+  const authorize = async () => {
+    const freshInstallEnrollment = await authenticateWeb2InstallEnrollment(
+      {
+        ...chain,
+        initialSetup: false,
+        registrationMayMove: registrationRecordedOnInclusion(originalPlan),
+        ...(privatePracticeRevision ? { privatePracticeRevision } : {}),
+      },
+      originalPlan.draft,
+      (raw) => {
+        if (needsRegistrationWitness(originalPlan.draft))
+          registrationWitness = raw;
+      },
+    );
     insist(
-      freshEvidence.configurationRevision ===
-        activePrivatePractice.body.configurationRevision &&
-        /^[a-f0-9]{64}$/.test(freshEvidence.configurationSha256) &&
-        `0x${freshEvidence.configurationSha256}` ===
-          activePrivatePractice.body.configurationSha256,
-      "web2_upgrade_private_practice_activation_changed",
+      freshInstallEnrollment.schema === "pirate.linux-web2-enrollment-evidence/1",
+      "web2_upgrade_registration_not_confirmed",
       409,
     );
-  }
-  if (
-    originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
-  ) {
-    const revMatches = privatePracticeRevision
-      ? freshEvidence.configurationRevision ===
-          originalPlan.enrollment.configurationRevision
-        ? freshEvidence.configurationSha256 ===
-          originalPlan.enrollment.configurationSha256
-        : Number.isSafeInteger(freshEvidence.configurationRevision) &&
-          freshEvidence.configurationRevision >= 2 &&
-          freshEvidence.configurationRevision >
-            originalPlan.enrollment.configurationRevision &&
-          (privatePracticeRevision.configurationRevision === undefined ||
-            freshEvidence.configurationRevision ===
-              privatePracticeRevision.configurationRevision) &&
-          freshEvidence.configurationSha256 !==
+    const freshEvidence = freshInstallEnrollment;
+    if (activePrivatePractice) {
+      insist(
+        freshEvidence.configurationRevision ===
+          activePrivatePractice.body.configurationRevision &&
+          /^[a-f0-9]{64}$/.test(freshEvidence.configurationSha256) &&
+          `0x${freshEvidence.configurationSha256}` ===
+            activePrivatePractice.body.configurationSha256,
+        "web2_upgrade_private_practice_activation_changed",
+        409,
+      );
+    }
+    if (
+      originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1"
+    ) {
+      const revMatches = privatePracticeRevision
+        ? freshEvidence.configurationRevision ===
+            originalPlan.enrollment.configurationRevision
+          ? freshEvidence.configurationSha256 ===
             originalPlan.enrollment.configurationSha256
-      : freshEvidence.configurationRevision ===
-          originalPlan.enrollment.configurationRevision &&
-        freshEvidence.configurationSha256 ===
-          originalPlan.enrollment.configurationSha256;
-    insist(
-      freshEvidence.transactionHash === originalPlan.enrollment.transactionHash &&
-        freshEvidence.registrationBlock ===
-          originalPlan.enrollment.registrationBlock &&
-        freshEvidence.registrationBlockHash ===
-          originalPlan.enrollment.registrationBlockHash &&
-        revMatches,
-      "web2_upgrade_registration_lineage_changed",
-      409,
-    );
-  }
+          : Number.isSafeInteger(freshEvidence.configurationRevision) &&
+            freshEvidence.configurationRevision >= 2 &&
+            freshEvidence.configurationRevision >
+              originalPlan.enrollment.configurationRevision &&
+            (privatePracticeRevision.configurationRevision === undefined ||
+              freshEvidence.configurationRevision ===
+                privatePracticeRevision.configurationRevision) &&
+            freshEvidence.configurationSha256 !==
+              originalPlan.enrollment.configurationSha256
+        : freshEvidence.configurationRevision ===
+            originalPlan.enrollment.configurationRevision &&
+          freshEvidence.configurationSha256 ===
+            originalPlan.enrollment.configurationSha256;
+      insist(
+        freshEvidence.transactionHash === originalPlan.enrollment.transactionHash &&
+          freshEvidence.registrationBlock ===
+            originalPlan.enrollment.registrationBlock &&
+          freshEvidence.registrationBlockHash ===
+            originalPlan.enrollment.registrationBlockHash &&
+          revMatches,
+        "web2_upgrade_registration_lineage_changed",
+        409,
+      );
+    }
 
-  const successorPlanBody: Web2InstallPlan = {
-    schema: "pirate.linux-web2-install-plan/1",
-    planId: originalPlan.planId,
-    installationId: lease.installationId,
-    durableScope: successorPolicy.graph.durableScope,
-    generation: successorPolicy.generation,
-    draft: originalPlan.draft,
-    releaseArtifactDigest: bootstrap.artifactDigest,
-    releaseSourceDigest: bootstrap.sourceDigest,
-    ...(originalPlan.publishingAttachmentDigest
-      ? { publishingAttachmentDigest: originalPlan.publishingAttachmentDigest }
-      : {}),
-    targetDigest,
-    hostFingerprint: successorPolicy.hostFingerprint,
-    enrollment: freshEvidence,
-    registrationAuthority: originalPlan.registrationAuthority,
+    const successorPlanBody: Web2InstallPlan = {
+      schema: "pirate.linux-web2-install-plan/1",
+      planId: originalPlan.planId,
+      installationId: lease.installationId,
+      durableScope: successorPolicy.graph.durableScope,
+      generation: successorPolicy.generation,
+      draft: originalPlan.draft,
+      releaseArtifactDigest: bootstrap.artifactDigest,
+      releaseSourceDigest: bootstrap.sourceDigest,
+      ...(originalPlan.publishingAttachmentDigest
+        ? { publishingAttachmentDigest: originalPlan.publishingAttachmentDigest }
+        : {}),
+      targetDigest,
+      hostFingerprint: successorPolicy.hostFingerprint,
+      enrollment: freshEvidence,
+      registrationAuthority: originalPlan.registrationAuthority,
+    };
+    await checkRegisteredInstallApproval(
+      chain,
+      originalPlan.draft,
+      buildPlanSummary(successorPlanBody),
+      captured.controllerApproval,
+      freshEvidence,
+    );
+    return { freshEvidence, successorPlanBody };
   };
-  await checkRegisteredInstallApproval(
-    chain,
-    originalPlan.draft,
-    buildPlanSummary(successorPlanBody),
-    captured.controllerApproval,
-    freshEvidence,
+  const { freshEvidence, successorPlanBody } = await waitForSafeBlock(
+    authorize, inputs.waitForChainUntil, checkLive,
   );
 
   // Verify previous generation continuity (either gen 1 original or an existing committed upgrade).
@@ -4457,7 +4468,7 @@ async function runWeb2StatePreservingUpgrade(
     } else {
       // Tail recovery when journal.phase === "completed" was persisted before
       // durable receipt/cleanup finished.
-      successorRunning = await runningCompletedSuccessor(
+      successorRunning = await runningStartedContainers(
         successorController,
         () => danceRenderer.require(captured.successorPolicy, captured.trust),
         checkLive,
@@ -5401,7 +5412,7 @@ async function recoverCompletedWeb2Upgrade(
   );
   let completedRunning: ContainerInstance[] = [];
   try {
-    completedRunning = await runningCompletedSuccessor(
+    completedRunning = await runningStartedContainers(
       successorController,
       async () => {
         await inputs.openTelegram?.();
@@ -7241,6 +7252,20 @@ async function runWeb2BackupRestore(
         pendingAlarms: queueBeforeStart.pendingAlarms,
       },
     });
+  } else {
+    // An earlier run started the predecessor and was cut before it could finish.
+    const priorController = await createLocalController(priorPolicy.target, lease);
+    try {
+      await runningStartedContainers(
+        priorController,
+        () => danceRenderer.require(inputs.priorPolicy, inputs.trust),
+        checkLive,
+        signal,
+        "web2_restore_predecessor_not_running",
+      );
+    } finally {
+      await priorController.dispose();
+    }
   }
 
   // Phase 7: verify the restored predecessor serves the original session,

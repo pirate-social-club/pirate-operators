@@ -1,6 +1,7 @@
 import {
   batchCall,
   batchCreatedTopic as created,
+  OtherPurchase,
   request,
   storedBatch,
   validate,
@@ -30,7 +31,8 @@ function check(ok: unknown): asserts ok {
 function row(value: unknown): Row {
   check(value !== null && typeof value === "object" && !Array.isArray(value));
   // Receipts, logs and headers usually omit chainId. Never override a conflict.
-  check(!("chainId" in value) || value.chainId === "0x64");
+  const chainId = "chainId" in value ? value.chainId : null;
+  check(chainId === null || chainId === undefined || chainId === "0x64");
   return value as Row;
 }
 
@@ -134,7 +136,15 @@ export async function readLiveChain(
 
   const txHash = pinnedTx ?? hash(hit?.transactionHash);
   const tx = row(await rpc("eth_getTransactionByHash", [txHash]));
-  check(tx.hash === txHash && tx.chainId === buy.chainId && tx.value === "0x0");
+  check(tx.hash === txHash);
+  // A malformed reply is a failed reading. Never mistake it for another purchase.
+  bytes(tx.from, 20);
+  bytes(tx.input);
+  if (tx.to !== null) bytes(tx.to, 20);
+  check(typeof tx.value === "string" && /^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(tx.value));
+  // Another amount, or a call through another contract, is not this purchase.
+  if (tx.chainId !== buy.chainId || tx.from !== q.payer || tx.to !== buy.to || tx.input !== buy.data || tx.value !== "0x0")
+    throw new OtherPurchase("transaction", [txHash, tx.chainId, tx.from, tx.to, tx.input, tx.value]);
   const height = quantity(tx.blockNumber),
     index = quantity(tx.transactionIndex);
   check(q.first <= height);

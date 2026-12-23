@@ -50,9 +50,10 @@ async function telegram(policy: Web2RuntimeBindingPolicy, wizardDirectory: strin
 const actions = {
   async facts(input: { current: string }) {
     const { boot, backend, bootstrap, policy } = await installed(input.current);
-    // Its client is part of another kind of shipment.
+    // A staged client comes with another kind of shipment. It cannot go live, and
+    // no site with paid Live has it.
     assert((policy as { liveClient?: { shipmentSha256?: string } }).liveClient?.shipmentSha256 === undefined,
-      "web2_upgrade_paid_live_client_unsupported");
+      "web2_upgrade_staged_client_unsupported");
     const admission = verifyRecord(await readPrivateJSON<SignedRecord<{ expiresAt: number }>>(policy.currentAdmissionFile), boot.trust);
     const { frontPort, innerPort } = await readPrivateJSON<{ frontPort: number; innerPort: number }>(boot.runtimeProfileFile, MAX);
     return {

@@ -51,7 +51,13 @@ class Switch:
             stage = self.mark(self.go_back())
         if stage in ("forward", "back"):
             side = "new" if stage == "forward" else "old"
+            # A killed upgrade tool leaves its lock, and no service starts over it.
+            require(self.h.tool("release-control"), "upgrade_lock_not_released", 5,
+                    next="The upgrade tool may still be running. Repeat the command. Nothing is lost.")
             self.settle(side)
+            if side == "old":
+                require(self.h.site_answers(), "old_site_does_not_answer", 5,
+                        next="The old version is started but does not answer yet. Repeat the command. Nothing is lost.")
             stage = self.mark("done" if side == "new" else "rolled_back")
         self.h.disarm()
         return stage
@@ -138,7 +144,8 @@ class Switch:
             self.replace(self.agent, "new")
             if not self.h.active(self.agent):
                 self.start(self.agent, "new")
-            if self.h.tool("upgrade"):
+            # The tool asks for a recent safe block once more, and may wait for it.
+            if self.h.tool("upgrade", "--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"])):
                 return "forward"
             state = self.h.status()
             if state["state"] == "idle":

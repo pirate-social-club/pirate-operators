@@ -1,13 +1,13 @@
 // Offline fixture adapted from test/web2-upgrade-prepare.test.ts at 78e09402.
 // Both installed trees and the paired tar inputs are disposable. No chain,
 // controller, Docker or managed signer is needed for these two records.
-import test, { type TestContext } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { tmpdir } from "node:os";
+import { userInfo } from "node:os";
 import { promisify } from "node:util";
 import type { Hex } from "viem";
 import { hashJson, hashText } from "../packages/community/common.ts";
@@ -52,7 +52,12 @@ import {
   GEN1_SOURCE_HEAD, GEN2_SOURCE_HEAD, loadMigrationAndSchemaPlan,
 } from "./fixtures/web2-upgrade-installation.ts";
 
+import { shipmentRoot } from "./fixtures/web2-shipment-root.ts";
 import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
+
+// A service never runs as root, but the hosted shards do. This gives up root.
+const workspace = shipmentRoot();
+after(() => rm(workspace, { recursive: true, force: true }));
 
 const execute = promisify(execFile);
 const CONTROLLER_ACCOUNT = { address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as Hex };
@@ -127,7 +132,7 @@ async function issuerTools(root: string) {
 }
 
 async function fixture(t: TestContext, priorGeneration: number) {
-  const root = await mkdtemp(join(tmpdir(), "successor-"));
+  const root = await mkdtemp(join(workspace, "successor-"));
   t.after(async () => { await restoreWritable(root); await rm(root, { recursive: true, force: true }); });
   const originalGeneration = 1;
   const hostIssuer = makeEd25519Anchor("host-issuer");
@@ -142,8 +147,10 @@ async function fixture(t: TestContext, priorGeneration: number) {
   const candidateMigrationPlan = await loadMigrationAndSchemaPlan("22".repeat(32), { studyGraderV5: false });
   const priorReleaseRoot = join(root, "prior");
   const candidateReleaseRoot = join(root, "release");
+  // Every real release has this file, and a service unit names it.
+  const bootSelector = { "source/deploy/linux/web2-service-boot.ts": "// fixture\n" };
   const signedPriorBootstrap = await createImmutableReleaseTree(priorReleaseRoot, GEN1_SOURCE_HEAD,
-    PRIOR_TREE, PRIOR_IMAGE_ID, priorMigrationPlan, "prior", hostIssuer.trust, hostIssuer.privateKey);
+    PRIOR_TREE, PRIOR_IMAGE_ID, priorMigrationPlan, "prior", hostIssuer.trust, hostIssuer.privateKey, undefined, bootSelector);
   const priorBootstrapBody = signedPriorBootstrap.body;
   const candidateLockRoot = Buffer.from("{}");
   const candidateLockWeb = Buffer.from('{"name":"web"}');
@@ -152,7 +159,7 @@ async function fixture(t: TestContext, priorGeneration: number) {
     .map(m => ["sql/" + m.name.split("/").at(-1), m.sql]));
   const candidate = (await createImmutableReleaseTree(candidateReleaseRoot, GEN2_SOURCE_HEAD,
     CANDIDATE_TREE, CANDIDATE_IMAGE_ID, candidateMigrationPlan, "next", approvalAuthority.trust,
-    approvalAuthority.privateKey, undefined, { ...sql, "source/package-lock.json": candidateLockRoot.toString() })).body;
+    approvalAuthority.privateKey, undefined, { ...sql, ...bootSelector, "source/package-lock.json": candidateLockRoot.toString() })).body;
   await chmod(join(candidateReleaseRoot, "source/backend.ts"), 0o400);
   await chmod(join(candidateReleaseRoot, "workerd"), 0o555);
   const fileModes = Object.fromEntries(Object.keys(candidate.files).map(path => [
@@ -715,7 +722,7 @@ test("issuer signs a shipped release only under the digest that the operator gav
   assert.deepEqual([facts.service, facts.generation, facts.nextGeneration, facts.telegram], [service, 1, 2, null]);
   assert(facts.containers.length > 0 && facts.databaseDirectory && facts.maintenanceDirectory);
   const { root: installedRoot } = JSON.parse(await readFile(join(shipped.directory, "bootstrap-body.json"), "utf8"));
-  const unit = { installationId: facts.installationId, unitName: "site.service", serviceUser: "service", keyAgentUnit: "agent.service" };
+  const unit = { installationId: facts.installationId, unitName: "site.service", serviceUser: userInfo().username, keyAgentUnit: "agent.service" };
   const units = await ask("web-unit", { service, bootstrap: f.paths.bootstrapFile, unit });
   assert.notEqual(facts.priorRoot, installedRoot);
   assert.match(units.old + units.new, /^[0-9a-f]{128}$/);
