@@ -1239,7 +1239,21 @@ test("Web2 communityScheduled bounds live replay cleanup on total R2 delete outa
       "must not mark cleaned while 10 objects remain",
     );
 
+    // The same tick removes a song upload left unfinished for over a week.
+    await f.community.db
+      .prepare(
+        `INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,
+          captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,upload_state,created_at)
+        SELECT ?,account_id,author_id,?,'unfinished-upload','x','{}','x','null','x',1,'staging/none','reserved',?
+        FROM community_accounts LIMIT 1`,
+      )
+      .bind(crypto.randomUUID(), `0x${"e".repeat(64)}`, f.now() - 8 * 24 * HOUR_MS)
+      .run();
+    const unfinished = () =>
+      f.community.db.prepare("SELECT COUNT(*) AS n FROM media_submissions").first<number>("n");
+    assert.equal(await unfinished(), 1);
     await communityScheduled(makeWeb2Env(), web2Ports);
+    assert.equal(await unfinished(), 0);
     const rowAfterTick2 = await f.community.db
       .prepare(`SELECT broadcast_json FROM live_broadcasts WHERE community_id=? AND broadcast_id=?`)
       .bind(cid, expiredId)

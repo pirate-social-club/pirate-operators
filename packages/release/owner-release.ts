@@ -277,6 +277,9 @@ export async function establishOwnerRelease(
 
 export type LocalPinDispatch = (id: string, grant: PinGrant, intent: PinIntent, bytes: Uint8Array, mode: "execute" | "reconcile", beforeAdd: () => Promise<void>) => Promise<PinStatus>;
 
+/** `beforeLocalPurchase` must prove the owner's signature and then the live
+ * configuration, unchanged since the request opened. It is the last call before
+ * the add, and the only proof of current authority that a local add rests on. */
 export type OwnerReleaseService = ({ filebaseCredential: string; localPin?: never; beforeLocalPurchase?: never } | { localPin: LocalPinDispatch; beforeLocalPurchase: () => Promise<void>; filebaseCredential?: never }) & {
   origin: string;
   ownerGrant: unknown;
@@ -382,7 +385,11 @@ export async function ownerReleaseFetch(
       if (catalogOwner(current.policies.admission)) {
         await verifyCatalogFresh(!admittedRelease?.catalog?.recordingId);
       }
-      const fresh = await service.currentConfiguration(pairing),
+      // A local pin service ends beforeLocalPurchase, below, with a newer read
+      // of its own, so this one would only be repeated.
+      const fresh = service.beforeLocalPurchase
+          ? current
+          : await service.currentConfiguration(pairing),
         active = service.pairings.find(
           (p) => p.communityId === pairing.communityId,
         );

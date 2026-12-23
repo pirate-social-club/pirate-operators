@@ -61,6 +61,11 @@ function projectLivePosts(feed: CommunityFeed): CommunityPost[] {
     },
   }));
 }
+/** The manifest's own publish time, or none. */
+const songPublishedAt = (song: CommunityFeed["posts"][number]) =>
+  song.manifest.publishedAt
+    ? new Date(song.manifest.publishedAt * 1000).toISOString()
+    : undefined;
 /** Preserve server ordering. No rating, time, engagement or profile is inferred. */
 export function projectSongPosts(
   feed: CommunityFeed,
@@ -80,6 +85,7 @@ export function projectSongPosts(
       authorHandle: join.handle,
       authorAvatarSrc: join.avatarSrc,
       authorHref: join.href,
+      publishedAt: songPublishedAt(song),
       readPlayback: async () => publicPlaybackAccess(song.audioUrl),
     };
   });
@@ -125,6 +131,7 @@ export function createPostProjector(): (
         mediaSrc: songArtworkSrc(song),
         body: "",
         technicalAuthorId: song.manifest.authorId,
+        publishedAt: songPublishedAt(song),
         get authorHandle() {
           return joinValue().handle;
         },

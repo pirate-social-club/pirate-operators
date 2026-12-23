@@ -14,6 +14,9 @@ export interface CatalogPublicationPorts extends CanonicalIntentPorts {
   now?:()=>number;
   /** Applied at the actual mutating transport boundary; status remains read-only. */
   beforeCatalogDispatch?(operation:ExternalOperation,finalFence:()=>Promise<void>):Promise<void>;
+  /** Set only when beforeCatalogDispatch always ends its own proof with a live
+   * Directory read. Without it, a request is sent on a separate new proof. */
+  dispatchProvesAuthority?:true;
 }
 /** `attempt` is the caller's view of `ports` for one leased step. Supplying the
  * same view again lets that step reuse what it has already proved. */
@@ -38,7 +41,8 @@ export async function catalogPublication(ports:CatalogPublicationPorts,operation
       return (ports.transport ?? fetch)(request);
     },
     current:async(_,purpose)=>{
-      const live=await readCanonicalIntent(purpose==="effect"?ports:attempt,p.jobId);
+      const dispatchProves=!!ports.beforeCatalogDispatch&&ports.dispatchProvesAuthority===true;
+      const live=await readCanonicalIntent(purpose==="effect"||(purpose==="send"&&!dispatchProves)?ports:attempt,p.jobId);
       insist(canonical(live.intent)===canonical(p),"recognition_intent_changed",409);
       insist(canonical(live.config)===canonical(config),"recognition_authority_changed",403);
     },

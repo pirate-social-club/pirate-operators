@@ -14,6 +14,7 @@ import {
 } from "../packages/community/common.ts";
 import { parseCaptureRequestV2 } from "../packages/dance/capture-v2.ts";
 import { decodePrivateDanceDecision } from "../packages/dance/commands.ts";
+import type { DanceFence } from "../packages/dance/contracts.ts";
 import { DanceStore } from "../packages/dance/store.ts";
 import { danceId } from "../packages/dance/validation.ts";
 import type { CommunityMedia } from "./community-media.ts";
@@ -33,6 +34,28 @@ export interface DancePrivateApiOptions {
   verdictPublisher?: DancePrivateVerdictPublisher;
 }
 
+/** The published verdicts. Needs the current configuration, not the policy. */
+export async function dancePublicVerdictsApi(
+  request: Request,
+  db: D1Database,
+  configurationFence: () => Promise<DanceFence>,
+  context: Pick<AuthContext, "communityId">,
+  headers: Headers,
+) {
+  insist(request.method === "GET", "method_not_allowed", 405);
+  const query = new URL(request.url).searchParams,
+    publicHeaders = new Headers(headers);
+  publicHeaders.set("cache-control", "no-store");
+  const page = await DancePrivateReviewService.publicVerdicts({
+    db,
+    communityId: context.communityId,
+    configurationFence,
+    wallet: query.get("wallet"),
+    songKey: query.get("songKey"),
+  });
+  return Response.json(page, { headers: publicHeaders });
+}
+
 export async function dancePrivateCommunityApi(
   request: Request,
   db: D1Database,
@@ -42,19 +65,8 @@ export async function dancePrivateCommunityApi(
   options: DancePrivateApiOptions = {},
 ) {
   const url = new URL(request.url);
-  if (url.pathname === "/api/public/dance/verdicts") {
-    insist(request.method === "GET", "method_not_allowed", 405);
-    const publicHeaders = new Headers(headers);
-    publicHeaders.set("cache-control", "no-store");
-    const page = await DancePrivateReviewService.publicVerdicts({
-      db,
-      communityId: context.communityId,
-      catalogue,
-      wallet: url.searchParams.get("wallet"),
-      songKey: url.searchParams.get("songKey"),
-    });
-    return Response.json(page, { headers: publicHeaders });
-  }
+  if (url.pathname === "/api/public/dance/verdicts")
+    return dancePublicVerdictsApi(request, db, catalogue.configurationFence, context, headers);
   const session = await DancePrivateRequestSession.open(request, db, context),
     store = new DanceStore(db);
   const now = options.now ?? catalogue.now;

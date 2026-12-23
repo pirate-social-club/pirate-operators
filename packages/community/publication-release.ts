@@ -312,20 +312,58 @@ export async function releaseRegistration(
     },
   };
 }
+type PinStep = "pin_audio" | "pin_lyrics" | "pin_manifest";
+/** An owner budget refusal is a definite held outcome with no provider spend. */
+const refusedByOwnerBudget = (ports: ReleasePorts, result: OperationResult) =>
+  result.kind === "held" &&
+  !!ports.ownerGrant &&
+  ownerBudgetRefusals.has(result.code);
+/** The host's check of an owner pin while the song is still being pinned. The
+ * pin service has just read the object back through a public gateway and
+ * compared its root, digest and length, so nothing is downloaded again here.
+ * validateReleaseResult reads all three objects before anything is signed. */
+export function validateRetainedPin(
+  input: PublicationInput,
+  ports: ReleasePorts,
+  step: PinStep,
+  result: OperationResult,
+) {
+  insist(ports.ownerGrant, "invalid_release_outcome", 503);
+  if (refusedByOwnerBudget(ports, result)) return;
+  insist(result.kind === "confirmed", "invalid_release_outcome", 503);
+  const pin = validatedPin(result.value.pin);
+  insist(result.providerId === pin.uri, "release_pin_result_mismatch", 503);
+  if (step === "pin_audio")
+    insist(
+      pin.mediaType === "audio/mpeg" &&
+        pin.sha256 === input.row.audio_sha256 &&
+        pin.byteLength === input.row.audio_bytes,
+      "audio_pin_input_mismatch",
+      503,
+    );
+  else if (step === "pin_lyrics") {
+    const sealed = canonical(input.metadata.lyrics);
+    insist(
+      pin.mediaType === "application/json" &&
+        pin.sha256 === hashText(sealed) &&
+        pin.byteLength === new TextEncoder().encode(sealed).length,
+      "lyrics_pin_input_mismatch",
+      503,
+    );
+  } else
+    insist(
+      pin.mediaType === "application/json",
+      "post_manifest_input_mismatch",
+      503,
+    );
+}
 export async function validateReleaseResult(
   input: PublicationInput,
   ports: ReleasePorts,
-  step: "pin_audio" | "pin_lyrics" | "pin_manifest" | "registration",
+  step: PinStep | "registration",
   result: OperationResult,
 ) {
-  // An owner budget refusal is a definite held outcome with no provider spend.
-  if (
-    result.kind === "held" &&
-    ports.ownerGrant &&
-    step !== "registration" &&
-    ownerBudgetRefusals.has(result.code)
-  )
-    return;
+  if (step !== "registration" && refusedByOwnerBudget(ports, result)) return;
   insist(result.kind === "confirmed", "invalid_release_outcome", 503);
   if (step === "registration") {
     insist(

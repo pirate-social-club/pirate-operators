@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 import threading
@@ -12,6 +13,10 @@ import time
 from web2_host_setup_base import require
 
 RECEIVER = "web2-release-shipment-cli.py"
+# The only two forms that are read from a command's error output: the receiver's
+# own parts, and the end of one check of the whole installed release.
+PART = re.compile(rb'^\{"part":"([a-z_]{2,40})","elapsedMs":([0-9]{1,9})\}$', re.M)
+TREE = re.compile(rb'^\{"event":"installed-artifact-verification",[^\n]*"phase":"end",[^\n]*"elapsedMs":([0-9]{1,9})[.,]', re.M)
 
 
 class Record:
@@ -23,7 +28,7 @@ class Record:
         self.library = host.library / self.id
         self.run_dir = host.runtime / ("pirate-" + hashlib.sha256(self.id.encode()).hexdigest()[:12])
         self.units = {"web": f"pirate-web2-{self.id}.service", "agent": f"pirate-web2-agent-{self.id}.service"}
-        self.done, self.lock = {}, threading.Lock()
+        self.done, self.lock, self.here = {}, threading.Lock(), threading.local()
 
     def ens_choice(self):
         """Joins the fixed choices only when the policy is prepared."""
@@ -71,23 +76,44 @@ class Record:
     def step(self, name, action):
         if name not in self.done:
             print(json.dumps({"step": name}), flush=True)
-            began = time.monotonic()
-            self.save(name, action())
+            began, self.here.step = time.monotonic(), name
+            try:
+                self.save(name, action())
+            finally:
+                self.here.step = None
             self.timing(name, began)
         return self.done[name]
 
     def timing(self, name, began):
         """Only a fixed step name and two numbers. Callers parse both output
         streams, so this has its own file. Its loss never fails a done step."""
+        now = time.monotonic()
+        self.note("timing.jsonl", [{"step": name, "monotonicMs": round(now * 1000), "elapsedMs": round((now - began) * 1000)}])
+
+    def parts(self, command, began, heard):
+        """What one command of the release took, and the parts it reported. Only
+        fixed names and numbers. `step` is null for work between the steps."""
+        now, step = time.monotonic(), getattr(self.here, "step", None)
+        found = [(m[1].decode(), int(m[2])) for m in PART.finditer(heard)] + [("tree_check", int(m[1])) for m in TREE.finditer(heard)]
+        self.note("timing-parts.jsonl", [
+            {"step": step, "command": command, "part": part, "monotonicMs": round(now * 1000), "elapsedMs": elapsed}
+            for part, elapsed in [*found, ("command", round((now - began) * 1000))]])
+
+    def note(self, name, rows):
         with self.lock:
-            now = time.monotonic()
-            row = {"step": name, "monotonicMs": round(now * 1000), "elapsedMs": round((now - began) * 1000)}
             try:
-                fd = os.open(self.root / "timing.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                fd = os.open(self.root / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
                 with open(fd, "wb") as f:
-                    f.write((json.dumps(row) + "\n").encode())
+                    f.write("".join(json.dumps(row) + "\n" for row in rows).encode())
             except OSError:
                 pass
+
+    def measured(self, command, argv, **options):
+        """Run one command of the release as the service account."""
+        began, heard = time.monotonic(), []
+        done = self.h.run(argv, user=True, heard=heard.append, **options)
+        self.parts(command, began, b"".join(heard))
+        return done
 
     def save(self, name, result):
         with self.lock:
@@ -104,12 +130,12 @@ class Record:
 
     def node(self, script, *args, installed=False, allow=(0,), feed=None):
         prefix, linux = self.h.tools(self.release if installed else Path(self.done["tools"]))
-        status, text = self.h.run([*prefix, str(linux / script), *map(str, args)], user=True, allow=allow, feed=feed)
+        status, text = self.measured(script, [*prefix, str(linux / script), *map(str, args)], allow=allow, feed=feed)
         return (status, text) if len(allow) > 1 else json.loads(text)
 
     def docker(self, *args, **options):
         return self.h.root([self.h.docker, "--host", "unix://" + self.h.socket, *args], **options)
 
     def receiver(self, action, *args):
-        return self.h.run(["/usr/bin/python3", "-I", "-B", str(self.inbox / RECEIVER), action, str(self.inbox),
-                           self.c["shipment"]["sha256"], *map(str, args)], user=True, seconds=3600)
+        return self.measured(RECEIVER, ["/usr/bin/python3", "-I", "-B", str(self.inbox / RECEIVER), action, str(self.inbox),
+                                        self.c["shipment"]["sha256"], *map(str, args)], seconds=3600)

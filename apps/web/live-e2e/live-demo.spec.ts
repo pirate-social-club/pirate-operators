@@ -320,11 +320,17 @@ test("owner broadcasts through the local community service and the public feed l
       signIn: "signed SIWE fixture wallet",
       transportSelection: "normal community owner runtime",
     });
+    let songReads = 0;
+    viewer.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/feed") songReads++;
+    });
     await viewer.goto(origin);
     const card = viewer.getByRole("link", { name: "Live " + title, exact: true });
     // Since private admission the post reaches the feed only after the first playable playlist
     // confirms, which took about 15 s on the public network in November.
     await expect(card).toBeVisible({ timeout: Number(process.env.PIRATE_LIVE_FEED_CARD_TIMEOUT_MS ?? (realSwarm ? 90_000 : 5_000)) });
+    // The broadcast has its own read, which does not wait for the songs.
+    if (!realSwarm || fixtureSwarm) expect(songReads).toBe(0);
     Object.assign(artifact, { goLiveToPublicCardMs: Date.now() - goLiveAtMs });
     expect(new URL((await card.getAttribute("href"))!, origin).href).toBe(postUrl);
     await card.click();

@@ -52,6 +52,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Value | Rule or example | Who chooses |
 | --- | --- | --- |
 | Hostname | A domain or new subdomain you control, lowercase | Owner |
+| Handshake name, optional | One name of two labels that redirects to the hostname, such as `club.example-name`. Choose it together with the hostname, before the first setup run, because it cannot be added or changed later without a new signature | Owner |
 | `SITE` | The hostname with dots replaced by hyphens. For example, `pirate-community.example` becomes `pirate-community-example`. The optional managed login requires this installation ID to start with `pirate-`, followed by 1 to 40 lowercase letters or digits with single hyphens between groups. The ID cannot end in `-publish` for that login | Follows from the hostname |
 | Activities | Any of `study`, `karaoke` and `dance`. Rewards needs Karaoke | Owner |
 | Controller wallet | The MOSS account that will control the community. It opens in the signing site’s window. No release document says how to create one, so ask the operator of the signing site, and open it once before the setup day | Owner |
@@ -66,7 +67,7 @@ The `reviewer` accepts these open risks in writing. The command that creates the
 | Speech allowance | For example `80` units a day, `30` of them kept for Study and `5` for Telegram trials | Operator |
 | Dance texts | Rules, judging text, consent text and publicity text. Step 5 has a sample | Owner |
 
-The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 2 GB, which is about 6 GB free for a 1.3 GB shipment. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
+The server needs Ubuntu 24.04 on x86-64, systemd, a public IPv4 address, administrator rights through SSH and nothing on ports 80 and 443. Before it changes anything, the setup program prints the free and required space of each filesystem that it will use, and stops if one is short. If they are all one filesystem, it asks for about three times the size of the shipment plus 2 GB, which is about 6 GB free for a 1.3 GB shipment. That is counted after the shipment has been copied to the server, so with the copy plan about 7.4 GB. If space is short, setup stops with `disk_space_insufficient`, names each filesystem and has started no step. Processor count and memory have not been measured, so there is no tested minimum. The operator machine is a second Linux x86-64 computer.
 
 You need no external name reader and no mirror file. Those belong to sites with a name outside public DNS.
 
@@ -360,7 +361,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 `verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
 
-Write `choices.json` beside the program. Leave out the activities you do not want, and keep `communityKey` from step 2. For Rewards, also set `"drawingSender": true`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
+Write `choices.json` beside the program. Set `hostname`, and beside it `hnsHostname` if the site will have a Handshake name. Leave out the activities you do not want, and keep `communityKey` from step 2. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
 
 ```json
 {
@@ -383,7 +384,7 @@ A community with a Handshake or ENS name can add two more fields here. Leave bot
 
 | Optional field | Meaning |
 | --- | --- |
-| `hnsHostname` | One Handshake name of two labels, such as `club.18p`, that redirects to `hostname`. Choose it before the first run, and [open the low ports](#open-the-low-ports-for-a-handshake-name) first. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone |
+| `hnsHostname` | One Handshake name of two labels, such as `club.example-name`, that redirects to `hostname`. After the first run has recorded the choices, setup refuses to add or change it, with `choices_changed`. [Open the low ports](#open-the-low-ports-for-a-handshake-name) before that run. Setup prints an `A` and a `TLSA` record as `hnsRecords`, which the operator publishes in the signed zone. The Wizard shows these records and whether the redirect runs. Only the operator check proves the name |
 | `ensMirrorAdmissionFile` | Path of the host-signed admission of an ENS mirror. The file can only be made after setup stops at `awaiting_services`, so add this field in step 6, together with `mirrors` in step 5. See [ENS mirror](self-hosting/host-setup.md#ens-mirror-from-the-first-day) |
 
 ### Open the low ports for a Handshake name
@@ -423,6 +424,9 @@ sudo rm /etc/sysctl.d/60-pirate-hns-ports.conf
 sudo sysctl -w "net.ipv4.ip_unprivileged_port_start=$(cat "$HOME/port-floor-before")"
 ```
 
+### Run setup for the first time
+
+Every site needs this step, with or without a Handshake name. The administrator runs it in the home folder, where `choices.json` is.
 
 ```sh
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
@@ -889,7 +893,9 @@ cd "$CHECKOUT/apps/web" &&
   jq '{sourceCommit, rootCid, carSha256}' "$RECEIPT"
 ```
 
-Write the publishing terms now too, as `TERMS`, and have the owner and reviewer accept them. The numbers are examples.
+### Publishing terms
+
+Every site needs these, for step 9. Write them now, as `TERMS`, and have the owner and reviewer accept them. The numbers are examples.
 
 ```json
 {
@@ -908,7 +914,7 @@ Write the publishing terms now too, as `TERMS`, and have the owner and reviewer 
 | Field | Meaning |
 | --- | --- |
 | `songs`, `pinAdds`, `pinBytes`, `recognitionRequests` | The most songs, storage additions, stored bytes and song checks for the whole period |
-| `postFeeWei` | The highest network fee for one post, in wei. The example is 0.01 test ETH |
+| `postFeeWei` | The most that network fees may cost for the whole period, in wei. Hiding a video also uses it. When it is used up, publishing stops with `funding_cap_exhausted`. The example is 0.01 test ETH for all ten songs together |
 | `requestCap` | Moderation requests, from `1` to `100` |
 | `quotas.service`, `quotas.community` | Recognition limits for the whole service and for this community, up to `1000000`. The second cannot be above the first |
 
@@ -1050,9 +1056,9 @@ Only when setup was started in the foreground of a private terminal: type `pair`
 
 The owner does this in the browser, except where another role is named.
 
-1. On “Name your community”, enter the public name.
-2. In “Connect storage”, paste the Filebase token and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail.
-3. In Addresses, choose “Add domain”, and enter the hostname without a scheme or path.
+1. On “Name your community”, enter the public name and choose Continue. An avatar and a cover are optional.
+2. In “Connect storage”, paste the Filebase token into “Filebase key” and choose Save. In Filebase it is under Access Keys, for the IPFS RPC API and this one bucket. S3 keys fail.
+3. In Addresses, choose “Add domain”, and enter the hostname without a scheme or path. Then choose Continue.
 4. On “Connect your domain”, copy the type, name and value of each record into your DNS provider. The A record is there from step 3. Add the TXT record exactly. Some providers add the domain to the name for you, so do not add it twice.
 5. After the TXT record is saved, and not before, the administrator checks it on the server. An early miss can be cached, so wait a minute between tries.
 
@@ -1064,7 +1070,7 @@ The owner does this in the browser, except where another role is named.
    In the recorded run it resolved in 5 seconds. Other providers can need as long as the record’s time to live, which is often 5 to 60 minutes. After 30 minutes, compare the record at the provider with the page.
 
 6. Once both records resolve, choose Check. Afterwards remove only the TXT record.
-7. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
+7. When the check succeeds, the page returns to Addresses and shows your domain. Choose Continue there. In “Connect speech”, paste the ElevenLabs key and choose Save. It needs the Speech to Text, Forced Alignment and User read permissions.
 
    Both key checks together took 5 seconds in the recorded run. If one shows no result after 2 minutes, choose “Check again” or “Check saved key” once. Do not paste a key again before that. The storage check proves access to the pin list only. The first song proves a real upload.
 
@@ -1123,9 +1129,11 @@ Go on only after `setup_allowed`. If you wait past the `invite_before` time it p
 
 The owner chooses “Connect wallet” and checks the signing origin, account and network. If the page says “Waiting for network confirmation…”, leave it open. It checks again every 5 seconds. After 10 minutes the operator runs `setup` and `prompt` and reads both ages.
 
+If the page says “This server is set up for a different wallet.”, nothing was approved. It shows the connected wallet and, under “Wallet to use”, the `controller` from step 5. Choose “Use another wallet” and connect that one. If the wallet under “Wallet to use” is itself wrong, stop and call the operator.
+
 ### Approval 1, “Register your community”
 
-The operator runs `setup`. Then the owner reviews and approves. The recorded approval took 4 seconds. Registration stays closed until this is done.
+The operator runs `setup`. Then the owner reviews and approves. Until then “Use another wallet” on this page changes the wallet. The recorded approval took 4 seconds. Registration stays closed until this is done.
 
 ### Approval 2, “Install on this server”
 
@@ -1563,7 +1571,7 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
    Record `requestDigest`. `LEARNING_ADDRESS` is the lowercase address that the first command prints. Compare the values under `compareByHand` yourself. `configurationSha256` equals the digest of the new configuration. `originSha256` equals the last line with `0x` in front. `publisher` is the server’s publisher. `operatorPayments` is the zero address. `expiresAtSeconds` is exactly `315360000` after `validFromSeconds`. `commandId` is only recorded.
 
 3. The operator runs `setup` and tells the owner to approve once. The screen does not mention Live or Rewards even when they are selected. The signing site sends the transaction and pays its fee. If the window cannot send it, stop. Never send it from another tool.
-4. The page shows “Turning on Study, Karaoke, and Dance” and checks every 5 seconds for up to 15 minutes. In this release it finishes after inclusion, normally within seconds. On `586a9e81` it waited 7:01 for a safe block. “Try again” checks the same transaction for another 15 minutes and does not send.
+4. The page shows “Turning on Study, Karaoke, and Dance” and checks every 5 seconds for up to 15 minutes. In this release it finishes after inclusion, normally within seconds. On `586a9e81` it waited 7:01 for a safe block. “Try again” checks the same transaction for another 15 minutes and does not send. Then the page shows “Your community is live” with “Open community”. The operator’s and administrator’s work is not finished at that point, so the owner leaves the server and its settings alone until [the handover](#hand-over-to-the-permanent-service) is done.
 5. The administrator copies the batch again as `batch-after.json`, with the same command, and the operator checks it.
 
    ```sh
@@ -1572,6 +1580,8 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
    ```
 
    `result_unknown` does not mean that nothing was sent. After that or any error, do not ask the owner again. Ask the reviewer. If the page was reloaded before the approval, use [the recheck](BARE-SERVER-REFERENCE.md#recheck-a-reloaded-activation) in place of a second `before`.
+
+Approval 4 changes the community’s configuration. Before any later configuration change, ask the reviewer to confirm that no removal of a public video is unfinished: `community_media` must have no row whose `state` is `withdrawn` or `revoked` and whose `body` has `erasePending` set to `true`. Until Status and the host inspection show that count, never change the configuration of a live site unless the reviewer has read the table by hand. If there is such a row, do not change the configuration. Wait for the next scheduled runs and ask again. If the configuration changes while a removal is unfinished, a hide that was already signed can no longer be sent, and the post can stay visible on the chain. The log then names it once as `public_video_removal_unfinished`.
 
 ### Wait for the network to settle
 
@@ -1710,6 +1720,10 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “Pairing code required” | Use the table in “Open the Wizard”. On `200` and `0`, choose “Open pairing page” and paste the code again |
 | “Setup stopped” with your progress saved | The page no longer checks. The operator runs `setup` and `prompt`. Then choose “Try again” |
 | “The network replaced a block that this installation was checked against.” | Choose “Try again” once. Then stop, keep all records and call the reviewer |
+| “The registration service needs an update” | The registration service is too old to say whether it is open. Tell the operator, who has the person who runs that service update it. Leave the page open. It continues by itself afterwards |
+| “This server is set up for a different wallet.” | Nothing was approved. Choose “Use another wallet” and connect the one under “Wallet to use” |
+| “Lost connection to your server” | Check that the tunnel is open, then choose Reload |
+| “Setup can’t continue” | Trying again does not help. Keep all records and call the operator, who asks the reviewer |
 | “Install was not confirmed.” or “Your community is not running on this server.” | The administrator runs `systemctl is-active pirate-web2-attended.service "$AGENT_UNIT"`. Both must be `active`. Then choose “Try again” |
 | An error after choosing “Review limits” too early | Nothing was admitted. Finish staging, then try again in the same tab |
 | The tab or tunnel is lost after approval 2 | Run the same `ssh` command with the same port again and open the same address in the same browser. The setup is saved. If the page had not yet shown “You can leave now”, do this at once and tell the operator |

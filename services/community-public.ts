@@ -189,6 +189,7 @@ export async function publicSongViews(
         title: post.title,
         language: post.language,
         rating: post.rating,
+        ...(post.publishedAt ? { publishedAt: post.publishedAt } : {}),
         ...(post.schema === "pirate.community-post/2" ||
         post.schema === "pirate.community-post/3" || post.schema === "pirate.community-post/4"
           ? {
