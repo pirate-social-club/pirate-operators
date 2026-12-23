@@ -8,6 +8,7 @@ import {
   projectSongPosts,
 } from "../src/shell/decentralized-adapter.ts";
 import { renewFeed, sameJson } from "../src/shell/renew-feed.ts";
+import type { ShellPublicVideo } from "../src/shell/interfaces.ts";
 
 const feed = {
   schema: "pirate.community-feed/1",
@@ -126,6 +127,14 @@ test("a broadcast whose replay is over stands at its own time, and every other o
   } as unknown as Feed;
   for (const posts of [projectSongPosts(read), createPostProjector()(read)])
     assert.deepEqual(posts.map((post) => post.id), ["on", "soon", "watch", "new", "undated", "over", "old", "oldest"]);
+  const video = (id: string, readyAt: number) =>
+    ({ id, title: id, readyAt, picture: () => undefined, menuActions: () => [] }) as unknown as ShellPublicVideo;
+  assert.deepEqual(
+    createPostProjector()({ ...read, posts: [song("new", day(9)), song("old", day(3))] }, undefined, [
+      video("newest", day(10)), video("between", day(4)),
+    ]).map((post) => post.id),
+    ["on", "soon", "watch", "newest", "new", "over", "between", "old", "oldest"],
+  );
 });
 
 test("a song whose keys come in another order has not changed", () => {

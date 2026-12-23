@@ -603,6 +603,7 @@ test(
     let cancel = 0;
     const file = new File(["take"], "take.mp4");
     const operations: ComposerOperations = {
+      dropUnreadable: async () => {},
       restore: async () => ({ record: null, released: false, resume: false }),
       checkPlayback: async () => {},
       inspectFile: async (file) => ({

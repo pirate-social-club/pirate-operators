@@ -1,5 +1,6 @@
 // Prepared, not run by the source actor. Default strip-only node --test;
 // real media HTTP adapter and exact adopted machines, explicit memory services.
+import { UnreadableCopy } from "../src/media/community-browser-storage.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createActor, waitFor, type ActorRefFrom } from "xstate";
@@ -186,7 +187,7 @@ test(
       return Response.json(status("withdrawn"));
     });
     await lane.withdraw();
-    assert.deepEqual(order, ["DELETE /api/media/media-fixture"]);
+    assert.deepEqual(order, ["DELETE /api/media/media-fixture?unless=held"]);
     assert.equal(store.history[0].pending, "withdraw");
     assert.equal(lane.playbackUrl, undefined);
     await lane.discard();
@@ -634,8 +635,9 @@ test("opening a new video lets go of the last one only when the host says now th
 //
 // restore() asks and repeats as New video does, also through a sign-in hold, and
 // never lets a copy go. No page calls it: New video is openNew().
+// The rows are one tab. Two tabs over one copy have their own test below.
 // Not a state of the video, so not in the table: a copy that cannot be read at
-// all (its bytes or its version changed). New video and Post both refuse then.
+// all (its bytes or its version changed). It has its own test below.
 type Column = "song" | "song, stays" | "kept";
 type Row = readonly [
   copy: string,
@@ -691,7 +693,7 @@ const COPIES: readonly Row[] = (() => {
     ["upload, answer lost, hour over", { ...at("uploading"), pending: "upload" }, { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
     // It did arrive, was posted, and its time is over: not sent a second time.
     ["upload, answer lost, expired since", { ...at("uploading"), pending: "upload" }, { video: "expired" }, "kept", "waits", "-", "gone"],
-    ["upload, answer lost, song changed since", { ...at("uploading"), pending: "upload" }, { upload: "409 media_song_revision_changed" }, "kept", "waits", "refused", "gone"],
+    ["upload, answer lost, song changed since", { ...at("uploading"), pending: "upload" }, { upload: "409 media_song_revision_changed" }, "kept", "waits", "-", "gone"],
     ["upload, answer lost, nothing arrived", { ...at("uploading"), pending: "upload" }, {}, "song", "waits", "-", "-"],
     ["upload, answer lost, host taking it", { ...at("uploading"), pending: "upload" }, { video: "receiving" }, "kept", "waits", "receiving", "-"],
     ["upload, answer lost, host has it", { ...at("uploading"), pending: "upload" }, { video: "queued" }, "song", "waits", "-", "-"],
@@ -744,8 +746,10 @@ const COPIES: readonly Row[] = (() => {
     ["never arrived, other account", at("expired", { posted: false }), { session: "other" }, "kept", "waits", "signed out", "-"],
 
     // Being withdrawn. New video finishes it; Start over then drops the copy.
-    ["withdraw, answer lost", { ...at("processing"), ...deleting }, {}, "kept", "waits", "-", "gone"],
-    ["withdraw, signed out then", { ...at("processing"), ...deleting, ...hold }, {}, "kept", "waits", "-", "gone"],
+    ["withdraw, answer lost", { ...at("failed"), ...deleting }, {}, "kept", "waits", "-", "gone"],
+    ["withdraw, signed out then", { ...at("failed"), ...deleting, ...hold }, {}, "kept", "waits", "-", "gone"],
+    // Finished in another tab before the withdrawal arrived: it stays posted.
+    ["withdraw, answer lost, host has it", { ...at("uploading"), ...deleting }, { video: "processing" }, "song", "waits", "-", "-"],
     ["withdraw, unknown to the host", { ...at("processing"), ...deleting }, { video: "unknown" }, "kept", "waits", "sent", "gone"],
     ["withdraw of a lost reserve", { status: null, ...deleting }, {}, "kept", "waits", "-", "gone"],
     ["withdraw of a lost reserve, song withdrawn since", { status: null, ...deleting }, { reserve: "410 media_unavailable" }, "kept", "waits", "-", "gone"],
@@ -819,7 +823,11 @@ test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) =
             if (says.retry) return refused(says.retry);
             video = "queued";
           }
-          if (method === "DELETE" && !["revoked", "expired"].includes(video)) video = "withdrawn";
+          if (method === "DELETE") {
+            assert.match(path, /\?unless=held$/);
+            if (["queued", "processing", "ready"].includes(video)) return refused("409 media_already_held");
+            if (!["revoked", "expired"].includes(video)) video = "withdrawn";
+          }
           return answer();
         });
         return { base, store, lane };
@@ -915,6 +923,162 @@ test("a recording the host never had goes up under a new request, once, as it wa
   const later = make(store, async () => Response.json(status("processing", { id: "media-next" })));
   assert.equal(await later.openNew(), null);
   assert.equal(store.value(), null);
+});
+
+// Each look sent the whole file again, and a press on Start over could fall in it.
+test("a song changed during a lost upload is refused once, not at every look", { timeout: 2000 }, async () => {
+  let sent = 0;
+  const lane = make(memory(await seed("upload")), async (_url, init) =>
+    init?.method === "PUT"
+      ? (sent++, Response.json({ error: "dance_song_revision_changed" }, { status: 409 }))
+      : Response.json(status("uploading")));
+  await assert.rejects(lane.restore());
+  assert.equal(lane.current?.pending, null);
+  assert.equal(mediaNeedsStartOver(lane.current), true);
+  await lane.refresh();
+  assert.equal(sent, 1);
+});
+
+// The page itself never deletes it: New video says so and offers Start over,
+// which asks a second time. Post from another page says where to do that.
+test("a copy that cannot be read goes only through dropUnreadable, and a readable one never does", { timeout: 2000 }, async (t) => {
+  const good = await seed("upload");
+  const damaged: [string, () => MediaAttempt][] = [
+    ["other bytes", () => ({ ...good, file: new File(["changed recording bytes"], "fixture.mp4", { type: "video/mp4" }) })],
+    ["another version", () => ({ ...good, version: "pirate.media-attempt/2" }) as unknown as MediaAttempt],
+    ["half a record", () => ({ version: MEDIA_ATTEMPT_VERSION, file: good.file }) as unknown as MediaAttempt],
+    ["a file that cannot be read", () => {
+      const file = new File(["fixture recording bytes"], "fixture.mp4");
+      file.arrayBuffer = async () => { throw new DOMException("gone", "NotReadableError"); };
+      return { ...good, file };
+    }],
+  ];
+  const silent: typeof fetch = async () => assert.fail("The host is not asked");
+  for (const [name, copy] of damaged)
+    await t.test(name, async () => {
+      const store = memory(copy()), lane = make(store, silent);
+      await assert.rejects(lane.openNew(), UnreadableCopy);
+      await assert.rejects(
+        lane.begin({
+          file: new File(["another recording"], "mine.mp4", { type: "video/mp4" }),
+          rating: "general", song: good.song, startSample: 48000, durationSamples: 480000, publicConsent: true,
+        }),
+        /can’t be opened\. Open New video in another tab/,
+      );
+      assert.ok(store.value(), "Nothing but the second press deletes it");
+      await lane.dropUnreadable();
+      assert.equal(store.value(), null);
+      assert.equal(await lane.openNew(), null);
+    });
+  // Another tab has put a good one there between the two presses.
+  const store = memory(good);
+  await make(store, silent).dropUnreadable();
+  assert.equal(store.value(), good);
+  // The storage itself did not answer: that is no reason to delete.
+  store.storage.load = async () => { throw new Error("Browser storage is blocked by another version."); };
+  await assert.rejects(make(store, silent).dropUnreadable(), /blocked/);
+  assert.equal(store.value(), good);
+});
+
+// Two tabs show the same video and another one finishes it. This one keeps the
+// request of its file, so the host answers with the video there is.
+test("a video finished in another tab is posted once, whatever this tab presses", { timeout: 10_000 }, async (t) => {
+  const intentOf = (record: MediaAttempt | null) => record!.intent.requestId;
+  async function tabs(saved: MediaAttempt) {
+    const store = memory(saved), videos = new Map<string, { id: string; state: string }>(), sent: string[] = [];
+    if (saved.status) videos.set(saved.intent.requestId, { id: saved.status.id, state: saved.status.state });
+    const wire: typeof fetch = async (url, init) => {
+      const path = String(url), method = init?.method ?? "GET";
+      const says = ({ id, state }: { id: string; state: string }) =>
+        Response.json(status(state as MediaStatus["state"], {
+          id, canRetry: state === "failed", ...(state === "expired" ? { posted: false } : {}),
+        }));
+      if (path.includes("/capability"))
+        return Response.json({
+          version: "pirate.community-media/1",
+          publicPosting: { allowed: true, reason: "fixture" },
+          privateReview: { allowed: false, reason: "fixture" },
+        });
+      if (method === "POST" && !path.endsWith("/retry")) {
+        const { requestId } = JSON.parse(String(init!.body)) as MediaAttempt["intent"];
+        if (!videos.has(requestId)) videos.set(requestId, { id: `media-${videos.size}`, state: "uploading" });
+        return says(videos.get(requestId)!);
+      }
+      const video = [...videos.values()].find(({ id }) => path.split("/")[3]!.split("?")[0] === id)!;
+      if (method === "PUT") {
+        sent.push(video.id);
+        video.state = "queued";
+      } else if (method === "POST") video.state = "queued";
+      else if (method === "DELETE") {
+        if (video.state === "queued") return Response.json({ error: "media_already_held" }, { status: 409 });
+        video.state = "withdrawn";
+      }
+      return says(video);
+    };
+    const first = make(store, wire), second = make(store, wire);
+    // Both read the same copy; asking changes nothing before a press.
+    await first.stop().catch(() => {});
+    await first.restore({ reconcileHeld: false });
+    return { store, videos, sent, first, second };
+  }
+  const base = await seed(), stopped = { ...base, stopped: true as const };
+  const another = (lane: MediaAttemptController) =>
+    lane.begin({
+      file: new File(["another recording"], "b.mp4", { type: "video/mp4" }),
+      rating: "general", song: base.song, startSample: 48000, durationSamples: 480000, publicConsent: true,
+    });
+
+  for (const press of ["submit", "refresh"] as const)
+    for (const next of ["nothing", "another video"] as const)
+      await t.test(`${press}, after ${next}`, async () => {
+        const f = await tabs(stopped);
+        await f.second.restore();
+        await f.second.submit();
+        assert.equal(await f.second.openNew(), null);
+        if (next === "another video") {
+          await another(f.second);
+          await f.second.submit();
+        }
+        const before = [f.store.value(), f.videos.size, f.sent.length];
+        assert.equal((await f.first[press]())?.state, "queued");
+        assert.equal(intentOf(f.first.current), base.intent.requestId);
+        assert.deepEqual([f.store.value(), f.videos.size, f.sent.length], before);
+      });
+
+  await t.test("sent again under a new request in both tabs", async () => {
+    const f = await tabs({ ...base, status: status("expired", { posted: false }) });
+    await f.second.restore();
+    await f.second.submit();
+    await f.second.openNew();
+    assert.equal((await f.first.submit())?.state, "queued");
+    assert.deepEqual([f.videos.size, f.sent.length], [2, 1]);
+  });
+
+  await t.test("withdrawn in the other tab: it is over here too, and nothing is stored again", async () => {
+    const f = await tabs(stopped);
+    await f.second.restore();
+    await f.second.startOver();
+    await f.first.submit().catch(() => {});
+    assert.equal(f.first.current?.status?.state, "withdrawn");
+    assert.deepEqual([f.store.value(), f.sent], [null, []]);
+    await another(f.second);
+    assert.equal(f.sent.length, 0);
+  });
+
+  await t.test("failed since: its copy is stored again before the retry, unless another needs the place", async () => {
+    const f = await tabs(stopped);
+    await f.second.restore();
+    await f.second.submit();
+    await f.second.openNew();
+    f.videos.get(base.intent.requestId)!.state = "failed";
+    await another(f.second);
+    await assert.rejects(f.first.submit(), /^Error: Your last video isn’t finished|isn’t finished/);
+    assert.notEqual(intentOf(f.store.value()), base.intent.requestId);
+    await f.second.submit();
+    assert.equal((await f.first.submit())?.state, "queued");
+    assert.equal(intentOf(f.store.value()), base.intent.requestId);
+    assert.deepEqual([f.videos.size, f.sent.length], [2, 2]);
+  });
 });
 
 // Another tab's video is never taken for this one, also when this one is refused.
@@ -1171,6 +1335,7 @@ function videoOperations(lane: MediaAttemptController): ComposerOperations {
     startOver: async () => {
       await lane.startOver();
     },
+    dropUnreadable: () => lane.dropUnreadable(),
     refresh: async () => {
       await lane.refresh();
       return false;

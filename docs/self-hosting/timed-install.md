@@ -181,6 +181,17 @@ Check all of it before the page is opened. The check needs no server and changes
 clean_env node harness/launch-setup.ts --check "$SETTINGS" "$LOOK"
 ```
 
+## Start the one command
+
+The operator starts the one command before the page is opened and leaves it alone. It needs a terminal. It checks everything that can be checked without the owner, which took 47 seconds in the measured install.
+
+```sh
+mark 14-one-start start
+clean_env node harness/launch-setup.ts "$SETTINGS" "$LOOK" && mark 14-one-start end
+```
+
+Go on when it says “Prepared. Open the setup page now”. It then waits for approval 1, however long that takes.
+
 ## With the owner
 
 The time that the owner sees starts here. The administrator opens the page. `COMMITMENT` was printed at `awaiting_review`.
@@ -191,13 +202,6 @@ sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --approve "$COMM
 . "$HOME/server.env"
 echo 'Unattended-Upgrade::Automatic-Reboot "false";' | sudo tee /etc/apt/apt.conf.d/99-pirate-setup-no-reboot
 sudo cat "$(sudo jq -er .attended.output "$SETUP/steps.json")"
-```
-
-After `attended_wizard_ready`, the operator starts the one command and leaves it alone. It needs a terminal.
-
-```sh
-mark 14-one-start start
-clean_env node harness/launch-setup.ts "$SETTINGS" "$LOOK" && mark 14-one-start end
 ```
 
 The owner runs `ssh -N -L "$PORT:127.0.0.1:$PORT" <their login>`, with the port from the administrator, and opens the link in a new tab. The administrator marks what the owner does, or the owner calls it out.

@@ -85,6 +85,7 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
     disposed = vi.fn();
   let updateState: (state: KaraokeCaptureState) => void = () => {};
   let receive: UseKaraokeCaptureOptions["onMessage"];
+  let refusals = 0;
   const errored = (): KaraokeCaptureState => ({
     status: "error",
     phase: "aborted",
@@ -116,6 +117,15 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
       controls: {
         start: async () => {
           if (started() === "refused") return refuseMicrophone();
+          if (refusals > 0) {
+            refusals--;
+            setState({ status: "connecting", phase: "connecting", micError: null, error: null });
+            setTimeout(() => setState({
+              ...errored(),
+              error: { code: "karaoke_socket_closed_before_open", message: "Closed (1006)" },
+            }), 50);
+            return;
+          }
           setState({
             status: "active",
             phase: "live",
@@ -141,6 +151,9 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
     createCapture,
     started,
     disposed,
+    /** The host turns the next connections away, as it does for a take that has
+     * ended and is not settled yet. */
+    refuse: (times: number) => { refusals = times; },
     fail: () => updateState(errored()),
     refuseMicrophone,
     message: (value: { type: string; code?: string }) => receive?.(value as never),
@@ -172,16 +185,64 @@ function mount(service: OperatorKaraokePort, initialStatus: "idle" | "error" = "
   );
   return { host, capture };
 }
-async function start(host: HTMLElement) {
+async function start(host: HTMLElement, name = "Start") {
   const button = await vi.waitFor(() => {
     const value = [...host.querySelectorAll("button")].find(
-      (node) => node.textContent?.trim() === "Start",
+      (node) => node.textContent?.trim() === name,
     );
     expect(value).toBeDefined();
     return value!;
   });
   button.click();
 }
+// Soon after Stop the host still calls the take open and turns it away. Ways
+// this can fail: the page says it did not work; it buys another take by itself;
+// it never asks again; an accepted take stays silent; the result is not shown.
+const left: KaraokeAttemptView = { ...opened, elapsedMs: 5000 };
+const buttonNamed = (host: HTMLElement, name: string) =>
+  [...host.querySelectorAll("button")].find((node) => node.textContent?.trim() === name);
+test("a refused Resume waits, then shows the result of that take", async () => {
+  const service = port();
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(left)
+    .mockResolvedValueOnce(left)
+    .mockResolvedValue(recovered);
+  const { host, capture } = mount(service, "idle");
+  capture.refuse(100);
+  await start(host, "Resume");
+  await vi.waitFor(() => expect(host.textContent).toContain("Checking your last take…"));
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(buttonNamed(host, "Try again")).toBeUndefined();
+  await vi.waitFor(() => expect(host.textContent).toContain("Great work!"), { timeout: 12_000 });
+  expect(host.textContent).not.toContain("Checking your last take…");
+  expect(service.ticket).not.toHaveBeenCalled();
+}, 20_000);
+test("a Resume accepted on a later try sings on, with the song playing", async () => {
+  const service = port();
+  service.playbackUrl = () => "/fixture.mp3";
+  vi.mocked(service.attempt).mockResolvedValue(left);
+  const { host, capture } = mount(service, "idle");
+  capture.refuse(1);
+  await start(host, "Resume");
+  await vi.waitFor(() => expect(host.textContent).toContain("Checking your last take…"));
+  expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalled(), { timeout: 12_000 });
+  expect(host.textContent).not.toContain("Checking your last take…");
+  expect(capture.started).toHaveBeenCalledTimes(2);
+  expect(service.ticket).not.toHaveBeenCalled();
+}, 20_000);
+test("a refused take that leaves nothing goes back to Start and buys nothing", async () => {
+  const service = port();
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(left)
+    .mockResolvedValue({ state: "none" });
+  const { host, capture } = mount(service, "idle");
+  capture.refuse(100);
+  await start(host, "Resume");
+  await vi.waitFor(() => expect(buttonNamed(host, "Start")).toBeDefined(), { timeout: 12_000 });
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(service.ticket).not.toHaveBeenCalled();
+}, 20_000);
 test("a late finished receipt recovers this take without another ticket or capture", async () => {
   const service = port();
   vi.mocked(service.attempt)

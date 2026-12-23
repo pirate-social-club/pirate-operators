@@ -125,7 +125,13 @@ async function openLearningSettings(page: Page) {
   expect(new URL(page.url()).search).toBe(rawSearch);
   expect(await documentOwner(page)).toBe(document);
   expect(new URL(page.url()).search).toMatch(/[?&]filter=a%20b(?:&|$)/);
-  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  // An editable profile has Edit in its place; Settings is in its menu.
+  await page.getByRole("button", { name: "More profile options", exact: true }).click();
+  await page
+    .getByRole((page.viewportSize()?.width ?? 1280) < 768 ? "button" : "menuitem", {
+      name: "Settings", exact: true,
+    })
+    .click();
   expect(new URL(page.url()).search).toBe(rawSearch);
   await expect(
     page.getByRole("heading", { name: "Settings", exact: true }),
