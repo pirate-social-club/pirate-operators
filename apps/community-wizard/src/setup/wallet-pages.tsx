@@ -17,8 +17,8 @@ export function RegisterApprovalPage(props: {
   return (
     <SetupShell step="approve">
       <SetupHeading line={`Approval 1 of ${props.total}`} title="Register your community" />
-      <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <ApprovalSummary rows={props.rows} />
+      <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <div class="flex flex-wrap items-end justify-end gap-3">
         <Show when={props.onUseAnother}>
           <Button class="px-6" disabled={props.busy} onClick={props.onUseAnother} size="lg" variant="outline">
@@ -35,6 +35,8 @@ export function RegisterApprovalPage(props: {
 export function DifferentWalletPage(props: {
   connected: string;
   required?: string;
+  /** Why "Use another wallet" did nothing. */
+  error?: ApprovalPageProps["error"];
   busy?: boolean;
   onBack?: () => void;
   onUseAnother?: () => void;
@@ -53,6 +55,7 @@ export function DifferentWalletPage(props: {
           ...(props.required ? [{ label: "Wallet to use", value: props.required }] : []),
         ]}
       />
+      <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <Show when={props.onUseAnother}>
         <SetupAction label="Use another wallet" loading={props.busy} onClick={props.onUseAnother} />
       </Show>

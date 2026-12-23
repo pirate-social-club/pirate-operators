@@ -3,6 +3,8 @@
 @layer theme, base, legacy, components, utilities;
 @import "@pirate/web-solid-ui/styles/index.css" source(none);
 @source "./";
+/* The upgrade approval page lives one folder up. */
+@source "../upgrade-approval.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/actions/button";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/actions/icon-button";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/avatar";

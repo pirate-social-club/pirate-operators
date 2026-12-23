@@ -2116,6 +2116,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                         busy={busy()}
                         connected={view()!.selection!.controller}
                         required={view()!.requiredController}
+                        error={failure() ? error() : undefined}
                         onUseAnother={useAnother()}
                       />
                     }
