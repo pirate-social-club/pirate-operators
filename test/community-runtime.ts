@@ -117,6 +117,20 @@ export async function applyCatalogObligations(db: D1Database) {
   );
 }
 
+/** The installed tables that hold the application's original and its sign-ins,
+ * without the checks that native-business.sql makes before it creates them. */
+export async function applyNativeBusiness(db: D1Database) {
+  const sql = await readFile(new URL("../packages/community/native-business.sql", import.meta.url), "utf8");
+  await runRetainedBatch(
+    db,
+    sql
+      .split("-- native-transition-statement")
+      .map((part) => part.trim())
+      .filter((part) => /^CREATE (?:TABLE|TRIGGER) native_(?!application_transition_guard)/.test(part))
+      .map((part) => db.prepare(part)),
+  );
+}
+
 async function apply(db: D1Database, name: string) {
   const statements = await migrationStatements(name);
   await runRetainedBatch(

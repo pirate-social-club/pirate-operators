@@ -15,7 +15,7 @@ import {
 import { initializeWeb2NativeOriginal } from "../packages/community/web2-native-business-binding.ts";
 import { nativeCanonical, nativeDigest } from "../packages/community/native-business-binding.ts";
 import linuxApplication from "../services/linux-community.ts";
-import { applyCatalogObligations, communityRuntime } from "./community-runtime.ts";
+import { applyCatalogObligations, applyNativeBusiness, communityRuntime } from "./community-runtime.ts";
 import {
   chmod,
   lstat,
@@ -1498,10 +1498,7 @@ export async function createInstallationHarness(
       record: JSON.parse(await readFile(join(planDir, "web2-original.json"), "utf8")),
       release: applicationRelease,
     });
-    await runtime.db.batch([
-      runtime.db.prepare("CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY, original_digest TEXT, original_json TEXT)"),
-      runtime.db.prepare("CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))"),
-    ]);
+    await applyNativeBusiness(runtime.db);
     await initializeWeb2NativeOriginal(runtime.db, original);
     const practice = options.practice ? buildWeb2PrivatePracticeFromPolicy(
       auth.draft.deployment, fullReleaseBody.graph.durableScope, options.practice,

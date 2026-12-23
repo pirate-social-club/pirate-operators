@@ -413,10 +413,13 @@ test(
     // The registration is in a block, and safe has not reached it. The site is
     // open and offers a sign-in. Prizes and payouts still wait.
     assert.equal((await ingress.call("/")).status, 200);
-    for (const path of ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities"]) {
-      const open = await readsHeldSafe(path, () => ingress.call(path));
-      assert.equal(open.status, 200, `${path}: ${open.body}`);
-    }
+    // One answer may be used again for the next page, so they are watched together.
+    await readsHeldSafe("The open site", async () => {
+      for (const path of ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities"]) {
+        const open = await ingress.call(path);
+        assert.equal(open.status, 200, `${path}: ${open.body}`);
+      }
+    });
     assert.equal(JSON.parse((await ingress.call("/.well-known/pirate-client.json")).body).communityId,
       input.config.communityId);
     hosted.state.heldSafe = undefined;
