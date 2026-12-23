@@ -20,11 +20,12 @@ export interface MediaClient {
     publicPosting: MediaCapability;
     privateReview: MediaCapability;
   }>;
-  reserve(intent: MediaIntent): Promise<MediaStatus>;
-  upload(id: string, file: File, signal?: AbortSignal): Promise<MediaStatus>;
-  status(id: string): Promise<MediaStatus>;
-  retry(id: string): Promise<MediaStatus>;
-  withdraw(id: string, signal?: AbortSignal): Promise<MediaStatus>;
+  // `account` is whose video it is. The host refuses when another is signed in.
+  reserve(intent: MediaIntent, account?: string): Promise<MediaStatus>;
+  upload(id: string, file: File, signal?: AbortSignal, account?: string): Promise<MediaStatus>;
+  status(id: string, account?: string): Promise<MediaStatus>;
+  retry(id: string, account?: string): Promise<MediaStatus>;
+  withdraw(id: string, signal?: AbortSignal, account?: string): Promise<MediaStatus>;
   revoke?(id: string, signal?: AbortSignal): Promise<void>;
 }
 /** A parsed HTTP refusal is distinct from a lost or malformed acknowledgement. */
@@ -145,11 +146,13 @@ export function mediaClient(
       );
     return body as T;
   }
+  const of = (account?: string): Record<string, string> =>
+    account ? { "x-media-account": account } : {};
   return {
     videos: (accountId, cursor, signal) =>
       call<OwnerVideoPage>(
         `/api/media${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
-        { cache: "no-store", signal, headers: { "x-media-account": accountId } },
+        { cache: "no-store", signal, headers: of(accountId) },
       ),
     feed: (cursor) =>
       call(
@@ -163,17 +166,18 @@ export function mediaClient(
       call(
         `/api/media/capability?songKey=${encodeURIComponent(songKey)}&songRevision=${songRevision}`,
       ),
-    reserve: (intent) =>
+    reserve: (intent, account) =>
       call("/api/media", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...of(account) },
         body: JSON.stringify(intent),
       }),
-    upload: (id, file, signal) =>
-      call(`/api/media/${id}/upload`, { method: "PUT", body: file, signal }),
-    status: (id) => call(`/api/media/${id}`),
-    retry: (id) => call(`/api/media/${id}/retry`, { method: "POST" }),
-    withdraw: (id, signal) => call(`/api/media/${id}`, { method: "DELETE", signal }),
+    upload: (id, file, signal, account) =>
+      call(`/api/media/${id}/upload`, { method: "PUT", body: file, signal, headers: of(account) }),
+    status: (id, account) => call(`/api/media/${id}`, { headers: of(account) }),
+    retry: (id, account) => call(`/api/media/${id}/retry`, { method: "POST", headers: of(account) }),
+    withdraw: (id, signal, account) =>
+      call(`/api/media/${id}`, { method: "DELETE", signal, headers: of(account) }),
     revoke: async (id, signal) => {
       if (!/^[a-f0-9-]{36}$/.test(id))
         throw new MediaHttpError(400, "media_not_found");

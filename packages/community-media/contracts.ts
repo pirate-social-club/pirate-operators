@@ -235,6 +235,8 @@ export interface MediaStatus {
   error?: string;
   canRetry: boolean;
   expiresAt: number;
+  /** Set on an expired video whose recording never reached the host. */
+  received?: false;
   playbackUrl?: string;
   ready?: ReadyMedia;
 }

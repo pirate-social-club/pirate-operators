@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { actor, fixture } from "./community-media-fixture.ts";
-import type { OwnerVideoPage } from "../packages/community-media/contracts.ts";
+import type { MediaStatus, OwnerVideoPage } from "../packages/community-media/contracts.ts";
 
 const publicVideo = { purpose: "public-feed", publicConsent: true } as const;
 const other = { accountId: "learner-b" };
@@ -38,6 +38,38 @@ test("owner videos require the active session and reject a stale browser account
     assert.equal((await f.http("/api/media?" + query))?.status, 400, query);
   f.deactivate();
   assert.equal((await list(actor.accountId))?.status, 403);
+});
+
+// A page left open for one account while another signed in elsewhere. It must not
+// take "not found" for its own video, whichever request it sends.
+test("a request for a video names its account, and another one signed in is told so", async (t) => {
+  const f = await fixture(t);
+  const { id } = await f.reserve(), path = "/api/media/" + id;
+  const mine = { "x-media-account": actor.accountId };
+  const origin = "https://community.example";
+  for (const [at, method] of [[path, "GET"], [path, "DELETE"], [path + "/retry", "POST"], [path + "/upload", "PUT"]] as const) {
+    const response = await f.http(at, other, { method, headers: { origin, ...mine } });
+    assert.equal(response?.status, 409, method);
+    assert.deepEqual(await response?.json(), { error: "media_account_changed" });
+  }
+  assert.equal((await f.http(path, other))?.status, 404);
+  assert.equal((await f.http(path, null, { headers: mine }))?.status, 401);
+  const own = await f.http(path, actor, { headers: mine });
+  assert.equal(((await own?.json()) as { state: string }).state, "uploading");
+});
+
+test("an expired video says when its recording never arrived", async (t) => {
+  const f = await fixture(t);
+  const read = async (id: string) => (await (await f.http("/api/media/" + id))?.json()) as MediaStatus;
+  const unsent = await f.reserve(), sent = await f.ready({ requestId: "request_0002" });
+  assert.equal((await read(unsent.id)).received, undefined);
+  f.setNow(f.now() + 3_600_000);
+  assert.deepEqual([(await read(unsent.id)).state, (await read(unsent.id)).received], ["expired", false]);
+  assert.equal((await read(sent.id)).state, "ready");
+  await f.service.recover();
+  assert.deepEqual([(await read(unsent.id)).state, (await read(unsent.id)).received], ["expired", false]);
+  f.setNow(sent.expiresAt);
+  assert.deepEqual([(await read(sent.id)).state, (await read(sent.id)).received], ["expired", undefined]);
 });
 
 test("owner videos exclude private review and other members and survive a missing song", async (t) => {

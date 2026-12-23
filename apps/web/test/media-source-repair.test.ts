@@ -623,9 +623,14 @@ test("opening a new video lets go of the last one only when the host says now th
 //               says to open New video, which is the column before it.
 //   Try again   "sent": the host has the video. "receiving": the host is still
 //               taking it; it has it or expires it within an hour. "refused": it
-//               cannot be sent, and Start over is there. "-": not offered.
+//               cannot be sent, and Start over is there. "signed out": the copy
+//               stays and the page asks to sign in. "-": not offered.
 //   Start over  "gone": the copy is removed, and what the host had is withdrawn.
+//               "kept": the host could not be asked, so the copy stays.
 //               "-": not offered yet; Try again is.
+//
+// A finished recording the host never had is never left with Start over alone,
+// unless the host refuses that very recording or its song.
 //
 // restore() asks and repeats as New video does, also through a sign-in hold, and
 // never lets a copy go. No page calls it: New video is openNew().
@@ -635,11 +640,11 @@ type Column = "song" | "song, stays" | "kept";
 type Row = readonly [
   copy: string,
   saved: Partial<MediaAttempt> | null,
-  host: Partial<Record<"video" | "reserve" | "upload" | "read", string>>,
+  host: Partial<Record<"video" | "reserve" | "upload" | "retry" | "read", string>> & { session?: "other" },
   newVideo: Column,
   post: "posts" | "waits",
-  tryAgain: "sent" | "receiving" | "refused" | "-",
-  startOver: "gone" | "-",
+  tryAgain: "sent" | "receiving" | "refused" | "signed out" | "-",
+  startOver: "gone" | "kept" | "-",
 ];
 const COPIES: readonly Row[] = (() => {
   const none = null,
@@ -674,13 +679,27 @@ const COPIES: readonly Row[] = (() => {
     ["uploading, signed out then", { ...at("uploading"), ...hold }, {}, "kept", "waits", "sent", "-"],
     ["uploading, stopped", { ...at("uploading"), stopped: true }, {}, "kept", "waits", "sent", "gone"],
     ["uploading, file refused", at("uploading"), { upload: "422 media_recording_mismatch" }, "kept", "waits", "refused", "-"],
-    ["uploading, hour over", at("uploading"), { video: "expired" }, "kept", "waits", "-", "gone"],
+    ["uploading, stopped, upload answer lost", { ...at("uploading"), pending: "upload", stopped: true }, {}, "kept", "waits", "sent", "gone"],
+    ["uploading, file was refused", { ...at("uploading"), rejection: "media_recording_mismatch" }, { upload: "422 media_recording_mismatch" }, "kept", "waits", "refused", "-"],
+    ["uploading, song changed since", at("uploading"), { upload: "409 media_song_revision_changed" }, "kept", "waits", "refused", "-"],
+    // The host never had it: the same recording goes under a new reservation.
+    ["uploading, hour over", at("uploading"), { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    ["uploading, hour over, song withdrawn since", at("uploading"), { video: "expired, never arrived", reserve: "410 media_unavailable" }, "kept", "waits", "refused", "gone"],
+    ["uploading, hour over while sending", at("uploading"), { upload: "410 media_upload_expired" }, "kept", "waits", "refused", "-"],
+    ["uploading, was refused after the hour", { ...at("uploading"), rejection: "media_upload_expired" }, { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    ["uploading, unknown to the host", at("uploading"), { video: "unknown" }, "kept", "waits", "sent", "gone"],
+    ["upload, answer lost, hour over", { ...at("uploading"), pending: "upload" }, { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
+    // It did arrive, was posted, and its time is over: not sent a second time.
+    ["upload, answer lost, expired since", { ...at("uploading"), pending: "upload" }, { video: "expired" }, "kept", "waits", "-", "gone"],
+    ["upload, answer lost, song changed since", { ...at("uploading"), pending: "upload" }, { upload: "409 media_song_revision_changed" }, "kept", "waits", "refused", "gone"],
     ["upload, answer lost, nothing arrived", { ...at("uploading"), pending: "upload" }, {}, "song", "waits", "-", "-"],
     ["upload, answer lost, host taking it", { ...at("uploading"), pending: "upload" }, { video: "receiving" }, "kept", "waits", "receiving", "-"],
     ["upload, answer lost, host has it", { ...at("uploading"), pending: "upload" }, { video: "queued" }, "song", "waits", "-", "-"],
     ["upload, answer lost, failed since", { ...at("uploading"), pending: "upload" }, { video: "failed, retry" }, "kept", "waits", "sent", "gone"],
-    ["upload, signed out then", { ...at("uploading"), pending: "upload", ...hold }, {}, "kept", "waits", "sent", "-"],
+    ["upload, signed out then", { ...at("uploading"), pending: "upload", ...hold }, {}, "kept", "waits", "sent", "gone"],
     ["receiving", at("receiving"), {}, "kept", "waits", "receiving", "-"],
+    ["receiving, stopped", { ...at("receiving"), stopped: true }, {}, "kept", "waits", "receiving", "gone"],
+    ["receiving, hour over", at("receiving"), { video: "expired, never arrived" }, "kept", "waits", "sent", "gone"],
     ["receiving, host has it", at("receiving"), { video: "processing" }, "song", "waits", "-", "-"],
 
     // The host had it when last asked. With or without a hold it is asked again.
@@ -692,7 +711,7 @@ const COPIES: readonly Row[] = (() => {
       [`queued${label}, withdrawn since`, { ...at("queued"), ...held }, { video: "withdrawn" }, "kept", "waits", "-", "gone"],
       [`queued${label}, removed since`, { ...at("queued"), ...held }, { video: "revoked" }, "kept", "waits", "-", "gone"],
       [`queued${label}, expired since`, { ...at("queued"), ...held }, { video: "expired" }, "kept", "waits", "-", "gone"],
-      [`queued${label}, unknown to the host`, { ...at("queued"), ...held }, { video: "unknown" }, "kept", "waits", "-", "gone"],
+      [`queued${label}, unknown to the host`, { ...at("queued"), ...held }, { video: "unknown" }, "kept", "waits", "sent", "gone"],
       // Without an answer nothing is let go. The next New video or Post asks again.
       [`queued${label}, host down`, { ...at("queued"), ...held }, { read: "503 media_service_unavailable" }, "song, stays", "waits", "-", "-"],
       [`queued${label}, signed out`, { ...at("queued"), ...held }, { read: "401 media_authentication_required" }, "song, stays", "waits", "-", "-"],
@@ -702,23 +721,34 @@ const COPIES: readonly Row[] = (() => {
     ["failed", again, {}, "kept", "waits", "sent", "gone"],
     ["failed, host has it again", again, { video: "queued" }, "song", "waits", "-", "-"],
     ["failed, withdrawn since", again, { video: "withdrawn" }, "kept", "waits", "-", "gone"],
-    ["failed, unknown to the host", again, { video: "unknown" }, "kept", "waits", "-", "gone"],
+    ["failed, unknown to the host", again, { video: "unknown" }, "kept", "waits", "sent", "gone"],
+    ["failed, song changed since", again, { retry: "409 media_song_revision_changed" }, "kept", "waits", "refused", "gone"],
     ["failed, signed out then", { ...again, ...hold }, {}, "kept", "waits", "sent", "gone"],
     ["failed, the same file would fail again", at("failed", { canRetry: true, error: "media_video_invalid" }), {}, "kept", "waits", "-", "gone"],
     ["failed for good", at("failed"), {}, "kept", "waits", "-", "gone"],
     ["failed for good, signed out then", { ...at("failed"), ...hold }, {}, "kept", "waits", "-", "gone"],
     ["retry, answer lost, still failed", { ...again, pending: "retry" }, {}, "kept", "waits", "sent", "gone"],
     ["retry, answer lost, host has it", { ...again, pending: "retry" }, { video: "queued" }, "song", "waits", "-", "-"],
-    ["retry, signed out then", { ...again, pending: "retry", ...hold }, {}, "kept", "waits", "sent", "-"],
+    ["retry, signed out then", { ...again, pending: "retry", ...hold }, {}, "kept", "waits", "sent", "gone"],
+
+    // Another account has signed in, in another tab. Nothing removes the copy.
+    ["reserve, answer lost, other account", lost, { session: "other" }, "kept", "waits", "signed out", "kept"],
+    ["uploading, other account", at("uploading"), { session: "other" }, "kept", "waits", "signed out", "-"],
+    ["upload, answer lost, other account", { ...at("uploading"), pending: "upload" }, { session: "other" }, "kept", "waits", "signed out", "kept"],
+    ["queued, other account", at("queued"), { session: "other" }, "song, stays", "waits", "-", "-"],
+    ["failed, other account", again, { session: "other" }, "kept", "waits", "signed out", "kept"],
+    ["withdraw, answer lost, other account", { ...at("processing"), ...deleting }, { session: "other" }, "kept", "waits", "-", "kept"],
+    ["never arrived, other account", at("expired", { received: false }), { session: "other" }, "kept", "waits", "signed out", "-"],
 
     // Being withdrawn. New video finishes it; Start over then drops the copy.
     ["withdraw, answer lost", { ...at("processing"), ...deleting }, {}, "kept", "waits", "-", "gone"],
     ["withdraw, signed out then", { ...at("processing"), ...deleting, ...hold }, {}, "kept", "waits", "-", "gone"],
-    ["withdraw, unknown to the host", { ...at("processing"), ...deleting }, { video: "unknown" }, "kept", "waits", "-", "gone"],
+    ["withdraw, unknown to the host", { ...at("processing"), ...deleting }, { video: "unknown" }, "kept", "waits", "sent", "gone"],
     ["withdraw of a lost reserve", { status: null, ...deleting }, {}, "kept", "waits", "-", "gone"],
     ["withdraw of a lost reserve, song withdrawn since", { status: null, ...deleting }, { reserve: "410 media_unavailable" }, "kept", "waits", "-", "gone"],
 
     // Over.
+    ["never arrived", at("expired", { received: false }), {}, "kept", "waits", "sent", "gone"],
     ...(["withdrawn", "revoked", "expired"] as const).flatMap((state): Row[] => [
       [state, at(state), {}, "kept", "waits", "-", "gone"],
       [`${state}, signed out then`, { ...at(state), ...hold }, {}, "kept", "waits", "-", "gone"],
@@ -737,13 +767,16 @@ test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) =
         let video: string | undefined =
           says.video ??
           (saved?.status
-            ? saved.status.state + (saved.status.canRetry ? ", retry" : "")
+            ? saved.status.state +
+              (saved.status.canRetry ? ", retry" : "") +
+              (saved.status.received === false ? ", never arrived" : "")
             : undefined);
         const error = saved?.status?.error;
         const answer = () => {
-          const [state, retry] = video!.split(", ");
+          const [state, note] = video!.split(", ");
           return Response.json(status(state as MediaStatus["state"], {
-            canRetry: retry === "retry",
+            canRetry: note === "retry",
+            ...(note === "never arrived" ? { received: false } : {}),
             ...(state === "failed" && error ? { error } : {}),
           }));
         };
@@ -755,9 +788,21 @@ test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) =
               publicPosting: { allowed: true, reason: "fixture" },
               privateReview: { allowed: false, reason: "fixture" },
             });
+          // As the host does: a write fails on its session, a read on its account.
+          if (says.session === "other")
+            return refused(
+              method === "POST" || method === "PUT"
+                ? "403 invalid_csrf"
+                : new Headers(init?.headers).get("x-media-account") === "account-fixture"
+                  ? "409 media_account_changed"
+                  : "404 media_not_found",
+            );
           if (method === "POST" && !path.endsWith("/retry")) {
             if (says.reserve) return refused(says.reserve);
-            video ??= "uploading";
+            const { requestId } = JSON.parse(String(init!.body)) as MediaAttempt["intent"];
+            // The same request answers as before; only a new one starts again.
+            if (!video || (requestId !== base.intent.requestId && ["expired, never arrived", "unknown"].includes(video)))
+              video = "uploading";
             return answer();
           }
           if (method === "GET" && says.read) return refused(says.read);
@@ -766,7 +811,10 @@ test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) =
             if (says.upload) return refused(says.upload);
             video = "queued";
           }
-          if (method === "POST") video = "queued";
+          if (method === "POST") {
+            if (says.retry) return refused(says.retry);
+            video = "queued";
+          }
           if (method === "DELETE" && !["revoked", "expired"].includes(video)) video = "withdrawn";
           return answer();
         });
@@ -813,6 +861,8 @@ test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) =
         const now = again.lane.current;
         outcome = ["queued", "processing", "ready"].includes(now?.status?.state ?? "") && !now?.pending
           ? "sent"
+          : now?.authenticationHold
+            ? "signed out"
           : now?.status?.state === "receiving"
             ? "receiving"
             : mediaNeedsStartOver(now) || mediaMayStartOver(now)
@@ -829,13 +879,38 @@ test("no state of a stored copy is a dead end", { timeout: 20_000 }, async (t) =
       const over = await open();
       let ended = "-";
       if (mediaNeedsStartOver(over.lane.current) || mediaMayStartOver(over.lane.current)) {
-        await over.lane.startOver();
-        assert.equal(over.store.value(), null);
-        ended = "gone";
+        await over.lane.startOver().catch(() => {});
+        ended = over.store.value() ? "kept" : "gone";
       }
       assert.equal(ended, startOver, "Start over");
       if (newVideo === "kept") assert.ok(tryAgain !== "-" || startOver !== "-", "a way on");
     });
+});
+
+test("a recording the host never had goes up under a new request, once, as it was", { timeout: 2000 }, async () => {
+  const saved = await seed("upload"), store = memory(saved), reserved: MediaAttempt["intent"][] = [], sent: unknown[] = [];
+  const lane = make(store, async (_url, init) => {
+    if (init?.method === "POST") {
+      reserved.push(JSON.parse(String(init.body)) as MediaAttempt["intent"]);
+      return Response.json(status("uploading", { id: "media-next" }));
+    }
+    if (init?.method === "PUT") {
+      sent.push(init.body);
+      return Response.json(status("queued", { id: "media-next" }));
+    }
+    return Response.json(status("expired", { received: false }));
+  });
+  assert.equal((await lane.openNew())?.file, saved.file);
+  assert.deepEqual([reserved, sent], [[], []], "Nothing goes without a press");
+  assert.equal((await lane.submit())?.state, "queued");
+  assert.deepEqual(sent, [saved.file]);
+  assert.equal(reserved.length, 1);
+  assert.notEqual(reserved[0]!.requestId, saved.intent.requestId);
+  assert.deepEqual({ ...reserved[0], requestId: saved.intent.requestId }, saved.intent);
+  // The changed copy is still one that a later page can read.
+  const later = make(store, async () => Response.json(status("processing", { id: "media-next" })));
+  assert.equal(await later.openNew(), null);
+  assert.equal(store.value(), null);
 });
 
 // Another tab's video is never taken for this one, also when this one is refused.

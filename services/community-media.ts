@@ -473,6 +473,9 @@ export class CommunityMedia {
         record.attempts < MAX_ATTEMPTS &&
         this.ports.now() < record.expiresAt,
       expiresAt: record.expiresAt,
+      ...((expired || record.state === "expired") && record.sealedAt === undefined && !record.attempts
+        ? { received: false as const }
+        : {}),
       ...(record.state === "ready" && this.ports.now() < record.expiresAt
         ? {
             playbackUrl: `/api/media/${record.id}/playback`,
