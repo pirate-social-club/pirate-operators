@@ -13,6 +13,7 @@ import {
   type TelegramNativeMessage,
 } from "../packages/telegram/messages.ts";
 import { TelegramGrants } from "./telegram-grants.ts";
+import { laterToken } from "./telegram-token-change.ts";
 import type { TelegramStudySession } from "../packages/telegram/work.ts";
 import {
   telegramNoticeLocal,
@@ -385,6 +386,7 @@ export class TelegramOutbox {
         this.grants.store.set(headKey, head + 1);
         continue;
       }
+      if (scope && laterToken(value.actor, scope)) break;
       if (scope && !sameScope(value.actor, scope)) {
         this.grants.store.set(key, { ...value, state: "cancelled" });
         this.grants.store.set(headKey, head + 1);
