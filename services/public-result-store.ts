@@ -43,6 +43,8 @@ export class PublicResultStore {
   private readonly running = new Map<string, Set<{ readonly startedAt: number }>>();
   /** Nothing proved before this moment may be kept under the key again. */
   private readonly floors = new Map<string, number>();
+  /** Answers a check has refused, until one proves them again. */
+  private readonly refusals = new Set<string>();
   private readonly now: () => number;
   readonly unreachable: (error: unknown) => boolean;
   private readonly wait: (ms: number) => Promise<void>;
@@ -155,7 +157,7 @@ export class PublicResultStore {
 
   /** Forgets an answer and ignores any check of it still running. */
   drop(key: string) {
-    this.refuse(key, this.now());
+    this.forget(key, this.now());
     this.running.delete(key);
   }
 
@@ -166,13 +168,24 @@ export class PublicResultStore {
 
   /** Forgets an answer that a check begun at `since` has refused. */
   refuse(key: string, since: number) {
+    if (this.forget(key, since)) this.refusals.add(key);
+  }
+
+  private forget(key: string, since: number) {
     const entry = this.entries.get(key);
     // A newer check knows better than one that began before it.
-    if (entry && entry.verifiedAt > since) return;
+    if (entry && entry.verifiedAt > since) return false;
     this.entries.delete(key);
     for (const [other, floor] of this.floors)
       if (this.now() - floor > PUBLIC_RESULT_MAX_MS + LOST_MS) this.floors.delete(other);
     this.floors.set(key, Math.max(since, this.floors.get(key) ?? since));
+    return true;
+  }
+
+  /** Whether the last word of the chain on this answer was a refusal. One that
+   * ran out, or was dropped for a change here, was not refused. */
+  refused(key: string) {
+    return this.refusals.has(key);
   }
 
   /** Forgets every answer a check begun at `since` has found out of date. */
@@ -243,6 +256,7 @@ export class PublicResultStore {
     for (const time of [this.entries.get(key)?.verifiedAt, this.floors.get(key)])
       // A time still to come is from before the clock went back.
       if (time !== undefined && time <= now && time > entry.verifiedAt) return;
+    this.refusals.delete(key);
     this.entries.delete(key);
     this.entries.set(key, entry);
     for (const oldest of this.entries.keys()) {
