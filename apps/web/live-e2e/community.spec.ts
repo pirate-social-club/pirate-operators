@@ -785,9 +785,8 @@ test("desktop uses reference sidebar and community-owned chrome; profile/setting
   await expect(
     page.getByRole("heading", { name: "Your songs", exact: true }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("heading", { name: "Song history is coming soon" }),
-  ).toBeVisible();
+  await expect(page.locator('[data-route-path="/songs"]').getByRole("listitem")).toHaveCount(1);
+  await expect(page.getByText(/coming soon/)).toHaveCount(0);
   await page.reload();
   await expect(
     page.getByRole("heading", { name: "Your songs", exact: true }),
@@ -1372,6 +1371,14 @@ test("an anonymous Study deep link survives sign-in; malformed and missing song 
   await expect(
     page.getByRole("heading", { name: "This post is gone" }),
   ).toBeVisible();
+  // A deleted song keeps a well-formed link, which no longer names its kind.
+  await page.route("**/api/public/live/*", (route) =>
+    route.fulfill({ status: 404, json: { error: "live_broadcast_not_found" } }));
+  await page.goto(new URL(state.url).origin + "/#song-0x" + "de".repeat(32));
+  await expect(
+    page.locator("[data-live-watch]").getByRole("heading", { name: "This post is gone" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
 });
 
 test("intentional owner-profile refusal remains unavailable rather than an invented empty profile", async ({

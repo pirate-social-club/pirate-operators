@@ -959,6 +959,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   instrumentalAudioUrl={port.playbackUrl()}
                   lines={stageLines()}
                   initialTimeMs={resume()?.elapsedMs ?? 0}
+                  openTake={resume() !== null}
                   singingStatus={singingStatus()}
                   summary={karaokeResultsSummary(finished()?.result)}
                   startError={startError() ?? undefined}
