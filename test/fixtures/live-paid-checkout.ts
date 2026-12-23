@@ -114,8 +114,23 @@ function remoteCheckout(
   const moved = { "lastPrice()": "210000", "currentPrice()": "210000",
     "minimumInitialBalancePerChunk()": String(17280 * 210000) };
   const requests: string[] = [], unsafe: string[] = [];
-  let stamps = 0;
+  let stamps = 0, skew = 0;
+  const clock = () => at() + skew;
+  // What the chain holds under an order's batch id, for every provider or one.
+  let foreign: { data: string; batch: string; event: { blockNumber: string }; tx: { hash: string }; origin?: string } | undefined;
   function chain(origin: string, method: string, params: unknown[]) {
+    if (foreign) {
+      const seen = !foreign.origin || foreign.origin === origin;
+      if (method === "eth_call" && (params[0] as { data: string }).data === foreign.data)
+        return seen ? foreign.batch : "0x" + "0".repeat(384);
+      if (method === "eth_getLogs" && (params[0] as { fromBlock: string }).fromBlock === foreign.event.blockNumber)
+        return seen ? [foreign.event] : [];
+      if (method === "eth_getTransactionByHash" && params[0] === foreign.tx.hash) return seen ? foreign.tx : null;
+      if (method === "eth_getTransactionReceipt" && params[0] === foreign.tx.hash)
+        return seen ? { ...foreign.tx, transactionHash: foreign.tx.hash, status: "0x1", logs: [foreign.event] } : null;
+      if (method === "eth_getBlockByNumber" && params[0] === foreign.event.blockNumber)
+        return { number: params[0], hash: hash("7"), transactions: [foreign.tx.hash] };
+    }
     switch (method) {
       case "eth_chainId": return "0x64";
       case "eth_call": {
@@ -133,7 +148,7 @@ function remoteCheckout(
       case "eth_getBlockByNumber":
         if (params[0] === "finalized") return { number: "0x15", hash: hash("8"), transactions: [] };
         if (params[0] === where.blockNumber) return { number: "0x14", hash: block, transactions: [tx] };
-        return { number: "0x1d", timestamp: "0x" + Math.floor(at()/1000).toString(16), hash: hash("9") };
+        return { number: "0x1d", timestamp: "0x" + Math.floor(clock()/1000).toString(16), hash: hash("9") };
       default: throw new Error("unknown_method");
     }
   }
@@ -163,7 +178,7 @@ function remoteCheckout(
     return Response.json({ jsonrpc: "2.0", id: rpc.id, result: chain(origin, rpc.method, rpc.params) });
   }
   async function call(path: string, who: Login, method = "GET", input: CommunityEnv = remote) {
-    const service = withInstalledPaidLive(path, input, { ...ports, now: at }, () => ({} as FirstSongDriverPorts), wire);
+    const service = withInstalledPaidLive(path, input, { ...ports, now: clock }, () => ({} as FirstSongDriverPorts), wire);
     const request = new Request(who.origin + path, { method,
       headers: { origin: who.origin, cookie: who.cookie, "x-csrf-token": who["x-csrf-token"] } });
     return communityFetch(request, input, service);
@@ -207,6 +222,63 @@ function remoteCheckout(
       assert.equal((await call(invite, sponsor, "POST")).status, 200);
       assert.equal(requests.length, count);
       assert.deepEqual(await rows(), saved);
+      assert.deepEqual(unsafe, []);
+    },
+    // The payer creates a batch under the order's own id, but not the one that
+    // was quoted. Once the order expires, it must not stop the host for good.
+    async otherPurchase(spare: string, host: Login, sponsor: Login, rows: () => Promise<Record<string, unknown>[]>) {
+      const [saved, ...none] = await rows();
+      assert.ok(saved);
+      assert.deepEqual(none, []);
+      const per = String(saved.per_chunk);
+      const q: Order = { ...order, order: String(saved.nonce), first: Number(saved.first_block), last: Number(saved.last_block),
+        pricePerBlock: String(saved.price_per_block), perChunk: per, total: String(BigInt(per) * 2n ** 21n) };
+      const wanted = request(q);
+      const word = (n: bigint) => n.toString(16).padStart(64, "0");
+      const place = { blockNumber: "0x" + (q.first + 1).toString(16), blockHash: hash("7"), transactionIndex: "0x0" };
+      const other = (terms: { owner?: string; depth?: bigint; amount?: bigint; to?: string }, from?: string) => {
+        const { owner: holder = owner, depth = 21n, amount = BigInt(per), to = buy.to } = terms;
+        const normalized = amount + 1n, sent = hash("4");
+        foreign = {
+          data: batchCall(q).data, origin: from,
+          batch: "0x" + [BigInt(holder), depth, 16n, 1n, normalized, BigInt(place.blockNumber)].map(word).join(""),
+          event: { ...place, transactionHash: sent, address: buy.to, topics: [batchCreatedTopic, wanted.batch],
+            removed: false, logIndex: "0x2",
+            data: "0x" + [amount << depth, normalized, BigInt(holder), depth, 16n, 1n].map(word).join("") } as { blockNumber: string },
+          tx: { ...place, hash: sent, chainId: "0x64", from: payer, to, value: "0x0",
+            input: toFunctionSelector("createBatch(address,uint256,uint8,uint8,bytes32,bool)") +
+              [BigInt(holder), amount, depth, 16n, BigInt(q.order), 1n].map(word).join("") } as { hash: string },
+        };
+      };
+      const reserved = async () => {
+        const response = await call("/api/live/reserved-setup", host);
+        return [response.status, await response.json()];
+      };
+      settle();
+      skew = Number(saved.expires_ms) - at() + 1;
+      const cases = { owner: { owner: payer }, depth: { depth: 17n }, amount: { amount: BigInt(per) - 1n },
+        "calling contract": { to: "0x" + "12".repeat(20) } };
+      for (const [name, terms] of Object.entries(cases)) {
+        // One provider's word is not enough, and an outage is never "unpaid".
+        other(terms, b);
+        assert.deepEqual(await reserved(), [503, { error: "live_payment_unavailable" }], name);
+        assert.equal((await call(spare, sponsor, "POST")).status, 503, name);
+        assert.deepEqual(await rows(), [saved], name);
+        other(terms);
+        assert.deepEqual(await reserved(), [200, { setupId: null }], name);
+        const next = await call(spare, sponsor, "POST");
+        assert.deepEqual([next.status, await next.json()], [200, { reserved: true }], name);
+        assert.equal((await rows()).length, 2, name);
+        await env.DB.prepare("DELETE FROM live_paid_orders WHERE nonce<>?").bind(q.order).run();
+      }
+      // The quoted purchase itself is still recognised by the same readings.
+      other({});
+      assert.deepEqual(await reserved(), [200, { setupId: saved.setup_id }]);
+      assert.equal((await call(spare, sponsor, "POST")).status, 409);
+      assert.deepEqual(await rows(), [saved]);
+      foreign = undefined;
+      skew = 0;
+      settle();
       assert.deepEqual(unsafe, []);
     },
     async superseded(path: string, sponsor: Login) {
@@ -480,7 +552,12 @@ export async function checkPaidOrders(
       assert.equal(result.status, 503);
     }
     assert.deepEqual(await rows(), []);
-    await remoteCheckout(env, ports, () => now, id, payer, community, "", "").reserve(invite, sponsor, rows);
+    const opening = remoteCheckout(env, ports, () => now, id, payer, community, "", "");
+    await opening.reserve(invite, sponsor, rows);
+    const spare = (await privateReply(
+      await post(setup, host, JSON.stringify({ requestId: "order-retry-setup-07", title: "Spare broadcast" })), 201,
+    )) as typeof created;
+    await opening.otherPurchase(spare.reservationPath, host, sponsor, rows);
     // Continue with the fixed order below. The reservation above has done its job.
     await db.prepare("DELETE FROM live_paid_orders").run();
 

@@ -1,6 +1,6 @@
 import { payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
-import { replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
+import { OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
 import { readPaidLiveBatch } from "./community-live-writer.ts";
 import {
   checkedPurchase, type LiveOrderShortfall, type LiveStartAdmission, type PurchaseBinding,
@@ -237,7 +237,13 @@ async function latePayment(
     .bind(communityId, accountId, hostWallet, owner, now())
     .all<{ setup_id: string; nonce: string }>();
   const found = await Promise.all(results.map(async ({ setup_id: setupId, nonce: order }) => {
-    const result = await reader.confirm?.({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId);
+    const result = await reader.confirm?.({ communityId, setupId, accountId, hostWallet }, order, hostWallet, accountId)
+      // Both providers agree that the payer bought something else under this
+      // order's id. That order stays unpaid and must not stop the next one.
+      .catch(error => {
+        if (error instanceof OtherPurchase) return { phase: "expired" as const };
+        throw error;
+      });
     // An outage proves nothing. Never answer it with an offer to pay.
     insist(result, "live_payment_unavailable", 503);
     return "tx" in result ? { setupId, order } : null;

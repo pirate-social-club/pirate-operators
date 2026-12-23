@@ -1,7 +1,7 @@
 import type { liveOrders, LiveOrderQuote } from "./community-live-evidence.ts";
 import { toFunctionSelector } from "viem";
 import {
-  batchCall, conservativeFundingEnd, quotedBlocks, storedBatch, validate, verifyCreated, type Observation, type Order,
+  batchCall, conservativeFundingEnd, OtherPurchase, quotedBlocks, storedBatch, validate, verifyCreated, type Observation, type Order,
 } from "./community-live-receipt.ts";
 import type { ReadRpc } from "./live-chain-read.ts";
 import { liveOrderQuote, LiveQuoteSettling, type QuoteRpc } from "./live-order-quote.ts";
@@ -60,7 +60,7 @@ async function bounded<T>(read: (signal: AbortSignal) => Promise<T>, code = unav
   try {
     return await Promise.race([read(controller.signal), timeout]);
   } catch (error) {
-    if (error instanceof LiveQuoteSettling) throw error;
+    if (error instanceof LiveQuoteSettling || error instanceof OtherPurchase) throw error;
     throw new Error(code);
   } finally {
     clearTimeout(timer);
@@ -230,7 +230,8 @@ export function livePaidReaders({
         const end = now();
         check(fresh(verifiedAt, end) && end >= at);
         return bee ? { ...held, bee, observedAt: at } : expired ? { ...held, expired } : held;
-      } catch {
+      } catch (error) {
+        if (error instanceof OtherPurchase) throw error;
         throw new Error(unavailable);
       }
     },
