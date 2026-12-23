@@ -18,7 +18,7 @@ Collect everything in this table before you rent a server. Each item has a role,
 | Sponsorship | `service_operator` | Confirmation that the signing site pays the network fee of the owner’s activation | Step 10 | Arranged for each site. Nobody is named for outside teams |
 | Infisical and Cloudflare access | `service_operator` | Two Infisical projects, a signed-in CLI profile, a machine identity that reads one folder, and a Cloudflare account | Step 4 | Your own accounts, or the ones of the operator who helps you |
 | Song recognition | `service_operator` | An ACRCloud account in which you can create one project and one bucket | Step 4 | See the limit at the end of step 4 |
-| Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the MegaETH testnet faucet. No release document gives its address |
+| Test ETH | `service_operator` | About 0.02 test ETH on chain `6343` | Steps 2 and 6 | From the public MegaETH testnet faucet at `https://testnet.megaeth.com` (at the time of writing) |
 | Karaoke test token | `community_owner` | A token address on chain `6343` and its decimals | Step 5 | Nobody is named to supply one. The recorded installation used `0xc5321666f425812d1c12f44da7bfe08ceb00044b`. Get its issuer’s agreement and read its decimals before you use it |
 | Hostname, storage key and speech key | `community_owner` | A domain, a Filebase bucket with an IPFS RPC token, and an ElevenLabs key | Steps 3 and 7 | Your own accounts |
 | Acceptance and approvals | `reviewer` | Written acceptance of the open risks below, and a check of every digest before a signature or a send | All steps | A person other than the one who prepared the file. Nobody is named for outside teams |
@@ -293,7 +293,7 @@ Write the Learning terms as `STEP_TERMS`. These figures worked on 21 December 20
 }
 ```
 
-The highest cost of a step is `gas` times `maxFeePerGasWei`, plus `dataFeeReserveWei`. The deployer’s balance must cover that and `danceReserveWei`, and stay below the cap. Send it 0.0015 test ETH before you start and do not touch it until Dance is verified.
+The highest cost of a step is `gas` times `maxFeePerGasWei`, plus `dataFeeReserveWei`. The deployer’s balance must cover that and `danceReserveWei`, and stay below the cap. Send it 0.0015 test ETH before you start and do not touch it until Dance is verified. At the time of writing, the public MegaETH testnet faucet at `https://testnet.megaeth.com` gives 1 test ETH per 24 hours per IP address, covering the roughly 0.02 test ETH needed across steps 2 and 6.
 
 The Dance terms are a second file, written after Learning is verified. They have the same fields without `confirmation`, with `step` as `dance`, `gas` as `"320000000"` and `danceReserveWei` as `"0"`.
 
@@ -432,7 +432,7 @@ Every site needs this step, with or without a Handshake name. The administrator 
 sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
 ```
 
-This creates the service account, verifies the shipment again, loads the image, makes the host issuer, the server’s keys and certificates, measures the container and imports the release. It prints each step’s name. In the recorded run the image load took 24 seconds, the container measurement 4 seconds and the import 75 seconds, so allow 5 minutes, and more if Docker must be installed. A single release command is given at most 15 minutes, and the import and image load an hour. Every stop is safe. Run the same command again to continue. It keeps finished steps and never replaces a key.
+This creates the service account, verifies the shipment again, loads the image, makes the host issuer, the server’s keys and certificates, measures the container and imports the release. It prints each step’s name. Each completed step appends its duration to `$SETUP/timing.jsonl`, and each release command and receiver part appends its breakdown to `$SETUP/timing-parts.jsonl`. In the recorded run the image load took 24 seconds, the container measurement 4 seconds and the import 75 seconds, so allow 5 minutes, and more if Docker must be installed. A single release command is given at most 15 minutes, and the import and image load an hour. Every stop is safe. Run the same command again to continue. It keeps finished steps and never replaces a key.
 
 It ends with exit code 3 and the status `awaiting_services`. The output is public. Copy it to the review record.
 
@@ -961,8 +961,10 @@ infisical secrets get ACRCLOUD_ACCESS_KEY --projectId "$PROJECT_ID" --env stagin
 The administrator then runs setup at once. It reads the key once and removes the file before anything else, whatever the result.
 
 ```sh
-sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json
+sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json </dev/null
 ```
+
+Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review` instead of waiting at an interactive terminal prompt for the commitment before the publisher is funded.
 
 | It stops with | What to do |
 | --- | --- |
@@ -993,7 +995,7 @@ sudo /usr/bin/python3 -I -B web2-host-setup-cli.py choices.json --approve "$COMM
 
 Setup signs, provisions, creates the publishing credential, installs and enables both units, starts the key agent and starts the setup service. In the recorded run these steps took about 2 minutes, of which `provision` was 18 seconds and the temporary agent 8. Silence for a few minutes is normal. A release command is stopped after 15 minutes with `command_timed_out`. If it stops with `awaiting_funding`, the publisher’s balance is below the minimum. Fund it and run the same command without `--approve`.
 
-On `attended_wizard_ready` the page is open. Setup prints the path of a private file, `output`, and never the code. The command waits up to 5 minutes for the code. If it ends with `attended_wizard_starting`, run it again without `--approve`. It finds the running service and does not start a second one.
+On `attended_wizard_ready` the page is open. Setup prints the path of a private file, `output`, and never the code. The command waits up to 5 minutes for the code. If it ends with `attended_wizard_starting`, run it again without `--approve`. It finds the running service and does not start a second one. Load `$HOME/server.env` again now (`. "$HOME/server.env"`) so `HOST_FILES` and `INSTALLATION_FILE` pick up the paths that step 6 just recorded in `steps.json`.
 
 The setup service, `pirate-web2-attended.service`, is a transient systemd unit. No SSH session owns it, so a lost connection cannot stop it, and you need no `tmux`. It runs with `KillMode=control-group`, and Caddy is in the same group. If the main process ends unexpectedly, systemd ends the rest, and no old public page stays open. Never start it with `systemd-run --pty` or `--pipe`.
 
