@@ -834,7 +834,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           .all<ExternalOperation>()
       ).results;
     }
-    async function publish(account: Account, { beforeSeal = undefined as ((submissionId: string, postId: string) => Promise<void>) | undefined, restart = false, stopAfterLostPin=false,stopAfterLostBroadcast=false,stopWhenHeld=false,stopAtPendingRecording=false } = {}) {
+    async function publish(account: Account, { beforeSeal = undefined as ((submissionId: string, postId: string) => Promise<void>) | undefined, restart = false, stopAfterLostPin=false,stopAfterLostBroadcast=false,stopWhenHeld=false,stopAtPendingRecording=false,stopWhenPostUnconfirmed=false } = {}) {
       if (restart || stopAfterLostBroadcast) c.loseNextBroadcastAcknowledgement(stopAfterLostBroadcast);
       const reserved = await reserve(account);
       assert.equal(reserved.status, 201, await reserved.clone().text());
@@ -914,6 +914,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           env,
         );
         job = await loadJob(community.db, jobId);
+        if(stopWhenPostUnconfirmed && job.phase === "uncertain" && JSON.parse(job.progress_json).resumePhase === "publication") return {job,jobId,submissionId,audio};
         if((stopAfterLostPin && lostPin) || (stopAfterLostBroadcast && c.broadcastAcknowledgementLost()) || (stopWhenHeld && (job.phase === "held" || managedAdmission.revoked))) return {job,jobId,submissionId,audio};
         if (
           restart &&

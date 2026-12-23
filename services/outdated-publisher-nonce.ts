@@ -1,10 +1,13 @@
 import {
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
+  decodeAbiParameters,
   decodeFunctionData,
   keccak256,
   parseTransaction,
   recoverTransactionAddress,
+  type Abi,
+  type AbiParameter,
   type Hex,
   type TransactionSerializedLegacy,
 } from "viem";
@@ -19,16 +22,23 @@ import { directoryAbi } from "../packages/community/directory-wire.ts";
 import { postsAbi, verifiedPostsHead } from "../packages/community/post-chain.ts";
 import { settleBudget } from "../packages/community/budgets.ts";
 import { publisherNonce } from "../packages/community/publisher-nonce.ts";
-import { resendDecision } from "../packages/community/resend-decision.ts";
+import {
+  resendDecision,
+  type ResendDecision,
+} from "../packages/community/resend-decision.ts";
+import { danceVerdictsAbi } from "../packages/dance-chain/v2/abi.ts";
+import { dancePayloads } from "../packages/dance-chain/v2/wire-shapes.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 
 /** Ends a song that was signed for an earlier configuration and never posted. */
 export const OUTDATED_SONG = "publication_configuration_outdated";
 const RESEND_MS = 120_000;
+/** Dance holds no fee. This is the bound its commands are signed under. */
+const DANCE_MAXIMUM_FEE = 2_000_000_000_000_000n;
 
 export interface StoredPost {
-  kind: "song" | "video_create" | "video_hide";
-  /** The song's job or the video. */
+  kind: "song" | "video_create" | "video_hide" | "dance";
+  /** The song's job, the video or the Dance command. */
   id: string;
   operation_id: string;
   request_hash: string;
@@ -40,6 +50,7 @@ export interface StoredPost {
 async function outdatedPosts(ports: PostingPorts) {
   const { communityId, configurationRevision } = ports.config;
   const db = ports.db.withSession("first-primary");
+  const present = await tables(ports);
   const songs = await db
     .prepare(
       `SELECT 'song' AS kind,e.job_id AS id,e.operation_id,e.request_hash,e.prepared_json
@@ -62,21 +73,66 @@ async function outdatedPosts(ports: PostingPorts) {
        AND json_type(body,'$.videoPost.${key}')='object' AND ${open}
        AND json_extract(json_extract(body,'$.videoPost.${key}.request_json'),
          '$.publication.configurationRevision')<?`;
-  const videos = await db
+  const posts = [...songs.results];
+  if (present.has("community_media")) {
+    const videos = await db
+      .prepare(
+        `${video("operation", "json_extract(body,'$.videoPost.transactionHash') IS NULL")}
+         UNION ALL
+         ${video("hide", "json_extract(body,'$.videoPost.removed') IS NOT 1")} LIMIT 20`,
+      )
+      .bind(communityId, configurationRevision, communityId, configurationRevision)
+      .all<StoredPost>();
+    posts.push(...videos.results);
+  }
+  if (present.has("dance_transaction_attempts")) {
+    // Only the signed bytes name the configuration of a Dance command.
+    const commands = await db
+      .prepare(
+        `SELECT 'dance' AS kind,a.command_id AS id,a.command_id AS operation_id,'' AS request_hash,
+           json_object('replay',json_object('signedTransaction',a.raw_transaction,'transactionHash',a.transaction_hash),
+             'payload',json(b.payload_json)) AS prepared_json
+         FROM dance_transaction_attempts a JOIN dance_outbox b ON b.command_id=a.command_id
+         WHERE b.community_id=? AND b.kind='canonical_v2' AND b.status='unknown' LIMIT 20`,
+      )
+      .bind(communityId)
+      .all<StoredPost>();
+    posts.push(...commands.results);
+  }
+  return posts;
+}
+
+/** A site without videos or Dance may not have their tables. */
+async function tables(ports: PostingPorts) {
+  const { results } = await ports.db
+    .withSession("first-primary")
     .prepare(
-      `${video("operation", "json_extract(body,'$.videoPost.transactionHash') IS NULL")}
-       UNION ALL
-       ${video("hide", "json_extract(body,'$.videoPost.removed') IS NOT 1")} LIMIT 20`,
+      "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('community_media','dance_transaction_attempts')",
     )
-    .bind(communityId, configurationRevision, communityId, configurationRevision)
-    .all<StoredPost>();
-  return [...songs.results, ...videos.results];
+    .all<{ name: string }>();
+  return new Set(results.map((row) => row.name));
+}
+
+/** The configuration a Dance command was signed for. */
+function danceRevision(data: Hex) {
+  const call = decodeFunctionData({ abi: danceVerdictsAbi as Abi, data });
+  const name = call.functionName as keyof typeof dancePayloads;
+  const third = call.args?.[2];
+  const parameter: AbiParameter | undefined = dancePayloads[name];
+  insist(parameter && third, "publication_signed_intent_changed", 503);
+  const payload = (
+    typeof third === "string" ? decodeAbiParameters([parameter], third as Hex)[0] : third
+  ) as { expectedConfigurationRevision?: bigint; decision?: { expectedConfigurationRevision?: bigint } };
+  const revision =
+    payload.expectedConfigurationRevision ?? payload.decision?.expectedConfigurationRevision;
+  insist(typeof revision === "bigint", "publication_signed_intent_changed", 503);
+  return revision;
 }
 
 export async function stored(post: StoredPost, ports: PostingPorts) {
   const { replay, payload } = JSON.parse(post.prepared_json) as {
     replay: { signedTransaction: TransactionSerializedLegacy; transactionHash: Hex };
-    payload: { maximumFee: string; nonceGuard?: boolean };
+    payload: { maximumFee?: string; verifier?: string; communityId?: string };
   };
   const raw = replay.signedTransaction;
   const hash = bytes32(replay.transactionHash);
@@ -90,18 +146,27 @@ export async function stored(post: StoredPost, ports: PostingPorts) {
       tx.gas !== undefined &&
       tx.gasPrice !== undefined &&
       (tx.value ?? 0n) === 0n &&
-      tx.to?.toLowerCase() === ports.profile.address &&
-      tx.gas * tx.gasPrice === amount(payload.maximumFee),
+      tx.to?.toLowerCase() ===
+        (post.kind === "dance" ? payload.verifier : ports.profile.address) &&
+      (post.kind === "dance"
+        ? payload.communityId === ports.config.communityId &&
+          tx.gas * tx.gasPrice <= DANCE_MAXIMUM_FEE
+        : tx.gas * tx.gasPrice === amount(payload.maximumFee)),
     "publication_signed_intent_changed",
     503,
   );
-  const call = decodeFunctionData({ abi: postsAbi, data: tx.data });
-  insist(
-    call.functionName === "publishRevision" &&
-      call.args[0].toLowerCase() === ports.config.communityId,
-    "publication_signed_intent_changed",
-    503,
-  );
+  let revision: bigint;
+  if (post.kind === "dance") revision = danceRevision(tx.data);
+  else {
+    const call = decodeFunctionData({ abi: postsAbi, data: tx.data });
+    insist(
+      call.functionName === "publishRevision" &&
+        call.args[0].toLowerCase() === ports.config.communityId,
+      "publication_signed_intent_changed",
+      503,
+    );
+    revision = call.args[3];
+  }
   return {
     raw,
     hash,
@@ -110,12 +175,11 @@ export async function stored(post: StoredPost, ports: PostingPorts) {
     gasPrice: tx.gasPrice,
     data: tx.data,
     // From the signed bytes, not from the request beside them.
-    revision: call.args[3],
+    revision,
     from: (
       await recoverTransactionAddress({ serializedTransaction: raw })
     ).toLowerCase(),
-    maximumFee: payload.maximumFee,
-    guarded: payload.nonceGuard === true,
+    maximumFee: (tx.gas * tx.gasPrice).toString(),
   };
 }
 
@@ -160,33 +224,33 @@ async function heldFee(post: StoredPost, ports: PostingPorts, maximumFee: string
 
 /** Every signed post is kept in exactly one place. Anything else is refused. */
 async function recordsOf(ports: PostingPorts, hash: Hex) {
+  const present = await tables(ports);
+  const inMedia = (key: string) =>
+    `(SELECT count(*) FROM community_media WHERE json_extract(
+       json_extract(body,'$.videoPost.${key}.prepared_json'),'$.replay.transactionHash')=?1)`;
   return ports.db
     .withSession("first-primary")
     .prepare(
-      `SELECT (SELECT count(*) FROM external_operations
-           WHERE json_extract(prepared_json,'$.replay.transactionHash')=?1)
-         +(SELECT count(*) FROM community_media
-           WHERE json_extract(json_extract(body,'$.videoPost.operation.prepared_json'),'$.replay.transactionHash')=?1)
-         +(SELECT count(*) FROM community_media
-           WHERE json_extract(json_extract(body,'$.videoPost.hide.prepared_json'),'$.replay.transactionHash')=?1)
-         +(SELECT count(*) FROM dance_transaction_attempts WHERE transaction_hash=?1) AS n`,
+      `SELECT ${[
+        `(SELECT count(*) FROM external_operations
+           WHERE json_extract(prepared_json,'$.replay.transactionHash')=?1)`,
+        ...(present.has("community_media") ? [inMedia("operation"), inMedia("hide")] : []),
+        ...(present.has("dance_transaction_attempts")
+          ? ["(SELECT count(*) FROM dance_transaction_attempts WHERE transaction_hash=?1)"]
+          : []),
+      ].join("+")} AS n`,
     )
     .bind(hash)
     .first<number>("n");
 }
 
-/** A song is not signed again: its author agreed under the old configuration.
- * It fails with its own code once its transaction can no longer post it. */
-async function closeSong(
-  post: StoredPost,
-  tx: Awaited<ReturnType<typeof stored>>,
-  ports: PostingPorts,
-  head: bigint,
-  now: number,
-) {
-  // Absence proves nothing. Only a receipt at a confirmed block ends a song.
+type StoredTransaction = Awaited<ReturnType<typeof stored>>;
+
+/** What the refused transaction cost. Absence proves nothing, so this is null
+ * until a receipt at a confirmed block says that it was refused. */
+async function refusedCost(tx: StoredTransaction, ports: PostingPorts, head: bigint) {
   const receipt = await receiptOf(ports, tx.hash);
-  if (!receipt || receipt.blockNumber > head || receipt.status !== "reverted") return;
+  if (!receipt || receipt.blockNumber > head || receipt.status !== "reverted") return null;
   const { transaction } = await canonicalReceiptTransaction(ports.client, {
     hash: tx.hash,
     receipt,
@@ -201,6 +265,37 @@ async function closeSong(
     "publication_transaction_mismatch",
     503,
   );
+  return cost;
+}
+
+/** Dance keeps no fee, so its real cost is only logged. */
+async function closeDance(post: StoredPost, tx: StoredTransaction, ports: PostingPorts, head: bigint) {
+  const cost = await refusedCost(tx, ports, head);
+  if (cost === null) return;
+  const { meta } = await ports.db
+    .prepare("UPDATE dance_outbox SET status='canceled' WHERE command_id=? AND status='unknown'")
+    .bind(post.id)
+    .run();
+  if (meta.changes === 1)
+    console.warn(JSON.stringify({
+      event: "dance_command_outdated",
+      id: post.id,
+      transactionHash: tx.hash,
+      cost: cost.toString(),
+    }));
+}
+
+/** A song is not signed again: its author agreed under the old configuration.
+ * It fails with its own code once its transaction can no longer post it. */
+async function closeSong(
+  post: StoredPost,
+  tx: StoredTransaction,
+  ports: PostingPorts,
+  head: bigint,
+  now: number,
+) {
+  const cost = await refusedCost(tx, ports, head);
+  if (cost === null) return;
   const held = await heldFee(post, ports, tx.maximumFee);
   if (held) await settleBudget(ports.db, post.operation_id + ":fee", [held.key], cost.toString());
   const result = canonical({
@@ -232,11 +327,13 @@ async function closeSong(
  * know nothing of them. Never signs, and never sends twice in one interval. */
 export async function resendStored(
   post: StoredPost,
-  tx: Awaited<ReturnType<typeof stored>>,
+  tx: StoredTransaction,
   ports: PostingPorts,
   head: bigint,
   now: number,
   reason: string,
+  /** Reads the facts anew, as the very last thing before the send. */
+  decideAgain: () => Promise<ResendDecision>,
 ) {
   const { client, db } = ports;
   const address = ports.config.publisher;
@@ -259,7 +356,11 @@ export async function resendStored(
   ).owner();
   if (owner !== tx.hash) return;
   insist((await recordsOf(ports, tx.hash)) === 1, "publication_nonce_record_ambiguous", 503);
-  if ((await heldFee(post, ports, tx.maximumFee))?.status !== "reserved") return;
+  if (
+    post.kind !== "dance" &&
+    (await heldFee(post, ports, tx.maximumFee))?.status !== "reserved"
+  )
+    return;
   if (await receiptOf(ports, tx.hash)) return;
   try {
     await client.getTransaction({ hash: tx.hash });
@@ -298,6 +399,16 @@ export async function resendStored(
     .bind(mark + slot, mark + slot, mark + (slot - 1))
     .run();
   if (claimed.meta.changes !== 1) return;
+  // The interval stays used, so a refusal here hurries nothing.
+  const decision = await decideAgain();
+  if (decision.kind !== "send") {
+    console.warn(JSON.stringify({
+      event: "publication_bytes_kept",
+      ...line,
+      reason: decision.kind === "never" ? decision.code : decision.reason,
+    }));
+    return;
+  }
   console.warn(JSON.stringify({ event: "publication_bytes_resent", ...line }));
   try {
     await client.sendRawTransaction({ serializedTransaction: tx.raw });
@@ -311,35 +422,49 @@ export async function resendStored(
  * and nothing else may use its nonce. Sending the same bytes again lets the
  * contract refuse them, which uses the nonce up. Never signs anything. */
 export async function freeOutdatedNonce(ports: PostingPorts, clock = Date.now) {
-  const posts = await outdatedPosts(ports);
-  if (!posts.length) return;
   const { client, config } = ports;
-  const now = clock();
-  const head = await verifiedPostsHead(client, ports.profile, config);
-  const community = await client.readContract({
-    address: config.directory,
-    abi: directoryAbi,
-    functionName: "getCommunity",
-    args: [config.communityId],
-    blockNumber: head,
-  });
-  const present = BigInt(community.configurationRevision);
   const errors: unknown[] = [];
-  for (const post of posts) {
+  const posts: { post: StoredPost; tx: StoredTransaction }[] = [];
+  for (const post of await outdatedPosts(ports)) {
     try {
       const tx = await stored(post, ports);
-      if (tx.revision >= present) continue;
-      if (post.kind === "song") await closeSong(post, tx, ports, head, now);
-      const decision = resendDecision({
+      if (tx.revision < BigInt(config.configurationRevision)) posts.push({ post, tx });
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (posts.length) {
+    const read = async () => {
+      const head = await verifiedPostsHead(client, ports.profile, config);
+      const community = await client.readContract({
+        address: config.directory,
+        abi: directoryAbi,
+        functionName: "getCommunity",
+        args: [config.communityId],
+        blockNumber: head,
+      });
+      return { head, present: BigInt(community.configurationRevision) };
+    };
+    const decide = (tx: StoredTransaction, present: bigint) =>
+      resendDecision({
         signedRevision: tx.revision,
         presentRevision: present,
         permission: ports.ownerGrant,
-        now: Math.floor(now / 1000),
+        now: Math.floor(clock() / 1000),
       });
-      if (decision.kind === "send")
-        await resendStored(post, tx, ports, head, now, decision.reason);
-    } catch (error) {
-      errors.push(error);
+    const { head, present } = await read();
+    for (const { post, tx } of posts) {
+      try {
+        if (tx.revision >= present) continue;
+        if (post.kind === "song") await closeSong(post, tx, ports, head, clock());
+        if (post.kind === "dance") await closeDance(post, tx, ports, head);
+        const decision = decide(tx, present);
+        if (decision.kind === "send")
+          await resendStored(post, tx, ports, head, clock(), decision.reason, async () =>
+            decide(tx, (await read()).present));
+      } catch (error) {
+        errors.push(error);
+      }
     }
   }
   if (errors.length > 1) throw new AggregateError(errors, "outdated_posts_failed");
