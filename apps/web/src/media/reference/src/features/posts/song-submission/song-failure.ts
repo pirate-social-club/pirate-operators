@@ -50,10 +50,12 @@ export function songOnHold(view: SongSubmissionView): boolean {
 export const SONG_SAVED_HEADING = "Your song is saved";
 export const SONG_SAVED_TEXT = "It doesn’t show here yet. You don’t need to post it again.";
 const SAVED_CODE = "publication_outdated_posted";
+const ENDED_PHASES = ["published", "held", "failed"];
 
-/** The job's answer that says so, in the two phases it comes with. */
+/** The job's answer that says so. The code comes with whatever phase the job was
+ * in, most often catalog_confirm, so only a phase that has ended overrides it. */
 export function songSavedOnServer(job: { readonly phase: string; readonly errorCode: string | null }): boolean {
-  return job.errorCode === SAVED_CODE && (job.phase === "publication" || job.phase === "uncertain");
+  return job.errorCode === SAVED_CODE && !ENDED_PHASES.includes(job.phase);
 }
 
 export function songSaved(view: SongSubmissionView): boolean {
