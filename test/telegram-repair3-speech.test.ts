@@ -176,7 +176,7 @@ test(
 
 for (const outcome of ["HTTP 422", "unknown then unavailable"] as const)
   test(
-    `repair5 attempted ${outcome} retains its original guest debit`,
+    `repair5 attempted ${outcome} gives its original guest unit back once`,
     withLane5,
     async (t) => {
       const f = await fixture(t, 1);
@@ -228,7 +228,7 @@ for (const outcome of ["HTTP 422", "unknown then unavailable"] as const)
       assert.equal(f.actual().get(f.id)?.state, "refused");
       assert.equal(f.actual().get(f.id)?.evidenceDigest, digest({ failure }));
       assert.doesNotThrow(() => f.reserve("another-trial"));
-      assert.equal(persisted<number>(f, original), 1);
+      assert.equal(persisted<number>(f, original), 0);
       if (ready) assert.equal(persisted<number>(f, nextDay), 1);
     },
   );

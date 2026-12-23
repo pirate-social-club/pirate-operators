@@ -46,6 +46,14 @@ const MAX_RATE_LIMIT_TRIES = 8;
 const MAX_RETRYABLE_TRIES = 3;
 const MAX_RETRY_DELAY_MS = 3600_000;
 const SEND_LEASE_MS = 30_000;
+/** Telegram has no way to ask whether a message arrived. A reply that may be
+ * lost is sent again after these pauses: seeing it twice is better than never. */
+const UNCONFIRMED_PAUSES_MS = [5_000, 30_000, 120_000];
+const unconfirmedPause = (row: TelegramOutbound) =>
+  // A whole song is large, and slow to repeat.
+  row.payload.kind === "song" && row.tries > 1
+    ? undefined
+    : UNCONFIRMED_PAUSES_MS[Math.max(0, row.tries - 1)];
 
 export const isTerminalOutboxRow = (row: TelegramOutbound) =>
   row.state === "sent" ||
@@ -316,6 +324,17 @@ export class TelegramOutbox {
         (requireLeaseExpired && current.nextAt > now)
       )
         return;
+      const pause = unconfirmedPause(current);
+      if (pause !== undefined) {
+        this.grants.store.set(key, {
+          ...current,
+          state: "pending",
+          failure,
+          // An expired lease has already waited.
+          nextAt: requireLeaseExpired ? now : now + pause,
+        });
+        return;
+      }
       this.grants.store.set(key, {
         ...current,
         state: "unknown",
