@@ -8,7 +8,7 @@ from web2_host_setup_choices import closed, ens_name, hns_name
 from web2_host_setup_record import Record
 
 LATER = "The names are fixed now. A name can be added only together with a new release."
-SECONDS = 30 * 86400  # The page renews an unused link by itself, so it can wait for the owner.
+SECONDS = 14 * 86400  # The page renews an unused link by itself. Python cannot wait longer than 24 days.
 
 
 class NamesSteps(Record):

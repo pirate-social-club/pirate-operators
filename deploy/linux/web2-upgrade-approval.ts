@@ -1,7 +1,8 @@
 /** The owner's one approval of an upgrade, on the paired page they already use.
  * This process belongs to the new release and runs beside the live old one. It
  * holds no key, changes nothing installed and writes only its own records. */
-import { lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdtemp, open, readFile, realpath, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { createPublicClient, http, type Address, type Hex, type PublicClient } from "viem";
 import { verifyAccountTypedData } from "../../packages/community/account-signature-verifier.ts";

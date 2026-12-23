@@ -27,7 +27,7 @@ test("the owner opens one link, enters both names and sees what to set", async (
     schema: "pirate.web2-host-names/1", installationId: "songs-example-com", hostname: "songs.example.com", serverIpv4: "203.0.113.10",
     offer: ["hns", "ens"], portsClosed: false, directory: join(base, "names"), redirects: join(base, "redirects"),
     dist: fileURLToPath(new URL("../dist/", import.meta.url)), frontPort: frontPort!, innerPort: innerPort!,
-  }, { readEns: (async ({ ensName }) => ({ state, ensName })) as unknown as typeof hostEnsName });
+  }, { readEns: (async ({ ensName }: { ensName: string }) => ({ state, ensName })) as unknown as typeof hostEnsName });
   try {
     const link = /^Then open (\S+)$/m.exec(await readFile(served.accessFile, "utf8"))![1]!;
     await page.goto(link);

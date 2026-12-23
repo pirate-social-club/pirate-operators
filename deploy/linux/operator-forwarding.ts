@@ -71,7 +71,7 @@ export function sshForwardingHint(
 
 /** Opens the page and pairs in one step. The code stands after #, so the browser
  * never sends it in a request line, and it works once. */
-export const pairingLink = (origin: string, pairingCode: string) => `${origin}/#${pairingCode}`;
+export const pairingLink = (origin: string, pairingCode: string) => `${new URL(origin).origin}/#${pairingCode}`;
 
 export function forwardingOutput(
   hint: ForwardingHint,

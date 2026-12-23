@@ -36,12 +36,12 @@ async function owner(accessFile: string) {
   assert.equal(reply.status, 303);
   assert.equal(reply.headers.get("location"), "/?setup=web2-names");
   const cookie = reply.headers.get("set-cookie")!.split(";")[0]!;
-  const read = async () => (await fetch(origin + "/api/names/state", { headers: { cookie } })).json();
+  const read = async (): Promise<any> => (await fetch(origin + "/api/names/state", { headers: { cookie } })).json();
   const { csrf } = await read();
   const send = async (path: string, body: unknown, headers: Record<string, string> = {}) => {
     const answer = await fetch(origin + "/api/names/" + path, { method: "POST", body: JSON.stringify(body),
       headers: { cookie, origin, "content-type": "application/json", "x-wizard-token": csrf, ...headers } });
-    const value = await answer.json();
+    const value: any = await answer.json();
     return answer.ok ? value.view : { status: answer.status, code: value.code };
   };
   return { origin, read, send };
@@ -58,7 +58,7 @@ async function page(t: TestContext, change: Partial<HostNamesConfiguration> = {}
   t.after(() => served.close());
   return { base, served, saved: () => readFile(join(base, "names/names.json"), "utf8").then(JSON.parse, () => null) };
 }
-const free = (async ({ ensName }) => ({ state: "ready", ensName, content: "none" })) as unknown as typeof hostEnsName;
+const free = (async ({ ensName }: { ensName: string }) => ({ state: "ready", ensName, content: "none" })) as unknown as typeof hostEnsName;
 
 test("the link pairs once, and nobody without it reads or saves a name", async t => {
   const { served, saved } = await page(t, {}, free);
@@ -108,7 +108,7 @@ test("both names are saved with the records to set, can change, and end the page
 
 test("a wrong name and an ENS name that is unread or has a key are refused, and the saved names stay", async t => {
   let state = "ready";
-  const { served, saved } = await page(t, {}, (async ({ ensName }) => ({ state, ensName })) as unknown as typeof hostEnsName);
+  const { served, saved } = await page(t, {}, (async ({ ensName }: { ensName: string }) => ({ state, ensName })) as unknown as typeof hostEnsName);
   const { send } = await owner(served.accessFile);
   await send("save", { hns: "club.18p", ens: "my-songs.eth" });
   const before = await saved();
