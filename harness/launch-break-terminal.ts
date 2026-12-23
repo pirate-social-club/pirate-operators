@@ -36,6 +36,8 @@ function environment() {
 
 const waits = new Set<string>([...unanswered, ...unopened, "registration_inclusion_unconfirmed", "registration_export_observation_changed",
   "install_receipt_unavailable"]);
+/** Refusals that the guide explains. They stop the program under their own name. */
+const explained = new Set<unknown>(["enrollment_change_interrupted"]);
 export function lostRead(result: { status: number | null; signal: string | null; stdout: string; error?: Error }) {
   return result.status === 255 || (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
     (result.status === 0 && !result.stdout?.trim() && !result.signal);
@@ -60,7 +62,7 @@ async function invoke(program: string, args: string[], env: NodeJS.ProcessEnv, i
   insist(!result.error && !result.signal, "break_interrupted");
   if (result.status === 0) return object(JSON.parse(result.stdout));
   const error = object(JSON.parse(result.stderr.trim() || result.stdout)).error;
-  insist(typeof error === "string" && waits.has(error), "break_child_refused");
+  insist(typeof error === "string" && waits.has(error), explained.has(error) ? String(error) : "break_child_refused");
   return { error };
 }
 
