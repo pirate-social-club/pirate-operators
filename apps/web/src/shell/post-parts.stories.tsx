@@ -104,6 +104,7 @@ export const PlaybackFailureArabic: Story = {
 
 const broadcastTitle = "Friday studio session";
 const postUrl = "/posts/friday-studio-session/";
+const hostId = `0x${"d".repeat(64)}`;
 
 function BroadcastCard(props: { state: "live" | "ended"; replay?: "preparing" | "ended" }) {
   const now = Date.now();
@@ -116,6 +117,7 @@ function BroadcastCard(props: { state: "live" | "ended"; replay?: "preparing" | 
       postId: "studio-session",
       slug: "friday-studio-session",
       title: broadcastTitle,
+      authorId: hostId,
       state: props.state,
       postUrl,
       startedAtMs: now - 3_600_000,
@@ -123,7 +125,7 @@ function BroadcastCard(props: { state: "live" | "ended"; replay?: "preparing" | 
       replayUntilMs: now + 72 * 3_600_000,
       replay: props.replay,
     }],
-  });
+  }, { communityId, rows: [{ authorId: hostId, displayName: "harbor" }] });
   if (!post) throw new Error("Missing broadcast fixture");
   return (
     <div class="mx-auto max-w-xl">
@@ -132,32 +134,35 @@ function BroadcastCard(props: { state: "live" | "ended"; replay?: "preparing" | 
   );
 }
 
-async function checkBroadcast(canvasElement: HTMLElement, badge: "Live" | "Replay" | "Live ended", line = "") {
+/** Its title always opens it. A replay that cannot be watched offers no link. */
+async function checkBroadcast(canvasElement: HTMLElement, link?: string, line?: string) {
   const post = within(within(canvasElement).getByRole("article"));
-  await expect(post.getByText("Community live")).toBeVisible();
-  const link = post.getByRole("link", { name: `${badge} ${broadcastTitle}${line && ` ${line}`}` });
-  await expect(link).toHaveAttribute("href", postUrl);
+  await expect(post.getByText("harbor")).toBeVisible();
+  await expect(post.getAllByRole("link").map((item) => item.getAttribute("aria-label") ?? item.textContent))
+    .toEqual([broadcastTitle, ...(link ? [link] : [])]);
+  for (const item of post.getAllByRole("link")) await expect(item).toHaveAttribute("href", postUrl);
+  if (line) await expect(post.getByText(line)).toBeVisible();
   await expect(post.queryByRole("group", { name: "Post actions" })).toBeNull();
 }
 
 export const LivePost: Story = {
   render: () => <BroadcastCard state="live" />,
-  play: ({ canvasElement }) => checkBroadcast(canvasElement, "Live"),
+  play: ({ canvasElement }) => checkBroadcast(canvasElement, `Live ${broadcastTitle}`),
 };
 
 export const ReplayPost: Story = {
   render: () => <BroadcastCard state="ended" />,
-  play: ({ canvasElement }) => checkBroadcast(canvasElement, "Replay"),
+  play: ({ canvasElement }) => checkBroadcast(canvasElement, "Watch replay · 59 min"),
 };
 
 export const ReplayPreparing: Story = {
   render: () => <BroadcastCard state="ended" replay="preparing" />,
-  play: ({ canvasElement }) => checkBroadcast(canvasElement, "Live ended", "Preparing the replay"),
+  play: ({ canvasElement }) => checkBroadcast(canvasElement, undefined, "Preparing the replay"),
 };
 
 export const ReplayEnded: Story = {
   render: () => <BroadcastCard state="ended" replay="ended" />,
-  play: ({ canvasElement }) => checkBroadcast(canvasElement, "Replay", "This replay has ended."),
+  play: ({ canvasElement }) => checkBroadcast(canvasElement, undefined, "This replay has ended."),
 };
 
 export const TextPost: Story = {
