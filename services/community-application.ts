@@ -194,6 +194,7 @@ import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
+import { openCheckedState } from "./public-state-opening.ts";
 import { warmDuring, warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
@@ -3860,6 +3861,24 @@ export async function communityQueue(
 /** The public answers this process has verified. Both entry points pass it to
  * their requests and their scheduler tick. */
 export const keptPublicAnswers = createPublicResults();
+
+/** After a restart: opens the public page on what the last process had checked,
+ * if the chain confirms it. Only for what `communityTick` saves. Never throws. */
+export async function openPublicPage(env: CommunityEnv, now?: () => number) {
+  const deployment = deploymentProfile(env);
+  if (!isWeb2Deployment(deployment) || env.DANCE_PRODUCTION_INPUTS) return "nothing" as const;
+  return openCheckedState({
+    store: env.PUBLIC_RESULTS ?? keptPublicAnswers,
+    db: env.DB,
+    bucket: env.MEDIA,
+    client: megaethReadClient(undefined, deployment.rpcUrl, true),
+    directory: parseWeb2ProfileDocument(deployment.directoryProfile),
+    posts: publicPostsProfile(deployment),
+    origin: deployment.origin,
+    maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
+    now,
+  });
+}
 /** The scheduler tick of an entry point: maintenance, and warm public answers. */
 export async function communityTick(env: CommunityEnv) {
   const deployment = deploymentProfile(env),
