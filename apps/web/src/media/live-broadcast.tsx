@@ -23,7 +23,7 @@ import type {
   LiveSetupView,
 } from "../../../../packages/community/live.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
-import { LiveEnding, lossEnding, type LiveEndingText } from "./live-broadcast-ending.tsx";
+import { endUnfinished, LiveEnding, lossEnding, uploadStopped, type LiveEndingText } from "./live-broadcast-ending.tsx";
 import { LiveUploadRejected } from "./live-client.ts";
 import { acquireScreenWakeLock } from "../wake-lock.ts";
 
@@ -31,7 +31,9 @@ export class LiveStorageCheckFailed extends Error {}
 
 type HostPhase =
   | { phase: "preview" | "starting" }
-  | { phase: "broadcasting" | "interrupted" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
+  | { phase: "broadcasting" | "ending"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean }
+  /** No picture goes out any more, and End live has yet to be confirmed. */
+  | { phase: "interrupted"; broadcast: LiveBroadcastView; session: LiveCaptureSession; incomplete: boolean; ending: LiveEndingText }
   | { phase: "ended"; broadcast: LiveBroadcastView; incomplete: boolean; replay: Replay }
   | { phase: "blocked"; ending: LiveEndingText };
 
@@ -165,6 +167,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   function lostCamera(reason?: string) {
     leaveCamera(lossEnding(reason));
   }
+  /** No page without its picture keeps the camera or the microphone on. */
+  function cameraOff() {
+    stopTracks(stream()?.getTracks() ?? []);
+    setStream(null);
+  }
   const [flipping, setFlipping] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   const [micOn, setMicOn] = createSignal(true);
@@ -236,8 +243,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const reportFailure = () => {
       if (stopped || disposed || phase() === "ending") return;
       stop();
-      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true } : state);
-      setError("The live upload stopped. End the live.");
+      setHost(state => state.phase === "broadcasting" ? { ...state, phase: "interrupted", incomplete: true, ending: uploadStopped } : state);
+      setError("");
+      cameraOff();
       void heartbeat?.(id, true).catch(failure => {
         if (!disposed && phase() === "interrupted" && capture() === session && lossOfControl(failure)) lostCamera(errorCode(failure));
       });
@@ -662,12 +670,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (disposed || phase() !== "ending") return;
       if (lossOfControl(failure)) return lostCamera(errorCode(failure));
       // Keep prior source-loss state only; a later End retries unacked files and rethrows any refused/encoder failure.
-      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete });
-      setError(
-        drainFailed
-          ? "That didn’t work. Try End live again."
-          : "Couldn’t confirm that the stream ended. Try End live again.",
-      );
+      setHost({ ...state, phase: "interrupted", incomplete: state.incomplete, ending: endUnfinished(drainFailed) });
+      cameraOff();
     } finally {
       endRequest = undefined;
     }
@@ -902,6 +906,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const state = host();
     return state.phase === "blocked" && state.ending;
   };
+  const interrupted = () => {
+    const state = host();
+    return state.phase === "interrupted" && state.ending;
+  };
   const watchUntil = (at: number) => new Date(at).toLocaleString([], {
     day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
   });
@@ -917,6 +925,17 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
               {props.purchaseLink?.()}
             </LiveEnding>
           )}
+        </Match>
+        <Match when={interrupted()}>
+          {(ending) => (
+            <div data-live-broadcasting class="w-full">
+              <LiveEnding {...ending()} action="End live" onAction={() => void endLive()} onClose={close}
+                phase={phase()} phone={phone()} />
+            </div>
+          )}
+        </Match>
+        <Match when={phase() === "ending"}>
+          <LiveEnding line="Keep this page open." onClose={close} phase={phase()} phone={phone()} title="Ending live" tone="wait" />
         </Match>
         <Match when={ended()}>
           {(state) => (

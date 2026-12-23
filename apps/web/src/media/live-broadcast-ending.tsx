@@ -1,11 +1,12 @@
 import type { JSX } from "@solidjs/web";
-import { Show } from "solid-js";
-import { Button, buttonVariants, IconCheckCircle, IconWarningCircle, IconX, Type } from "../design-system.ts";
+import { Match, Show, Switch } from "solid-js";
+import { Button, buttonVariants, IconCheckCircle, IconWarningCircle, IconX, Spinner, Type } from "../design-system.ts";
 
 export interface LiveEndingText {
   readonly title: string;
   readonly line: string;
-  readonly tone?: "done";
+  /** `wait` has a spinner for its mark, and nothing to press. */
+  readonly tone?: "done" | "wait";
   /** The main button. Close when nothing is given. */
   readonly action?: string;
 }
@@ -19,16 +20,23 @@ export function lossEnding(reason?: string): LiveEndingText {
   return { title: "This camera stopped", line: "Close Live to check the stream." };
 }
 
+/** The live has no picture any more, but the server still holds it open. */
+export const uploadStopped: LiveEndingText = { title: "Live stopped", line: "The upload stopped." };
+/** `unsent`: files are still here. Otherwise only the server's answer is missing. */
+export const endUnfinished = (unsent: boolean): LiveEndingText => ({
+  title: unsent ? "Couldn’t end live" : "Couldn’t confirm the end", line: "Try End live again.",
+});
+
 /** Every ending of a broadcast: a mark, a heading, one line and one main
  * button. Reference: Paper "Flows/Live/Broadcast". */
 export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
   readonly phone: boolean;
   readonly phase: string;
-  readonly action: string;
+  readonly action?: string;
   readonly onAction?: () => void;
   /** The main button opens this instead. */
   readonly href?: string;
-  readonly onClose: () => void;
+  readonly onClose: (trigger: HTMLButtonElement) => void;
   /** Something the host may still need, such as the purchase. */
   readonly children?: JSX.Element;
 }) {
@@ -36,7 +44,8 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
     if (element.isConnected) element.focus();
   });
   const close = () => (
-    <Button aria-label="Close live setup" class="size-11 rounded-full p-0" onClick={props.onClose} type="button" variant="ghost">
+    <Button aria-label="Close live setup" class="size-11 rounded-full p-0" disabled={props.tone === "wait"}
+      onClick={(event) => props.onClose(event.currentTarget)} type="button" variant="ghost">
       <IconX class="size-5" />
     </Button>
   );
@@ -46,6 +55,7 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
       class={props.phone
         ? "live-broadcast-surface flex h-dvh w-full flex-col bg-background px-4 pt-[env(safe-area-inset-top)] text-foreground"
         : "live-broadcast-surface relative mx-auto flex min-h-[380px] w-full max-w-[480px] flex-col gap-4 rounded-2xl border border-border bg-card p-6 text-foreground shadow-lg"}
+      aria-busy={props.tone === "wait" ? "true" : undefined}
       data-live-broadcast
       data-live-phase={props.phase}
     >
@@ -57,26 +67,29 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
       </Show>
       <div
         class="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center"
-        role={props.tone === "done" ? "status" : "alert"}
+        role={props.tone ? "status" : "alert"}
       >
-        <Show when={props.tone === "done"} fallback={<IconWarningCircle aria-hidden="true" class="size-14 text-warning" />}>
-          <IconCheckCircle aria-hidden="true" class="size-14 text-success" />
-        </Show>
+        <Switch fallback={<IconWarningCircle aria-hidden="true" class="size-14 text-warning" />}>
+          <Match when={props.tone === "done"}><IconCheckCircle aria-hidden="true" class="size-14 text-success" /></Match>
+          <Match when={props.tone === "wait"}><Spinner decorative class="size-14 text-primary" /></Match>
+        </Switch>
         <div class="flex flex-col gap-2">
           <Type as="h2" class="text-xl font-semibold leading-7" variant="h2">{props.title}</Type>
           <Type as="p" class="text-base leading-6 text-muted-foreground" variant="body">{props.line}</Type>
         </div>
         {props.children}
       </div>
-      <footer class={props.phone
-        ? "grid gap-2 border-t border-border-soft pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3"
-        : "grid gap-2"}>
-        <Show when={props.href} fallback={
-          <Button ref={focus} class="h-12 w-full rounded-xl" onClick={props.onAction} type="button">{props.action}</Button>
-        }>
-          {(href) => <a ref={focus} class={`${buttonVariants()} h-12 w-full rounded-xl`} href={href()}>{props.action}</a>}
-        </Show>
-      </footer>
+      <Show when={props.action}>
+        <footer class={props.phone
+          ? "grid gap-2 border-t border-border-soft pb-[calc(env(safe-area-inset-bottom)+1rem)] pt-3"
+          : "grid gap-2"}>
+          <Show when={props.href} fallback={
+            <Button ref={focus} class="h-12 w-full rounded-xl" onClick={props.onAction} type="button">{props.action}</Button>
+          }>
+            {(href) => <a ref={focus} class={`${buttonVariants()} h-12 w-full rounded-xl`} href={href()}>{props.action}</a>}
+          </Show>
+        </footer>
+      </Show>
     </section>
   );
 }
