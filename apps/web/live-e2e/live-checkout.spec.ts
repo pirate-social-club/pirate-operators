@@ -83,7 +83,9 @@ function checkout(publicPhase: "review" | "expired" | "preparing" = "review") {
         return route.fallback();
       }
       if (path.startsWith("/api/live/broadcast/") || path === "/api/live/setup" ||
-          path === "/api/live/active" || /^\/api\/live\/setup\/[0-9a-f-]{36}$/.test(path)) return route.fallback();
+          path === "/api/live/active" ||
+          // The community page looks for broadcasts on a timer.
+          (path === "/api/live/posts" && method === "GET") || /^\/api\/live\/setup\/[0-9a-f-]{36}$/.test(path)) return route.fallback();
       expect(req.headers()["x-live-capture"]).toBeUndefined();
       expect(req.postData()).toBeNull();
       if (method === "POST") expect(req.headers()["x-csrf-token"]).toBe("fixture-csrf");
