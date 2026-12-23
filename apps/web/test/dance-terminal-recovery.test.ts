@@ -287,6 +287,79 @@ for (const left of ["left", "still open", "left with a saved take"] as const)
     b.dispose();
   });
 
+// 6. A finished take could not be saved, and the page is hidden to free space:
+//    a dance in a second tab must not put its reservation away.
+// 7. The same for a camera that is only opening, already reserved.
+for (const moment of ["unsaved take", "opening camera"] as const)
+  test(`another tab cannot put away the reservation of an ${moment}`, async () => {
+    const x = simulatedTerminalJourney(),
+      saved = simulatedRecordingStorage(),
+      held = new Set<string>(),
+      add = saved.storage.add;
+    let full = true;
+    saved.storage.add = async (...input) => {
+      if (full) throw new DOMException("full", "QuotaExceededError");
+      return add(...input);
+    };
+    let whileOpening = async () => {};
+    const recorder = (at: typeof scope) => {
+      const ports = x.select(at);
+      return createDanceRecorder({
+        ...ports,
+        // Each tab shows its own song.
+        currentScope: () => at,
+        captureAccess: async (...input) => {
+          await ports.captureAccess(...input);
+          if (at === scope) await whileOpening();
+        },
+        storage: saved.storage,
+        claimCapture: async (of) => {
+          const key = danceTargetKey(of);
+          if (held.has(key)) throw Error("dance_recording_busy");
+          held.add(key);
+          return { assertCurrent: () => {}, release: async () => { held.delete(key); } };
+        },
+        // SAFETY: a trackless stand-in; nothing reads frames here.
+        openCamera: async () => ({ getTracks: () => [] }) as unknown as MediaStream,
+        prepareGuide: async ({ context }) => ({
+          sessionId: context.session.session_id,
+          termsHash: context.session.terms_hash,
+          activate: async () => {},
+          start: () => {},
+          dispose: () => {},
+        }),
+        capture: ({ ready }) => ({
+          result: Promise.resolve({
+            sessionId: ready.session.session_id,
+            termsHash: ready.session.terms_hash,
+            durationMs: ready.session.capture.durationSamples / 48,
+            file: new File(["take"], "take.mp4", { type: "video/mp4" }),
+          }),
+          cancel: () => {},
+        }),
+      });
+    };
+    const a = recorder(scope), b = recorder(x.scopeB);
+    const otherTab = async () => {
+      await assert.rejects(b.enter(consent.termsHash, signal()), /other_original_pending/);
+      assert.equal((await x.f.journey.store.read(scope, () => {})).capture?.captureId, x.cA.captureId);
+    };
+    if (moment === "opening camera") whileOpening = otherTab;
+    assert.equal((await a.enter(consent.termsHash, signal())).kind, "camera");
+    if (moment === "unsaved take") {
+      await assert.rejects(a.record(signal(), () => {}, () => {}), /full/);
+      a.pause();
+      await otherTab();
+      full = false;
+      // Save again keeps the take. What its upload answers is not asked here.
+      await a.recover(consent.termsHash, signal(), () => {}).catch(() => {});
+      assert.equal(saved.records.has(x.cA.captureId), true);
+    }
+    a.dispose();
+    b.dispose();
+    assert.equal(held.size, 0);
+  });
+
 test("a camera left without a take holds another song only while it can still be used", async () => {
   const x = simulatedTerminalJourney();
   await createDancePreparationController(x.select(scope)).start(consent.termsHash, signal());

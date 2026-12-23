@@ -116,6 +116,11 @@ export function createDanceRecorder(
     void leaseReleased.catch(() => {});
     return leaseReleased;
   };
+  /** An unsaved take exists only in this page. Without its lease another tab
+   * takes the camera for left and puts away what the take must be saved to. */
+  const releaseUnlessUnsaved = () => {
+    if (!original) releaseLease();
+  };
   const current = (signal: AbortSignal) => {
     assertCurrent(options, signal);
     if (disposed) throw new Error("dance_recorder_scope_changed");
@@ -132,7 +137,7 @@ export function createDanceRecorder(
       current(signal);
       lease.assertCurrent();
     } catch (error) {
-      releaseLease();
+      releaseUnlessUnsaved();
       throw error;
     }
   };
@@ -249,34 +254,33 @@ export function createDanceRecorder(
       return exclusive(signal, async () => {
         if (original || uploadSession)
           throw new Error("dance_recorder_original_required");
-        const view = await preparation.start(acceptedTermsHash, signal);
-        current(signal);
-        supported(view);
-        if (view.kind !== "capture_ready") return view;
-        await options.captureAccess(view.session.capture, signal);
-        current(signal);
-        view.assertCurrent();
-        const saved = await recordings.restore(view.session.session_id, signal);
-        current(signal);
-        if (saved) {
-          uploadSession = view.session.session_id;
-          return { kind: "recovery", session: view.session };
-        }
         release();
         releaseLease();
+        // Before the reservation: from then on another tab may put it away.
         await ensureLease(signal);
-        current(signal);
-        const racedOriginal = await recordings
-          .restore(view.session.session_id, signal)
-          .catch((error) => {
+        let view: Ready;
+        try {
+          const started = await preparation.start(acceptedTermsHash, signal);
+          current(signal);
+          supported(started);
+          if (started.kind !== "capture_ready") {
             releaseLease();
-            throw error;
-          });
-        current(signal);
-        if (racedOriginal) {
+            return started;
+          }
+          view = started;
+          await options.captureAccess(view.session.capture, signal);
+          current(signal);
+          view.assertCurrent();
+          const saved = await recordings.restore(view.session.session_id, signal);
+          current(signal);
+          if (saved) {
+            releaseLease();
+            uploadSession = view.session.session_id;
+            return { kind: "recovery", session: view.session };
+          }
+        } catch (error) {
           releaseLease();
-          uploadSession = view.session.session_id;
-          return { kind: "recovery", session: view.session };
+          throw error;
         }
         const ownedView: Ready = {
           ...view,
@@ -289,6 +293,7 @@ export function createDanceRecorder(
         // Restore/access/lease awaits may finish after the viewport changes.
         // No camera request exists yet; release the lease without losing data.
         try {
+          ownedView.assertCurrent();
           options.assertFreshPosting?.();
         } catch (error) {
           releaseLease();
@@ -438,10 +443,11 @@ export function createDanceRecorder(
     ): Promise<DanceRecorderView> {
       return exclusive(signal, async () => {
         release();
-        releaseLease();
+        releaseUnlessUnsaved();
         await preparation.closeTerminal(signal);
         current(signal);
         original = null;
+        releaseLease();
         uploadSession = null;
         ready = null;
         return prepare(policyHash, signal);
@@ -459,7 +465,7 @@ export function createDanceRecorder(
     },
     pause() {
       release();
-      releaseLease();
+      releaseUnlessUnsaved();
       ready = null;
     },
     dispose() {
