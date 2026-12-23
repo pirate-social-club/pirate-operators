@@ -1,0 +1,29 @@
+name: Release build
+# Trial: what a clean runner offers for the release build. No secrets, no publishing.
+on:
+  push:
+    branches: [chore/build-on-github-20261223]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Processors, memory and disk
+        run: |
+          nproc; free -m; df -h / /mnt || true
+          lsblk -o NAME,SIZE,TYPE,MOUNTPOINT
+      - name: Virtualization
+        run: |
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          id -nG
+          grep -Eom1 'vmx|svm' /proc/cpuinfo || echo "no processor flag"
+          sudo test -r /dev/kvm -a -w /dev/kvm && echo "root can use kvm" || echo "root cannot use kvm"
+          test -r /dev/kvm -a -w /dev/kvm && echo "runner can use kvm" || echo "runner cannot use kvm"
+      - name: Docker
+        run: |
+          docker version --format 'client {{.Client.Version}} server {{.Server.Version}}'
+          docker info --format '{{.Driver}} {{json .DriverStatus}}'
+          docker buildx version
+          command -v dockerd containerd bwrap qemu-system-x86_64 || true
