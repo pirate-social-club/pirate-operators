@@ -211,6 +211,7 @@ def upgrade(folder, digest, flags, site):
 
     try:
         h.open()
+        h.clear_copies()
         stage, h.facts = h.stage(), h.done.get("facts")
         if h.facts:
             h.home = h.facts["stateRoot"]

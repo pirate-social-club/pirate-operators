@@ -188,9 +188,11 @@ class Copy:
         latest = min(h.facts["priorExpiresAt"], h.done["window"]["expiresAt"])
         require(now < latest, "installed_window_ended", ended=utc(latest),
                 next="The signed window of the installed version has ended. This command cannot renew it. The site was not stopped.")
-        # A release that went back leaves its signed records, so each has its folder.
-        # So do names that the owner changed after the host had signed.
-        keys = KEYS / h.id / (f"gen-{h.facts['nextGeneration']}-{h.release[:16]}" + (f"-{canonical_digest(names)[:8]}" if names else ""))
+        # A release that went back leaves its signed records, and the issuer refuses
+        # any other plan beside them. So each release has its folder, each window,
+        # and names that the owner changed after the host had signed.
+        keys = KEYS / h.id / (f"gen-{h.facts['nextGeneration']}-{h.release[:16]}-{h.done['window']['issuedAt'] // 1000}"
+                              + (f"-{canonical_digest(names)[:8]}" if names else ""))
         return {"value": {
             "installedReleaseRoot": h.done["place"]["root"], "imageId": h.done["verify"]["imageId"],
             "successorContainers": h.done["measure"], **h.done["window"],

@@ -2,8 +2,8 @@
  * Reads private records and private DB+WAL snapshot copies only; never opens
  * original SQLite files through SQLite, never acquires leases, never mutates
  * state, and never contacts chain RPC unless explicit --chain-read is set. */
-import { constants } from "node:fs";
-import { chmod, lstat, mkdtemp, open, readdir, realpath, rm, statfs } from "node:fs/promises";
+import { constants, mkdtempSync, rmSync } from "node:fs";
+import { chmod, lstat, open, readdir, realpath, rm, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -332,6 +332,30 @@ async function copyBoundedFromFd(
   }
 }
 
+const snapshots = new Set<string>();
+/** A signal ends this process without its `finally` blocks. */
+const clearSnapshots = (signal: NodeJS.Signals) => {
+  for (const folder of snapshots) rmSync(folder, { recursive: true, force: true });
+  for (const name of SIGNALS) process.off(name, clearSnapshots);
+  process.kill(process.pid, signal);
+};
+const SIGNALS = ["SIGINT", "SIGTERM"] as const;
+
+/** The name carries the process, so that `community-upgrade` can clear what a
+ * kill leaves. A program that handles the signal itself goes on and cleans up. */
+function snapshotFolder() {
+  const folder = mkdtempSync(join(tmpdir(), `pirate-web2-inspect-${process.pid}-`));
+  snapshots.add(folder);
+  for (const name of SIGNALS) if (!process.listenerCount(name)) process.on(name, clearSnapshots);
+  return folder;
+}
+
+async function dropSnapshotFolder(folder: string) {
+  await rm(folder, { recursive: true, force: true });
+  snapshots.delete(folder);
+  if (!snapshots.size) for (const name of SIGNALS) process.off(name, clearSnapshots);
+}
+
 /** Read a private copy of a database and its log. The original is never opened
  * through SQLite, and a source that changes while it is copied is refused. */
 export async function withPrivateSqliteSnapshot<T>(
@@ -350,9 +374,9 @@ export async function withPrivateSqliteSnapshot<T>(
   if (beforeMain!.size + (beforeWal?.size ?? 0n) + SNAPSHOT_SPACE_LEFT > bavail * bsize) {
     throw new Web2HostInspectError("sqlite_snapshot_too_large", stage, field, `No room for a private copy of ${field} in ${tmpdir()}.`);
   }
-  const snapDir = await mkdtemp(join(tmpdir(), "pirate-web2-inspect-"));
-  await chmod(snapDir, 0o700);
+  const snapDir = snapshotFolder();
   try {
+    await chmod(snapDir, 0o700);
     const snapMain = join(snapDir, "snapshot.sqlite");
     await copyBoundedFromFd(sourcePath, snapMain, beforeMain!, stage, field);
     if (beforeWal) await copyBoundedFromFd(walPath, snapMain + "-wal", beforeWal, stage, field);
@@ -382,7 +406,7 @@ export async function withPrivateSqliteSnapshot<T>(
       throw new Web2HostInspectError("sqlite_integrity_failed", stage, field, `SQLite read failed for ${field}.`);
     } finally { db.close(); }
   } finally {
-    await rm(snapDir, { recursive: true, force: true });
+    await dropSnapshotFolder(snapDir);
   }
 }
 

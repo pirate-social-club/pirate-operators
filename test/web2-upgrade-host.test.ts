@@ -14,11 +14,14 @@
 // 11. The service account's helper follows a planted link or keeps half a file.
 // 12. The release is built for a folder that the command refuses.
 // 13. A full disk is noticed only after the stop, or leaves a partial copy.
+// 14. A repeat after a fallback meets signed records of another plan, for ever.
+// 15. An interrupted look at the database leaves a copy of it, or clearing one
+//     takes the copy of a process that still reads it, or follows a link.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, chown, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -236,4 +239,24 @@ test("the service account's helper replaces whole files and follows no link", as
   await helper("new", "put", join(dirname(file), "link"), sha256("new"));
   assert.equal(await readFile(outside, "utf8"), "kept");
   await assert.rejects(helper("", "get", file, "2"), /file_too_large/);
+
+  // The copies of the database, with the process in the name.
+  const gone = run("/usr/bin/true", []), dead = gone.child.pid!;
+  await gone;
+  const copy = async (name: string, hours = 0) => {
+    const path = join(home, "pirate-web2-inspect-" + name), then = Date.now() / 1000 - hours * 3600;
+    await mkdir(path, { mode: 0o700 });
+    await writeFile(join(path, "snapshot.sqlite"), "a member's row");
+    if (root) await chown(path, 1000, 1000);
+    await utimes(path, then, then);
+  };
+  await copy(`${dead}-abc123`);
+  await copy(`${process.pid}-abc123`, 5);
+  await copy("abc123", 5);  // As an earlier release named it.
+  await copy("def456");
+  await symlink(outside, join(home, `pirate-web2-inspect-${dead}-link00`));
+  await helper("", "clear_copies", home);
+  assert.deepEqual((await readdir(home)).filter(name => name.startsWith("pirate-")).sort(),
+    [`${process.pid}-abc123`, `${dead}-link00`, "def456"].map(name => "pirate-web2-inspect-" + name).sort());
+  assert.equal(await readFile(outside, "utf8"), "kept");
 });

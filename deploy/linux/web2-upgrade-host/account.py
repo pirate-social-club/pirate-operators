@@ -6,9 +6,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import socket
 import stat
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # Isolated Python leaves it out.
 from base import UID, Stop, require, sha256, sync_dir, write  # noqa: E402
@@ -63,6 +66,30 @@ def in_use(path):
     return True
 
 
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        pass  # Of another account, or any doubt.
+    return True
+
+
+def clear_copies(folder):
+    """Private copies of the database whose process was killed, web2-host-inspect.ts.
+    A copy without a process in its name is from an earlier release."""
+    for path in folder.glob("pirate-web2-inspect-*"):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        named = re.fullmatch(r"pirate-web2-inspect-([1-9][0-9]*)-\w+", path.name)
+        used = running(int(named[1])) if named else time.time() - info.st_mtime < 3600
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == UID and not used:
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def pinned_chunks(source, pin):
     h = hashlib.sha256()
     while chunk := source.read(1024 * 1024):
@@ -83,6 +110,8 @@ def files(args):
         return json.dumps([p for p in args if os.path.lexists(p)]).encode()
     elif action == "in_use":
         return json.dumps([p for p in args if in_use(p)]).encode()
+    elif action == "clear_copies":
+        clear_copies(path)
     elif action == "size":
         return str(folder_bytes(path)).encode()
     elif action == "get":

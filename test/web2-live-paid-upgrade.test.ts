@@ -13,9 +13,10 @@
  * - checking the state opens or changes the running writer's own database;
  * - a free live is cut off because only paid ones are looked at, or a site
  *   whose free live has ended can never be upgraded;
- * - a large database can never be read, or the operator is told a wrong reason. */
+ * - a large database can never be read, or the operator is told a wrong reason;
+ * - Ctrl-C leaves a copy of the database in the temporary folder. */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -316,6 +317,33 @@ test("community-upgrade does not stop a site while a free live is prepared or on
 
   f.db.exec("DROP TABLE _pirate_web2_schema");
   assert.deepEqual(await ask(fixed), { code: "web2_live_state_unavailable" });
+});
+
+test("an interrupted look leaves no copy of the database", async t => {
+  const f = await database(t);
+  const temporary = join(f.root, "../temporary"), file = join(f.root, "d1/application.sqlite");
+  await mkdir(temporary, { mode: 0o700 });
+  await truncate(file, 1024 ** 3);  // Sparse here. Its copy lasts long enough to interrupt it.
+  const module = JSON.stringify(join(import.meta.dirname, "../deploy/linux/web2-host-inspect.ts"));
+  const look = (own = "") => `${own} import(${module}).then(m => m.withPrivateSqliteSnapshot(${JSON.stringify(file)}, "a", "b", () => 0))
+    .catch(() => process.exit(7));`;
+  const copies = async () => (await readdir(temporary, { recursive: true })).filter(name => name.endsWith("snapshot.sqlite"));
+  const interrupt = async (signal: NodeJS.Signals, script: string) => {
+    const child = spawn(process.execPath, ["-e", script], { env: { ...process.env, TMPDIR: temporary }, stdio: "ignore" });
+    const ended = new Promise<unknown[]>(resolve => child.once("exit", (...how) => resolve(how)));
+    while (!(await copies()).length && child.exitCode === null) await delay(5);
+    // A program that handles the signal goes on, so let its copy fail at once.
+    if (script.startsWith("process")) await utimes(file, 1, 1);
+    child.kill(signal);
+    return ended;
+  };
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    assert.deepEqual(await interrupt(signal, look()), [null, signal]);
+    assert.deepEqual(await readdir(temporary), []);
+  }
+  // As web2-upgrade-cli.ts, which must finish its own way.
+  assert.deepEqual(await interrupt("SIGINT", look(`process.once("SIGINT", () => {});`)), [7, null]);
+  assert.deepEqual(await readdir(temporary), []);
 });
 
 test("a database of more than 512 MiB is read like any other", async t => {

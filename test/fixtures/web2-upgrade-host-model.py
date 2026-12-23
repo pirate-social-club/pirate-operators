@@ -6,6 +6,7 @@ does not, and either its own boot unit or the operator goes on.
 """
 import importlib.util
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -16,12 +17,14 @@ sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
 import base  # noqa: E402
 import host  # noqa: E402
 import owner  # noqa: E402
+import prepare  # noqa: E402
 import switch  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("cli", LINUX / "web2-upgrade-host-cli.py")
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
 
+APPROVED = owner.Approved  # The other tests replace it.
 WEB, AGENT = "pirate-web2-site.service", "pirate-web2-agent-site.service"
 PLAN = {"web": WEB, "agent": AGENT, "old": {WEB: "web-1", AGENT: "agent-1"}, "new": {WEB: "web-2", AGENT: "agent-2"}}
 BEFORE = ["prepared", "staged", "stopping", "stopped", "backing_up", "backed_up", "retiring_prior", "retired_prior",
@@ -73,6 +76,7 @@ class Server:
 
     # What the command uses of Host.
     def open(self): pass
+    def clear_copies(self): pass
     def drop_stop_rule(self, unit): pass
     def repeat(self): return "the same command"
     def boot_unit(self): return "boot.service"
@@ -370,6 +374,46 @@ class Upgrade(unittest.TestCase):
         self.ends(s, 1)
         self.assertIn('"reason": "web2_live_paid_capture_active"', s.said)
         self.assertIn("Repeat the command when it has ended", s.said)
+
+    def test_a_look_at_the_database_that_is_interrupted_leaves_no_copy(self):
+        h, asked = host.Host("site", "a" * 64), []
+        h.as_service = asked.append
+        h.release_tool = mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            h.helper("live-work", service="/service.json")
+        self.assertEqual(asked, [["clear_copies", "/tmp"]])
+
+    def test_a_changed_site_after_a_fallback_gets_a_new_folder_for_its_signed_records(self):
+        """The issuer signs one plan in a folder and refuses every other one there."""
+        site = {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding", "nextGeneration": 2, "telegram": None,
+                "priorExpiresAt": 1_900_000_000_000, "priorAdmissionExpiresAt": 1_900_000_000_000, "service": "/service.json"}
+        h = host.Host("site", "a" * 64)
+        h.save = lambda name, value: h.done.__setitem__(name, value)
+        h.installed_facts = lambda _: dict(site)
+        h.check_docker = h.check_space = h.check_live = h.check_rewards = lambda: None
+        h.done.update(release={"root": "/srv/new", "planDirectory": "/binding"}, place={"root": "/srv/new"}, verify={"imageId": "sha256:1"})
+        copy, clock, signed = APPROVED(h, None), 1_800_000_000, {}
+        copy.service_file = lambda: "/service.json"
+        def attempt():
+            """Up to the signature of the host, as the command and the issuer do it."""
+            copy.look()
+            h.step("measure", lambda: [])
+            h.step("window", copy.window)
+            h.step("candidate", lambda: copy.candidate({}))
+            chosen = h.done["candidate"]
+            plan = (h.done["window"]["issuedAt"], json.dumps(h.facts, sort_keys=True))
+            self.assertEqual(signed.setdefault(chosen["keys"], plan), plan, "web2_successor_issuer_refused")
+            return chosen["keys"]
+        with mock.patch("sys.stdout", io.StringIO()), mock.patch.object(prepare.time, "time", lambda: clock):
+            first = attempt()
+            h.save_stage("rolled_back")
+            clock += 60
+            self.assertEqual(attempt(), first)  # Nothing changed, so the host's signature still holds.
+            h.save_stage("rolled_back")
+            site["telegram"] = {"botId": "1", "generation": 1}
+            clock += 60
+            self.assertNotEqual(attempt(), first)
+            self.assertEqual(attempt(), h.done["candidate"]["keys"])
 
     def test_an_old_service_that_keeps_its_lock_starts_again(self):
         s = Server()
