@@ -39,7 +39,12 @@ class Record:
 
     def ens_choice(self):
         """Joins the fixed choices only when the policy is prepared."""
-        return {k: self.c[k] for k in ("ensName", "ensKey", "ensRpcUrl") if k in self.c} or None
+        chosen = self.done.get("names", {}).get("ens")
+        return {k: self.c[k] for k in ("ensName", "ensKey", "ensRpcUrl") if k in self.c} or ({"ensName": chosen} if chosen else None)
+
+    def redirect(self):
+        """The certificate and records of the Handshake name, from the choices file or the names page."""
+        return self.done["identities"]["redirect"] if "hnsHostname" in self.c else self.done.get("names", {}).get("redirect")
 
     def directory(self, path, private=True, mode=None):
         """Private folders belong to the service account, all others to root."""
@@ -135,7 +140,7 @@ class Record:
         for step in running:
             step.result()
 
-    def node(self, script, *args, installed=False, allow=(0,), feed=None):
+    def node(self, script, *args, installed=False, allow=(0,), feed=None, seconds=900):
         args = [*map(str, args)]
         prefix, linux = self.h.tools(self.release if installed else Path(self.done["tools"]))
         action = args[args.index("--action") + 1] if "--action" in args else None
@@ -146,7 +151,7 @@ class Record:
             text, heard = self.h.exchange(self.session, script, args)
             self.parts(script, began, heard)
             return json.loads(text)
-        status, text = self.measured(script, [*prefix, str(linux / script), *args], allow=allow, feed=feed)
+        status, text = self.measured(script, [*prefix, str(linux / script), *args], allow=allow, feed=feed, seconds=seconds)
         return (status, text) if len(allow) > 1 else json.loads(text)
 
     def end_session(self):

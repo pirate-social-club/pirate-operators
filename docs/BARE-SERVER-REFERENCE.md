@@ -1357,7 +1357,7 @@ for TRY in $(seq 60); do
 done
 ```
 
-On `code_ready`, show the file. It has a forwarding command, a line “Then open http://127.0.0.1:<port>” and a line “Private pairing code”. While nobody has paired, a new line with an expiry time is added when the old code runs out, so use the last one.
+On `code_ready`, show the file. It has a forwarding command, a line “Then open” with a link that connects by itself and a line “Private pairing code”. While nobody has paired, a new line with an expiry time is added when the old code runs out, so use the last one.
 
 ```sh
 sudo cat "$SESSION_OUT/stdout"
@@ -1502,7 +1502,7 @@ The guide builds these files with commands. The tables say what each field means
 | `serviceUser` | Leave it out. Setup uses the account with ID `1000`, or creates `pirate` if there is none |
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |
 | `caddy`, `ports` | A local copy of Caddy, and `front`, `inner` and `upstream` |
-| `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
+| `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Leave it out if the owner enters it on [the names page](BARE-SERVER-GUIDE.md#choose-the-names). Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
 | `ensName`, `ensKey`, `ensRpcUrl` | The ENS name of the site. Setup makes and signs its page. Not together with `ensMirrorAdmissionFile`. See [ENS name](BARE-SERVER-GUIDE.md#ens-name) |
 | `ensMirrorAdmissionFile` | Path of the host-signed ENS mirror admission, a private file of the service account. Needs `mirrors` in `services.json`, 1 to 16 CIDs with the `rootCid` of the admission |
 

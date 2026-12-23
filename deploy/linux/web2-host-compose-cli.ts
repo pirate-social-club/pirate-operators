@@ -13,7 +13,7 @@ import { readPrivateJSON, readPrivateText } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { composeHost, composeLayout, drawingRelease, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
 import {
-  createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, redirectRecords, type HostIdentities,
+  createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, hostRedirect, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
 import { hostEnsMirror, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import { prepareHostEns, type HostEnsRequest } from "./web2-host-ens-setup.ts";
@@ -148,6 +148,11 @@ export async function runHostCompose(action: string, requestFile: string): Promi
     const { facts, bootstrap, output } = await readPrivateJSON<{ facts: HostFacts; bootstrap: string; output: string }>(requestFile, LIMIT);
     await privateDirectory(dirname(output));
     return { sha256: await write(output, await composeLayout(facts, await readPrivateJSON(bootstrap, LIMIT))) };
+  }
+  if (action === "redirect") {
+    const { redirects, hnsHostname, serverIpv4 } = await readPrivateJSON<{ redirects: string; hnsHostname: string; serverIpv4: string }>(requestFile);
+    const tls = await hostRedirect(redirects, hnsHostname);
+    return { tls, records: redirectRecords(tls, serverIpv4) };
   }
   assert(action === "credential", "host_setup_arguments_invalid");
   return createServiceCredential((await readPrivateJSON<{ file: string }>(requestFile)).file);

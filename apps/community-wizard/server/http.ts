@@ -12,6 +12,7 @@ import type { Setup } from "./setup.ts";
 import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
 import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
+import type { HostNamesView } from "../../../packages/community-setup/host-names.ts";
 import { CommunityError } from "../../../packages/community/common.ts";
 import { STATE_WRITER_CODE, stateWriterMessage } from "../../../packages/community-setup/state-writer-conflicts.ts";
 import { LinuxInputError } from "../../../packages/community-setup/shared-linux-profile.ts";
@@ -56,6 +57,9 @@ export function createWizardServer(
     /** The owner's approval of one upgrade. Such a runner serves nothing else. */
     upgrade?: { snapshot(): Web2UpgradeApprovalView; approve(input: unknown): Promise<Web2UpgradeApprovalView> };
     authorizeUpgrade?: (request: IncomingMessage, action: "read" | "write") => Promise<void>;
+    /** The names of a community that host setup prepares. Also alone on its runner. */
+    names?: { snapshot(): HostNamesView; save(input: unknown): Promise<HostNamesView>; finish(input: unknown): Promise<HostNamesView> };
+    authorizeNames?: (request: IncomingMessage, action: "read" | "write") => Promise<void>;
     linux?: LinuxSetup;
     authorizeLinux?: (
       request: IncomingMessage,
@@ -67,6 +71,8 @@ export function createWizardServer(
     throw new SetupError("Web2 setup requires an actual paired authenticated operator channel.", 503);
   if (integrations.upgrade && !integrations.authorizeUpgrade)
     throw new SetupError("Upgrade approval requires an actual paired authenticated operator channel.", 503);
+  if (integrations.names && !integrations.authorizeNames)
+    throw new SetupError("The names page requires an actual paired authenticated operator channel.", 503);
   if (integrations.linux && !integrations.authorizeLinux)
     throw new SetupError(
       "Linux setup requires an actual authenticated operator session or paired SSH-forwarded channel; loopback and CSRF alone are insufficient.",
@@ -127,12 +133,18 @@ export function createWizardServer(
         if (integrations.web2) await integrations.authorizeWeb2!(req, "read");
         if (integrations.linux) await integrations.authorizeLinux!(req, "read");
         if (integrations.upgrade) await integrations.authorizeUpgrade!(req, "read");
+        if (integrations.names) await integrations.authorizeNames!(req, "read");
         json(200, await linuxState());
         return;
       }
       if (integrations.upgrade && req.method === "GET" && path === "/api/upgrade/state") {
         await integrations.authorizeUpgrade!(req, "read");
         json(200, { csrf, view: integrations.upgrade.snapshot() });
+        return;
+      }
+      if (integrations.names && req.method === "GET" && path === "/api/names/state") {
+        await integrations.authorizeNames!(req, "read");
+        json(200, { csrf, view: integrations.names.snapshot() });
         return;
       }
       if (req.method === "GET" && path === "/api/web2/state") {
@@ -171,6 +183,13 @@ export function createWizardServer(
           if (path !== "/api/upgrade/approve") throw new SetupError("Unknown upgrade action.", 404);
           await integrations.authorizeUpgrade!(req, "write");
           json(200, { csrf, view: await integrations.upgrade.approve(await body(req, 65_536)) });
+          return;
+        }
+        if (integrations.names) {
+          const action = path === "/api/names/save" ? integrations.names.save : path === "/api/names/finish" ? integrations.names.finish : null;
+          if (!action) throw new SetupError("Unknown names action.", 404);
+          await integrations.authorizeNames!(req, "write");
+          json(200, { csrf, view: await action(await body(req, 4_096)) });
           return;
         }
         if (path.startsWith("/api/web2/")) {
@@ -282,6 +301,8 @@ export function createWizardServer(
       // The other setup pages have nothing to show on this runner.
       if (path === "/" && integrations.upgrade && new URL(req.url ?? "/", origin).search !== "?setup=web2-upgrade")
         res.writeHead(303, { Location: "/?setup=web2-upgrade" }).end();
+      else if (path === "/" && integrations.names && new URL(req.url ?? "/", origin).search !== "?setup=web2-names")
+        res.writeHead(303, { Location: "/?setup=web2-names" }).end();
       else if (path === "/")
         await asset(res, join(dist, "index.html"), "text/html; charset=utf-8");
       else if (/^\/assets\/[a-zA-Z0-9_.-]+\.(js|css|woff2)$/.test(path))

@@ -1,0 +1,76 @@
+"""The page on which the owner chooses the community's names, before the policy."""
+import json
+import os
+import stat
+
+from web2_host_setup_base import Stop, require
+from web2_host_setup_choices import closed, ens_name, hns_name
+from web2_host_setup_record import Record
+
+LATER = "The names are fixed now. A name can be added only together with a new release."
+SECONDS = 14 * 86400  # The page renews an unused link by itself. Python cannot wait longer than 24 days.
+
+
+class NamesSteps(Record):
+    def offered(self):
+        """A name in the choices file stays the administrator's."""
+        files = json.loads((self.inbox / "bootstrap-body.json").read_bytes())["files"]
+        ens = not {"ensName", "ensMirrorAdmissionFile"} & self.c.keys() and "listener/inventory.json" in files
+        return [*(["hns"] if "hnsHostname" not in self.c else []), *(["ens"] if ens else [])]
+
+    def names_open(self):
+        require("prepare" not in self.done, "names_fixed_after_prepare", next=LATER)
+
+    def ask_names(self):
+        self.names_open()
+        offer = self.offered()
+        require(offer, "names_already_in_choices")
+        folder, redirects = self.directory(self.keys / "names"), self.directory(self.keys / "redirects")
+        access = folder / "owner-access.txt"
+        access.unlink(missing_ok=True)  # A killed page leaves its link, which is dead.
+        request = self.request("names", {
+            "schema": "pirate.web2-host-names/1", "installationId": self.id, "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"],
+            "offer": offer, "portsClosed": self.h.low_ports_restricted(), "directory": str(folder), "redirects": str(redirects),
+            "dist": str(self.release / "wizard"), "frontPort": self.c["ports"]["front"], "innerPort": self.c["ports"]["inner"]})
+        print(json.dumps({"status": "names_page_opening", "readThisFile": str(access),
+                          "next": "The file holds the link for the owner and exists once the page is open. This command waits until the owner has finished."}), flush=True)
+        waiting = Stop("awaiting_names", 3, next="Run the same command again to open the page again.")
+        try:
+            status, _ = self.node("web2-host-names-cli.ts", "--action", "serve", "--request", request, installed=True, allow=(0, 2), seconds=SECONDS)
+        except KeyboardInterrupt:
+            raise waiting from None
+        if status == 2:  # Closed before the owner finished.
+            raise waiting
+        chosen = self.chosen_names(folder / "names.json", offer)
+        if chosen["hns"]:
+            chosen["redirect"] = self.node("web2-host-compose-cli.ts", "--action", "redirect", "--request", self.request("redirect", {
+                "redirects": str(redirects), "hnsHostname": chosen["hns"], "serverIpv4": self.c["serverIpv4"]}), installed=True)
+        self.save("names", chosen)
+        print(json.dumps({"status": "names_saved", "hns": chosen["hns"], "ens": chosen["ens"]}), flush=True)
+
+    def chosen_names(self, path, offer):
+        """The service account wrote this file, so check each name again."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            raise Stop("names_file_unreadable")
+        with open(fd, "rb") as f:
+            require(stat.S_ISREG(os.fstat(fd).st_mode), "names_file_unreadable")
+            data = f.read(4097)
+        try:
+            row = json.loads(data) if len(data) <= 4096 else None
+        except ValueError:
+            row = None
+        closed(row, ("schema", "hostname", "hns", "ens"))
+        require(row["schema"] == "pirate.web2-host-names-choice/1" and row["hostname"] == self.c["hostname"]
+                and all(row[kind] is None or kind in offer for kind in ("hns", "ens")), "names_file_invalid")
+        require(row["hns"] is None or hns_name(row["hns"], self.c["hostname"]), "names_file_invalid")
+        require(row["ens"] is None or ens_name(row["ens"]), "names_file_invalid")
+        return {"hns": row["hns"], "ens": row["ens"]}
+
+    def check_names(self):
+        names = self.done.get("names", {})
+        require(not (names.get("hns") and "hnsHostname" in self.c)
+                and not (names.get("ens") and {"ensName", "ensMirrorAdmissionFile"} & self.c.keys()), "names_chosen_twice")
+        # As for a name in the choices file: the release gives Caddy no capability.
+        require("prepare" in self.done or not names.get("hns") or not self.h.low_ports_restricted(), "hns_unprivileged_ports_required")
