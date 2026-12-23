@@ -19,8 +19,13 @@
 //    returned, and preparation reopens the camera behind a hidden tab.
 // 6. The dancer closes the camera without a take and opens the dance again.
 //    The panel says a recording was interrupted, though there never was one.
+// 7. The last dance of this song has its verdict. The dancer taps Try again and
+//    reads "interrupted" and "finished" before a camera is offered.
+// 8. The connection drops while the dance is reserved. The panel says a
+//    recording was interrupted, or trying again reserves a second dance.
 import { render } from "@solidjs/web";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { DanceClientError } from "../src/dance/client.ts";
 import { DanceRecorderPanel } from "../src/dance/source/dance-recorder-panel.tsx";
 import { createDanceRecorder } from "../src/dance/source/dance-recorder.ts";
 import {
@@ -28,6 +33,7 @@ import {
   mediaFixture,
   reviewFixture,
   sha,
+  simulatedCanonicalReview,
   simulatedRecordingStorage,
   simulatedSource,
 } from "./dance-source-fixtures.ts";
@@ -219,6 +225,39 @@ test("closing the camera without a take and opening the dance again shows the ca
   await vi.waitFor(() => expect(again.state()).toBe("camera"));
   expect(again.host.textContent).not.toContain("interrupted");
   expect(again.button("Record again")).toBeUndefined();
+});
+
+test("dancing again after a verdict opens the camera at once", async () => {
+  const fixture = freshSource();
+  await fixture.seed({
+    submission: "accepted",
+    upload: { requestId: "SIMULATED_original_media", recordingSha256: sha(16), bytes: 4, mediaId: "media", put: "acknowledged", status: null },
+  });
+  fixture.setReview(simulatedCanonicalReview(fixture.c, "not_passed"));
+  const seen: string[] = [];
+  const { host, state } = mount(fixture);
+  const watch = new MutationObserver(() => seen.push(host.textContent ?? ""));
+  watch.observe(host, { childList: true, subtree: true, characterData: true });
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  watch.disconnect();
+  expect(seen.join(" ")).not.toMatch(/interrupted|finished|in time/);
+});
+
+test("a connection lost while reserving says so, and trying again sends the same request", async () => {
+  const fixture = freshSource();
+  const dispatch = fixture.client.dispatchPrepared!;
+  const sent: string[] = [];
+  fixture.client.dispatchPrepared = async (entry, signal) => {
+    sent.push(entry.commandId);
+    if (sent.length === 1) throw new DanceClientError("dance_response_unknown", true);
+    return dispatch(entry, signal);
+  };
+  const { host, button, state } = mount(fixture);
+  await vi.waitFor(() => expect(host.textContent).toContain("Connection lost"));
+  expect(host.textContent).not.toContain("interrupted");
+  button("Try again")!.click();
+  await vi.waitFor(() => expect(state()).toBe("camera"));
+  expect(new Set(sent).size).toBe(1);
 });
 
 async function mountOnReview() {

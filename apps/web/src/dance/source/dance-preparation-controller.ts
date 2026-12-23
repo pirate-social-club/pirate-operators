@@ -1,5 +1,5 @@
 import { validateDanceMedia } from "./dance-upload-controller.ts";
-import type { DanceCapture } from "../capture.ts";
+import type { AnyDanceReview, DanceCapture } from "../capture.ts";
 // Adapted from c7 dance-preparation-controller: original prepare/start/reconcile
 // and closeTerminal ownership, with V5's combined reservation/consent boundary.
 
@@ -60,7 +60,15 @@ export type DancePreparationView =
       readonly kind: "upload_recovery" | "terminal" | "expired";
       readonly session: DanceSession;
       readonly context: null;
+      /** There was a recording and nobody will review it. */
+      readonly unsent?: true;
     };
+
+/** No verdict can come any more: it is final, or the time for one is past, and
+ * then the server refuses it. */
+const reviewOver = (review: AnyDanceReview) =>
+  review.state === "expired" ||
+  (review.canonical?.canonical === true && review.canonical.finality === "safe");
 
 export function createDancePreparationController(
   options: DanceSourcePorts & {
@@ -168,6 +176,7 @@ export function createDancePreparationController(
             kind: entry.terminal === "expired" ? "expired" : "terminal",
             session: danceSession(entry.capture, options.media.maximumBytes),
             context: null,
+            ...(entry.upload ? { unsent: true as const } : {}),
           };
         }
         if (entry.submission !== "none" || entry.upload) {
@@ -179,10 +188,7 @@ export function createDancePreparationController(
             );
             guard();
             assertDanceReview(review, options.scope, entry.capture);
-            if (
-              review.canonical?.canonical &&
-              review.canonical.finality === "safe"
-            )
+            if (reviewOver(review))
               return {
                 kind: "terminal",
                 session: danceSession(
@@ -519,10 +525,7 @@ export function createDancePreparationController(
           );
           guard();
           assertDanceReview(review, options.scope, entry.capture);
-          if (
-            !review.canonical?.canonical ||
-            review.canonical.finality !== "safe"
-          )
+          if (!reviewOver(review))
             throw Error("dance_preparation_resolution_unproven");
         } else if (entry.upload && entry.terminal !== "expired") {
           if (!entry.capture || !entry.upload.mediaId)

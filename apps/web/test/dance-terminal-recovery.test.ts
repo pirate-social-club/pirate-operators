@@ -259,7 +259,51 @@ test("an uploaded take of another song is never put away by a new one", async ()
   assert.ok((await x.f.journey.store.read(scope, () => {})).upload);
 });
 
-test("A complete -> B complete -> return A cleans A only; next deliberate start must freshly verify B", async () => {
+// Ways a sent dance can still go wrong for the member:
+// 1. While it waits for a reviewer, every other song is refused in this browser.
+// 2. Starting another one loses it: it can no longer be read or withdrawn, or
+//    it is sent a second time.
+// 3. Nobody reviewed it in time, and the same song leads to the old upload.
+// 4. A dance that can still get a verdict is put away and danced again.
+test("a dance in review leaves other songs free and stays the member's own", async () => {
+  const x = simulatedTerminalJourney(),
+    a = await x.prepareTake();
+  await x.submit(a.ports);
+  const sent = await a.ports.client.acceptedCapture!();
+  const b = createDancePreparationController(x.select(x.scopeB));
+  assert.equal((await b.start(consent.termsHash, signal())).session?.session_id, x.cB.captureId);
+
+  const backA = x.select(scope), again = createDancePreparationController(backA);
+  assert.equal((await backA.client.command!(sent!.commandId))?.receiptJson, sent!.receiptJson);
+  assert.equal((await createDanceReviewController(backA).load(signal())).result.state, "awaiting_review");
+  assert.equal((await again.prepare(consent.termsHash, signal())).kind, "upload_recovery");
+  await assert.rejects(again.closeTerminal(signal()), /resolution_unproven/);
+  assert.equal(x.requests.filter((r) => r.body && r.path.endsWith("reviews")).length, 1);
+  assert.equal(
+    JSON.parse((await backA.client.acceptedCapture!())!.receiptJson!).captureId,
+    x.cB.captureId,
+  );
+});
+
+test("a dance nobody reviewed in time can be danced again", async () => {
+  const x = simulatedTerminalJourney(),
+    a = await x.prepareTake();
+  await x.submit(a.ports);
+  x.reviews.set(a.c.captureId, { ...x.reviews.get(a.c.captureId)!, state: "expired" });
+  const p = createDancePreparationController(x.select(scope));
+  const view = await p.prepare(consent.termsHash, signal());
+  assert.equal(view.kind, "terminal");
+  assert.equal("unsent" in view, false);
+  await p.closeTerminal(signal());
+  const next = captureFixture();
+  next.captureId = "fresh_A";
+  next.captureHash = hash(63);
+  next.consent = { ...next.consent!, captureId: next.captureId, captureHash: next.captureHash };
+  x.captures.set(danceTargetKey(scope), next);
+  assert.equal((await p.start(consent.termsHash, signal())).session?.session_id, "fresh_A");
+});
+
+test("A complete -> B complete -> return A cleans A only; next deliberate start must find B on the server", async () => {
   const x = simulatedTerminalJourney(),
     a = await x.prepareTake();
   await x.submit(a.ports);
@@ -306,10 +350,7 @@ test("A complete -> B complete -> return A cleans A only; next deliberate start 
     b.c.captureId,
   );
   const completedB = x.reviews.get(b.c.captureId)!;
-  x.reviews.set(b.c.captureId, {
-    ...completedB,
-    canonical: { ...completedB.canonical!, canonical: false },
-  });
+  x.reviews.delete(b.c.captureId);
   assert.equal(
     (await p.prepare(consent.termsHash, signal())).kind,
     "objectives",

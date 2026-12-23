@@ -60,6 +60,8 @@ const session = (view: DanceRecorderView | null) =>
 const processing = (view: DanceRecorderView | null) =>
   view?.kind === "upload" &&
   (view.upload.kind === "processing" || view.upload.kind === "reconciling");
+const overAndSent = (view: DanceRecorderView) =>
+  (view.kind === "terminal" || view.kind === "expired") && !view.unsent;
 /** Recovery found no reservation, recording or request to recover. */
 const nothingToRecover = (error: unknown) =>
   error instanceof Error && error.message === "dance_legacy_original_missing";
@@ -189,7 +191,12 @@ export function createDanceRecorderMachine(operations: Operations) {
       preparing: {
         invoke: {
           src: "prepare",
-          onDone: { actions: "saveView", target: "route" },
+          onDone: [
+            // The last dance of this song is over and the person asked for the
+            // next one. Only a recording that was never sent is worth a word.
+            { guard: ({ event }) => overAndSent(event.output), actions: "saveView", target: "newAttempt" },
+            { actions: "saveView", target: "route" },
+          ],
           onError: { actions: "failure", target: "recovery" },
         },
       },
