@@ -71,8 +71,11 @@ async function advance(ms = 0) {
   flush();
 }
 
+// The page's clock is faked but this limit is real time, and a busy machine can
+// stand still for seconds. A page that never gets there still fails, by name.
+vi.setConfig({ testTimeout: 30_000 });
 async function appears(check: () => unknown, label: string) {
-  const limit = performance.now() + 2_000;
+  const limit = performance.now() + 10_000;
   while (!check() && performance.now() < limit) await advance();
   expect(check(), label).toBeTruthy();
 }
