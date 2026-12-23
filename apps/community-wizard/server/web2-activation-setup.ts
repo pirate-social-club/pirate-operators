@@ -806,6 +806,7 @@ export async function createWeb2ActivationSetup(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
     targets: ReturnType<typeof resolveTargets>,
+    from = 0n,
   ): Promise<Hex> {
     insist(host && chain, "web2_activation_unavailable", 503);
     const read = await activationDirectory(draft, targets, { discover: saved });
@@ -819,6 +820,8 @@ export async function createWeb2ActivationSetup(
       error.cause = read.eligibility;
       throw error;
     }
+    // An older view does not have the block that is asked about.
+    insist(read.blockNumber >= from, "web2_activation_safe_block_pending", 503);
     if (read.config.configurationRevision === 1) {
       insist(
         read.history.length === 1 &&
@@ -1208,65 +1211,96 @@ export async function createWeb2ActivationSetup(
     "web2_activation_safe_block_pending",
   ]);
 
-  async function tryVerifyConfirmedOnChain(
+  /** The transaction that turned the activities on, or null while the network
+   * is still confirming. An earlier approval can have done it, for one in a
+   * wallet window that closed early or in a second tab. The recorded one then
+   * fails or never lands, so the chain decides which of them counts. */
+  async function settledActivation(
     saved: Web2ActivationSidecar,
     draft: LinuxWeb2Draft,
     targets: ReturnType<typeof resolveTargets>,
     txHash: Hex,
-  ): Promise<boolean> {
+  ): Promise<Hex | null> {
     try {
       await verifyConfirmedOnChain(saved, draft, targets, txHash);
-      return true;
+      return txHash;
     } catch (error) {
-      if (
-        error instanceof CommunityError &&
-        UNSETTLED_ACTIVATION_CODES.has(error.code)
-      ) {
-        return false;
+      if (!(error instanceof CommunityError)) throw error;
+      const reverted = error.code === "web2_activation_transaction_reverted";
+      if (!reverted && !UNSETTLED_ACTIVATION_CODES.has(error.code)) throw error;
+      // A signed record on the host names its transaction, and only that one counts.
+      if ((await host?.activationRecorded?.()) !== false) {
+        if (reverted) throw error;
+        return null;
       }
-      if (
-        error instanceof CommunityError &&
-        error.code === "web2_activation_transaction_reverted" &&
-        (await host?.activationRecorded?.()) === false
-      ) {
-        if (!(await failedForGood(draft, targets, txHash))) return false;
-        // The same prepared approval, free for a new transaction.
-        await journal.save({
-          ...saved,
-          transactionHash: null,
-          confirmedOnChain: false,
-          activationPending: false,
-        });
-        throw new CommunityError("web2_activation_approval_failed", 409);
+      if (reverted) {
+        const failedAt = await finalFailure(txHash);
+        if (failedAt === null) return null;
+        const settled = await completedActivation(saved, draft, targets, failedAt);
+        if (settled === "none") {
+          // The same prepared approval, free for a new transaction.
+          await journal.save({
+            ...saved,
+            transactionHash: null,
+            confirmedOnChain: false,
+            activationPending: false,
+          });
+          throw new CommunityError("web2_activation_approval_failed", 409);
+        }
+        // The network gives two answers about one transaction.
+        if (settled === txHash) throw error;
+        return settled;
       }
-      throw error;
+      if (error.code !== "web2_activation_transaction_pending") return null;
+      try {
+        const settled = await completedActivation(saved, draft, targets);
+        return settled === "none" || settled === txHash ? null : settled;
+      } catch (other) {
+        // This transaction can still land. Only other settings end the wait.
+        if (other instanceof CommunityError && other.status === 409 && other.code.startsWith("web2_activation_"))
+          throw other;
+        return null;
+      }
     }
   }
 
-  /** The chain says that this transaction failed and that nothing changed: its
-   * block is safe and still there, and the community has its first settings. A
-   * block that is not safe can be replaced, and the transaction then succeed. */
-  async function failedForGood(
-    draft: LinuxWeb2Draft,
-    targets: ReturnType<typeof resolveTargets>,
-    txHash: Hex,
-  ): Promise<boolean> {
+  /** The block in which this transaction failed, once it is safe and still
+   * there. A block that is not safe can be replaced, and the transaction then
+   * succeed. */
+  async function finalFailure(txHash: Hex): Promise<bigint | null> {
     insist(chain, "web2_activation_unavailable", 503);
     try {
       const safe = await chain.client.getBlock({ blockTag: "safe" });
       const receipt = await chain.client.getTransactionReceipt({ hash: txHash });
       if (receipt.status !== "reverted" || receipt.transactionHash.toLowerCase() !== txHash ||
-          typeof safe.number !== "bigint" || receipt.blockNumber > safe.number) return false;
+          typeof safe.number !== "bigint" || receipt.blockNumber > safe.number) return null;
       const block = await chain.client.getBlock({ blockNumber: receipt.blockNumber });
-      if (block.hash?.toLowerCase() !== receipt.blockHash.toLowerCase()) return false;
-      const read = await activationDirectory(draft, targets);
-      return read.eligibility.status === "available" &&
-        read.blockNumber >= receipt.blockNumber &&
-        read.config.configurationRevision === 1 &&
-        canonical(read.config) === canonical(draft.configuration);
+      return block.hash?.toLowerCase() === receipt.blockHash.toLowerCase() ? receipt.blockNumber : null;
     } catch {
-      // Not an answer. The page keeps waiting and asks again.
-      return false;
+      throw new CommunityError("web2_activation_directory_unavailable", 503);
+    }
+  }
+
+  /** The transaction that put exactly the approved settings in place, "none"
+   * while the community has its first settings, or null until the network has
+   * confirmed it. Any other settings are refused. */
+  async function completedActivation(
+    saved: Web2ActivationSidecar,
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+    from?: bigint,
+  ): Promise<Hex | "none" | null> {
+    try {
+      const hash = await discoverCompletedActivationHash(saved, draft, targets, from);
+      if (hash !== saved.transactionHash)
+        await verifyConfirmedOnChain(saved, draft, targets, hash, { requireAtomicDualActivation: true });
+      return hash;
+    } catch (error) {
+      if (!(error instanceof CommunityError))
+        throw new CommunityError("web2_activation_directory_unavailable", 503);
+      if (error.code === "web2_activation_transaction_required") return "none";
+      if (UNSETTLED_ACTIVATION_CODES.has(error.code)) return null;
+      throw error;
     }
   }
 
@@ -1471,10 +1505,8 @@ export async function createWeb2ActivationSetup(
         };
         await journal.save(current);
       }
-      if (!(await tryVerifyConfirmedOnChain(current, draft, targets, txHash))) {
-        return;
-      }
-      await completeConfirmedActivation(current, draft, txHash);
+      const settled = await settledActivation(current, draft, targets, txHash);
+      if (settled) await completeConfirmedActivation(current, draft, settled);
       return;
     }
 
@@ -1494,7 +1526,8 @@ export async function createWeb2ActivationSetup(
         });
         txHash = recoveredTxHash;
       } else {
-        if (!(await tryVerifyConfirmedOnChain(saved, draft, targets, txHash))) {
+        const settled = await settledActivation(saved, draft, targets, txHash);
+        if (!settled) {
           if (!saved.activationPending) {
             await journal.save({
               ...saved,
@@ -1504,6 +1537,7 @@ export async function createWeb2ActivationSetup(
           if (host.firstActivation) await resendActivationTransaction(directory, chain.client, txHash);
           return;
         }
+        txHash = settled;
       }
       await completeConfirmedActivation(saved, draft, txHash);
       return;

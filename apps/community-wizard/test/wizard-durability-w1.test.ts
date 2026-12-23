@@ -1396,6 +1396,9 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   ]);
 
   let latestHead = 12n, safeHead = 12n;
+  // A second approval of the same batch, sent after the first one worked.
+  const secondTxHash = hashText("lost-hash-act-tx-2");
+  let secondReceipt: "reverted" | "missing" = "reverted";
   let rev2Uri = "";
   let rev2Sha: Hex = ("0x" + "0".repeat(64)) as Hex;
   let validFromSaved = 0n;
@@ -1627,6 +1630,9 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
           ],
         };
       }
+      if (hash.toLowerCase() === secondTxHash && secondReceipt === "reverted")
+        return { status: "reverted", transactionHash: secondTxHash, blockNumber: 25n,
+          blockHash: actBlockHash, transactionIndex: 1, logs: [] };
       throw new TransactionReceiptNotFoundError({ hash });
     },
     getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
@@ -1765,6 +1771,7 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
           registrarRevision: 1n,
         },
         registrationMayMove: async () => registrationMayMove,
+        activationRecorded: async () => false,
         activate: async (input) => {
           hostActivateCalls++;
           activatedTxHash = input.activationTransactionHash;
@@ -1877,6 +1884,58 @@ test("activation-reconcile recovers a lost transactionHash when canonical rev-2 
   assert.equal(moved.snapshot()?.live, true);
   assert.equal(moved.snapshot()?.transactionHash, actTxHash);
   registrationMayMove = false;
+
+  // The recorded approval fails, or never lands, because an earlier one worked.
+  // Setup finishes with the one that worked.
+  const second = async () => {
+    const at = await mkdtemp(join(tmpdir(), "web2-second-approval-"));
+    t.after(() => rm(at, { recursive: true, force: true }));
+    await cp(join(dir, "web2-activation-sidecar.json"), join(at, "web2-activation-sidecar.json"));
+    const opened = await openSetup(at);
+    return { at, opened, confirm: () => opened.act("activation-confirm",
+      { transactionHash: secondTxHash, requestDigest: opened.snapshot()!.requestDigest }, draft) };
+  };
+  for (const outcome of ["reverted", "missing"] as const) {
+    secondReceipt = outcome;
+    activatedTxHash = null;
+    hostActivateCalls = 0;
+    safeHead = 12n;
+    const { at, opened, confirm } = await second();
+    await confirm();
+    assert.equal(opened.snapshot()?.transactionHash, secondTxHash);
+    assert.equal(opened.snapshot()?.waitingForSafeBlock, true);
+    assert.equal(hostActivateCalls, 0);
+    safeHead = latestHead;
+    // Also after a restart.
+    const later = await openSetup(at);
+    await later.act("activation-reconcile", {}, draft);
+    assert.equal(later.snapshot()?.live, true);
+    assert.equal(later.snapshot()?.transactionHash, actTxHash);
+    assert.equal(activatedTxHash, actTxHash);
+    assert.equal(hostActivateCalls, 1);
+  }
+
+  // Revision 2 holds something else: setup stops, says so and changes nothing.
+  const approvedPin = { uri: rev2Uri, sha: rev2Sha };
+  const otherConfig = { ...JSON.parse(new TextDecoder().decode(ipfsStore.get(rev2Uri.slice("ipfs://".length))!)),
+    app: { label: "Another name", origin } };
+  const otherBytes = new TextEncoder().encode(canonical(otherConfig));
+  const otherPin = await preparePin(otherBytes, "application/json");
+  ipfsStore.set(otherPin.uri.slice("ipfs://".length), otherBytes);
+  rev2Uri = otherPin.uri;
+  rev2Sha = hashJson(otherConfig);
+  hostActivateCalls = 0;
+  for (const outcome of ["reverted", "missing"] as const) {
+    secondReceipt = outcome;
+    const { opened, confirm } = await second();
+    for (const attempt of [confirm, () => opened.act("activation-reconcile", {}, draft)])
+      await assert.rejects(attempt, { code: "web2_activation_configuration_mismatch", status: 409 });
+    assert.equal(opened.snapshot()?.transactionHash, secondTxHash);
+    assert.equal(opened.snapshot()?.live, false);
+  }
+  assert.equal(hostActivateCalls, 0);
+  rev2Uri = approvedPin.uri;
+  rev2Sha = approvedPin.sha;
   admissionChecks = hostActivateCalls = runtimeActivateCalls = 0;
 
   await restarted.act("activation-reconcile", {}, draft);
