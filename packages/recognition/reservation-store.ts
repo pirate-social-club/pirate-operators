@@ -50,11 +50,11 @@ export class ReservationStore {
       .bind(id,this.namespace,community).first<ReservationSnapshot>();
   }
   /** The stored reservation of one job once recognition is behind it. From then
-   * on a status question changes nothing here. */
+   * on a status question changes nothing here, and its intent is settled. */
   async pastRecognition(community: string, jobId: string) {
-    return this.database.withSession("first-primary").prepare(`SELECT reservation_id,intent_json FROM shared_recognition_reservations
+    return this.database.withSession("first-primary").prepare(`SELECT reservation_id,intent_json,state FROM shared_recognition_reservations
       WHERE namespace=? AND community_id=? AND job_id=? AND state IN ('ready','committing','committed')`)
-      .bind(this.namespace,community,jobId).first<Pick<Reservation,"reservation_id"|"intent_json">>();
+      .bind(this.namespace,community,jobId).first<Pick<Reservation,"reservation_id"|"intent_json"|"state">>();
   }
   async accept(input: AcceptedIntent) {
     const p=acceptedIntent(input), id=reservationId(p);
