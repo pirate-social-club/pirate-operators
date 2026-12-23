@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Build the release of one commit on a clean GitHub runner. No secrets, no signing.
+#   build-release.sh release COMMIT   the paired build, its image and the shipment
+#   build-release.sh tools COMMIT     the operator tools archive
+# Run from a full checkout. Needs an ordinary user with sudo, Node 24.18.1 first
+# on PATH, Docker with the classic image store, and for `tools` also forge.
+# The fixed folders /work and /artifacts must not exist: file paths of the source
+# can reach built files, so every build uses the same ones.
+set -euo pipefail
+umask 022
+[[ $# == 2 && $1 =~ ^(release|tools)$ && $2 =~ ^[0-9a-f]{40}$ ]] || { echo "usage: build-release.sh release|tools COMMIT" >&2; exit 64; }
+mode=$1 commit=$2 short=${2:0:8}
+[[ $(id -u) != 0 && ! -e /work && ! -e /artifacts ]] || { echo "needs an ordinary user and no /work or /artifacts" >&2; exit 1; }
+say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
+digest() { sha256sum "$1" | cut -d' ' -f1; }
+
+node=$(realpath "$(command -v node)")
+[[ $(digest "$node") == f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a ]] || { echo "not the pinned Node 24.18.1" >&2; exit 1; }
+clean=(env -i PATH="$(dirname "$node"):/usr/bin:/bin" HOME="$HOME" TMPDIR=/tmp TZ=UTC LANG=C.UTF-8 CI=1)
+# No network, and no variable of the job.
+offline() { sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups "${clean[@]}" "$@"; }
+
+git merge-base --is-ancestor "$commit" refs/remotes/origin/main || { echo "$commit is not on main" >&2; exit 1; }
+sudo install -d -m 755 -o "$(id -u)" -g "$(id -g)" /work
+sudo install -d -m 700 -o "$(id -u)" -g "$(id -g)" /artifacts
+git clone --quiet --no-checkout . /work
+cd /work
+git checkout --quiet --detach "$commit"
+tree=$(git rev-parse 'HEAD^{tree}')
+say "source $commit, tree $tree"
+
+if [[ $mode == tools ]]; then
+  "${clean[@]}" npm ci --ignore-scripts --no-audit --no-fund
+  "${clean[@]}" npm ci --ignore-scripts --no-audit --no-fund --prefix apps/community-wizard
+  forge build
+  (cd out && sha256sum LearningResultsV5.sol/LearningResultsV5.json DanceVerdictsV2.sol/DanceVerdictsV2.json DanceCapturePolicyV2.sol/DanceCapturePolicyV2.json)
+  say "packing the operator tools"
+  # This installs the locked packages again in its own folder, so it needs the network.
+  "${clean[@]}" node harness/linux-full-target/operator-tools.ts --head "$commit" --tree "$tree" --contracts /work/out \
+    --node "$node" --npm "$(dirname "$node")/../lib/node_modules/npm/bin/npm-cli.js" --output /artifacts/pack
+  say "starting every packed command"
+  offline OPERATOR_TOOLS_ARCHIVE=/artifacts/pack/operator-tools.tar.gz node --experimental-transform-types --test \
+    --test-reporter=tap test/operator-tools-smoke.test.ts >/artifacts/smoke.tap || { tail -40 /artifacts/smoke.tap; exit 1; }
+  # A skipped test also exits 0.
+  grep -qx '# pass 3' /artifacts/smoke.tap && grep -qx '# skipped 0' /artifacts/smoke.tap
+  mkdir /artifacts/offer
+  mv /artifacts/pack/operator-tools.json /artifacts/pack/operator-tools.tar.gz /artifacts/offer/
+  cd /artifacts/offer
+  sha256sum -- * | tee SHA256SUMS
+  say "done"
+  exit
+fi
+
+mkdir -m 700 /tmp/inputs /tmp/native /artifacts/image
+version=$(jq -er .nativeWorkerd.version deploy/linux/backend-pins.json)
+for package in @cloudflare/workerd-linux-64 workerd; do
+  "${clean[@]}" npm pack --silent --pack-destination /tmp/native "$package@$version"
+done
+tar -xOf "/tmp/native/cloudflare-workerd-linux-64-$version.tgz" package/bin/workerd >/tmp/inputs/workerd
+tar -xOf "/tmp/native/workerd-$version.tgz" package/workerd.capnp >/tmp/inputs/workerd.capnp
+chmod 500 /tmp/inputs/workerd
+schema=07f642c45a85b11b7dcae8699b50fda0a14bcab8a16dea657ec706831c69014d
+printf '%s  /tmp/inputs/workerd\n%s  /tmp/inputs/workerd.capnp\n' "$(jq -er .nativeWorkerd.sha256 deploy/linux/backend-pins.json)" "$schema" | sha256sum --check --strict -
+base=$(jq -er .imageBase deploy/linux/backend-pins.json)
+docker pull --quiet "$base"
+for folder in . apps/web apps/community-wizard; do
+  "${clean[@]}" npm ci --ignore-scripts --no-audit --no-fund --prefix "$folder"
+done
+
+umask 077
+clients() {
+  rm -rf /tmp/listener-bundle /work/apps/web/node_modules/.vite /work/apps/web/node_modules/.vite-temp /work/apps/community-wizard/node_modules/.vite-temp
+  offline sh -c 'umask 077; cd apps/web && node scripts/build-listener-bundle.ts --source-commit "$1" --out-dir /tmp/listener-bundle &&
+    node node_modules/vite/bin/vite.js build --config vite.live.config.ts &&
+    cd ../community-wizard && node node_modules/vite/bin/vite.js build' _ "$commit" >"/artifacts/clients-$1.log" 2>&1 || { tail -40 "/artifacts/clients-$1.log"; exit 1; }
+  find /tmp/listener-bundle /work/apps/web/dist/live /work/apps/community-wizard/dist -type f -print0 | sort -z | xargs -0 sha256sum >"/artifacts/clients-$1.sha256"
+}
+say "building the pages twice"
+clients first
+clients second
+cmp /artifacts/clients-first.sha256 /artifacts/clients-second.sha256
+say "$(wc -l </artifacts/clients-first.sha256) page files, the same in both builds"
+
+echo '[]' >/tmp/inputs/actors.json
+jq -n '{rewards:true,ownerPublishing:true,v4:true,rewardClosure:true,media:true,dance:true,privateDance:true,
+  liveSwarm:true,quicknet:true,livePaid:true,drawingSender:true}' >/tmp/inputs/migrations.json
+jq -n --arg head "$commit" --arg tree "$tree" --arg short "$short" --arg base "$base" --arg schema "$schema" \
+  --arg pid "$(readlink /proc/self/ns/pid)" --arg workerd "$(jq -er .nativeWorkerd.sha256 deploy/linux/backend-pins.json)" '{
+  schema: "pirate.linux-web2-release-build/1",
+  build: {sourceRoot: "/work", head: $head, tree: $tree, installationId: ("stage-" + $short), hostPidNamespace: $pid,
+    backend: "/work/backend-production-web2.ts", assets: "apps/web/dist/live", wizardDist: "/work/apps/community-wizard/dist",
+    workerd: "/tmp/inputs/workerd", workerdSha256: $workerd, schema: "/tmp/inputs/workerd.capnp", schemaSha256: $schema,
+    migrationsFile: "/tmp/inputs/migrations.json", actorsFile: "/tmp/inputs/actors.json",
+    privatePractice: {study: true, karaoke: true, dance: true}, seconds: 1200, live: true, telegram: true,
+    listenerBundle: "/tmp/listener-bundle"},
+  pairedOutputs: {primaryOutputDirectory: "/artifacts/first", pairedOutputDirectory: "/artifacts/second",
+    primaryOperationId: ("release-" + $short + "-a"), pairedOperationId: ("release-" + $short + "-b")},
+  oci: {imageBase: $base, uid: 1000, gid: 1000, installedReleasePath: ("/opt/pirate/releases/" + $short),
+    planDirectory: "/var/lib/pirate-community/plans", mode: "build-and-smoke", imageTag: ("pirate-release:" + $short)},
+  outputs: {outputDirectory: "/artifacts/result"}}' >/tmp/inputs/config.json
+say "building the release twice, then its image"
+offline node deploy/linux/web2-release-build-cli.ts --config /tmp/inputs/config.json
+
+say "exporting the image and packing the shipment"
+manifest=/artifacts/result/release-build-manifest.json
+image=$(jq -er .oci.imageId "$manifest")
+docker image save "$image" >/artifacts/image/image.tar
+receiver=$(digest deploy/linux/web2-release-shipment-cli.py)
+jq -n --arg head "$commit" --arg tree "$tree" --arg manifest "$(digest "$manifest")" --arg image "$(digest /artifacts/image/image.tar)" --arg receiver "$receiver" \
+  '{result: "/artifacts/result", primary: "/artifacts/first", paired: "/artifacts/second", imageTar: "/artifacts/image/image.tar",
+    output: "/artifacts/offer", sourceHead: $head, sourceTree: $tree, manifestSha256: $manifest, imageSha256: $image, receiverSha256: $receiver}' >/tmp/inputs/pack.json
+offline node deploy/linux/web2-release-shipment.ts --config /tmp/inputs/pack.json | tee /artifacts/pack.json
+offline /usr/bin/python3 -I -B /artifacts/offer/web2-release-shipment-cli.py verify /artifacts/offer "$(jq -er .shipmentSha256 /artifacts/pack.json)"
+cd /artifacts/offer
+sha256sum -- * | tee /artifacts/SHA256SUMS
+say "done"

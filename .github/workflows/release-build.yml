@@ -1,29 +1,62 @@
 name: Release build
-# Trial: what a clean runner offers for the release build. No secrets, no publishing.
+# Builds the release of one merge commit twice, compares both and offers the files.
+# It has no secrets, signs nothing and publishes nothing. Digests need review before use.
 on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full merge commit on main. Empty means the newest one.
+        required: false
+  # Trial only.
   push:
     branches: [chore/build-on-github-20261223]
 permissions:
   contents: read
+env:
+  COMMIT: ${{ inputs.commit || '21e0b07709778e9ef122179c999d25ec7666609c' }}
 jobs:
-  look:
+  release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 45
     steps:
-      - name: Processors, memory and disk
-        run: |
-          nproc; free -m; df -h / /mnt || true
-          lsblk -o NAME,SIZE,TYPE,MOUNTPOINT
-      - name: Virtualization
-        run: |
-          ls -l /dev/kvm || echo "no /dev/kvm"
-          id -nG
-          grep -Eom1 'vmx|svm' /proc/cpuinfo || echo "no processor flag"
-          sudo test -r /dev/kvm -a -w /dev/kvm && echo "root can use kvm" || echo "root cannot use kvm"
-          test -r /dev/kvm -a -w /dev/kvm && echo "runner can use kvm" || echo "runner cannot use kvm"
-      - name: Docker
-        run: |
-          docker version --format 'client {{.Client.Version}} server {{.Server.Version}}'
-          docker info --format '{{.Driver}} {{json .DriverStatus}}'
-          docker buildx version
-          command -v dockerd containerd bwrap qemu-system-x86_64 || true
+      # No package cache: another workflow could have written it.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.1"
+      - run: harness/ci/build-release.sh release "$COMMIT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ env.COMMIT }}
+          path: |
+            /artifacts/offer/
+            /artifacts/SHA256SUMS
+          compression-level: 1
+          retention-days: 7
+          if-no-files-found: error
+  tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.1"
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+          cache: false
+      - run: harness/ci/build-release.sh tools "$COMMIT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: operator-tools-${{ env.COMMIT }}
+          path: /artifacts/offer/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
