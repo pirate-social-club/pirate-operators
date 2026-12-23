@@ -107,7 +107,7 @@ jobs:
           echo "exit $code $((SECONDS-start))s $part $name $counts" | tee ".local/files/$name.result"
           ONE
           chmod +x "$RUNNER_TEMP/one.sh"
-          sudo --preserve-env=PATH,HOME,TEST_FILES,RUNNER_TEMP unshare --net bash -c '
+          sudo --preserve-env=PATH,HOME,TEST_FILES,RUNNER_TEMP,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
             set -euo pipefail
             ip link set lo up
             TMPDIR="$(mktemp -d)"
