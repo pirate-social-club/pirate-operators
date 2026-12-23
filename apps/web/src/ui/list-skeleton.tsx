@@ -17,6 +17,8 @@ export function ListSkeleton(
   return (
     <div
       role={props.label ? "status" : undefined}
+      // A status takes no name from its text, so it is given one.
+      aria-label={props.label}
       aria-hidden={props.label ? undefined : "true"}
       data-list-skeleton
       class={cn("flex w-full flex-col", props.class)}

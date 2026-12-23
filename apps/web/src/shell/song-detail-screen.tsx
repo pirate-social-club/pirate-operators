@@ -218,7 +218,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
         <Show
           when={!props.loading}
           fallback={
-            <div role="status" class="flex flex-col gap-3">
+            <div role="status" aria-label="Loading song" class="flex flex-col gap-3">
               <h1 class="sr-only">Loading song…</h1>
               <div aria-hidden="true" class="flex flex-col gap-3">
                 <Skeleton class="h-5 w-3/4" />

@@ -7,7 +7,7 @@ export const frameClass =
 
 export function FeedSkeleton() {
   return (
-    <div role="status" data-feed-skeleton class="flex h-full w-full items-center justify-center">
+    <div role="status" aria-label="Loading" data-feed-skeleton class="flex h-full w-full items-center justify-center">
       <span class="sr-only">Loading</span>
       <div
         aria-hidden="true"
