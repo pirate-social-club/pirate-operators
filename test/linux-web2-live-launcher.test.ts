@@ -1890,6 +1890,7 @@ if (cmd[0] === "info") {
       setup: { id: string };
     };
 
+    const capture = crypto.randomUUID();
     const goLiveRes = await httpsCall({
       port: listenPort,
       ca: tlsCa,
@@ -1901,6 +1902,7 @@ if (cmd[0] === "info") {
         origin,
         cookie: hostAuth.cookie,
         "x-csrf-token": hostAuth.session.csrf,
+        "x-live-capture": capture,
         "content-type": "application/json",
       },
       body: JSON.stringify({}),
@@ -1937,6 +1939,7 @@ if (cmd[0] === "info") {
           origin,
           cookie: hostAuth.cookie,
           "x-csrf-token": hostAuth.session.csrf,
+          "x-live-capture": capture,
           "content-type": contentType,
           "content-length": String(body.byteLength),
         },
@@ -2165,6 +2168,7 @@ if (cmd[0] === "info") {
         origin,
         cookie: hostAuth.cookie,
         "x-csrf-token": hostAuth.session.csrf,
+        "x-live-capture": capture,
         "content-type": "application/json",
       },
       body: JSON.stringify({}),

@@ -12,7 +12,9 @@
  * - one unrelated media write during the check hides a valid release;
  * - checking the state opens or changes the running writer's own database;
  * - a free live is cut off because only paid ones are looked at, or a site
- *   whose free live has ended can never be upgraded;
+ *   whose free live has ended can never be upgraded, or one whose live never
+ *   sent a heartbeat and was left;
+ * - the copy of the database fills /tmp, which can be memory;
  * - a large database can never be read, or the operator is told a wrong reason;
  * - Ctrl-C leaves a copy of the database in the temporary folder. */
 import assert from "node:assert/strict";
@@ -204,10 +206,13 @@ async function database(t: TestContext) {
     db.exec(await readFile(join(migrations, name), "utf8"));
   const objects = join(dir, "objects");
   await mkdir(objects, { mode: 0o700 });
-  const p = policy({ live: { ...paid, feedKeyFile }, graph: { stateRoots: { database: root, objects } } });
+  const maintenance = join(dir, "maintenance");
+  await mkdir(maintenance, { mode: 0o700 });
+  const target = { maintenanceDirectory: maintenance };
+  const p = policy({ live: { ...paid, feedKeyFile }, target, graph: { stateRoots: { database: root, objects } } });
   const { requireSettledPaidLive } = await import("../deploy/linux/web2-live-paid-state.ts");
   return {
-    db, root, objects, policy: p, feedKeyFile,
+    db, root, objects, target, policy: p, feedKeyFile,
     check: (at = now, selected = p) => requireSettledPaidLive(selected, at),
     order(setup: string, change: { expires?: number; tx?: string; owner?: string; host?: string } = {}) {
       const { expires = now - 1, tx, owner = paid.paidOwner, host = paid.hostWallet } = change;
@@ -284,14 +289,15 @@ test("community-upgrade does not stop a site while a free live is prepared or on
   await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/release" }) }), { mode: 0o600 });
   const ask = async (live: object | undefined) => {
     await writeFile(join(site, "service-secrets/backend.json"), JSON.stringify({ bindingPolicy: signed({
-      graph: { releaseRoot: "/srv/release", stateRoots: { database: f.root } }, ...(live ? { live } : {}),
+      target: f.target, graph: { releaseRoot: "/srv/release", stateRoots: { database: f.root } }, ...(live ? { live } : {}),
     }) }), { mode: 0o600 });
+    // The copy never goes to the temporary folder, which is not even there.
     return JSON.parse(execFileSync(process.execPath, ["deploy/linux/web2-upgrade-host-facts.ts", "live-work"],
-      { input: JSON.stringify({ service }), encoding: "utf8" }));
+      { input: JSON.stringify({ service }), encoding: "utf8", env: { ...process.env, TMPDIR: join(site, "absent") } }));
   };
   assert.deepEqual(await ask(fixed), { code: null });
   for (const state of ["preparing", "live"]) {
-    f.broadcast(state, state, {}, null);
+    f.broadcast(state, state, { hostCapture: { id: "capture", lastAtMs: 1 } }, null);
     assert.deepEqual(await ask(fixed), { code: "web2_live_capture_active" });
     assert.deepEqual(await ask(undefined), { code: null });
     f.db.prepare("UPDATE live_broadcasts SET admission_state='ended'").run();
@@ -299,6 +305,21 @@ test("community-upgrade does not stop a site while a free live is prepared or on
     f.event(state, "pending");
     assert.deepEqual(await ask(fixed), { code: null });
   }
+  // A page without heartbeats: nobody ends its live. It runs while media arrives.
+  const minutes = (ago: number) => Date.now() - ago * 60_000;
+  const started = f.db.prepare("UPDATE live_broadcasts SET created_at_ms=? WHERE setup_id='old'");
+  const received = f.db.prepare("UPDATE live_swarm_publication_events SET received_at_ms=? WHERE broadcast_id='b-old'");
+  f.broadcast("old", "live", {}, null);
+  assert.deepEqual(await ask(fixed), { code: null });
+  started.run(minutes(5));
+  assert.deepEqual(await ask(fixed), { code: "web2_live_capture_active" });
+  started.run(minutes(300));
+  f.event("old", "confirmed");
+  received.run(minutes(5));
+  assert.deepEqual(await ask(fixed), { code: "web2_live_capture_active" });
+  received.run(minutes(15));
+  assert.deepEqual(await ask(fixed), { code: null });
+
   const file = join(f.root, "d1/application.sqlite");
   // A writer that never stops, then a database for which no disk has room. The
   // file is sparse, so it takes no space here.
@@ -306,7 +327,7 @@ test("community-upgrade does not stop a site while a free live is prepared or on
   let writing = true;
   const writes = (async () => { for (let tick = 1; writing; tick++) await utimes(file, tick, tick); })();
   const live = async () => (await import("../deploy/linux/web2-live-paid-state.ts"))
-    .requireNoFreeLive(policy({ live: fixed, graph: { stateRoots: { database: f.root } } }));
+    .requireNoFreeLive(policy({ live: fixed, target: f.target, graph: { stateRoots: { database: f.root } } }), Date.now());
   try {
     await assert.rejects(live(), { message: "web2_live_state_unavailable", cause: "busy" });
   } finally { writing = false; await writes; }
@@ -314,6 +335,8 @@ test("community-upgrade does not stop a site while a free live is prepared or on
   assert.deepEqual(await ask(fixed), { code: "web2_live_state_unavailable", why: "full" });
   await truncate(file, size);
   assert.deepEqual(await ask(fixed), { code: null });
+
+  assert.deepEqual(await readdir(f.target.maintenanceDirectory), []);
 
   f.db.exec("DROP TABLE _pirate_web2_schema");
   assert.deepEqual(await ask(fixed), { code: "web2_live_state_unavailable" });

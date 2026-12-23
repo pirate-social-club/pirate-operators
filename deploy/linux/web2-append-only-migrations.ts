@@ -36,7 +36,8 @@ export interface ReviewedMigration {
   /** Must not be in it. */
   readonly refuses?: readonly string[];
   /** One of these in the resulting ledger means that the release has the
-   * feature. Then a later migration may not leave this one out. */
+   * feature. Then a later migration may not leave this one out. Without this
+   * field no release may, so name the feature of an optional part. */
   readonly feature?: readonly string[];
 }
 
@@ -150,7 +151,7 @@ function reviewedTail(
   }
   const installed = prior.at(-1)!.name, last = rows.at(-1)!.name;
   for (const row of list) {
-    if (row.name > installed && row.name < last && !ledger.has(row.name) && row.feature?.some((name) => ledger.has(name))) refuse();
+    if (row.name > installed && row.name < last && !ledger.has(row.name) && (row.feature?.some((name) => ledger.has(name)) ?? true)) refuse();
   }
   return rows;
 }

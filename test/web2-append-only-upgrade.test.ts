@@ -36,6 +36,7 @@ import { communityMigrations } from "../harness/package-migrations.ts";
 import {
   parseTopLevelAdditiveSqlStatement,
   REVIEWED_APPEND_ONLY_MIGRATIONS,
+  type ReviewedMigration,
   validateAppendOnlyMigrationTransition,
 } from "../deploy/linux/web2-append-only-migrations.ts";
 import {
@@ -529,7 +530,7 @@ test("every migration after 0021 is reviewed for an upgrade, with the bytes it h
   );
 });
 
-test("every ledger a release can have goes to the newest in one step, and to the schema of a fresh site", async () => {
+test("every ledger a release can have goes to the newest in one step, and to the schema of a fresh site", async t => {
   // How this could fail: a site must take each release in turn; a step leaves out
   // tables that the site can then never get; the result differs from a fresh site.
   const live = { liveSwarm: true }, paid = { ...live, livePaid: true };
@@ -596,6 +597,25 @@ test("every ledger a release can have goes to the newest in one step, and to the
       missing,
     );
   }
+
+  // A row that names no feature is for every site, so no later one may pass it.
+  const list = REVIEWED_APPEND_ONLY_MIGRATIONS as ReviewedMigration[];
+  const sql = "CREATE TABLE made_up_later (id TEXT PRIMARY KEY);";
+  const later = { name: "0034_made_up.sql", sql, sha256: sha256Text(sql), statements: [sql] };
+  const row = { name: later.name, sha256: later.sha256, statements: 1 };
+  list.push(row);
+  t.after(() => void list.splice(list.indexOf(row), 1));
+  const passes = async (installed: MigrationPlanDocument["migrations"], left: MigrationPlanDocument["migrations"][number]) => {
+    await assert.rejects(validateAppendOnlyMigrationTransition(installed, [...installed, later]),
+      /web2_upgrade_unreviewed_migration_append_profile/, left.name);
+    await validateAppendOnlyMigrationTransition(installed, [...installed, left, later]);
+  };
+  // 0028 on a site without rewards and Live, where no other row asks for it.
+  const study = newest.migrations.find((m) => m.name.startsWith("0028"))!;
+  await passes(newest.migrations.filter((m) => m.name < "0022" && m.name !== "0011_manual_rewards.sql"), study);
+  const made = makeUpMigration("live_paid_orders");
+  t.after(made.review());
+  await passes(newest.migrations, made.migration);
 });
 
 test("neither member of the pair permits changed SQL or forged statement boundaries", async () => {

@@ -16,7 +16,7 @@ export function makeUpMigration(table: string) {
     const list = REVIEWED_APPEND_ONLY_MIGRATIONS as ReviewedMigration[];
     const row = { name, sha256: migration.sha256, statements: statements.length, alters: table, adds, needs: ["0031_live_paid_orders.sql"] };
     list.push(row);
-    return () => { if (list.at(-1) === row) list.pop(); };
+    return () => { if (list.includes(row)) list.splice(list.indexOf(row), 1); };
   };
   return { migration, review };
 }

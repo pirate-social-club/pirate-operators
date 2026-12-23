@@ -4,7 +4,7 @@ This runbook covers the installed Linux Web2 upgrade CLI (`deploy/linux/web2-upg
 
 ### Skipping releases
 
-An upgrade may append any unbroken tail of the reviewed migrations in one step, so an installation need not take each release in turn. The list is `REVIEWED_APPEND_ONLY_MIGRATIONS` in `deploy/linux/web2-append-only-migrations.ts`: `0022`, `0023`, `0024` and `0028` to `0032`, each with its digest, the table it changes and what it needs. The installed ledger must be an unchanged beginning of the new one. A migration may be left out only when the release does not have its feature at all, because nothing can be added before an installed migration later. Otherwise the upgrade refuses with `web2_upgrade_unreviewed_migration_append_profile`; build the release with every option, as the public ones are. A new migration needs one more row in that list, also for paid Live. A row can name the columns that it adds to one table; any other change of an existing table needs its own reviewed check in that file and in `web2-initialization.ts`.
+An upgrade may append any unbroken tail of the reviewed migrations in one step, so an installation need not take each release in turn. The list is `REVIEWED_APPEND_ONLY_MIGRATIONS` in `deploy/linux/web2-append-only-migrations.ts`: `0022`, `0023`, `0024` and `0028` to `0032`, each with its digest, the table it changes and what it needs. The installed ledger must be an unchanged beginning of the new one. A migration may be left out only when the release does not have its feature at all, because nothing can be added before an installed migration later. Otherwise the upgrade refuses with `web2_upgrade_unreviewed_migration_append_profile`; build the release with every option, as the public ones are. A site from a public release always has every part, but a site from a custom build that left parts out may never be able to take a public release. A new migration needs one more row in that list, also for paid Live. A row that names no `feature` is required on every site. A row can name the columns that it adds to one table; any other change of an existing table needs its own reviewed check in that file and in `web2-initialization.ts`.
 
 ### Enabling Live after Study v5
 
@@ -44,8 +44,8 @@ upgrade, and it cannot be combined with the staged Bee client.
 
 The upgrade checks the paid state before it stops the writer and again after the
 stop, before the backup. It copies each database and its write-ahead log to a
-private temporary directory and opens only the copy. The directory follows
-`TMPDIR` and needs room for one copy at a time, and 16 MiB more.
+private folder in the maintenance directory and opens only the copy. That needs
+room for one copy at a time, and 16 MiB more.
 
 | Refusal | What to do |
 | --- | --- |
