@@ -1,7 +1,7 @@
 // The stock Worker owns all preparation, signing, dispatch and settlement.
 // Read its primary ledger without copying raw originals into operator evidence.
 import { type Hex, type PublicClient } from "viem";
-import { canonical, hashJson, insist, integer, object } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, insist, integer, object } from "../packages/community/common.ts";
 import { parseEnrollment, policyDocument, policyHash, safeView, setupView, assertFreshBlock, wei, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { bindWeb2RegistrationTransaction, observeWeb2Registration, type Web2RegistrationPlan } from "../packages/community/web2-registration-chain.ts";
@@ -144,7 +144,13 @@ export async function includedRegistration(io: LedgerPorts, current: Awaited<Ret
 export async function safeRegistration(io: LedgerPorts, current: Awaited<ReturnType<typeof ledger>>) {
   const tx = current.original;
   if (!tx || current.state === "signed") return null;
-  const safe = await safeView(io.client, io.policy, io.now);
+  // A safe block that is too old settles nothing, and says nothing against the
+  // registration either. Setup goes on with the inclusion.
+  const safe = await safeView(io.client, io.policy, io.now).catch(error => {
+    if (error instanceof CommunityError && error.code === "hosted_safe_view_unavailable") return null;
+    throw error;
+  });
+  if (!safe) return null;
   const observed = await observeWeb2Registration(io.client, tx);
   if (observed.status === "pending") return null;
   insist(observed.status === "consumed", "registration_reverted");

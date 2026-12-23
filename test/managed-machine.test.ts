@@ -195,6 +195,33 @@ test("a reviewed existing deployment binds one bounded machine handoff to its ac
   ];
   for (const reply of invalid) await assert.rejects(seal(reply), unknown);
   assert.equal(attempts, invalid.length + 1);
+
+  // Preparing and sealing together needs each of the two approvals, for its own
+  // operation. One of them, or one approval used for both, starts nothing.
+  const partTarget = (part: string) => hashJson({ ...target, operation: part });
+  const both = { INIT: partTarget("init"), SEAL: partTarget("seal") };
+  const together = (digests: Record<string, string>) => launchManagedMachine({ ...sealArgs, operation: "init-seal" }, {
+    ...ports,
+    async login() {
+      return { check() {}, async read({ secretName }) {
+        const part = /^MANAGED_ACCESS_APPROVAL_(.*)$/.exec(secretName)?.[1];
+        return part ? JSON.stringify({ ...grant, targetDigest: digests[part] }) : "fixture-" + secretName;
+      } };
+    },
+    async dispatch(_, env) {
+      attempts++;
+      assert.equal(env.PIRATE_M4_OPERATION, "init-seal");
+      assert.equal(env.PIRATE_M4_TARGET_DIGEST, partTarget("init-seal"));
+      return JSON.stringify({ ...child, action: "init-seal" });
+    },
+  });
+  attempts = 0;
+  for (const wrong of [{ ...both, INIT: both.SEAL }, { ...both, SEAL: both.INIT },
+    { INIT: partTarget("init-seal"), SEAL: partTarget("init-seal") }])
+    await assert.rejects(together(wrong), sanitized("machine_approval_required"));
+  assert.equal(attempts, 0);
+  assert.deepEqual(await together(both), { action: "init-seal", commitment, targetDigest: partTarget("init-seal"), sealDigest });
+  await assert.rejects(launchManagedMachine({ ...args, operation: "init-seal" }, ports), sanitized("machine_target_changed"));
 });
 
 // Ways the song recovery actions could go wrong, written before them:

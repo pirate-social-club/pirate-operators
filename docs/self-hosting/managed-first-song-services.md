@@ -397,7 +397,8 @@ read-only authenticated status and already-broadcast receipt reconciliation do
 not need current signing keys. Only the matching role's signTransaction reads and
 decodes its selected secret, signs exactly the supplied frozen transaction, and
 rechecks its captured binding. It neither allocates nonce/gas nor broadcasts.
-Absent/wrong keys refuse fresh signing while retaining any original/reservation.
+The registrar key also needs HOSTED_REGISTRAR_UNTIL, an end time in Unix seconds.
+Without it or after it the key is not used. Absent/wrong keys refuse fresh signing while retaining any original/reservation.
 No operator key input, key creation/rotation, Infisical export or treasury key is
 added. Actual Infisical/custody delivery and any public signed action are held.
 

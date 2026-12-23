@@ -99,7 +99,7 @@ function probe(args: string[], env: NodeJS.ProcessEnv = login, fault = "", scrat
 
 function checkRoute(route: string, scratch: boolean, name = route === "rehearsal-seal" || scratch ? rehearsal : install,
   target: string[] = [], siteUrl = site[1]!, slug = environment[1]!) {
-  const seal = route === "seal";
+  const seal = route === "seal" || route === "init-seal";
   const extra = seal ? pins : route === "rehearsal-seal" ? ["--signer", "/input/signer"] : [];
   const result = probe(["--installation", name, route, ...from, ...target, ...extra, ...options(name)], login, "", scratch);
   assert.equal(result.status, 17, result.stderr);
@@ -110,13 +110,13 @@ function checkRoute(route: string, scratch: boolean, name = route === "rehearsal
     ...keys.map(secretName => ({ projectId: source, environment: slug,
       secretPath: "/services/" + name + "-publish/bootstrap", secretName })),
     { command: seal ? "launch-key-custody.ts" : "managed-machine.ts", pid: result.pid,
-      args: [...(seal ? ["seal"] : ["--action", route === "rehearsal-seal" ? "seal" : route]), ...result.argv.slice(5 + target.length),
+      args: [...(seal ? [route] : ["--action", route === "rehearsal-seal" ? "seal" : route]), ...result.argv.slice(5 + target.length),
         site[0], siteUrl, environment[0], slug],
       env: seal ? login : { PATH: "/usr/bin:/bin", TMPDIR: login.TMPDIR } },
   ]);
 }
 
-for (const route of ["init", "attach", "health", "recover", "rehearsal-seal", "seal"]) {
+for (const route of ["init", "attach", "health", "recover", "rehearsal-seal", "seal", "init-seal"]) {
   test(route + " reads the two fixed names once and preserves PID, arguments, streams and status",
     () => checkRoute(route, false));
 }

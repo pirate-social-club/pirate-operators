@@ -67,8 +67,12 @@ const refusal = /^(?:recognition|install)_[a-z0-9_]{1,80}(?![\s\S])/;
 function operationAllowed(action: unknown): asserts action is string {
   // Creation requires a separate authorization. Only the install CLI opens the signer.
   insist(typeof action === "string" &&
-    (["recover", "init", "seal", "attach", "health"].includes(action) || recovery.has(action)), existing);
+    (["recover", "init", "seal", "init-seal", "attach", "health"].includes(action) || recovery.has(action)), existing);
 }
+
+const seals = (operation: string) => operation === "seal" || operation === "init-seal";
+/** Preparing and sealing in one process still needs both approvals. */
+const approvedParts = (operation: string) => operation === "init-seal" ? ["init", "seal"] : [operation];
 
 function reviewedValues({ operation, reservation, evidence }: Request) {
   if (recovery.get(operation)?.changes) {
@@ -143,20 +147,21 @@ async function targetFor(request: Request) {
   // A changing recovery action is approved for one reservation and its evidence.
   // reviewedValues() leaves both absent for every other action.
   const update = await reviewedUpdate(request);
-  const targetDigest = hashJson({accountId, prefix, profileHash, packageDir, bindingDigest, operation, ...reviewed(request), ...update});
-  return { accountId, cloudTokenId, prefix, targetDigest, update };
+  const digestFor = (part: string) =>
+    hashJson({accountId, prefix, profileHash, packageDir, bindingDigest, operation: part, ...reviewed(request), ...update});
+  return { accountId, cloudTokenId, prefix, targetDigest: digestFor(operation), digestFor, update };
 }
 
 export async function launchManagedMachine(request: Request, ports: MachinePorts) {
   const { projectId, operation, commitment } = request;
   operationAllowed(operation);
-  if (operation === "seal") {
+  if (seals(operation)) {
     const signer = request.signer;
     insist(signer && (await protectedStep(changed, () => realpath(signer))) === signer, changed);
   } else insist(request.signer === undefined, changed);
   await protectedStep(changed, async () => reviewedValues(request));
   const { siteUrl, environment } = await protectedStep(changed, async () => infisicalTarget(request.siteUrl, request.environment));
-  const { accountId, cloudTokenId, prefix, targetDigest, update } = await protectedStep(changed, () => targetFor(request));
+  const { accountId, cloudTokenId, prefix, targetDigest, digestFor, update } = await protectedStep(changed, () => targetFor(request));
   const session = await protectedStep(unavailable, () => ports.login(siteUrl));
   const start = ports.now(), deadline = start + 900_000;
   function check() {
@@ -183,17 +188,19 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
 
   // An administrator records the reviewed scope in a read-only installation folder.
   // The verification endpoint only attests identity and lifetime.
-  const review = await read("MANAGED_ACCESS_APPROVAL_" + operation.toUpperCase().replaceAll("-", "_"));
-  await protectedStep(approval, async () => {
-    const grant = object(JSON.parse(review));
-    const pair = Object.entries(reviewed(request));
-    exact(grant, ["scope", "commitment", "targetDigest", "projectId", "cloudTokenId", "validUntilMs", ...pair.map(([key]) => key)]);
-    insist(pair.every(([key, value]) => grant[key] === value), approval);
-    insist(grant.scope === "existing-only" && grant.commitment === commitment &&
-      grant.targetDigest === targetDigest && grant.projectId === projectId && grant.cloudTokenId === cloudTokenId &&
-      typeof grant.validUntilMs === "number" && Number.isSafeInteger(grant.validUntilMs) &&
-      grant.validUntilMs > deadline + 30000, approval);
-  });
+  for (const part of approvedParts(operation)) {
+    const review = await read("MANAGED_ACCESS_APPROVAL_" + part.toUpperCase().replaceAll("-", "_"));
+    await protectedStep(approval, async () => {
+      const grant = object(JSON.parse(review));
+      const pair = Object.entries(reviewed(request));
+      exact(grant, ["scope", "commitment", "targetDigest", "projectId", "cloudTokenId", "validUntilMs", ...pair.map(([key]) => key)]);
+      insist(pair.every(([key, value]) => grant[key] === value), approval);
+      insist(grant.scope === "existing-only" && grant.commitment === commitment &&
+        grant.targetDigest === digestFor(part) && grant.projectId === projectId && grant.cloudTokenId === cloudTokenId &&
+        typeof grant.validUntilMs === "number" && Number.isSafeInteger(grant.validUntilMs) &&
+        grant.validUntilMs > deadline + 30000, approval);
+    });
+  }
 
   const auth = await read("CLOUDFLARE_API_TOKEN");
   check();
@@ -249,7 +256,7 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
   }
   return protectedStep(unknown, async () => {
     const receipt = object(JSON.parse(await ports.dispatch(request, env)));
-    const sealing = operation === "seal";
+    const sealing = seals(operation);
     exact(receipt, sealing ? ["action", "commitment", "sealDigest"] : ["action", "commitment"]);
     insist(receipt.action === operation && receipt.commitment === commitment, unknown);
     return { action: operation, commitment, targetDigest, ...(sealing ? { sealDigest: managedDigest(receipt.sealDigest) } : {}) };

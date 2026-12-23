@@ -2,7 +2,7 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { bytes32, exact, hashJson, object } from "../packages/community/common.ts";
 import { createJSON } from "../deploy/linux/backend-state.ts";
-import { check, evidence, fresh, read, remember, type Context } from "./launch-break-inputs.ts";
+import { check, evidence, read, remember, type Context } from "./launch-break-inputs.ts";
 import { ensureApprovals } from "./launch-break-approvals.ts";
 import { bindings, comparisons, windowOpen } from "./launch-break-rules.ts";
 import { dispatch, type Records } from "./launch-break-dispatch.ts";
@@ -15,7 +15,7 @@ export async function deliver(ctx: Context, records: Records) {
 
   const { profileHash, bundles } = await read(path("profile"));
   const inputsTrust = await source("inputsTrust"), cfg = path("config");
-  const { commitment, planDigest, capture, recovering } = await dispatch(ctx, records);
+  const { commitment, planDigest, recovering } = await dispatch(ctx, records);
   const packageDir = join(dir, "package", "deployment");
   const target = { accountId, prefix, profileHash: bytes32(profileHash), packageDir, bindingDigest: proof.binding };
   const approvals = (group: "initial" | "recover" | "finish") => ensureApprovals({
@@ -27,8 +27,8 @@ export async function deliver(ctx: Context, records: Records) {
   const machine = async (operation: string) => {
     const result = await io.command("launch-managed-login", ["--installation", installationId, operation,
       "--login-project", projectId, "--config", cfg, "--commitment", commitment, "--project", automationProject,
-      ...(operation === "seal" ? records.custody : [])]);
-    if (operation === "seal") {
+      ...(operation === "init-seal" ? records.custody : [])]);
+    if (operation === "init-seal") {
       check(result.ok === true && result.command === operation && result.keyRemoved === true &&
         result.commandProcesses === "stopped" && result.digest === hashJson(await read(state("sealed"))));
     } else {
@@ -54,32 +54,18 @@ export async function deliver(ctx: Context, records: Records) {
   }, evidence(state("deployment-verified"), path("deployed-comparisons")));
   io.notice("Deployment verified. See Deploy once and revoke the creation token.");
   const guard = await approvals("initial");
-  await step("databases", "repeat", async () => {
-    const id = fresh(), args = ["--config", cfg, "--publishing", path(id + "-publishing"),
-      "--recognition", path(id + "-recognition")];
-    await capture(["databases", ...args]);
-    const result = await io.command("launch-journal-values", ["journal", ...args]);
-    check(result.ok === true);
-    const expected = await source("values");
-    for (const key of ["publishing", "recognition"]) {
-      const actual = object(result[key]), signed = object(expected[key]);
-      check(actual.epoch === signed.epoch && actual.restoreAnchorSha256 === signed.restoreAnchorSha256);
-    }
-    // Fresh captures have new timestamps and file digests. Keep every
-    // successful proof, and bind the step to the stable signed anchors.
-    await createJSON(dir, id + "-journal", result);
-    await remember(dir, "journal-check", { publishing: expected.publishing, recognition: expected.recognition });
-    io.notice("Initialize and seal. The journal verified both empty databases.");
-  }, evidence(path("journal-check")));
-
-  await step("init", "repeat", async () => machine("init"), evidence(state("initialized")), () => guard("init"));
-  await step("seal", "recover", async uncertain => {
+  const exists = (file: string) => lstat(file).then(() => true, e => { if (e.code !== "ENOENT") throw e; return false; });
+  const sealedAlready = () => exists(state("sealed"));
+  await step("seal", "recover", async () => {
     windowOpen(await source("terms"));
-    if (!uncertain || !await lstat(path("sent-seal")).catch(e => { if (e.code !== "ENOENT") throw e; })) {
-      await createJSON(dir, "sent-seal", { commitment });
-      await machine("seal");
+    // Everything before the seal continues where it stopped. The seal is saved
+    // whole or not at all, and signing the same record again gives the same bytes.
+    if (!await sealedAlready()) {
+      if (!await exists(path("sent-seal"))) await createJSON(dir, "sent-seal", { commitment });
+      io.notice("Proving that both databases are empty, preparing them and sealing.");
+      await machine("init-seal");
     }
-    else io.notice("Do not seal again. Check issuer key cleanup and verify the saved packet.");
+    else io.notice("Already sealed. Verifying the saved packet.");
     const sealed = await read(state("sealed"));
     exact(sealed, ["commitment", "initialized", "record"]);
     check(sealed.commitment === commitment && sealed.initialized === hashJson(await read(state("initialized"))));
@@ -88,7 +74,12 @@ export async function deliver(ctx: Context, records: Records) {
     check(hashJson(record.body) === hashJson({ schema: "pirate.linux-web2-managed-service-inputs/1", installationId,
       serviceTrust: await source("serviceTrust"), publisherPolicy: await source("policy"), registration: await read(path("signed-registration")),
       managedProfileHash: profileHash, managedProfileGeneration: 1 }));
-  }, evidence(state("sealed")), () => guard("seal"));
+  }, evidence(state("initialized"), state("sealed")), async () => {
+    // A finished seal needs no approval any more, however late the program goes on.
+    if (await sealedAlready()) return;
+    await guard("init");
+    await guard("seal");
+  });
   const packet = await read(state("sealed")), sealDigest = hashJson(packet);
   check(packet.commitment === commitment);
   const receiver = { schema: "pirate.attended-managed-import/1", installationId,

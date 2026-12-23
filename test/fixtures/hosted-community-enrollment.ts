@@ -467,13 +467,15 @@ export async function hostedFixture(overrides: Partial<HostedPolicy> = {}, optio
     }
     const workerBindings = pkg ? { HOSTED_COMMUNITY_PROFILE: "hosted-enrollment", HOSTED_COMMUNITY_CONFIGURATION_JSON: canonical(pkg.profile.configuration),
       HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(canonical(pkg.profile.configuration)),
-      HOSTED_REGISTRAR_PRIVATE_KEY: "0x" + "2".padStart(64, "0"), HOSTED_FUNDER_PRIVATE_KEY: "0x" + "3".padStart(64, "0") } : undefined;
+      HOSTED_REGISTRAR_PRIVATE_KEY: "0x" + "2".padStart(64, "0"), HOSTED_REGISTRAR_UNTIL: "9999999999", HOSTED_FUNDER_PRIVATE_KEY: "0x" + "3".padStart(64, "0") } : undefined;
     let configurationOverride: Record<string, string> = {};
-    const restart = async (keys?: { registrar?: Hex | null; funder?: Hex | null }) => {
+    const restart = async (keys?: { registrar?: Hex | null; funder?: Hex | null; until?: number | null }) => {
       assert(pkg && cwd && workerBindings && journal);
       const bindings: Record<string, string> = { ...workerBindings, ...configurationOverride };
       if (keys?.registrar === null) delete bindings.HOSTED_REGISTRAR_PRIVATE_KEY;
       else if (keys?.registrar) bindings.HOSTED_REGISTRAR_PRIVATE_KEY = keys.registrar;
+      if (keys?.until === null || keys?.registrar === null) delete bindings.HOSTED_REGISTRAR_UNTIL;
+      else if (keys?.until) bindings.HOSTED_REGISTRAR_UNTIL = String(keys.until);
       if (keys?.funder === null) delete bindings.HOSTED_FUNDER_PRIVATE_KEY;
       else if (keys?.funder) bindings.HOSTED_FUNDER_PRIVATE_KEY = keys.funder;
       await mf.setOptions({ modules: true, script: await readFile(join(cwd, "worker/worker.mjs"), "utf8"),
@@ -523,7 +525,8 @@ secretNames:Object.entries(resource.Props.env??{}).filter(([key,value])=>R.isRed
 crons:resource.Props.crons??[],assets:resource.Props.assets??null,migrations:resource.Props.migrations??null,date:resource.Props.compatibility?.date??null})),stateCreated:existsSync(".alchemy")}));`, { mode: 0o600 });
       const roleConfig = keys ? { HOSTED_REGISTRAR_PRIVATE_KEY: "explicit-local-config-fixture-registrar", HOSTED_FUNDER_PRIVATE_KEY: "explicit-local-config-fixture-funder" } : {};
       const env: Record<string, string> = { PATH: process.env.PATH!, TMPDIR: tmpdir(), FIXTURE_ROLE_CONFIG: JSON.stringify(roleConfig),
-        MANAGED_SERVICE_PACKAGE_PROFILE: selection === "valid" || selection === "wrong-plan" || selection === "wrong-digest" ? "hosted-enrollment" : selection,
+        ...(keys && selection !== "no-end-time" ? { HOSTED_REGISTRAR_UNTIL: "9999999999" } : {}),
+        MANAGED_SERVICE_PACKAGE_PROFILE: selection === "valid" || selection === "no-end-time" || selection === "wrong-plan" || selection === "wrong-digest" ? "hosted-enrollment" : selection,
         MANAGED_WEB2_PREFIX: pkg.profile.prefix, MANAGED_WEB2_PLAN_ID: selection === "wrong-plan" ? publicId() : pkg.profile.identity.planId,
         MANAGED_WEB2_PACKAGE_DIGEST: selection === "wrong-digest" ? publicId() : hashText(canonical(pkg.profile)) };
       if (selection === "missing") delete env.MANAGED_SERVICE_PACKAGE_PROFILE;

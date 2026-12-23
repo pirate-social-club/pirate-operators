@@ -69,6 +69,8 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    registrar permission and exact simulation at the newest block.
    Both `plan` and a new `arm-service` need a fresh newest block. Run
    [`launch-safe-block.ts setup`](launch-commands.md#safe-block-age) first.
+   `enrollment_change_interrupted` means that an earlier `arm-service` or
+   `disarm` was cut off. Run `disarm` with that request and review first.
    An existing signed transaction instead yields `observe-only`. Skip
    activation and proceed directly to observation.
 2. Set `REVIEW` to the reviewed `review` digest from the command output.
@@ -76,7 +78,9 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    Arm only after Approval 1, right before Approval 2, and never leave the
    service armed over a pause. The Wizard offers Approval 2 by itself once
    the service answers that registration is open. Wait for `armed` before letting the Wizard redeem. Alchemy must plan
-   only the registrar binding change and leave D1 unchanged. The Wizard
+   only the registrar key and its end time, and leave D1 unchanged. The
+   service refuses to use the key 15 minutes after arming. To go on later,
+   disarm and make a new plan in a new journal. The Wizard
    and Worker verify the controller authorization and publisher's live
    HTTPS installation proof. They own signing and transaction submission.
 3. Run `node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"`.
@@ -93,13 +97,15 @@ The CLI never calls prepare, redeem or a top-up endpoint.
    to “Waiting for publishing”, or to “Turn on publishing” when publishing is
    already delivered. A funded installation shows “Waiting for the
    network before funding fees.” instead.
-   This removes the registrar binding even if RPC or D1 reads are down.
+   This removes the registrar key and its end time even if RPC or D1 reads are down.
    `closed` requires fresh safe evidence as well as verified removal.
    `contained` confirms removal only. It is the normal result while the
    safe block catches up. Repeat observation later or when reads recover.
    `disarm_outcome_unknown` means that the reply was lost and the service may
    still be open. Repeat the same command. It removes the key again only while
-   the version that you armed still serves.
+   the version that you armed still serves. It also goes on after a change
+   that was cut off inside Alchemy. It then uploads a worthless value in place
+   of the key first, because Alchemy deletes only a secret that it recorded.
 
 For a first installation you can continue while the safe block catches up.
 This read also works while the service is still open, so that closing can run

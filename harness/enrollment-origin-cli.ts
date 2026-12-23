@@ -6,7 +6,7 @@ import { open } from "node:fs/promises";
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
 import { CommunityError, exact, insist, object, text } from "../packages/community/common.ts";
-import { runOrigin } from "./enrollment-origin.ts";
+import { runOrigin, settledService } from "./enrollment-origin.ts";
 import { withPrivateTemporaryFolder } from "./private-temporary-folder.ts";
 
 async function locked(directory: string, target: unknown, rebuild: boolean) {
@@ -33,7 +33,7 @@ async function main(args: string[]) {
     const input = object(await readPrivateJSON(request!));
     exact(input, ["deployment", "target"]);
     const service = await locked(text(input.deployment), input.target, true);
-    try { return { phase: (await service.provider.inspect()).armed ? "armed" : "disarmed" }; }
+    try { return { phase: (await settledService(service.provider)).armed ? "armed" : "disarmed" }; }
     finally { await service.close(); }
   }
   insist(["plan", "arm-service", "observe", "observe-inclusion", "disarm"].includes(action!) && request?.startsWith("/") &&
