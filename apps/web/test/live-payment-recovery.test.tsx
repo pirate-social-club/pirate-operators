@@ -74,9 +74,11 @@ async function advance(ms = 0) {
 // The page's clock is faked but this limit is real time, and a busy machine can
 // stand still for seconds. A page that never gets there still fails, by name.
 vi.setConfig({ testTimeout: 30_000 });
+const trace: unknown[] = [];
 async function appears(check: () => unknown, label: string) {
-  const limit = performance.now() + 10_000;
+  const limit = performance.now() + 3_000;
   while (!check() && performance.now() < limit) await advance();
+  if (!check()) console.log("STUCK " + label + " | now " + Date.now() + " timers " + vi.getTimerCount() + " hash " + location.hash + " hashing " + hashing + "\nSTUCK text: " + document.body.textContent + "\nSTUCK buttons: " + [...document.querySelectorAll("button")].map(b => b.textContent + (b.disabled ? "(off)" : "")).join(" ; ") + "\nSTUCK calls: " + JSON.stringify(trace.slice(-14)));
   expect(check(), label).toBeTruthy();
 }
 
@@ -108,14 +110,17 @@ function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     const key = (init.method ?? "GET") + " " + path;
     calls.push(key);
+    trace.push([Date.now(), key]);
     const queue = script[key];
     const reply = queue ? (queue.length > 1 ? queue.shift()! : queue[0]!) : standard[key];
+    trace.push(reply);
     if (!reply) throw new Error("unexpected request " + key);
     if (reply === "lost") throw new TypeError("network");
     return Response.json(reply[1], { status: reply[0] });
   });
   const root = document.body.appendChild(document.createElement("div"));
-  dispose = render(view, root);
+  trace.length = 0; dispose = render(view, root);
+  root.addEventListener("click", (e) => trace.push(["click", (e.target as Element).textContent]), true);
   const button = (label: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
   const paymentSection = () => root.querySelector('section[aria-label="Storage payment"]')!;
   /** The heading and its one line. */
@@ -150,7 +155,7 @@ function stubWallet(receipt: () => unknown, connect: () => Promise<string[]> = a
   const lost = { pending: false, bought: false };
   vi.stubGlobal("ethereum", {
     async request({ method, params }: { method: string; params?: unknown[] }) {
-      methods.push(method);
+      methods.push(method); trace.push([Date.now(), "wallet", method, params]);
       switch (method) {
         case "eth_requestAccounts": return connect();
         case "eth_accounts": return [payer];
