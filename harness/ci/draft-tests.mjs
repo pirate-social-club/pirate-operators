@@ -1,0 +1,108 @@
+// Picks and runs the root tests nearest to a draft pull request's change.
+//   node harness/ci/draft-tests.mjs select   (reads HEAD^1..HEAD, writes the plan)
+//   node harness/ci/draft-tests.mjs run      (runs the plan)
+// This is early feedback, never a gate: release-ready needs every root shard.
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  appendFileSync,
+  existsSync,
+  globSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, normalize } from "node:path";
+
+const PLAN = ".local/draft-tests.json";
+// Summed test seconds. Two run at a time, so this is about five minutes.
+const BUDGET_SECONDS = 600;
+
+function select() {
+  const git = (...args) =>
+    execFileSync("git", args, { encoding: "utf8", maxBuffer: 1 << 26 })
+      .split("\0")
+      .filter(Boolean);
+  // A pull request is checked out as its merge with main, so the first parent is main.
+  const changed = git("diff", "--name-only", "-z", "HEAD^1", "HEAD");
+
+  const importers = new Map();
+  for (const file of git("ls-files", "-z", "--", "*.ts", "*.tsx", "*.js", "*.mjs", "*.cjs")) {
+    if (!existsSync(file)) continue;
+    // Imports, new URL(...) and repository paths handed to a child process.
+    for (const [, path] of readFileSync(file, "utf8").matchAll(
+      /["'`]([\w@./-]+\.\w+)["'`]/g,
+    )) {
+      const target = normalize(/^\.\.?\//.test(path) ? join(dirname(file), path) : path);
+      if (target === file) continue;
+      if (!importers.has(target)) importers.set(target, new Set());
+      importers.get(target).add(file);
+    }
+  }
+
+  const distance = new Map(changed.map((file) => [file, 0]));
+  for (const file of distance.keys())
+    for (const importer of importers.get(file) ?? [])
+      if (!distance.has(importer)) distance.set(importer, distance.get(file) + 1);
+
+  const { seconds } = JSON.parse(
+    readFileSync("harness/ci/root-test-durations.json", "utf8"),
+  );
+  // The image probe has its own job, which also runs on drafts.
+  const near = globSync(["test/*.test.ts", "test/abi/*.test.ts"])
+    .filter((file) => file !== "test/linux-image-runtime-ca.test.ts")
+    .filter((file) => distance.has(file) && statSync(file).isFile())
+    .map((file) => ({ file, distance: distance.get(file), seconds: seconds[file] ?? 20 }))
+    .sort(
+      (a, b) =>
+        a.distance - b.distance || a.seconds - b.seconds || (a.file < b.file ? -1 : 1),
+    );
+  let used = 0;
+  const files = [];
+  const left = [];
+  for (const test of near) {
+    // A test the change itself edits always runs.
+    if (test.distance > 0 && used + test.seconds > BUDGET_SECONDS) left.push(test.file);
+    else {
+      used += test.seconds;
+      files.push(test.file);
+    }
+  }
+  const touches = (pattern) => changed.some((file) => pattern.test(file));
+  const outputs = {
+    root: files.length > 0,
+    solidity: touches(/^(contracts\/|test\/solidity\/|foundry\.toml$)/),
+    web: touches(/^apps\/web\//),
+    wizard: touches(/^apps\/community-wizard\//),
+    creator: touches(/^apps\/creator-spike\//),
+  };
+  mkdirSync(".local", { recursive: true });
+  writeFileSync(PLAN, JSON.stringify({ changed, files, left, outputs }, null, 2) + "\n");
+  console.log(`${changed.length} changed files, ${files.length} root tests, ~${Math.round(used)} test seconds`);
+  for (const file of files) console.log(`  run  ${file}`);
+  for (const file of left) console.log(`  full suites only  ${file}`);
+  if (process.env.GITHUB_OUTPUT)
+    for (const [name, value] of Object.entries(outputs))
+      appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
+}
+
+function run() {
+  const { files } = JSON.parse(readFileSync(PLAN, "utf8"));
+  if (files.length === 0) throw new Error("No root test was selected");
+  const { status } = spawnSync(
+    process.execPath,
+    [
+      `--require=${join(import.meta.dirname, "miniflare-sync-wait.cjs")}`,
+      "--test",
+      "--test-concurrency=2",
+      ...files,
+    ],
+    { stdio: "inherit" },
+  );
+  process.exitCode = status ?? 1;
+}
+
+const mode = process.argv[2];
+if (mode === "select") select();
+else if (mode === "run") run();
+else throw new Error("Expected select or run");

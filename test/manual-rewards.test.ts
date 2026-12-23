@@ -153,6 +153,19 @@ test("unmatched outgoing transfers stop new payments; exact operator cost record
       /reward_unmatched_outgoing/,
     );
     const treasury = new RewardTreasury(f.store, f.chain);
+    // Rows that an earlier audit stored for empty and self transfers block nothing.
+    for (const [n, recipient, amount] of [
+      [213, `0x${"88".repeat(20)}`, "0"],
+      [214, rewardTestProfile.payoutWallet, "1000"],
+    ] as const)
+      await f.store
+        .statement(
+          "INSERT INTO reward_outgoing(program_id,transaction_hash,log_index,receipt_json) VALUES(?,?,2,?)",
+          f.store.program,
+          rewardHash(n),
+          JSON.stringify(f.receipt(rewardHash(n), recipient, amount)),
+        )
+        .run();
     assert.equal((await treasury.unmatched()).length, 1);
     await treasury.cost("cost_0001", expenseHash, 2);
     await treasury.cost("cost_0001", expenseHash, 2);

@@ -13,6 +13,7 @@
 //   the approval is sent twice;
 // - the reply to the approval is lost, and a failure stands beside the
 //   confirmation;
+// - the network is late, and the owner has to sign again, or is told nothing;
 // - a long value widens the page, or a list loses its bullets, because the
 //   page's own classes are missing from the stylesheet.
 //
@@ -75,12 +76,16 @@ test.use({ viewport: { width: 390, height: 844 } });
 
 /** The built page, the upgrade service and the signing origin. */
 async function standIns(context: BrowserContext, replyLost = false) {
-  const stand = { signing: closesAtOnce, approvals: [] as unknown[] };
+  const stand = { signing: closesAtOnce, approvals: [] as unknown[], late: [] as unknown[], lateReplies: 0 };
   const answer = () => ({ csrf: "fixture", view: { ...view, state: stand.approvals.length ? "approved" : "review" } });
   await context.route(origin + "/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/upgrade/state") return route.fulfill({ json: answer() });
     if (path === "/api/upgrade/approve") {
+      if (stand.late.length < stand.lateReplies) {
+        stand.late.push(route.request().postDataJSON());
+        return route.fulfill({ status: 503, json: { error: "late", code: "web2_upgrade_approval_chain_late" } });
+      }
       stand.approvals.push(route.request().postDataJSON());
       return replyLost ? route.abort() : route.fulfill({ json: answer() });
     }
@@ -154,6 +159,28 @@ test("the upgrade page says at its button what became of the MOSS window", async
   // The page's own classes are in the stylesheet.
   await expect(page.locator("details dd").first()).toHaveCSS("word-break", "break-all");
   await expect(page.locator("ul").first()).toHaveCSS("list-style-type", "disc");
+});
+
+test("while the network is late, the page sends the same signature again by itself", async ({ page, context }) => {
+  const stand = await standIns(context);
+  stand.signing = signs;
+  stand.lateReplies = 2;
+  await page.clock.install();
+  await page.goto(origin + "/?setup=web2-upgrade");
+  const button = page.getByRole("button", { name: "Approve with MOSS" });
+  await button.click();
+  for (const count of [1, 2]) {
+    await expect.poll(() => stand.late.length).toBe(count);
+    await expect(page.getByText("Signed. Waiting for the network.", { exact: false })).toBeInViewport();
+    await expect(button).toBeDisabled();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    // The page may start its pause a moment after its text is there.
+    await page.clock.runFor(16_000);
+  }
+  await expect(page.getByRole("heading", { level: 1, name: "Upgrade approved", exact: true })).toBeAttached();
+  await expect(page.getByText("Signed. Waiting for the network.", { exact: false })).toHaveCount(0);
+  expect(stand.late).toEqual([stand.approvals[0], stand.approvals[0]]);
+  expect(stand.approvals).toHaveLength(1);
 });
 
 for (const reply of ["arrives", "is lost"])

@@ -3088,3 +3088,21 @@ test(
     await joinedRenewal(t, createInstallationHarness);
   },
 );
+
+test(
+  "an activation restart has no clock across its Docker commands",
+  { timeout: 120_000 },
+  async (t) => {
+    const h = await createInstallationHarness(t);
+    t.after(() => h.firstService.shutdownService().catch(() => {}));
+    const activationDigest = await h.writeSignedActivation(1);
+    await h.writeAdmission(h.getNow() + 3_600_000);
+    // A stalled disk outlasts any such clock, so let those of 45 s expire at once.
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 45_000 ? AbortSignal.abort() : timeout(ms));
+    const observed = await h.firstService.activatePublishing!(h.selection, activationDigest);
+    assert.equal(observed.state, "running");
+    const { stopCount, startCount } = await h.docker.readState();
+    assert.deepEqual([stopCount, startCount], [1, 1]);
+  },
+);

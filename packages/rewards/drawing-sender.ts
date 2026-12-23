@@ -19,10 +19,15 @@ export type { DrawingIntent, DrawingSender } from "./drawing-contracts.ts";
 // Signed RLP in reward_drawing_intents stores these fields with every intent.
 // Keep old policies readable when adding a new policy for fresh signatures.
 const feesV1 = { gas: 150_000n, maxFeePerGas: 30_000_000n, maxPriorityFeePerGas: 0n } as const;
+// Ten times the usual cap, only to outbid a stored transaction that the base
+// fee has passed. The tip is one wei because some nodes refuse an equal tip.
+const replacementFees = { gas: 150_000n, maxFeePerGas: 300_000_000n, maxPriorityFeePerGas: 1n } as const;
+interface Fees { gas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }
 const currentFees = feesV1;
-const acceptedFees = [feesV1];
+const acceptedFees: readonly Fees[] = [feesV1, replacementFees];
 export const DRAWING_GAS = currentFees.gas;
 export const DRAWING_MAX_FEE_PER_GAS = currentFees.maxFeePerGas;
+export const DRAWING_REPLACEMENT_MAX_FEE_PER_GAS = replacementFees.maxFeePerGas;
 const feeOracle = "0x420000000000000000000000000000000000000F";
 const feeAbi = parseAbi([
   "function getL1Fee(bytes data) view returns (uint256)",
@@ -30,10 +35,12 @@ const feeAbi = parseAbi([
   "function getOperatorFee(uint256 gas) view returns (uint256)",
 ]);
 
-const drawingTransaction = (wallet: Hex, nonce: number, data: Hex) => ({
+const drawingTransaction = (wallet: Hex, nonce: number, data: Hex, fees: Fees = currentFees) => ({
   type: "eip1559" as const, chainId: 6343, nonce, to: wallet, value: 0n, data,
-  ...currentFees,
+  gas: fees.gas, maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
 });
+const feesOf = (tx: Partial<Fees>) => acceptedFees.find(p => tx.gas === p.gas &&
+  tx.maxFeePerGas === p.maxFeePerGas && (tx.maxPriorityFeePerGas ?? 0n) === p.maxPriorityFeePerGas);
 type DrawingTransaction = ReturnType<typeof drawingTransaction>;
 
 /** Accepts only a zero-value self-call of one word that this wallet signed. */
@@ -43,17 +50,16 @@ async function checkRaw(wallet: Hex, hash: string, raw: string) {
     const tx = parseTransaction(raw as Hex);
     insist(tx.type === "eip1559" && tx.r && tx.s && (tx.yParity === 0 || tx.yParity === 1),
       "drawing_transaction_refused", 409);
-    const fees = acceptedFees.find(p => tx.gas === p.gas && tx.maxFeePerGas === p.maxFeePerGas &&
-      (tx.maxPriorityFeePerGas ?? 0n) === p.maxPriorityFeePerGas);
+    const fees = feesOf(tx);
     insist(fees, "drawing_transaction_refused", 409);
     const expected = serializeTransaction(
-      { ...drawingTransaction(wallet, tx.nonce ?? 0, bytes32(tx.data)), ...fees },
+      drawingTransaction(wallet, tx.nonce ?? 0, bytes32(tx.data), fees),
       { r: tx.r, s: tx.s, yParity: tx.yParity },
     );
     insist(expected === raw && keccak256(expected) === hash &&
       (await recoverTransactionAddress({ serializedTransaction: expected })).toLowerCase() === wallet,
       "drawing_transaction_refused", 409);
-    return { raw: expected, hash: hash as Hex };
+    return { raw: expected, hash: hash as Hex, fees };
   } catch {
     // Parser errors quote their input.
     throw new CommunityError("drawing_transaction_refused", 409);
@@ -73,10 +79,11 @@ export function drawingSigner(wallet: string, secret: () => string | undefined) 
   return async (tx: DrawingTransaction): Promise<Hex> => {
     insist(tx?.type === "eip1559" && tx.chainId === 6343 && tx.to === wallet && tx.value === 0n &&
       Number.isSafeInteger(tx.nonce) && tx.nonce >= 0 && typeof tx.data === "string" &&
-      /^0x[0-9a-f]{64}$/.test(tx.data) && tx.gas === currentFees.gas &&
-      tx.maxFeePerGas === currentFees.maxFeePerGas && tx.maxPriorityFeePerGas === currentFees.maxPriorityFeePerGas,
+      /^0x[0-9a-f]{64}$/.test(tx.data) && typeof tx.maxPriorityFeePerGas === "bigint",
       "drawing_transaction_refused", 409);
-    const canonical = drawingTransaction(wallet as Hex, tx.nonce, tx.data);
+    const fees = feesOf(tx);
+    insist(fees, "drawing_transaction_refused", 409);
+    const canonical = drawingTransaction(wallet as Hex, tx.nonce, tx.data, fees);
     insist(Object.keys(tx).length === Object.keys(canonical).length, "drawing_transaction_refused", 409);
     const key = secret();
     insist(typeof key === "string" && /^0x[0-9a-fA-F]{64}$/.test(key) && key.length === 66,
@@ -131,11 +138,14 @@ export function drawingAuthority(db: D1Database, profile: RewardsProfile) {
     const { beforeMs } = groupTerms(profile, terms);
     insist(terms.opensAt < terms.cutoffAt, "drawing_terms_required", 409);
     // A dropped send can disappear from the pending nonce. Only the durable
-    // bytes may be sent if the nonce already belongs to an intent.
+    // bytes may be sent if the nonce already belongs to an intent, unless this
+    // is the same call again at a higher fee.
     const signed = await store.statement(
-      "SELECT 1 FROM reward_drawing_intents WHERE sender=? AND nonce=?", wallet, intent.nonce,
-    ).first();
-    insist(!signed, "drawing_intent_stored", 409);
+      "SELECT hash,kind,commitment FROM reward_drawing_intents WHERE sender=? AND nonce=?", wallet, intent.nonce,
+    ).first<{ hash: string; kind: string; commitment: string }>();
+    insist(intent.replaces === undefined ? !signed : signed &&
+      signed.hash === intent.replaces && signed.kind === intent.kind && signed.commitment === intent.commitment,
+      "drawing_intent_stored", 409);
     const slot = await store.statement(
       "SELECT * FROM reward_anchor_slots WHERE sender=?", wallet,
     ).first<Slot>();
@@ -160,7 +170,8 @@ export function drawingAuthority(db: D1Database, profile: RewardsProfile) {
         ).first(), "drawing_slot", 409);
         insist(amount(intent.nonce) > amount(slot.seal_nonce), "drawing_nonce", 409);
       }
-      return { beforeMs: terms.opensAt };
+      // An opening already stored must spend its nonce even after opensAt.
+      return intent.replaces === undefined ? { beforeMs: terms.opensAt } : { afterMs: 0 };
     }
 
     insist(slot && slot.program_id === store.program && slot.offer_id === intent.offerId &&
@@ -171,6 +182,9 @@ export function drawingAuthority(db: D1Database, profile: RewardsProfile) {
     insist(!row || ((row.state === "open" || row.state === "closed") && !row.settlement_evidence &&
       hashJson(attached) === row.input_hash && slot.opening_hash === row.purchase_hash &&
       openingCommitment(profileHash, attached!) === opening), "drawing_offer_state", 409);
+    // The stored bytes passed their own bound and may still be mined at any time.
+    // One that lands late is judged by its receipt, so this one may be late too.
+    if (intent.replaces !== undefined) return { afterMs: 0 };
     if (intent.kind === "seal") {
       insist(row?.state === "closed" && row.entries_json && attached, "drawing_offer_state", 409);
       const snapshot = await store.statement(
@@ -248,30 +262,44 @@ export function drawingSender(
         return Number(remaining > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : remaining);
       });
     },
+    async outpriced(input) {
+      const { fees } = await checkRaw(wallet, input.hash, input.raw);
+      const { baseFeePerGas } = await chain(async () => {
+        await requireChain();
+        return client.getBlock({ blockTag: "latest" });
+      });
+      if (typeof baseFeePerGas !== "bigint" || baseFeePerGas <= fees.maxFeePerGas) return false;
+      insist(fees.maxFeePerGas < replacementFees.maxFeePerGas &&
+        baseFeePerGas <= replacementFees.maxFeePerGas, "drawing_fee_ceiling", 503);
+      return true;
+    },
     async prepare(input) {
       const nonce = amount(input.nonce);
       insist(nonce < BigInt(Number.MAX_SAFE_INTEGER), "drawing_nonce", 409);
       insist(input.kind === "open" || input.kind === "seal" || input.kind === "miss", "drawing_kind");
       rewardId(input.offerId);
       bytes32(input.programId);
-      const tx = drawingTransaction(wallet, Number(nonce), bytes32(input.commitment));
+      const replacing = input.replaces !== undefined;
+      const fees = replacing ? replacementFees : currentFees;
+      const tx = drawingTransaction(wallet, Number(nonce), bytes32(input.commitment), fees);
       const seen = await chain(async () => {
         await requireChain();
         const safe = await client.getBlock({ blockTag: "safe" });
         const latest = await client.getBlock({ blockTag: "latest" });
         insist(latest.number >= safe.number && latest.timestamp >= safe.timestamp &&
           (latest.number !== safe.number || latest.hash === safe.hash), "drawing_chain_lag", 503);
-        const tags = [numberToHex(safe.number), "latest", "pending"] as const;
+        // The transaction being outbid may itself still be pending.
+        const tags = [numberToHex(safe.number), "latest", ...(replacing ? [] : ["pending" as const])] as const;
         for (const tag of tags)
           insist(await client.request({ method: "eth_getTransactionCount", params: [wallet, tag] }) ===
             numberToHex(nonce), "drawing_nonce", 409);
         // Delegated or deployed code would run on a self-call.
         const code = await client.request({ method: "eth_getCode", params: [wallet, "latest"] });
         insist(code === "0x", "drawing_wallet_has_code", 503);
-        insist(typeof latest.baseFeePerGas === "bigint" && latest.baseFeePerGas <= DRAWING_MAX_FEE_PER_GAS,
+        insist(typeof latest.baseFeePerGas === "bigint" && latest.baseFeePerGas <= fees.maxFeePerGas,
           "drawing_fee_ceiling", 503);
         const { balance, cost } = await budget(tx, latest.number);
-        insist(balance >= (input.kind === "open" ? 3n : 1n) * cost,
+        insist(balance >= (input.kind === "open" && !replacing ? 3n : 1n) * cost,
           "drawing_balance_low", 503);
         const estimate = BigInt(await client.request({ method: "eth_estimateGas",
           params: [{ from: wallet, to: wallet, value: "0x0", data: tx.data }] }));

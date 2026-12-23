@@ -238,6 +238,10 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   // and after the song it leaves at once.
   const singing = () => props.singingStatus === "active" || props.singingStatus === "reconnecting";
   const [askingToStop, setAskingToStop] = createSignal(false);
+  // The end of a take answers the question, so the next take starts without it.
+  createEffect(singing, (still) => {
+    if (!still) setAskingToStop(false);
+  });
   const exit = () => (singing() ? setAskingToStop(true) : props.onExit?.());
   const showHeader = createMemo(() => !ended());
   const [failedArtworkSrc, setFailedArtworkSrc] = createSignal<string>();

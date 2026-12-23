@@ -59,6 +59,7 @@ import type {
   DanceSelectedSong,
 } from "./dance-selected-catalogue.ts";
 import type { DancePrivateVerdictPublisher } from "./dance-verdict-publisher-wire.ts";
+import { songChange, songShownFence } from "./song-changes.ts";
 
 export interface DancePrivatePolicyV2 {
   version: "pirate.dance-private-policy/2";
@@ -507,7 +508,15 @@ export function createDancePrivateCatalogue(input: {
         "dance_song_off",
         409,
       );
-      fences.push(danceSongOnFence(community, s.postId));
+      insist(
+        !(await songChange(db, community, s.postId)).withdrawnAt,
+        "public_song_not_found",
+        404,
+      );
+      fences.push(
+        danceSongOnFence(community, s.postId),
+        songShownFence(community, s.postId),
+      );
     }
     const published = await publication(target.songKey, s);
     fences.push(selected.fence, published.fence, ...(await offer(s)));

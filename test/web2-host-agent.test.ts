@@ -26,13 +26,15 @@
  *    dead; a running or stopped agent, a lock of another kind and anything else
  *    at the socket path stay as they were.
  * 9. Hangup: a closed terminal ends the agent without cleanup.
+ * 10. Slow disk: checking the release outlasts the start limit of systemd, or a
+ *    stop during the check is ignored until the process is killed.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
@@ -1001,4 +1003,47 @@ test("SIGHUP stops the agent as SIGTERM does, even when the terminal is gone", a
     assert.deepEqual(await agent.end(signal), [0, null], signal);
     for (const path of [lockFile(f), f.config.socket]) await assert.rejects(lstat(path), { code: "ENOENT" });
   }
+});
+
+/** Checking this release takes far longer than any test waits. The file is sparse. */
+async function slowRelease(f: AgentFixture) {
+  const file = join(f.bootstrapBody.root, "workerd");
+  await chmod(file, 0o644);
+  await truncate(file, 256 * 1024 ** 3);
+  await chmod(file, 0o444);
+}
+
+test("SIGTERM ends an agent that is still checking its release, before it takes the lock", { timeout: 60_000 }, async (t) => {
+  const f = await createAgentFixture(t);
+  await slowRelease(f);
+  const { child, exited, errors } = launchAgent(t, f);
+  while (!errors().includes('"phase":"start"')) {
+    assert.equal(child.exitCode, null, errors());
+    await delay(20);
+  }
+  child.kill("SIGTERM");
+  const outcome = await Promise.race([exited, delay(10_000, "still running", { ref: false })]);
+  assert.deepEqual(outcome, [0, null], errors());
+  for (const path of [lockFile(f), f.config.socket]) await assert.rejects(lstat(path), { code: "ENOENT" });
+});
+
+test("a slow release check asks systemd for more start time", { timeout: 60_000 }, async (t) => {
+  const f = await createAgentFixture(t);
+  await slowRelease(f);
+  const socket = join(dirname(f.configFile), "n");
+  const receiver = spawn("python3", ["-c", `import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sys.argv[1]); print("bound", flush=True)
+while True: print(s.recv(4096).decode(), flush=True)`, socket], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => receiver.kill("SIGKILL"));
+  let received = "";
+  receiver.stdout!.on("data", (chunk) => (received += chunk));
+  while (!received.includes("bound")) await delay(20);
+  const before = process.env.NOTIFY_SOCKET;
+  process.env.NOTIFY_SOCKET = socket;
+  t.after(() => { if (before === undefined) delete process.env.NOTIFY_SOCKET; else process.env.NOTIFY_SOCKET = before; });
+  const running = runWeb2HostAgentCli(["--action", "serve", "--config", f.configFile], { extendEveryMs: 200, stderr: () => {} });
+  while ((received.match(/EXTEND_TIMEOUT_USEC=60000000/g) ?? []).length < 2) await delay(20);
+  assert.doesNotMatch(received, /READY=1/);
+  process.emit("SIGTERM");
+  assert.deepEqual(await running, { ok: true, result: { stopped: true } });
 });

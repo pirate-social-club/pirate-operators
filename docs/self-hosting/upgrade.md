@@ -1,0 +1,69 @@
+# Upgrade your community
+
+One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
+
+You need the folder with the six release files on the server, and the release digest from the release page. Give the folder to root, because root uses its files:
+
+```sh
+sudo chown -R root:root /srv/release-folder
+sudo chmod -R go-w /srv/release-folder
+```
+
+Leave the folder where it is until the command has ended with 0 or 4. A repeat needs it.
+
+Then run:
+
+```sh
+sudo community-upgrade /srv/release-folder RELEASE_DIGEST
+```
+
+Add `--check` to prepare and show the upgrade without stopping anything. Add `--site NAME` if the server has more than one community.
+
+## The first time
+
+A server has the command after its first upgrade. For that one, take it from the release, after comparing the digest:
+
+```sh
+cd /srv/release-folder
+echo "RELEASE_DIGEST  shipment.json" | sha256sum --check - &&
+python3 -I -c 'import json; print(json.load(open("shipment.json"))["files"]["release-primary.tar"]["sha256"], "", "release-primary.tar")' |
+  sha256sum --check - &&
+tar -xOf release-primary.tar release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
+sudo /usr/bin/python3 -I -B /root/community-upgrade.py /srv/release-folder RELEASE_DIGEST
+```
+
+Whatever copy starts, it takes the program for this upgrade from the release with that digest.
+
+## What happens
+
+The command checks the release, the site and the free space, copies the release beside the running one, and prepares the upgrade. The site still runs. It then prints `readThisFile`. Only root and the service account can read that file, so open it with `sudo cat`. It holds one SSH command, the address of the owner's page and a code. The page listens only on the server itself, so the owner needs an SSH login or help from the operator. Run the SSH command on the computer with the owner's wallet, open the address there and enter the code. If you reach the server through a router or a jump host, use your usual address in the SSH command.
+
+The page shows the version and the release digest. Compare both with the release page before you approve with the owner's wallet.
+
+Sometimes the network has not confirmed a recent state yet. The page and the command then wait up to ten minutes and try again by themselves. If the command still ends with `web2_upgrade_approval_chain_late`, repeat it later. The site keeps running, and the approval stays good.
+
+The upgrade asks the network once more after the site has stopped. If the network is late at that moment, the site stays closed for up to ten minutes more. After that the old version returns, and the owner must approve again.
+
+After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did.
+
+## If it is interrupted
+
+Before the site stops, repeat the same command. It goes on where it was. After the site has stopped, a restart of the server goes on by itself, and you can also repeat the command. It never begins an upgrade that the owner has not approved.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The new version runs, or `--check` passed |
+| 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends |
+| 3 | The owner's page was closed. Repeat the command to open it again |
+| 4 | The old version is back. A repeat asks the owner again |
+| 5 | The site may be down. Read the message and repeat the command |
+
+The way back waits while the new version still has jobs in its queue, because going back would lose them. The command then ends with 5 and `going_back_incomplete`. A repeat first tries the new version again, which can finish those jobs.
+
+The warning `public_address_not_reached` means that the site answers on the server, but the server cannot reach it at its public address. That is normal behind some routers. Open the site from another network to be sure.
+
+After each start, the server tries at most six times to finish by itself. Then it waits for you to repeat the command.
+
+## What it does not do
+
+It changes only the version. A new Docker program, a new bot, a new name or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

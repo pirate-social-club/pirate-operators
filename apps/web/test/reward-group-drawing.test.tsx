@@ -360,6 +360,13 @@ test("a sealed drawing offers nothing except its settlement", async () => {
   s.state = { ...s.state, next: "settle" };
   await settle(2100);
   expect(p.buttons()).toEqual(["Settle drawing"]);
+  // Past its time and still sealed: the site has no random value yet.
+  expect(p.text()).toContain("The drawing is waiting for the random value.");
+  s.write = () => ({ status: 503, body: { error: "reward_relay_unavailable" } });
+  p.click("Settle drawing");
+  await settle();
+  expect(p.text()).toContain("No public source has given the random value yet.");
+  expect(p.buttons()).toEqual(["Settle drawing"]);
 });
 
 test("a new drawing needs 30 minutes of lead and a later closing time", async () => {

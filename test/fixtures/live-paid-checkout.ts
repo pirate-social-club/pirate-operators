@@ -9,7 +9,7 @@ import {
   type CommunityEnv,
 } from "../../services/community-application.ts";
 import { liveOrders, type LiveOrderQuote } from "../../services/community-live-evidence.ts";
-import { batchCreatedTopic, request, type Order } from "../../services/community-live-receipt.ts";
+import { batchCall, batchCreatedTopic, request, type Order } from "../../services/community-live-receipt.ts";
 import { publicationConfiguration, createSwarmLiveTransport } from "../../services/community-live-swarm.ts";
 
 type Login = { cookie: string; origin: string; "x-csrf-token": string; accountId: string };
@@ -114,17 +114,33 @@ function remoteCheckout(
   const moved = { "lastPrice()": "210000", "currentPrice()": "210000",
     "minimumInitialBalancePerChunk()": String(17280 * 210000) };
   const requests: string[] = [], unsafe: string[] = [];
-  let stamps = 0;
+  let stamps = 0, skew = 0;
+  const clock = () => at() + skew;
+  // What the chain holds under an order's batch id, for every provider or one.
+  let foreign: { data: string; batch: string; event: { blockNumber: string }; tx: { hash: string }; origin?: string } | undefined;
   function chain(origin: string, method: string, params: unknown[]) {
+    if (foreign) {
+      const seen = !foreign.origin || foreign.origin === origin;
+      if (method === "eth_call" && (params[0] as { data: string }).data === foreign.data)
+        return seen ? foreign.batch : "0x" + "0".repeat(384);
+      if (method === "eth_getLogs" && (params[0] as { fromBlock: string }).fromBlock === foreign.event.blockNumber)
+        return seen ? [foreign.event] : [];
+      if (method === "eth_getTransactionByHash" && params[0] === foreign.tx.hash) return seen ? foreign.tx : null;
+      if (method === "eth_getTransactionReceipt" && params[0] === foreign.tx.hash)
+        return seen ? { ...foreign.tx, transactionHash: foreign.tx.hash, status: "0x1", logs: [foreign.event] } : null;
+      if (method === "eth_getBlockByNumber" && params[0] === foreign.event.blockNumber)
+        return { number: params[0], hash: hash("7"), transactions: [foreign.tx.hash] };
+    }
     switch (method) {
       case "eth_chainId": return "0x64";
       case "eth_call": {
         const data = (params[0] as { data: `0x${string}` }).data;
+        if (data === batchCall(order).data) return "0x" + (mined ? [BigInt(owner), 21n, 16n, 1n, BigInt(perChunk) + 1n, 20n]
+          : Array<bigint>(6).fill(0n)).map(n => n.toString(16).padStart(64, "0")).join("");
         const quote = priceMoved && data === toFunctionSelector("lastPrice()") ? "999"
           : (!only || only === origin) && terms.has(data) ? terms.get(data) : inputs.get(data);
         return "0x" + BigInt(quote!).toString(16).padStart(64, "0");
       }
-      case "eth_blockNumber": return "0x1e";
       case "eth_getLogs": return mined ? [event] : [];
       case "eth_getTransactionByHash": return { ...where, ...v.tx, chainId: "0x64", value: "0x0" };
       case "eth_getTransactionReceipt":
@@ -132,7 +148,7 @@ function remoteCheckout(
       case "eth_getBlockByNumber":
         if (params[0] === "finalized") return { number: "0x15", hash: hash("8"), transactions: [] };
         if (params[0] === where.blockNumber) return { number: "0x14", hash: block, transactions: [tx] };
-        return { number: "0x1d", timestamp: "0x" + Math.floor(at()/1000).toString(16), hash: hash("9") };
+        return { number: "0x1d", timestamp: "0x" + Math.floor(clock()/1000).toString(16), hash: hash("9") };
       default: throw new Error("unknown_method");
     }
   }
@@ -162,7 +178,7 @@ function remoteCheckout(
     return Response.json({ jsonrpc: "2.0", id: rpc.id, result: chain(origin, rpc.method, rpc.params) });
   }
   async function call(path: string, who: Login, method = "GET", input: CommunityEnv = remote) {
-    const service = withInstalledPaidLive(path, input, { ...ports, now: at }, () => ({} as FirstSongDriverPorts), wire);
+    const service = withInstalledPaidLive(path, input, { ...ports, now: clock }, () => ({} as FirstSongDriverPorts), wire);
     const request = new Request(who.origin + path, { method,
       headers: { origin: who.origin, cookie: who.cookie, "x-csrf-token": who["x-csrf-token"] } });
     return communityFetch(request, input, service);
@@ -206,6 +222,63 @@ function remoteCheckout(
       assert.equal((await call(invite, sponsor, "POST")).status, 200);
       assert.equal(requests.length, count);
       assert.deepEqual(await rows(), saved);
+      assert.deepEqual(unsafe, []);
+    },
+    // The payer creates a batch under the order's own id, but not the one that
+    // was quoted. Once the order expires, it must not stop the host for good.
+    async otherPurchase(spare: string, host: Login, sponsor: Login, rows: () => Promise<Record<string, unknown>[]>) {
+      const [saved, ...none] = await rows();
+      assert.ok(saved);
+      assert.deepEqual(none, []);
+      const per = String(saved.per_chunk);
+      const q: Order = { ...order, order: String(saved.nonce), first: Number(saved.first_block), last: Number(saved.last_block),
+        pricePerBlock: String(saved.price_per_block), perChunk: per, total: String(BigInt(per) * 2n ** 21n) };
+      const wanted = request(q);
+      const word = (n: bigint) => n.toString(16).padStart(64, "0");
+      const place = { blockNumber: "0x" + (q.first + 1).toString(16), blockHash: hash("7"), transactionIndex: "0x0" };
+      const other = (terms: { owner?: string; depth?: bigint; amount?: bigint; to?: string }, from?: string) => {
+        const { owner: holder = owner, depth = 21n, amount = BigInt(per), to = buy.to } = terms;
+        const normalized = amount + 1n, sent = hash("4");
+        foreign = {
+          data: batchCall(q).data, origin: from,
+          batch: "0x" + [BigInt(holder), depth, 16n, 1n, normalized, BigInt(place.blockNumber)].map(word).join(""),
+          event: { ...place, transactionHash: sent, address: buy.to, topics: [batchCreatedTopic, wanted.batch],
+            removed: false, logIndex: "0x2",
+            data: "0x" + [amount << depth, normalized, BigInt(holder), depth, 16n, 1n].map(word).join("") } as { blockNumber: string },
+          tx: { ...place, hash: sent, chainId: "0x64", from: payer, to, value: "0x0",
+            input: toFunctionSelector("createBatch(address,uint256,uint8,uint8,bytes32,bool)") +
+              [BigInt(holder), amount, depth, 16n, BigInt(q.order), 1n].map(word).join("") } as { hash: string },
+        };
+      };
+      const reserved = async () => {
+        const response = await call("/api/live/reserved-setup", host);
+        return [response.status, await response.json()];
+      };
+      settle();
+      skew = Number(saved.expires_ms) - at() + 1;
+      const cases = { owner: { owner: payer }, depth: { depth: 17n }, amount: { amount: BigInt(per) - 1n },
+        "calling contract": { to: "0x" + "12".repeat(20) } };
+      for (const [name, terms] of Object.entries(cases)) {
+        // One provider's word is not enough, and an outage is never "unpaid".
+        other(terms, b);
+        assert.deepEqual(await reserved(), [503, { error: "live_payment_unavailable" }], name);
+        assert.equal((await call(spare, sponsor, "POST")).status, 503, name);
+        assert.deepEqual(await rows(), [saved], name);
+        other(terms);
+        assert.deepEqual(await reserved(), [200, { setupId: null }], name);
+        const next = await call(spare, sponsor, "POST");
+        assert.deepEqual([next.status, await next.json()], [200, { reserved: true }], name);
+        assert.equal((await rows()).length, 2, name);
+        await env.DB.prepare("DELETE FROM live_paid_orders WHERE nonce<>?").bind(q.order).run();
+      }
+      // The quoted purchase itself is still recognised by the same readings.
+      other({});
+      assert.deepEqual(await reserved(), [200, { setupId: saved.setup_id }]);
+      assert.equal((await call(spare, sponsor, "POST")).status, 409);
+      assert.deepEqual(await rows(), [saved]);
+      foreign = undefined;
+      skew = 0;
+      settle();
       assert.deepEqual(unsafe, []);
     },
     async superseded(path: string, sponsor: Login) {
@@ -384,6 +457,10 @@ export async function checkPaidOrders(
     ttl = minimum,
     issuer: "up" | "missing" | "unhealthy" | "down" = "up",
     quotes = 0;
+  // Order e is reserved and never paid.
+  const unmined = new Set<string>([hash("e")]);
+  const paidBy = new Map<string, `0x${string}`>([[hash("d"), hash("a")], [hash("f"), hash("b")],
+    [hash("c"), hash("e")], [hash("b"), hash("9")]]);
   const mount = () =>
     liveOrders(
       db,
@@ -391,9 +468,9 @@ export async function checkPaidOrders(
       {
         async observe(q, pinned) {
           observed.push(pinned);
-          const paidTx = q.order === hash("d") ? hash("a") : q.order === hash("f") ? hash("b") : tx;
+          const paidTx = paidBy.get(q.order) ?? tx;
           if (issuer === "down") throw new Error("live_order_unavailable");
-          if (finalized === 0) return null;
+          if (finalized === 0 || unmined.has(q.order)) return null;
           const { bee, ...chain } = snapshot(q, now, finalized, syncedBlock, paidTx, ttl);
           if (issuer === "missing") return { ...chain, observedAt: 0 };
           return { ...chain, bee: { ...bee, healthy: issuer === "up" } };
@@ -475,7 +552,12 @@ export async function checkPaidOrders(
       assert.equal(result.status, 503);
     }
     assert.deepEqual(await rows(), []);
-    await remoteCheckout(env, ports, () => now, id, payer, community, "", "").reserve(invite, sponsor, rows);
+    const opening = remoteCheckout(env, ports, () => now, id, payer, community, "", "");
+    await opening.reserve(invite, sponsor, rows);
+    const spare = (await privateReply(
+      await post(setup, host, JSON.stringify({ requestId: "order-retry-setup-07", title: "Spare broadcast" })), 201,
+    )) as typeof created;
+    await opening.otherPurchase(spare.reservationPath, host, sponsor, rows);
     // Continue with the fixed order below. The reservation above has done its job.
     await db.prepare("DELETE FROM live_paid_orders").run();
 
@@ -620,6 +702,17 @@ export async function checkPaidOrders(
       (await db.prepare("SELECT COUNT(*) AS n FROM live_broadcasts WHERE setup_id=?").bind(id).first())?.n;
     assert.equal(await count(), 0);
     finalized = 20;
+    // A start that fails before viewers see it does not use up the storage.
+    const failed = await post(go, host);
+    assert.equal(failed.status, 201);
+    const failedId = ((await failed.json()) as { broadcast: { id: string } }).broadcast.id;
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    const beside = await post(alternate.reservationPath, sponsor, undefined, async (scope) => ({
+      ...(await quote(scope)), order: hash("d"), expiresAtMs: now + 300_000,
+    }));
+    assert.equal(beside.status, 409);
+    assert.equal((await post("/api/live/broadcast/" + failedId + "/end", host, "{}")).status, 200);
+    await checkExclusive();
     const previous = observed.length;
     assert.equal((await post(go, sponsor)).status, 404);
     assert.equal(observed.length, previous);
@@ -630,6 +723,7 @@ export async function checkPaidOrders(
     const result = (await started.json()) as { broadcast: { id: string; postId: string } };
     assert.deepEqual(observed.slice(previous), [tx, tx]);
     assert.ok(result.broadcast.id);
+    assert.notEqual(result.broadcast.id, failedId);
     for (const value of [tx, hash("5"), payer, owner, "paidAdmission"]) {
       assert.ok(!JSON.stringify(result).includes(value));
     }
@@ -693,6 +787,8 @@ export async function checkPaidOrders(
       async (scope) => ({
         ...(await quote(scope)),
         order: hash(digit),
+        // Block 20 is past the last quoted block of order d. It counts all the same.
+        ...(digit === "d" ? { last: 15 } : {}),
         expiresAtMs: now + 30_000,
       });
     assert.equal((await post(late.reservationPath, sponsor, undefined, quoteFor("d"))).status, 200);
@@ -700,6 +796,22 @@ export async function checkPaidOrders(
     const lateUrl = ((await (await post(lateLink, host)).json()) as { sponsorUrl: string }).sponsorUrl;
     const confirmLate = "/api/live/payment-confirmation/" + lateUrl.split("/").at(-1);
     now += 30_001;
+    // Mined after its last quoted block, and nobody has pressed Verify. The host
+    // still finds this order, and nobody can reserve and pay for another.
+    finalized = 19;
+    const second = await post(fresh.reservationPath, host, undefined, quoteFor("e"));
+    assert.equal(second.status, 409);
+    assert.deepEqual(await second.json(), { error: "live_reservation_unavailable" });
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: late.setup.id });
+    assert.deepEqual(await privateReply(await call(lateLink, host)), { sponsorUrl: lateUrl });
+    assert.equal((await rows()).length, 2);
+    // An outage never looks like an empty account.
+    issuer = "down";
+    assert.equal((await call(reservedPath, host)).status, 503);
+    assert.equal((await post(fresh.reservationPath, host, undefined, quoteFor("e"))).status, 503);
+    issuer = "up";
+    // Before it is mined there is nothing to find, and the next order may proceed.
+    finalized = 0;
     assert.equal((await post(fresh.reservationPath, host, undefined, quoteFor("e"))).status, 200);
     assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: fresh.setup.id });
     const freshLink = setup + "/" + fresh.setup.id + "/payment-link";
@@ -710,6 +822,10 @@ export async function checkPaidOrders(
     const closed = await call(freshReview, host);
     writer = createSwarmLiveTransport(db, env.MEDIA, config, { recoverOnStart: false });
     assert.equal((await call(freshReview, host)).status, 200);
+    // The older payment is mined while the newer one is still unpaid.
+    finalized = 19;
+    assert.equal((await call(freshReview, host)).status, 404);
+    finalized = 20;
     assert.equal((await post(confirmLate, sponsor)).status, 200);
     await installed.superseded(freshReview, host);
     const superseded = await call(freshReview, host);
@@ -839,6 +955,42 @@ export async function checkPaidOrders(
     assert.deepEqual(await privateReply(await reserveExtra()), { reserved: true });
     await keptLedger();
     assert.equal((await rows()).length, 5);
+
+    // The sponsor of the extra order has signed, but its payment is not mined
+    // before the price expires. The host pays for another order meanwhile.
+    ttl = minimum;
+    unmined.add(hash("c"));
+    now += 30_001;
+    const other = (await privateReply(
+      await post(setup, host, JSON.stringify({ requestId: "order-retry-setup-06", title: "Other broadcast" })),
+      201,
+    )) as typeof created;
+    assert.equal((await post(other.reservationPath, sponsor, undefined, quoteFor("b"))).status, 200);
+    const otherUrl = ((await (await post(setup + "/" + other.setup.id + "/payment-link", host)).json()) as
+      { sponsorUrl: string }).sponsorUrl;
+    const paidOther = (await privateReply(
+      await post("/api/live/payment-confirmation/" + otherUrl.split("/").at(-1), sponsor),
+    )) as { phase: string };
+    assert.equal(paidOther.phase, "ready");
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: other.setup.id });
+    // Then the first payment is mined. Both are recorded, and the older leads.
+    unmined.delete(hash("c"));
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: extra.setup.id });
+    const paid = async () => (await rows()).filter(row => row.nonce === hash("c") || row.nonce === hash("b"))
+      .map(row => [row.nonce, row.tx]).sort();
+    const both = [[hash("b"), hash("9")], [hash("c"), hash("e")]];
+    assert.deepEqual(await paid(), both);
+    for (const { setup: turn } of [extra, other]) {
+      assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: turn.id });
+      const response = await post(setup + "/" + turn.id + "/go-live", host);
+      assert.equal(response.status, 201);
+      const { broadcast: { id } } = (await response.json()) as { broadcast: { id: string } };
+      // Stands in for a finished broadcast. The full journey is covered above.
+      await db.prepare("UPDATE live_broadcasts SET admission_state='ended',"+
+        "broadcast_json=json_set(broadcast_json,'$.state','ended') WHERE broadcast_id=?").bind(id).run();
+    }
+    assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: null });
+    assert.deepEqual(await paid(), both);
   } finally {
     writer.close();
   }

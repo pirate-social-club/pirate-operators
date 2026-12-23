@@ -60,6 +60,8 @@ const short = (address: string) =>
 function sendResult(
   current: WalletSponsoredSendRecord,
   amount: string,
+  /** The wallet was asked after this record was read, so it may be out of date. */
+  asked: "no" | "waiting" | "unanswered",
 ): SendResult {
   const line = `${amount} to ${short(current.recipient_address)}`;
   const { attempts, everDispatched } = current.intent.payment;
@@ -75,6 +77,14 @@ function sendResult(
     case "submitted":
       return { tone: "waiting", title: "Sending", line };
   }
+  if (asked === "waiting")
+    return { tone: "waiting", title: "Sending", line: "It isn’t known yet whether this was sent." };
+  if (asked === "unanswered")
+    return {
+      tone: "uncertain",
+      title: "Couldn’t confirm the send",
+      line: "It isn’t known yet whether this was sent. Don’t start a new send until this is checked.",
+    };
   if (!everDispatched)
     return { tone: "recoverable", title: "Not sent", line: `${line}. Nothing was sent.` };
   // One attempt without a definite refusal may still have reached the network.
@@ -146,6 +156,12 @@ function SponsoredSendSheet(
   const [record, setRecord] = createSignal<WalletSponsoredSendRecord | null>(
     null,
   );
+  const [walletAsked, setWalletAsked] = createSignal(false);
+  /** Only a fresh record says what became of an earlier request to the wallet. */
+  const showRecord = (next: WalletSponsoredSendRecord | null) => {
+    setRecord(next);
+    setWalletAsked(false);
+  };
   const candidate = props.resumeDraft;
   const resumed =
     candidate?.accountId === props.accountId &&
@@ -326,7 +342,7 @@ function SponsoredSendSheet(
   const refresh = async () => {
     const current = await dependencies.data.read(props.personaId);
     if (!alive) return;
-    setRecord(current);
+    showRecord(current);
     if (
       !returnChecked &&
       resumed !== undefined &&
@@ -433,7 +449,7 @@ function SponsoredSendSheet(
       fresh.status === "reserved" &&
       fresh.verification_required
     ) {
-      setRecord(fresh);
+      showRecord(fresh);
       requireVerification();
       return;
     }
@@ -452,14 +468,14 @@ function SponsoredSendSheet(
       fresh.recipient_address !== current.recipient_address ||
       fresh.amount_atomic !== current.amount_atomic
     ) {
-      setRecord(fresh);
+      showRecord(fresh);
       setStep("status");
       setError("Nothing new was signed. Check your last send.");
       return;
     }
     const intended = transfer(fresh);
     if (!matches(fresh, intended)) {
-      setRecord(fresh);
+      showRecord(fresh);
       setStep("status");
       setError("The wallet changed. Nothing was signed.");
       return;
@@ -470,12 +486,14 @@ function SponsoredSendSheet(
       return;
     }
     if (!alive) return;
+    // From here the send may leave, whatever the record on screen says.
+    setWalletAsked(true);
     const approval = await currentWallet.approveRecorded(fresh, action);
     if (!alive) return;
     setSubmitting(true);
     setStep("status");
     try {
-      setRecord(await dependencies.data.submit(fresh.send_id, approval));
+      showRecord(await dependencies.data.submit(fresh.send_id, approval));
     } catch (cause) {
       try {
         await refresh();
@@ -582,7 +600,7 @@ function SponsoredSendSheet(
         return;
       }
       if (!alive) return;
-      setRecord(reserved);
+      showRecord(reserved);
       setStep("status");
       if (reserved.status === "reserved" && reserved.verification_required) {
         requireVerification();
@@ -613,7 +631,7 @@ function SponsoredSendSheet(
       if (!alive) return;
       setReturnConflict(false);
       setIdempotencyKey(crypto.randomUUID());
-      setRecord(null);
+      showRecord(null);
       setRecipient("");
       setTouched(false);
       setStep("details");
@@ -633,7 +651,7 @@ function SponsoredSendSheet(
       const current = record();
       if (current) {
         const next = await dependencies.data.reconcile(current.send_id);
-        if (alive) setRecord(next);
+        if (alive) showRecord(next);
       } else await refresh();
     });
   const balanceText = () =>
@@ -643,7 +661,7 @@ function SponsoredSendSheet(
       const current = record()!;
       if (!current.intent.payment.everDispatched) {
         const next = await dependencies.data.cancel(current.send_id);
-        if (alive) setRecord(next);
+        if (alive) showRecord(next);
       } else await authorize(current, "cancel");
     });
   /** The dialog keeps one name; these steps show their own heading. */
@@ -862,6 +880,7 @@ function SponsoredSendSheet(
                     sendResult(
                       current(),
                       format(BigInt(current().amount_atomic)),
+                      !walletAsked() ? "no" : busy() ? "waiting" : "unanswered",
                     );
                   const ready = () =>
                     !busy() &&

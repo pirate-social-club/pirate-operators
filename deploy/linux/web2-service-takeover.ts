@@ -51,8 +51,9 @@ async function assertUntaggedServiceLock(directory: string, lock: any) {
 }
 
 /** The PID is gone, or now belongs to a process that started at another time. A
- * stopped or unreaped owner still counts as active. */
-async function assertProcessAbsent(holder: ProcessIdentity) {
+ * stopped or unreaped owner still counts as active. Reads only what every account
+ * may read, because after a reboot the PID can belong to root. */
+export async function assertProcessAbsent(holder: ProcessIdentity) {
   let stat: string | undefined;
   try {
     stat = await readFile(`/proc/${holder.hostPid}/stat`, "utf8");

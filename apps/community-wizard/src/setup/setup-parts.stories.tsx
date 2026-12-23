@@ -35,7 +35,7 @@ export const CredentialForm: Story = {
     <div class="flex max-w-[560px] flex-col gap-5">
       <SetupKeyForm
         title="Connect storage"
-        line="Create a bucket in Filebase, then copy its key from Access Keys."
+        line="Create a bucket in Filebase. Under Access Keys, copy its IPFS RPC API key."
         link={{ href: "https://console.filebase.com/keys/api", label: "Open Filebase" }}
         label="Filebase key"
         value=""

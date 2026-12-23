@@ -12,7 +12,8 @@ import type { DanceCanonicalSource } from "../packages/dance-chain/reader.ts";
 import type { CanonicalVideoSongFacts } from "../packages/community-media/contracts.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { readMp3Probe } from "../packages/moderation/mp3-windows.ts";
-import { publicSongs, type PublicReadPorts } from "./community-public.ts";
+import { publicSongs, publishedSongs, type PublicReadPorts } from "./community-public.ts";
+import { songChange } from "./song-changes.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 
 const MAXIMUM_SONG_DURATION_MS = 15 * 60_000;
@@ -98,6 +99,7 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
   );
   const probe = input.probe ?? probeDanceSongAudio;
   async function verifiedSongs(
+    songs: typeof publicSongs,
     postId?: string,
     head?: import("../packages/community-media/video-post.ts").VideoHead,
   ) {
@@ -121,7 +123,7 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
       ...input.reads,
       configurationHistory: async () => history,
     };
-    return publicSongs(input.db, fresh, reads, postId, head);
+    return songs(input.db, fresh, reads, postId, head);
   }
   async function measurePost(post: Awaited<ReturnType<typeof publicSongs>>[number]["post"]) {
     insist(
@@ -179,7 +181,9 @@ export function createDancePublishedSongProjection(
   return async (songKey, songRevision, head) => {
     bytes32(songKey);
     insist(Number.isSafeInteger(songRevision) && songRevision > 0, "dance_song_revision_changed", 409);
-    const records = await verifiedSongs(undefined, head);
+    // A recording made before its song was withdrawn can still be finished and
+    // reviewed. The mark keeps it from the public and refuses a new one.
+    const records = await verifiedSongs(publishedSongs, undefined, head);
     const matches = records.filter(({ post }) =>
       songKeyOf({
         chainId: config.chainId,
@@ -191,8 +195,11 @@ export function createDancePublishedSongProjection(
     insist(matches.length === 1, "dance_song_not_found", 404);
     const post = matches[0]!.post;
     insist(post.revision === songRevision, "dance_song_revision_changed", 409);
+    const change = await songChange(input.db, config.communityId, post.postId);
     return {
       ...await measurePost(post),
+      ...(change.title ? { title: change.title } : {}),
+      ...(change.withdrawnAt ? { withdrawn: true as const } : {}),
       publication: { postId: post.postId, manifestSha256: hashJson(post) },
     };
   };
@@ -206,7 +213,7 @@ export function createDancePublishedSongFactsByPostId(
   const { verifiedSongs, measurePost } = validatedProjectionScope(input);
   return async (postId): Promise<CanonicalVideoSongFacts> => {
     bytes32(postId);
-    const records = await verifiedSongs(postId);
+    const records = await verifiedSongs(publicSongs, postId);
     insist(records.length === 1, "dance_song_not_found", 404);
     const post = records[0]!.post;
     const base = await measurePost(post);

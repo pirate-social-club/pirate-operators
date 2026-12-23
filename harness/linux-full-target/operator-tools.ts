@@ -20,7 +20,7 @@ export const pinnedNode={version:"v24.18.1",sha256:"f3432a45b03b2da0d270095fdd88
  * `operator-signing-helper-cli` is left out. The operator of a signing site runs it
  * from a source checkout: it needs a retained dependency tree in that person's home
  * folder and the `alchemy` program, and the archive has neither. */
-export const operatorCommands=["launch-contracts","megaeth/deploy-community-activation","create-install-roles",
+export const operatorCommands=["launch-break","launch-contracts","megaeth/deploy-community-activation","create-install-roles",
  "launch-evidence-capture","launch-journal-values",
  "launch-key-custody","launch-digest","launch-terms","launch-safe-block","launch-registration-export",
  "launch-recognition-check","launch-approval4","launch-deploy","launch-managed-login","managed-machine",

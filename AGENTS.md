@@ -140,8 +140,8 @@ observation that is actually needed.
 Before publishing code changes, run type checks for affected packages and
 meaningful behavioral or artifact checks appropriate to the change. Record the
 checked revision, commands and outcomes, including failed, unrun or incomplete
-checks and remaining acceptance work. Prefer an early draft pull request and let
-GitHub run the full suites. Run `npm run check` locally when broader evidence is
+checks and remaining acceptance work. Prefer an early draft pull request for the
+quick checks; GitHub runs the full suites once it is ready for review. Run `npm run check` locally when broader evidence is
 needed; do not queue a duplicate full local suite by default.
 
 Manual acceptance does not replace required CI. Green CI does not resolve a
@@ -153,6 +153,10 @@ or the combined hosted journey.
 Advance main through a reviewed pull request, never a direct push. Before
 merging, require the complete current-base CI caller, all six suites and
 `release-ready` on the exact candidate.
+
+A draft pull request runs only draft.yml: every type check, plus the tests near
+the change. Its release-ready check stays red. Marking it ready for review runs
+the full suites, as does every later push to it and every push to main.
 
 The caller, `.github/workflows/ci.yml`, owns pull request and main-push
 verification. `release-ready` needs Local, Web, Study, Karaoke, Wizard, Creator

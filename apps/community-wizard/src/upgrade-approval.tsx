@@ -35,13 +35,14 @@ const MESSAGES: Record<string, string> = {
 const MOSS_LINES = {
   waiting: "Finish in the MOSS window.",
   closed: "The MOSS window closed. Try again.",
+  late: "Signed. Waiting for the network. This can take some minutes. Keep this page open.",
 } as const;
 
 function failure(error: unknown): Failure {
   const code = safeErrorCode((error as { code?: unknown } | null)?.code);
   if (code) return { text: MESSAGES[code] ?? "The approval was not saved. Try again.", code };
   if (isWeb2SessionEnded(error)) return { text: "This session ended. Open the page again with a new code." };
-  return { text: "Lost connection to your server. Reconnect, then reload this page." };
+  return { text: "Lost connection to your server. Run your ssh command again, then reload this page." };
 }
 
 async function call(path: "state" | "approve", csrf?: string, body?: unknown): Promise<Snapshot> {
@@ -141,14 +142,32 @@ export function UpgradeApprovalPage(props: {
       <Lines lines={props.view.during} title="While it runs" />
       <section class="flex flex-col gap-2">
         <Type as="h2" class="text-lg leading-6" variant="h2">
-          Deadline and release approver
+          {props.view.release ? "Deadline and release" : "Deadline and release approver"}
         </Type>
         <p class="text-base leading-6">
           This upgrade must be approved and started before {deadline()}.
         </p>
-        <p class="text-base leading-6">
-          Signature checked for release {props.view.reviewer.releaseId}, key {props.view.reviewer.keySha256.slice(0, 12)}.
-        </p>
+        <Show when={props.view.reviewer}>
+          {(reviewer) => (
+            <p class="text-base leading-6">
+              Signature checked for release {reviewer().releaseId}, key {reviewer().keySha256.slice(0, 12)}.
+            </p>
+          )}
+        </Show>
+        <Show when={props.view.release}>
+          {(release) => (
+            <>
+              <p class="text-base leading-6">Compare these with the release page before you approve.</p>
+              <Rows
+                mono
+                rows={[
+                  { label: "Version", text: release().version },
+                  { label: "Release digest", text: release().digest },
+                ]}
+              />
+            </>
+          )}
+        </Show>
       </section>
       <details>
         <summary class="cursor-pointer text-base font-semibold leading-6">Details</summary>
@@ -215,9 +234,20 @@ export function UpgradeApproval() {
         setMoss(signed.status === "cancelled" ? "closed" : undefined);
         if (signed.status === "cancelled") return;
         if (signed.status === "error") throw Object.assign(new Error(signed.code), { code: signed.code });
-        setSnapshot(
-          await call("approve", current.csrf, { planDigest, requestDigest: signing.requestDigest, signature: signed.signature }),
-        );
+        const body = { planDigest, requestDigest: signing.requestDigest, signature: signed.signature };
+        // The network's safe block is sometimes a little too old. The signature
+        // stays good, so send it again for up to ten minutes.
+        for (let left = 40; ; left--) {
+          try {
+            setSnapshot(await call("approve", current.csrf, body));
+            break;
+          } catch (error) {
+            if (left === 0 || failure(error).code !== "web2_upgrade_approval_chain_late") throw error;
+            setMoss("late");
+            await new Promise((resolve) => setTimeout(resolve, 15_000));
+          }
+        }
+        setMoss(undefined);
       } catch (error) {
         setMoss(undefined);
         setShown(failure(error));

@@ -1,0 +1,128 @@
+name: Draft checks
+# Early feedback on a draft pull request: every type check, plus the tests near
+# the change. It gates nothing; ci.yml runs the full suites before a merge.
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  types:
+    name: Type checks and changed apps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/*/package-lock.json
+      - name: Find what the change touches
+        id: near
+        run: node harness/ci/draft-tests.mjs select
+      - name: Install dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          npm ci --prefix apps/creator-spike
+      - run: npm run typecheck
+      - run: npm run typecheck --prefix apps/web
+      - run: node_modules/.bin/tsc --noEmit
+        working-directory: apps/community-wizard
+      - run: npm run typecheck --prefix apps/creator-spike
+      - name: Web unit and component tests
+        if: steps.near.outputs.web == 'true'
+        working-directory: apps/web
+        run: |
+          npm test
+          npm run test:components
+      - name: Wizard unit tests and build
+        if: steps.near.outputs.wizard == 'true'
+        working-directory: apps/community-wizard
+        run: npm run check
+      - name: Creator build and tests
+        if: steps.near.outputs.creator == 'true'
+        working-directory: apps/creator-spike
+        run: npm run check
+  near-tests:
+    name: Root tests near the change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - name: Choose the tests near the change
+        id: near
+        run: node harness/ci/draft-tests.mjs select
+      - uses: foundry-rs/foundry-toolchain@v1
+        if: steps.near.outputs.root == 'true' || steps.near.outputs.solidity == 'true'
+        id: foundry
+        continue-on-error: true
+        with:
+          version: v1.9.0
+      - name: Retry pinned Foundry installation
+        if: steps.foundry.outcome == 'failure'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - name: Bootstrap dependencies and Solidity compiler
+        if: steps.near.outputs.root == 'true' || steps.near.outputs.solidity == 'true'
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
+          npm ci --ignore-scripts --prefix apps/community-wizard
+          forge build
+      - name: Solidity tests
+        if: steps.near.outputs.solidity == 'true'
+        run: forge test --offline
+      - name: Build Wizard assets for integration tests
+        if: steps.near.outputs.root == 'true'
+        run: npm run build --prefix apps/community-wizard
+      # local.yml saves this cache.
+      - name: Resolve media test tool cache key
+        if: steps.near.outputs.root == 'true'
+        id: ffmpeg-cache-key
+        timeout-minutes: 2
+        run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
+      - name: Restore media test tool apt cache
+        if: steps.near.outputs.root == 'true'
+        id: ffmpeg-apt-cache
+        uses: actions/cache/restore@v4
+        timeout-minutes: 3
+        with:
+          path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
+          key: ${{ steps.ffmpeg-cache-key.outputs.apt_key }}
+      - name: Install media test tools
+        if: steps.near.outputs.root == 'true'
+        id: ffmpeg-install
+        # Script worst case: 7m55s cold / 10m35s warm-fallback; 12m leaves >1m margin.
+        timeout-minutes: 12
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
+      - name: Install pinned Caddy for real HTTPS ingress tests
+        if: steps.near.outputs.root == 'true'
+        run: harness/ci/install-caddy.sh
+      - name: Run the chosen root tests without external networking
+        if: steps.near.outputs.root == 'true'
+        run: |
+          sudo --preserve-env=PATH,HOME,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node harness/ci/draft-tests.mjs run
+          '

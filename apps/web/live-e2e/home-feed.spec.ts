@@ -1227,6 +1227,16 @@ for (const [screen, viewport] of Object.entries(screens)) {
       ).toHaveCount(0);
     });
 
+    test("a wallet that may not post songs is told which one can", async ({ page }) => {
+      await using site = await home({
+        signedIn: true,
+        capabilities: { upload: true, publication: true },
+      });
+      await page.goto(`${site.origin}/#/publish`);
+      await expect(page.getByRole("heading", { name: "Not available here" })).toBeVisible();
+      await expect(page.getByText("Sign in with the owner’s wallet to post songs.", { exact: true })).toBeVisible();
+    });
+
     test("until the community answers Home waits, and shows nothing it may take back", async ({
       page,
     }) => {

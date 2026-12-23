@@ -1,6 +1,9 @@
 import {
+  batchCall,
   batchCreatedTopic as created,
+  OtherPurchase,
   request,
+  storedBatch,
   validate,
   type Observation,
   type Order,
@@ -9,7 +12,7 @@ import {
 // The injected server transport returns the decoded result or rejects on RPC error.
 type Method =
   | "eth_chainId"
-  | "eth_blockNumber"
+  | "eth_call"
   | "eth_getLogs"
   | "eth_getTransactionByHash"
   | "eth_getTransactionReceipt"
@@ -28,7 +31,8 @@ function check(ok: unknown): asserts ok {
 function row(value: unknown): Row {
   check(value !== null && typeof value === "object" && !Array.isArray(value));
   // Receipts, logs and headers usually omit chainId. Never override a conflict.
-  check(!("chainId" in value) || value.chainId === "0x64");
+  const chainId = "chainId" in value ? value.chainId : null;
+  check(chainId === null || chainId === undefined || chainId === "0x64");
   return value as Row;
 }
 
@@ -82,7 +86,8 @@ function readLog(log: Row) {
 
 // Only the private order store supplies these arguments. A finalized pin
 // selects the transaction to reread and can never fall back to discovery.
-// Discovery returns null until a matching transaction is mined. A mined
+// Discovery returns null until the contract holds this order's batch, however
+// late it was mined. The batch then names the only block to search. A mined
 // observation may still be pending. Wallet submissions never act as pins.
 export function readLiveChain(
   rpc: ReadRpc,
@@ -105,27 +110,21 @@ export async function readLiveChain(
   const chainId = quantity(await rpc("eth_chainId", []));
   check(chainId === 100);
 
-  async function noPurchase() {
-    check((await rpc("eth_chainId", [])) === buy.chainId);
-    return null;
-  }
   let hit: Row | undefined;
   if (pinnedTx === null) {
-    const head = quantity(await rpc("eth_blockNumber", []));
-    if (head < q.first) return noPurchase();
-    const through = Math.min(q.last, head);
+    const stored = storedBatch(q, await rpc("eth_call", [batchCall(q), "latest"]));
+    if (!stored) {
+      check((await rpc("eth_chainId", [])) === buy.chainId);
+      return null;
+    }
+    const at = "0x" + stored.created.toString(16);
     const hits = await rpc("eth_getLogs", [
-      {
-        address: buy.to,
-        topics: [created, batch],
-        fromBlock: "0x" + q.first.toString(16),
-        toBlock: "0x" + through.toString(16),
-      },
+      { address: buy.to, topics: [created, batch], fromBlock: at, toBlock: at },
     ]);
-    check(Array.isArray(hits) && hits.length <= 1);
-    if (!hits.length) return noPurchase();
+    // The batch exists, so a missing event is a bad reading, never an unpaid order.
+    check(Array.isArray(hits) && hits.length === 1);
     hit = row(hits[0]);
-    check(quantity(hit.blockNumber) <= through);
+    check(hit.blockNumber === at);
     const log = readLog(hit);
     check(
       log.address === buy.to &&
@@ -137,10 +136,18 @@ export async function readLiveChain(
 
   const txHash = pinnedTx ?? hash(hit?.transactionHash);
   const tx = row(await rpc("eth_getTransactionByHash", [txHash]));
-  check(tx.hash === txHash && tx.chainId === buy.chainId && tx.value === "0x0");
+  check(tx.hash === txHash);
+  // A malformed reply is a failed reading. Never mistake it for another purchase.
+  bytes(tx.from, 20);
+  bytes(tx.input);
+  if (tx.to !== null) bytes(tx.to, 20);
+  check(typeof tx.value === "string" && /^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(tx.value));
+  // Another amount, or a call through another contract, is not this purchase.
+  if (tx.chainId !== buy.chainId || tx.from !== q.payer || tx.to !== buy.to || tx.input !== buy.data || tx.value !== "0x0")
+    throw new OtherPurchase("transaction", [txHash, tx.chainId, tx.from, tx.to, tx.input, tx.value]);
   const height = quantity(tx.blockNumber),
     index = quantity(tx.transactionIndex);
-  check(q.first <= height && height <= q.last);
+  check(q.first <= height);
   const blockHash = hash(tx.blockHash);
   const receipt = row(await rpc("eth_getTransactionReceipt", [txHash]));
   checkLocation(receipt, tx);
