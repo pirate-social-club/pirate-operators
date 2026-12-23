@@ -1652,6 +1652,41 @@ test("inspection reports a block recorded on inclusion separately, never as safe
   }
 });
 
+// Ways the report could mislead about an application that stopped:
+// 1. It stays silent while the application is down, or after it came back.
+// 2. It says that the service tries again although somebody stopped it by hand.
+// 3. It counts an earlier boot, or prints a path from a damaged record.
+test("the report says how often the application was started again and whether it is down", async () => {
+  const fx = await createInstalledHostFixture();
+  try {
+    const control = join(fx.root, "control"), boot = join(control, "service-boot-abc123");
+    let sequence = 100;
+    const put = (phase: string, facts: object) => writePrivateJson(join(boot, `app-${++sequence}.json`),
+      { operationId: "web2-service-op-1", phase, sequence, at: 1_000 + sequence, facts });
+    const read = async () => {
+      const report = await inspectWeb2Host({ configurationFile: fx.configFile, now: () => fx.nowMs });
+      return { application: report.application, text: JSON.stringify(report),
+        codes: report.explanations.filter(row => row.stage === "application").map(row => row.code) };
+    };
+    await tagLock(fx.root, "web2-service");
+    assert.deepEqual((await read()).application, { status: "no_open_stop", restarts: 0, lastStop: null, failure: null });
+    await put("web2-app-stopped", { byHand: false, exitCode: 137, outOfMemory: true });
+    await put("web2-app-restart-failed", { reason: "/private/path never-emit" });
+    let seen = await read();
+    const lastStop = { at: 1_101, exitCode: 137, outOfMemory: true };
+    assert.deepEqual([seen.application, seen.codes],
+      [{ status: "restarting", restarts: 0, lastStop, failure: "unrecognized_error" }, ["application_restarting"]]);
+    assert(!seen.text.includes("never-emit"));
+    await put("web2-app-started", { byService: true });
+    seen = await read();
+    assert.deepEqual([seen.application, seen.codes], [{ status: "no_open_stop", restarts: 1, lastStop, failure: null }, []]);
+    await put("web2-app-stopped", { byHand: true, exitCode: 0, outOfMemory: false });
+    seen = await read();
+    assert.deepEqual([seen.application.status, seen.application.restarts, seen.codes],
+      ["stopped_by_hand", 1, ["application_stopped_by_hand"]]);
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
 // Ways the report could mislead about a name that is switched off:
 // 1. It stays silent, or blames a record of an earlier boot or ingress.
 // 2. It calls a name enabled although nothing is running.

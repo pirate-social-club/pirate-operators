@@ -686,7 +686,7 @@
     "test/web2-service-home-indication.test.ts": 0.719,
     "test/web2-service-home.test.ts": 16.172,
     "test/web2-service-ingress-stale-wait.test.ts": 4.675,
-    "test/web2-service-kill-restart.test.ts": 57.743,
+    "test/web2-service-kill-restart.test.ts": 190,
     "test/web2-service-lease-takeover.test.ts": 8.028,
     "test/web2-service-origin.test.ts": 0.715,
     "test/web2-service-startup-bounds.test.ts": 137.48,

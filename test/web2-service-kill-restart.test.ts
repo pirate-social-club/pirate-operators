@@ -14,9 +14,18 @@
  * 2. a socket path that no process listens on any more;
  * 3. a Dance renderer that outlived its supervisor;
  * 4. an ingress that outlived its service and still holds the public port.
- * The key agent has a lease and a socket path of its own, and meets 1 and 2. */
+ * The key agent has a lease and a socket path of its own, and meets 1 and 2.
+ *
+ * Then the application is stopped under the running service. Ways that can go
+ * wrong, written before the fix:
+ * 5. it stays down, after one stop, after several or after Docker restarted;
+ * 6. another container is created, or one start becomes two;
+ * 7. it is started although an operator, an upgrade, a backup or a stopped
+ *    service wants it stopped;
+ * 8. after a stop by hand and a start by hand nobody watches it any more. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import {
   chmod,
   lstat,
@@ -27,6 +36,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -395,7 +405,131 @@ test("a service and key agent killed with SIGKILL start again", {
       await startKeyAgent(agent, started);
       const third = await startService(f, started);
       await assertServing(third);
+      serving = third;
     });
+
+    /** The stand-in rewrites its state file in place, so a read can be torn. */
+    const container = async () => {
+      for (;;) {
+        try {
+          const state = await f.docker.readState();
+          const row = state.containers.find(({ Id }) => Id === f.gen4ContainerId);
+          assert(row, "the same container is kept");
+          assert.equal(state.containers.length, 1, "no other container is created");
+          return { pid: row.State.Pid, running: row.State.Running, starts: state.counts.start };
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          await delay(20);
+        }
+      }
+    };
+    const live = (pid: number) => {
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    };
+    /** Ends the application and everything it started, without asking Docker. */
+    const endApplication = async (signal: NodeJS.Signals) => {
+      await f.freshSafeBlock();
+      const before = await container();
+      assert(before.running && live(before.pid));
+      process.kill(-before.pid, signal);
+      const deadline = Date.now() + STOP_BUDGET_MS;
+      while (live(before.pid)) {
+        assert(Date.now() < deadline, "the application did not end");
+        await delay(25);
+      }
+      return before;
+    };
+    const startedAgain = async (before: { pid: number; starts: number }) => {
+      const deadline = Date.now() + START_BUDGET_MS;
+      for (;;) {
+        const now = await container();
+        if (now.starts > before.starts && live(now.pid)) {
+          assert.equal(now.starts, before.starts + 1, "one stop leads to one start");
+          assert.notEqual(now.pid, before.pid);
+          return;
+        }
+        assert(Date.now() < deadline, "the application was not started again");
+        await delay(100);
+      }
+    };
+    /** Longer than several looks of the service and its first pauses. */
+    const staysStopped = async (starts: number) => {
+      const until = Date.now() + 15_000;
+      while (Date.now() < until) {
+        const now = await container();
+        assert.equal(now.starts, starts, "nobody starts it");
+        await delay(250);
+      }
+    };
+
+    await t.test("the application killed three times in a row comes back each time", async () => {
+      assert(serving);
+      for (let round = 0; round < 3; round++) {
+        await startedAgain(await endApplication("SIGKILL"));
+        await assertServing(serving);
+      }
+    });
+
+    const servers: ReturnType<typeof createServer>[] = [];
+    await t.test("the application comes back after Docker restarted with a new socket", async () => {
+      assert(serving);
+      const dockerDown = async (injectDaemonDown: boolean) =>
+        f.docker.writeState({ ...(await f.docker.readState()), injectDaemonDown });
+      // Docker ends its containers with SIGTERM and forgets its events.
+      const before = await endApplication("SIGTERM");
+      await dockerDown(true);
+      const socket = join(f.root, "docker.sock");
+      await rm(socket);
+      const server = createServer().listen(socket);
+      servers.push(server);
+      await once(server, "listening");
+      await chmod(socket, 0o600);
+      await delay(5000);
+      assert.equal((await container()).starts, before.starts);
+      await dockerDown(false);
+      await startedAgain(before);
+      await assertServing(serving);
+    });
+
+    await t.test("a stopped service starts nothing, and its next start does", async () => {
+      assert(serving);
+      serving.kill("SIGTERM");
+      assert(await exited(serving, STOP_BUDGET_MS));
+      const { starts } = await container();
+      await f.stopContainer(f.gen4ContainerId);
+      await staysStopped(starts);
+      serving = await startService(f, started);
+      await assertServing(serving);
+      assert.equal((await container()).starts, starts + 1);
+    });
+
+    await t.test("an application stopped with docker stop stays stopped and is watched again once started", async () => {
+      assert(serving);
+      const { starts } = await container();
+      await f.stopContainer(f.gen4ContainerId);
+      await staysStopped(starts);
+      await f.freshSafeBlock();
+      await f.startContainer(f.gen4ContainerId);
+      await delay(10_000); // The service notices within a few seconds.
+      await startedAgain(await endApplication("SIGKILL"));
+      await assertServing(serving);
+    });
+
+    await t.test("an upgrade journal and a maintenance guard keep it stopped until they are gone", async () => {
+      assert(serving);
+      const guard = join(f.dirs.maintenance, "maintenance-guard.json");
+      await writeFile(f.journalPath, JSON.stringify({ phase: "prepared" }) + "\n", { mode: 0o600 });
+      const before = await endApplication("SIGKILL");
+      await staysStopped(before.starts);
+      await writeFile(guard, "{}\n", { mode: 0o600 });
+      await rm(f.journalPath);
+      await f.freshSafeBlock();
+      await staysStopped(before.starts);
+      await rm(guard);
+      await startedAgain(before);
+      await assertServing(serving);
+    });
+    for (const server of servers) server.close();
   } finally {
     // Newest first, so a service stops before the agent it uses.
     for (const child of started.reverse()) {

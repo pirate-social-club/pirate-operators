@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { connect } from "node:net";
 import { recordedLifetime } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { dirname, join } from "node:path";
@@ -98,6 +99,7 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
+import { createWeb2AppWatch, logAppEvent } from "./web2-app-watch.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 import {
@@ -559,7 +561,7 @@ export async function createWeb2Installation(
     );
     return parsed as PublishingActivationRestartIntent;
   }
-  const controller = await createLocalController(selected.target, lease);
+  let controller = await createLocalController(selected.target, lease);
   // Each Docker command has its own limit. A clock over several of them would
   // also count the evidence saved in between and fail a start on a slow disk.
   const serviceStop = signal ?? new AbortController().signal;
@@ -723,6 +725,85 @@ export async function createWeb2Installation(
       finish();
     }
   };
+  let openStop: { startedAt: string; byHand: boolean } | undefined;
+  /** The stop is over, by a start of this service or by somebody else's. */
+  const appRuns = async (byService: boolean) => {
+    if (!openStop) return;
+    openStop = undefined;
+    logAppEvent("web2-app-started", { byService });
+    await lease.record("web2-app-started", { byService });
+  };
+  const appWatch = createWeb2AppWatch({
+    busy: () => busy || closed || signal?.aborted === true,
+    repair: () => exclusive(repairStoppedApp),
+    answers: () => new Promise<boolean>((resolve) => {
+      const { hostname, port } = new URL(ingress.upstream);
+      const socket = connect({ host: hostname, port: Number(port), timeout: 2_000 });
+      const end = (answer: boolean) => { socket.destroy(); resolve(answer); };
+      socket.once("connect", () => end(true)).once("timeout", () => end(false)).once("error", () => end(false));
+    }),
+    failed: (reason) => lease.record("web2-app-restart-failed", { reason }),
+  });
+  /** Every start of this service goes through here, so what it started or found
+   * running is what it watches from then on. */
+  async function startApp(...input: Parameters<typeof controller.start>) {
+    const state = await controller.start(...input);
+    appWatch.watch(state.resources);
+    await appRuns(true);
+    return state;
+  }
+  /** The application stopped while this service runs. Start the same container
+   * again with the authority checks of a service start. An upgrade, a backup or
+   * a restore cannot be under way: each needs the lease that this service holds.
+   * Its journal and its maintenance guard would still refuse here. */
+  async function repairStoppedApp() {
+    await open();
+    await assertNoInProgressWeb2Upgrade(selected.planDirectory);
+    for (const intent of [restartIntentPath, privatePracticeRestartIntentPath])
+      if ((await optionalRecord(intent)) !== null) return "activation_unfinished" as const;
+    let state: Before;
+    try {
+      state = await controller.inspect(serviceStop);
+    } catch (error) {
+      // Docker came back with a new socket. Accept it as a service start would,
+      // and continue at the next attempt.
+      if (error instanceof Error && error.message === "daemon_socket_changed") {
+        const replacement = await createLocalController(selected.target, lease);
+        await controller.dispose();
+        controller = replacement;
+      }
+      throw error;
+    }
+    const stopped = state.resources.filter((row) => row.actual && !row.actual.State.Running);
+    if (!stopped.length && state.resources.every((row) => row.actual)) {
+      appWatch.watch(state.resources);
+      await appRuns(false);
+      return "running" as const;
+    }
+    for (const { spec, actual } of stopped) {
+      const byHand = await controller.stoppedByHand(actual, serviceStop);
+      const startedAt = String(actual.State.StartedAt ?? "");
+      if (openStop?.startedAt !== startedAt || openStop.byHand !== byHand) {
+        openStop = { startedAt, byHand };
+        const facts = {
+          key: spec.key, byHand, exitCode: Number(actual.State.ExitCode),
+          outOfMemory: actual.State.OOMKilled === true,
+        };
+        logAppEvent("web2-app-stopped", facts);
+        await lease.record("web2-app-stopped", { ...facts, id: String(actual.Id), startedAt });
+      }
+      if (byHand) return "stopped_by_hand" as const;
+    }
+    const scope = createInstalledArtifactVerificationScope();
+    const { body } = selected.activeUpgrade
+      ? await loadActiveUpgrade()
+      : await load(selectionFor(verifyRecord(
+          await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath), selected.trust)));
+    const current = async () =>
+      (await authorize(body.draft, body.planId, body.generation, false, scope)).host;
+    await startApp(serviceStop, current);
+    return "started" as const;
+  }
   async function authorize(
     draft: LinuxWeb2Draft,
     planId?: string,
@@ -1351,7 +1432,7 @@ export async function createWeb2Installation(
         }
         // Containers that already run are only confirmed here. Starting one
         // makes a new check first.
-        const running = await controller.start(serviceStop, current, checked);
+        const running = await startApp(serviceStop, current, checked);
         // If nothing had to be started, that check is also the one before the
         // first question to the application.
         let justChecked = checked !== undefined && running === checked;
@@ -1595,7 +1676,7 @@ export async function createWeb2Installation(
             "web2_host_admission_buffer_insufficient",
             409,
           );
-          await controller.start(
+          await startApp(
             unhurried,
             assertStartBuffer,
           );
@@ -1652,7 +1733,7 @@ export async function createWeb2Installation(
               assertStopBuffer,
             );
           }
-          await controller.start(
+          await startApp(
             unhurried,
             assertStartBuffer,
           );
@@ -1985,7 +2066,7 @@ export async function createWeb2Installation(
             "web2_host_admission_buffer_insufficient",
             409,
           );
-          await controller.start(
+          await startApp(
             unhurried,
             assertStartBuffer,
           );
@@ -2045,7 +2126,7 @@ export async function createWeb2Installation(
               assertStopBuffer,
             );
           }
-          await controller.start(
+          await startApp(
             unhurried,
             assertStartBuffer,
           );
@@ -2276,11 +2357,13 @@ export async function createWeb2Installation(
     async close() {
       assert(!busy, "installation_operation_not_quiescent");
       closed = true;
+      appWatch.stop();
       // Setup lifetime ends; the explicit installed host service still owns
       // Caddy and keeps the community running. No resource or lease is released.
     },
     async shutdownService() {
       closed = true;
+      appWatch.stop();
       await Promise.race([
         idle,
         delay(200000, undefined, { ref: false }).then(() => {

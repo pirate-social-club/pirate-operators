@@ -71,7 +71,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   assert(config.environment.HOME && !("DOCKER_HOST" in config.environment) && !("DOCKER_CONTEXT" in config.environment));
   let sequence=0,closed=false,lastDaemonInfo:unknown=null;
   async function command(args:string[],signal:AbortSignal,limit?:number,assertCurrent?:()=>Promise<unknown>) {
-    const readOnly=args[0]==="info" || args[0]==="inspect" ||
+    const readOnly=args[0]==="info" || args[0]==="inspect" || args[0]==="events" && args.includes("--until") ||
       args[0]==="network" && args[1]==="inspect" || args[0]==="container" && args[1]==="ls";
     const mutation=args[0]==="container" && ["create","start","stop","rm"].includes(args[1]!);
     assert(readOnly || mutation && typeof assertCurrent==="function","actual_current_effect_authority_required");
@@ -275,6 +275,14 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       }
       const after=started?await inspect(signal):snapshot;assert(after.resources.every(x=>x.actual?.State.Running),"required_service_not_running");
       return after;
+    },
+    /** Whether somebody asked Docker to stop this container since it last started.
+     * A crash, a kill for memory or a restart of Docker leaves no such event. */
+    async stoppedByHand(actual:any,signal:AbortSignal):Promise<boolean> {
+      const until=Math.floor(Date.now()/1000),started=String(actual.State.StartedAt);
+      const since=Date.parse(started)<until*1000?started:String(until-60); // The clock may have been set back.
+      return (await command(["events","--since",since,"--until",String(until),"--filter","type=container",
+        "--filter","container="+actual.Id,"--filter","event=stop","--format","{{json .Action}}"],signal)).text.trim()!=="";
     },
     async stopForRestart(signal:AbortSignal,assertCurrent:()=>Promise<unknown>) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");

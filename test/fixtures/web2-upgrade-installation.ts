@@ -518,6 +518,10 @@ export interface UpgradeDockerState {
   /** What Docker reports for a container that had to be killed, until reset. */
   injectStopExitCode?: number;
   injectRaceStartAfterNextInspect?: string | null;
+  /** Docker does not answer, as while it restarts. */
+  injectDaemonDown?: boolean;
+  /** Containers that a stop command stopped since their last start. */
+  stopEvents?: Record<string, boolean>;
 }
 
 /** Disposable Docker CLI stub that actually spawns and terminates out-of-process
@@ -561,7 +565,17 @@ const refreshLiveness = (state) => {
 let args = process.argv.slice(2);
 while (args.length && (args[0] === "--host" || args[0] === "--config")) args = args.slice(2);
 const state = read();
+if (state.injectDaemonDown) {
+  process.stderr.write("Cannot connect to the Docker daemon\\n");
+  process.exit(1);
+}
 refreshLiveness(state);
+if (args[0] === "events") {
+  const id = args.find((a) => a.startsWith("container="))?.slice("container=".length);
+  if (!args.includes("--until") || !args.includes("event=stop")) process.exit(1);
+  if (state.stopEvents?.[id]) process.stdout.write('"stop"\\n');
+  process.exit(0);
+}
 if (args[0] === "info") {
   process.stdout.write(JSON.stringify({
     ID: state.daemonId,
@@ -724,6 +738,7 @@ if (args[0] === "container" && args[1] === "stop") {
     }
   }
   state.counts.stop++;
+  if (row.State.Running) (state.stopEvents ??= {})[id] = true;
   row.State.Status = "exited";
   row.State.Running = false;
   row.State.Pid = 0;
@@ -792,6 +807,7 @@ if (args[0] === "container" && args[1] === "start") {
     process.exit(1);
   }
   state.counts.start++;
+  if (state.stopEvents) delete state.stopEvents[id];
   row.State.Status = "running";
   row.State.Running = true;
   row.State.Pid = child.pid;
