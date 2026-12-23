@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, within } from "storybook/test";
+import { expect, userEvent, within } from "storybook/test";
 import {
   AddDomainPage,
   AddressesPage,
@@ -11,7 +11,7 @@ import {
 } from "./setup-pages.tsx";
 import { SpeechPage } from "./speech-pages.tsx";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup-states.tsx";
-import { domain, installRows, publishRows, records, registerRows } from "./setup-story-fixtures.ts";
+import { domain, installRows, publishRows, publishTerms, records, registerRows } from "./setup-story-fixtures.ts";
 
 // Setup with activity activation enabled. All four approvals belong to the same installation.
 const meta = {
@@ -101,7 +101,21 @@ export const PublishingGap: Story = {
 };
 export const PublishApprove: Story = {
   name: "publish-approve",
-  render: () => <ApprovalPage total={4} kind="publish" rows={publishRows} />,
+  render: () => <ApprovalPage total={4} kind="publish" rows={publishRows} terms={publishTerms} />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByText("Post fees")).not.toBeVisible();
+    await expect(canvas.getAllByRole("button", { name: "Approve" })).toHaveLength(1);
+  },
+};
+export const PublishDetails: Story = {
+  name: "publish-details",
+  render: () => <ApprovalPage total={4} kind="publish" rows={publishRows} terms={publishTerms} />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByText("Details"));
+    await expect(canvas.getByText("Post fees")).toBeVisible();
+  },
 };
 export const ActivateApprove: Story = {
   name: "activate-approve",

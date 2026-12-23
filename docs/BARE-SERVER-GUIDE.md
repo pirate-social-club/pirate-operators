@@ -1544,23 +1544,22 @@ DELIVERY=(--config "$WORK/receiver.json" --commitment "$RECEIVER_COMMITMENT" --p
 release_run web2-managed-delivery-cli.ts --action stage-attended "${DELIVERY[@]}"
 ```
 
-It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to come back to the setup page in the same browser. An open page changes to “Turn on publishing” by itself. Then they choose “Review limits”.
+It prints the same seal digest and `"admitted":false`. Allow a few minutes. The time was not recorded by itself. Now tell the owner to come back to the setup page in the same browser. An open page changes to “Turn on publishing” by itself. The owner does not press Approve yet.
 
 ## Step 10. Publishing, activation and the permanent site
 
 ### Approval 3, “Turn on publishing”
 
-1. The owner chooses “Review limits” in the same browser. This admits the packet and shows the terms. It approves nothing. The recorded page needed 15 seconds. Wait up to 5 minutes, then look at the page’s message.
-2. When the page shows dates and limits, and before the owner approves, the administrator collects the receipt.
+1. The owner opens “Details” in the same browser. It shows the delivered dates and limits. Opening it saves nothing and approves nothing. The operator runs `setup`, and confirms that dates, songs, pin additions, bytes, recognition requests and fee equal the accepted terms.
+2. The owner chooses Approve once. This admits the packet, checks that its terms are the ones on the page, and opens the wallet to sign. If anything differs, the page stops before the signature.
+3. The administrator collects the receipt.
 
    ```sh
    release_run web2-managed-delivery-cli.ts --action read-attended "${DELIVERY[@]}" > "$OUT/delivery.json"
    jq . "$OUT/delivery.json"
    ```
 
-   `install_receipt_unavailable` means that the page has not admitted the packet. Check the page, wait a minute and try again. On success, `handbackDigest` equals `RECEIVER_COMMITMENT`, and `sealDigest` and `commitment` match. The operator saves the file as `delivery.json`, mode `0600`, in `STATE_DIR`. This is one of three records that belong there.
-
-3. The operator runs `setup`, and confirms that dates, songs, pin additions, bytes, recognition requests and fee equal the accepted terms. The owner chooses Approve.
+   `install_receipt_unavailable` means that the packet is not admitted yet. Check that the owner pressed Approve, wait a minute and try again. On success, `handbackDigest` equals `RECEIVER_COMMITMENT`, and `sealDigest` and `commitment` match. The operator saves the file as `delivery.json`, mode `0600`, in `STATE_DIR`. This is one of three records that belong there.
 
 The page attaches publishing by itself. This took 104 seconds, and the application can restart meanwhile. Then the page shows the fourth approval, and the owner waits again. A site with songs only has no fourth approval and goes to its last page.
 
@@ -1803,7 +1802,8 @@ When a reply is lost, keep the original operation and look up its state. Do not 
 | “Setup can’t continue” | A transaction failed. Trying again does not help. Keep all records and call the operator, who asks the reviewer |
 | “This server isn’t ready” | The administrator finishes the setup of the server. Then choose Reload |
 | “Install was not confirmed.” or “Your community is not running on this server.” | The administrator runs `systemctl is-active pirate-web2-attended.service "$AGENT_UNIT"`. Both must be `active`. Then choose “Try again” |
-| An error after choosing “Review limits” too early | Nothing was admitted. Finish staging, then try again in the same tab |
+| “Publishing has expired” | The delivered dates have ended. The operator prepares and stages new terms |
+| “Couldn’t check publishing” | Nothing was approved. Choose “Check again”. If it stays, tell the operator |
 | The tab or tunnel is lost after approval 2 | Run the same `ssh` command with the same port again and open the same address in the same browser. The setup is saved. If the page had not yet shown “Waiting for publishing”, do this at once and tell the operator |
 | “Setup session ended”, or the owner’s browser lost its cookies | Do not start a new session. Call the operator, who decides with the reviewer |
 | The setup service is lost after approval 2 | Do not start a new session. The operator and the reviewer compare the records first. Only the reviewer allows a new start |

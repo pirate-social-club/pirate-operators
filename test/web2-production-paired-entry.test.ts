@@ -750,9 +750,14 @@ test("production paired wizard drives consumed registration through managed atta
       "--seal-digest", sealDigest], { env: { PATH: "/usr/bin:/bin", TMPDIR: tmpdir() }, timeout: 30_000 })).stdout);
   await assert.rejects(deliver(), /install_destination_conflict/);
   await unlink(installed.installedInputsFile);
-  // The page learns only whether the delivery is ready. A packet that cannot be
-  // authenticated stays waiting, and no state read admits one.
-  const deliveryShown = async () => (await f.state()).publishingDelivery;
+  // The page learns whether the delivery is ready and then its terms. A packet
+  // that cannot be authenticated stays waiting, and no state read admits one.
+  const deliveryShown = async () => {
+    const { publishingDelivery, publishingTerms } = await f.state();
+    if (publishingDelivery === "ready") assert.deepEqual(publishingTerms, derived.grant);
+    else assert.equal(publishingTerms, undefined);
+    return publishingDelivery;
+  };
   assert.equal(await deliveryShown(), "waiting");
   const request = installed.installedInputsFile + ".attended-request";
   await writeFile(request, "{}\n", { flag: "wx", mode: 0o600 });
@@ -785,6 +790,8 @@ test("production paired wizard drives consumed registration through managed atta
     ownerWallet: services.registration.scope.ownerWallet, rolesReviewed: true,
   });
   assert(reviewed.publishing && !reviewed.publishing.attached);
+  assert.deepEqual(reviewed.publishing.selection.grant, derived.grant);
+  assert.equal(reviewed.publishingTerms, undefined);
   const imported = await deliver("read-attended");
   assert.deepEqual(imported, { commitment: packet.commitment, sealDigest, handbackDigest: hashJson(receiver),
     recordDigest: hashJson(packet.record), credentialDigest: hashJson(derived.credential) });

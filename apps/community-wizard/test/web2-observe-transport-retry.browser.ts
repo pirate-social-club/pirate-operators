@@ -114,7 +114,7 @@ test("aborted install-observe and register-host continue while reply lost after 
 
     // Part 3: mutation reply lost AFTER server acceptance stops immediately with exactly one server effect and zero retry.
     const pageMut = await context.newPage();
-    const f2 = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+    const f2 = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, signingOrigin: "https://signing.fixture.example" });
     try {
       await f2.send("prepare", f2.prepareInput);
       const enrollment = await f2.send("resume-prepare", {});
@@ -142,7 +142,7 @@ test("aborted install-observe and register-host continue while reply lost after 
 
       await pageMut.goto(f2.origin + "/?setup=linux-web2");
       await expect(pageMut.getByRole("heading", { level: 1, name: "Turn on publishing" })).toBeVisible();
-      await pageMut.getByRole("button", { name: "Review limits", exact: true }).click();
+      await pageMut.getByRole("button", { name: "Approve", exact: true }).click();
       await expect(pageMut.getByRole("heading", { level: 1, name: "Setup stopped" })).toBeVisible();
       await expect(pageMut.locator('[data-reason="This step did not complete."]')).toBeVisible();
       await pageMut.waitForTimeout(4_000);
@@ -222,7 +222,7 @@ test("aborted reader.read() after 200 headers continues install-observe and stop
 
     // Part 2: publishing-prepare accepted by server (200), then reader.read() aborts -> stops with one server effect and zero retry.
     const page2 = await context.newPage();
-    const f2 = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+    const f2 = await hostedWizardFixture({ publishing: true, scriptedInstallation: true, signingOrigin: "https://signing.fixture.example" });
     try {
       await f2.send("prepare", f2.prepareInput);
       const enrollment = await f2.send("resume-prepare", {});
@@ -266,7 +266,7 @@ test("aborted reader.read() after 200 headers continues install-observe and stop
 
       await page2.goto(f2.origin + "/?setup=linux-web2");
       await expect(page2.getByRole("heading", { level: 1, name: "Turn on publishing" })).toBeVisible();
-      await page2.getByRole("button", { name: "Review limits", exact: true }).click();
+      await page2.getByRole("button", { name: "Approve", exact: true }).click();
       await expect(page2.getByRole("heading", { level: 1, name: "Setup stopped" })).toBeVisible();
       await expect(page2.locator('[data-reason="This step did not complete."]')).toBeVisible();
       await page2.waitForTimeout(4_000);

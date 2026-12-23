@@ -314,7 +314,6 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(heading("Turn on publishing")).toBeVisible();
     expect((await f.state()).mediaStorage?.generation).toBe(2);
     expect(await f.preparationCount()).toBe(1);
-    await page.getByRole("button", { name: "Review limits" }).click();
     await initiateWindow("Approve");
     await expect(heading("Setup stopped")).toBeVisible();
     await shot("stopped");

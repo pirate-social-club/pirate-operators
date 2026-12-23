@@ -13,6 +13,9 @@ import { runLaunchSitting, type SittingContext } from "../../harness/wizard-oper
 import { sendCode } from "../../harness/wizard-operator-pair-code.ts";
 import type { OperatorEvent } from "../../harness/wizard-operator-pair-flow.ts";
 import { operatorQuestions } from "../../harness/wizard-operator-pair-record.ts";
+import { hashJson } from "../../packages/community/common.ts";
+import { ownerAuthorizationTypedData } from "../../packages/community/owner-authorization-typed-data.ts";
+import { OWNER_POLICY, OWNER_POLICY_HASH } from "../../packages/community/owner-policy.ts";
 import { signer } from "./origin-signer.ts";
 import { enrollmentPlan, stockChallenge } from "./wizard-operator-enrollment.ts";
 import { ANSWERED, EVALUATED, ORIGIN, PUBLISHER, runAnswer, SIGNING, temporaryDirectory } from "./wizard-operator-host.ts";
@@ -97,13 +100,28 @@ export function connectedView(): Row {
     activation: { live: false, pending: false, waitingForSafeBlock: false, transactionHash: null, prepared: false, confirmedOnChain: false },
   };
 }
-/** Publishing as web2-publishing-setup.ts shows it once the owner has opened the limits. */
-export const preparedPublishing = (): Row => ({
-  selection: { grant: { sha256: "0x" + "1".repeat(64), policy: { maxUploads: 3 } }, selectionDigest: "0x" + "2".repeat(64) },
-  authorization: { communityId, ownerWallet: CONTROLLER, validFrom: 1, expiresAt: nowSeconds() + 86_400, policy: { maxUploads: 3 } },
-  requestDigest: "0x" + "3".repeat(64),
-  live: true, authorized: false, grantAttached: false, activationPending: false, attached: false, pending: false,
+const EXPIRES = nowSeconds() + 86_400;
+/** The limits and dates the operator delivered, as the page shows them before Approval 3. */
+export const deliveredTerms = (change: Row = {}): Row => ({
+  schema: "pirate.owner-publishing-grant/1", communityId, communityOrigin: SITE, ownerWallet: CONTROLLER,
+  policy: { version: OWNER_POLICY.version, sha256: OWNER_POLICY_HASH },
+  destination: { chainId: 6343, postsContract: "0x" + "6".repeat(40), publisher: PUBLISHER },
+  validFrom: 1, expiresAt: EXPIRES,
+  limits: { songs: 3, pinAdds: 15, pinBytes: "67108864", recognitionRequests: 12, postFeeWei: "90000000000000" },
+  sha256: "0x" + "1".repeat(64), ...change,
 });
+/** Publishing as web2-publishing-setup.ts saves it when the owner presses Approve. */
+export function preparedPublishing(grant: Row = deliveredTerms()): Row {
+  const { communityId, ownerWallet, policy, validFrom, expiresAt } = grant as any;
+  const authorization = { schema: "pirate.owner-publishing-authorization/2" as const, communityId, ownerWallet, policy, validFrom, expiresAt };
+  const typed = ownerAuthorizationTypedData(authorization, { schema: "pirate.community-config/4", chainId: 6343, communityId,
+    directory: stockChallenge(PLANNED, nowSeconds() + 2_700).domain.verifyingContract });
+  return {
+    selection: { grant, selectionDigest: "0x" + "2".repeat(64) }, authorization,
+    requestDigest: hashJson(JSON.parse(JSON.stringify(typed, (_key, value) => typeof value === "bigint" ? String(value) : value))),
+    live: true, authorized: false, grantAttached: false, activationPending: false, attached: false, pending: false,
+  };
+}
 /** What the owner and the host have done before each question is asked. */
 const EFFECTS: Record<string, (v: Row) => void> = {
   connected: (v) => Object.assign(v, connectedView()),
@@ -113,10 +131,11 @@ const EFFECTS: Record<string, (v: Row) => void> = {
     registrationService: undefined,
     observation: { state: "running" },
     enrollment: { operations: [{ kind: "registration", state: "consumed", transactionHash: "0x" + "7".repeat(64) }] } }),
-  // The owner has opened the limits, so they are on the page for the comparison.
-  "before-publishing-approval": (v) => { v.publishing = preparedPublishing(); },
+  // Delivered and checked, so the page offers Approval 3 with its terms. Nothing is prepared.
+  "before-publishing": (v) => Object.assign(v, { publishingDelivery: "ready", publishingTerms: deliveredTerms() }),
   "before-activation": (v) => {
-    v.publishing = { ...v.publishing, authorized: true, grantAttached: true, attached: true };
+    v.publishing = { ...preparedPublishing(v.publishingTerms), authorized: true, grantAttached: true, attached: true };
+    delete v.publishingTerms;
     v.activation = { ...v.activation, prepared: true };
   },
   "setup-finished": (v) => { v.activation = { ...v.activation, live: true, confirmedOnChain: true }; },
@@ -229,8 +248,7 @@ export const SETUP: Step[] = [
   ["before-install", ARMED],
   ["before-delivery", { windowLeftOpen: true, enrollmentClosed: true }],
   ["pair-again", CODE],
-  ["before-publishing", { deliveryRecorded: true, agentStartedFirst: true }],
-  ["before-publishing-approval", { termsCompared: true }],
+  ["before-publishing", { deliveryRecorded: true, agentStartedFirst: true, termsCompared: true }],
   ["before-activation", { attachPassed: true, healthPassed: true, batchCompared: true }],
   ["setup-finished", { setupFinished: true, walletWindowsClosed: true }],
 ];

@@ -126,7 +126,6 @@ test("post-reselection Wizard UI runs fresh Approval 3 then gen-2 installation-p
 
     // Step 1 (Branch B): Fresh Approval 3 (Turn on publishing).
     await expect(heading("Turn on publishing")).toBeVisible({ timeout: 15_000 });
-    await page.getByRole("button", { name: "Review limits" }).click();
     await initiateWindow("Approve");
 
     // Step 2 (Post-publishing !installRunning() branch): Wizard auto-runs

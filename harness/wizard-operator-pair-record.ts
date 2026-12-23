@@ -69,7 +69,6 @@ export type QuestionStep =
   | "before-delivery"
   | "pair-again"
   | "before-publishing"
-  | "before-publishing-approval"
   | "before-activation"
   | "setup-finished"
   | "signed-in"

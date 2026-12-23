@@ -404,10 +404,8 @@ export interface ApprovalPageProps {
   total?: number;
   /** What this approval covers, in plain words: Community, Address, Server, Publisher, Wallet. */
   rows: { label: string; value: string; detail?: string }[];
-  publishing?: "prepare" | "unavailable" | "expired" | "not-started" | {
-    window: ApprovalPageProps["rows"];
-    limits: ApprovalPageProps["rows"];
-  };
+  /** Publishing only: its dates and limits, under a closed Details line. */
+  terms?: { window: ApprovalPageProps["rows"]; limits: ApprovalPageProps["rows"] };
   error?: keyof typeof APPROVAL_ERRORS;
   approving?: boolean;
   onBack?: () => void;
@@ -417,44 +415,28 @@ export interface ApprovalPageProps {
 export function ApprovalPage(props: ApprovalPageProps) {
   const approval = () => APPROVALS[props.kind];
   const total = () => props.total ?? 3;
-  const terms = () => typeof props.publishing === "object" && props.publishing;
-  const blocked = () =>
-    props.publishing === "expired"
-      ? "Publishing limits expired. Update the host publishing grant to continue."
-      : props.publishing === "not-started"
-        ? "Publishing window has not started yet. Reload setup to check again."
-        : props.publishing === "unavailable"
-          ? "Publishing limits could not be verified for the current window. Reload setup to check again."
-          : undefined;
   return (
     <SetupShell step="approve">
       <SetupHeading
         count={`${approval().index} of ${total()}`}
-        error={blocked() ?? (props.error && APPROVAL_ERRORS[props.error])}
+        error={props.error && APPROVAL_ERRORS[props.error]}
         line={approval().effect}
         onBack={props.onBack}
         title={approval().title}
       />
-      <Show when={!blocked()}>
-        <Show when={terms()} fallback={<ApprovalSummary rows={props.rows} />}>
-          {(review) => (
-            <div class="flex flex-col gap-4">
-              <section>
-                <h2 class="mb-1 text-base font-semibold">Approval</h2>
-                <ApprovalSummary compact rows={[...props.rows, ...review().window]} />
-              </section>
-              <section>
-                <h2 class="mb-1 text-base font-semibold">Limits</h2>
-                <ApprovalSummary compact rows={review().limits} />
-              </section>
+      <Show when={props.kind !== "publish"}>
+        <ApprovalSummary rows={props.rows} />
+      </Show>
+      <SetupAction label="Approve" loading={props.approving} onClick={props.onApprove} />
+      <Show when={props.terms}>
+        {(terms) => (
+          <details>
+            <summary class="cursor-pointer text-base font-semibold leading-6 text-muted-foreground">Details</summary>
+            <div class="pt-2">
+              <ApprovalSummary compact rows={[...props.rows, ...terms().window, ...terms().limits]} />
             </div>
-          )}
-        </Show>
-        <SetupAction
-          label={props.publishing === "prepare" ? "Review limits" : "Approve"}
-          loading={props.approving}
-          onClick={props.onApprove}
-        />
+          </details>
+        )}
       </Show>
     </SetupShell>
   );
