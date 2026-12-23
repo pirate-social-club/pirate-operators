@@ -120,6 +120,10 @@ retained behavioral coverage, and record any uncertainty.
 
 ## Required CI and merge path
 
+A draft pull request runs only draft.yml: every type check, plus the tests near
+the change. Its release-ready check stays red. Marking it ready for review runs
+the full suites, as does every later push to it and every push to main.
+
 The CI caller owns PR and main-push verification. Its release-ready check must
 succeed after Local, Web, Study, Karaoke, Wizard and Creator all succeed. The
 six suite workflows are reusable; manual suite runs provide diagnostics and
