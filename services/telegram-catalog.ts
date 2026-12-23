@@ -19,6 +19,7 @@ import type {
   TelegramSong,
 } from "../packages/telegram/study-contracts.ts";
 import { httpsOrigin } from "../packages/telegram/security.ts";
+import { songChange } from "./song-changes.ts";
 
 /** Reconstruct a public DTO rather than forwarding a reward API object that
  * might contain account credit, balances, wallets or claim information. */
@@ -145,6 +146,9 @@ export function telegramPublishedCatalog(options: {
     const key = digest(song),
       audio = post.media.find((media) => media.role === "audio");
     telegramCheck(audio, "telegram_public_audio_missing", 503);
+    const title =
+      (await songChange(options.db, post.communityId, post.postId)).title ??
+      post.title;
     const offers = await options
       .publicOffers(key, post.postId)
       .then((value) => telegramPublicOffers(value, now()))
@@ -164,7 +168,7 @@ export function telegramPublishedCatalog(options: {
       url: `${origin}/api/public/posts/${post.postId}/audio`,
       sha256: audio.sha256,
       filename: `${
-        post.title
+        title
           .replace(/[^A-Za-z0-9 _-]/g, "")
           .trim()
           .slice(0, 100) || "song"
@@ -173,7 +177,7 @@ export function telegramPublishedCatalog(options: {
     };
     return {
       key,
-      title: post.title,
+      title,
       song,
       publicAudio,
       offers,

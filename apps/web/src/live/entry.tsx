@@ -507,6 +507,30 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           set: switchDanceSong,
         }
       : undefined;
+  async function changeSong(postId: string, change: "title" | "withdraw", body: object) {
+    await post(`/api/operator/songs/${postId}/${change}`, body, session()?.csrf).catch((failure) => {
+      // `post` words every 403 as a failed load.
+      throw failure instanceof CommunityRequestError && failure.status === 403
+        ? new Error("You can’t change this song. Reload and try again.")
+        : failure;
+    });
+    const gen = bootGeneration,
+      read = ++feedReads;
+    try {
+      const next = await readFeed();
+      if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
+        showFeed(read, next);
+    } catch {
+      toast.info("Saved. Reload to see it.");
+    }
+  }
+  const songOperator = () =>
+    boot() && !settling() && session()?.operator === true
+      ? {
+          retitle: (postId: string, title: string) => changeSong(postId, "title", { title }),
+          withdraw: (postId: string) => changeSong(postId, "withdraw", {}),
+        }
+      : undefined;
   const danceNavigation = () => boot() && danceAvailable() ? {
     available: (postId: string) => danceSongState(postId) === "on",
     postHref: (postId: string) => danceUrl(
@@ -2535,6 +2559,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 postAuthors: authors,
                 danceNavigation: danceNavigation(),
                 danceSongSwitch: danceSongSwitch(),
+                songOperator: songOperator(),
                 communityMembership: shellMembership(),
                 ...(videoPublishing() &&
                 props.integrations?.publicPosting === undefined

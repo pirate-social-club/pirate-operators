@@ -354,7 +354,8 @@ export async function settleTicket(
   const open = (await store.get<WalletState>(walletKey(wallet)))?.open;
   if (!open || open.ticketId !== ticketId) return;
   // Scoped recovery cannot infer a terminal result from elapsed time. Keep
-  // its original finite reservation held until an authoritative result exists.
+  // its original finite reservation held until an authoritative result exists,
+  // or the learner starts another song and karaokeTicket releases it.
   if ((open.recoveryScope || open.authorizationId) && !ended) return;
   if (!ended && (await store.now()) < open.expiresAt) return;
   const quote = (await store.get<OperatorQuote>(`quote:${open.quoteId}`))!;
