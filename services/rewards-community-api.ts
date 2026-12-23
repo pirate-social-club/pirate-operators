@@ -276,7 +276,7 @@ export async function rewardsCommunityApi(
            FROM reward_credits c
            JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
            WHERE c.program_id=? AND c.paid_atomic='0'
-             AND NOT (c.claim_state='unclaimed' AND o.${store.claimStartColumn} IS NOT NULL AND o.${store.claimStartColumn} + ? <= ?)
+             AND NOT (c.claim_state IN ('unclaimed','subject_conflict') AND o.${store.claimStartColumn} IS NOT NULL AND o.${store.claimStartColumn} + ? <= ?)
            ORDER BY c.credit_id LIMIT 5001`,
           store.program,
           REWARD_CLAIM_EXPIRY_MS,
