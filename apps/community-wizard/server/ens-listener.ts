@@ -4,6 +4,7 @@ import {
   encodeFunctionData,
   parseAbi,
   toHex,
+  zeroAddress,
   type Address,
   type Hex,
 } from "viem";
@@ -872,14 +873,16 @@ async function readContenthash(
 
   let contenthashBytes: Hex;
   try {
+    const [reply, resolver] = decodeFunctionResult({
+      abi: UNIVERSAL_RESOLVER_ABI,
+      functionName: "resolve",
+      data: answer.result as Hex,
+    });
+    if (resolver === zeroAddress) throw new Error("ens_resolver_invalid_response");
     contenthashBytes = decodeFunctionResult({
       abi: RESOLVER_ABI,
       functionName: "contenthash",
-      data: decodeFunctionResult({
-        abi: UNIVERSAL_RESOLVER_ABI,
-        functionName: "resolve",
-        data: answer.result as Hex,
-      })[0],
+      data: reply,
     });
   } catch {
     throw new Error("ens_resolver_invalid_response");

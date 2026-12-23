@@ -97,6 +97,7 @@ function createEnsRpcMock(options: {
   contenthash?: Hex;
   /** What the name's own resolver returned, before it is wrapped. */
   resolverReply?: Hex;
+  resolver?: Hex;
   rawResult?: unknown;
   error?: RpcError;
   onCall?: (to: string, data: Hex) => void;
@@ -135,7 +136,7 @@ function createEnsRpcMock(options: {
         [{ type: "bytes" }, { type: "address" }],
         [
           options.resolverReply ?? encodeAbiParameters([{ type: "bytes" }], [options.contenthash ?? "0x"]),
-          RESOLVER_ADDRESS,
+          options.resolver ?? RESOLVER_ADDRESS,
         ],
       ),
     });
@@ -377,6 +378,7 @@ const UNREAD: Array<[string, Parameters<typeof createEnsRpcMock>[0], RegExp]> = 
   ["an empty reply", { rawResult: "0x" }, /ens_resolver_invalid_response/],
   ["no reply", { rawResult: null }, /ens_resolver_invalid_response/],
   ["an empty reply of the resolver", { resolverReply: "0x" }, /ens_resolver_invalid_response/],
+  ["an empty record without a resolver", { resolver: "0x0000000000000000000000000000000000000000" }, /ens_resolver_invalid_response/],
   ["a broken reply of the resolver", { resolverReply: "0x1234" }, /ens_resolver_invalid_response/],
 ];
 
