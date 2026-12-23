@@ -14,6 +14,7 @@ function about(posts: number): string {
 export function postingWalletDetail(wallet: Web2PostingWalletView): string {
   const balance = wallet.balance;
   if (!balance) return "Couldn’t read the balance.";
+  if (wallet.feesTooHigh) return "Network fees are too high. Songs are waiting.";
   const posts = `${about(balance.posts)} ${balance.posts === 1 ? "post" : "posts"}`;
   if (!balance.low) return `Enough for about ${posts}`;
   const songs = balance.waitingSongs;
@@ -22,7 +23,7 @@ export function postingWalletDetail(wallet: Web2PostingWalletView): string {
 }
 
 export function PostingWalletRow(props: { wallet: Web2PostingWalletView }) {
-  const attention = () => !props.wallet.balance || props.wallet.balance.low;
+  const attention = () => !props.wallet.balance || props.wallet.balance.low || props.wallet.feesTooHigh;
   return (
     <section
       aria-label="Posting wallet"

@@ -2,11 +2,14 @@
  * it is empty, members' songs wait and only this row tells the owner. The
  * chain and the site's tables are read at most once a minute. */
 import type { Address, Hex } from "viem";
+import { MAXIMUM_POST_GAS_PRICE } from "../../../packages/community/post-limits.ts";
 
-/** A song's post used 328,299 gas on the test network (2026-11-06). The site
- * asks for a fifth more than it expects to use, and waits below that. */
-const POST_GAS = (330_000n * 120n) / 100n;
-export const LOW_POSTS = 20;
+/** Two songs and a video used 377,648 to 378,053 gas each on the test network
+ * (2026-12-23). The site asks for up to 463,668 first, and waits below that. */
+const POST_USES = 378_000n;
+const POST_NEEDS = 464_000n;
+/** Videos and Dance results are paid from the same wallet. */
+export const LOW_POSTS = 100;
 const READ_EVERY_MS = 60_000;
 /** The page never waits longer than this for a slow network. */
 const READ_LIMIT_MS = 5_000;
@@ -21,6 +24,8 @@ export interface Web2PostingWalletView {
     /** Absent when they could not be counted, or when nothing is low. */
     waitingSongs?: number;
   };
+  /** The network asks for more than the site pays, so no post goes out. */
+  feesTooHigh?: true;
 }
 
 export interface PostingWalletChain {
@@ -41,17 +46,15 @@ export function createPostingWallet(input: {
   let readAt: number | null = null;
   let reading: Promise<void> | undefined;
 
-  async function balance(address: Address, communityId: Hex): Promise<Web2PostingWalletView["balance"]> {
-    const [wei, gasPrice] = await Promise.all([
-      input.chain.getBalance({ address }),
-      input.chain.getGasPrice(),
-    ]);
-    if (gasPrice <= 0n) return undefined;
-    const left = wei / (POST_GAS * gasPrice);
-    const posts = left > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(left);
-    if (posts >= LOW_POSTS) return { posts, low: false };
-    const waitingSongs = await input.waitingSongs?.(communityId).catch(() => undefined);
-    return { posts, low: true, ...(waitingSongs === undefined ? {} : { waitingSongs }) };
+  // The count copies the site's tables, so there is never more than one.
+  let counting: Promise<number | undefined> | undefined;
+
+  function count(communityId: Hex) {
+    return (counting ??= Promise.resolve(input.waitingSongs?.(communityId))
+      .catch(() => undefined)
+      .finally(() => {
+        counting = undefined;
+      }));
   }
 
   async function read(address: Address, communityId: Hex) {
@@ -59,13 +62,37 @@ export function createPostingWallet(input: {
     const late = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => resolve(undefined), input.limitMs ?? READ_LIMIT_MS);
     });
-    const found = await Promise.race([balance(address, communityId).catch(() => undefined), late]);
-    clearTimeout(timer);
-    view = {
+    const funds = await Promise.race([
+      Promise.all([input.chain.getBalance({ address }), input.chain.getGasPrice()]).catch(() => undefined),
+      late,
+    ]);
+    const next: Web2PostingWalletView = {
       address,
       network: input.chainId === 6343 ? "MegaETH testnet" : `Chain ${input.chainId}`,
-      ...(found ? { balance: found } : {}),
     };
+    view = next;
+    if (funds && funds[1] > 0n) {
+      const [wei, gasPrice] = funds;
+      const spare = wei - POST_NEEDS * gasPrice;
+      const left = spare < 0n ? 0n : spare / (POST_USES * gasPrice) + 1n;
+      const posts = left > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(left);
+      const low = posts < LOW_POSTS;
+      view = {
+        ...next,
+        balance: { posts, low },
+        ...(gasPrice > MAXIMUM_POST_GAS_PRICE ? { feesTooHigh: true as const } : {}),
+      };
+      if (low && !view.feesTooHigh) {
+        const shown = view;
+        // A slow count comes later. The low balance is known and shows now.
+        const counted = count(communityId).then((waitingSongs) => {
+          if (view === shown && waitingSongs !== undefined)
+            view = { ...shown, balance: { posts, low, waitingSongs } };
+        });
+        await Promise.race([counted, late]);
+      }
+    }
+    clearTimeout(timer);
   }
 
   return {

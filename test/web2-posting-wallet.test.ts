@@ -6,6 +6,8 @@
 // 4. A song of another community, or a finished one, is counted.
 // 5. Tables that cannot be read count as no songs.
 // 6. "Add funds" stays after a refill.
+// 7. Tables that take long hide a balance that is known to be low.
+// 8. The price is above the site's own limit, and the row still says enough.
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -17,7 +19,9 @@ import { createInstalledHostFixture, LOW_BALANCE_CODE, SAMPLE_COMMUNITY_ID } fro
 
 const publisher = "0x00000000000000000000000000000000000000ee" as Address;
 const community = SAMPLE_COMMUNITY_ID as Hex;
-const POST_WEI = 396_000n * 1_000_000n;
+// What a post costs, and what the site wants to see before it sends one.
+const USES = 378_000n * 1_000_000n, NEEDS = 464_000n * 1_000_000n;
+const enoughFor = (posts: number) => NEEDS + BigInt(posts - 1) * USES;
 
 test("the posting wallet tells the owner when songs wait for funds, and never guesses", async () => {
   const fx = await createInstalledHostFixture();
@@ -38,12 +42,13 @@ test("the posting wallet tells the owner when songs wait for funds, and never gu
     song("posted", community, "published");
     song("ended", community, "failed");
 
-    let at = 1_000_000, wei = 25_000n * POST_WEI, chainReads = 0, tableReads = 0;
+    let at = 1_000_000, wei = enoughFor(25_000), chainReads = 0, tableReads = 0;
     let answer: () => Promise<bigint> = async () => wei;
+    let price = 1_000_000n, slow: Promise<void> | undefined;
     const wallet = createPostingWallet({
-      chain: { getBalance: () => { chainReads++; return answer(); }, getGasPrice: async () => 1_000_000n },
+      chain: { getBalance: () => { chainReads++; return answer(); }, getGasPrice: async () => price },
       chainId: 6343,
-      waitingSongs: (id) => { tableReads++; return songsWaitingForFunds(dirname(fx.d1Path), id); },
+      waitingSongs: async (id) => { tableReads++; await slow; return songsWaitingForFunds(dirname(fx.d1Path), id); },
       now: () => at,
       limitMs: 200,
     });
@@ -70,8 +75,40 @@ test("the posting wallet tells the owner when songs wait for funds, and never gu
 
     // One wei below a post is no post.
     nextMinute();
-    wei = POST_WEI - 1n;
+    wei = NEEDS - 1n;
     assert.equal((await look()).balance?.posts, 0);
+    nextMinute();
+    wei = NEEDS;
+    assert.equal((await look()).balance?.posts, 1);
+
+    // Low ends at a hundred posts.
+    nextMinute();
+    wei = enoughFor(100) - 1n;
+    assert.deepEqual((await look()).balance, { posts: 99, low: true, waitingSongs: 2 });
+    nextMinute();
+    wei = enoughFor(100);
+    assert.deepEqual((await look()).balance, { posts: 100, low: false });
+
+    // Slow tables: low shows at once, the number of songs when it is known.
+    nextMinute();
+    wei = 0n;
+    let finish!: () => void;
+    slow = new Promise((resolve) => { finish = resolve; });
+    assert.deepEqual((await look()).balance, { posts: 0, low: true });
+    finish();
+    while (wallet.snapshot()!.balance?.waitingSongs === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(wallet.snapshot()!.balance, { posts: 0, low: true, waitingSongs: 2 });
+    slow = undefined;
+
+    // At the site's limit posts still go out. One wei above it none does.
+    nextMinute();
+    wei = 10n ** 18n;
+    price = 30_000_000n;
+    assert.equal((await look()).feesTooHigh, undefined);
+    nextMinute();
+    price += 1n;
+    assert.equal((await look()).feesTooHigh, true);
+    price = 1_000_000n;
 
     // A failed read says so, and is not repeated within the minute either.
     nextMinute();
@@ -97,7 +134,7 @@ test("the posting wallet tells the owner when songs wait for funds, and never gu
 
     // After a refill nothing asks for funds, although the songs still wait.
     nextMinute();
-    answer = async () => 1_000n * POST_WEI;
+    answer = async () => enoughFor(1_000);
     assert.deepEqual((await look()).balance, { posts: 1_000, low: false });
   } finally {
     await fx.cleanup();
