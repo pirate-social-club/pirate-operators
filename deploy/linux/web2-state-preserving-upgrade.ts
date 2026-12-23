@@ -50,6 +50,7 @@ import {
   verifyCompletedActivationReattestation,
   verifyInternalActivationCapabilities,
   verifyPreStopActivationState,
+  pinAppliedReceipts,
   pinInterruptedActivation,
   type Web2UpgradeActivationPin,
 } from "./web2-renewal-upgrade.ts";
@@ -2601,6 +2602,60 @@ function recoveredActivationPin(
   return { ...(unchanged ? prior : active), successorContainers };
 }
 
+async function installedPracticeActivation(
+  pin: Web2UpgradeActivationPin,
+  policy: SignedRecord<Web2RuntimeBindingPolicy>,
+  trust: TrustAnchor,
+  originalPlan: Web2InstallPlan,
+): Promise<{ digest: string; body: Web2PrivatePracticeActivation } | undefined> {
+  if (!pin.privatePracticeActivationDigest) return undefined;
+  insist(policy.body.privatePracticeTemplate, "web2_upgrade_activation_receipt_unsettled", 409);
+  const body = web2PrivatePracticeActivationBody(
+    verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(
+      join(dirname(policy.body.currentAdmissionFile), "web2-private-practice-activation.json"),
+    ), trust), originalPlan, policy.body.privatePracticeTemplate,
+  );
+  return { digest: canonicalDigest(body), body };
+}
+
+/** Generation 1 returns in a container with a new ID. Its applied receipts must
+ * name that one, or every later upgrade refuses them after it stopped the site.
+ * The journal pins what they said before. The new ID is saved before either
+ * receipt is written, so a repeat may find one of each. A receipt that cannot be
+ * followed is reported and never keeps the restored site down. */
+async function reattestFirstGeneration(input: {
+  /** Of the upgrade that is undone, and of an earlier run of this way back. */
+  forwardPin: Web2UpgradeActivationPin;
+  resumePin?: Web2UpgradeActivationPin;
+  policy: SignedRecord<Web2RuntimeBindingPolicy>;
+  trust: TrustAnchor;
+  originalPlan: Web2InstallPlan;
+  running: ContainerInstance[];
+  persist: (pin: Web2UpgradeActivationPin) => Promise<void>;
+}) {
+  const { forwardPin, policy, trust, originalPlan, running } = input;
+  try {
+    const common = {
+      planDirectory: policy.body.bindingDirectory, originalPlan,
+      activePrivatePractice: await installedPracticeActivation(forwardPin, policy, trust, originalPlan),
+    };
+    let pin = input.resumePin;
+    if (!pin) {
+      const { successorContainers, ...prior } = forwardPin;
+      pin = { ...(successorContainers
+        ? await pinAppliedReceipts({ ...common, pin: forwardPin, successorRunning: successorContainers })
+        : prior), successorContainers: running };
+      await input.persist(pin);
+    }
+    await reattestAppliedActivationReceipts({ ...common, pin, successorRunning: running });
+  } catch (error) {
+    process.stderr.write(JSON.stringify({
+      event: "web2-first-generation-receipts-not-renamed",
+      code: error instanceof CommunityError ? error.code : "unexpected_error", at: Date.now(),
+    }) + "\n");
+  }
+}
+
 // Recovery recreates retired containers with new IDs. Verify the old applied
 // pair against a pinned lifetime before any stop, then pin the replacement
 // lifetime before writing either receipt. A retry may see one of each.
@@ -2633,16 +2688,8 @@ async function predecessorRecovery(input: {
     ), trust), originalPlan,
   );
   const publishingActivationDigest = canonicalDigest(publishing);
-  let activePrivatePractice: { digest: string; body: Web2PrivatePracticeActivation } | undefined;
-  if (pin.privatePracticeActivationDigest) {
-    insist(policy.body.privatePracticeTemplate && wizardDirectory, error, 409);
-    const body = web2PrivatePracticeActivationBody(
-      verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(
-        join(activationRoot, "web2-private-practice-activation.json"),
-      ), trust), originalPlan, policy.body.privatePracticeTemplate,
-    );
-    activePrivatePractice = { digest: canonicalDigest(body), body };
-  }
+  insist(!pin.privatePracticeActivationDigest || wizardDirectory, error, 409);
+  const activePrivatePractice = await installedPracticeActivation(pin, policy, trust, originalPlan);
   insist(publishingActivationDigest === pin.publishingActivationDigest &&
     activePrivatePractice?.digest === pin.privatePracticeActivationDigest, error, 409);
   let recoveryPin = resumePin;
@@ -5064,6 +5111,18 @@ async function runStoppedWeb2Rollback(
       );
     } else {
       await awaitRestartedDanceApplication(priorPolicy, checkCurrent);
+      if (pastRetirement && journal.activationPin) {
+        await reattestFirstGeneration({
+          forwardPin: journal.activationPin,
+          resumePin: journal.rollbackContainers && { ...journal.activationPin, successorContainers: journal.rollbackContainers },
+          policy: inputs.priorPolicy, trust: inputs.trust, originalPlan: original,
+          running: extractRunningContainerInstances(verified.resources, "web2_upgrade_rollback_prior_not_running"),
+          persist: async (pin) => {
+            rollingBack = { ...rollingBack, rollbackContainers: pin.successorContainers };
+            await writeAtomicPrivateJson(journalPath, rollingBack);
+          },
+        });
+      }
     }
   } finally {
     await priorController.dispose();
@@ -7342,6 +7401,25 @@ async function runWeb2BackupRestore(
       } finally {
         await controller.dispose();
       }
+    }
+  }
+
+  // Only an upgrade that was never completed. Its journal stays until the end.
+  if (!saved && !upgradeCompleted && upgradeJournal?.activationPin) {
+    const controller = await createLocalController(priorPolicy.target, lease);
+    try {
+      const state = await controller.inspect(signal ?? AbortSignal.timeout(45_000));
+      await reattestFirstGeneration({
+        forwardPin: upgradeJournal.activationPin, resumePin: restoreJournal.recoveryPin,
+        policy: inputs.priorPolicy, trust: inputs.trust, originalPlan,
+        running: extractRunningContainerInstances(state.resources, "web2_restore_predecessor_not_running"),
+        persist: async (pin) => {
+          restoreJournal = { ...restoreJournal!, recoveryPin: pin };
+          await writeAtomicPrivateJson(restoreJournalPath, restoreJournal);
+        },
+      });
+    } finally {
+      await controller.dispose();
     }
   }
 
