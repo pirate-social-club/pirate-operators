@@ -35,6 +35,20 @@ def service_user(name):
     return name
 
 
+LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+
+
+def hns_name(name, hostname):
+    """Two labels. The last one is never a number, so no program can read an address."""
+    return bool(type(name) is str and name != hostname and re.fullmatch(rf"{LABEL}\.(?!0x[0-9a-f]*\Z)(?=[0-9-]*[a-z]){LABEL}", name)
+                and not name.endswith(".localhost") and all(part[2:4] != "--" for part in name.split(".")))
+
+
+def ens_name(name):
+    """The service checks the full ENS rules. This stops a typing error early."""
+    return bool(type(name) is str and len(name) <= 253 and re.fullmatch(rf"(?:{LABEL}\.)+eth", name))
+
+
 def load_choices(path):
     try:
         raw = json.loads(Path(path).read_bytes())
@@ -44,14 +58,10 @@ def load_choices(path):
                ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports",
                 "ensMirrorAdmissionFile", "hnsHostname", "ensName", "ensKey", "ensRpcUrl"))
     require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
-    label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
-            and re.fullmatch(rf"{label}(?:\.{label})+", c["hostname"]), "choices_hostname_invalid")
+            and re.fullmatch(rf"{LABEL}(?:\.{LABEL})+", c["hostname"]), "choices_hostname_invalid")
     if "hnsHostname" in c:
-        # Two labels. The last one is never a number, so no program can read an address.
-        name = c["hnsHostname"]
-        require(type(name) is str and name != c["hostname"] and re.fullmatch(rf"{label}\.(?!0x[0-9a-f]*\Z)(?=[0-9-]*[a-z]){label}", name)
-                and not name.endswith(".localhost") and all(part[2:4] != "--" for part in name.split(".")), "choices_hns_hostname_invalid")
+        require(hns_name(c["hnsHostname"], c["hostname"]), "choices_hns_hostname_invalid")
     try:
         socket.inet_pton(socket.AF_INET, c["serverIpv4"])
     except (OSError, TypeError):
@@ -88,9 +98,7 @@ def load_choices(path):
     if "ensMirrorAdmissionFile" in c:
         require(len(absolute(c["ensMirrorAdmissionFile"])) <= 1024, "choices_path_invalid")
     if "ensName" in c:
-        # The service checks the full ENS rules. This stops a typing error early.
-        require(type(c["ensName"]) is str and len(c["ensName"]) <= 253
-                and re.fullmatch(rf"(?:{label}\.)+eth", c["ensName"]), "choices_ens_name_invalid")
+        require(ens_name(c["ensName"]), "choices_ens_name_invalid")
         # Setup makes this admission itself, so a second one could contradict it.
         require("ensMirrorAdmissionFile" not in c, "choices_ens_name_and_admission_file")
     require("ensName" in c or not {"ensKey", "ensRpcUrl"} & c.keys(), "choices_ens_name_missing")

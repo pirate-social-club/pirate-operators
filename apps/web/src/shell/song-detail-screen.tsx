@@ -240,10 +240,6 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                     headingLevel="h1"
                     title="This post is gone"
                     tone="calm"
-                    primaryAction={{
-                      label: "Go home",
-                      href: communityHref(),
-                    }}
                   />
                 }
               >
@@ -258,10 +254,6 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                       ? { label: "Try again", onClick: props.onRetry }
                       : undefined
                   }
-                  secondaryAction={{
-                    label: "Go home",
-                    href: communityHref(),
-                  }}
                 />
               </Show>
             }

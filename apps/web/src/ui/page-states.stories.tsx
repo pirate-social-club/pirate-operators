@@ -6,6 +6,7 @@ import { GateState } from "../live/gate-state.tsx";
 import { YourSongsPage } from "../shell/reference/your-songs-page.tsx";
 import type { AppView } from "../shell/routing.ts";
 import { StudyAuthRequiredState } from "../study/presentation/studying-route-states.tsx";
+import { ErrorState } from "./error-state.tsx";
 import { CouldNotLoad, CouldNotRefresh, NotOpenYet, SignedOut } from "./page-states.tsx";
 
 const meta = {
@@ -31,12 +32,12 @@ type Story = StoryObj<typeof meta>;
 const screen = (children: JSX.Element) => <div class="min-h-screen bg-background text-foreground">{children}</div>;
 
 /** The signed-out page as the app draws it: its heading, and no second Sign in in the shell. */
-const inShell = (view: AppView, children: JSX.Element, canSignIn = false) => (
+const inShell = (view: AppView | "wallet", children: JSX.Element, canSignIn = false) => (
   <CommunityAppShell
     name="Harbor Collective"
     communityId="harbor"
-    view={view}
-    walletPage={false}
+    view={view === "wallet" ? "home" : view}
+    walletPage={view === "wallet"}
     practiceOpen={false}
     signedIn={false}
     ready
@@ -73,6 +74,57 @@ export const NoConnection: Story = {
 export const FailedToRefresh: Story = {
   name: "Couldn't refresh",
   render: () => screen(<CouldNotRefresh onRetry={fn()} />),
+};
+
+const publicSongs = () => (
+  <main class="mx-auto w-full max-w-[640px] px-4 py-6">
+    <ul class="flex flex-col divide-y divide-border-soft">
+      {["Harbor Lights", "Midnight Waves", "Low Tide", "Paper Boats"].map((title) => (
+        <li class="py-3">{title}</li>
+      ))}
+    </ul>
+  </main>
+);
+
+export const NoConnectionInPlace: Story = {
+  name: "No connection, in the app",
+  render: () => inShell("community", <CouldNotLoad thing="songs" offline onRetry={fn()} />, true),
+};
+
+export const FailedToRefreshInPlace: Story = {
+  name: "Couldn't refresh, in the app",
+  render: () => inShell("community", <>{publicSongs()}<CouldNotRefresh onRetry={fn()} /></>, true),
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByText("Harbor Lights")).toBeVisible();
+    await expect(within(canvasElement).getByRole("button", { name: "Try again" })).toBeEnabled();
+  },
+};
+
+export const SessionEndedInPlace: Story = {
+  name: "Session ended, in the app",
+  render: () => inShell("wallet", <GateState gate={{ kind: "signed-out", page: "wallet" }} ended titleInHeader onRetry={fn()} onSignIn={fn()} />),
+};
+
+// The app has no German or Arabic yet. These two show that the layout holds a
+// long title and mirrors; the words are Paper's.
+export const LongTranslation: Story = {
+  render: () => inShell("settings", (
+    <ErrorState page tone="calm" lang="de"
+      title="Melde dich an, um deine Benachrichtigungseinstellungen zu ändern"
+      primaryAction={{ label: "Anmelden", onClick: fn() }} />
+  )),
+};
+
+export const RightToLeft: Story = {
+  render: () => (
+    <div dir="rtl" lang="ar">
+      {inShell("wallet", (
+        <ErrorState page tone="calm" lang="ar" dir="rtl"
+          title="سجّل الدخول لعرض محفظتك"
+          primaryAction={{ label: "تسجيل الدخول", onClick: fn() }} />
+      ))}
+    </div>
+  ),
 };
 
 export const Loading: Story = {

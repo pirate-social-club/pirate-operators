@@ -208,7 +208,7 @@ The profile is refused with `reward_quicknet_profile` unless all of these are tr
 - The Karaoke operator and issuer are different addresses with different key files.
 - The publisher in `roles.publisherCustody` of the provisioning file matches the Karaoke issuer address. Otherwise provisioning stops with `web2_quicknet_publication_authority_conflict`.
 - `graph.maintenanceConfiguration.intervalSeconds` is `60`, even without Live. Otherwise the policy is refused with `web2_drawing_requires_60s`.
-- `graph.allowedOrigins` lists `https://bridge.very.org`, `https://verify.very.org`, `https://api.drand.sh` and the origin of `rpcUrl`.
+- `graph.allowedOrigins` lists `https://bridge.very.org`, `https://verify.very.org`, `https://api.drand.sh`, `https://api2.drand.sh`, `https://api3.drand.sh` and the origin of `rpcUrl`. The three drand addresses serve the same public random values, and the site asks them in that order. Only the first is required. Without the others a drawing waits while the first one is down.
 
 Calculate `resultSourceHash` from the operator tools folder. Set `KARAOKE_OPERATOR`, `KARAOKE_ISSUER`, `LEARNING_CONTRACT` and `TOKEN` to the four addresses in the same policy. Compare the output with an independent copy. If the hash is wrong, the site can start but it has no authority to run a drawing.
 
@@ -1357,7 +1357,7 @@ for TRY in $(seq 60); do
 done
 ```
 
-On `code_ready`, show the file. It has a forwarding command, a line “Then open http://127.0.0.1:<port>” and a line “Private pairing code”. While nobody has paired, a new line with an expiry time is added when the old code runs out, so use the last one.
+On `code_ready`, show the file. It has a forwarding command, a line “Then open” with a link that connects by itself and a line “Private pairing code”. While nobody has paired, a new line with an expiry time is added when the old code runs out, so use the last one.
 
 ```sh
 sudo cat "$SESSION_OUT/stdout"
@@ -1502,7 +1502,7 @@ The guide builds these files with commands. The tables say what each field means
 | `serviceUser` | Leave it out. Setup uses the account with ID `1000`, or creates `pirate` if there is none |
 | `services`, `recognition` | Added in step 6. `file` and `sha256`, and `binding` and `credentials` |
 | `caddy`, `ports` | A local copy of Caddy, and `front`, `inner` and `upstream` |
-| `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
+| `hnsHostname` | One Handshake name of two labels that redirects to `hostname`. Leave it out if the owner enters it on [the names page](BARE-SERVER-GUIDE.md#choose-the-names). Needs `net.ipv4.ip_unprivileged_port_start` at 80 or lower, see [the low ports](BARE-SERVER-GUIDE.md#open-the-low-ports-for-a-handshake-name) |
 | `ensName`, `ensKey`, `ensRpcUrl` | The ENS name of the site. Setup makes and signs its page. Not together with `ensMirrorAdmissionFile`. See [ENS name](BARE-SERVER-GUIDE.md#ens-name) |
 | `ensMirrorAdmissionFile` | Path of the host-signed ENS mirror admission, a private file of the service account. Needs `mirrors` in `services.json`, 1 to 16 CIDs with the `rootCid` of the admission |
 
@@ -1814,7 +1814,7 @@ The site sends the opening transaction from the drawing account, waits for the s
 
 ### Close and seal it
 
-The seal fixes the list of entries before the random result exists. The site does this by itself on its 60-second maintenance clock. After the close, once the chain confirms that time, it closes entries, sends the seal from the drawing account and confirms it. After the random result is public it settles the drawing. A drawing takes at most 500 entries.
+The seal fixes the list of entries before the random result exists. The site does this by itself on its 60-second maintenance clock. After the close, once the chain confirms that time, it closes entries, sends the seal from the drawing account and confirms it. After the random result is public it settles the drawing. If no source gives the random value, the site logs `reward_round_no_source`, tries again on the next tick, and the panel says that the drawing is waiting for the random value. Waiting does not change the result. A drawing takes at most 500 entries.
 
 Nobody needs to be present. Check the panel after the close and again after the result. It shows a button only when a step is two ticks late or blocked: “Continue opening”, “Close entries”, “Continue sealing”, “Settle drawing” or “Record missed drawing”. Choose it once and refresh. If the panel says “The seal deadline passed. This drawing pays nobody.”, the site records the missed drawing itself after the deadline. Never send a transaction from the drawing account by hand.
 

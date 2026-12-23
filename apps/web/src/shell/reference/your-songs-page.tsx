@@ -350,7 +350,6 @@ export function YourSongsPage(props: YourSongsPageProps) {
                 page
                 tone="calm"
                 title="No songs yet"
-                primaryAction={{ label: "Browse For You", onClick: () => props.navigate("/") }}
               />
             }
           >

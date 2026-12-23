@@ -83,8 +83,8 @@ class ComposeSteps(Record):
             facts["drawing"] = self.done["identities"]["drawing"]
         if "ensMirrorAdmissionFile" in self.c:
             facts["ensMirrorAdmissionFile"] = self.c["ensMirrorAdmissionFile"]
-        if "hnsHostname" in self.c:
-            facts["redirect"] = self.done["identities"]["redirect"]["tls"]
+        if self.redirect():
+            facts["redirect"] = self.redirect()["tls"]
         return facts
 
     def layout(self):

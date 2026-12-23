@@ -50,6 +50,7 @@ import { communityCanonicalFetch } from "./community-canonical.ts";
 import { runningDeliveryConfiguration } from "./running-deliveries.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
+import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
@@ -1286,6 +1287,9 @@ async function communityFetchBusiness(
     };
   try {
     insist(url.origin === deployment.origin, "wrong_community_host", 403);
+    // Before any chain read: these come only from the signed name and picture.
+    const installFile = communityInstallFile(request, { name: env.COMMUNITY_NAME, avatar: images?.avatar }, security);
+    if (installFile) return installFile;
     publicCors =
       (request.method === "GET" &&
         (url.pathname === "/.well-known/pirate-client.json" ||

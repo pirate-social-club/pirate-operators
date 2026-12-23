@@ -7,8 +7,9 @@ from pathlib import Path
 import re
 import shlex
 import socket
+import ssl
 import time
-import urllib.request
+from urllib.parse import urlsplit
 
 from base import (
     DOCKER, KEPT_SOCKETS, LOCK, RUNTIME, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, plain_path, require,
@@ -16,9 +17,28 @@ from base import (
 )
 from machine import Machine
 
+SITE_WAIT = 300  # Seconds until a started site must answer.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
 AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
+
+# Work that only the running version finishes, web2-live-paid-state.ts and web2-reward-payment-state.ts.
+UNFINISHED = {
+    "web2_live_paid_capture_active": "A live is running or being prepared. Repeat the command when it has ended.",
+    "web2_live_paid_replay_unsettled": "The replay of an ended live is not finished. The running site finishes it by itself, or gives it up when "
+                                       "the replay expires. Repeat the command some minutes later.",
+    "web2_live_paid_quote_open": "Someone may be paying for a live. Repeat the command some minutes later.",
+    "web2_live_paid_purchase_outstanding": "A live is paid but has not been broadcast. Repeat the command when it has ended.",
+    "web2_upgrade_old_reward_payment_in_flight": "A prize payment that was opened in the wallet is not settled, and the new version cannot settle it. "
+                                                 "Settle it on the running site until it is confirmed or cancelled, then repeat the command. "
+                                                 "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
+}
+
+
+def refusal(stderr):
+    """The name that the upgrade tool gave to its refusal, if it gave one."""
+    found = re.search(rb"^(?:\w*Error)(?: \[\w+\])?: (web2_[a-z0-9_]{2,90})\b", stderr, re.M)
+    return found[1].decode() if found else None
 
 
 def spare_ports():
@@ -43,20 +63,28 @@ def port_free(port):
     return True
 
 
-def site_ok(origin):
-    """The community itself must answer, not only its public listener."""
-    deadline = time.monotonic() + 300
-    while time.monotonic() < deadline:
+def healthy(origin, address=None):
+    """The community itself must answer, not only its public listener. With an
+    address, ask there, under the site's own name and certificate."""
+    site = urlsplit(origin)
+    port = site.port or 443
+    asked = http.client.HTTPSConnection(site.hostname, port, timeout=15)
+    try:
+        plain = socket.create_connection((address or site.hostname, port), timeout=15)
         try:
-            with urllib.request.urlopen(origin + "/health", timeout=15) as reply:
-                body = json.loads(reply.read(65536)) if reply.status == 200 else None
-            if (isinstance(body, dict) and body.get("schema") == "pirate.community-application/1"
-                    and body.get("infrastructure") == "provisioned" and body.get("signIn") == "available"):
-                return True
-        except (OSError, ValueError, http.client.HTTPException):
-            pass
-        time.sleep(3)
-    return False
+            asked.sock = ssl.create_default_context().wrap_socket(plain, server_hostname=site.hostname)
+        except BaseException:
+            plain.close()
+            raise
+        asked.request("GET", "/health")
+        reply = asked.getresponse()
+        body = json.loads(reply.read(65536)) if reply.status == 200 else None
+        return (isinstance(body, dict) and body.get("schema") == "pirate.community-application/1"
+                and body.get("infrastructure") == "provisioned" and body.get("signIn") == "available")
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        asked.close()
 
 
 class Host(Machine):
@@ -72,6 +100,25 @@ class Host(Machine):
             raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
                        next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
         require_space(needs, SPACE_MARGIN)
+
+    def check_live(self):
+        """While the site runs, so that it can finish the work and nobody has to
+        approve again."""
+        row = self.helper("live-work", service=self.facts["service"])
+        code, until = row.get("code"), row.get("until")
+        if code == "web2_live_paid_state_unavailable":
+            # A busy database can be unreadable for a moment. The tool decides.
+            say(warning="live_work_unknown")
+            return
+        require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
+                next=UNFINISHED.get(code, "The state of the paid lives does not fit this site. Repeating does not help."))
+
+    def check_rewards(self):
+        code = self.helper("reward-payments", service=self.facts["service"]).get("code")
+        if code == "web2_upgrade_reward_payment_state_unavailable":
+            say(warning="reward_payments_unknown")  # As above, the tool decides.
+            return
+        require(code is None, "reward_payment_unfinished", code=code, next=UNFINISHED.get(code))
 
     def stage(self):
         return self.done.get("stage", "ready")
@@ -245,6 +292,8 @@ class Host(Machine):
         operation = self.done["operation"]
         done = self.release_tool("web2-upgrade-cli.ts", "--config", operation["file"], "--action", action,
                                  "--operation-sha256", operation["sha256"], *flags, docker_group=True, check=False, log=action, share_locks=True)
+        if action == "upgrade":
+            self.save("refused", refusal(done.stderr) if done.returncode else None)
         return done.returncode == 0
 
     def status(self):
@@ -266,7 +315,18 @@ class Host(Machine):
         return f"community-upgrade-{self.id}.service"
 
     def site_answers(self):
-        return site_ok(self.facts["origin"])
+        """On this server first: behind some routers a server cannot reach its own
+        public address, although visitors can."""
+        origin, deadline = self.facts["origin"], time.monotonic() + SITE_WAIT
+        while not (healthy(origin, "127.0.0.1") or healthy(origin)):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(3)
+        return True
+
+    def reachable(self):
+        """Only a warning, because this server may not be able to tell."""
+        return healthy(self.facts["origin"])
 
     def arm(self):
         """Only what the owner has signed goes on, so it never opens a page. Exit 1

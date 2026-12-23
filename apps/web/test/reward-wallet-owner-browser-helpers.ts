@@ -40,12 +40,12 @@ export const count = (page: Page, key: string) =>
   page.evaluate((key) => Number(localStorage.getItem(key) ?? "0"), key);
 export async function reviewQuoted(page: Page) {
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await dialog.getByLabel("Send to", { exact: true }).fill(recipient);
+  await dialog.getByLabel("To", { exact: true }).fill(recipient);
   await dialog.getByRole("button", { name: "Max", exact: true }).click();
-  await expect(dialog.getByLabel("Amount (test USDm)")).toHaveValue("0.028");
-  await dialog.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(dialog.getByLabel("Amount", { exact: true })).toHaveValue("0.028");
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await expect(
-    dialog.getByRole("button", { name: "Authorize send", exact: true }),
+    dialog.getByRole("button", { name: "Send 0.028 test USDm", exact: true }),
   ).toBeVisible();
   await expect(dialog.getByText("0.002 USDm reserved")).toBeVisible();
   return dialog;

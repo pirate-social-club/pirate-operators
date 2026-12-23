@@ -7,6 +7,7 @@ import {
   FormNote,
   MobilePageHeader,
   Spinner,
+  Type,
 } from "../../../../../../design-system.ts";
 import { SongExcerptComposer } from "../post-composer/song-excerpt-composer.tsx";
 import {
@@ -65,6 +66,9 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     needsStartOver,
     uploadUnconfirmed,
     completedUpload,
+    uploading,
+    stopped,
+    stopUpload,
     statusText,
     posted,
     clearPreviewUrls,
@@ -370,6 +374,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
       <Show when={record() && !reviewVisible()}>
         <ActionFooterShell
           class="bg-background text-foreground"
+          bodyClass={uploading() ? "flex flex-col" : undefined}
           fullViewport
           header={
             <MobilePageHeader
@@ -379,28 +384,44 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
             />
           }
           footer={
-            <div class="mx-auto w-full max-w-md">
+            <div class="mx-auto grid w-full max-w-md gap-2">
               <Show
                 when={otherDestination()}
                 fallback={
-                  <Button
-                    class="w-full"
-                    disabled={busy()}
-                    loading={busy()}
-                    onClick={() => {
-                      if (completedUpload()) posted();
-                      else if (needsStartOver()) send({ type: "START_OVER" });
-                      else void publish();
-                    }}
+                  <Show
+                    when={!uploading()}
+                    fallback={
+                      <Button class="w-full" variant="outline" onClick={stopUpload}>
+                        Stop
+                      </Button>
+                    }
                   >
-                    {busy()
-                      ? "Uploading"
-                      : completedUpload()
+                    <Button
+                      class="w-full"
+                      disabled={busy()}
+                      loading={busy()}
+                      onClick={() => {
+                        if (completedUpload()) posted();
+                        else if (needsStartOver()) send({ type: "START_OVER" });
+                        else void publish();
+                      }}
+                    >
+                      {completedUpload()
                         ? "Home"
                         : needsStartOver()
                           ? "Start over"
                           : "Try again"}
-                  </Button>
+                    </Button>
+                    <Show when={stopped()}>
+                      <Button
+                        class="w-full"
+                        variant="ghost"
+                        onClick={() => send({ type: "START_OVER" })}
+                      >
+                        Start over
+                      </Button>
+                    </Show>
+                  </Show>
                 }
               >
                 <a
@@ -413,14 +434,33 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
             </div>
           }
         >
-          <div class="mx-auto grid w-full max-w-md gap-4 p-4">
-            <Show when={busy()}>
-              <Spinner label="Uploading video" />
-            </Show>
-            <p role={record()?.rejection ? "alert" : "status"}>
-              {statusText()}
-            </p>
-          </div>
+          <Show
+            when={uploading()}
+            fallback={
+              <div class="mx-auto grid w-full max-w-md gap-4 p-4">
+                <Show when={busy()}>
+                  <Spinner label="Checking your video" />
+                </Show>
+                <Show when={!busy()}>
+                  <p role={record()?.rejection ? "alert" : "status"}>
+                    {statusText()}
+                  </p>
+                </Show>
+              </div>
+            }
+          >
+            <div
+              aria-busy="true"
+              class="flex flex-1 flex-col items-center justify-center gap-4 px-6 py-12"
+              data-video-uploading
+              role="status"
+            >
+              <Spinner class="size-14 text-primary" decorative size="lg" />
+              <Type as="h2" variant="h3">
+                Uploading
+              </Type>
+            </div>
+          </Show>
         </ActionFooterShell>
       </Show>
     </section>

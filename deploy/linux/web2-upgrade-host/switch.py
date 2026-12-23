@@ -69,6 +69,8 @@ class Switch:
             require(self.h.owner_approved(), "owner_approval_needed_again")
             require(not self.h.approval_expired(), "last_moment_to_begin_passed")
             self.h.verify_owner()
+            self.h.check_live()
+            self.h.check_rewards()
             self.h.check_space()  # Last, right before the stop, and never after it.
         except Stop:
             if not self.h.active(self.web):
@@ -144,7 +146,8 @@ class Switch:
             self.replace(self.agent, "new")
             if not self.h.active(self.agent):
                 self.start(self.agent, "new")
-            if self.h.tool("upgrade"):
+            # The tool asks for a recent safe block once more, and may wait for it.
+            if self.h.tool("upgrade", "--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"])):
                 return "forward"
             state = self.h.status()
             if state["state"] == "idle":

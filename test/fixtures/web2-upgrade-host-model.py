@@ -39,9 +39,11 @@ class Server:
         self.on, self.boot, self.journal, self.moving = {WEB, AGENT}, 1, None, None
         self.phases, self.fail_at, self.always, self.cut, self.after = phases, fail_at, always, cut, after
         self.count, self.trace, self.lock, self.armed = 0, [], "service", False
-        self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2}, "/", Path("/")
+        self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2, "service": "/service.json"}, "/", Path("/")
         self.done["facts"] = self.facts
+        self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
+        self.live, self.payment, self.said = False, None, ""
 
     def effect(self, name, change):
         self.count += 1
@@ -83,8 +85,12 @@ class Server:
     def approval_expired(self): return self.expired
     def owner_approved(self): return "owner" in self.done
     def verify_owner(self): pass
+    check_rewards = host.Host.check_rewards
+    def helper(self, action, **_): return {"code": self.payment if action == "reward-payments" else None}
+    def check_live(self): switch.require(not self.live, "live_work_unfinished")
     def check_docker(self): pass
     def check_space(self): pass
+    def reachable(self): return False  # As behind some routers.
     def site_answers(self): return WEB in self.running and self.lock == "service"
     def sync_enablement(self): self.effect("sync", lambda: None)
     def arm(self): self.effect("arm", lambda: setattr(self, "armed", True))
@@ -160,6 +166,7 @@ class Server:
             self.effect(action + " ends", finish)
             return True
         assert self.running.get(AGENT) == "agent-2", "only the new agent can sign"
+        assert flags == ("--wait-for-chain-until", "1234567890123"), "the site would stay closed past the signed moment"
         if self.moving:
             return False
         if self.boot == 2:
@@ -184,8 +191,16 @@ class Owner:
 
 
 def command(server, *flags):
+    out = io.StringIO()
+    try:
+        return command_into(out, server, *flags)
+    finally:
+        server.said = out.getvalue()
+
+
+def command_into(out, server, *flags):
     with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
-          mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO())):
+          mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO())):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
 
@@ -272,6 +287,38 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("terminate " + WEB, s.trace)
         self.ends(s, 1)
 
+    def test_unfinished_live_work_costs_no_outage_and_no_approval(self):
+        s = Server()
+        s.live = True
+        self.assertEqual(command(s), 1)
+        self.assertNotIn("terminate " + WEB, s.trace)
+        self.assertTrue(s.owner_approved())
+        self.ends(s, 1)
+        s.live = False
+        self.assertEqual(command(s), 0)
+        self.ends(s, 2)
+
+    def test_an_open_prize_payment_costs_no_outage_and_no_approval(self):
+        s = Server()
+        s.payment = "web2_upgrade_old_reward_payment_in_flight"
+        self.assertEqual(command(s), 1)
+        self.assertNotIn("terminate " + WEB, s.trace)
+        self.assertTrue(s.owner_approved())
+        self.ends(s, 1)
+        s.payment = "web2_upgrade_reward_payment_state_unavailable"  # The tool decides.
+        self.assertEqual(command(s), 0)
+        self.assertIn("reward_payments_unknown", s.said)
+        self.ends(s, 2)
+
+    def test_the_old_version_returns_with_the_reason(self):
+        s = Server()
+        s.refuse.add("upgrade")  # As when a live began in the last moment.
+        s.done["refused"] = "web2_live_paid_capture_active"
+        self.assertEqual(command(s), 4)
+        self.ends(s, 1)
+        self.assertIn('"reason": "web2_live_paid_capture_active"', s.said)
+        self.assertIn("Repeat the command when it has ended", s.said)
+
     def test_an_old_service_that_keeps_its_lock_starts_again(self):
         s = Server()
         s.left = ["control-lock"]
@@ -297,6 +344,17 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(command(s), 5)
         self.assertEqual((s.stage(), s.armed), ("back", True))
         self.assertEqual(command(s, "--continue"), 4)
+        self.ends(s, 1)
+
+    def test_the_boot_unit_has_a_fixed_number_of_rounds_after_each_start(self):
+        s = Server(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        self.assertEqual(command(s), 5)
+        self.assertEqual([command(s, "--continue") for _ in range(8)], [5] * 6 + [1] * 2)
+        self.assertTrue(s.armed)
+        s.refuse.clear()
+        with mock.patch.object(cli, "boot_id", lambda: "the next start"):
+            self.assertEqual(command(s, "--continue"), 4)
         self.ends(s, 1)
 
     def test_a_restart_never_opens_the_page_or_begins_an_upgrade(self):

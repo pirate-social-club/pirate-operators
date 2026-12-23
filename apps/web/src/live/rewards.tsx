@@ -2,6 +2,7 @@
 import { createMemo, Show } from "solid-js";
 import { deviceRunsVerifierApp } from "../lib/verifier-device.ts";
 import { ErrorState } from "../ui/error-state.tsx";
+import { ListSkeleton } from "../ui/list-skeleton.tsx";
 import { Button, Type } from "../design-system.ts";
 import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
 import {
@@ -109,7 +110,8 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
               dir={statusAttrs.dir}
               title={t("unavailableTitle")}
               description={t("unavailableDescription")}
-              tone={wallet.authorityLost() ? "blocked" : "retryable"}
+              tone="failed"
+              page
               error
               primaryAction={wallet.authorityLost()
                 ? {
@@ -123,7 +125,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             />
           }
         >
-          <Type role="status">Loading wallets…</Type>
+          <ListSkeleton label="Loading wallets…" rows={3} />
         </Show>
       </Show>
       <Show when={presentation()}>

@@ -21,6 +21,9 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/activation-prepare":
     case "/api/web2/ens-check":
       return 180_000;
+    // Up to three reads of the ENS name, each with 30 seconds.
+    case "/api/names/save":
+      return 120_000;
     // Only exact enrollment actions share the hosted client's minute.
     case "/api/web2/prepare":
     case "/api/web2/resume-prepare":
