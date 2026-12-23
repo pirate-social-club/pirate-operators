@@ -202,18 +202,33 @@ test("a broadcaster waits, sees the settled price and still has to choose each p
 });
 
 test("a payer review waits for the reserved price and refuses a new one", async () => {
-  const ui = start(sponsor(payment), {
-    [reviewPath]: [wait("price_update"), wait("price_update"), [409, { error: "live_quote_changed" }]],
-  });
+  const script: Record<string, Reply[]> = {};
+  const ui = start(sponsor(payment), script);
   await advance();
+  script[reviewPath] = [wait("price_update"), wait("price_update"), [409, { error: "live_quote_changed" }]];
+  const before = ui.count(reviewPath);
   await ui.click("Connect wallet");
   await appears(() => /Getting the priceNothing was sent\./.test(ui.text()), "waiting for the price");
+  await advance(5_000);
   await advance(5_000);
   expect(ui.text()).toMatch(/This price changed/);
   expect(ui.button("Done")).toBeTruthy();
   expect(ui.button("Pay")).toBeUndefined();
   await advance(300_000);
-  expect(ui.count(reviewPath)).toBe(3);
+  expect(ui.count(reviewPath)).toBe(before + 3);
+});
+
+test("a price that is settling when the page opens is waited for, and Pay is offered after it", async () => {
+  const script: Record<string, Reply[]> = { [reviewPath]: [wait("price_update")] };
+  const ui = start(sponsor(payment), script);
+  await advance();
+  await advance(5_000);
+  expect(ui.text()).toContain("Checking your payment");
+  expect(ui.text()).not.toContain("Nothing was sent");
+  expect(ui.button("Pay")).toBeUndefined();
+  delete script[reviewPath];
+  await advance(5_000);
+  await appears(() => ui.button("Connect wallet"), "the way on");
 });
 
 test("the payer sees the old and new allowance before choosing to change it", async () => {

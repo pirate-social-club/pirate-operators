@@ -370,7 +370,7 @@ export function LiveOrder(props: {
       case "elsewhere": return props.share ? price(value) : notFound({ label: "Check again", press: current.again });
       case "working":
         if (step.on === "payment") return { mark: "waiting", title: "Checking your payment", detail: youCanLeave };
-        if (step.on === "price") return { mark: "waiting", title: "Getting the price", detail: "Nothing was sent." };
+        if (step.on === "price") return { mark: "waiting", title: "Getting the price", detail: step.asked ? undefined : "Nothing was sent." };
         if (step.on) return { mark: "waiting", title: "Confirm in your wallet", detail: step.on === "wallet" ? amount : undefined };
         return price(value, { label: "Pay" });
       case "offer": {

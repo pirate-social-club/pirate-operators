@@ -34,7 +34,7 @@ import {
   type RewardTokenTransfer,
 } from "../sponsored-send-ports.ts";
 import { checkRecipient } from "./winnings-send-model.ts";
-import { sameSendQuote } from "../quoted-send.ts";
+import { sameSendQuote, sendUnsettled } from "../quoted-send.ts";
 import type { WalletSendQuoteV1 } from "../contracts.ts";
 import type { RewardWalletOutcome } from "../../live/reward-wallet.ts";
 import { checkUntilAnswered, type Checking } from "../../../../../packages/page/check-until-answered.ts";
@@ -73,7 +73,7 @@ function sendResult(
   quiet: boolean,
 ): SendResult {
   const line = `${amount} to ${short(current.recipient_address)}`;
-  const { attempts, everDispatched } = current.intent.payment;
+  const { payment } = current.intent;
   switch (current.status) {
     case "confirmed":
       return { tone: "done", title: "Sent", line, final: true };
@@ -93,10 +93,10 @@ function sendResult(
   if (current.status === "submitted" || asked === "paying")
     return quiet ? unconfirmed : { tone: "waiting", title: "Sending", line };
   if (asked === "unanswered") return checking;
-  if (!everDispatched)
+  if (!payment.everDispatched)
     return { tone: "recoverable", title: "Not sent", line: `${line}. Nothing was sent.` };
   // One attempt without a definite refusal may still have reached the network.
-  if (attempts.length > 0 && attempts.every((each) => each.outcome === "cancelled"))
+  if (current.transaction_hash === null && !sendUnsettled(payment))
     return { tone: "recoverable", title: "Not sent", line: "You declined it in your wallet." };
   return checking;
 }
@@ -464,6 +464,7 @@ function SponsoredSendSheet(
         fresh.status,
       ) ||
       fresh.authorization === null ||
+      sendUnsettled(fresh.intent.payment) ||
       fresh.intent.payment.guardNonce !== current.intent.payment.guardNonce ||
       !sameSendQuote(fresh.intent.quote, current.intent.quote) ||
       fresh.chain_id !== current.chain_id ||
@@ -604,6 +605,18 @@ function SponsoredSendSheet(
         return;
       }
       if (!alive) return;
+      // Another tab prepared this send under its own quote. What is signed is
+      // that quote, so its numbers are reviewed first.
+      if (
+        reserved.status === "reserved" &&
+        reserved.recipient_address.toLowerCase() === to.address.toLowerCase() &&
+        reserved.amount_atomic === value.atomic.toString() &&
+        !sameSendQuote(reserved.intent.quote, quote()!)
+      ) {
+        setQuote(reserved.intent.quote);
+        setError("Another tab prepared this send. Check the fee.");
+        return;
+      }
       showRecord(reserved);
       setStep("status");
       if (reserved.status === "reserved" && reserved.verification_required) {

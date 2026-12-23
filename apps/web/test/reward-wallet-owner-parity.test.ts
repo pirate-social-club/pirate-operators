@@ -213,6 +213,67 @@ test("guarded adapter refuses changed nonce before MOSS; cancellation retains fr
   wallet.dispose();
   await assert.rejects(wallet.approveRecorded(record), /wallet_session_closed/);
 });
+test("a send that may have been opened is unknown in every tab and is not opened again", async () => {
+  const quote = sourceQuote(),
+    prepared = sourceIntent(quote);
+  const opened = (outcome: "opening" | "unknown" | "cancelled" | null, hash: string | null = null) => {
+    const next = structuredClone(prepared);
+    next.payment.state = "awaiting_signature";
+    next.payment.everDispatched = true;
+    next.payment.latestAttemptId = "attempt_other_tab";
+    next.payment.attempts = outcome === null ? [] : [{
+      attemptId: "attempt_other_tab", action: "pay", outcome, transactionHash: hash, createdAt: 1,
+    }];
+    return next;
+  };
+  let saved = prepared, begins = 0, calls = 0;
+  const unused = async () => { throw Error("unexpected"); };
+  const adapter: WalletSendAdapterV1 = {
+    schema: "pirate.wallet-send-adapter/1",
+    current: async () => structuredClone(saved),
+    quote: async () => quote,
+    prepare: unused,
+    begin: async (_id, attemptId) => {
+      begins++;
+      const next = opened("opening");
+      next.payment.latestAttemptId = attemptId;
+      next.payment.attempts.push({ ...next.payment.attempts[0]!, attemptId });
+      return next;
+    },
+    outcome: unused,
+    reconcile: unused,
+    cancel: unused,
+  };
+  const dependencies = mossSponsoredSendDependencies({
+    view: () => sourceWalletView,
+    adapter,
+    loadMoss: async () => ({
+      status: async () => ({ status: "connected", address: sourceSender, network: "testnet" }),
+      initialise: async () => {},
+      connect: async () => ({ address: sourceSender, network: "testnet" }),
+      open: async () => {},
+      callContract: async () => { calls++; return { status: "cancelled" }; },
+    }),
+  });
+  const reserve = () => dependencies.data.reserve(
+    rewardWalletIdentity(sourceWalletView), quote.recipient, quote.amountAtomic, "operation", quote);
+  const wallet = await dependencies.openWallet();
+  // This tab read the send before the other one opened it.
+  const early = await reserve();
+  assert.equal(early.status, "reserved");
+  for (const other of [opened("opening"), opened("unknown"), opened(null), opened("cancelled", "0x" + "ab".repeat(32))]) {
+    saved = other;
+    assert.equal((await reserve()).status, "review_required");
+    await assert.rejects(wallet.approveRecorded(early), /send_may_be_open/);
+  }
+  assert.deepEqual([begins, calls], [0, 0]);
+  // Declined without a transaction: nothing was sent, so it can be tried again.
+  saved = opened("cancelled");
+  assert.equal((await reserve()).status, "reserved");
+  await wallet.approveRecorded(early);
+  assert.deepEqual([begins, calls], [1, 1]);
+});
+
 test("an aborted hosted open, changed account or production chain never dispatches", async () => {
   let view: RewardWalletView = sourceWalletView,
     calls = 0;

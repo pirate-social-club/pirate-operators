@@ -398,6 +398,59 @@ test("the payer is told that the payment was not found, and Check again brings i
   expect(new Set(wallet.methods)).toEqual(new Set(["eth_accounts", "eth_chainId"]));
 });
 
+test("while the order cannot be read nothing offers to pay, whatever this browser asked before", async () => {
+  const slot = await storageSlot(order, payer);
+  const settling: Reply = [503, { error: "live_quote_settling", waitingFor: "price_update" }];
+  for (const stored of ["approve:?", "buy:?", "buy:" + purchaseHash]) {
+    for (const answer of [[503, {}], "lost", settling] as Reply[]) {
+      localStorage.setItem(slot, stored);
+      const wallet = stubWallet(() => null);
+      const script: Record<string, Reply[]> = { [reviewPath]: [answer] };
+      const ui = openPayment(script);
+      await appears(() => ui.calls.includes(reviewPath), "order read");
+      for (let waited = 0; waited < 100_000; waited += 5_000) {
+        await advance(5_000);
+        expectNothingToPay(ui.button);
+        expect(ui.text()).not.toContain("Nothing was sent");
+      }
+      expect(wallet.methods).toEqual([]);
+      delete script[reviewPath];
+      await ui.click(ui.button("Check again") ? "Check again" : "Try again");
+      if (stored === "approve:?") await appears(() => ui.button("Pay")?.disabled === false, "the order again");
+      else {
+        await appears(() => ui.line() === (stored === "buy:?" ? notFound : checking), stored);
+        expectNothingToPay(ui.button);
+      }
+      expect(wallet.sends).toEqual([]);
+      unmount();
+      vi.useRealTimers();
+    }
+  }
+});
+
+test("a price that settles after an unanswered approval does not say that nothing was sent", async () => {
+  localStorage.setItem(await storageSlot(order, payer), "approve:?");
+  stubWallet(() => null);
+  const script: Record<string, Reply[]> = {};
+  const ui = openPayment(script);
+  await appears(() => ui.button("Pay")?.disabled === false, "pay offered");
+  script[reviewPath] = [[503, { error: "live_quote_settling", waitingFor: "price_update" }]];
+  await ui.click("Pay");
+  await appears(() => ui.text().includes("Getting the price"), "the wait");
+  expect(ui.text()).not.toContain("Nothing was sent");
+});
+
+test("a tab that comes back into view sees what another tab asked of the wallet", async () => {
+  const wallet = stubWallet(() => null);
+  const ui = openPayment();
+  await appears(() => ui.button("Pay")?.disabled === false, "pay offered");
+  localStorage.setItem(await storageSlot(order, payer), "buy:?");
+  document.dispatchEvent(new Event("visibilitychange"));
+  await appears(() => ui.line() === notFound, "the other tab's request");
+  expectNothingToPay(ui.button);
+  expect(wallet.sends).toEqual([]);
+});
+
 test("a price that had already expired is only checked", async () => {
   localStorage.setItem(await storageSlot(order, payer), "buy:" + purchaseHash);
   const funding = {

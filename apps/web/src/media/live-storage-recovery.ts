@@ -37,6 +37,10 @@ export async function pendingStoragePurchase(order: string, payer: string) {
   return { action: "unknown" } as const;
 }
 
+/** Something was asked of the wallet for this order, whatever became of it. */
+export const askedBefore = async (order: string, payer: string) =>
+  localStorage.getItem(await storageSlot(order + ":" + payer.toLowerCase())) !== null;
+
 export function createRecoveryWallet(options: WalletOptions, browser?: RecoveryBrowser) {
   const { provider, reviewed } = options;
   const payer = options.payer.toLowerCase();

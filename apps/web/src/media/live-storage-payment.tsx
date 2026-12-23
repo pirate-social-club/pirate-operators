@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
 import { CheckoutUnavailable, stillSettling, whileSettling, type LiveCheckout } from "../live/live-checkout.ts";
 import { sponsorReview, type MountedFunding } from "./live-storage-review.ts";
-import { createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
+import { askedBefore, createRecoveryWallet, pendingStoragePurchase } from "./live-storage-recovery.ts";
 import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-wallet.ts";
 
 export const transactionHref = (hash: string) => "https://gnosisscan.io/tx/" + hash;
@@ -65,7 +65,9 @@ const problems = {
   unknown: { ...unsure("Couldn’t find your payment", "Don’t pay again."), sent: true },
 };
 /** An approval nobody could follow to its end. It is not known to have failed. */
-export const approvalUnknown = unsure("Couldn’t check the approval", "Check your wallet.");
+export const approvalUnknown: PayProblem = { ...unsure("Couldn’t check the approval", "Check your wallet."), sent: true };
+/** The order could not be read, so an earlier request may exist. */
+const unread = unsure("Couldn’t check this payment", "Check it before you pay.");
 
 type Spend = "approve" | "buy";
 export type PayStep =
@@ -73,7 +75,7 @@ export type PayStep =
   | { kind: "looking"; again?: boolean }
   | { kind: "ready" }
   /** Reading the order, or a request is open in the wallet. */
-  | { kind: "working"; on?: "payment" | "price" | "connect" | "wallet" }
+  | { kind: "working"; on?: "payment" | "price" | "connect" | "wallet"; asked?: boolean }
   | { kind: "offer"; action: Spend; feeWei: bigint; replaces?: bigint }
   | { kind: "approval"; hash: string; stopped: boolean }
   /** The service offers this account nothing to pay here. */
@@ -190,14 +192,16 @@ export function createStoragePayer(props: PayProps) {
     const before = step();
     const asked = before.kind === "problem" && before.about === problems.no_wallet;
     // After a request without an answer the price stays away until that is known.
-    const sent = before.kind === "problem" && before.about.sent;
+    const sent = (before.kind === "problem" && before.about.sent) ||
+      (!!reviewed && await askedBefore(reviewed.funding.review!.order, props.payer));
+    if (lifetime.signal.aborted) return;
     settled({ kind: "working", on: sent ? "payment" : undefined });
     // A payment made elsewhere counts, so the service is asked first.
     if (!await props.look()) { looking(); return; }
     let order: WalletOrder;
     try {
       order = await whileSettling(() => load(lifetime.signal), lifetime.signal,
-        message => { if (message) setStep({ kind: "working", on: "price" }); });
+        message => { if (message) setStep({ kind: "working", on: "price", asked: sent }); });
     } catch (error) {
       if (lifetime.signal.aborted) return;
       if (!refused(error)) problem(stillSettling(error) ? problems.settling : problems.unavailable);
@@ -249,14 +253,15 @@ export function createStoragePayer(props: PayProps) {
     const mine = ++turn;
     const over = () => mine !== turn || running || lifetime.signal.aborted || !props.canPay();
     if (over()) return;
-    if (!reviewed) {
-      try {
-        const order = await load(lifetime.signal);
-        if (over() || await known(order)) return;
-      } catch (error) {
-        // Any other failure: Pay reads the order again before it goes on.
-        if (over() || refused(error)) return;
-      }
+    try {
+      // Another tab may have asked the wallet since, so the mark is read each time.
+      const order = reviewed ?? await whileSettling(() => load(lifetime.signal), lifetime.signal,
+        message => { if (message && !over()) setStep({ kind: "looking", again: true }); });
+      if (over() || await known(order)) return;
+    } catch (error) {
+      // Without the order nobody knows of an earlier request: no Pay.
+      if (!over() && !refused(error)) problem(stillSettling(error) ? problems.settling : unread);
+      return;
     }
     const found = await connected();
     if (over()) return;
@@ -371,6 +376,7 @@ export function createStoragePayer(props: PayProps) {
         settled({ kind: "looking", again: true });
       }
       if (now.kind !== "problem") return;
+      if (!reviewed) { settled({ kind: "looking", again: true }); return; }
       if (now.about === problems.account || now.about === problems.chain) looking();
       else void pay();
     },

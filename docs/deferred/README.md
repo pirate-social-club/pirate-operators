@@ -44,7 +44,7 @@ These are testnet research and expanded-release inputs. They establish no live d
 
 - [Supplemental song alignment](song-alignment.md)
 - [Portable storage boundary](storage-provider-boundary.md)
-- [A replaced storage payment in the payer’s wallet](live-storage-replaced-transaction.md)
+- [Wallet payments: known gaps for after launch](wallet-payments-after-launch.md)
 
 These are supporting design inputs, not deployed service commitments.
 ## Deferred Linux delivery acceptance

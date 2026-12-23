@@ -23,18 +23,35 @@ afterEach(() => {
 
 type Phase = "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready" | "failed";
 
+const word = (value: bigint) => value.toString(16).padStart(64, "0");
+const postage = "0x45a1502382541cd610cc9068e88727426b696293";
+const total = 60_744_323_762_749_440n, perChunk = total >> 21n;
+const review = {
+  community, payer, owner: "0x" + "e1".repeat(20), order: "0x" + "e2".repeat(32),
+  token: "0xdbf3ea6f5bee45c02255b2c26a16f300502f68da", perChunk: String(perChunk), total: String(total),
+  depth: 21, bucketDepth: 16, immutable: true,
+  approval: "0x095ea7b3" + word(BigInt(postage)) + word(total),
+  purchase: "0x5239af71" + word(BigInt("0x" + "e1".repeat(20))) + word(perChunk) + word(21n) + word(16n) +
+    "e2".repeat(32) + word(1n),
+};
+
 async function order(...phases: Phase[]) {
+  const expiresAtMs = Date.now() + 600_000;
   const reads: { call: string; signal: AbortSignal }[] = [];
   const state = { open: 0, most: 0, hold: undefined as Promise<void> | undefined, session: true };
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input), location.origin).pathname;
     if (path.startsWith("/api/public/live-payment/")) return Response.json({ funding: {
       method: "contract", network: "Gnosis", community, amountDisplay: "6.0744323762749440 xBZZ",
-      contractAddress: "0x45a1502382541cd610cc9068e88727426b696293", expiresAtMs: Date.now() + 600_000,
-      phase: "review", transactions: [],
+      contractAddress: postage, expiresAtMs, phase: "review", transactions: [],
     } });
     // The order is read once before Pay is offered. It is not a payment check.
-    if (path.startsWith("/api/live/payment-review/")) return Response.json({}, { status: 503 });
+    if (path.startsWith("/api/live/payment-review/")) return Response.json({
+      handle: path.split("/").at(-1), chainId: 100, funding: {
+        method: "contract", network: "Gnosis", community, amountDisplay: "6.0744323762749440 xBZZ",
+        contractAddress: postage, expiresAtMs, phase: "review", transactions: [], review: { ...review, payer: who() },
+      },
+    });
     // Anything other than a confirmation, such as a reservation or wallet order, is also recorded.
     reads.push({ call: init?.method + " " + path, signal: init!.signal! });
     const phase = phases[Math.min(reads.length, phases.length) - 1]!;

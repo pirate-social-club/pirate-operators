@@ -514,15 +514,13 @@ for (const role of ["payer", "other"] as const) {
     const {calls} = await wallet(page);
     state.drift = true;
     await visit(page, role, payment);
-    if (role === "payer") {
-      await button(page, "Pay").click();
-      await expect(page.getByRole("alert")).toContainText(couldNotCheck);
-    } else await expect(page.getByRole("alert")).toContainText("Couldn’t find this payment");
+    await expect(page.getByRole("alert")).toContainText(
+      role === "payer" ? "Couldn’t check this payment" : "Couldn’t find this payment");
     await expectNothingToPay(page);
     for (const secret of [owner, order, review.approval, review.purchase])
       await expect(page.locator("body")).not.toContainText(secret);
-    // The payer's own wallet says who is connected. Nothing else is read or asked.
-    expect(calls.map(call => call.method)).toEqual(role === "payer" ? ["eth_accounts", "eth_chainId"] : []);
+    // Without an order that can be trusted the wallet is not read or asked.
+    expect(calls).toEqual([]);
   });
 }
 
