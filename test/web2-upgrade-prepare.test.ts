@@ -360,6 +360,45 @@ function createReleaseEntries(input: {
   return map;
 }
 
+function addListenerPage(entries: Map<string, { content: Buffer; mode: number }>) {
+  for (const [name, text] of [
+    ["boot.js", "// boot\n"],
+    ["inventory.json", '{"schema":"pirate.listener-bundle/1"}\n'],
+    ["pack-listener.mjs", "// pack\n"],
+  ] as const) entries.set("listener/" + name, { content: Buffer.from(text), mode: 0o444 });
+}
+
+/** What the release build records, written out here so that preparation is not
+ * compared with itself. Only the per-build absolute paths are dropped. */
+function releaseBuildInputsDigest(raw: string): string {
+  const doc = JSON.parse(raw);
+  const by = (key: string) => (a: Record<string, string>, b: Record<string, string>) =>
+    a[key]!.localeCompare(b[key]!);
+  const rows = (list: Record<string, string>[], key: string) =>
+    list.map((row) => ({ [key]: row[key], sha256: row.sha256 }) as Record<string, string>).sort(by(key));
+  return canonicalDigest({
+    sourceHead: doc.sourceHead,
+    sourceTree: doc.sourceTree,
+    profile: doc.profile,
+    backendModules: rows(doc.backendModules, "output"),
+    toolchainModules: doc.toolchainModules
+      .map((row: Record<string, string>) => ({
+        output: row.output, sha256: row.sha256, executable: Boolean(row.executable),
+      }))
+      .sort(by("output")),
+    wizardFiles: rows(doc.wizardFiles, "path"),
+    ...(doc.listenerFiles ? { listenerFiles: rows(doc.listenerFiles, "path") } : {}),
+    nativeModules: rows(doc.nativeModules, "output"),
+    nodeSha256: doc.node.sha256,
+    nativeSha256: doc.native.sha256,
+    schemaSha256: doc.schema.sha256,
+    migrations: doc.migrations,
+    web2Schema: doc.web2Schema,
+    actorModules: doc.actorModules,
+    licenses: doc.licenses,
+  });
+}
+
 function summarizeReleaseEntries(
   entries: Map<string, { content: Buffer; mode: number }>,
 ) {
@@ -411,6 +450,10 @@ interface SyntheticFixtureOptions {
   bee?: { source?: string };
   /** Release notes shipped with the installed and the new release. */
   notes?: { prior?: string; candidate?: string };
+  /** Which release carries the ENS page. The candidate's build inputs can also
+   * leave a page file out, name another digest for it, or have an empty list
+   * without a page. */
+  listener?: { prior?: boolean; candidate?: "listed" | "unlisted" | "changed" | "empty" };
   priorGeneration?: number;
   priorMaintenance?: NativeGraph["maintenanceConfiguration"];
   originalGeneration?: number;
@@ -481,6 +524,7 @@ async function createSyntheticFixture(
   });
   if (opts.notes?.prior !== undefined)
     priorEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.prior), mode: 0o444 });
+  if (opts.listener?.prior) addListenerPage(priorEntries);
   const priorSummary = summarizeReleaseEntries(priorEntries);
 
   const candidateEntries = createReleaseEntries({
@@ -495,6 +539,7 @@ async function createSyntheticFixture(
   }
   if (opts.notes?.candidate !== undefined)
     candidateEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.candidate), mode: 0o444 });
+  if (opts.listener?.candidate && opts.listener.candidate !== "empty") addListenerPage(candidateEntries);
   const candidateSummary = summarizeReleaseEntries(candidateEntries);
 
   if (opts.candidateLegacy17Key) {
@@ -1131,6 +1176,21 @@ async function createSyntheticFixture(
           sha256: candidateSummary.files["wizard/index.html"]!,
         },
       ],
+      ...(opts.listener?.candidate
+        ? {
+            listenerFiles: [...candidateEntries.keys()]
+              .filter((rel) => rel.startsWith("listener/"))
+              .filter((rel) => opts.listener!.candidate !== "unlisted" || rel !== "listener/boot.js")
+              .sort((a, b) => a.localeCompare(b))
+              .map((rel) => ({
+                source: join(prefixPath, rel),
+                path: rel.slice("listener/".length),
+                sha256: opts.listener!.candidate === "changed" && rel === "listener/boot.js"
+                  ? "0".repeat(64)
+                  : candidateSummary.files[rel]!,
+              })),
+          }
+        : {}),
       nativeModules: [
         {
           path: join(prefixPath, "miniflare/database.worker.js"),
@@ -2622,6 +2682,49 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       /web2_prepare_build_inputs_digest_mismatch/,
     );
     await writePrivateFile(fx.pairedBuild.buildInputsFile, origInputs);
+  });
+
+  it("upgrades a site to its first release with the ENS page and counts every page file", async (t) => {
+    const prepare = async (listener: SyntheticFixtureOptions["listener"]) => {
+      const fx = await createSyntheticFixture({ listener });
+      t.after(() => fx.cleanup());
+      const outcome = await prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+      const diff = await readPrivateJSON<Web2UpgradeReviewDiff>(outcome.outputPaths.reviewDiffFile);
+      const recorded = releaseBuildInputsDigest(await readFile(fx.primaryBuild.buildInputsFile, "utf8"));
+      // The digest that the release build wrote and that the approver signed for.
+      assert.equal(diff.reproducibleBuild.normalizedBuildInputsDigest, recorded);
+      return recorded;
+    };
+    const without = await prepare(undefined);
+    const first = await prepare({ candidate: "listed" });
+    assert.notEqual(first, without);
+    assert.equal(await prepare({ prior: true, candidate: "listed" }), first);
+  });
+
+  it("refuses a release whose ENS page files differ from its build inputs", async (t) => {
+    for (const candidate of ["changed", "unlisted", "empty"] as const) {
+      const fx = await createSyntheticFixture({ listener: { candidate } });
+      t.after(() => fx.cleanup());
+      await assert.rejects(
+        prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME }),
+        /web2_prepare_build_inputs_archive_mismatch/,
+        candidate,
+      );
+    }
+  });
+
+  it("goes back to a release without the ENS page only on a site without an ENS name", async (t) => {
+    const prepare = async (options: SyntheticFixtureOptions) => {
+      const fx = await createSyntheticFixture({ listener: { prior: true }, ...options });
+      t.after(() => fx.cleanup());
+      return prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    };
+    assert.ok((await prepare({})).planDigest);
+    // The server could no longer pack or renew the page under the owner's name.
+    await assert.rejects(
+      prepare({ ensMirrorAdmissionFile: "/srv/pirate/ens-mirror-admission.json" }),
+      /web2_prepare_listener_removed/,
+    );
   });
 
   it("accepts the ENS mirror key only in the shape the installed service accepts", async (t) => {
