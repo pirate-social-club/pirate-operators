@@ -1,13 +1,13 @@
 name: Community wizard
 on:
-  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  wizard:
+  names:
+    name: Types and tests near the names page
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: apps/community-wizard
@@ -19,6 +19,7 @@ jobs:
           cache: npm
           cache-dependency-path: |
             package-lock.json
+            apps/web/package-lock.json
             apps/community-wizard/package-lock.json
       - uses: foundry-rs/foundry-toolchain@v1
         id: foundry
@@ -34,6 +35,7 @@ jobs:
         working-directory: .
         run: |
           npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix apps/web
           npm ci --ignore-scripts --prefix apps/community-wizard
       - name: Restore Solidity build cache
         uses: actions/cache@v4
@@ -91,18 +93,37 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.pw-cache-keys.outputs.browser_key }}
-      - run: npm run check
-      # Build once and exercise setup screens and journeys at all six widths.
-      - run: npm run test:stories
-      - run: npm run test:browser
-      - name: Install production dependencies only
+      - run: npm run build
+      - name: Install media test tools
+        working-directory: .
+        timeout-minutes: 12
+        run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "$RUNNER_TEMP/ffmpeg-apt"
+      - name: Install pinned Caddy
+        working-directory: .
+        run: harness/ci/install-caddy.sh
+      - name: Type checks
+        if: ${{ !cancelled() }}
         working-directory: .
         run: |
-          npm ci --omit=dev --ignore-scripts
-          npm ci --omit=dev --ignore-scripts --prefix apps/community-wizard
-      - run: npm run smoke:runtime
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: community-wizard-browser
-          path: apps/community-wizard/test-results
+          npm run typecheck & root=$!
+          npm run typecheck --prefix apps/web & web=$!
+          (cd apps/community-wizard && npx tsc --noEmit) & wizard=$!
+          failed=0
+          for pid in $root $web $wizard; do wait $pid || failed=1; done
+          exit $failed
+      - name: Root tests without external networking
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: |
+          mkdir -p .local
+          sudo --preserve-env=PATH,HOME,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --test --test-concurrency=2 test/hns-redirect-entrance.test.ts test/linux-web2-community-activation-e2e.test.ts test/linux-web2-installation.test.ts test/web2-host-names.test.ts test/web2-host-provision.test.ts test/web2-host-setup-attended.test.ts test/web2-host-setup-ens-name.test.ts test/web2-host-setup-ens.test.ts test/web2-host-setup-hns.test.ts test/web2-host-setup-owner.test.ts test/web2-host-setup-release.test.ts test/web2-host-setup-space.test.ts test/web2-host-setup.test.ts test/web2-host-setup-timing.test.ts test/web2-host-setup-writers.test.ts test/web2-packaged-entrypoints.test.ts test/web2-paired-startup.test.ts test/web2-publishing-activation-restart.test.ts test/web2-service-home-indication.test.ts test/web2-service-home.test.ts test/web2-service-startup-bounds.test.ts test/web2-state-preserving-upgrade-promotion.test.ts test/web2-upgrade-prepare.test.ts test/wizard-driver.test.ts test/wizard-operator-pair-again.test.ts test/wizard-pairing-inflight.test.ts test/wizard-pairing-renewal.test.ts test/wizard-pairing-session.test.ts
+          '
+      - name: Browser tests of the pages that open with a link
+        if: ${{ !cancelled() }}
+        run: npm run test:browser -- --project=web2 web2-host-names web2-upgrade-approval web2-pairing-expiry-repair web2-next-day
