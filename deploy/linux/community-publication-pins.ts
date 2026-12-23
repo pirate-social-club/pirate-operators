@@ -1,5 +1,5 @@
 import type { VideoRole } from "../../packages/community-media/video-pin.ts";
-import { removeSongPin, type EarlyPinAuthority } from "./community-early-pins.ts";
+import { openRemoval, removeSongPin, type EarlyPinAuthority } from "./community-early-pins.ts";
 import { videoPins, videoPinSchema } from "./community-video-pins.ts";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
@@ -281,6 +281,13 @@ export async function openCommunityPinExecutor(
           },
           mode,
           async () => {
+            // A removal whose answer was lost can still arrive, and would take
+            // this file away. Nothing is sent before a repeat has finished it.
+            insist(
+              !(await openRemoval(db as unknown as D1Database, intent.uri)),
+              "community_pin_removal_open",
+              503,
+            );
             const live = await input.vault.status();
             insist(
               live?.generation === generation &&

@@ -407,14 +407,15 @@ export async function advanceEnrollment(
     if (r.state === "verification_unknown") {
       const retained = await deps.recoverVerification(r);
       if (retained) return await finishVerification(retained);
-      // The check only listens, so it is asked again, without an end, while our
-      // finished file is listed. With no file the song ends after an hour. A
-      // file that is being processed again may still succeed, so it waits.
+      // The check only listens, so it is asked again while our finished file is
+      // listed. With no file the song ends after an hour, and so it does an hour
+      // after the last repeat. A file that is being processed again waits.
       const again = await store.repeatCheck(r);
       if (!again.due) return "waiting";
       found = await look();
       if (found.outcome === "none" && again.anHour) return await unanswered();
       if (found.outcome !== "exact" || found.file.state === "processing") return "waiting";
+      if (again.usedUp && again.anHour && found.file.state === "ready") return await unanswered();
       r = await store.transition(r, "processing", { reason: CHECK_REPEATED });
     }
     if (r.state !== "processing") return "waiting";

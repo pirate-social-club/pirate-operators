@@ -7,7 +7,8 @@
 // - a file is sent twice, at the next look, after a restart or in its own step;
 // - the song is posted or shown before the catalog is ready;
 // - a song that can never be posted leaves its files public;
-// - the removal takes a file that another song of the same recording needs.
+// - the removal takes a file that another song of the same recording needs;
+// - a removal without an answer lands after another song has stored the file.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
@@ -173,5 +174,42 @@ test("a song the site ends while its recording is still being entered is cancell
   assert.equal((await f.recognitionSnapshot(jobId)).reservation.state, "cancelled");
   const again = await f.publish(owner);
   assert.equal(again.job.phase, "published");
+});
+
+test("a file is stored again only after its removal without an answer is over, also after a restart", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login(), { jobId } = await identifiedSong(f, owner);
+  await deliver(f, jobId);
+  const audio = f.sentPins().find((pin) => pin.type === "audio/mpeg")!.uri, cid = audio.slice(7);
+  const sent = () => f.sentPins().filter((pin) => pin.uri === audio).length;
+  assert.equal(sent(), 1);
+  await f.cancelRecognition(jobId);
+  assert.equal((await deliver(f, jobId)).phase, "failed");
+  f.loseNextRemoval(audio);
+  await communityScheduled(f.application.env).catch(() => {});
+  assert.ok(f.chain.contents.has(cid));
+  assert.ok((await pins(f, jobId)).some(([step, status]) => step === "pin_audio" && status === "confirmed"), "the removal is still open");
+
+  // Its author posts the same recording again while the removal is under way.
+  let met = false;
+  const again = await f.publish(owner, { deliver: async (id, run) => {
+    await run();
+    if (met || !(await pins(f, id)).some(([step, status]) => step === "pin_audio" && status === "uncertain")) return;
+    met = true;
+    assert.equal(sent(), 1, "not sent while the removal is open");
+    await f.restartLocalPinner!();
+    await run();
+    assert.equal(sent(), 1, "nor after a restart");
+    // The removal lands late, and the next look finds that it is over.
+    assert.ok(f.chain.contents.delete(cid));
+    await communityScheduled(f.application.env).catch(() => {});
+    assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
+  } });
+  assert.ok(met, "the second song never met the open removal");
+  assert.equal(again.job.phase, "published");
+  assert.equal(sent(), 2);
+  assert.ok(f.chain.contents.has(cid));
   await f.assertPublicSong(again);
 });

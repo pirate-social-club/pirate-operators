@@ -221,6 +221,11 @@ for (const [name, answer, alter] of [
     assert.deepEqual([seen.status, seen.reason, seen.reservationId], ["blocked", "catalog_effect_uncertain", song.id]);
     await unchangedAfter(s, () => resolve(s, seen), "recognition_recovery_not_resolvable");
     assert.equal(s.sent.uploads, 1);
+    if (!alter) return;
+    // The operator cannot decide it. The service ends it, an hour after the failure.
+    await s.f.runShared(song.id);
+    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["held", null]);
+    assert.ok((await s.read("gate_events")).some(e => e.kind === "resolved" && e.reason === "catalog_unclear" && e.holder === song.id));
   } finally { await s.f.dispose(); }
 });
 
