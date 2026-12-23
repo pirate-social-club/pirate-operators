@@ -593,8 +593,12 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
       else return route.fulfill({ status: 409, json: { code: "web2_activation_transaction_required", error: "" } });
       await route.fulfill({ json: await answer() });
     });
+    // The wallet never answers here, so only closing the window ends an approval.
+    await context.route("https://account.megaeth.com/**", (route) =>
+      route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
     const approval = heading("Turn on Study, Karaoke, and Dance");
-    const live = heading("Your community is live");
+    // What follows a finished approval 4.
+    const next = heading("Connect Telegram");
     const approve = page.getByRole("button", { name: "Approve", exact: true });
 
     // The normal way: preparing has read the chain, so nothing is read again.
@@ -623,17 +627,19 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     // It closes early although the approval was sent: setup finishes with it.
     active = true;
     await closeEarly();
-    await expect(live).toBeVisible({ timeout: 15_000 });
+    await expect(next).toBeVisible({ timeout: 15_000 });
     await expect(approve).toHaveCount(0);
     expect(asked).toHaveLength(4);
 
     // The same when the page is opened again before setup knew of it.
     finished = false;
     await page.reload();
-    await expect(live).toBeVisible({ timeout: 15_000 });
+    await expect(next).toBeVisible({ timeout: 15_000 });
     expect(asked.slice(1).every((action) => action === "activation-reconcile")).toBe(true);
     expect(asked).toHaveLength(5);
     expect(context.pages()).toHaveLength(1);
+    await skipTelegramStep(page);
+    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.close();
