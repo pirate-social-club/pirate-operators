@@ -17,7 +17,7 @@ export async function activatedHost(
     publisher?: `0x${string}`;
     beforeExpiry?: boolean;
     foreground?: boolean;
-    practice?: boolean;
+    practice?: boolean | "learning";
     prebound?: boolean;
     wrongSigner?: boolean;
     safeBlock?: string;

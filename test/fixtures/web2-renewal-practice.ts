@@ -6,7 +6,11 @@ import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
 import type { Web2PrivatePracticePolicySelection } from "../../deploy/linux/web2-private-practice-release.ts";
 import type { LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 
-export function renewalPractice(draft: LinuxWeb2Draft, stateBase: string) {
+export function renewalPractice(
+  draft: LinuxWeb2Draft,
+  stateBase: string,
+  withDance = true,
+) {
   const {
     directory,
     postsContract: posts,
@@ -103,5 +107,6 @@ export function renewalPractice(draft: LinuxWeb2Draft, stateBase: string) {
       publisherKeyFile: join(stateBase, "dance-pub.key"),
     },
   };
+  if (!withDance) delete template.dance;
   return template;
 }
