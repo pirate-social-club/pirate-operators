@@ -246,7 +246,7 @@ export const Review: Story = {
       new File([new Uint8Array(8)], "take.mp4", { type: "video/mp4" }),
     );
     await button(canvasElement, "Post");
-    await expect(within(canvasElement).getByText("Review", { selector: "h1, h2, div, span, p" })).toBeInTheDocument();
+    await expect(within(canvasElement).getByRole("heading", { name: "Review" })).toBeInTheDocument();
   },
 };
 
