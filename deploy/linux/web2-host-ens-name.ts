@@ -1,4 +1,4 @@
-/** The ENS name of a first installation. Setup asks Ethereum once where the
+/** The ENS name of an installation. Setup asks Ethereum once where the
  * name points, before anything is signed. A name that already uses an IPNS key
  * keeps that key: the operator must name it, and then no key can be created.
  * This only reads. The owner alone changes the name, in the ENS app. */

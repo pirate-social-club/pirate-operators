@@ -61,7 +61,8 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
     code === "ens_mirror_publish_unavailable"
       ? "The last renewal failed. The server tries again."
       : code && ENS_FAILED[code];
-  if (!view.publishedStale) return reason || undefined;
+  // With a known validity the page already says that the name may have stopped.
+  if (!view.publishedStale || view.validForSeconds !== undefined) return reason || undefined;
   return ["This name may no longer open your page.", reason].filter(Boolean).join(" ");
 }
 

@@ -480,7 +480,8 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await expect(row).toContainText("Published");
     await expect(row).not.toContainText("Connected");
     await open();
-    await expect(page.getByText("This name may no longer open your page.")).toBeVisible();
+    await expect(page.getByText("This name may have stopped working.")).toBeVisible();
+    await expect(page.getByText("This name may no longer open your page.")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Publish update", exact: true })).toBeEnabled();
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

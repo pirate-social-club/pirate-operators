@@ -6,11 +6,14 @@
 // 4. A later run signs again, reuses the page of another choice, or trips over
 //    an interrupted run.
 // 5. The name can change after the reviewer got the files, or is fixed before.
+// 6. An upgrade moves the site to another name or key, trusts the server's own
+//    record blindly, or touches the page that the server still renews.
 // Every name and key is invented. The packer is a stand-in, so apps/web's own
 // tests prove the page. The host key and its signature are real.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { generateKeyPairSync } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -18,10 +21,12 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
+import { create as createDigest } from "multiformats/hashes/digest";
 import { identity } from "multiformats/hashes/identity";
+import { signRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
-import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
+import { ownEnsPages, prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
 import { ensHost as host, hostname, installationId, communityId, sourceHead } from "./fixtures/web2-host-ens.ts";
 
 const run = promisify(execFile);
@@ -71,7 +76,7 @@ except m.Stop as stop: print(json.dumps(stop.report))`, file);
     assert.deepEqual(await load({ ensName, ensRpcUrl }), { error: "download_url_invalid" }, String(ensRpcUrl));
 });
 
-const points = (content: { kind: "none" } | { kind: "ipns"; ipns: string }) =>
+const points = (content: { kind: "none" | "other" } | { kind: "ipns"; ipns: string }) =>
   (request: Parameters<typeof hostEnsName>[0]) => hostEnsName(request, async () => content);
 
 test("one page is packed and signed for the chosen name, and a later run finds it again", async t => {
@@ -143,6 +148,103 @@ test("nothing is packed or signed without a clear answer, for another key, or fr
   assert.equal(body.ensConfig.allowCreate, false);
   assert.equal(body.ensConfig.expectedIpns, ipns);
   assert.equal(body.ensConfig.keyLabel, "my-listener");
+});
+
+/** A site after its first installation, and the same host with the next release. */
+async function installedSite(t: TestContext, key?: { label: string; ipns: string }) {
+  const f = await host(t);
+  const made = await prepareHostEns({ ...f.request, ...(key ? { ensKey: key } : {}) }, points({ kind: "none" }));
+  assert(made.state === "ready");
+  await f.bootstrap(f.files, "e".repeat(40));
+  const { ensName: _name, communityId: _community, ...request } = f.request;
+  const upgrade = (change: object, answer: (request: Parameters<typeof hostEnsName>[0]) => ReturnType<typeof hostEnsName>, publishedIpns?: string) =>
+    prepareHostEns({ ...request, installed: { admissionFile: made.admissionFile, ...(publishedIpns ? { publishedIpns } : {}) }, ...change }, answer);
+  const admitted = async (admissionFile: string) => (await readSignedWeb2EnsMirrorAdmission({ admissionFile, optional: false, trust: f.trust,
+    installationId, canonicalOrigin: "https://" + hostname }))!;
+  return { ...f, made, upgrade, admitted };
+}
+const unasked = async () => assert.fail("Ethereum is not asked");
+const otherIpns = CID.createV1(0x72, identity.digest(Uint8Array.from([8, 1, 18, 32, ...Array(32).fill(9)]))).toString(base36);
+
+test("an upgrade packs the new page for the installed name and leaves the installed page alone", async t => {
+  const key = { label: "my-listener", ipns }, f = await installedSite(t, key), before = await f.admitted(f.made.admissionFile);
+  const bytes = () => Promise.all([f.made.admissionFile, before.carFile].map(path => readFile(path)));
+  const kept = await bytes();
+  const next = await f.upgrade({}, unasked, ipns);
+  assert(next.state === "ready" && next.admissionFile !== f.made.admissionFile);
+  assert.deepEqual({ ...next, admissionFile: "" }, { state: "ready", ensName, admissionFile: "", rootCid: f.rootCid, ownPages: [f.rootCid] });
+  const after = await f.admitted(next.admissionFile);
+  assert.deepEqual(after.ensConfig, before.ensConfig);
+  assert.equal(after.receipt.sourceCommit, "e".repeat(40));
+  assert.equal(after.receipt.expectedCommunityId, communityId);
+  assert.notEqual(after.carFile, before.carFile);
+  assert.deepEqual(await bytes(), kept);
+  assert.deepEqual(await f.upgrade({ ensName, ensKey: key, communityId }, unasked), next, "the same choices find it again");
+  assert.equal(await f.packed(), 2);
+
+  // Another address for Ethereum is allowed, another name or key is not.
+  const moved = await f.upgrade({ ensRpcUrl: "https://ens-rpc.example/v1" }, unasked);
+  assert(moved.state === "ready");
+  assert.deepEqual((await f.admitted(moved.admissionFile)).ensConfig, { ...before.ensConfig, rpcUrl: "https://ens-rpc.example/v1" });
+  const refused: [object, RegExp, string?][] = [
+    [{ ensName: "other-test.eth" }, /host_setup_ens_name_installed/],
+    [{ ensKey: { ...key, ipns: otherIpns } }, /host_setup_ens_key_installed/],
+    [{ ensKey: { ...key, label: "other" } }, /host_setup_ens_key_installed/],
+    [{}, /host_setup_ens_key_installed/, otherIpns],
+    [{}, /host_setup_ens_key_invalid/, "ipns://" + ipns],
+    [{ communityId: "0x" + "c".repeat(64) }, /host_setup_ens_admission_changed/],
+    [{ hostname: "b.community.example" }, /web2_ens_mirror_admission_pin_mismatch/],
+  ];
+  for (const [change, code, recorded] of refused) await assert.rejects(f.upgrade(change, unasked, recorded), code, JSON.stringify(change));
+  assert.equal(await f.packed(), 3);
+  assert.deepEqual(await bytes(), kept);
+});
+
+test("an upgrade fixes the key that the server made, unless the owner's name uses another", async t => {
+  const f = await installedSite(t), before = (await f.admitted(f.made.admissionFile)).ensConfig;
+  assert.equal(before.allowCreate, true);
+  // Nothing was published yet, so the owner can still create the key.
+  const open = await f.upgrade({}, unasked);
+  assert(open.state === "ready" && !("newlyFixedIpns" in open));
+  assert.deepEqual((await f.admitted(open.admissionFile)).ensConfig, before);
+
+  await assert.rejects(f.upgrade({}, points({ kind: "ipns", ipns: otherIpns }), ipns), /host_setup_ens_key_installed/);
+  assert.equal(await f.packed(), 2, "nothing is packed for a refused key");
+  const silent = (request: Parameters<typeof hostEnsName>[0]) => hostEnsName(request, async () => { throw new Error("ens_rpc_unavailable"); });
+  for (const [answer, told] of [
+    [points({ kind: "ipns", ipns }), { content: "ipns", ipnsChecked: true }],
+    [points({ kind: "none" }), { content: "none", ipnsChecked: false }],
+    [points({ kind: "other" }), { content: "other", ipnsChecked: false }],
+    [silent, { ipnsChecked: false }],
+  ] as const) {
+    const made = await f.upgrade({}, answer, ipns);
+    assert(made.state === "ready");
+    assert.deepEqual({ ...made, admissionFile: "" }, { state: "ready", ensName, admissionFile: "", rootCid: f.rootCid, ownPages: [f.rootCid], newlyFixedIpns: ipns, ...told });
+    assert.deepEqual((await f.admitted(made.admissionFile)).ensConfig, { ...before, expectedIpns: ipns, allowCreate: false });
+  }
+  assert.equal(await f.packed(), 3, "each answer finds the same page");
+});
+
+test("a page is the host's own only by a valid signature of this host for this site", async t => {
+  const f = await installedSite(t), body = JSON.parse(await readFile(f.made.admissionFile, "utf8")).body;
+  const page = (seed: number) => CID.createV1(0x70, createDigest(0x12, new Uint8Array(32).fill(seed))).toString();
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const stranger: TrustAnchor = { keyId: f.trust.keyId, spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const hostKey = await readFile(f.at("keys/issuer/issuer-ed25519.pkcs8.der"));
+  const save = async (seed: number, change: object, trust = f.trust, key: Uint8Array = hostKey) => {
+    const signed = signRecord({ ...body, receipt: { ...body.receipt, rootCid: page(seed) }, ...change }, trust, key);
+    await mkdir(f.at("keys/ens/" + seed), { mode: 0o700 });
+    await writeFile(f.at("keys/ens/" + seed + "/admission.json"), JSON.stringify(signed), { mode: 0o600 });
+  };
+  await save(1, {});
+  await save(2, { installationId: "another-site" });
+  await save(3, {}, stranger, privateKey.export({ format: "der", type: "pkcs8" }));
+  await save(4, {});
+  const damaged = f.at("keys/ens/4/admission.json");
+  await writeFile(damaged, (await readFile(damaged, "utf8")).replace(page(4), page(5)));
+  await mkdir(f.at("keys/ens/6"), { mode: 0o700 });
+  const own = await ownEnsPages({ directory: f.at("keys/ens"), trust: f.trust, installationId, canonicalOrigin: "https://" + hostname });
+  assert.deepEqual(own.sort(), [page(1), f.rootCid].sort());
 });
 
 test("setup can change the name until the policy is prepared, and names the way on when it stops", async t => {

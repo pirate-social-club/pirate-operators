@@ -2232,6 +2232,11 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
     ensRenewalAlert({ ...baseView, publishedStale: true }),
     "This name may no longer open your page. Filebase allows no further name on this plan.",
   );
+  // The validity line says it already, so only the reason is left.
+  assert.equal(
+    ensRenewalAlert({ ...baseView, publishedStale: true, validForSeconds: 0 }),
+    "Filebase allows no further name on this plan.",
+  );
   assert.equal(
     ensRenewalAlert({ ...baseView, publishedStale: false }),
     "Filebase allows no further name on this plan.",
