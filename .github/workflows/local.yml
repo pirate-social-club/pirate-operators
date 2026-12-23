@@ -33,35 +33,35 @@ jobs:
           for p in $a $b $c $d; do wait $p || code=1; done
           exit $code
       - name: Types
-        run: npm run typecheck
+        run: npx tsc --noEmit --pretty false
       - name: Each test file by itself, without external networking
         if: ${{ !cancelled() }}
         env:
           TEST_FILES: |
             test/web2-permission-end.test.ts
-            test/publication-permission-end.test.ts
-            test/catalog-intent-read-budget.test.ts
-            test/community-jobs-latency.test.ts
-            test/community-pin-reconciliation.test.ts
-            test/community-publication-receipt.test.ts
-            test/linux-community-pin-timing.test.ts
-            test/recognition-catalog-adoption.test.ts
-            test/recognition-dispatch-deadline.test.ts
-            test/recognition-enrollment-presend.test.ts
-            test/recognition-enrollment-reuse.test.ts
-            test/recognition-gate-alert.test.ts
-            test/recognition-lookup-recovery.test.ts
             test/recognition-music-refusal.test.ts
-            test/recognition-operator-recovery.test.ts
-            test/recognition-policy-upgrade.test.ts
-            test/recognition-quick-checks.test.ts
-            test/recognition-recovery-cli.test.ts
-            test/recognition-reservation-absence.test.ts
-            test/recognition-reservation-fences.test.ts
+            test/publication-permission-end.test.ts
             test/recognition-reservation-integration.test.ts
+            test/recognition-dispatch-deadline.test.ts
+            test/recognition-catalog-adoption.test.ts
+            test/community-publication-receipt.test.ts
+            test/recognition-reservation-fences.test.ts
             test/recognition-reservation-recovery.test.ts
+            test/recognition-enrollment-presend.test.ts
+            test/recognition-operator-recovery.test.ts
+            test/recognition-lookup-recovery.test.ts
+            test/community-pin-reconciliation.test.ts
             test/recognition-reservation-reuse.test.ts
+            test/catalog-intent-read-budget.test.ts
+            test/linux-community-pin-timing.test.ts
+            test/recognition-quick-checks.test.ts
+            test/recognition-reservation-absence.test.ts
+            test/recognition-enrollment-reuse.test.ts
             test/web2-catalog-confirm-expiry.test.ts
+            test/community-jobs-latency.test.ts
+            test/recognition-gate-alert.test.ts
+            test/recognition-recovery-cli.test.ts
+            test/recognition-policy-upgrade.test.ts
         run: |
           mkdir -p .local/files
           cat > "$RUNNER_TEMP/one.sh" <<'ONE'
@@ -73,14 +73,14 @@ jobs:
           echo "exit $code $((SECONDS-start))s $name $counts" | tee ".local/files/$name.result"
           ONE
           chmod +x "$RUNNER_TEMP/one.sh"
-          # The first file mostly waits for its windows, so three run beside each other.
+          # The first file mostly waits for its windows, so four run beside each other.
           sudo --preserve-env=PATH,HOME,TEST_FILES,RUNNER_TEMP unshare --net bash -c '
             set -euo pipefail
             ip link set lo up
             TMPDIR="$(mktemp -d)"
             PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
             export TMPDIR PIRATE_TEST_RUN_PARENT
-            grep -v "^ *$" <<<"$TEST_FILES" | xargs -P 3 -n 1 "$RUNNER_TEMP/one.sh"
+            grep -v "^ *$" <<<"$TEST_FILES" | xargs -P 4 -n 1 "$RUNNER_TEMP/one.sh"
           '
           echo "== every file"; sort -k4 .local/files/*.result | tee .local/files/summary.txt
           for log in .local/files/*.log; do
