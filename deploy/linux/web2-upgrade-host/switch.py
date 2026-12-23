@@ -70,6 +70,7 @@ class Switch:
             require(not self.h.approval_expired(), "last_moment_to_begin_passed")
             self.h.verify_owner()
             self.h.check_live()
+            self.h.check_rewards()
             self.h.check_space()  # Last, right before the stop, and never after it.
         except Stop:
             if not self.h.active(self.web):

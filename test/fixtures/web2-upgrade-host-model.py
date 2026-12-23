@@ -39,11 +39,11 @@ class Server:
         self.on, self.boot, self.journal, self.moving = {WEB, AGENT}, 1, None, None
         self.phases, self.fail_at, self.always, self.cut, self.after = phases, fail_at, always, cut, after
         self.count, self.trace, self.lock, self.armed = 0, [], "service", False
-        self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2}, "/", Path("/")
+        self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2, "service": "/service.json"}, "/", Path("/")
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.said = False, ""
+        self.live, self.payment, self.said = False, None, ""
 
     def effect(self, name, change):
         self.count += 1
@@ -85,6 +85,8 @@ class Server:
     def approval_expired(self): return self.expired
     def owner_approved(self): return "owner" in self.done
     def verify_owner(self): pass
+    check_rewards = host.Host.check_rewards
+    def helper(self, action, **_): return {"code": self.payment if action == "reward-payments" else None}
     def check_live(self): switch.require(not self.live, "live_work_unfinished")
     def check_docker(self): pass
     def check_space(self): pass
@@ -294,6 +296,18 @@ class Upgrade(unittest.TestCase):
         self.ends(s, 1)
         s.live = False
         self.assertEqual(command(s), 0)
+        self.ends(s, 2)
+
+    def test_an_open_prize_payment_costs_no_outage_and_no_approval(self):
+        s = Server()
+        s.payment = "web2_upgrade_old_reward_payment_in_flight"
+        self.assertEqual(command(s), 1)
+        self.assertNotIn("terminate " + WEB, s.trace)
+        self.assertTrue(s.owner_approved())
+        self.ends(s, 1)
+        s.payment = "web2_upgrade_reward_payment_state_unavailable"  # The tool decides.
+        self.assertEqual(command(s), 0)
+        self.assertIn("reward_payments_unknown", s.said)
         self.ends(s, 2)
 
     def test_the_old_version_returns_with_the_reason(self):

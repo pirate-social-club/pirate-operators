@@ -22,13 +22,16 @@ PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only wa
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
 AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
 
-# Live work that only the running version finishes, web2-live-paid-state.ts.
-LIVE_WORK = {
+# Work that only the running version finishes, web2-live-paid-state.ts and web2-reward-payment-state.ts.
+UNFINISHED = {
     "web2_live_paid_capture_active": "A live is running or being prepared. Repeat the command when it has ended.",
     "web2_live_paid_replay_unsettled": "The replay of an ended live is not finished. The running site finishes it by itself, or gives it up when "
                                        "the replay expires. Repeat the command some minutes later.",
     "web2_live_paid_quote_open": "Someone may be paying for a live. Repeat the command some minutes later.",
     "web2_live_paid_purchase_outstanding": "A live is paid but has not been broadcast. Repeat the command when it has ended.",
+    "web2_upgrade_old_reward_payment_in_flight": "A prize payment that was opened in the wallet is not settled, and the new version cannot settle it. "
+                                                 "Settle it on the running site until it is confirmed or cancelled, then repeat the command. "
+                                                 "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
 }
 
 
@@ -108,7 +111,14 @@ class Host(Machine):
             say(warning="live_work_unknown")
             return
         require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
-                next=LIVE_WORK.get(code, "The state of the paid lives does not fit this site. Repeating does not help."))
+                next=UNFINISHED.get(code, "The state of the paid lives does not fit this site. Repeating does not help."))
+
+    def check_rewards(self):
+        code = self.helper("reward-payments", service=self.facts["service"]).get("code")
+        if code == "web2_upgrade_reward_payment_state_unavailable":
+            say(warning="reward_payments_unknown")  # As above, the tool decides.
+            return
+        require(code is None, "reward_payment_unfinished", code=code, next=UNFINISHED.get(code))
 
     def stage(self):
         return self.done.get("stage", "ready")
