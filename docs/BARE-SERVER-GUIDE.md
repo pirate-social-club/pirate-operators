@@ -325,7 +325,7 @@ Now set `STEP_TERMS` to the Dance terms, `STEP` to `dance`, and run `TERMS_ARGS`
 | `launch_contract_shared_changed`, `launch_contract_fee_oracle_changed` | A shared contract differs from `INPUTS`. Stop and ask the reviewer |
 | Any result of `send` other than `sent` | Final hold. Never send again. Give the output to the reviewer |
 
-Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. It has the Learning address and the whole Dance `source`. A site without Dance still needs Learning for Study or Karaoke. A site with no activity skips this step.
+Verifying Dance writes `launch-contracts-result.json`. Keep it and its SHA-256. It has the Learning address and the whole Dance `source`. A site with Study, Karaoke or Dance needs both contracts, because Study and Karaoke are set up only together with Dance. A site with no activity skips this step.
 
 ## Step 3. Prepare the server
 
@@ -361,7 +361,7 @@ printf '%s  %s\n' "$SETUP_SHA256" web2-host-setup-cli.py | sha256sum --check -
 
 `verify` prints the image ID and exits with 0. The recorded check and unpacking on the server took under 5 seconds. A slow disk can need a minute or two. If `tar` finds no such file, the release was built without the setup program. In that case the server must be [set up by hand](BARE-SERVER-REFERENCE.md#set-up-the-server-by-hand), which is much longer.
 
-Write `choices.json` beside the program. Set `hostname`, and beside it `hnsHostname` if the site will have a Handshake name. Leave out the activities you do not want, and keep `communityKey` from step 2. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
+Write `choices.json` beside the program. Set `hostname`, and beside it `hnsHostname` if the site will have a Handshake name. Leave out the activities you do not want, and keep `communityKey` from step 2. Study and Karaoke need Dance: without `"dance"`, they are refused with `study_and_karaoke_require_dance`. For Live, add `"live"` to `features`. For Rewards, add `"rewards"` and also set `"drawingSender": true`. Without `"rewards"`, that flag is refused with `drawing_sender_requires_rewards`. To let the owner connect a Telegram bot in the Wizard, add `"telegram"` to `features`. It needs nothing in `services.json`. Decide before the first run. A finished site can add it only [in an upgrade](../deploy/linux/README-web2-upgrade-prepare.md).
 
 ```json
 {
