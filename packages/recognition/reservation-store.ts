@@ -1,5 +1,5 @@
 import { canonical, hashJson, hashText, insist } from "../community/common.ts";
-import { identificationAnswer, originalMatches, supersededAnswers, type SupersededAnswer } from "./original-identification.ts";
+import { earlierCommercialMatch, identificationAnswer, originalMatches, supersededAnswers, type SupersededAnswer } from "./original-identification.ts";
 import { gateEvent, hasGateHistory } from "./gate-watch.ts";
 import type { ProviderResponse } from "../moderation/provider-http.ts";
 import { operatorResolved } from "./operator-recovery.ts";
@@ -20,12 +20,14 @@ export interface OriginalCall { operation_id: string; request_sha256: string; ca
   started_at: number; }
 
 /** Reconstruct the reason from this intent's retained identification, never
- * from the presence of a generic hold alone. No provider data leaves the store. */
-function musicEvidence(p: AcceptedIntent, call: OriginalCall) {
+ * from the presence of a generic hold alone. No provider data leaves the store.
+ * With `earlier`, the refusal rests on an earlier commercial match, whatever the
+ * latest answer says, so no private hit has to be proven. */
+function musicEvidence(p: AcceptedIntent, call: OriginalCall, earlier: boolean) {
   const operation=originalOperationId(reservationId(p)), request=hashJson({intent:hashJson(p),operation});
   insist(call.state==="received" && call.receipt_json && call.operation_id===operation &&
     call.request_sha256===request,"recognition_original_unknown",409);
-  const receipt=JSON.parse(call.receipt_json), hits=originalMatches(receipt);
+  const receipt=JSON.parse(call.receipt_json), hits=earlier?{privateIds:[] as string[]}:originalMatches(receipt);
   insist(hits,"recognition_original_receipt_conflict",409);
   // Keep the internal reason distinct without revealing a private hit on the
   // wire. The refusal remains verifiable after source withdrawal.
@@ -242,15 +244,19 @@ export class ReservationStore {
     if(row.state!=="held" || !row.disposition_sha256 || row.recording_id!==null ||
       row.recording_state!==null || row.posting_json!==null || row.publication_json!==null) return row.state;
     const id=reservationId(p), call=await this.call(id);
+    // A song refused before earlier matches counted rests on its latest answer.
+    const proven=(c: OriginalCall)=>(c.receipt_json!==null && earlierCommercialMatch(JSON.parse(c.receipt_json)) &&
+      musicEvidence(p,c,true).digest===row.disposition_sha256) || musicEvidence(p,c,false).digest===row.disposition_sha256;
     insist(row.reservation_id===id && row.intent_sha256===hashJson(p) && row.intent_json===canonical(p) &&
-      call && musicEvidence(p,call).digest===row.disposition_sha256,"recognition_original_receipt_conflict",409);
+      call && proven(call),"recognition_original_receipt_conflict",409);
     return "recognition_music_match";
   }
   /** Terminal refusal consumes the original lookup and retains its receipt.
    * Release only the gate for this exact call at the observed catalog revision. */
   async refuseMusic(p: AcceptedIntent, call: OriginalCall) {
     insist(p.namespace===this.namespace,"recognition_namespace_mismatch",403);
-    const id=reservationId(p), {digest:evidence,privateIds}=musicEvidence(p,call);
+    const id=reservationId(p), {digest:evidence,privateIds}=musicEvidence(p,call,
+      call.receipt_json!==null && earlierCommercialMatch(JSON.parse(call.receipt_json)));
     // Provider IDs are unique within a namespace. Every private hit must
     // still refer to a live recording by another creator at the write.
     // A missing, withdrawn or potentially reusable hit keeps the gate.
