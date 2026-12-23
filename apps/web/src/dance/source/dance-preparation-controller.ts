@@ -13,6 +13,7 @@ import {
   assertCapture,
   assertCurrent,
   captureTarget,
+  commandTarget,
   type DanceScope,
   type DanceSourcePorts,
   danceTargetKey,
@@ -23,10 +24,12 @@ import {
   type DanceCaptureContext,
   type DanceObjectivesContext,
 } from "./dance-preparation-api.ts";
+import { MediaHttpError } from "../../media/client.ts";
 import { assertDanceReview } from "./dance-review-api.ts";
 import {
   acceptedCaptureMatches,
   assertCaptureCommand,
+  commandReviewId,
   requireCommandPorts,
   DanceOriginalHeldError,
   reconcileCaptureExpiry,
@@ -76,13 +79,19 @@ export function createDancePreparationController(
   options: DanceSourcePorts & {
     /** Presentation eligibility; existing original recovery never depends on it. */
     readonly assertFreshPosting?: () => void;
-    /** Takes hold of a camera left on another song. Null while it is open
-     * somewhere, or when a recording was saved there. */
+    /** Takes hold of the camera of a dance, here or on another song. Null
+     * while it is open somewhere. */
     readonly claimLeft?: (
       scope: DanceScope,
       captureId: string,
       signal: AbortSignal,
-    ) => Promise<{ release(): Promise<void> } | null>;
+    ) => Promise<{
+      /** A recording was saved there. */
+      readonly saved: boolean;
+      /** Removes that recording. */
+      forget(): Promise<void>;
+      release(): Promise<void>;
+    } | null>;
   },
 ) {
   let generation = 0;
@@ -156,6 +165,7 @@ export function createDancePreparationController(
     guard();
     if (!over && !claim) return;
     try {
+      if (claim?.saved) return;
       const entry = await options.journal.read(scope, guard);
       guard();
       if (
@@ -617,6 +627,145 @@ export function createDancePreparationController(
         });
         guard();
       });
+    },
+    /**
+     * Puts away the dance that is in the way: this song's own, or the one of
+     * another song. The server is asked first. A dance that it has is freed
+     * here and reported as sent; without an answer everything stays.
+     */
+    async discard(signal: AbortSignal): Promise<"discarded" | "sent"> {
+      const guard = begin(signal),
+        client = requireCommandPorts(options);
+      const held = await retained(guard);
+      const open = !!held && !held.receiptJson && !hasDanceExpiredOutcome(held);
+      let refused: DanceJournalEntry | null = null;
+      if (open && held.path === "captures") {
+        // Whether the server has this reservation is not known. The same
+        // request again says so, and never makes a second one.
+        try {
+          await client.dispatchPrepared(held, signal);
+        } catch (error) {
+          guard();
+          if (!isDefiniteCaptureRefusal(error)) throw error;
+          refused = held;
+        }
+        guard();
+      }
+      if (refused) {
+        if (refused.targetKey) {
+          const command = refused;
+          await options.journal.exclusive(
+            { ...options.scope, ...commandTarget(command) },
+            guard,
+            async (handle) => {
+              const entry = handle.read();
+              if (
+                entry.captureUnknown &&
+                entry.commands?.capture?.commandId === command.commandId
+              )
+                await handle.save({ captureUnknown: false, commands: undefined });
+              guard();
+            },
+          );
+        }
+        await options.client.acknowledgeRecovery(refused.commandId);
+        guard();
+        return "discarded";
+      }
+      const wanted = open && held.path !== "captures" ? commandReviewId(held) : null;
+      const accepted = await client.acceptedCapture();
+      guard();
+      const own = (await options.journal.read(options.scope, guard)).capture;
+      guard();
+      const old = [
+        ...(open && held.path === "captures" ? [] : [own]),
+        accepted?.receiptJson
+          ? (JSON.parse(accepted.receiptJson) as DanceCapture)
+          : null,
+      ].find((capture) => capture && (!wanted || capture.captureId === wanted));
+      if (!old) {
+        if (open) throw Error("dance_response_unknown");
+        return "discarded";
+      }
+      const scope = { ...options.scope, ...captureTarget(old) };
+      assertCapture(old, scope);
+      const claim = await options.claimLeft?.(scope, old.captureId, signal);
+      guard();
+      if (options.claimLeft && !claim) throw Error("dance_open_elsewhere");
+      try {
+        return await options.journal.exclusive(scope, guard, async (handle) => {
+          const entry = handle.read();
+          const here = entry.capture
+            ? entry.capture.captureId === old.captureId
+            : entry.captureUnknown;
+          const submitted = async () => {
+            if (!options.client.observe)
+              throw Error("dance_source_client_port_unavailable");
+            try {
+              const review = await options.client.observe(old.captureId, signal);
+              guard();
+              assertDanceReview(review, scope, old);
+              return true;
+            } catch (error) {
+              guard();
+              if (error instanceof DanceClientError && error.code === "dance_not_found")
+                return false;
+              throw error;
+            }
+          };
+          let sent = await submitted();
+          const mediaId = here ? entry.upload?.mediaId : null;
+          if (!sent && mediaId) {
+            try {
+              const status = await options.media.withdraw(old, mediaId, signal);
+              guard();
+              if (
+                status.id !== mediaId ||
+                !["expired", "withdrawn", "revoked"].includes(status.state)
+              )
+                throw Error("dance_preparation_resolution_unproven");
+            } catch (error) {
+              guard();
+              // The server no longer keeps it.
+              if (!(error instanceof MediaHttpError && error.code === "media_not_found"))
+                throw error;
+            }
+          }
+          // A submission that was still on its way can have arrived before the
+          // video was withdrawn. After that the server refuses it.
+          if (!sent) sent = await submitted();
+          if (!sent) await claim?.forget();
+          guard();
+          if (here && !sent) {
+            await handle.save({
+              capture: old,
+              captureUnknown: false,
+              submission: "none",
+            });
+            guard();
+            await handle.archive();
+            guard();
+          } else if (here && entry.submission === "unknown") {
+            await handle.save({ submission: "accepted" });
+            guard();
+          }
+          await options.client.resetDefiniteCapture(old.captureId, true);
+          guard();
+          if (here && !sent) {
+            await handle.save({
+              capture: null,
+              upload: null,
+              terminal: null,
+              submission: "none",
+              commands: undefined,
+            });
+            guard();
+          }
+          return sent ? "sent" : "discarded";
+        });
+      } finally {
+        await claim?.release();
+      }
     },
     /** Whether there was a reservation to cancel. */
     async cancelBeforeTake(signal: AbortSignal): Promise<boolean> {

@@ -43,7 +43,13 @@ export function hasDanceExpiredOutcome(
 }
 export type DanceCaptureReset =
   | { commandId: string; captureId: string }
-  | { captureId: string; keepUnrelated: true };
+  | {
+      captureId: string;
+      keepUnrelated: true;
+      /** The server was asked about this dance, so a request for it that was
+       * never answered need not be sent again. */
+      settled?: true;
+    };
 export interface DanceJournal {
   reserve(entry: DanceJournalEntry): Promise<DanceJournalEntry>;
   active(scope: DanceJournalScope): Promise<DanceJournalEntry | null>;
@@ -245,6 +251,19 @@ export function danceJournalOperations(
       }),
     definiteCaptureReset: (s, expected) =>
       transact(s, true, (v) => {
+        if (
+          v.active &&
+          expected &&
+          "settled" in expected &&
+          expected.settled === true &&
+          [
+            "submission:" + expected.captureId,
+            "withdraw:" + expected.captureId,
+          ].includes(v.active.subject)
+        ) {
+          (v.history ??= {})[v.active.commandId] = v.active;
+          v.active = null;
+        }
         if (v.active) throw Error("dance_response_unknown");
         const old = v.accepted.capture;
         const oldId = old ? captureId(old, s) : undefined;

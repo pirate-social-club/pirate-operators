@@ -529,6 +529,16 @@ export function simulatedSource() {
         calls.push("retry");
         return status;
       },
+      withdraw: async (_capture: DanceCapture, id: string) => {
+        calls.push("withdraw");
+        return {
+          id,
+          purpose: "private-review" as const,
+          state: "withdrawn" as const,
+          canRetry: false,
+          expiresAt: c.expiresAtMs,
+        };
+      },
       playback: async () => ({
         url: "/api/media/media/playback",
         expiresAtMs: c.expiresAtMs,

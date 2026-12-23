@@ -248,6 +248,7 @@ export function DanceStory(props: { mode: DanceStoryMode }) {
         return view("review");
       },
       newAttempt: async () => camera(),
+      discard: async () => "discarded",
       pause: stop,
       dispose: stop,
       cancelBeforeTake: async () => {},

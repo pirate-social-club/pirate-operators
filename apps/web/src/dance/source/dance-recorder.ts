@@ -56,6 +56,7 @@ export type DanceRecorderStage =
 /** Composition of consent, camera, guide, original storage and upload. A
  * gesture opens guide audio before its first await. Lost writes retain the
  * same original in memory or durable storage; recovery never auto-recaptures. */
+const DISCARD_LIMIT_MS = 30_000;
 export function createDanceRecorder(
   options: DanceSourcePorts & {
     /** Live presentation eligibility, separate from ongoing account guards. */
@@ -75,23 +76,31 @@ export function createDanceRecorder(
   const preparation = createDancePreparationController({
     ...options,
     async claimLeft(left, captureId, signal) {
-      // An open camera holds this claim, also in another tab.
-      const claim = await (options.claimCapture ?? claimBrowserDanceCapture)(
-        left,
-        () => !disposed && !!options.currentScope(),
-      ).catch(() => null);
-      if (!claim) return null;
+      // An open camera holds this claim, also in another tab. This page's own
+      // claim is kept: an unsaved take must survive a discard that fails.
+      const mine = lease && danceTargetKey(left) === danceTargetKey(scope);
+      const claim = mine
+        ? null
+        : await (options.claimCapture ?? claimBrowserDanceCapture)(
+            left,
+            () => !disposed && !!options.currentScope(),
+          ).catch(() => null);
+      if (!claim && !mine) return null;
+      const guard = () => current(signal);
       try {
         const saved = await storage.exclusive(captureId, () =>
-          storage.load(captureId, () => current(signal)),
+          storage.load(captureId, guard),
         );
-        if (!saved) return claim;
+        return {
+          saved: !!saved,
+          forget: () =>
+            storage.exclusive(captureId, () => storage.remove(captureId, guard)),
+          release: async () => { await claim?.release(); },
+        };
       } catch (error) {
-        await claim.release();
+        await claim?.release();
         throw error;
       }
-      await claim.release();
-      return null;
     },
   });
   const recordings = createDanceRecordingController({ ...options, storage });
@@ -451,6 +460,37 @@ export function createDanceRecorder(
         uploadSession = null;
         ready = null;
         return prepare(policyHash, signal);
+      });
+    },
+    /** The member gives up the dance that is in the way. */
+    discard(signal: AbortSignal): Promise<"discarded" | "sent"> {
+      return exclusive(signal, async () => {
+        release();
+        // Another tab can hold that song's lock for as long as it uploads.
+        const limit = new AbortController();
+        const timer = setTimeout(
+          () => limit.abort(Error("dance_discard_unanswered")),
+          DISCARD_LIMIT_MS,
+        );
+        const either = AbortSignal.any([signal, limit.signal]);
+        try {
+          const result = await Promise.race([
+            preparation.discard(either),
+            new Promise<never>((_, reject) =>
+              either.addEventListener("abort", () => reject(either.reason), {
+                once: true,
+              }),
+            ),
+          ]);
+          current(signal);
+          original = null;
+          releaseLease();
+          uploadSession = null;
+          ready = null;
+          return result;
+        } finally {
+          clearTimeout(timer);
+        }
       });
     },
     async cancelBeforeTake(signal: AbortSignal) {

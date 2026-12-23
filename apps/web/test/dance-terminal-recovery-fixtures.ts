@@ -69,6 +69,8 @@ export function simulatedTerminalJourney() {
       | "lost_before_acceptance"
       | "offer_closed",
     outcomeBoundary: (() => {}) as () => void,
+    /** What the server says about a dance that it does not have. */
+    missing: "dance_not_found",
   };
   const clientFor = (s: DanceScope) =>
     createDanceClient({
@@ -84,7 +86,7 @@ export function simulatedTerminalJourney() {
           const id = decodeURIComponent(path.split("/").at(-1)!);
           return reviews.has(id)
             ? Response.json(reviews.get(id))
-            : Response.json({ error: "not_found" }, { status: 404 });
+            : Response.json({ error: transport.missing }, { status: 404 });
         }
         const body = JSON.parse(String(init.body));
         if (path.endsWith("captures")) {

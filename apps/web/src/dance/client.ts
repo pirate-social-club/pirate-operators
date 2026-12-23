@@ -85,7 +85,7 @@ export interface DanceClient {
   retained?(): Promise<DanceJournalEntry | null>;
   observe?(reviewId: string, signal?: AbortSignal): Promise<AnyDanceReview>;
   acknowledgeRecovery(commandId?: string): Promise<void>;
-  resetDefiniteCapture(captureId?: string): Promise<void>;
+  resetDefiniteCapture(captureId?: string, settled?: true): Promise<void>;
   dispose(): void;
 }
 export class DanceClientError extends Error {
@@ -598,12 +598,13 @@ export function createDanceClient(options: {
       current();
       await journal.acknowledge(scope, commandId);
     },
-    resetDefiniteCapture: async (captureId) => {
+    resetDefiniteCapture: async (captureId, settled) => {
       current();
       if (captureId)
         await journal.definiteCaptureReset(scope, {
           captureId,
           keepUnrelated: true,
+          ...(settled ? { settled } : {}),
         });
       else await journal.definiteCaptureReset(scope);
       current();

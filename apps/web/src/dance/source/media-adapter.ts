@@ -134,6 +134,16 @@ export function createDancePrivateMediaPort(input: {
       bound(c, signal, (capture) => clientFor(signal, capture).status(ownedMedia(capture, id))),
     retry: (c, id, signal) =>
       bound(c, signal, (capture) => clientFor(signal, capture).retry(ownedMedia(capture, id))),
+    withdraw: async (capture, id, signal) => {
+      signal.throwIfAborted();
+      current();
+      if (
+        capture.learner.accountId !== original.accountId ||
+        capture.communityId !== original.communityId
+      )
+        throw Error("dance_upload_target_changed");
+      return clientFor(signal, capture).withdraw(ownedMedia(capture, id), signal);
+    },
     playback: async (review, signal) => {
       review = structuredClone(review);
       const status = await bound(review.capture, signal, (capture) =>
