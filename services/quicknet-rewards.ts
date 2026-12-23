@@ -59,14 +59,21 @@ export function quicknetRewards(
   };
 }
 
-/** Checks a settled drawing before its accepted claims are paid. It holds no
- * drawing source, so it cannot open, close or settle one. `input.config` names
- * the publisher that closed the drawing. */
-export function settledQuicknetRewards(input: Input, reader: QuicknetKaraokeReader): RewardSources {
+/** Checks a settled drawing again before its accepted claims are paid: the
+ * closing, the seal and the draw. It refuses to open or close one.
+ * `input.config` names the publisher that closed the drawing. */
+export function settledQuicknetRewards(
+  input: Input, chain: RewardChain, reader: QuicknetKaraokeReader, request?: typeof fetch,
+): RewardSources {
   const closure = quicknetKaraokeClosure(input, reader(input));
   return {
     mode: "quicknet-6343",
     closure: { requires: closure.requires, verify: closure.verify, scan: refused },
+    quicknet: {
+      chain, admit: refused, nextNonce: refused,
+      verifySeal: groupAnchors(input.profile, request).verifySeal,
+      verifyRound: quicknetReader(input.profile, relaySignature(request), request),
+    },
     purchase: refused, winnings: refused, qualifiers: refused,
   };
 }

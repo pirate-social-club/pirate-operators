@@ -3438,7 +3438,7 @@ async function installedQuicknet(
   if (earlier)
     return settledQuicknetRewards({
       db: env.DB, config: { ...config, publisher: earlier }, profile, reads, operatorAddress, signatureChainId,
-    }, input => ({ ...quicknetKaraokeReads(input), offchain: async () => [] }));
+    }, chain, input => ({ ...quicknetKaraokeReads(input), offchain: async () => [] }), ports.rewards?.quicknetFetch);
   // Keep Karaoke chain and token checks inside the shared admission gate.
   // A failed gate still allows scheduled recovery of existing payment guards.
   await requireQuicknetAuthority(env, config, profile);
