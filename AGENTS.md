@@ -1,8 +1,9 @@
 # Pirate operators
 
 Standalone, public, pre-launch software for independently run Pirate
-communities, on test networks. Commit no secrets, server addresses, private
-domains or machine-specific evidence. `CLAUDE.md` only loads this file.
+communities. Its contracts run on a test network, but two features use real
+networks: see "Keys, chains and money". Commit no secrets, server addresses,
+private domains or machine-specific evidence. `CLAUDE.md` only loads this file.
 
 Start with [README.md](README.md) for layout and local checks, and
 [docs/README.md](docs/README.md) for current documents. The
@@ -17,12 +18,15 @@ record, not this file, holds owners, live state and next actions.
 One Linux profile serves a community over HTTPS at a Web2 hostname. Study,
 Karaoke, Dance, Live, Rewards, Telegram and `.pirate` name claims are opt-in; an
 unselected feature stays off at the server and in the UI. Sign-in is plain and
-origin-bound, separate from consent to publish. Public learning-results routes
-stay off in this profile.
+origin-bound; keep it separate from consent to publish. `/api/learning/*` stays
+off. Once selected, Study, Karaoke and Dance serve results by wallet to anyone,
+without a session: `/api/public/study/results`, `/api/public/karaoke/results`
+and `/api/public/dance/verdicts`.
 
-The community's Handshake and `.eth` names launch with v1. A Web2-only operator
-may still run without names, and an operator must be able to bring only HNS or
-only ENS, under the
+The community's Handshake and `.eth` names launch with v1, by the
+workspace_owner's decision of 2026-12-23. A Web2-only operator may still run
+without names, and an operator must be able to bring only HNS or only ENS, under
+the
 [community address requirements](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md#community-address-requirements).
 Running without a Web2 hostname is unfinished. Specify how the installed app
 authenticates its origin before enabling either path. Every address type uses
@@ -70,6 +74,12 @@ Refuse mainnet chain IDs and public local fixture keys. Public-chain scripts are
 manual opt-in, use test tokens only and never run in default CI. Mainnet
 activity and managed production-key exports remain excluded.
 
+Two features need a real network, and a person pays from their own wallet. Paid
+Live requires Gnosis, chain 100, where the payer spends real xBZZ and xDAI. A
+`.eth` name is read on Ethereum, chain 1, where its owner pays a fee to set the
+Content record. Keep those exact chain checks and never treat these funds as
+test tokens. This gives an agent no permission to transact, sign or fund there.
+
 ## Writing changes
 
 Work on a named branch in your own worktree. Finish the next missing step of a
@@ -85,8 +95,8 @@ operational script under 400 lines where practical.
 Inspect the accepted centralized implementation and Paper designs before
 inventing interactions or asking the workspace_owner to redesign a settled flow.
 They are references, not runtime dependencies.
-The community owner approves in the native MOSS confirmation. Keep strict
-request checks, and do not add a page where Pirate approves instead.
+Owners, reward payers and members each approve in the native MOSS confirmation.
+Keep it and strict request checks, and do not restore a Pirate approval page.
 
 Keep provider simulations explicit and run the actual handlers, cryptography,
 WebSockets, storage and pool locally. Name the local protocol subset; do not
