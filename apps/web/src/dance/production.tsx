@@ -96,6 +96,7 @@ export function createProductionDanceProducer(input: {
       if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
       return api.queue(cursor, signal);
     },
+    recordingUrl: (mediaId: string) => `/api/media/${encodeURIComponent(mediaId)}/playback`,
     async operatorReview(id: string, signal: AbortSignal) {
       if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
       return api.operatorReview(id, signal);

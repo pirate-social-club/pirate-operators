@@ -45,6 +45,7 @@ const checks = [
   ["dance-flows-review-queue--saved", 390],
   ["dance-flows-review-queue--saved", 1280],
   ["dance-flows-review-queue--not-saved", 390],
+  ["dance-flows-review-queue--recording-failed", 390],
   ["dance-flows-review-queue--left-while-saving", 390],
   ["dance-flows-review-queue--already-reviewed", 390],
   ["community-screens-home-feed--with-songs", 768],

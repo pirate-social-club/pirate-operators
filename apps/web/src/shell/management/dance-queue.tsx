@@ -177,6 +177,8 @@ function WhatCounts(props: { rules: string; note?: string }) {
 export function DanceVerdict(props: {
   readonly dance: QueuedDance;
   readonly video: JSX.Element;
+  /** Nobody can judge a recording that hasn't loaded. */
+  readonly videoLoaded: boolean;
   readonly reference?: JSX.Element;
   readonly saving?: boolean;
   readonly saveFailed?: boolean;
@@ -196,9 +198,11 @@ export function DanceVerdict(props: {
           <IconArrowLeft class="size-5" />
         </IconButton>
         <Show when={props.reference}>
-          <div class="relative h-40 w-24 overflow-hidden rounded-xl border border-border-soft">
-            {props.reference}
-            <span class="absolute bottom-2 start-2 text-xs font-semibold">The dance</span>
+          <div class="flex w-24 flex-col items-center gap-1">
+            <div class="relative h-40 w-24 overflow-hidden rounded-xl border border-border-soft">
+              {props.reference}
+            </div>
+            <span class="rounded-md bg-background/75 px-1.5 text-xs font-semibold">The dance</span>
           </div>
         </Show>
       </div>
@@ -222,12 +226,12 @@ export function DanceVerdict(props: {
           <Button
             variant="secondary"
             class="text-destructive-text"
-            disabled={props.saving}
+            disabled={props.saving || !props.videoLoaded}
             onClick={() => props.onVerdict("not_passed")}
           >
             Not passed
           </Button>
-          <Button disabled={props.saving} onClick={() => props.onVerdict("pass")}>
+          <Button disabled={props.saving || !props.videoLoaded} onClick={() => props.onVerdict("pass")}>
             Pass
           </Button>
         </div>

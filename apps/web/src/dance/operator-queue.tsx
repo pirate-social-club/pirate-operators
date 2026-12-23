@@ -19,12 +19,6 @@ import type { createProductionDanceProducer } from "./production.tsx";
 import { VideoPlayer } from "./source/platform/video-player.tsx";
 import type { DanceReferenceChoice } from "./source/ports.ts";
 
-/** The decision is stored; only its publication is unfinished. */
-const STORED = new Set([
-  "dance_chain_time_pending",
-  "dance_canonical_tx_pending",
-  "dance_verdict_finality_pending",
-]);
 const DECIDED = new Set(["dance_decision_already_pending", "dance_review_unavailable"]);
 const GONE = new Set(["dance_review_expired", "dance_media_unavailable"]);
 
@@ -67,6 +61,8 @@ export function DanceOperatorQueueView(props: {
   const saving = new Set<string>();
   /** Decided during this visit, so a late list can't bring them back. */
   const settled = new Set<string>();
+  /** Sent, but the answer didn't say whether the decision was stored. */
+  const unanswered = new Map<string, DanceOperatorReview>();
   const askedSongs = new Set<string>();
   const lifetime = new AbortController();
   let shown: string | null = null;
@@ -142,33 +138,50 @@ export function DanceOperatorQueueView(props: {
 
   function remove(id: string) {
     settled.add(id);
+    unanswered.delete(id);
     setReviews((items) => items.filter((item) => item.reviewId !== id));
     setFailedIds(without(id));
   }
-  /** Someone else decided it, or its recording is gone. False: neither. */
+  /** Decided for good, though its publication may still be running. */
+  function stored(review: DanceOperatorReview) {
+    remove(review.reviewId);
+    setSaved((items) => [...items, review]);
+    if (shown === review.reviewId) show(null);
+  }
+  /** It needs no decision any more: ours was stored, someone else decided
+   * first, or its recording is gone. */
   function closed(id: string, code: string) {
-    if (!DECIDED.has(code) && !GONE.has(code)) return false;
+    const sent = unanswered.get(id);
+    if (sent && code === "dance_review_unavailable") {
+      stored(sent);
+      return;
+    }
+    if (!DECIDED.has(code) && !GONE.has(code)) return;
     remove(id);
     if (GONE.has(code)) setSomeGone(true);
     if (shown === id) {
       if (DECIDED.has(code)) setAlreadyReviewed(true);
       show(null);
     }
-    return true;
   }
 
-  async function refresh(id: string) {
-    refreshing?.abort();
-    const request = (refreshing = new AbortController());
+  /** The server's own word on whether this dance still needs a decision. */
+  async function read(id: string, signal: AbortSignal) {
     try {
-      const fresh = await props.producer.operatorReview(id, request.signal);
-      if (request.signal.aborted) return;
+      const fresh = await props.producer.operatorReview(id, signal);
+      if (signal.aborted) return;
+      unanswered.delete(id);
       setReviews((items) => items.map((item) => (item.reviewId === id ? fresh : item)));
     } catch (error) {
-      if (request.signal.aborted) return;
+      if (signal.aborted) return;
       if (privateAccessLost(error)) deny();
       else closed(id, codeOf(error));
     }
+  }
+  function refresh(id: string) {
+    refreshing?.abort();
+    refreshing = new AbortController();
+    return read(id, refreshing.signal);
   }
   function open(id: string) {
     show(id);
@@ -187,27 +200,32 @@ export function DanceOperatorQueueView(props: {
     const commandId = commands.get(key) ?? crypto.randomUUID();
     commands.set(key, commandId);
     try {
-      let stored = false;
-      try {
-        await props.producer.decide(
-          id, review.revision, verdict, disclosure, lifetime.signal, commandId,
-        );
-      } catch (error) {
-        if (!STORED.has(codeOf(error))) throw error;
-        stored = true;
+      // An earlier choice may be stored. Find out before sending another.
+      if (unanswered.has(id)) {
+        await read(id, lifetime.signal);
+        if (lifetime.signal.aborted || settled.has(id)) return;
+        if (unanswered.has(id)) {
+          setFailedIds(including(id));
+          return;
+        }
       }
+      await props.producer.decide(
+        id, review.revision, verdict, disclosure, lifetime.signal, commandId,
+      );
       if (lifetime.signal.aborted) return;
       commands.delete(key);
       remove(id);
-      if (stored) setSaved((items) => [...items, review]);
       if (shown === id) show(null);
     } catch (error) {
       if (lifetime.signal.aborted) return;
       if (privateAccessLost(error)) return deny();
       const code = codeOf(error);
-      if (closed(id, code)) return;
-      setFailedIds(including(id));
-      if (code === "dance_revision_conflict" && shown === id) void refresh(id);
+      if (DECIDED.has(code)) return closed(id, code);
+      // The server stores a decision before it publishes it, so any other error
+      // can follow a stored one. Only a conflict is known to come before.
+      if (code !== "dance_revision_conflict") unanswered.set(id, review);
+      await read(id, lifetime.signal);
+      if (!lifetime.signal.aborted && !settled.has(id)) setFailedIds(including(id));
     } finally {
       saving.delete(id);
       setSavingIds(without(id));
@@ -311,11 +329,13 @@ export function DanceOperatorQueueView(props: {
             const first = untrack(current)!;
             // The review leaves the list just before this screen closes.
             const review = () => current() ?? first;
+            const [loaded, setLoaded] = createSignal(false);
             return (
               <div data-dance-owner="detail">
                 <DanceVerdict
                   dance={describe(review())}
-                  video={<PrivateRecording mediaId={first.mediaId} />}
+                  video={<PrivateRecording src={props.producer.recordingUrl(first.mediaId)} onLoaded={setLoaded} />}
+                  videoLoaded={loaded()}
                   reference={reference(first)}
                   saving={savingIds().includes(id)}
                   saveFailed={failedIds().includes(id)}

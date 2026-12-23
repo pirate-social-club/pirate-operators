@@ -1,7 +1,8 @@
 // The live review route over a simulated service. No provider, chain or
 // upload runs, and the recording is a bundled neutral clip.
+import { untrack } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import type { DanceOperatorReview } from "../../../../packages/dance/contracts.ts";
 import { DanceClientError } from "./client.ts";
 import { DancePageLoading } from "./dance-page.tsx";
@@ -11,7 +12,10 @@ type Answer = "published" | "stored" | "saving" | "failed" | "already_reviewed";
 interface FixtureProps {
   queue?: "ready" | "empty" | "loading" | "failed" | "signed_out" | "some_gone";
   answer?: Answer;
+  recording?: "ready" | "failed";
 }
+
+const clip = new URL("../../test/dance-fixtures/paper-neutral-avc-aac.mp4", import.meta.url).href;
 
 const due = (hour: number) => new Date(2026, 11, 28, hour).getTime();
 const review = (n: number, hour: number): DanceOperatorReview => ({
@@ -45,7 +49,13 @@ function producer(props: FixtureProps) {
         choices: [{ title: songKey === "midnight" ? "Midnight Waves" : "Harbor Lights" }],
       }),
     },
-    playback: { reference: () => new Promise(() => {}) },
+    playback: {
+      reference: async (target: unknown) => {
+        if (props.recording === "failed") await new Promise(() => {});
+        return { target, url: clip, renewAt: Date.now() + 3_600_000, expiresAt: Date.now() + 7_200_000 };
+      },
+    },
+    recordingUrl: () => (props.recording === "failed" ? "data:video/mp4,unreadable" : clip),
     queue: async () => {
       if (props.queue === "loading") await new Promise(() => {});
       if (props.queue === "failed") throw new DanceClientError("dance_unavailable", false, 500);
@@ -59,14 +69,18 @@ function producer(props: FixtureProps) {
           : { count: 0, reasons: {} },
       };
     },
-    operatorReview: async (id: string) => items.find((item) => item.reviewId === id),
+    operatorReview: async (id: string) => {
+      const item = items.find((candidate) => candidate.reviewId === id);
+      if (!item) throw new DanceClientError("dance_review_unavailable", false, 410);
+      return item;
+    },
     decide: async (id: string) => {
       if (props.answer === "saving") await new Promise(() => {});
       if (props.answer === "failed") throw new DanceClientError("dance_unavailable", false, 500);
       if (props.answer === "already_reviewed")
         throw new DanceClientError("dance_decision_already_pending", false, 409);
       items = items.filter((item) => item.reviewId !== id);
-      if (props.answer === "stored") throw new DanceClientError("dance_chain_time_pending", false, 503);
+      if (props.answer === "stored") throw new DanceClientError("community_service_unavailable", false, 503);
       return {};
     },
   } as unknown as Parameters<typeof DanceOperatorQueueView>[0]["producer"];
@@ -74,9 +88,11 @@ function producer(props: FixtureProps) {
 
 const back = fn();
 function LiveQueue(props: FixtureProps) {
+  const service = untrack(() =>
+    producer({ queue: props.queue, answer: props.answer, recording: props.recording }));
   return (
     <DanceOperatorQueueView
-      producer={producer({ queue: props.queue, answer: props.answer })}
+      producer={service}
       onBack={back}
       onSignIn={fn()}
       onAccessLost={fn()}
@@ -109,7 +125,9 @@ const openFirst = async (root: HTMLElement) => {
 };
 const pass = async (root: HTMLElement) => {
   const page = await openFirst(root);
-  await userEvent.click(await page.findByRole("button", { name: "Pass" }));
+  const button = await page.findByRole("button", { name: "Pass" });
+  await waitFor(() => expect(button).toBeEnabled(), { timeout: 10_000 });
+  await userEvent.click(button);
   return page;
 };
 
@@ -121,7 +139,19 @@ export const Queue: Story = {
 export const Review: Story = {
   play: async ({ canvasElement }) => {
     const page = await openFirst(canvasElement);
-    await expect(await page.findByRole("button", { name: "Not passed" })).toBeEnabled();
+    const button = await page.findByRole("button", { name: "Not passed" });
+    await waitFor(() => expect(button).toBeEnabled(), { timeout: 10_000 });
+  },
+};
+/** Nobody can judge a dance they can't see. */
+export const RecordingFailed: Story = {
+  args: { recording: "failed" },
+  play: async ({ canvasElement }) => {
+    const page = await openFirst(canvasElement);
+    await expect(await page.findByText("Couldn’t load the video.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Try again" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Pass" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Not passed" })).toBeDisabled();
   },
 };
 export const Published: Story = {
