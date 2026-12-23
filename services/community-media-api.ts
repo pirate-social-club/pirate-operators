@@ -45,6 +45,7 @@ export async function communityMediaApi(
         await service.feed(
           Number(url.searchParams.get("limit") ?? 20),
           url.searchParams.get("cursor") ?? undefined,
+          url.searchParams.get("author") ?? undefined,
         ),
         { headers },
       );
