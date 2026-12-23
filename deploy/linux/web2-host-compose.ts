@@ -11,7 +11,7 @@ import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../../p
 import { DANCE_PRIVATE_MEDIA_POLICY } from "../../packages/dance/contracts.ts";
 import { recognitionProfile } from "../../packages/recognition/intent.ts";
 import { quicknetOffchainSource } from "../../packages/rewards/quicknet-authority.ts";
-import { quicknetRelayOrigin, quicknetRuntimePin, web2RewardProfile } from "../../packages/rewards/validation.ts";
+import { quicknetRelayOrigins, quicknetRuntimePin, web2RewardProfile } from "../../packages/rewards/validation.ts";
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
 import { hash } from "./backend-state.ts";
@@ -331,7 +331,7 @@ export async function composeHost(input: {
     if (drawing) await drawingRelease();
     practice.rewards = { profile: web2RewardProfile(JSON.stringify(profile)),
       ...(drawing ? { drawingKeyFile: drawing.drawingKeyFile } : {}) };
-    origins.push("https://bridge.very.org", "https://verify.very.org", quicknetRelayOrigin, rewards.rpcUrl);
+    origins.push("https://bridge.very.org", "https://verify.very.org", ...quicknetRelayOrigins, rewards.rpcUrl);
   }
 
   const root = facts.ensMirrorRootCid, listed = services.mirrors ?? [];

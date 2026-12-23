@@ -69,7 +69,7 @@ export interface Observation {
   expired?: boolean;
 }
 
-import { encodeAbiParameters, keccak256, parseAbiParameters } from "viem";
+import { decodeAbiParameters, encodeAbiParameters, keccak256, parseAbiParameters, toFunctionSelector } from "viem";
 
 // The replay stays public for 72 hours from the start of a broadcast. The extra
 // day keeps the storage alive for that long even if its price then averages one
@@ -233,7 +233,7 @@ export function validate(
     "transaction",
   );
   check(
-    r.status === "0x1" && q.first <= r.blockNumber && r.blockNumber <= q.last,
+    r.status === "0x1" && q.first <= r.blockNumber,
     "status_or_window",
   );
   const { logIndex } = verifyCreated(q, r.logs);
@@ -271,6 +271,35 @@ export function validate(
   if (remaining === null || !writable(q, bee?.stamp))
     return { state: "paid_hold", claim } as const;
   return { state: previous === null ? "claimable" : "resume", claim } as const;
+}
+
+/** The payer used this order's batch id for something else. The reading itself
+ * worked, so this is not an outage, and the order can never be paid. */
+export class OtherPurchase extends Error {
+  readonly evidence: string;
+  constructor(reason: string, evidence: unknown[]) {
+    super(reason);
+    this.evidence = JSON.stringify(evidence);
+  }
+}
+
+// The contract keys a batch by payer and nonce, so one read answers whether this
+// order was ever paid. It records the block that created the batch. A top-up
+// keeps that block, and only the owner could change it, by raising the depth.
+export function batchCall(q: Order) {
+  const { batch, buy } = request(q);
+  return { to: buy.to, data: toFunctionSelector("batches(bytes32)") + batch.slice(2) };
+}
+/** Null when the contract holds no such batch: never paid, or spent and removed. */
+export function storedBatch(q: Order, value: unknown) {
+  check(typeof value === "string" && /^0x[0-9a-f]{384}$/.test(value), "batch");
+  if (BigInt(value as string) === 0n) return null;
+  const [owner, depth, bucketDepth, immutable, balance, created] = decodeAbiParameters(
+    parseAbiParameters("address,uint8,uint8,bool,uint256,uint256"), value as `0x${string}`);
+  height(Number(created));
+  if (owner.toLowerCase() !== q.owner || depth !== q.depth || bucketDepth !== q.bucketDepth || !immutable)
+    throw new OtherPurchase("batch", [owner, depth, bucketDepth, immutable, Number(created)]);
+  return { balance, created: Number(created) };
 }
 
 export function verifyCreated(q: Order, rows: EventRow[]) {

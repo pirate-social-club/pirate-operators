@@ -46,6 +46,10 @@ export const MossWindowClosed: Story = {
   name: "moss-window-closed",
   render: () => <UpgradeApprovalPage moss="closed" view={view} />,
 };
+export const NetworkLate: Story = {
+  name: "network-late",
+  render: () => <UpgradeApprovalPage busy moss="late" view={view} />,
+};
 export const Approved: Story = {
   name: "approved",
   render: () => <UpgradeApprovalPage view={{ ...view, state: "approved" }} />,
@@ -57,5 +61,12 @@ export const MossAccountChanged: Story = {
       failure={{ text: "Choose the account that owns this community.", code: "web2_wallet_account_changed" }}
       view={view}
     />
+  ),
+};
+const { reviewer: _reviewer, ...shipped } = view;
+export const ReleaseDigest: Story = {
+  name: "release-digest",
+  render: () => (
+    <UpgradeApprovalPage view={{ ...shipped, release: { version: "6f5e4d3c2b1a", digest: "5".repeat(64) } }} />
   ),
 };

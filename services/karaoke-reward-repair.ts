@@ -2,7 +2,7 @@ import type { Address, Hex } from "viem";
 import { bytes32, CommunityError, insist } from "../packages/community/common.ts";
 import { digest, verify, type Signed, type Ticket } from "../packages/protocol/index.ts";
 import {
-  quoteIdOf, validateManifest, type AttemptStart, type KaraokeManifest,
+  quoteIdOf, validateManifest, type AttemptPastCutoff, type AttemptStart, type KaraokeManifest,
   type KaraokeResultBody, type OperatorQuote,
 } from "../packages/protocol/payments.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
@@ -113,6 +113,16 @@ export async function repairKaraokeRewardResults(
             attempt.startedAt + Math.ceil(ticket.maxDurationMs / 1000));
           if (attempt.startedAt * 1000 >= offer.cutoffAt || latest * 1000 < offer.opensAt)
             continue;
+          // A take still running after the cutoff cannot qualify, and must not
+          // hold the drawing open for everyone who finished in time.
+          const late = await call<Signed<AttemptPastCutoff>>(
+            binding, "/attempt-start", { ticketId: id, ticketHash, cutoffAt: offer.cutoffAt });
+          if (late?.kind === "attempt_past_cutoff") {
+            const past = await verify(late, "attempt_past_cutoff", operator, 6343);
+            insist(past.ticketId === id && past.attemptId === attempt.attemptId &&
+              past.startedAt === attempt.startedAt && past.cutoffAt === offer.cutoffAt, unavailable, 503);
+            continue;
+          }
           throw new CommunityError("reward_karaoke_pending", 409);
         }
         const { kind, body, signer, signature } = signed;

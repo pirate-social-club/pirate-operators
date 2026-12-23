@@ -511,6 +511,8 @@ export interface UpgradeDockerState {
   injectRefusalNoEffect?: "stop" | "rm" | "create" | "start" | null;
   injectConfigDriftImage?: string | null;
   injectStartFailure?: boolean;
+  /** What Docker reports for a container that had to be killed, until reset. */
+  injectStopExitCode?: number;
   injectRaceStartAfterNextInspect?: string | null;
 }
 
@@ -716,7 +718,7 @@ if (args[0] === "container" && args[1] === "stop") {
   row.State.Status = "exited";
   row.State.Running = false;
   row.State.Pid = 0;
-  row.State.ExitCode = 0;
+  row.State.ExitCode = state.injectStopExitCode || 0;
   const lost = state.injectLostReply === "stop";
   if (lost) state.injectLostReply = null;
   write(state);
@@ -1006,7 +1008,8 @@ export async function runOperatorCli(
     | "rollback"
     | "status"
     | "restore-backup"
-    | "abort-restore-pre-swap",
+    | "abort-restore-pre-swap"
+    | "release-control",
   extraArgs: string[] = [],
 ): Promise<{
   exitCode: number;

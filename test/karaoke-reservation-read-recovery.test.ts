@@ -505,6 +505,29 @@ test("missing terminal proof and exact expiry keep original budget held, never r
   }
 });
 
+test("an expired held reservation gives way when its learner starts another song", async () => {
+  const f = await readRecoveryFixture();
+  try {
+    assert.equal((await f.create()).status, 200);
+    const original = await f.walletState();
+    assert.ok(original.open?.recoveryScope);
+    f.markTerminalPending();
+    // The fixture has one song, so the held take is moved to another one.
+    const other = { ...original, open: { ...original.open, songHash: digest("another song") } };
+    await f.db.prepare("UPDATE karaoke_state SET value=? WHERE key=?")
+      .bind(JSON.stringify(other), `wallet:${f.wallet}`).run();
+    assert.equal((await f.create()).status, 409);
+    assert.deepEqual(await f.walletState(), other);
+    f.time(original.open.expiresAt);
+    assert.equal((await f.create()).status, 200);
+    const next = await f.walletState();
+    assert.equal(next.sequence, original.sequence + 1);
+    assert.equal(next.open?.songHash, original.open.songHash);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("actual capture controller receives recovered original identity; socket reconnect never creates another ticket", async () => {
   const f = await readRecoveryFixture();
   const port = createOperatorKaraokePort({

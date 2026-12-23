@@ -208,7 +208,7 @@ test("every feature composes into files that pass the stock policy checks and co
   assert.equal(policy.ingress!.upstream, "https://127.0.0.1:31443");
   assert.equal(policy.graph.stateRoots.configuration, files.provision.directories.bindingDirectory);
   assert.equal((policy.graph.maintenanceConfiguration as { intervalSeconds: number }).intervalSeconds, 60);
-  for (const origin of ["https://writer.example", "https://api.drand.sh", "https://reward-rpc.example"])
+  for (const origin of ["https://writer.example", "https://api.drand.sh", "https://api2.drand.sh", "https://api3.drand.sh", "https://reward-rpc.example"])
     assert(policy.graph.allowedOrigins.includes(origin), origin);
   const template = policy.privatePracticeTemplate!;
   assert.equal(template.learning!.karaokeOperator.issuerAddress, identities.addresses.publisher);

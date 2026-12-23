@@ -868,7 +868,8 @@ async function launch(
             child.kill("SIGTERM");
             const graceful = await Promise.race([
               terminal,
-              delay(10000, null, { ref: false }),
+              // Docker kills the container after 30 s.
+              delay(25_000, null, { ref: false }),
             ]);
             if (!graceful) {
               owned();

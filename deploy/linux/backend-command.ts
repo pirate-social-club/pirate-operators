@@ -117,6 +117,7 @@ async function runBoundedCommand(input:OwnedCommandInput,wait:{what:"answer"|"di
       assert(owned && sameProcess(owned, await processIdentity(owned.hostPid)), "backend_child_identity_uncertain");
       process.kill(owned.hostPid, "SIGTERM");
       killTimer = setTimeout(() => { void (async () => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
         try { assert(owned && sameProcess(owned, await processIdentity(owned.hostPid))); process.kill(owned.hostPid, "SIGKILL"); }
         catch (error) { custodyError = error; }
       })(); }, 10000);
@@ -203,7 +204,10 @@ async function runBoundedCommand(input:OwnedCommandInput,wait:{what:"answer"|"di
       try { await new Promise<void>((resolve, reject) => { pipe.once("error", reject); pipe.end(copy, resolve); }); }
       finally { copy.fill(0); }
     }
-    const result = await exit; await stdout.sync(); await stderr.sync();
+    const result = await exit;
+    // Nothing is left to stop, however long saving the evidence takes.
+    clearTimeout(timer); clearTimeout(killTimer);
+    await stdout.sync(); await stderr.sync();
     const descendants = await scanSessionDescendants(owned?.hostSession ?? child.pid!);
     const facts = { ...result, timedOut, cancelled, owned, descendants,
       ...(owned?{}:{completedBeforeNativeObservation:true,childPid:child.pid}),

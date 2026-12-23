@@ -99,6 +99,7 @@ export class CommunityMedia {
   }
   private async visibility(actor: MediaActor, song: PublishedMediaSong) {
     await this.actor(actor);
+    if (song.withdrawn) return { allowed: false, reason: "song_withdrawn" };
     if (this.ports.video && song.allowsDerivatives === false)
       return { allowed: false, reason: "derivative_video_blocked" };
     return this.ports.publicPosting(actor, song);
@@ -200,6 +201,7 @@ export class CommunityMedia {
       "media_wrong_community",
       403,
     );
+    requireMedia(!song.withdrawn, "media_unavailable", 410);
     const policy =
       intent.purpose === "private-review"
         ? this.ports.privateReviewPolicy

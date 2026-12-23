@@ -474,7 +474,7 @@ for (const [output, expected, digest] of [
         const otherNonce = paymentGuardNonce(f.store.program, payment.sender, "payment_003");
         const wrongGuard = await minedPaymentGuard(transfer, otherNonce);
         const mismatch = new RewardPayments(f.store, {
-          ...f.chain, guard: (profile, _requested, minimum) => wrongGuard(profile, otherNonce, minimum),
+          ...f.chain, guard: (profile, _requested, minimum, terms) => wrongGuard(profile, otherNonce, minimum, terms),
         }, f.now);
         await assert.rejects(mismatch.recover(payment.paymentId, hash), /reward_guard_receipt_mismatch/);
         const reader = new RewardPayments(f.store, { ...f.chain, guard }, f.now);
@@ -491,10 +491,10 @@ for (const [output, expected, digest] of [
           let used = false;
           return new RewardPayments(f.store, {
             ...f.chain,
-            guard: async (profile, requested, minimum) => {
+            guard: async (profile, requested, minimum, terms) => {
               assert.equal(used, false);
               used = true;
-              const evidence = await guard(profile, requested, minimum);
+              const evidence = await guard(profile, requested, minimum, terms);
               if (++arrivals === 2) both.resolve();
               await both.promise;
               return evidence;

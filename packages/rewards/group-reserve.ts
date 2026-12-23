@@ -78,7 +78,7 @@ export async function releaseExpired(store: RewardStore, now: number) {
   if (!offer) return [];
   const credits = await store.statement(
     `SELECT amount_atomic FROM reward_credits WHERE program_id=? AND offer_id=?
-     AND claim_state='unclaimed' AND payment_id IS NULL AND paid_atomic='0'`,
+     AND claim_state IN ('unclaimed','subject_conflict') AND payment_id IS NULL AND paid_atomic='0'`,
     store.program, offer,
   ).all<{ amount_atomic: string }>();
   const amount = credits.results.reduce((n, c) => n + rewardAmount(c.amount_atomic), 0n);

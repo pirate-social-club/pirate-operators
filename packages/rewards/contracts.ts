@@ -128,6 +128,7 @@ export interface RewardPaymentAttempt {
 /** The one PayOnce event for a payment ID, with the token transfers of its transaction. */
 export interface RewardGuardEvidence {
   chainId: 6343;
+  /** The account that used the ID. For a payment it can differ from the payout account. */
   account: string;
   nonce: string;
   transactionHash: string;
@@ -248,12 +249,19 @@ export interface RewardSources {
     mode: RewardsProfile["mode"];
   }>;
 }
+/** What a payment pays. Its token is always the program's token. */
+export type RewardPaymentTerms = { recipient: string; amountAtomic: string };
 export interface RewardChain {
-  /** Null means the payment ID is unused at the safe block, not that an open request cannot still land. */
+  /**
+   * Null means the payment ID is unused at the safe block, not that an open request cannot still land.
+   * With terms, a payment of the same ID, recipient and amount from any other account counts as paid.
+   * Without them only the payout account is read: use that for an ID that was never sent.
+   */
   guard(
     profile: RewardsProfile,
     nonce: string,
     minimumBlock: string,
+    terms: RewardPaymentTerms | null,
   ): Promise<RewardGuardEvidence | null>;
   balanceAt?(profile: RewardsProfile, owner: string, block: string): Promise<string>;
   balance(profile: RewardsProfile, owner: string): Promise<string>;
@@ -262,7 +270,13 @@ export interface RewardChain {
   transfer(
     profile: RewardsProfile,
     hash: string,
-    expected: { sender: string; recipient: string; amountAtomic: string },
+    /** Without a log index, two equal transfers in one transaction are refused. */
+    expected: {
+      sender: string;
+      recipient: string;
+      amountAtomic: string;
+      logIndex?: number;
+    },
   ): Promise<ConfirmedTransfer | null>;
   /** Confirmed incoming transfers only, never a client assertion about a reserve balance. */
   incoming(

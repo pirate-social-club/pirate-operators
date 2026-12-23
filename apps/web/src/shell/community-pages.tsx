@@ -24,6 +24,11 @@ import {
   type SongDetailActivity,
   type SongEarnActivity,
 } from "./song-detail-screen.tsx";
+import {
+  SongOperatorDialog,
+  type SongOperatorAction,
+} from "./song-operator-dialog.tsx";
+import { LiveNotifications } from "../live/notifications.tsx";
 import { NotificationsPage } from "./notifications-page.tsx";
 import {
   IconPerson,
@@ -151,6 +156,15 @@ export function CommunityPages(props: CommunityPagesProps) {
     );
   const cardPost = () =>
     posts().find((song) => song.id === props.hash.slice(6));
+  const [songEdit, setSongEdit] = createSignal<{
+    action: SongOperatorAction;
+    postId: string;
+    title: string;
+  } | null>(null);
+  const editSong = (action: SongOperatorAction) => {
+    const song = post()?.manifest;
+    if (song) setSongEdit({ action, postId: song.postId, title: song.title });
+  };
   const membership = () => props.integrations?.communityMembership;
   const canPost = () =>
     !props.settling &&
@@ -457,7 +471,17 @@ export function CommunityPages(props: CommunityPagesProps) {
         </Show>
       </Show>
       <Show when={props.view === "notifications"}>
-        <NotificationsPage />
+        <NotificationsPage>
+          <Show when={props.session?.authorId} keyed>
+            {(authorId) => (
+              <LiveNotifications
+                communityId={props.communityId}
+                authorId={authorId}
+                openDance={props.integrations?.danceNavigation?.open}
+              />
+            )}
+          </Show>
+        </NotificationsPage>
       </Show>
       <Show when={props.view === "song"}>
         <SongDetailScreen
@@ -482,6 +506,12 @@ export function CommunityPages(props: CommunityPagesProps) {
                       );
                     },
                   },
+                  ...(props.integrations?.songOperator
+                    ? [
+                        { label: "Edit title", run: () => editSong("title") },
+                        { label: "Withdraw song", run: () => editSong("withdraw") },
+                      ]
+                    : []),
                 ]
               : undefined
           }
@@ -490,6 +520,18 @@ export function CommunityPages(props: CommunityPagesProps) {
           onRetry={props.onRefresh}
           extraContent={
             <>
+              <Show when={props.integrations?.songOperator && songEdit()}>
+                {(edit) => (
+                  <SongOperatorDialog
+                    action={edit().action}
+                    postId={edit().postId}
+                    title={edit().title}
+                    operator={props.integrations!.songOperator!}
+                    onClose={() => setSongEdit(null)}
+                    onWithdrawn={() => props.onNavigate("/#/")}
+                  />
+                )}
+              </Show>
               <Show when={cardPost() && props.integrations?.danceSongSwitch}>
                 {(danceSwitch) => {
                   const songId = () => cardPost()!.id;

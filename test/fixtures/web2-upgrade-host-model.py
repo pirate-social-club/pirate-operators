@@ -1,0 +1,343 @@
+"""An offline model of one server for test/web2-upgrade-host.test.ts. The real
+command runs against it. The model starts no process and writes no file.
+
+A cut stops the command before or after ANY effect. Then the server restarts or
+does not, and either its own boot unit or the operator goes on.
+"""
+import importlib.util
+import io
+from pathlib import Path
+import sys
+import unittest
+from unittest import mock
+
+LINUX = Path(__file__).resolve().parents[2] / "deploy/linux"
+sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
+import host  # noqa: E402
+import owner  # noqa: E402
+import switch  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("cli", LINUX / "web2-upgrade-host-cli.py")
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+
+WEB, AGENT = "pirate-web2-site.service", "pirate-web2-agent-site.service"
+PLAN = {"web": WEB, "agent": AGENT, "old": {WEB: "web-1", AGENT: "agent-1"}, "new": {WEB: "web-2", AGENT: "agent-2"}}
+BEFORE = ["prepared", "staged", "stopping", "stopped", "backing_up", "backed_up", "retiring_prior", "retired_prior",
+          "committed", "creating", "created"]
+ROTATED = ["starting_predecessor", *BEFORE]
+WHOLE = ({WEB: "web-1", AGENT: "agent-1"}, {WEB: "web-2", AGENT: "agent-2"})
+
+
+class Cut(BaseException):
+    """The power fails, or something kills the command."""
+
+
+class Server:
+    def __init__(self, phases=BEFORE, fail_at=None, always=False, cut=None, after=False):
+        self.files, self.loaded, self.running = dict(WHOLE[0]), dict(WHOLE[0]), dict(WHOLE[0])
+        self.on, self.boot, self.journal, self.moving = {WEB, AGENT}, 1, None, None
+        self.phases, self.fail_at, self.always, self.cut, self.after = phases, fail_at, always, cut, after
+        self.count, self.trace, self.lock, self.armed = 0, [], "service", False
+        self.done, self.facts, self.home, self.state = {}, {"stateRoot": "/", "origin": "https://site", "nextGeneration": 2}, "/", Path("/")
+        self.done["facts"] = self.facts
+        self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
+        self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
+
+    def effect(self, name, change):
+        self.count += 1
+        self.trace.append(name)
+        if self.count == self.cut and not self.after:
+            raise Cut(name)
+        change()
+        web, agent = self.running.get(WEB), self.running.get(AGENT)
+        if web:
+            # Nothing may ever run from a stale or mismatched definition.
+            assert (web, agent, self.boot) in (("web-1", "agent-1", 1), ("web-2", "agent-2", 2), ("web-1", None, 1)), (web, agent, self.boot)
+            assert self.journal is None, "the site runs over an open journal"
+        if self.count == self.cut:
+            raise Cut(name)
+
+    def restart(self):
+        """systemd reads the files again. The web unit pulls in the agent."""
+        self.loaded, self.running = dict(self.files), {}
+        started = set(self.on) | ({AGENT} if WEB in self.on else set())
+        if WEB in started:
+            assert self.files == WHOLE[self.boot - 1] and self.journal is None, ("the site would start wrongly", self.files, self.boot, self.journal)
+        for unit in started:
+            self.running[unit] = self.files[unit]
+        if WEB in started and self.lock != "tool":
+            self.lock = "service"
+
+    # What the command uses of Host.
+    def open(self): pass
+    def drop_stop_rule(self, unit): pass
+    def repeat(self): return "the same command"
+    def boot_unit(self): return "boot.service"
+    def stage(self): return self.done.get("stage", "ready")
+    def active(self, unit): return unit in self.running
+    def enabled(self, unit): return unit in self.on
+    def reload_needed(self, unit): return self.loaded[unit] != self.files[unit]
+    def read_unit(self, unit): return self.files[unit]
+    def leftovers(self): return self.left or (["control-lock"] if self.lock else [])
+    def agent_leftovers(self): return []
+    def approval_expired(self): return self.expired
+    def owner_approved(self): return "owner" in self.done
+    def verify_owner(self): pass
+    def check_docker(self): pass
+    def check_space(self): pass
+    def reachable(self): return False  # As behind some routers.
+    def site_answers(self): return WEB in self.running and self.lock == "service"
+    def sync_enablement(self): self.effect("sync", lambda: None)
+    def arm(self): self.effect("arm", lambda: setattr(self, "armed", True))
+    def disarm(self): self.effect("disarm", lambda: setattr(self, "armed", False))
+
+    def verify_agent(self):
+        assert AGENT in self.on and self.files[AGENT] == "agent-2"
+
+    def save(self, name, value):
+        self.effect(f"save {name}", lambda: self.done.__setitem__(name, value))
+
+    def save_stage(self, stage):
+        def change():
+            self.done["stage"] = stage
+            if stage == "rolled_back":
+                self.done.pop("owner"), self.done.pop("plan")
+        self.effect("save " + stage, change)
+
+    def systemctl(self, action, unit=None):
+        def change():
+            if action == "disable":
+                self.on.discard(unit)
+            elif action == "enable":
+                self.on.add(unit)
+            elif action == "daemon-reload":
+                self.loaded = dict(self.files)
+            elif action == "start":
+                assert self.loaded[unit] == self.files[unit], "started from a stale definition"
+                self.running[unit] = self.loaded[unit]
+                if unit == WEB and self.lock != "tool":
+                    self.lock = "service"  # It takes over only a lock of its own kind.
+        self.effect(f"{action} {unit}", change)
+
+    def terminate(self, unit):
+        def change():
+            self.running.pop(unit, None)
+            if unit == WEB and self.lock == "service":
+                self.lock = None
+        self.effect("terminate " + unit, change)
+
+    def write_unit(self, unit, data):
+        assert not self.on and unit not in self.running, "a unit file changed while a boot could start it"
+        self.effect("write " + unit, lambda: self.files.__setitem__(unit, data))
+
+    def status(self):
+        state = self.moving or ("in_progress" if self.journal else "completed" if self.boot == 2 else "idle")
+        return {"state": state, "activeGeneration": self.boot, "journalPhase": self.journal,
+                "forwardOnlyBoundaryCrossed": self.boot == 2 or self.journal == "starting"}
+
+    def tool(self, action, *flags):
+        """As web2-upgrade-cli.ts: a cut also leaves the lock of the tool."""
+        if action == "release-control" and self.lock != "tool":
+            return True
+        assert self.lock != "service", "the upgrade needs the control lock"
+        self.effect(action + " takes the lock", lambda: setattr(self, "lock", "tool"))
+        done = action == "release-control" or self.work(action, flags)
+        self.effect(action + " releases the lock", lambda: setattr(self, "lock", None))
+        return done
+
+    def work(self, action, flags):
+        """What the tool refuses, and what a cut leaves behind."""
+        if action in self.refuse:
+            return False
+        if action in ("rollback", "restore-backup"):
+            moving = "rolling_back" if action == "rollback" else "restoring"
+            if self.moving not in (None, moving) or (self.journal == "starting") != (action == "restore-backup"):
+                return False
+            self.effect(action + " begins", lambda: setattr(self, "moving", moving))
+            if self.lost_container and not flags:
+                return False
+            def finish():
+                self.moving = self.journal = None
+            self.effect(action + " ends", finish)
+            return True
+        assert self.running.get(AGENT) == "agent-2", "only the new agent can sign"
+        assert flags == ("--wait-for-chain-until", "1234567890123"), "the site would stay closed past the signed moment"
+        if self.moving:
+            return False
+        if self.boot == 2:
+            return True
+        order = [*self.phases, "starting"]
+        for phase in order[order.index(self.journal) if self.journal else 0:]:
+            self.effect("phase " + phase, lambda: setattr(self, "journal", phase))
+            if phase == self.fail_at:
+                self.fail_at = phase if self.always else None
+                return False
+        def complete():
+            self.boot, self.journal = 2, None
+        self.effect("completed", complete)
+        return True
+
+
+class Owner:
+    """Prepares and signs at once."""
+    def __init__(self, h, folder): self.h = h
+    def all(self): assert self.h.active(WEB)
+    def rest(self): self.h.done.update(owner=True, plan=PLAN)
+
+
+def command(server, *flags):
+    with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
+          mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO())):
+        return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
+
+
+def nobody(server):
+    """The server restarts and no person comes. systemd repeats a failed boot unit."""
+    server.restart()
+    for _ in range(6):
+        if server.armed and command(server, "--continue") in (0, 1, 4):
+            break
+
+
+class Upgrade(unittest.TestCase):
+    def ends(self, s, generation):
+        self.assertEqual((s.files, s.running, s.on, s.boot, s.journal, s.armed),
+                         (WHOLE[generation - 1],) * 2 + ({WEB, AGENT}, generation, None, False))
+        self.assertTrue(s.site_answers(), "the site runs but does not answer")
+
+    def every_cut(self, go_on, **options):
+        whole = Server(**options)
+        expected = {0: 2, 4: 1}[command(whole)]
+        self.ends(whole, expected)
+        for number in range(1, whole.count + 1):
+            for after in (False, True):
+                with self.subTest(cut=whole.trace[number - 1], after=after, go_on=go_on.__name__, options=str(options)):
+                    s = Server(cut=number, after=after, **options)
+                    with self.assertRaises(Cut):
+                        command(s)
+                    s.cut = None
+                    go_on(s)
+                    self.ends(s, s.boot)
+                    if options.get("always"):
+                        self.assertEqual(s.boot, 1)
+
+    def test_a_power_cut_at_any_moment_needs_nobody(self):
+        for phases in (BEFORE, ROTATED):
+            self.every_cut(nobody, phases=phases)
+            for phase in [*phases, "starting"]:
+                self.every_cut(nobody, phases=phases, fail_at=phase)
+            self.every_cut(nobody, phases=phases, fail_at="starting", always=True)
+
+    def test_the_operator_can_repeat_after_any_cut(self):
+        def repeat(s):
+            for _ in range(4):
+                if command(s) in (0, 4):
+                    return
+        for phase in (None, "created", "starting"):
+            self.every_cut(repeat, fail_at=phase)
+        self.every_cut(repeat, fail_at="starting", always=True)
+
+    def test_a_new_version_that_never_answers_gives_the_old_one_back(self):
+        s = Server(fail_at="starting", always=True)
+        self.assertEqual(command(s), 4)
+        self.assertEqual(s.trace.count("phase starting"), 2)
+        self.assertIn("restore-backup ends", s.trace)
+        self.ends(s, 1)
+        s.always = False
+        s.fail_at = None
+        self.assertEqual(command(s), 0)  # A repeat asks the owner again.
+        self.ends(s, 2)
+
+    def test_a_restore_that_lost_the_new_container_goes_on(self):
+        s = Server(fail_at="starting", always=True)
+        s.lost_container = True
+        self.assertEqual(command(s), 4)
+        self.ends(s, 1)
+
+    def test_a_refused_way_back_keeps_both_services_stopped(self):
+        for action, phase in (("rollback", "created"), ("restore-backup", "starting")):
+            with self.subTest(action=action):
+                s = Server(fail_at=phase, always=True)
+                s.refuse.add(action)
+                self.assertEqual(command(s), 5)
+                s.restart()
+                self.assertEqual((s.running, s.on, s.armed), ({}, set(), True))
+                self.assertEqual(command(s, "--continue"), 5)
+                s.refuse.clear()
+                self.assertEqual(command(s, "--continue"), 4)
+                self.ends(s, 1)
+
+    def test_a_refusal_before_the_stop_leaves_the_site_alone(self):
+        s = Server()
+        s.expired = True
+        self.assertEqual(command(s), 1)
+        self.assertNotIn("terminate " + WEB, s.trace)
+        self.ends(s, 1)
+
+    def test_an_old_service_that_keeps_its_lock_starts_again(self):
+        s = Server()
+        s.left = ["control-lock"]
+        self.assertEqual(command(s), 1)
+        self.ends(s, 1)
+
+    def test_a_tool_that_was_killed_leaves_no_lock_for_the_old_site(self):
+        for name in ("upgrade takes the lock", "rollback ends", "restore-backup ends"):
+            s = Server(fail_at="starting" if "restore" in name else "created", always=True)
+            whole = Server(fail_at=s.fail_at, always=True)
+            command(whole)
+            s.cut, s.after = whole.trace.index(name) + 1, True
+            with self.subTest(name=name), self.assertRaises(Cut):
+                command(s)
+            self.assertEqual((s.lock, s.status()["state"]), ("tool", "idle"))
+            s.cut, s.expired = None, True  # Too late to begin, so no other run of the tool follows.
+            nobody(s)
+            self.ends(s, 1)
+
+    def test_an_old_site_that_does_not_answer_keeps_the_boot_unit(self):
+        s = Server(fail_at="created", always=True)
+        with mock.patch.object(Server, "site_answers", lambda _: False):
+            self.assertEqual(command(s), 5)
+        self.assertEqual((s.stage(), s.armed), ("back", True))
+        self.assertEqual(command(s, "--continue"), 4)
+        self.ends(s, 1)
+
+    def test_the_boot_unit_has_a_fixed_number_of_rounds_after_each_start(self):
+        s = Server(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        self.assertEqual(command(s), 5)
+        self.assertEqual([command(s, "--continue") for _ in range(8)], [5] * 6 + [1] * 2)
+        self.assertTrue(s.armed)
+        s.refuse.clear()
+        with mock.patch.object(cli, "boot_id", lambda: "the next start"):
+            self.assertEqual(command(s, "--continue"), 4)
+        self.ends(s, 1)
+
+    def test_a_restart_never_opens_the_page_or_begins_an_upgrade(self):
+        s = Server()
+        s.armed = True
+        self.assertEqual(command(s, "--continue"), 0)
+        self.ends(s, 1)
+
+    def test_check_never_stops_the_site(self):
+        s = Server()
+        self.assertEqual((command(s, "--check"), s.trace), (0, []))
+
+    def test_the_model_notices_a_missing_guard(self):
+        """Without this, a model that accepts everything would pass too."""
+        nothing = lambda *_: None
+        for target, name in ((switch.Switch, "disable"), (Server, "arm")):
+            with self.subTest(name=name), mock.patch.object(target, name, nothing), mock.patch.object(switch.Switch, "require_disabled", nothing):
+                with self.assertRaises(AssertionError):
+                    for number in range(1, 40):
+                        s = Server(cut=number, after=True)
+                        try:
+                            command(s)
+                        except Cut:
+                            s.cut = None
+                            nobody(s)
+                            self.assertEqual(s.running, WHOLE[s.boot - 1])
+
+
+if __name__ == "__main__":
+    unittest.main()

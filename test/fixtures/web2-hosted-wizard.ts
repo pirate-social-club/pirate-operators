@@ -156,6 +156,8 @@ export async function hostedWizardFixture(
      * or actions itself; the fixture pre-verifies through real HTTP otherwise
      * so enrollment tests start from the honest precondition. */
     preVerifyDns?: boolean;
+    /** The hostname the server was set up for, as the packaged service passes it. */
+    serverHostname?: string;
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), "pw2-wizard-"));
@@ -939,6 +941,7 @@ export async function hostedWizardFixture(
           // TEST-NET-3 documentation range: a stand-in for the public address
           // the packaged deployment will supply, never a real host.
           serverIpv4: "203.0.113.10",
+          ...(options.serverHostname ? { hostname: options.serverHostname } : {}),
         });
         setup = await createWeb2Setup(directory, inputs);
         server = createWizardServer(

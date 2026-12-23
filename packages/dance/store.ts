@@ -11,6 +11,7 @@ import {
   type DanceOutbox,
   type DanceAttempt,
   type DanceControlIntent,
+  type DanceVerdict,
 } from "./contracts.ts";
 import {
   dispatchFence,
@@ -682,4 +683,30 @@ export class DanceStore implements DanceCaptureRepositoryV2 {
   static request(operation: string, body: unknown) {
     return hashJson({ version: DANCE_VERSION, operation, body });
   }
+}
+/** A dancer's own final verdicts, newest first: only what their result page
+ * already calls Passed or Not passed, never a decision still being recorded. */
+export async function reviewedDances(
+  db: D1Database,
+  communityId: string,
+  accountId: string,
+  wallet: string,
+  limit: number,
+) {
+  const rows = await db
+    .prepare(
+      `SELECT r.review_id,json_extract(e.evidence_json,'$.verdict') AS verdict,
+        CAST(json_extract(e.evidence_json,'$.committedAtSeconds') AS INTEGER)*1000 AS reviewed_at
+      FROM dance_captures c
+      JOIN dance_reviews r ON r.review_id=c.capture_id AND r.local_denied=0
+      JOIN dance_decision_intents i ON i.review_id=r.review_id
+      JOIN dance_chain_observations e ON e.command_id=i.command_id AND e.rowid=
+        (SELECT MAX(o.rowid) FROM dance_chain_observations o WHERE o.review_id=r.review_id)
+      WHERE c.community_id=? AND c.account_id=? AND lower(json_extract(c.capture_json,'$.learner.wallet'))=?
+        AND json_extract(e.evidence_json,'$.canonical')=1 AND json_extract(e.evidence_json,'$.finality')='safe'
+      ORDER BY reviewed_at DESC,r.review_id LIMIT ?`,
+    )
+    .bind(communityId, accountId, wallet, limit)
+    .all<{ review_id: string; verdict: DanceVerdict; reviewed_at: number }>();
+  return rows.results;
 }

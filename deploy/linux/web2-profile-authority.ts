@@ -107,6 +107,25 @@ export function isStaleSafeError(error: unknown): boolean {
   );
 }
 
+/** Read again while only the age of the safe block is wrong: at most ten
+ * minutes, and never past `until`. */
+export async function waitForSafeBlock<T>(
+  read: () => Promise<T>,
+  until: number | undefined,
+  checkLive: () => Promise<void>,
+): Promise<T> {
+  const last = Math.min(until ?? 0, Date.now() + WEB2_STALE_SAFE_MAX_WAIT_MS);
+  for (;;) {
+    try {
+      return await read();
+    } catch (error) {
+      if (!isStaleSafeError(error) || Date.now() + WEB2_STALE_SAFE_POLL_INTERVAL_MS >= last) throw error;
+      await new Promise((resolve) => setTimeout(resolve, WEB2_STALE_SAFE_POLL_INTERVAL_MS));
+      await checkLive();
+    }
+  }
+}
+
 /** Host-issued admission, stored privately. Never accepted from a browser. */
 export interface Web2HostAdmission {
   schema: "pirate.linux-web2-host-admission/1";
