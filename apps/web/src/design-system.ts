@@ -68,7 +68,6 @@ export {
   IconMicrophoneStage,
   IconMusicNote,
   IconPause,
-  IconPlay,
   IconPlaylist,
   IconPlus,
   IconShareNetwork,
@@ -81,6 +80,9 @@ export {
   IconWarningCircle,
   IconX,
 } from "@/components/media/icons";
+import { IconPlay as KitIconPlay } from "@/components/media/icons";
+import { filledByDefault } from "./ui/icon-play.tsx";
+export const IconPlay = filledByDefault(KitIconPlay);
 export { MediaControlButton } from "@/components/media/media-control-button/media-control-button";
 export { Scrubber } from "@/components/media/scrubber/scrubber";
 export {
