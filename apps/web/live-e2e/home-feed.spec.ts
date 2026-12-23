@@ -1347,7 +1347,8 @@ for (const [screen, viewport] of Object.entries(screens)) {
     });
 
     // Report can fail by showing where nobody takes reports, by naming the
-    // wrong video or song, or by opening the page without the address.
+    // wrong video or song, by opening the page without the address, or by
+    // opening it only after a wait, which Safari blocks.
     test("Report copies what is reported and opens the community's own page", async ({
       page,
     }) => {
@@ -1370,6 +1371,15 @@ for (const [screen, viewport] of Object.entries(screens)) {
         return page.evaluate(() => navigator.clipboard.readText());
       };
 
+      // Each opening, and whether the tap was still being handled.
+      await page.addInitScript(() => {
+        const open = window.open.bind(window);
+        window.open = (...args) => {
+          const root = document.documentElement.dataset;
+          root.openedIn = (root.openedIn ?? "") + (window.event?.type ?? "later");
+          return open(...args);
+        };
+      });
       await page.goto(site.origin);
       await plays(page, 1).toBe(true);
       await post(page, 1)
@@ -1378,9 +1388,16 @@ for (const [screen, viewport] of Object.entries(screens)) {
         .click();
       expect(
         await pressed(() =>
-          page.locator('[data-media-more-row="report"]').filter({ visible: true }).click(),
+          page.locator('[data-media-more-row^="report"]').filter({ visible: true }).click(),
         ),
       ).toBe(site.origin + VIDEOS[0]!.playbackUrl);
+      // The sheet has closed by now, and has not opened a second page. The
+      // menu of a wide screen closes at once and calls right after.
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await page.waitForTimeout(500);
+      await expect(page.locator("html")).toHaveAttribute(
+        "data-opened-in", screen === "phone" ? "click" : "later",
+      );
 
       await page.goto(`${site.origin}/#/community`);
       await page
@@ -1409,7 +1426,7 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(
         page.locator('[data-media-more-row="mute"]').filter({ visible: true }),
       ).toBeVisible();
-      await expect(page.locator('[data-media-more-row="report"]')).toHaveCount(0);
+      await expect(page.locator('[data-media-more-row^="report"]')).toHaveCount(0);
       await page.keyboard.press("Escape");
       await page.goto(`${site.origin}/#song-${SONGS[0]!.postId}`);
       await page.getByRole("button", { name: "Post options" }).filter({ visible: true }).click();

@@ -64,17 +64,20 @@ export async function shareCommunityLink(
 
 /**
  * Opens the community's own page for reports. That page knows nothing of
- * this one, so what is reported goes along as a copied address. The
- * copy comes first: a page that has lost the focus may not copy.
+ * this one, so what is reported goes along as a copied address. Both start
+ * in the same tap: Safari blocks a page that opens after a wait. The copy
+ * comes first, because a page that has lost the focus may not copy.
  */
 export async function reportContent(reportUrl: string, address: string) {
+  const copy = async () => navigator.clipboard.writeText(address);
+  const copied = copy();
+  window.open(reportUrl, "_blank", "noopener,noreferrer");
   try {
-    await navigator.clipboard.writeText(address);
+    await copied;
     toast.success("Link copied");
   } catch {
     toast.error("Couldn’t copy the link.");
   }
-  window.open(reportUrl, "_blank", "noopener,noreferrer");
 }
 
 const triggerClass =
