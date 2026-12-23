@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
 import type { Hex, TypedDataDefinition } from "viem";
 import { hashJson } from "../../../packages/community/common.ts";
+import { checkUntilAnswered, type Checking } from "../../../packages/page/check-until-answered.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
 import {
   AddCommunityAddressPage,
@@ -38,8 +39,8 @@ import {
 } from "./web2-telegram.tsx";
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
-import type { Web2EnsMirrorOutcome } from "../server/web2-ens-mirror.ts";
-import { ENS_BLOCKED, ensPageState, ensRefusal, type EnsBlocked } from "./setup/ens-mirror-model.ts";
+import type { EnsCheckOutcome, Web2EnsMirrorOutcome } from "../server/web2-ens-mirror.ts";
+import { ENS_BLOCKED, ensMirrorIsConnected, ensPageState, ensRefusal, type EnsBlocked } from "./setup/ens-mirror-model.ts";
 import { EnsPage, EnsRow, type EnsPublishState } from "./setup/ens-pages.tsx";
 import {
   AddDomainPage,
@@ -190,7 +191,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [handshakeOpen, setHandshakeOpen] = createSignal(false);
   const [ensPublish, setEnsPublish] = createSignal<EnsPublishState>();
   const [ensRefused, setEnsRefused] = createSignal<EnsBlocked>();
-  const [ensChecking, setEnsChecking] = createSignal(false);
+  /** Check was pressed, or the record was missing when the page opened. */
+  const [ensFollowing, setEnsFollowing] = createSignal(false);
+  const [ensQuiet, setEnsQuiet] = createSignal(false);
+  /** The last real answer. A failed read does not replace it. */
+  const [ensSeen, setEnsSeen] = createSignal<Exclude<EnsCheckOutcome, "unavailable">>();
   const [ensCheckFailed, setEnsCheckFailed] = createSignal(false);
   const [telegramCleanupAutoTried, setTelegramCleanupAutoTried] = createSignal(false);
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
@@ -869,15 +874,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setEnsPublish(undefined);
     setEnsRefused(undefined);
     setEnsCheckFailed(false);
+    setEnsQuiet(false);
+    const last = ensPage()?.check;
+    setEnsSeen(last === "unavailable" ? undefined : last);
+    setEnsFollowing(last === "missing");
     setEnsMirrorOpen(true);
     // Storage or the site can have changed since the last read. This only reads.
     if (ensPage()?.blocked) void ensMirrorAct("ens-refresh", {});
   }
   async function publishEns() {
     const input = ensPage()?.publishInput;
-    if (!input || busy() || Boolean(view()?.busy)) return;
+    if (!input || ensPublish()?.state === "publishing") return;
     setEnsRefused(undefined);
     setEnsPublish({ state: "publishing" });
+    // The server does one thing at a time, so a look that is out ends first.
+    await ensLook;
+    if (busy() || Boolean(view()?.busy)) return void setEnsPublish(undefined);
     const result = await ensMirrorAct("ens-publish", input);
     if (result && "outcome" in result && result.outcome.action === "ens-publish") {
       setEnsPublish(
@@ -896,13 +908,59 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const read = await readEnsAgain();
     setEnsPublish(read && !view()?.busy ? undefined : { state: "unconfirmed" });
   }
-  async function checkEns() {
-    setEnsCheckFailed(false);
-    setEnsChecking(true);
-    const result = await ensMirrorAct("ens-check", {});
-    setEnsCheckFailed(Boolean(result && !("outcome" in result)));
-    setEnsChecking(false);
+  /** The record can take a while to be seen: the owner confirms it in another
+   * app, and the network settles it. */
+  const ENS_PATIENCE_MS = 20 * 60_000;
+  let ensLook: Promise<unknown> | undefined;
+  let ensChecks: Checking | undefined;
+  /** One read of the name's record. It publishes nothing. */
+  async function lookAtEns(): Promise<boolean | "quiet"> {
+    if (ensPublish()) return false;
+    const look = ensMirrorAct("ens-check", {});
+    ensLook = look;
+    const result = await look;
+    ensLook = undefined;
+    // Something else was running, or the session ended.
+    if (!result) return false;
+    const outcome =
+      "outcome" in result && result.outcome.action === "ens-check" ? result.outcome.outcome : "unavailable";
+    setEnsCheckFailed(outcome === "unavailable");
+    if (outcome === "unavailable") throw new Error("the name could not be read");
+    setEnsSeen(outcome);
+    if (outcome === "missing") return false;
+    const mirror = view()?.ensMirror;
+    if (outcome === "elsewhere" || !mirror || !ensMirrorIsConnected(mirror)) return "quiet";
+    setEnsFollowing(false);
+    return true;
   }
+  createEffect(
+    () => ensMirrorOpen() && ensFollowing(),
+    (active) => {
+      if (!active) return;
+      const checks = checkUntilAnswered({ ask: lookAtEns, patienceMs: ENS_PATIENCE_MS, onQuiet: setEnsQuiet });
+      ensChecks = checks;
+      return () => {
+        checks.stop();
+        ensChecks = undefined;
+      };
+    },
+  );
+  function checkEns() {
+    setEnsCheckFailed(false);
+    if (ensChecks) return ensChecks.again();
+    setEnsQuiet(false);
+    setEnsFollowing(true);
+  }
+  const ensLooking = () => ensFollowing() && !ensQuiet();
+  /** While the page looks, the last real answer stays. */
+  const ensCheckShown = () => {
+    const last = ensPage()?.check;
+    if (last === "found") return last;
+    if (!ensLooking() && (ensCheckFailed() || last === "unavailable")) return "unavailable";
+    // A right record alone is not Connected; what is missing is named above.
+    const seen = ensSeen();
+    return seen === "found" ? undefined : seen;
+  };
   /** The optional step before the finish page. */
   const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram() });
   async function telegramAct(
@@ -2262,16 +2320,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   {(ens) => (
                     <EnsPage
                       blocked={ensRefused() ?? ens().blocked}
-                      check={ensCheckFailed() ? "unavailable" : ens().check}
-                      checking={ensChecking()}
+                      check={ensCheckShown()}
+                      checking={ensLooking() && ensSeen() !== "missing"}
                       content={ens().content}
                       name={ens().name}
                       onBack={() => setEnsMirrorOpen(false)}
-                      onCheck={() => void checkEns()}
+                      onCheck={checkEns}
                       onCheckPublish={() => void checkEnsPublish()}
                       onPublish={ens().publishInput ? () => void publishEns() : undefined}
                       publish={ensPublish()}
                       renewal={ens().renewal}
+                      waiting={ensLooking() && ensSeen() === "missing"}
                     />
                   )}
                 </Match>
