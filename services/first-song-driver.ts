@@ -41,11 +41,11 @@ import {
 } from "../packages/community/publication-release.ts";
 import {
   preparePosting,
-  executePosting,
   reconcilePosting,
   validatePosting,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
+import { executePostingAndLook, type ReceiptPause } from "./posting-receipt.ts";
 import type {
   ExternalOperation,
   PublicationJob,
@@ -75,6 +75,8 @@ export interface FirstSongDriverPorts {
   liveTransport?: import("./community-live-transport.ts").LiveMediaTransport;
   catalog?: CatalogPublicationPorts;
   clock?: import("../packages/community/publication.ts").PublicationClock;
+  /** Waits between looks for the receipt of a post just sent. */
+  receiptPause?: ReceiptPause;
   /** Per-step timing; defaults to one JSON line on console.info. */
   postTiming?: import("./post-timing.ts").PostTimingSink;
 }
@@ -499,9 +501,9 @@ export function firstSongDriver(
         };
         if (catalogOwner(ports.managed.configuration.policies.admission)) {
           insist(ports.catalog,"recognition_runtime_unconfigured",503);
-          return executePosting(operation,{...plannedPosting(),beforeBroadcast,catalogBeforeBroadcast:async()=>{await (await catalogStep(operation,job)).bind();}});
+          return executePostingAndLook(operation,{...plannedPosting(),beforeBroadcast,catalogBeforeBroadcast:async()=>{await (await catalogStep(operation,job)).bind();}},ports.receiptPause);
         }
-        return executePosting(operation, {...plannedPosting(),beforeBroadcast});
+        return executePostingAndLook(operation, {...plannedPosting(),beforeBroadcast}, ports.receiptPause);
       }
       return confirmed(
         await releasePin(

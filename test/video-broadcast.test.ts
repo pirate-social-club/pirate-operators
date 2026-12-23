@@ -215,6 +215,18 @@ for (const action of ["withdraw", "revoke"] as const) {
   );
 }
 
+test("a video mined just after its send is ready in the run that sent it", async (t) => {
+  const f = await setup(t);
+  const id = await f.queue("mined_at_once");
+  f.ports.receiptPause = async () => f.posts.mine();
+  await f.service.process(id);
+  const row = await f.repository.get(id);
+  assert.equal(row.state, "ready");
+  assert.equal(row.receiptWakes, undefined);
+  assert.equal(f.posts.broadcasts(), 1);
+  assert.equal((await f.logs()).length, 1);
+});
+
 test("withdraw before final authorization cancels a prepared create without sending it", async (t) => {
   const f = await setup(t);
   const id = await f.queue("cancel_video");
