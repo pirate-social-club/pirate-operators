@@ -52,6 +52,12 @@ async function telegram(policy: Web2RuntimeBindingPolicy, wizardDirectory: strin
     : { disconnected: true, generation: state.generation };
 }
 
+/** Why a state could not be read: `unreadableReason` gave it to the refusal. */
+const why = (error: unknown) => {
+  const cause = error instanceof Error ? error.cause : undefined;
+  return cause === "full" || cause === "busy" ? { why: cause } : {};
+};
+
 const actions = {
   async facts(input: { current: string }) {
     const { boot, backend, bootstrap, policy } = await installed(input.current);
@@ -93,7 +99,7 @@ const actions = {
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
       const found = /^(web2_live_[a-z_]+)(?:: replay pending until ([0-9TZ:.+-]+) .*)?$/.exec(text);
-      return { code: found?.[1] ?? "web2_live_paid_state_unavailable", ...(found?.[2] ? { until: found[2] } : {}) };
+      return { code: found?.[1] ?? "web2_live_paid_state_unavailable", ...(found?.[2] ? { until: found[2] } : {}), ...why(error) };
     }
   },
 
@@ -105,7 +111,7 @@ const actions = {
       return { code: null };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
-      return { code: /^web2_upgrade_[a-z_]+$/.test(text) ? text : "web2_upgrade_reward_payment_state_unavailable" };
+      return { code: /^web2_upgrade_[a-z_]+$/.test(text) ? text : "web2_upgrade_reward_payment_state_unavailable", ...why(error) };
     }
   },
 

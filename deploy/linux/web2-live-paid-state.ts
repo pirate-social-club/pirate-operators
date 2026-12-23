@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { listSqliteFiles } from "./web2-host-inspect.ts";
-import { allPaidOrdersReleased, paidLiveSnapshot, type PaidOrder } from "./web2-live-paid-release.ts";
+import { allPaidOrdersReleased, paidLiveSnapshot, unreadableReason, type PaidOrder } from "./web2-live-paid-release.ts";
 import { readPrivateSecretText, selectsPaidLive, type Web2PaidLive } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
@@ -83,9 +83,9 @@ export async function requireSettledPaidLive(
     }
     assert(found.length === 1, UNAVAILABLE);
     state = found[0]!;
-  } catch {
+  } catch (error) {
     // Database errors can quote stored values. Never repeat them.
-    throw new Error(UNAVAILABLE);
+    throw new Error(UNAVAILABLE, { cause: unreadableReason(error) });
   }
   if (state.refusal) throw new Error(state.refusal);
   if (state.purchases.length &&
@@ -115,9 +115,9 @@ export async function requireNoFreeLive(policy: Pick<Web2RuntimeBindingPolicy, "
       if (active !== undefined) found.push(active);
     }
     assert(found.length === 1, FREE_UNAVAILABLE);
-  } catch {
+  } catch (error) {
     // Database errors can quote stored values. Never repeat them.
-    throw new Error(FREE_UNAVAILABLE);
+    throw new Error(FREE_UNAVAILABLE, { cause: unreadableReason(error) });
   }
   if (found[0]) throw new Error("web2_live_capture_active");
 }

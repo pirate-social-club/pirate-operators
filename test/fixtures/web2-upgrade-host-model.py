@@ -44,7 +44,7 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.payment, self.said = None, None, ""
+        self.live, self.payment, self.why, self.said = None, None, None, ""
 
     def effect(self, name, change):
         self.count += 1
@@ -88,7 +88,8 @@ class Server:
     def verify_owner(self): pass
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
-    def helper(self, action, **_): return {"code": {"reward-payments": self.payment, "live-work": self.live}[action]}
+    def helper(self, action, **_):
+        return {"code": {"reward-payments": self.payment, "live-work": self.live}[action], **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     def check_space(self): pass
     real_check_space = host.Host.check_space
@@ -202,7 +203,7 @@ def command(server, *flags):
 
 def command_into(out, server, *flags):
     with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner), mock.patch.object(cli.signal, "signal"),
-          mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO())):
+          mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
         return cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
 
 
@@ -319,7 +320,11 @@ class Upgrade(unittest.TestCase):
             with self.subTest(code=code):
                 s = Server()
                 setattr(s, name, code)
-                self.assertEqual(command(s), 1)
+                # The operator reads the true reason, and only one of them names /tmp.
+                for s.why, told in ((None, "may be damaged"), ("busy", "wrote to it during every try"), ("full", "no room")):
+                    self.assertEqual(command(s), 1)
+                    self.assertIn(told, s.said)
+                    self.assertEqual("/tmp" in s.said, s.why == "full")
                 self.assertNotIn("terminate " + WEB, s.trace)
                 self.assertTrue(s.owner_approved())
                 self.ends(s, 1)

@@ -12,11 +12,12 @@
  * - one unrelated media write during the check hides a valid release;
  * - checking the state opens or changes the running writer's own database;
  * - a free live is cut off because only paid ones are looked at, or a site
- *   whose free live has ended can never be upgraded. */
+ *   whose free live has ended can never be upgraded;
+ * - a large database can never be read, or the operator is told a wrong reason. */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -30,6 +31,7 @@ import { hashJson } from "../packages/community/common.ts";
 import { applyWeb2LiveToGraph, requireLiveContinuity, verifyLiveSigningPolicy } from "../deploy/linux/web2-live-release.ts";
 import { validateWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { privateDirectories } from "./fixtures/private-directories.ts";
+import { madeUpMigration, reviewMadeUpMigration } from "./fixtures/web2-next-migration.ts";
 
 const feedKey = "33".repeat(32);
 const feedOwner = privateKeyToAccount(`0x${feedKey}`).address.slice(2).toLowerCase();
@@ -107,7 +109,7 @@ type Row = { name: string; sql: string; sha256: string; statements: string[] };
 const migrations = "apps/community-wizard/infra/migrations";
 const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
-test("a committed paid successor still needs the exact executable paid ledger", async () => {
+test("a committed paid successor still needs the exact executable paid ledger", async t => {
   const rows: Row[] = JSON.parse(execFileSync("python3", [
     "-IB", "deploy/linux/split-migrations.py", migrations,
     JSON.stringify(["0028_study_grader_v5.sql", "0029_live.sql", "0031_live_paid_orders.sql"]),
@@ -123,6 +125,13 @@ test("a committed paid successor still needs the exact executable paid ledger", 
   await assert.rejects(check(rows, rows.slice(0, -1)), /web2_live_paid_ledger_required/);
   await assert.rejects(check([...rows.slice(0, -1), { ...rows[2]!, statements: ["SELECT 1;"] }]),
     /web2_live_paid_ledger_required/);
+  // A migration of a later release passes once it is reviewed, and not before.
+  const later = [...rows, madeUpMigration];
+  await assert.rejects(check(later), /web2_live_paid_ledger_required/);
+  reviewMadeUpMigration(t);
+  await check(later);
+  await check(rows);
+  await assert.rejects(check(rows, later), /web2_live_paid_ledger_required/);
 });
 
 async function scratch(t: TestContext) {
@@ -288,8 +297,34 @@ test("community-upgrade does not stop a site while a free live is prepared or on
     f.event(state, "pending");
     assert.deepEqual(await ask(fixed), { code: null });
   }
+  const file = join(f.root, "d1/application.sqlite");
+  // A writer that never stops, then a database for which no disk has room. The
+  // file is sparse, so it takes no space here.
+  const { size } = await stat(file);
+  let writing = true;
+  const writes = (async () => { for (let tick = 1; writing; tick++) await utimes(file, tick, tick); })();
+  const live = async () => (await import("../deploy/linux/web2-live-paid-state.ts"))
+    .requireNoFreeLive(policy({ live: fixed, graph: { stateRoots: { database: f.root } } }));
+  try {
+    await assert.rejects(live(), { message: "web2_live_state_unavailable", cause: "busy" });
+  } finally { writing = false; await writes; }
+  await truncate(file, 4 * 1024 ** 4);
+  assert.deepEqual(await ask(fixed), { code: "web2_live_state_unavailable", why: "full" });
+  await truncate(file, size);
+  assert.deepEqual(await ask(fixed), { code: null });
+
   f.db.exec("DROP TABLE _pirate_web2_schema");
   assert.deepEqual(await ask(fixed), { code: "web2_live_state_unavailable" });
+});
+
+test("a database of more than 512 MiB is read like any other", async t => {
+  const f = await database(t);
+  f.db.exec("CREATE TABLE padding (bytes BLOB); PRAGMA wal_autocheckpoint=1000");
+  for (let part = 0; part < 6; part++) f.db.exec("INSERT INTO padding VALUES (zeroblob(100 * 1024 * 1024)); PRAGMA wal_checkpoint(TRUNCATE)");
+  assert((await stat(join(f.root, "d1/application.sqlite"))).size > 512 * 1024 ** 2);
+  await f.check();
+  f.broadcast("x", "live", {}, null);
+  await assert.rejects(f.check(), /web2_live_paid_capture_active/);
 });
 
 test("an upgrade accepts expired pending rows from older releases without changing them", async t => {

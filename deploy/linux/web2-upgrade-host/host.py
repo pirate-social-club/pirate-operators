@@ -35,8 +35,12 @@ UNFINISHED = {
                                                  "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
 }
 # The upgrade tool would refuse this too, but only after the stop.
-UNREADABLE = ("The database of the site could not be read, so it is not known if work is unfinished. The site keeps running. "
-              "Repeat the command. If it says this again, look at the free space in /tmp.")
+UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. The site keeps running. "
+WHY = {
+    "full": "It is copied to /tmp to look at it, and there is no room. Free or add space for /tmp, then repeat the command.",
+    "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
+    None: "Repeat the command. If it says this again, the database may be damaged. Ask for help before you upgrade.",
+}
 
 
 def refusal(stderr):
@@ -122,13 +126,16 @@ class Host(Machine):
         approve again."""
         row = self.helper("live-work", service=self.facts["service"])
         code, until = row.get("code"), row.get("until")
-        require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code, next=UNREADABLE)
+        require(code not in ("web2_live_paid_state_unavailable", "web2_live_state_unavailable"), "live_work_unknown", code=code,
+                next=UNREADABLE + WHY[row.get("why")])
         require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
                 next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
 
     def check_rewards(self):
-        code = self.helper("reward-payments", service=self.facts["service"]).get("code")
-        require(code != "web2_upgrade_reward_payment_state_unavailable", "reward_payments_unknown", code=code, next=UNREADABLE)
+        row = self.helper("reward-payments", service=self.facts["service"])
+        code = row.get("code")
+        require(code != "web2_upgrade_reward_payment_state_unavailable", "reward_payments_unknown", code=code,
+                next=UNREADABLE + WHY[row.get("why")])
         require(code is None, "reward_payment_unfinished", code=code, next=UNFINISHED.get(code))
 
     def stage(self):

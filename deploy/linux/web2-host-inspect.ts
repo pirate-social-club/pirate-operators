@@ -3,7 +3,7 @@
  * original SQLite files through SQLite, never acquires leases, never mutates
  * state, and never contacts chain RPC unless explicit --chain-read is set. */
 import { constants } from "node:fs";
-import { chmod, lstat, mkdtemp, open, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, open, readdir, realpath, rm, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -54,7 +54,8 @@ import {
 
 const EXPECTED_CHAIN_ID = 6343n;
 const MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024;
-const MAX_SQLITE_SNAPSHOT_BYTES = 512 * 1024 * 1024;
+/** Left free beside a snapshot. `community-upgrade` leaves more, so what it accepts fits here. */
+const SNAPSHOT_SPACE_LEFT = 16n * 1024n * 1024n;
 const RPC_TIMEOUT_MS = 5_000;
 const NONZERO_BYTES32_RE = /^0x(?!0{64}$)[0-9a-fA-F]{64}$/;
 const NONZERO_ADDRESS_RE = /^0x(?!0{40}$)[0-9a-fA-F]{40}$/;
@@ -310,8 +311,8 @@ async function copyBoundedFromFd(
       const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
       if (bytesRead === 0) break;
       total += BigInt(bytesRead);
-      if (total > BigInt(MAX_SQLITE_SNAPSHOT_BYTES)) {
-        throw new Web2HostInspectError("sqlite_snapshot_too_large", stage, field, `SQLite snapshot exceeded byte limit for ${field}.`);
+      if (total > expected.size) {
+        throw new Web2HostInspectError("unstable_sqlite_snapshot", stage, field, `SQLite source grew while it was copied for ${field}.`);
       }
       let written = 0;
       while (written < bytesRead) {
@@ -344,6 +345,10 @@ export async function withPrivateSqliteSnapshot<T>(
   const beforeJournal = await checkSqliteSourceStat(journalPath, stage, field, true);
   if (beforeJournal && beforeJournal.size > 0n) {
     throw new Web2HostInspectError("unstable_sqlite_snapshot", stage, field, `Active rollback journal present for ${field}.`);
+  }
+  const { bavail, bsize } = await statfs(tmpdir(), { bigint: true });
+  if (beforeMain!.size + (beforeWal?.size ?? 0n) + SNAPSHOT_SPACE_LEFT > bavail * bsize) {
+    throw new Web2HostInspectError("sqlite_snapshot_too_large", stage, field, `No room for a private copy of ${field} in ${tmpdir()}.`);
   }
   const snapDir = await mkdtemp(join(tmpdir(), "pirate-web2-inspect-"));
   await chmod(snapDir, 0o700);
