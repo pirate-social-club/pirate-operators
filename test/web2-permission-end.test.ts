@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
-import { loadJob, type PublicationJob } from "../packages/community/publication-store.ts";
+import { loadJob, type ExternalOperation, type PublicationJob } from "../packages/community/publication-store.ts";
 import { ownerBudgetKey } from "../packages/release/owner-grant.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -194,12 +194,15 @@ test("the end at the last check before a recognition request sends none", { time
   await assertWaits(f, jobId, "catalog_reserve");
 });
 
-test("a proven renewal ends a waiting song, and its author posts the same recording again", { timeout: 300_000 }, async (t) => {
+for (const [open, wanted] of [
+  ["whose recognition is undecided", (job: Job) => job.phase === "uncertain" && JSON.parse(job.progress_json).resumePhase === "catalog_reserve"],
+  ["with nothing open", at("pin_audio")],
+] as const) test(`a proven renewal ends a waiting song ${open}, and its author posts the same recording again`, { timeout: 300_000 }, async (t) => {
   const { f, owner, end, reached } = await setUp(t), { env } = f.application;
-  const jobId = await songUntil(f, owner, reached, at("pin_audio")), jobs = env.JOBS;
+  const jobId = await songUntil(f, owner, reached, wanted), jobs = env.JOBS;
   await until(end + 1000);
   await deliver(f, jobId);
-  await assertWaits(f, jobId, "pin_audio");
+  await assertWaits(f, jobId, open === "with nothing open" ? "pin_audio" : "catalog_reserve");
   const woken: string[] = [];
   const sweep = async () => {
     woken.length = 0;
@@ -265,12 +268,24 @@ for (const step of ["catalog_reserve", "publication"] as const)
     await deliver(f, jobId).catch(() => {});
     assert.ok(Date.now() < end, "this process still counts the permission as valid");
     const first = await state(f, jobId);
+    if (step === "catalog_reserve")
+      assert.equal(await f.application.db.prepare("SELECT count(*) AS n FROM spending_reservations WHERE asset='recognition_requests'").first("n"), 0,
+        "the database refused its charge");
     await until(end + 27_000);
     await deliver(f, jobId).catch(() => {});
     const last = await state(f, jobId);
-    t.diagnostic(`${step}: ${JSON.stringify({ first, last, operation: (await f.operations(jobId)).filter((row) => row.step === step)
+    t.diagnostic(`${step}: ${JSON.stringify({ first, last, operation: (await f.operations(jobId) as (ExternalOperation & { error_code: string | null })[])
+      .filter((row) => row.step === step)
       .map(({ status, error_code, prepared_json }) => ({ status, error_code, signed: prepared_json !== null })) })}`);
     assert.deepEqual(f.effects, before, "nothing leaves this server");
     assert.ok(!["failed", "held", "published"].includes(last[0]!));
-    if (step === "catalog_reserve") await assertWaits(f, jobId, step);
+    if (step === "catalog_reserve") return assertWaits(f, jobId, step);
+    // Outside part 1: what becomes of a post that is signed and was never sent.
+    await f.installOwnerWindow({ validFrom: end / 1000, expiresAt: end / 1000 + 3600 });
+    const later: unknown[] = [];
+    for (let i = 0; i < 3; i++) {
+      await deliver(f, jobId).catch((error: unknown) => { later.push(String(error)); });
+      later.push(await state(f, jobId));
+    }
+    t.diagnostic(`after the renewal: ${JSON.stringify(later)}, sent ${f.effects.broadcasts - before.broadcasts}`);
   });

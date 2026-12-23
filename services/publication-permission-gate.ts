@@ -74,10 +74,10 @@ export async function permissionGate(
   // Signed, so the nonce and the chain decide.
   if (publication && (publication.status !== "planned" || publication.prepared_json !== null)) return goOn();
   const own = operations.find((row) => row.step === step);
-  // An upload already on its way is still looked up under its own window, and an
-  // outcome already saved is still taken.
+  // An upload or a recognition request already on its way is still looked up under
+  // its own window, and an outcome already saved is still taken.
   if (
-    permission === "ended" && !waiting && step.startsWith("pin_") &&
+    permission === "ended" && !waiting && (step.startsWith("pin_") || step === "catalog_reserve") &&
     ["running", "uncertain", "failed"].includes(own?.status ?? "")
   )
     return null;
@@ -192,7 +192,12 @@ export function watchPermission(ports: FirstSongDriverPorts, driver: Publication
       if (operation.step === "publication") return driver.reconcile(operation, job);
       // A thrown refusal stays an error, so the step keeps its diagnosis.
       const result = await throwing(operation.step, job, () => driver.reconcile(operation, job), false);
-      if (!refused(operation.step, job, result)) return result;
+      if (!refused(operation.step, job, result)) {
+        // Asked once more and still undecided: nothing decides it before a renewal.
+        if (operation.step === "catalog_reserve" && result.kind === "unknown" && job &&
+          gatedSteps.has(job.phase) && permissionOf(ports, job) === "ended") ended.add(operation.step);
+        return result;
+      }
       ended.add(operation.step);
       return { kind: "unknown" };
     },

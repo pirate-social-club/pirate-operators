@@ -1,43 +1,18 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { canonical, CommunityError, hashJson } from "../packages/community/common.ts";
-import { loadJob as storedJob, type ExternalOperation, type PublicationJob } from "../packages/community/publication-store.ts";
-import { ownerGrantDigest, validateOwnerGrant } from "../packages/release/owner-grant.ts";
+import type { ExternalOperation } from "../packages/community/publication-store.ts";
 import { recoverCommunityJobs, runCommunityJob } from "../services/community-jobs.ts";
 import { permissionGate, watchPermission } from "../services/publication-permission-gate.ts";
 import type { PublicationDriver } from "../packages/community/publication.ts";
-import { ownerController } from "./fixtures/recognition-community.ts";
-import { reservationFixture } from "./recognition-reservation-fixture.ts";
 import { submit } from "./recognition-reservation-helpers.ts";
+import {
+  endPermission, laterRound, loadJob, losePins, openUpload, operations, permissionFixture, renewPermission, round, songAt, waitingSong, waitingStates,
+  type Fixture,
+} from "./publication-permission-helpers.ts";
 
-type Fixture = Awaited<ReturnType<typeof reservationFixture>>;
 const unsignedSteps = ["catalog_reserve", "pin_audio", "pin_manifest", "publication"] as const;
 
-const loadJob = async (db: D1Database, id: string) =>
-  await storedJob(db, id) as PublicationJob & { error_code: string | null };
-
-async function round(f: Fixture, jobId: string) {
-  const app = f.apps[0]!;
-  await f.recoverShared();
-  for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
-  app.f.posts.mine();
-  await app.deliver(jobId);
-  return loadJob(app.f.community.db, jobId);
-}
-/** A refused step keeps its lease until the lease runs out, so a stopped clock
- * would let only the first attempt through. */
-async function laterRound(t: TestContext, f: Fixture, jobId: string) {
-  const { lease_until } = await loadJob(f.apps[0]!.f.community.db, jobId);
-  t.mock.timers.tick(Math.max(60_000, lease_until - Date.now() + 1));
-  return round(f, jobId);
-}
-async function songAt(f: Fixture, step: string) {
-  const { jobId } = await submit(f), db = f.apps[0]!.f.community.db;
-  let job = await loadJob(db, jobId);
-  for (let i = 0; i < 30 && job.phase !== step; i++) job = await round(f, jobId);
-  assert.equal(job.phase, step, "the song reaches the step before its permission ends");
-  return jobId;
-}
 async function attempts(f: Fixture, jobId: string) {
   return (await f.apps[0]!.f.community.db.prepare("SELECT attempts FROM publication_jobs WHERE job_id=?")
     .bind(jobId).first<{ attempts: number }>())!.attempts;
@@ -89,15 +64,6 @@ async function swept(f: Fixture, permitted: boolean) {
     { send: async (message) => { ids.push((message as { jobId: string }).jobId); } }, Date.now(), permitted);
   return ids;
 }
-async function operations(f: Fixture, jobId: string) {
-  return (await f.apps[0]!.f.community.db
-    .prepare("SELECT step,status,prepared_json FROM external_operations WHERE job_id=? ORDER BY step")
-    .bind(jobId).all<{ step: string; status: string; prepared_json: string | null }>()).results;
-}
-/** Every clock on this path is this process's own. None reads the database's. */
-function endPermission(t: TestContext, f: Fixture) {
-  t.mock.timers.enable({ apis: ["Date"], now: (f.apps[0]!.f.grant.expiresAt + 60) * 1000 });
-}
 async function assertWaiting(t: TestContext, f: Fixture, jobId: string, step: string) {
   const app = f.apps[0]!, before = { ...f.counts }, remote = app.f.remoteRequests();
   const tried = await attempts(f, jobId);
@@ -113,41 +79,10 @@ async function assertWaiting(t: TestContext, f: Fixture, jobId: string, step: st
   assert.deepEqual(rows.filter((row) => row.status === "failed"), [], "no refusal is saved as an outcome");
   assert.equal(rows.find((row) => row.step === "publication")?.prepared_json ?? null, null, "nothing is signed");
 }
-/** The same owner, configuration and publisher under the following window. */
-async function renewPermission(
-  f: Fixture,
-  { validFrom = f.apps[0]!.f.grant.expiresAt, maximumTotalFee }: { validFrom?: number; maximumTotalFee?: string } = {},
-) {
-  const { ports, canonicalPorts, grant, ownerAuthorization } = f.apps[0]!.f;
-  const window = { validFrom, expiresAt: grant.expiresAt + 3600 };
-  const draft = { ...grant, ...window };
-  const next = validateOwnerGrant({ ...draft, sha256: ownerGrantDigest(draft) });
-  const authorization = { ...ownerAuthorization.authorization, ...window };
-  const signed = {
-    authorization,
-    signature: await ownerController.signMessage({ message: { raw: hashJson(authorization) as `0x${string}` } }),
-  };
-  Object.assign(ports.release, { ownerGrant: next, grantHash: next.sha256 });
-  Object.assign(ports.posting, { ownerGrant: next, bounds: {
-    ...ports.posting.bounds,
-    ...(maximumTotalFee ? { maximumTotalFee } : {}),
-    period: `owner-${next.validFrom}-${next.expiresAt}`,
-    expiresAt: next.expiresAt,
-  } });
-  Object.assign(ports, { ownerAuthorization: signed });
-  Object.assign(ports.catalog!, { ownerAuthorization: async () => signed });
-  Object.assign(canonicalPorts, { ownerAuthorization: async () => signed });
-  // The managed service, the pin service, the shared catalogue and the settings
-  // the scheduler reads follow the same renewal.
-  Object.assign(f.apps[0]!.f.managed.config, { ownerGrant: next });
-  Object.assign(f.apps[0]!.f.ownerService, { ownerGrant: next });
-  Object.assign(f.apps[0]!.env, { OWNER_GRANT_JSON: JSON.stringify(next), OWNER_AUTHORIZATION_JSON: JSON.stringify(signed) });
-  f.grants.set(grant.communityId, next);
-}
 
 for (const step of unsignedSteps) {
   test(`an unsigned song at ${step} waits when its permission ends and never fails for it`, async (t) => {
-    const f = await reservationFixture();
+    const f = await permissionFixture();
     try {
       const jobId = await songAt(f, step);
       endPermission(t, f);
@@ -159,7 +94,7 @@ for (const step of unsignedSteps) {
   });
 
   test(`an unsigned song at ${step} ends after the renewal so that its author can start again`, async (t) => {
-    const f = await reservationFixture();
+    const f = await permissionFixture();
     try {
       const jobId = await songAt(f, step);
       endPermission(t, f);
@@ -183,7 +118,7 @@ for (const step of unsignedSteps) {
 }
 
 test("a permission that ends inside an upload makes the song wait and does not hold it", async (t) => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const jobId = await songAt(f, "pin_audio"), { client } = f.apps[0]!.f.ports.release;
     const transport = client.transport!, end = f.apps[0]!.f.grant.expiresAt * 1000;
@@ -224,7 +159,7 @@ test("a permission that ends inside an upload makes the song wait and does not h
 });
 
 test("a service whose clock is a few seconds ahead makes the song wait too", async (t) => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const jobId = await songAt(f, "pin_audio"), { client } = f.apps[0]!.f.ports.release;
     const transport = client.transport!, end = f.apps[0]!.f.grant.expiresAt * 1000;
@@ -254,7 +189,7 @@ test("a service whose clock is a few seconds ahead makes the song wait too", asy
 // A renewal with other limits is not the terms this song was accepted under.
 for (const open of [false, true]) {
   test(`a renewal with another fee limit ${open ? "waits for a request that is still open" : "ends the song visibly"}`, async (t) => {
-    const f = await reservationFixture();
+    const f = await permissionFixture();
     try {
       let jobId: string;
       if (open) {
@@ -295,7 +230,7 @@ for (const [name, change] of [
   ["begins with the stored one", (start: number) => ({ validFrom: start })],
 ] as const) {
   test(`a permission that ${name} is not taken for a renewal`, async (t) => {
-    const f = await reservationFixture();
+    const f = await permissionFixture();
     try {
       const jobId = await songAt(f, "pin_audio");
       endPermission(t, f);
@@ -314,7 +249,7 @@ for (const [name, change] of [
 }
 
 test("a renewal that has not begun yet leaves the song waiting", async (t) => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const jobId = await songAt(f, "pin_audio");
     endPermission(t, f);
@@ -328,7 +263,7 @@ test("a renewal that has not begun yet leaves the song waiting", async (t) => {
 });
 
 test("twelve waiting songs do not keep a posted song from its catalogue entry", async (t) => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const app = f.apps[0]!, posted = await songAt(f, "catalog_confirm"), waiting: string[] = [];
     for (let i = 0; i < 12; i++) waiting.push((await submit(f)).jobId);
@@ -357,7 +292,7 @@ test("twelve waiting songs do not keep a posted song from its catalogue entry", 
 
 for (const step of ["catalog_reserve", "pin_audio"] as const) {
   test(`the author learns of the end at ${step} and posts the same recording under the next permission`, async (t) => {
-    const f = await reservationFixture();
+    const f = await permissionFixture();
     try {
       const app = f.apps[0]!;
       let jobId: string;
@@ -375,10 +310,10 @@ for (const step of ["catalog_reserve", "pin_audio"] as const) {
         assert.equal(response.status, 200, await response.clone().text());
         return await response.json() as { phase: string; errorCode: string | null; resumable: boolean; catalog?: unknown };
       };
-      await laterRound(t, f, jobId);
+      // An open request is looked up once more before the song waits.
+      for (let i = 0; i < 4 && (await laterRound(t, f, jobId)).error_code !== "publication_permission_ended"; i++);
       const paused = await answer();
       assert.deepEqual([paused.errorCode, paused.resumable], ["publication_permission_ended", false]);
-      if (step === "catalog_reserve") await assertNotResumable(f, jobId, "publication_permission_ended");
       await renewPermission(f);
       await laterRound(t, f, jobId);
       const ended = await answer();
@@ -396,7 +331,7 @@ for (const step of ["catalog_reserve", "pin_audio"] as const) {
 }
 
 test("the gate and the watch follow the job's own clock and notice a thrown refusal", async () => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const { ports, community, grant } = f.apps[0]!.f, jobId = await songAt(f, "pin_audio");
     const job = await loadJob(community.db, jobId), late = (grant.expiresAt + 1) * 1000;
@@ -422,7 +357,7 @@ test("the gate and the watch follow the job's own clock and notice a thrown refu
 
 for (const door of ["a second worker", "the author's resume"] as const) {
   test(`a wait set between the check and the write is not cleared by ${door}`, async () => {
-    const f = await reservationFixture();
+    const f = await permissionFixture();
     try {
       const app = f.apps[0]!, db = app.f.community.db, { jobId } = await submit(f);
       await app.deliver(jobId);
@@ -463,7 +398,7 @@ for (const door of ["a second worker", "the author's resume"] as const) {
 }
 
 test("a posted song whose proof is refused after the end keeps its own answer", async (t) => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const app = f.apps[0]!, db = app.f.community.db, jobId = await songAt(f, "catalog_confirm");
     const { client } = app.f.ports.posting, getBlock = client.getBlock.bind(client);
@@ -489,7 +424,7 @@ test("a posted song whose proof is refused after the end keeps its own answer", 
 });
 
 test("the watch passes every answer of admission and catalog_confirm on unchanged", async () => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const { ports, community, grant } = f.apps[0]!.f, job = await loadJob(community.db, (await submit(f)).jobId);
     const late = { ...ports, clock: { now: () => (grant.expiresAt + 1) * 1000 } };
@@ -511,29 +446,12 @@ test("the watch passes every answer of admission and catalog_confirm on unchange
   }
 });
 
-/** Uploads of this song are lost on the way there, or only their answers are. */
-function losePins(f: Fixture, lost: "request" | "answer") {
-  const { client } = f.apps[0]!.f.ports.release, transport = client.transport!;
-  const state = { losing: true, uploads: 0 };
-  client.transport = async (request) => {
-    if (new URL(request.url).pathname !== "/v1/owner-releases/pin") return transport(request);
-    state.uploads++;
-    if (!state.losing) return transport(request);
-    if (lost === "answer") await transport(request);
-    throw new Error("connection lost");
-  };
-  return state;
-}
-async function openUpload(f: Fixture, jobId: string) {
-  const job = await round(f, jobId), pin = (await operations(f, jobId)).find((row) => row.step === "pin_audio");
-  assert.deepEqual([job.phase, pin?.status], ["uncertain", "uncertain"], "its upload is open");
-}
-
 for (const ended of [true, false]) {
   test(`an open upload the service does not know ${ended ? "waits after the end" : "does not wait while only the service is down"}`, async (t) => {
-    const f = await reservationFixture();
+    const f = await permissionFixture();
     try {
       const jobId = await songAt(f, "pin_audio"), pins = losePins(f, "request"), end = f.apps[0]!.f.grant.expiresAt * 1000;
+      let asked = 0;
       await openUpload(f, jobId);
       pins.losing = false;
       pins.uploads = 0;
@@ -541,13 +459,16 @@ for (const ended of [true, false]) {
       else {
         // Close to the end, yet still before it: another reason must stay one.
         t.mock.timers.enable({ apis: ["Date"], now: end - 5000 });
-        f.apps[0]!.f.ports.checkServices = async () => { throw new CommunityError("release_service_unavailable", 503); };
+        f.apps[0]!.f.ports.checkServices = async () => { asked++; throw new CommunityError("release_service_unavailable", 503); };
       }
-      const job = await round(f, jobId);
+      // The first look may only ask for the state of the upload.
+      let job = await round(f, jobId);
+      for (let i = 0; i < 3 && job.error_code !== "publication_permission_ended"; i++) job = await round(f, jobId);
       if (ended) {
         assert.deepEqual([job.phase, job.error_code], ["pin_audio", "publication_permission_ended"]);
         assert.equal(await dueAt(f, jobId), Date.now() + 15 * 60_000);
       } else {
+        assert.ok(asked > 0, "it came to the readiness check");
         assert.equal(job.phase, "uncertain");
         assert.notEqual(job.error_code, "publication_permission_ended");
       }
@@ -560,7 +481,7 @@ for (const ended of [true, false]) {
 }
 
 test("an upload that had arrived is still taken after the end, and the next step waits", async (t) => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const jobId = await songAt(f, "pin_audio"), pins = losePins(f, "answer");
     await openUpload(f, jobId);
@@ -580,7 +501,7 @@ test("an upload that had arrived is still taken after the end, and the next step
 });
 
 test("a saved refusal whose song was not parked yet is still taken after the end", async (t) => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const db = f.apps[0]!.f.community.db, jobId = await songAt(f, "pin_audio"), code = "funding_cap_exhausted";
     losePins(f, "request");
@@ -599,7 +520,7 @@ test("a saved refusal whose song was not parked yet is still taken after the end
 });
 
 test("a waiting code never stays on a signed song", async () => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const app = f.apps[0]!, db = app.f.community.db, jobId = await songAt(f, "publication");
     await app.deliver(jobId);
@@ -618,7 +539,7 @@ test("a waiting code never stays on a signed song", async () => {
 });
 
 test("the real scheduler wakes a waiting song at once after the renewal and not before", async (t) => {
-  const f = await reservationFixture();
+  const f = await permissionFixture();
   try {
     const app = f.apps[0]!, jobId = await songAt(f, "pin_audio");
     // Both are set and valid in themselves, so only the clock says no.
@@ -638,3 +559,16 @@ test("the real scheduler wakes a waiting song at once after the renewal and not 
     await f.dispose();
   }
 });
+
+for (const state of waitingStates)
+  test(`the server's own answer for ${state[0]} at ${state[1]} offers no resume`, async (t) => {
+    const f = await permissionFixture();
+    try {
+      const { jobId, answer } = await waitingSong(t, f, state);
+      assert.deepEqual([answer.errorCode, answer.phase, answer.resumable], [...state, false]);
+      if (state[1] === "uncertain") await assertNotResumable(f, jobId, state[0]);
+    } finally {
+      t.mock.timers.reset();
+      await f.dispose();
+    }
+  });
