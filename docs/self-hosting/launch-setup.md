@@ -46,7 +46,7 @@ One thing no program can check: whether the song catalog belongs to this site al
 
 The last line but one holds the reason as a code. When a command that the program started refused, a line above it names that command and its own code, such as `launch-deploy refused: bootstrap_readback_unconfirmed`. `break_child_refused` means that the command gave no reason that is safe to show. A code that ends in `_differs` names the part of a comparison that did not match, and the newest `refusal-….json` in the journal has the digests.
 
-Start the same command again with the same files. It continues where it stopped, and never repeats a registration, a signature or a deployment. Changed settings are refused.
+Start the same command again with the same files. It continues where it stopped, and never sends a registration twice or deploys twice. A signature that was not saved is made again from the same input. If it stopped before registration was opened, it makes a new plan in the next folder, such as `attempt-2`. Changed settings are refused.
 
 If the network is lost, the program waits and goes on when it is back.
 
@@ -73,6 +73,6 @@ If the line “THE REGISTRATION SERVICE COULD NOT BE CLOSED” appears, run the 
 
 If the program stops with `enrollment_change_interrupted` before approval 1, an earlier opening or closing was cut off. Go on with the setup that opened the service: start its command again, or run `disarm` with its request and review. Then start this one again.
 
-After a lost reply from a signature or the deployment, follow [the handoff page](launch-break.md#if-a-reply-is-lost). After the deployment, revoke the creation token at Cloudflare. Nothing waits for that.
+After a lost reply from the deployment, follow [the handoff page](launch-break.md#if-a-reply-is-lost). After the deployment, revoke the creation token at Cloudflare. Nothing waits for that.
 
 `timing.jsonl` in `directory` and in the last `attempt-…/journal/publishing-break` holds the duration of each part.

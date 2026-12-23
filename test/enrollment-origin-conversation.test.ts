@@ -21,12 +21,14 @@ async function lab(t: TestContext) {
   await writeFile(at("request.json"), JSON.stringify({ deployment: at("service"), journal: at("journal"), target: {}, selection: {} }), { mode: 0o600 });
   await writeFile(at("calls"), "");
   await writeFile(at("service.mjs"), `
-    import { appendFileSync } from "node:fs";
+    import { appendFileSync, existsSync } from "node:fs";
+    import { CommunityError } from ${JSON.stringify(new URL("../packages/community/common.ts", import.meta.url).href)};
     const note = text => appendFileSync(${JSON.stringify(at("calls"))}, text + "\\n");
     export const originProvider = async () => { note("login"); return {}; };
     export const settledService = async () => ({ armed: false });
     export async function runOrigin(journal, selection, provider, action) {
       note(action);
+      if (existsSync(${JSON.stringify(at("refuse"))})) throw new CommunityError("service_already_armed");
       if (action === "arm-service") { await new Promise(done => setTimeout(done, 500)); note("opened"); }
       return { phase: action === "plan" ? "disarmed" : "armed", review: "${review}" };
     }`);
@@ -36,7 +38,7 @@ async function lab(t: TestContext) {
       ? { url: ${JSON.stringify("file://" + at("service.mjs"))}, shortCircuit: true } : next(name, context) });`);
   const args = (action: string) => ["--import", at("hooks.mjs"), cli, action, at("request.json")];
   const env = { PATH: "/usr/bin:/bin", TMPDIR: dir };
-  return { args, env, calls: async () => (await readFile(at("calls"), "utf8")).trim().split("\n") };
+  return { args, env, refuse: () => writeFile(at("refuse"), ""), calls: async () => (await readFile(at("calls"), "utf8")).trim().split("\n") };
 }
 
 test("the process that planned opens with its review, after one login", async t => {
@@ -47,6 +49,13 @@ test("the process that planned opens with its review, after one login", async t 
   assert.deepEqual(await conversation(s.args("plan"), s.env).planned, { error: "enrollment_service_lock_unavailable" });
   assert.deepEqual(await held.arm(review), { phase: "armed", review });
   assert.deepEqual(await s.calls(), ["login", "plan", "arm-service", "opened"]);
+});
+
+test("a refused plan gives its own reason", async t => {
+  const s = await lab(t);
+  await s.refuse();
+  await assert.rejects(conversation(s.args("plan-and-arm"), s.env).planned, { code: "service_already_armed" });
+  assert.deepEqual(await s.calls(), ["login", "plan"]);
 });
 
 test("it never opens with another review, and says that asking again is safe", async t => {
