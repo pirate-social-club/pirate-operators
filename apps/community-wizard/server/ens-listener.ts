@@ -1,13 +1,12 @@
 import {
   decodeFunctionResult,
+  encodeErrorResult,
   encodeFunctionData,
   parseAbi,
   toHex,
-  zeroAddress,
   type Address,
   type Hex,
 } from "viem";
-import { namehash } from "viem/ens";
 import {
   canonicalizeProviderIpns,
   decodeIpnsContenthash,
@@ -63,23 +62,19 @@ const FILEBASE_TIMEOUT_MS = 60_000;
 const ENS_RPC_TIMEOUT_MS = 30_000;
 const MAX_SMALL_JSON_BYTES = 65_536;
 const MAX_LIST_JSON_BYTES = 1024 * 1024;
-const ENS_MAINNET_REGISTRY: Address = "0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e";
+/** The entry point of ENS for every name, in ENSv1 and ENSv2. The ENS DAO keeps
+ * this address when it changes the code behind it. */
+const ENS_UNIVERSAL_RESOLVER: Address = "0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe";
 const OFFCHAIN_LOOKUP_SELECTOR = "0x556f1830";
-const EXTENDED_RESOLVER_INTERFACE_ID: Hex = "0x9061b923";
 const HEX_QUANTITY_RE = /^0x[0-9a-fA-F]+$/;
 const HEX_HASH32_RE = /^0x[0-9a-fA-F]{64}$/;
 
-const REGISTRY_ABI = parseAbi([
-  "function resolver(bytes32 node) view returns (address)",
-]);
 const RESOLVER_ABI = parseAbi([
   "function contenthash(bytes32 node) view returns (bytes)",
 ]);
-const ERC165_ABI = parseAbi([
-  "function supportsInterface(bytes4 interfaceID) view returns (bool)",
-]);
-const EXTENDED_RESOLVER_ABI = parseAbi([
-  "function resolve(bytes name, bytes data) view returns (bytes)",
+const UNIVERSAL_RESOLVER_ABI = parseAbi([
+  "function resolve(bytes name, bytes data) view returns (bytes, address)",
+  "error ResolverNotFound(bytes name)",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -789,8 +784,9 @@ function dnsEncodeEnsName(normalized: string): Hex {
   return toHex(wire);
 }
 
-/** The Content record at a safe Ethereum block, as the resolver returns it.
- * Null means that the name has no resolver or no record. */
+/** The Content record at a safe Ethereum block, as ENS itself resolves it.
+ * Null means that ENS says the name has no resolver or an empty record. Any
+ * other answer throws, because the name could have a record that is not seen. */
 async function readContenthash(
   input: Omit<CheckEnsContentInput, "ipns">,
 ): Promise<Hex | null> {
@@ -832,122 +828,46 @@ async function readContenthash(
     blockHash: safeBlockHash,
     requireCanonical: true,
   };
-  let nextRpcId = 3;
-
-  async function callPinned(to: Address, data: Hex): Promise<Hex> {
-    const res = await ethJsonRpc(
-      rpcUrl,
-      nextRpcId++,
-      "eth_call",
-      [{ to, data }, pinnedBlock],
-      fetcher,
-    );
-    if (res.error) {
-      if (isOffchainLookupError(res.error)) {
-        throw new Error("ens_ccip_not_supported");
-      }
-      throw new Error("ens_rpc_call_failed");
+  const wireName = dnsEncodeEnsName(normalized);
+  const answer = await ethJsonRpc(
+    rpcUrl,
+    3,
+    "eth_call",
+    [
+      {
+        to: ENS_UNIVERSAL_RESOLVER,
+        data: encodeFunctionData({
+          abi: UNIVERSAL_RESOLVER_ABI,
+          functionName: "resolve",
+          args: [
+            wireName,
+            encodeFunctionData({
+              abi: RESOLVER_ABI,
+              functionName: "contenthash",
+              args: [node],
+            }),
+          ],
+        }),
+      },
+      pinnedBlock,
+    ],
+    fetcher,
+  );
+  if (answer.error) {
+    if (isOffchainLookupError(answer.error)) {
+      throw new Error("ens_ccip_not_supported");
     }
-    if (typeof res.result !== "string" || !res.result.startsWith("0x")) {
-      throw new Error("ens_resolver_invalid_response");
-    }
-    return res.result as Hex;
+    // Only this exact refusal, for this name, says that there is no resolver.
+    const notFound = encodeErrorResult({
+      abi: UNIVERSAL_RESOLVER_ABI,
+      errorName: "ResolverNotFound",
+      args: [wireName],
+    });
+    if (extractRevertData(answer.error)?.toLowerCase() === notFound) return null;
+    throw new Error("ens_rpc_call_failed");
   }
-
-  async function lookupResolver(targetNode: Hex): Promise<Address> {
-    const resolverData = encodeFunctionData({
-      abi: REGISTRY_ABI,
-      functionName: "resolver",
-      args: [targetNode],
-    });
-    const raw = await callPinned(ENS_MAINNET_REGISTRY, resolverData);
-    if (raw === "0x") {
-      throw new Error("ens_resolver_invalid_response");
-    }
-    try {
-      return decodeFunctionResult({
-        abi: REGISTRY_ABI,
-        functionName: "resolver",
-        data: raw,
-      });
-    } catch {
-      throw new Error("ens_resolver_invalid_response");
-    }
-  }
-
-  const contenthashData = encodeFunctionData({
-    abi: RESOLVER_ABI,
-    functionName: "contenthash",
-    args: [node],
-  });
-
-  const leafResolver = await lookupResolver(node);
-  let encodedContenthashReply: Hex;
-  if (leafResolver.toLowerCase() !== zeroAddress) {
-    encodedContenthashReply = await callPinned(leafResolver, contenthashData);
-    if (encodedContenthashReply === "0x") {
-      throw new Error("ens_resolver_invalid_response");
-    }
-  } else {
-    const labels = normalized.split(".");
-    let parentResolver: Address = zeroAddress;
-    for (let i = 1; i < labels.length; i += 1) {
-      const candidate = await lookupResolver(namehash(labels.slice(i).join(".")));
-      if (candidate.toLowerCase() !== zeroAddress) {
-        parentResolver = candidate;
-        break;
-      }
-    }
-    if (parentResolver.toLowerCase() === zeroAddress) {
-      return null;
-    }
-
-    const supportsData = encodeFunctionData({
-      abi: ERC165_ABI,
-      functionName: "supportsInterface",
-      args: [EXTENDED_RESOLVER_INTERFACE_ID],
-    });
-    const supportsRaw = await callPinned(parentResolver, supportsData);
-    if (supportsRaw === "0x") {
-      return null;
-    }
-    let supportsExtended: boolean;
-    try {
-      supportsExtended = decodeFunctionResult({
-        abi: ERC165_ABI,
-        functionName: "supportsInterface",
-        data: supportsRaw,
-      });
-    } catch {
-      throw new Error("ens_resolver_invalid_response");
-    }
-    if (!supportsExtended) {
-      return null;
-    }
-
-    const resolveData = encodeFunctionData({
-      abi: EXTENDED_RESOLVER_ABI,
-      functionName: "resolve",
-      args: [dnsEncodeEnsName(normalized), contenthashData],
-    });
-    const resolveRaw = await callPinned(parentResolver, resolveData);
-    if (resolveRaw === "0x") {
-      throw new Error("ens_resolver_invalid_response");
-    }
-    let outerBytes: Hex;
-    try {
-      outerBytes = decodeFunctionResult({
-        abi: EXTENDED_RESOLVER_ABI,
-        functionName: "resolve",
-        data: resolveRaw,
-      });
-    } catch {
-      throw new Error("ens_resolver_invalid_response");
-    }
-    if (outerBytes === "0x") {
-      return null;
-    }
-    encodedContenthashReply = outerBytes;
+  if (typeof answer.result !== "string" || !answer.result.startsWith("0x")) {
+    throw new Error("ens_resolver_invalid_response");
   }
 
   let contenthashBytes: Hex;
@@ -955,7 +875,11 @@ async function readContenthash(
     contenthashBytes = decodeFunctionResult({
       abi: RESOLVER_ABI,
       functionName: "contenthash",
-      data: encodedContenthashReply,
+      data: decodeFunctionResult({
+        abi: UNIVERSAL_RESOLVER_ABI,
+        functionName: "resolve",
+        data: answer.result as Hex,
+      })[0],
     });
   } catch {
     throw new Error("ens_resolver_invalid_response");
