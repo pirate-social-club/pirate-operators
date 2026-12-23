@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import { expect, userEvent, within } from "storybook/test";
 import { HandshakePage, HandshakeRow, type HandshakeRecord } from "./handshake-pages.tsx";
 import { StatusPage } from "./setup-states.tsx";
 import { domain } from "./setup-story-fixtures.ts";
@@ -44,4 +45,19 @@ export const Records: Story = {
 export const RecordsLongName: Story = {
   name: "handshake-records-long-name",
   render: () => <HandshakePage name={longName} onBack={back} records={recordsFor(longName)} />,
+  // Two lines at first, the whole name on tap, and closed again for the layout check.
+  play: async ({ canvasElement }) => {
+    for (const { at } of recordsFor(longName)) {
+      const row = within(canvasElement).getByRole("button", { name: at });
+      const text = row.firstElementChild!;
+      const lines = () => Math.round(text.getBoundingClientRect().height / 22);
+      await expect(row).toHaveAttribute("aria-expanded", "false");
+      await expect(lines()).toBeLessThanOrEqual(2);
+      await userEvent.click(row);
+      await expect(row).toHaveAttribute("aria-expanded", "true");
+      await expect(text.scrollHeight).toBeLessThanOrEqual(text.clientHeight + 1);
+      await userEvent.click(row);
+      await expect(row).toHaveAttribute("aria-expanded", "false");
+    }
+  },
 };

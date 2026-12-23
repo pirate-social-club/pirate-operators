@@ -1,7 +1,7 @@
 // Community setup form pages. Each page takes plain props and names its
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
-import { For, Show } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
 import { IconGlobe, cn } from "../design-system.ts";
 import {
   CopyButton,
@@ -169,7 +169,7 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
             )}
           >
             <RecordRow label="Type" value={record.type} />
-            <RecordRow copy label="Name" value={record.name} />
+            <RecordRow copy label="Name" value={record.name} wrap />
             <RecordRow copy label="Value" last value={record.value} />
             <Show when={recordError(record)}>
               {(message) => (
@@ -186,12 +186,16 @@ export function ConnectDomainPage(props: ConnectDomainPageProps) {
   );
 }
 
-type RecordRowProps = { label: string; value: string; last?: boolean } & (
+type RecordRowProps = { label: string; value: string; last?: boolean; wrap?: boolean } & (
   | { copy?: boolean; status?: never }
   | { copy?: never; status?: string }
 );
 
+/** Up to about two lines on a phone. A longer name shows two lines and opens on tap. */
+const NAME_FITS = 40;
+
 export function RecordRow(props: RecordRowProps) {
+  const [open, setOpen] = createSignal(false);
   return (
     <div
       class={cn(
@@ -200,9 +204,27 @@ export function RecordRow(props: RecordRowProps) {
       )}
     >
       <span class="text-sm leading-5 text-muted-foreground">{props.label}</span>
-      <span class="select-all truncate font-mono text-[15px] leading-[22px]" title={props.value}>
-        {props.value}
-      </span>
+      <Show
+        when={props.wrap && props.value.length > NAME_FITS}
+        fallback={
+          <span
+            class={cn("select-all font-mono text-[15px] leading-[22px]", props.wrap ? "wrap-anywhere" : "truncate")}
+            title={props.value}
+          >
+            {props.value}
+          </span>
+        }
+      >
+        <button
+          type="button"
+          aria-expanded={open() ? "true" : "false"}
+          class="min-w-0 cursor-pointer text-start font-mono text-[15px] leading-[22px]"
+          onClick={() => setOpen((value) => !value)}
+          title={props.value}
+        >
+          <span class={cn("wrap-anywhere", open() ? "block" : "line-clamp-2")}>{props.value}</span>
+        </button>
+      </Show>
       <Show when={props.status}>
         <span class={cn("text-sm", props.status === "Found" ? "text-success" : "text-destructive-text")}>
           {props.status}

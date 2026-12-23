@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { defineConfig, normalizePath } from "vite";
 import { fileURLToPath } from "node:url";
 import solid from "@solidjs/vite-plugin";
@@ -18,10 +19,21 @@ export default defineConfig({
           this.error("Storybook fixtures cannot be imported by the installed wizard");
       },
     },
+    {
+      // The font's licence travels with the font.
+      name: "wizard-font-licence",
+      generateBundle() {
+        this.emitFile({
+          type: "asset",
+          fileName: "assets/Inter-OFL.txt",
+          source: readFileSync(new URL("../web/src/styles/fonts/OFL.txt", import.meta.url), "utf8"),
+        });
+      },
+    },
   ],
   resolve: { alias, dedupe },
-  // The runner serves only JS and CSS assets, so images (the kit brand mark)
-  // are inlined.
+  // The runner serves only JS, CSS and WOFF2 assets, so images (the kit brand
+  // mark) are inlined.
   build: {
     assetsInlineLimit: 65536,
     sourcemap: false,

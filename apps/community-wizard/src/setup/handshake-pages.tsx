@@ -67,7 +67,7 @@ export function HandshakePage(
           {(record) => (
             <section aria-label={`${record.type} record`} class="flex flex-col rounded-lg border border-border px-3 py-1">
               <RecordRow label="Type" value={record.type} />
-              <RecordRow copy label="Name" value={record.at} />
+              <RecordRow copy label="Name" value={record.at} wrap />
               <RecordRow copy label="Value" last value={record.value} />
             </section>
           )}

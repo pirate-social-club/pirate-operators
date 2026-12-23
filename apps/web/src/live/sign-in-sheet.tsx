@@ -25,6 +25,8 @@ export interface SignInSheetProps {
   readonly forceMobile?: boolean;
   readonly onContinue?: () => void;
   readonly onCancel?: () => void;
+  /** Defaults to reloading the page. */
+  readonly onReload?: () => void;
   readonly onOpenChange?: (open: boolean) => void;
 }
 
@@ -122,10 +124,13 @@ export function SignInSheet(props: SignInSheetProps) {
               </div>
               <Button
                 class="h-12 w-full"
-                disabled={props.state === "unavailable"}
-                onClick={() => props.onContinue?.()}
+                onClick={() => {
+                  if (props.state !== "unavailable") props.onContinue?.();
+                  else if (props.onReload) props.onReload();
+                  else location.reload();
+                }}
               >
-                Continue
+                {props.state === "unavailable" ? "Reload" : "Continue"}
               </Button>
               <Show when={props.state === "failed"}>
                 <Type
@@ -144,7 +149,7 @@ export function SignInSheet(props: SignInSheetProps) {
                   variant="body"
                   class="text-center text-sm text-destructive-text"
                 >
-                  Sign-in can’t start right now. Reload the page to try again.
+                  Sign-in can’t start right now.
                 </Type>
               </Show>
             </div>
