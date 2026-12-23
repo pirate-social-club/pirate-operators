@@ -6,7 +6,7 @@ The operator starts one program before the setup page is opened. It does the ope
 | --- | --- |
 | is not there yet | checks the operator tools, the files in the settings, the login and the registration service, and says when the page can be opened |
 | enters the name, the keys and the DNS record | waits |
-| gives approval 1 | compares address, wallets and community with the settings, plans the registration and opens it |
+| gives approval 1 | plans the registration, compares address, wallets and community with the settings, and opens it. One process plans and opens: it opens only when the program names the plan it compared, and ends without opening if the program stops or a minute passes |
 | gives approval 2 | closes the service, reads the registration, signs, packages, deploys, prepares and seals the databases, and hands the result to the server |
 | reviews the limits and gives approval 3 | attaches publishing and checks its health |
 
