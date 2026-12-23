@@ -39,6 +39,9 @@ if [[ $mode == tools ]]; then
   "${clean[@]}" node harness/linux-full-target/operator-tools.ts --head "$commit" --tree "$tree" --contracts /work/out \
     --node "$node" --npm "$(dirname "$node")/../lib/node_modules/npm/bin/npm-cli.js" --output /artifacts/pack
   say "starting every packed command"
+  # The test runs each command in bubblewrap, which Ubuntu 24.04 denies to ordinary users.
+  command -v bwrap >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq bubblewrap; } >/dev/null
+  sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
   offline OPERATOR_TOOLS_ARCHIVE=/artifacts/pack/operator-tools.tar.gz node --experimental-transform-types --test \
     --test-reporter=tap test/operator-tools-smoke.test.ts >/artifacts/smoke.tap || { tail -40 /artifacts/smoke.tap; exit 1; }
   # A skipped test also exits 0.
