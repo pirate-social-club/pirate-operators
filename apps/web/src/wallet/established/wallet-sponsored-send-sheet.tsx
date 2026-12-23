@@ -243,6 +243,8 @@ function SponsoredSendSheet(
     } catch {
       /* A form hint grants no authority. */
     }
+    // The first read may have been too early to see the send.
+    if (hostedOutcome() !== undefined) notification.confirmed?.();
     shutdown();
     props.onClose();
   };
@@ -261,7 +263,8 @@ function SponsoredSendSheet(
           versionMismatch();
         else if (cause instanceof WalletPortInputError) {
           setError(cause.message);
-          setStep("details");
+          // After a visit to the wallet the form would offer a second send.
+          if (hostedOutcome() === undefined) setStep("details");
         } else {
           setError(
             "The send could not be completed. Check its recorded status before trying again.",
@@ -562,7 +565,11 @@ function SponsoredSendSheet(
         setStep("status");
         try {
           const result = await dependencies.hosted.open(signInAbort.signal);
-          if (alive) setHostedOutcome(result);
+          if (alive) {
+            setHostedOutcome(result);
+            // Whatever the wallet answered, money may have moved there.
+            notification.confirmed?.();
+          }
         } finally {
           if (alive) setSubmitting(false);
         }

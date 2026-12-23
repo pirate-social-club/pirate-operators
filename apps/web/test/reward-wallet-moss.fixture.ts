@@ -21,7 +21,10 @@ function externalWalletFocusDouble() {
 export const mega = {
   async initialise() {},
   async connect() {
-    return { address, network: "testnet" };
+    return {
+      address: localStorage.getItem("fixture_wallet_account") ?? address,
+      network: localStorage.getItem("fixture_wallet_network") ?? "testnet",
+    };
   },
   async status() {
     return { status: "connected", address, network: "testnet" };
@@ -31,6 +34,8 @@ export const mega = {
   },
   async send(request: unknown) {
     increment("fixture_sends");
+    const left = localStorage.getItem("fixture_balance_after_send");
+    if (left) localStorage.setItem("fixture_balance", left);
     localStorage.setItem("fixture_send_request", JSON.stringify(request));
     externalWalletFocusDouble();
     const status = localStorage.getItem("fixture_sdk_status") ?? "unknown";

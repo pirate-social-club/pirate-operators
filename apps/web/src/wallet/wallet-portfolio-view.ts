@@ -60,10 +60,10 @@ export function walletPortfolioView(
     },
   ];
   const rewards: WalletHubRewardsSummary = {
-    amountLabel: dollars(summary.earned, view.decimals),
+    amountLabel: dollars(summary.pending, view.decimals),
     assetLabel: "test USDm",
     actionLabel: "Claim",
-    supportingLabel: `Pending rewards: ${dollars(summary.pending, view.decimals)}${summary.claimable !== "0" ? ". Verify with a palm scan to claim it." : summary.held !== "0" ? ". Your winnings are held." : summary.awaiting !== "0" ? ". Waiting to be paid." : ""}`,
+    supportingLabel: `Pending rewards: ${dollars(summary.pending, view.decimals)}${summary.claimable !== "0" ? "" : summary.held !== "0" ? ". Your winnings are held." : summary.awaiting !== "0" ? ". Waiting to be paid." : ""}`,
   };
   return { wallet, selectedId, sections, balance, rewards, summary };
 }

@@ -2,6 +2,7 @@ import type { RewardWalletView } from "../../../../packages/rewards/contracts.ts
 import { parseRewardTransactionResult } from "../../../../packages/rewards/transaction-result.ts";
 import {
   connectRewardWallet,
+  RewardWalletNotReadyError,
   type RewardMoss,
   type RewardWalletOutcome,
 } from "../live/reward-wallet.ts";
@@ -37,11 +38,11 @@ export function browserSendLock(): SendLock {
           "pirate.wallet-navigation/1:" + key,
           { ifAvailable: true },
           async (lock) => {
-            if (!lock) throw Error("Your wallet is already opening in another tab.");
+            if (!lock) throw new RewardWalletNotReadyError("Your wallet is already opening in another tab.");
             return work();
           },
         );
-      if (inFlight.has(key)) throw Error("Your wallet is already opening.");
+      if (inFlight.has(key)) throw new RewardWalletNotReadyError("Your wallet is already opening.");
       inFlight.add(key);
       try {
         return await work();

@@ -262,7 +262,14 @@ export class RewardStore {
             ? "confirmed"
             : row.payment_state === "submitted"
               ? "sending"
-              : "awaiting_payment",
+              : row.payment_state === "review_required"
+                ? "unconfirmed"
+                : "awaiting_payment",
+        claim_by:
+          (status === "unclaimed" || status === "subject_conflict") &&
+          typeof row.claim_start_at === "number"
+            ? row.claim_start_at + REWARD_CLAIM_EXPIRY_MS
+            : null,
       },
       payment_id: row.payment_id,
     };

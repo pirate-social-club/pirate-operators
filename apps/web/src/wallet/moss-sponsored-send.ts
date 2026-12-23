@@ -2,6 +2,7 @@ import type { RewardWalletView } from "../../../../packages/rewards/contracts.ts
 import {
   connectRewardWallet,
   openRewardWallet,
+  RewardWalletNotReadyError,
   signRewardPayment,
   type RewardMoss,
 } from "../live/reward-wallet.ts";
@@ -78,6 +79,20 @@ export function mossSponsoredSendDependencies(options: {
         "Guarded Send is unavailable here.",
       );
     return adapter;
+  };
+  /** For hosted Send only: whatever fails here failed before the wallet was
+   * asked to send. */
+  const beforeSending = async <T>(work: () => Promise<T>): Promise<T> => {
+    try {
+      return await work();
+    } catch (error) {
+      if (adapter || error instanceof WalletPortResponseValidationError) throw error;
+      throw new WalletPortInputError(
+        error instanceof RewardWalletNotReadyError
+          ? error.message
+          : "Couldn’t open your wallet. Try again.",
+      );
+    }
   };
   const load =
     options.loadMoss ??
@@ -233,8 +248,8 @@ export function mossSponsoredSendDependencies(options: {
       return {
         async restoreAuthorization() {
           const view = check();
-          await holdWallet("shared", () =>
-            connectRewardWallet(view.address, load),
+          await beforeSending(() =>
+            holdWallet("shared", () => connectRewardWallet(view.address, load)),
           );
           return !disposed && rewardWalletIdentity(check()) === identity;
         },
@@ -292,10 +307,13 @@ export function mossSponsoredSendDependencies(options: {
                 await options.send(view);
                 return { outcome: "unknown" as const };
               }
-              return sendHostedReward(view, browserSendLock(), load, signal);
+              return beforeSending(() =>
+                sendHostedReward(view, browserSendLock(), load, signal),
+              );
             },
             async history() {
-              await openRewardWallet(check(), load);
+              const view = check();
+              await beforeSending(() => openRewardWallet(view, load));
             },
           },
         }

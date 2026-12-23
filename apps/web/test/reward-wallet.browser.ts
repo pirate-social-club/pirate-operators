@@ -185,6 +185,76 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
   expect(await count(page, "fixture_prepares")).toBe(0);
   expect(errors).toEqual([]);
 });
+// Ways the Wallet can still mislead about money:
+// 1. Another account or network is open in the wallet: Send must say so, stay
+//    on the form and send nothing. Afterwards the same form still works.
+// 2. A send leaves the old balance on the page, or its lost answer is shown as
+//    failed and offers a second send.
+// 3. A payment nobody can confirm reads as not sent yet, or as failed.
+// 4. A prize lapses and nothing said when.
+test("Send names the wrong account or network, and sends once it is right", async ({ page }) => {
+  const errors = await fixture(page);
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  const next = dialog.getByRole("button", { name: "Next", exact: true });
+  await page.evaluate(() => localStorage.setItem("fixture_wallet_account", "0x" + "44".repeat(20)));
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await next.click();
+  await expect(dialog.getByRole("alert")).toHaveText(`Open account 0x${"11".repeat(20)} in your wallet.`);
+  await expect(next).toBeEnabled();
+  await page.evaluate(() => {
+    localStorage.removeItem("fixture_wallet_account");
+    localStorage.setItem("fixture_wallet_network", "mainnet");
+  });
+  await next.click();
+  await expect(dialog.getByRole("alert")).toHaveText("Switch your wallet to the MegaETH test network.");
+  expect(await count(page, "fixture_sends")).toBe(0);
+  await page.evaluate(() => localStorage.removeItem("fixture_wallet_network"));
+  await next.click();
+  // The account changes again after the review.
+  await page.evaluate(() => localStorage.setItem("fixture_wallet_account", "0x" + "44".repeat(20)));
+  const go = dialog.getByRole("button", { name: "Continue in wallet", exact: true });
+  await go.click();
+  await expect(dialog.getByRole("alert")).toContainText("Open account");
+  expect(await count(page, "fixture_sends")).toBe(0);
+  await page.evaluate(() => localStorage.removeItem("fixture_wallet_account"));
+  await next.click();
+  await go.click();
+  await expect.poll(() => count(page, "fixture_sends")).toBe(1);
+  expect(errors).toEqual([]);
+});
+test("a send whose answer is lost reads the balance again and offers no second send", async ({ page }) => {
+  const errors = await fixture(page);
+  await page.evaluate(() => localStorage.setItem("fixture_balance_after_send", "10000000000000000"));
+  await expect(page.getByText("$0.01", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
+  await expect(page.getByText("$0.01", { exact: true }).first()).toBeVisible();
+  await expect(dialog.getByText("Check your wallet for sends you approved.")).toBeVisible();
+  // Opening the history with another account open is refused on this screen.
+  await page.evaluate(() => localStorage.setItem("fixture_wallet_account", "0x" + "44".repeat(20)));
+  await dialog.getByRole("button", { name: "Open wallet history" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Open account");
+  await expect(dialog.getByRole("button", { name: "Next", exact: true })).toHaveCount(0);
+  expect(await count(page, "fixture_sends")).toBe(1);
+  expect(errors).toEqual([]);
+});
+test("a prize says by when to claim it, and an unconfirmed payment says it is unconfirmed", async ({ page }) => {
+  const at = Date.UTC(2027, 0, 12, 14, 5);
+  await page.addInitScript((value) => localStorage.setItem("fixture_claim_by", String(value)), at);
+  const errors = await fixture(page);
+  await expect(page.getByText(/^Claim within 30 days, by .*2027/)).toBeVisible();
+  await expect(page.getByText(/palm scan/)).toHaveCount(0);
+  await page.evaluate(() => {
+    localStorage.setItem("fixture_claimed", "true");
+    localStorage.setItem("fixture_unconfirmed", "true");
+  });
+  await page.getByRole("button", { name: "Refresh balances" }).click();
+  await expect(page.getByText("The payment isn’t confirmed yet.", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Waiting to be paid|Claim within/)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
 test("changed account closes old Receive and reloads before showing the next identity", async ({
   page,
 }) => {

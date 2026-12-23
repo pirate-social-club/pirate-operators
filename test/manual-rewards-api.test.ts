@@ -251,6 +251,11 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
       })
     ).json()) as RewardPayment;
     assert.equal(declined.state, "review_required");
+    const payout = async () =>
+      ((await (await call(0, "/api/rewards/credits")).json()) as {
+        items: { claim: { payout_status: string } }[];
+      }).items[0].claim.payout_status;
+    assert.equal(await payout(), "unconfirmed");
     assert.equal((await call(2, base + "/cancel", "POST")).status, 409);
     f.guard(prepared, rewardHash(251));
     assert.equal(
