@@ -12,20 +12,20 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, chown, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, copyFile, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { renderWeb2HostAgentSystemdUnit } from "../deploy/linux/web2-host-agent.ts";
-import { renderSystemdSystemUnit } from "../deploy/linux/web2-host-provision.ts";
+import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
 
 const run = promisify(execFile);
 const python = "/usr/bin/python3", linux = join(import.meta.dirname, "../deploy/linux"), parts = join(linux, "web2-upgrade-host");
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
-async function folder(t: TestContext) {
-  const path = await realpath(await mkdtemp(join(tmpdir(), "web2-upgrade-host-")));
+async function folder(t: TestContext, parent = tmpdir()) {
+  const path = await realpath(await mkdtemp(join(parent, "web2-upgrade-host-")));
   t.after(() => rm(path, { recursive: true, force: true }));
   return path;
 }
@@ -37,23 +37,30 @@ test("every interruption of the switch ends with a site that runs", { timeout: 3
 });
 
 test("both units are the ones that the release renders", async () => {
-  const id = "site-1", user = "service", root = "/srv/site/gen-2/release", config = "/srv/site/state/service.json";
+  const id = "site-1", root = "/srv/site/gen-2/release", config = "/srv/site/state/service.json";
   const line = (program: string, rest: string) => `${root}/toolchain/node --import ${root}/toolchain/node_modules/tsx/dist/loader.mjs ${root}/source/deploy/linux/${program} ${rest}`;
-  const base = { installationId: id, serviceUser: user };
-  const web = { ...base, unitName: `pirate-web2-${id}.service`, keyAgentUnit: `pirate-web2-agent-${id}.service`,
+  const web = { installationId: id, unitName: `pirate-web2-${id}.service`, keyAgentUnit: `pirate-web2-agent-${id}.service`,
     execStart: line("web2-service-boot.ts", config) };
+  const agent = { installationId: id, unitName: `pirate-web2-agent-${id}.service`,
+    execStart: line("web2-host-agent-cli.ts", `--action serve --config ${config}`) };
+  // The release renders units only for the ordinary account that asks. The
+  // hosted shards run as root.
+  const rendered = await run(process.execPath, ["--input-type=module", "-e", `
+import { userInfo } from "node:os";
+const { renderSystemdSystemUnit: web } = await import(${JSON.stringify(pathToFileURL(join(linux, "web2-host-provision.ts")).href)});
+const { renderWeb2HostAgentSystemdUnit: agent } = await import(${JSON.stringify(pathToFileURL(join(linux, "web2-host-agent.ts")).href)});
+const [a, b, c] = JSON.parse(process.argv[1]), serviceUser = userInfo().username;
+console.log(JSON.stringify([serviceUser, web({ ...a, serviceUser }), web({ ...b, serviceUser }), agent({ ...c, serviceUser })]));`,
+    JSON.stringify([web, { ...web, dockerSocketGid: 991, runtimeDirectory: "/run/site-run" }, agent])],
+  process.getuid!() === 0 ? checkoutAccount() : {});
+  const [user, ...expected] = JSON.parse(rendered.stdout);
   const { stdout } = await run(python, ["-I", "-B", "-c", `
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import units
 a = sys.argv[2:]
 print(json.dumps([units.web_unit(*a), units.web_unit(*a, "991", "site-run"), units.agent_unit(*a)]))`, parts, id, user, root, config]);
-  assert.deepEqual(JSON.parse(stdout), [
-    renderSystemdSystemUnit(web),
-    renderSystemdSystemUnit({ ...web, dockerSocketGid: 991, runtimeDirectory: "/run/site-run" }),
-    renderWeb2HostAgentSystemdUnit({ ...base, unitName: `pirate-web2-agent-${id}.service`,
-      execStart: line("web2-host-agent-cli.ts", `--action serve --config ${config}`) }),
-  ]);
+  assert.deepEqual(JSON.parse(stdout), expected);
 });
 
 test("the command takes its program only from the release with this digest", async t => {
@@ -107,15 +114,19 @@ print(m.install(base / "release", sys.argv[3]))`, join(linux, cli), base, pin]);
 });
 
 test("the service account's helper replaces whole files and follows no link", async t => {
-  const base = await folder(t), root = process.getuid!() === 0;
+  // As root, a place that the account 1000 can enter.
+  const root = process.getuid!() === 0, base = await folder(t, root ? "/tmp" : tmpdir());
   // The program refuses any other account, as on a server.
   assert(root || process.getuid!() === 1000, "this test needs root or the account 1000");
   const home = join(base, "home"), outside = join(base, "outside");
   await mkdir(home, { mode: 0o700 });
   await writeFile(outside, "kept");
   if (root) { await chmod(base, 0o711); await chown(home, 1000, 1000); }
+  const program = join(base, "program");
+  await mkdir(program);
+  for (const name of ["account.py", "base.py"]) await copyFile(join(parts, name), join(program, name));
   const helper = async (input: string, ...args: string[]) => {
-    const going = run(python, ["-I", "-B", join(parts, "account.py"), ...args], root ? { uid: 1000, gid: 1000 } : {});
+    const going = run(python, ["-I", "-B", join(program, "account.py"), ...args], root ? { uid: 1000, gid: 1000 } : {});
     going.child.stdin!.end(input);
     return (await going).stdout;
   };
