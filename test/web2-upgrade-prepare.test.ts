@@ -451,8 +451,9 @@ interface SyntheticFixtureOptions {
   /** Release notes shipped with the installed and the new release. */
   notes?: { prior?: string; candidate?: string };
   /** Which release carries the ENS page. The candidate's build inputs can also
-   * leave a page file out or name another digest for it. */
-  listener?: { prior?: boolean; candidate?: "listed" | "unlisted" | "changed" };
+   * leave a page file out, name another digest for it, or have an empty list
+   * without a page. */
+  listener?: { prior?: boolean; candidate?: "listed" | "unlisted" | "changed" | "empty" };
   priorGeneration?: number;
   priorMaintenance?: NativeGraph["maintenanceConfiguration"];
   originalGeneration?: number;
@@ -538,7 +539,7 @@ async function createSyntheticFixture(
   }
   if (opts.notes?.candidate !== undefined)
     candidateEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.candidate), mode: 0o444 });
-  if (opts.listener?.candidate) addListenerPage(candidateEntries);
+  if (opts.listener?.candidate && opts.listener.candidate !== "empty") addListenerPage(candidateEntries);
   const candidateSummary = summarizeReleaseEntries(candidateEntries);
 
   if (opts.candidateLegacy17Key) {
@@ -2701,7 +2702,7 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
   });
 
   it("refuses a release whose ENS page files differ from its build inputs", async (t) => {
-    for (const candidate of ["changed", "unlisted"] as const) {
+    for (const candidate of ["changed", "unlisted", "empty"] as const) {
       const fx = await createSyntheticFixture({ listener: { candidate } });
       t.after(() => fx.cleanup());
       await assert.rejects(
