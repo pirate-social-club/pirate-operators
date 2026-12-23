@@ -246,6 +246,9 @@ for (const status of [401, 403]) {
     await page
       .getByRole("button", { name: "Claim", exact: true })
       .click();
+    const sheet = page.getByRole("dialog");
+    await expect(sheet.getByText(/^Pays to .+’s wallet\.$/)).toBeVisible();
+    await sheet.getByRole("button", { name: "Claim", exact: true }).click();
     await checked;
     await expect(
       page.getByAltText("Scan with Very to verify this claim"),
