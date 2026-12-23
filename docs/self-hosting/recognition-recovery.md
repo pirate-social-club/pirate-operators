@@ -35,8 +35,9 @@ Read these before doing anything.
 
 An identification is a lookup. It does not change the provider catalog, so an
 answer that says nothing about the song can be asked for again. The service
-repeats the lookup when the saved answer is HTTP 429, any HTTP 5xx, or a
-successful response whose body is not JSON. It also repeats the lookup when the
+repeats the lookup when the saved answer is HTTP 401, 403 or 429, any HTTP 5xx,
+code 3003, or a successful response whose body is not JSON. So the songs go on
+by themselves once the key or the account is repaired. It also repeats the lookup when the
 saved answer was a match or no match but the catalog has changed since, because
 no decision may rest on an outdated answer. Both count towards the same limit.
 
@@ -50,8 +51,8 @@ The provider may still count each repeat as a request.
 
 The service does not repeat a lookup that was sent and never answered, a
 readable answer such as code 2004, any other HTTP status, or an answer whose
-saved bytes no longer match their hash. It never repeats a catalog upload, and
-it never repeats a lookup for a song that already has a recording.
+saved bytes no longer match their hash. It never repeats this lookup for a song
+that already has a recording. What happens to a song that has one is below.
 
 ## When the service ends a song by itself
 
@@ -76,32 +77,35 @@ failed. A request without an answer is not a failure by itself.
 - At once: the provider refused the file with status 400, 411, 413, 415 or 422,
   says that it cannot process the file, or answered the
   check of the stored file and heard something else.
-- After an hour: several files carry the title and it is not clear which one is
-  ours, or the upload was answered with another client error, such as 409. Until
-  then an operator can read back and adopt.
-- After an hour without an answer to the upload or to the check of the stored
-  file, but only on a look at which the provider answers again and lists no
-  file of this recording. While the provider is down no song ends.
-- After an unanswered upload, when the provider has listed the file for an hour
-  without finishing it. The hour starts when this song first sees its file, and
-  starts again after an outage or any other gap of more than ten minutes.
+- After an hour: several files carry the title and none is provably ours, or the
+  upload was answered with a conflict, 409. Until then an operator can read back
+  and adopt.
+- After twelve looks and an hour: the provider answers properly, but this one
+  file is not right. It is never heard, only an older file of the recording is
+  heard, it stays in processing, or it is gone from the listing.
+- After twelve looks and an hour: the song's own community is in the way. Its
+  publishing window is over, or its server cannot be reached.
 
-The check of a stored file only listens and changes nothing at the provider. If
-it got no usable answer and our finished file is listed, the service asks it
-again after 2.5, 4, 8, 16 and 32 minutes and then every hour, twelve times in
-all for one file. An hour after the last repeat the song ends. A check that was
-never answered goes on under its first charge. An answer about the request or
-our own access, such as a used-up limit, counts as no answer. The provider may
-count each repeat.
+The hour counts from the first such look. It starts again after a gap of more
+than ten minutes between two of them, such as an outage. Only looks at which the
+provider answers properly count.
 
-An upload refused with status 401, 402, 403, 404 or 405 is about the service's
-own access and ends no song. The song keeps the gate, and the service sends the
-upload again every ten minutes under the same charge. The alert has the reason
-`catalog_access_refused`. Repair the catalog token or the bucket; the song then
-goes on by itself.
+No song ends while the service itself fails: an upload, a listing or a check is
+answered with status 401 to 405, 408, 429 or 5xx, code 3003, any code or status
+that is not known, a body that cannot be read, or not at all. The song keeps the
+gate. An upload or a check is sent again after 2.5, 4, 8 and then every 10
+minutes, and the listing is read once a minute. An upload that may have been
+stored is sent again after ten minutes, and only when the listing answers and
+does not show it. The alert usually has the reason `catalog_service_failing`.
+Repair the catalog token, the bucket or the account; the song then goes on by
+itself. All of this is one table in `packages/recognition/provider-answers.ts`.
 
-If exactly one of several files carries the recording's own marker, the service
-uses that one and nothing ends.
+A song is charged once for its upload and once for its check, however often they
+are sent. Reading the listing and removing a file cost nothing. The provider may
+still count each request.
+
+If several files are listed, the service uses one that carries the recording's
+own marker, and nothing ends. A second one counts as the same recording.
 
 The gate opens with the end. The service then removes the song's file from the
 provider, and only files with that recording's own marker. No other song is
@@ -128,8 +132,8 @@ unknown is settled first. An older service refuses the request, and the song
 then stays there as before. The site logs each refusal as
 `community_ended_song_cancel`.
 
-Every other readable answer to a lookup, and any other HTTP status such as 401 or
-403, may be about the service's own access. Such a song keeps the gate for an operator.
+Any other readable answer to the first lookup, and any other HTTP status, keeps
+the gate for an operator.
 
 While an upload has no answer, the service looks for the file each minute. If
 exactly one file carries the recording's title and marker, it carries on with
@@ -169,11 +173,11 @@ An alert is not permission to act. Inspect first. An inspection reads only.
 | --- | --- | --- |
 | `clear` | No song holds the gate. | None. Look elsewhere. |
 | `automatic` | The service can still finish or repeat this step. | Wait, then inspect again. |
-| `resolvable`, `identification_inconclusive` | The provider answered but could not identify the song, or refused the lookup, for example with status 401 or 403. | Check the credential and the account first. May be resolved. |
+| `resolvable`, `identification_inconclusive` | The provider answered but could not identify the song, or refused the lookup, for example with status 400. | Check the account first. May be resolved. |
 | `resolvable`, `identification_unavailable` | The repeats are used up, or an hour passed since the last one. The service normally ends or continues such a song by itself. | May be resolved. |
 | `resolvable`, `identification_unanswered` | A lookup was sent at least ten minutes ago and no answer was saved. The service normally ends such a song by itself. | May be resolved. |
 | `resolvable`, `identification_superseded` | The catalog changed after the saved match or no match, and the repeats are used up or an hour passed. The song has no recording, so nothing was stored for it. | May be resolved. |
-| `resolvable`, `upload_rejected` | The provider refused the upload with status 400, 401, 403, 404, 405, 411, 413, 415 or 422, and every upload in the journal was either refused that way or never sent. | May be resolved. |
+| `resolvable`, `upload_rejected` | The provider refused the upload with status 400, 411, 413, 415 or 422, and no upload in the journal can have been stored. | May be resolved. |
 | `blocked`, `catalog_effect_uncertain` | An upload or its verification has no usable answer. | Do not resolve. Run a readback, below. |
 | `blocked`, any other reason | The evidence is ambiguous, incomplete or altered. | Do not resolve. Escalate. |
 
@@ -310,14 +314,10 @@ pending, and nothing is published in either case.
 
 These stay held, and every community waits, until a reviewed repair:
 
-- A single file with the title but another marker.
 - A match against a recording the service does not know, or no match for audio
   that another creator has public, or had public before.
 - Altered or incomplete saved evidence of a lookup. Unclear evidence about the
   upload of a failed recording does not hold the song: it ends after an hour.
-- A song whose community's authority or connection does not return. It reports
+- A song whose community's authority or connection does not return after its
+  first lookup was answered and before it has a recording. It reports
   `automatic`, because the service can finish it as soon as that returns.
-- A recording that needs another lookup after the fixed lookup allowance is used
-  up. Each look for a missing file uses one, about one a minute, from that
-  community's allowance and from the one all communities share. Act on the
-  first alert.

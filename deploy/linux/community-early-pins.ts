@@ -9,7 +9,8 @@ import { ownerReleaseKey, ownerReleaseRoles } from "../../packages/release/owner
 import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts";
 import { removeRoot } from "./community-video-pins.ts";
 
-/** An add whose answer was lost can still arrive. After this it cannot. */
+/** An add or a removal whose answer was lost can still arrive. After this it
+ * cannot. */
 const LATE_ADD_MS = 60 * 60_000;
 
 export interface EarlyPinAuthority {
@@ -19,12 +20,14 @@ export interface EarlyPinAuthority {
   currentConfiguration(): Promise<CommunityConfig>;
 }
 
-/** Whether a removal of this root was sent and is not known to be over. The
- * record is saved before the send, so it also holds after a restart. */
-export const openRemoval = async (db: D1Database, uri: string) => await db.prepare(
-  `SELECT 1 FROM video_pin_removal_attempts a JOIN video_pin_removals r ON r.operation_id=a.operation_id AND r.completed=0
-   JOIN funded_pins f ON f.operation_id=a.operation_id WHERE json_extract(f.intent_json,'$.uri')=?`,
-).bind(uri).first() !== null;
+/** Whether a removal of this root was sent and is not known to be over: it has
+ * not succeeded yet, or one of its requests got no answer within the last hour.
+ * The record is saved before the send, so it also holds after a restart. */
+export const openRemoval = async (db: D1Database, uri: string, now: number) => await db.prepare(
+  `SELECT 1 FROM video_pin_removal_attempts a JOIN video_pin_removals r ON r.operation_id=a.operation_id
+   JOIN funded_pins f ON f.operation_id=a.operation_id LEFT JOIN pin_removals_unanswered u ON u.operation_id=a.operation_id
+   WHERE json_extract(f.intent_json,'$.uri')=? AND (r.completed=0 OR u.sent_at>?)`,
+).bind(uri, now - LATE_ADD_MS).first() !== null;
 
 /** Takes back one file of a song that ended before it could be posted. The
  * site's publisher asks for it by job and role. The caller lets no add run at
@@ -61,8 +64,8 @@ export async function removeSongPin(
     ).bind(id, uri).first();
     if (!shared) {
       insist(row.generation, "community_pin_generation_unknown", 409);
-      const settled = row.state === "confirmed" || row.created_at < Date.now() - LATE_ADD_MS;
-      await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send), row.generation);
+      const settled = row.state === "confirmed" || row.created_at < (input.now ?? Date.now)() - LATE_ADD_MS;
+      await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now), row.generation);
     }
   }
   await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();

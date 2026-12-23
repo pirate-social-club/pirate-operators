@@ -10,3 +10,13 @@ Removing such files automatically was built and taken out again on 2026-12-24.
 It needs a memory for each file, a lease that no new song can cross, and its
 cost charged to the community that left the file. After about twenty left files
 of one recording, the listing no longer tells its new file apart.
+
+An upload that is sent again after a lost answer can leave a second file of a
+public song. It counts as that song, and is not removed when the song is.
+
+Songs that were being posted while an older recognition service was replaced
+are not treated specially. No community has any: the first real one is a fresh
+installation.
+
+An upload that fails with a server error for one file only looks like a failure
+of the service, so it waits and raises the alert, and nobody else goes on.

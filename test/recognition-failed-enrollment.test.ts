@@ -1,6 +1,6 @@
 // How ending a song whose recording has failed could go wrong:
 //  1. the song waits for ever, and so does every other community
-//  2. a request without an answer is taken for a failure too early
+//  2. a request without an answer is taken for a failure
 //  3. the author hears nothing, or cannot post the same song again
 //  4. the song, posted again, is refused as a copy of its own removed file
 //  5. a removal that never succeeds keeps the service closed, or nobody is told
@@ -83,10 +83,13 @@ for (const [name, reason, deletes, fail] of [
   } finally { await s.f.dispose(); }
 });
 
-test("of two listed files the one with the recording's own marker is used", { timeout: 120_000 }, async () => {
+// Changed: two files that both carry the marker used to end their song. An
+// upload is now sent again after a lost answer, so both can be its own.
+for (const [name, second] of [["the one with the recording's own marker", (row: Row) => { delete row.user_defined; }], ["either, if both carry the marker,", () => {}]] as const)
+test(`of two listed files ${name} is used`, { timeout: 120_000 }, async () => {
   const s = await stallFixture();
   try {
-    s.upload.push(lands(s, [() => {}, row => { delete row.user_defined; }], lost));
+    s.upload.push(lands(s, [() => {}, second], lost));
     s.identify.push(heard(), heard("custom-71"));
     const song = await s.song();
     assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
@@ -94,9 +97,10 @@ test("of two listed files the one with the recording's own marker is used", { ti
   } finally { await s.f.dispose(); }
 });
 
-for (const [name, reason, deletes, left, answer] of [
-  ["two files that both carry the marker", "catalog_ambiguous", 2, false, (s: StallFixture) => lands(s, [() => {}, () => {}], lost)],
-  ["an upload answered with a conflict", "catalog_unclear", 0, true, () => () => html(409)],
+for (const [name, reason, deletes, removed, answer] of [
+  ["two files that are not provably ours", "catalog_ambiguous", 0, 11, (s: StallFixture) => lands(s, [row => { delete row.user_defined; }, row => { delete row.user_defined; }], lost)],
+  ["an upload answered with a conflict", "catalog_unclear", 0, 0, () => () => html(409)],
+  ["an upload answered with a conflict that left two files", "catalog_unclear", 2, 0, (s: StallFixture) => lands(s, [() => {}, () => {}], () => html(409))],
 ] as const) test(`${name} end the song after an hour, not before`, { timeout: 300_000 }, async () => {
   const s = await stallFixture({ second: true, windowSeconds: DAYS });
   try {
@@ -111,9 +115,11 @@ for (const [name, reason, deletes, left, answer] of [
     s.clock.offset += minutes(3);
     await ended(s, song);
     assert.deepEqual(await resolved(s), [[reason, "service"]]);
+    s.clock.offset += minutes(removed);
     assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
     assert.equal(s.sent.deletes, deletes);
-    assert.equal(s.alerts.some(a => a.status === "file_left"), left, "only a file that may still be there is noted");
+    assert.ok(s.alerts.some(a => a.status === "file_left"), "a file that may still be there is noted");
+    s.f.files.clear();
     assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
   } finally { await s.f.dispose(); }
 });
@@ -148,7 +154,9 @@ test("a file that cannot be removed is noted for the operator, holds nobody up a
 /** The provider's listing, and the check of a stored file, as told. */
 const own = (match: string, title: string) => Response.json({ status: { code: 0 }, metadata: { custom_files: [{ acrid: match, title }] } });
 
-test("an upload without an answer ends its song after an hour, once the provider answers again, and a late file matches nothing", { timeout: 300_000 }, async () => {
+// Changed: such a song used to end after an hour. No answer is the service's
+// fault, so the upload is sent again once the provider answers and lists nothing.
+test("an upload without an answer waits while the provider is down and is then sent again, and a late file stands in nobody's way", { timeout: 300_000 }, async () => {
   const s = await stallFixture({ second: true, windowSeconds: DAYS });
   try {
     let late: Row | undefined;
@@ -157,26 +165,23 @@ test("an upload without an answer ends its song after an hour, once the provider
     await s.f.runShared(song.id);
     const other = await s.song(1, "distinct");
     await drive(s.f, song.jobId, 0, 3);
-    s.clock.offset += minutes(55);
-    assert.notEqual((await drive(s.f, song.jobId, 0, 2)).phase, "failed");
-    // The provider is down: nobody can post, and no song ends for it.
+    assert.equal(s.sent.uploads, 1, "not sent again at once");
     s.f.flags.outage = true;
-    s.clock.offset += minutes(120);
+    s.clock.offset += minutes(180);
     assert.notEqual((await drive(s.f, song.jobId, 0, 3)).phase, "failed");
-    assert.deepEqual([(await recording(s)).state, await s.gate(), await resolved(s)], ["upload_unknown", song.id, []]);
+    assert.deepEqual([(await recording(s)).state, await s.gate(), await resolved(s), s.sent.uploads], ["upload_unknown", song.id, [], 1]);
     s.f.flags.outage = false;
-    // The next song's lookup hears the file before the listing shows it.
-    s.identify.push(own("custom-71", String(late!.title)));
-    await ended(s, song);
-    assert.deepEqual(await resolved(s), [["catalog_unanswered", "service"]]);
-    assert.equal(s.alerts.filter(a => a.status === "file_left").length, 1);
-    // The file turns up now.
+    assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
+    // The other song's upload may have started too, so only this song's count.
+    const { recording_id: id } = await recording(s);
+    assert.equal((await s.read("events")).filter(e => e.recording_id === id && e.kind === "upload_unknown").length, 2);
+    // The file of the first upload turns up now, and is heard beside the new one.
     s.f.files.set("late", late as never);
-    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
-    // Changed: the late file is only noted for the operator, and nobody uses it.
-    assert.equal((await drive(s.f, (await s.song()).jobId, 0)).phase, "published");
     assert.notEqual((await recording(s)).provider_match_id, "custom-71");
-    assert.deepEqual([s.f.files.has("late"), s.sent.deletes], [true, 0]);
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
+    s.identify.push(own("custom-71", String(late!.title)));
+    const copy = await drive(s.f, (await s.song(1, "alternate")).jobId, 1, 6);
+    assert.deepEqual([copy.phase, errorCode(copy)], ["failed", "recognition_music_match"], "it counts as the public song");
   } finally { await s.f.dispose(); }
 });
 
@@ -184,7 +189,7 @@ test("a file that turns up after its song was posted again is told apart from th
   const s = await stallFixture({ second: true, windowSeconds: DAYS });
   try {
     let late: Row | undefined;
-    s.upload.push(lands(s, [row => { late = row; }], () => { s.f.files.clear(); return lost(); }));
+    s.upload.push(lands(s, [row => { late = row; }], () => { s.f.files.clear(); return html(409); }));
     const song = await s.song();
     await drive(s.f, song.jobId, 0, 3);
     s.clock.offset += minutes(61);
@@ -268,12 +273,13 @@ test("a file that the provider does not finish in an hour of looks ends its song
   } finally { await s.f.dispose(); }
 });
 
-// Changed: such a file used to be taken over by the next song.
+// Changed: such a file used to be taken over by the next song. A conflict is
+// what still ends a song whose upload may have been stored.
 for (const [name, state] of [["still processes", 0], ["cannot process", -1], ["has finished", 1]] as const) test(`a late file of an earlier song that the provider ${name} is left alone, and the new song stores its own`, { timeout: 300_000 }, async () => {
   const s = await stallFixture({ windowSeconds: DAYS });
   try {
     let late: Row | undefined;
-    s.upload.push(lands(s, [row => { late = row; row.state = state; }], () => { s.f.files.clear(); return lost(); }));
+    s.upload.push(lands(s, [row => { late = row; row.state = state; }], () => { s.f.files.clear(); return html(409); }));
     const song = await s.song();
     await drive(s.f, song.jobId, 0, 3);
     s.clock.offset += minutes(61);
@@ -301,7 +307,7 @@ for (const status of [401, 403]) test(`an upload refused with ${status} is about
       assert.deepEqual([(await recording(s)).state, await s.gate(), s.sent.uploads, await resolved(s)], ["pending", song.id, sent, []]);
     }
     await s.f.recoverShared();
-    assert.ok(s.alerts.some(a => a.reservationId === song.id && a.reason === "catalog_access_refused"), "the operator is told");
+    assert.ok(s.alerts.some(a => a.reservationId === song.id && a.reason === "catalog_service_failing"), "the operator is told");
     const operations = (await s.read("events")).filter(e => e.kind === "upload_unknown").map(e => (JSON.parse(String(e.evidence_json)) as Row).operationId);
     assert.deepEqual([operations.length, new Set(operations).size], [4, 1]);
     s.clock.offset += minutes(11);
@@ -318,8 +324,11 @@ test("a check without an answer ends its song after an hour when no file of it i
     await drive(s.f, song.jobId, 0, 3);
     assert.equal((await recording(s)).state, "verification_unknown");
     s.f.files.clear();
-    s.clock.offset += minutes(55);
-    assert.notEqual((await drive(s.f, song.jobId, 0, 2)).phase, "failed");
+    // Changed: looks are counted, and one gap of an hour is no hour of looks.
+    for (let n = 0; n < 12; n++) {
+      s.clock.offset += minutes(5);
+      assert.notEqual((await drive(s.f, song.jobId, 0, 1)).phase, "failed");
+    }
     s.clock.offset += minutes(6);
     await ended(s, song);
     assert.equal(s.sent.identifies, 2, "nothing is checked without a file");
@@ -346,6 +355,26 @@ for (const [name, first] of [
     assert.equal((await drive(s.f, song.jobId, 0)).phase, "published");
     assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
     assert.deepEqual([s.sent.uploads, s.sent.deletes, await resolved(s)], [2, 0, []]);
+  } finally { await s.f.dispose(); }
+});
+
+test("a song whose own community has no permission any more ends after its hour, and another community's song goes on", { timeout: 300_000 }, async () => {
+  const s = await stallFixture({ second: true, windowSeconds: DAYS });
+  try {
+    const song = await s.song(), community = song.intent.communityId, grant = s.f.grants.get(community)!;
+    await s.f.runShared(song.id);
+    const other = await s.song(1, "distinct"), charges = (await s.read("quota_charges")).length;
+    s.f.grants.set(community, { ...grant, expiresAt: Math.floor(s.now() / 1000) });
+    const look = async () => { await s.f.recoverShared(); for (let n = 0; n < 6 && s.f.wakes.length; n++) await s.f.deliverShared(); };
+    await look();
+    for (let n = 0; n < 11; n++) { s.clock.offset += minutes(5); await look(); }
+    assert.deepEqual([(await s.reservation(song.id)).state, await s.gate()], ["enrollment_pending", song.id]);
+    assert.ok((await s.read("quota_charges")).length <= charges + 2, "waiting costs nothing");
+    for (let n = 0; n < 2; n++) { s.clock.offset += minutes(5); await look(); }
+    assert.equal((await s.reservation(song.id)).state, "held");
+    assert.deepEqual([await resolved(s), s.sent.uploads], [[["catalog_unanswered", "service"]], 0]);
+    assert.ok(!s.alerts.some(a => a.status === "file_left"), "nothing was ever sent");
+    assert.equal((await drive(s.f, other.jobId, 1)).phase, "published");
   } finally { await s.f.dispose(); }
 });
 

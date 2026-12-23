@@ -191,8 +191,8 @@ test("a verification with no answer is asked again under its first charge once t
     s.hear(String((await s.read("recordings"))[0]!.provider_match_id));
     await s.f.runRecording(id);
     assert.equal((await s.read("recordings"))[0]!.state, "ready");
-    // The run's own catalog lookup is charged once in each scope, as every run is.
-    assert.equal(await paid(), charges + 2);
+    // Changed: a look at the listing costs nothing any more.
+    assert.equal(await paid(), charges);
     assert.deepEqual([s.sent.uploads, s.sent.identifies], [1, 3]);
     await s.f.runShared(song.id);
     assert.equal(await s.gate(), null);
@@ -204,8 +204,8 @@ test("a readback is refused unless an uncertain catalog effect holds the gate", 
   try {
     const op = operator(s);
     await unchanged(s, op.read, "recognition_adoption_not_applicable");
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 403 }));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 400 still does.
+    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 400 }));
     const song = await s.song();
     await s.f.runShared(song.id);
     s.clock.offset += minutes(120);

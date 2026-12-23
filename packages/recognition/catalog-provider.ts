@@ -9,12 +9,12 @@ import {
   type ProviderTransport,
 } from "../moderation/provider-http.ts";
 import {
-  ACCESS_REFUSALS,
   type CatalogFile,
   type CatalogLookup,
   type RecognitionCatalog,
   type Recording,
 } from "./model.ts";
+import { uploadOutcome } from "./provider-answers.ts";
 
 export interface CatalogProviderOptions {
   namespace: string;
@@ -137,16 +137,18 @@ export function acrCatalog(
         // Other rows can share the title. Only the full marker proves a file ours.
         marked = listed.flatMap((row) => {
           try {
-            return [{ row, file: decode(r, row), enrollment: object(row.user_defined).enrollment ?? 0 }];
+            return [{ row, file: decode(r, row), enrollment: String(object(row.user_defined).enrollment ?? 0) }];
           } catch {
             return [];
           }
         }),
         known = marked.find(({ file }) => file.fileId === r.provider_file_id);
       if (known) return { outcome: "exact", file: known.file };
-      const earlier = new Set(marked.filter((m) => m.enrollment !== enrollment).map((m) => m.row)),
+      // As text: the provider may give the number back as a string.
+      const current = String(enrollment),
+        earlier = new Set(marked.filter((m) => m.enrollment !== current).map((m) => m.row)),
         rows = listed.filter((row) => !earlier.has(row)),
-        own = marked.filter((m) => m.enrollment === enrollment).map((m) => m.file);
+        own = marked.filter((m) => m.enrollment === current).map((m) => m.file);
       if (
         listed.length >= PER_PAGE ||
         data.next_page_url ||
@@ -161,7 +163,7 @@ export function acrCatalog(
         return own.length === 1
           ? { outcome: "exact", file: own[0]! }
           : { outcome: "ambiguous", files: own };
-      return { outcome: "exact", file: decode(r, exact[0]) };
+      return own.length === 1 ? { outcome: "exact", file: own[0]! } : { outcome: "none", unproven: true };
     },
     async upload(r, audio, signal, dispatch, enrollment) {
       insist(r.namespace === namespace, "recognition_namespace_mismatch", 403);
@@ -206,16 +208,8 @@ export function acrCatalog(
         undefined,
         { deadlineMs: 30000, ...dispatch, signal, timer: options.timer },
       );
-      if (ACCESS_REFUSALS.includes(response.status))
-        return { outcome: "refused" };
-      if (
-        response.status >= 400 &&
-        response.status < 500 &&
-        ![408, 429].includes(response.status)
-      )
-        return { outcome: "rejected" };
-      if (response.status < 200 || response.status >= 300)
-        return { outcome: "unknown" };
+      const outcome = uploadOutcome(response);
+      if (outcome !== "accepted") return { outcome };
       return {
         outcome: "accepted",
         file: decode(r, providerJson(response).data),

@@ -52,7 +52,7 @@ function uncertainRecording(o: Observation, now: number): Recording | null {
 async function listed(catalog: Catalog, r: Recording, enrollment: number): Promise<CatalogFile | ReadbackFinding> {
   try {
     const found = await catalog.find(r, new AbortController().signal, async () => {}, enrollment);
-    if (found.outcome === "none") return "absent";
+    if (found.outcome === "none") return found.unproven ? "mismatched" : "absent";
     if (found.outcome === "ambiguous") return "ambiguous";
     if (found.outcome !== "exact") return "unavailable";
     const { file } = found;
@@ -112,7 +112,7 @@ export async function adoptCatalogFile(db: D1Database, namespace: string, catalo
       AND EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND recording_id=? AND state='enrollment_pending')
       AND EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE recording_id=? AND namespace=? AND state=? AND lease_until<=?
         AND ${r.provider_file_id === null ? "provider_file_id IS NULL AND provider_match_id IS NULL" : "provider_file_id=? AND provider_match_id=?"})
-      AND (SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=? AND kind<>'receipt:lookup')=?
+      AND (SELECT max(event_id) FROM shared_recognition_events WHERE recording_id=? AND kind NOT IN ('receipt:lookup','file_fault'))=?
       AND NOT EXISTS(SELECT 1 FROM shared_recognition_recordings WHERE namespace=? AND recording_id<>? AND (provider_file_id=? OR provider_match_id=?))`,
       [namespace, id, id, r.recording_id, r.recording_id, namespace, r.state, now, ...(r.provider_file_id === null ? [] : [r.provider_file_id, r.provider_match_id]),
         r.recording_id, o.events.at(-1)!.event_id, namespace, r.recording_id, found.fileId, found.matchId]),

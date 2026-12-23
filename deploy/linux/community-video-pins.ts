@@ -41,6 +41,9 @@ export const videoPinSchema = `CREATE TABLE IF NOT EXISTS video_pin_removals(
 );
 CREATE TABLE IF NOT EXISTS video_pin_removal_attempts(
   operation_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS pin_removals_unanswered(
+  operation_id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL
 );`;
 
 /** Also removes the files of songs, under the same records. */
@@ -51,6 +54,7 @@ export async function removeRoot(
   confirmed: boolean,
   token: string,
   send: IpfsTransport,
+  now: () => number = Date.now,
 ) {
   const rpc = async (verb: "ls" | "rm") => {
     const response = await send(
@@ -133,7 +137,17 @@ export async function removeRoot(
     )
     .bind(id)
     .run();
+  // A removal without an answer can still arrive, also after a repeat has
+  // succeeded. The time stays unless this very request is answered, and then
+  // that of an earlier one comes back.
+  const earlier = await db.prepare("SELECT sent_at FROM pin_removals_unanswered WHERE operation_id=?")
+    .bind(id).first<number>("sent_at");
+  await db.prepare("INSERT INTO pin_removals_unanswered VALUES(?,?) ON CONFLICT(operation_id) DO UPDATE SET sent_at=excluded.sent_at")
+    .bind(id, now()).run();
   const result = await rpc("rm");
+  await (earlier === null
+    ? db.prepare("DELETE FROM pin_removals_unanswered WHERE operation_id=?").bind(id)
+    : db.prepare("UPDATE pin_removals_unanswered SET sent_at=? WHERE operation_id=?").bind(earlier, id)).run();
   insist(
     !result ||
       (Array.isArray(result.Pins) &&
@@ -258,6 +272,7 @@ export function videoPins(
                 row.state === "confirmed",
                 token,
                 send,
+                input.now,
               ),
             row.generation,
           );

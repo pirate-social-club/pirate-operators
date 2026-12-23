@@ -20,6 +20,7 @@ import {
 import type { EnrollmentDependencies, Verification } from "./worker.ts";
 import type { Recording, VerifiedPublication } from "./model.ts";
 import { markedRecording } from "./original-identification.ts";
+import { ofCommunity, providerAnswer } from "./provider-answers.ts";
 
 export interface VerificationOptions {
   credentials: AcrCredentials;
@@ -41,7 +42,7 @@ export function catalogVerification(
   options: VerificationOptions,
 ): EnrollmentDependencies["verify"] {
   return async (r, p, signal, dispatch) => {
-    const sample = await options.sample(p, signal);
+    const sample = await ofCommunity(() => options.sample(p, signal));
     insist(
       sample.canonicalAudioSha256 === r.audio_sha256 &&
         sha256(sample.bytes) === sample.sampleSha256,
@@ -99,14 +100,12 @@ export function verificationFromReceipt(
     body: text(v.body, 1024 * 1024),
     bodySha256: bytes32(v.bodySha256),
   };
-  const status = object(providerJson(receipt).status);
+  const body = providerJson(receipt),
+    { cause } = providerAnswer("check", receipt);
+  insist(cause !== "service", "recognition_verification_unusable", 503);
   // Console processing readiness can precede identification-index visibility.
-  // A known no-match is inconclusive here and can retry under the quota port.
-  if (status.code === 2004 || status.code === 1001)
-    return { outcome: "waiting" };
-  // Any other code is about the request or our account, not about the song.
-  insist(status.code === 0, "recognition_verification_unusable", 503);
-  const metadata = object(providerJson(receipt).metadata),
+  if (cause === "song") return { outcome: "waiting" };
+  const metadata = object(body.metadata),
     retained: { kind: string; id: string }[] = [];
   let older = false;
   for (const kind of ["music", "custom_files"]) {

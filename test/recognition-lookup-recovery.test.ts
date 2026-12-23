@@ -61,6 +61,10 @@ test("a provider outage in one community delays, but does not block, every commu
 
 for (const [name, answer] of [
   ["HTTP 429", () => Response.json({ status: { code: 3015 } }, { status: 429 })],
+  // Changed: these three used to keep the gate until an operator came.
+  ["HTTP 401", () => html(401)],
+  ["HTTP 403", () => html(403)],
+  ["code 3003", () => Response.json({ status: { code: 3003 } })],
   ["HTTP 502 with a web page", () => html(502)],
   ["a successful web page", () => html(200)],
   ["a truncated JSON body", () => new Response('{"status":{"co', { headers: { "content-type": "application/json" } })],
@@ -176,7 +180,7 @@ test("a repeat refused before sending keeps the earlier answer and its place in 
 });
 
 for (const [name, answer, forge] of [
-  ["a definite refusal", () => html(403), false],
+  ["a definite refusal", () => html(400), false],
   ["an altered answer", () => html(503), true],
 ] as const) test(`${name} is never repeated`, { timeout: 60_000 }, async () => {
   const s = await stallFixture();
@@ -196,8 +200,8 @@ for (const [name, answer, forge] of [
 test("the song at the gate is woken even when many earlier-sorted songs wait", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-    s.identify.push(html(403));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 400 still does.
+    s.identify.push(html(400));
     const song = await s.song();
     await s.f.runShared(song.id);
     const store = new ReservationStore(s.f.db, s.f.profile.namespace);

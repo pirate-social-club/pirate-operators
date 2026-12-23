@@ -91,7 +91,7 @@ export async function stallFixture(options: { second?: boolean; providerTimer?: 
      * only the answer is replaced. */
     async stored(answer: unknown, status = 200, index = 0) {
       const song = await this.song(index), body = JSON.stringify(answer);
-      identify.push(Response.json({ refused: true }, { status: 403 }));
+      identify.push(Response.json({ refused: true }, { status: 400 }));
       await f.runShared(song.id);
       const call = await this.call(song.id);
       assert.deepEqual([call?.state, await this.gate()], ["received", song.id]);

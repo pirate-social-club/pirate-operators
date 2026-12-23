@@ -255,6 +255,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     let losePinAck: "any" | "audio" | undefined,
       lostPin = false,
       loseRemovalOf: string | undefined,
+      pinnerAhead = 0,
       restarts = 0;
     const originalBeforeRestart = new Map<string, string>(),
       wakes: RecognitionWake[] = [],
@@ -715,7 +716,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       startLocal = async () => {
         await listener?.close();
         await local?.close();
-        local = await openCommunityPinExecutor({...host, stateRoot:host.root, installationId:scope.hostInstallationId,vault,send});
+        local = await openCommunityPinExecutor({...host, stateRoot:host.root, installationId:scope.hostInstallationId,vault,send,now:()=>Date.now()+pinnerAhead});
         listener = await listenCommunityRelease(readbackKeyFile, deployment.origin, communityReleaseService({
           installationId:scope.hostInstallationId, deployment, currentConfiguration:pinnerConfiguration,
           currentAttachment:async () => installed.attachment, pins:local,
@@ -1217,6 +1218,10 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       sentPins: () => sentPins.map((pin) => ({ ...pin })),
       loseNextPinAcknowledgement(file: "any" | "audio" = "any") {
         losePinAck = file;
+      },
+      /** Sets the site's own pin service this many minutes ahead. */
+      pinnerClock(minutes: number) {
+        pinnerAhead = minutes * 60_000;
       },
       /** The next removal of this file gets no answer. The test lets it land. */
       loseNextRemoval(uri: string) {

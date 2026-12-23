@@ -62,7 +62,6 @@ async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeo
   const seconds = () => (now - start) / 1000;
   const paid: number[] = [];
   const charged = new Set<string>();
-  let unansweredCharge: string | undefined;
   const deps: Parameters<typeof advanceEnrollment>[2] = {
     catalog: {
       find: async () => options.listed?.(seconds()) === false ? { outcome: "none" } : ({
@@ -74,14 +73,11 @@ async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeo
     },
     readAudio: async () => assert.fail("no audio is read"),
     authorizeSource: async () => {},
-    // Every paid send must bring its own spending identity to the quota.
     authorizeEffect: async (effect, _recording, operationId) => {
       if (effect !== "verify") return;
       if (options.stopped?.(seconds())) throw new Error("simulated_stop_before_the_send");
-      // Changed: only a repeat of a check without a usable answer goes on under its first charge.
-      assert.ok(operationId && (unansweredCharge ? operationId === unansweredCharge : !charged.has(operationId)), "a paid lookup reused a charge");
+      assert.ok(operationId);
       charged.add(operationId);
-      unansweredCharge = operationId;
       return () => {};
     },
     async verify(recording, _source, _signal, dispatch) {
@@ -92,8 +88,6 @@ async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeo
       const receipt = reply(seconds());
       if (!receipt) throw new Error("simulated_lost_answer");
       await store.receipt(recording, "verify", receipt);
-      // Changed: an answer that says nothing about the song costs no new charge.
-      if (savedVerification(recording, receipt)) unansweredCharge = undefined;
       return verificationFromReceipt(recording, receipt);
     },
     recoverVerification: async (recording) => {
@@ -102,11 +96,11 @@ async function song(t: TestContext, reply: (seconds: number) => ReturnType<typeo
     },
   };
   const state = async () => (await store.get(RECORDING))!.state;
+  const queue: { at: number; attempt?: number }[] = [{ at: start }];
+  let cronAt = start + 60_000;
   return {
     paid, charged, state, seconds,
     async until(limit: number) {
-      const queue: { at: number; attempt?: number }[] = [{ at: start }];
-      let cronAt = start + 60_000;
       while ((await state()) !== "ready") {
         queue.sort((a, b) => a.at - b.at);
         const byQueue = queue.length > 0 && queue[0]!.at <= cronAt;
@@ -137,7 +131,8 @@ for (const code of [1001, 2004])
     await s.until(300);
     assert.equal(await s.state(), "ready");
     assert.deepEqual({ ready: s.seconds(), paid: s.paid }, { ready: 10, paid: [0, 5, 10] });
-    assert.equal(s.charged.size, 3, "each paid lookup is charged once");
+    // Changed: a song pays for one check, however often it is asked.
+    assert.equal(s.charged.size, 1);
   });
 
 test("quick verifications stop after five more and the minute cron goes on alone", async (t) => {
@@ -149,35 +144,25 @@ test("quick verifications stop after five more and the minute cron goes on alone
   assert.deepEqual(s.paid.slice(6), [60, 120, 180], "one paid lookup a minute, as before");
 });
 
-// Changed: an unclear check used to stay so for good. It is now asked again
-// once the earlier request is surely over, then with growing pauses up to an hour,
-// twelve times in all. An hour after the last one the song ends.
+// Changed: an unclear check used to stay so for good, then it was asked twelve
+// times. It is now asked with growing pauses up to ten minutes, without an end:
+// while the service fails, no song ends.
 test("a rejection is final, and a lost check is asked again with growing pauses under its first charge", async (t) => {
   const rejected = await song(t, () => answer(0, "someone-else"));
   await rejected.until(180);
   assert.deepEqual([rejected.paid, await rejected.state()], [[0], "failed"]);
   const lost = await song(t, () => null);
-  await lost.until(9.5 * 3600);
-  const minutes = lost.paid.map((at) => at / 60);
-  assert.deepEqual([minutes, await lost.state()], [[0, 3, 7, 15, 31, 63, 123, 183, 243, 303, 363, 423, 483], "failed"]);
+  await lost.until(75 * 60);
+  assert.deepEqual([lost.paid.map((at) => at / 60), await lost.state()], [[0, 3, 7, 15, 25, 35, 45, 55, 65, 75], "verification_unknown"]);
   assert.equal(lost.charged.size, 1);
   // The answer comes at the second repeat.
   const late = await song(t, (seconds) => (seconds < 300 ? null : answer(0, MATCH)));
   await late.until(3600);
   assert.deepEqual([late.paid, await late.state(), late.charged.size], [[0, 180, 420], "ready", 1]);
-  // Inconclusive first, then unclear: the earlier answer earns nothing more.
+  // Inconclusive first, then unclear.
   const both = await song(t, (seconds) => (seconds === 0 ? answer(1001) : null));
   await both.until(180);
   assert.deepEqual([both.paid, await both.state()], [[0, 5, 180], "verification_unknown"]);
-});
-
-test("an answer about our own access is repeated under the first charge, twelve times in all", async (t) => {
-  const late = await song(t, (seconds) => (seconds < 300 ? answer(3003) : answer(0, MATCH)));
-  await late.until(3600);
-  assert.deepEqual([late.paid, await late.state(), late.charged.size], [[0, 180, 420], "ready", 1]);
-  const never = await song(t, () => answer(3003));
-  await never.until(9.5 * 3600);
-  assert.deepEqual([never.paid.length, await never.state(), never.charged.size], [13, "failed", 1]);
 });
 
 test("a repeat that stops before it is sent leaves the check open, so its song still goes on or ends", async (t) => {

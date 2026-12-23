@@ -231,9 +231,9 @@ for (const [name, answer, alter] of [
 
 for (const [name, status, answer, alter, reason] of [
   ["an ambiguous match", 200, { status: { code: 0 }, metadata: { music: [{}] } }, null, "match_unresolved"],
-  // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-  ["an altered answer", 403, { status: { code: 2004 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
-  ["an answer from another request", 403, { status: { code: 2004 } }, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
+  // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 400 still does.
+  ["an altered answer", 400, { status: { code: 2004 } }, "UPDATE shared_recognition_original_calls SET receipt_json=json_set(receipt_json,'$.body','changed')", "evidence_invalid"],
+  ["an answer from another request", 400, { status: { code: 2004 } }, `UPDATE shared_recognition_original_calls SET request_sha256='${wrong}'`, "evidence_invalid"],
 ] as const) test(`${name} stays closed`, { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
@@ -251,8 +251,8 @@ for (const [name, status, answer, alter, reason] of [
 test("a database without the audit table refuses every resolution", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
-    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 403 still does.
-    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 403 }));
+    // Changed: a 503 or code 2004 no longer keeps a song at the gate; HTTP 400 still does.
+    s.identify.push(Response.json({ status: { code: 2004 } }, { status: 400 }));
     const song = await s.song();
     await s.f.runShared(song.id);
     const seen = await inspect(s);

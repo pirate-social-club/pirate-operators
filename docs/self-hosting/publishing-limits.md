@@ -13,7 +13,7 @@ It does not protect against the cost of storage. The pinning provider bills the 
 | `pinBytes` | 109951162777600 (100 TiB) | The size of its three files, each at most 25 MiB | 1.4 million songs at the largest size | The same. Videos use it too |
 | `recognitionRequests` | 1000000 | 2: its identification, and the check of its own catalog entry | 500000 songs | The song waits and is asked again. The page shows it as still being processed |
 | `postFeeWei` | 10000000000000000000 (10 ETH) | At most 0.00003 ETH is reserved. What the post did not cost is given back | 333333 songs | The song is put on hold with `funding_cap_exhausted`. Videos, and hiding a video, use it too |
-| `quotas.service`, `quotas.community`, recognition effects | 1000000 | 4: look, upload, look, check. Each repeated look is one more | 250000 songs | The song waits and is asked again. A recording that stops here also holds up the songs after it |
+| `quotas.service`, `quotas.community`, recognition effects | 1000000 | 2: upload and check. Repeats and looks at the listing cost nothing | 500000 songs | The song waits and is asked again. A recording that stops here also holds up the songs after it |
 | `quotas.service`, `quotas.community`, identifications | 1000000 | 1. It is counted apart from the effects, with the same number | 1000000 songs | The song waits and is asked again |
 
 `requestCap` limits moderation requests, at most 100. Publishing on a new site does not use it.
