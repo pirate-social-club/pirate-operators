@@ -24,6 +24,7 @@ PYTHON = "/usr/bin/python3"
 MAX = 16 * 1024 ** 2  # The release's own limit for a private record.
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # web2-host-provision.ts
 SPACE_LEFT = 2 * 1024 ** 3  # For the running site on every disk, as in web2-upgrade-space.ts.
+TEMPORARY_LEFT = 32 * 1024 ** 2  # The same for a disk that holds only temporary files, often a part of the memory.
 SPACE_MARGIN = 512 * 1024 ** 2  # The release checks again after the stop. It must not refuse what was accepted here.
 HEX, IMAGE = re.compile("[0-9a-f]{64}"), re.compile("sha256:[0-9a-f]{64}")
 
@@ -82,16 +83,17 @@ def disk(path):
         path = path.parent
 
 
-def require_space(needs, margin=0):
-    """`needs` gives (folder, bytes) pairs. Folders on one disk share its space."""
+def require_space(needs, margin=0, temporary=()):
+    """`needs` and `temporary` give (folder, bytes) pairs. Folders on one disk
+    share its space."""
     disks = {}
-    for folder, size in needs:
+    for folder, size, left in (*((*row, SPACE_LEFT + margin) for row in needs), *((*row, TEMPORARY_LEFT) for row in temporary)):
         try:
             device, free = disk(folder)
         except OSError:
             raise Stop("disk_space_unknown", folder=str(folder),
                        next="The free space there cannot be read. The site keeps running on the old version.") from None
-        row = disks.setdefault(device, {"folders": [], "freeBytes": free, "requiredBytes": SPACE_LEFT + margin})
+        row = disks.setdefault(device, {"folders": [], "freeBytes": free, "requiredBytes": left})
         if str(folder) not in row["folders"]:
             row["folders"].append(str(folder))
         row["requiredBytes"] += size

@@ -13,11 +13,12 @@
 // 10. The SSH line for the owner has gaps, or names an address of nobody.
 // 11. The service account's helper follows a planted link or keeps half a file.
 // 12. The release is built for a folder that the command refuses.
+// 13. A full disk is noticed only after the stop, or leaves a partial copy.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, chown, copyFile, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -123,6 +124,22 @@ m.LIBRARY, m.COMMAND = base / "library", base / "sbin/community-upgrade"
 print(m.install(base / "release", sys.argv[3]))`, join(linux, cli), base, pin]);
   const refused = (code: string, pin?: string) =>
     assert.rejects(install(pin), (error: { stderr: string }) => JSON.parse(error.stderr).error === code);
+
+  // A disk that is full while the program is copied: an answer, and nothing left.
+  await assert.rejects(run(python, ["-I", "-B", "-c", `
+import errno, importlib.util, os, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("cli", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+base = Path(sys.argv[2])
+m.LIBRARY, m.COMMAND = base / "library", base / "sbin/community-upgrade"
+def full(path): raise OSError(errno.ENOSPC, "full")
+m.sync, m.os.geteuid = full, lambda: 0
+m.owned = lambda path: path
+m.main([str(base / "release"), sys.argv[3]])`, join(linux, cli), base, digest]), (error: { stderr: string }) => {
+    const { error: code, cause } = JSON.parse(error.stderr);
+    return code === "upgrade_program_not_installed" && cause === "ENOSPC";
+  });
+  assert.deepEqual(await readdir(join(base, "library")), []);
 
   await refused("release_digest_mismatch", "0".repeat(64));
   await assert.rejects(readlink(join(base, "sbin/community-upgrade")), { code: "ENOENT" });

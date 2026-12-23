@@ -13,6 +13,7 @@ from unittest import mock
 
 LINUX = Path(__file__).resolve().parents[2] / "deploy/linux"
 sys.path.insert(0, str(LINUX / "web2-upgrade-host"))
+import base  # noqa: E402
 import host  # noqa: E402
 import owner  # noqa: E402
 import switch  # noqa: E402
@@ -90,6 +91,7 @@ class Server:
     def helper(self, action, **_): return {"code": {"reward-payments": self.payment, "live-work": self.live}[action]}
     def check_docker(self): pass
     def check_space(self): pass
+    real_check_space = host.Host.check_space
     def reachable(self): return False  # As behind some routers.
     def site_answers(self): return WEB in self.running and self.lock == "service"
     def sync_enablement(self): self.effect("sync", lambda: None)
@@ -307,9 +309,43 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("terminate " + WEB, s.trace)
         self.assertTrue(s.owner_approved())
         self.ends(s, 1)
-        s.payment = "web2_upgrade_reward_payment_state_unavailable"  # The tool decides.
+        s.payment = None
         self.assertEqual(command(s), 0)
-        self.assertIn("reward_payments_unknown", s.said)
+        self.ends(s, 2)
+
+    def test_a_state_that_cannot_be_read_costs_no_outage_and_no_approval(self):
+        for name, code in (("live", "web2_live_paid_state_unavailable"), ("live", "web2_live_state_unavailable"),
+                           ("payment", "web2_upgrade_reward_payment_state_unavailable")):
+            with self.subTest(code=code):
+                s = Server()
+                setattr(s, name, code)
+                self.assertEqual(command(s), 1)
+                self.assertNotIn("terminate " + WEB, s.trace)
+                self.assertTrue(s.owner_approved())
+                self.ends(s, 1)
+
+    def test_every_disk_that_is_written_is_checked_before_the_stop(self):
+        gib, tight = 1024 ** 3, None
+        size = {"/tmp": 4 * gib, "/run/systemd/system": gib}  # Often a part of the memory.
+        names = ["/state/database", "/state/maintenance", "/state", "/binding", "/srv/release", "/docker", "/var/lib/pirate-web2-upgrade",
+                 "/var/lib/pirate-web2-setup", "/var/lib/pirate-web2-keys", "/etc/systemd/system", *size]
+        def disk(path):
+            if str(path) == tight:
+                return names.index(str(path)), 1024 ** 2
+            return names.index(str(path)), size.get(str(path), 100 * gib)
+        s = Server()
+        s.facts.update(stateRoot="/state", databaseDirectory="/state/database", maintenanceDirectory="/state/maintenance", bindingDirectory="/binding")
+        s.done["place"] = {"root": "/srv/release"}
+        s.as_service, s.docker_folders = lambda args: str(gib).encode(), lambda: ["/docker"]
+        s.check_space = s.real_check_space
+        with mock.patch.object(base, "disk", disk):
+            for tight in names:
+                with self.subTest(full=tight):
+                    self.assertEqual(command(s), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+                    self.assertTrue(s.owner_approved())
+            tight = None
+            self.assertEqual(command(s), 0)
         self.ends(s, 2)
 
     def test_the_old_version_returns_with_the_reason(self):

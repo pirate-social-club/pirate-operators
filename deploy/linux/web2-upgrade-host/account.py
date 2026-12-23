@@ -1,7 +1,6 @@
 """The only code that touches files where the service account can write. It runs
 as that account, so a planted link leads to nothing the account could not reach
 by itself. Root checks every answer."""
-import ctypes
 import hashlib
 import importlib.util
 import json
@@ -10,7 +9,6 @@ from pathlib import Path
 import socket
 import stat
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # Isolated Python leaves it out.
 from base import UID, Stop, require, sha256, sync_dir, write  # noqa: E402
@@ -141,19 +139,14 @@ def child(action, inbox, pin, receiver_pin):
     r.private_dir(root.parent)
     layout = r.release_tar(*inputs)
     if not os.path.lexists(root):
-        # The same sequence as the receiver's own import.
-        stage = Path(tempfile.mkdtemp(prefix=".shipment-", dir=root.parent))
-        r.private_dir(stage)
-        fd = r.open_sync_target(stage)
+        # The receiver's own import. It removes what a full disk or a kill left
+        # of an earlier copy, and its own copy if it fails.
+        lock = r.lock_imports(root.parent)
         try:
-            require(r.release_tar(*inputs, stage) == layout, "release_changed_during_copy")
-            r.walk(stage, body["files"], layout)
-            r.sync_filesystem(fd, stage)
+            r.clear_stages(root.parent)
+            r.publish(root, inputs, layout)
         finally:
-            os.close(fd)
-        rename = ctypes.CDLL(None, use_errno=True).renameat2
-        require(rename(-100, os.fsencode(stage), -100, os.fsencode(root), 1) == 0, "release_promotion_refused")
-        r.sync_dir(root.parent)
+            os.close(lock)
     r.walk(root, body["files"], layout)
     return result
 
