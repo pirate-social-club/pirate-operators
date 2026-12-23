@@ -27,6 +27,7 @@ import {
   type StemSlot,
 } from "../packages/community/stems.ts";
 import { publicationExecutionProfile } from "../packages/community/publication-profile.ts";
+import { OUTDATED_POSTED, isOutdatedPosted } from "../packages/community/outdated-posted.ts";
 import { jobProgress, resumeUncertainJob } from "../packages/community/publication-store.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type {
@@ -171,7 +172,7 @@ export async function communityReleaseApi(
     insist(owned, "publication_job_not_found", 404);
     if (job[2]) {
       insist(
-        request.method === "POST" && owned.phase === "uncertain",
+        request.method === "POST" && owned.phase === "uncertain" && !(await isOutdatedPosted(env.DB, id)),
         "job_not_reconcilable",
         409,
       );
@@ -195,16 +196,19 @@ export async function communityReleaseApi(
     const refused=owned.phase==="failed" && owned.error_code!==null && originalRefusals.includes(owned.error_code);
     const obligation=!refused && JSON.parse(owned.metadata_json).acceptedPolicy===CATALOG_OWNER_POLICY_VERSION ? await catalogObligation(env.DB,id) : null;
     const progress = jobProgress(owned);
+    // Posted under an earlier configuration, with its catalogue entry still
+    // open: saved, not shown yet, and never to be posted again.
+    const posted = (!obligation || obligation.state!=="complete") && await isOutdatedPosted(env.DB,id);
     const view: CommunityJobView = {
       schema: "pirate.publication-job-view/1",
       jobId: owned.job_id,
       submissionId: owned.submission_id,
       postId: owned.post_id,
       phase: owned.phase,
-      errorCode: owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
+      errorCode: posted ? OUTDATED_POSTED : owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
       ...(obligation ? {catalog:{state:obligation.state==="complete" ? "complete" as const : "pending" as const,stage:obligation.state}} : {}),
       ...(progress ? { progress } : {}),
-      resumable: owned.phase === "uncertain",
+      resumable: owned.phase === "uncertain" && !posted,
     };
     return reply(view);
   }

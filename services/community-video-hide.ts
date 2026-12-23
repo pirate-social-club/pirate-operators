@@ -10,6 +10,7 @@ import { preparePin } from "../packages/community/ipfs.ts";
 import { preparedOperation } from "../packages/community/publication.ts";
 import {
   preparePosting,
+  reconcilePosting,
   retireUnsentHideFee,
   unsentHideNonce,
   type PostingPorts,
@@ -51,6 +52,25 @@ function nonce(operation: ExternalOperation) {
   return parseTransaction(replay.signedTransaction).nonce!;
 }
 
+const publicationOf = (operation: VideoOperation) =>
+  (JSON.parse(operation.request_json) as {
+    publication: Record<string, unknown> & { configurationRevision: number };
+  }).publication;
+
+/** The same removal of the same post, signed for a later configuration. */
+function laterRequest(previous: VideoOperation, next: VideoOperation) {
+  const before = publicationOf(previous);
+  const after = publicationOf(next);
+  return (
+    previous.request_hash === hashJson({ publication: before }) &&
+    next.request_hash === hashJson({ publication: after }) &&
+    before.configurationRevision < after.configurationRevision &&
+    before.communityId === after.communityId &&
+    before.postId === after.postId &&
+    before.authorId === after.authorId
+  );
+}
+
 // The archive and the successor become visible in one media CAS. Retire a
 // loser's reservation on every restart before attempting its successor.
 export async function finishHideRetirement(
@@ -64,7 +84,8 @@ export async function finishHideRetirement(
     terminal(record) &&
       journal.hide?.operation_id === hideId(journal.postId, last.operation) &&
       last.operation.job_id === record.id &&
-      last.operation.request_hash === journal.hide.request_hash,
+      (last.operation.request_hash === journal.hide.request_hash ||
+        laterRequest(last.operation, journal.hide)),
     "video_hide_history_changed",
     409,
   );
@@ -88,6 +109,7 @@ async function checkReplacementFunding(
   next: ExternalOperation,
   ports: PostingPorts,
   maximumFee: string,
+  released = true,
 ) {
   const grant = ports.ownerGrant!;
   await claimOwnerWindow(ports.db, grant);
@@ -127,7 +149,7 @@ async function checkReplacementFunding(
   requireOwnerGrantTime(grant);
   insist(row, window.code, 409);
   insist(row.allowed === 1, extra?.code ?? "video_hide_fee_refused", 409);
-  const credit = amount(row.credit ?? "0");
+  const credit = released ? amount(row.credit ?? "0") : 0n;
   insist(
     credit <= amount(row.reserved) &&
       amount(row.spent) + amount(row.reserved) - credit + amount(maximumFee) <=
@@ -197,7 +219,12 @@ export async function replaceFailedHide(
   if (reverted) {
     await settleRevertedVideoHide(record, operation, ports);
     insist(
-      !history.some((entry) => entry.reason === "reverted"),
+      !history.some(
+        (entry) =>
+          entry.reason === "reverted" &&
+          publicationOf(entry.operation).configurationRevision ===
+            config.configurationRevision,
+      ),
       "video_hide_revert_limit",
       409,
     );
@@ -234,4 +261,164 @@ export async function replaceFailedHide(
       ],
     },
   });
+}
+
+/** The ports as they were when an earlier configuration was the present one.
+ * They only read and settle: nothing is signed or sent with them. The bounds
+ * are those of the signed bytes, which a later grant may have tightened. */
+export async function earlierPosting(
+  service: CommunityMedia,
+  operation: ExternalOperation,
+  ports: PostingPorts,
+): Promise<PostingPorts> {
+  const { configurationRevision } = publicationOf(operation as VideoOperation);
+  const history = await service.ports.video!.reads.configurationHistory?.();
+  const config = history?.find(
+    (entry) => entry.configurationRevision === configurationRevision,
+  );
+  insist(
+    config && config.communityId === ports.config.communityId,
+    "publication_configuration_missing",
+    503,
+  );
+  const { replay, payload } = preparedOperation(operation);
+  insist(replay.kind === "same_signed_transaction", "video_signature_missing", 503);
+  const tx = parseTransaction(replay.signedTransaction);
+  return {
+    ...ports,
+    config,
+    currentConfiguration: async () => config,
+    bounds: {
+      ...ports.bounds,
+      maximumGas: tx.gas!.toString(),
+      maximumGasPrice: tx.gasPrice!.toString(),
+      maximumTotalFee: String(payload.maximumFee),
+    },
+  };
+}
+
+/** The contract accepts only the present configuration. A hide signed for an
+ * earlier one is first brought to a proven end, then signed anew. Returns the
+ * hash instead when the earlier hide did remove the post. */
+export async function replaceOutdatedHide(
+  service: CommunityMedia,
+  record: MediaRecord,
+  operation: ExternalOperation,
+  ports: PostingPorts,
+  pinHidden: (intent: Awaited<ReturnType<typeof preparePin>>, bytes: Uint8Array) => Promise<void>,
+): Promise<{ record: MediaRecord; transactionHash?: string }> {
+  const { config } = ports;
+  const journal = record.videoPost!;
+  const current = journal.hide! as VideoOperation & { retryAt?: number | null };
+  const history = journal.hideHistory ?? [];
+  const signedFor = publicationOf(current).configurationRevision;
+  // A node that lags behind can answer with an earlier configuration.
+  insist(signedFor < config.configurationRevision, "video_configuration_behind", 503);
+  insist(
+    terminal(record) &&
+      !journal.removed &&
+      journal.transactionHash &&
+      operation.job_id === record.id &&
+      operation.operation_id === hideId(journal.postId, history.at(-1)?.operation) &&
+      operation.request_hash === hashJson(JSON.parse(operation.request_json)) &&
+      ports.ownerGrant?.communityId === config.communityId &&
+      ports.publisher.address.toLowerCase() === config.publisher &&
+      canonical(await ports.currentConfiguration()) === canonical(config),
+    "video_hide_authority_mismatch",
+    503,
+  );
+  const earlier = await earlierPosting(service, operation, ports);
+  const samePublisher = earlier.config.publisher === config.publisher;
+  let reason: NonNullable<typeof journal.hideHistory>[number]["reason"];
+  // An explicit null proves that this hide never crossed the send boundary.
+  if (current.retryAt === null) reason = "unsent";
+  else {
+    let reverted = false;
+    try {
+      const prior = await reconcilePosting(operation, earlier);
+      if (prior.kind === "confirmed")
+        return { record, transactionHash: prior.providerId };
+    } catch (error) {
+      if (!(error instanceof CommunityError && error.code === "publication_reverted"))
+        throw error;
+      reverted = true;
+    }
+    if (reverted) {
+      await settleRevertedVideoHide(record, operation, earlier);
+      reason = "reverted";
+    } else if (!samePublisher) reason = "publisher_changed";
+    else {
+      // Either another transaction owns its nonce, or it is still open. Then
+      // freeOutdatedNonce brings it to a receipt first.
+      await unsentHideNonce(operation, earlier, current.retryAt);
+      reason = "unsent";
+    }
+  }
+  insist(
+    reason !== "reverted" ||
+      !history.some(
+        (entry) =>
+          entry.reason === "reverted" &&
+          publicationOf(entry.operation).configurationRevision === signedFor,
+      ),
+    "video_hide_revert_limit",
+    409,
+  );
+  insist(history.length < MAX_PRIOR_HIDES, "video_hide_attempt_limit", 409);
+  // The manifest names the configuration, so this one has its own address.
+  const bytes = new TextEncoder().encode(
+    canonical(videoManifest(record, config, journal, true)),
+  );
+  const hidden = await preparePin(bytes, "application/json");
+  await pinHidden(hidden, bytes);
+  const request = {
+    publication: {
+      communityId: record.communityId,
+      postId: journal.postId,
+      authorId: journal.authorId,
+      configurationRevision: config.configurationRevision,
+      manifestURI: hidden.uri,
+      manifestSha256: hidden.sha256,
+    },
+  };
+  const next: ExternalOperation = {
+    ...operation,
+    operation_id: hideId(journal.postId, current),
+    request_json: canonical(request),
+    request_hash: hashJson(request),
+    prepared_json: null,
+    status: "planned",
+  };
+  next.prepared_json = canonical(
+    await preparePosting(next, ports, (maximumFee) =>
+      checkReplacementFunding(operation, next, ports, maximumFee, reason === "unsent"),
+    ),
+  );
+  // A hide that was never sent leaves its nonce free, and another publisher
+  // counts from its own beginning.
+  insist(
+    !samePublisher ||
+      (current.retryAt === null
+        ? nonce(next) >= nonce(operation)
+        : nonce(next) > nonce(operation)),
+    "video_hide_nonce_not_advanced",
+    409,
+  );
+  const { hideOutdated: _, ...rest } = journal;
+  return {
+    record: await service.ports.repository.save(record, {
+      videoPost: {
+        ...rest,
+        hide: {
+          operation_id: next.operation_id,
+          job_id: next.job_id,
+          request_json: next.request_json,
+          request_hash: next.request_hash,
+          prepared_json: next.prepared_json,
+          retryAt: null,
+        } as VideoOperation,
+        hideHistory: [...history, { operation: current, reason }],
+      },
+    }),
+  };
 }
