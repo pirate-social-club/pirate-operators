@@ -168,7 +168,10 @@ export async function runWeb2HostAgentCli(
         ...(code === "web2_agent_cli_args_invalid" ? { usage: USAGE } : {}),
       }) + "\n",
     );
-    return { ok: false as const, error: code };
+    // A failed start can carry this error beside the one that began it.
+    const causes = error instanceof AggregateError ? error.errors : [error];
+    const incomplete = causes.some((cause) => cause instanceof Error && cause.message === "key_agent_stop_incomplete");
+    return { ok: false as const, error: code, ...(incomplete ? { requestStillRunning: true as const } : {}) };
   }
 }
 
@@ -177,5 +180,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!outcome.ok) process.exitCode = 1;
   // A request would not end, so the lock stays. Only the end of this process
   // proves that nothing more happens, and lets the next start take the lock.
-  if (!outcome.ok && outcome.error === "key_agent_stop_incomplete") process.exit(1);
+  if (!outcome.ok && outcome.requestStillRunning) process.exit(1);
 }

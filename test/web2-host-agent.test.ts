@@ -30,6 +30,10 @@
  *    stop during the check is ignored until the process is killed.
  * 11. Stop during a signing: the lock is released while the request still runs,
  *    the stop outlasts systemd's limit, or something is signed after it.
+ * 12. The process ends after a signed record got its name and before its
+ *    temporary name is gone: that record can never be read or signed again.
+ * 13. A start fails while a request never ends: the process stays and keeps the
+ *    lock, because that failure is wrapped in the one of the start.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -852,11 +856,11 @@ await access(process.execPath, constants.X_OK);
 type AgentFixture = Awaited<ReturnType<typeof createAgentFixture>>;
 const lockFile = (f: AgentFixture) => join(f.agentControlDir, "active-web2-service.json");
 
-function launchAgent(t: test.TestContext, f: AgentFixture) {
+function launchAgent(t: test.TestContext, f: AgentFixture, preload: string[] = []) {
   const child = spawn(
     process.execPath,
-    [AGENT_CLI, "--action", "serve", "--config", f.configFile],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    [...preload, AGENT_CLI, "--action", "serve", "--config", f.configFile],
+    { stdio: ["ignore", "pipe", "pipe"], ...(preload.length ? { env: { ...process.env, NOTIFY_SOCKET: "/unused" } } : {}) },
   );
   t.after(() => child.kill("SIGKILL"));
   let errors = "";
@@ -866,8 +870,8 @@ function launchAgent(t: test.TestContext, f: AgentFixture) {
 }
 
 /** Only probe a socket if this start is expected to serve. */
-async function serve(t: test.TestContext, f: AgentFixture) {
-  const processHandle = launchAgent(t, f);
+async function serve(t: test.TestContext, f: AgentFixture, preload?: string[]) {
+  const processHandle = launchAgent(t, f, preload);
   const { child, exited } = processHandle;
   while (child.exitCode === null && child.signalCode === null) {
     const owner = await readFile(lockFile(f), "utf8").then(JSON.parse).catch(() => null);
@@ -1098,4 +1102,82 @@ test("SIGTERM during an endless signing keeps the lock, then aborts it in time f
   assert.equal(next.child.exitCode, null, next.errors());
   assert((await mediaKey(f)).equals(f.mediaKeyBytes));
   assert.deepEqual(await next.end("SIGTERM"), [0, null]);
+});
+
+/** An agent that stops at one exact point: the signed record has its name and
+ * the temporary name is still there. Only the disk and systemd are replaced. */
+async function stopBeforeUnlink(f: AgentFixture, how: "killed" | "stuck") {
+  const file = join(f.root, how + ".cjs");
+  await writeFile(file, `
+const fs = require("node:fs/promises"), child = require("node:child_process");
+const { dirname } = require("node:path"), { promisify } = require("node:util");
+const unlink = fs.unlink, execFile = child.execFile, run = promisify(execFile);
+let reached, point = new Promise((resolve) => { reached = resolve; });
+fs.unlink = (path) => {
+  if (dirname(String(path)) !== ${JSON.stringify(f.config.web2SigningDirectory)}) return unlink(path);
+  if (${JSON.stringify(how)} === "killed") process.kill(process.pid, "SIGKILL");
+  // A disk that does not answer keeps the process alive.
+  setInterval(() => {}, 1000);
+  reached();
+  return new Promise(() => {});
+};
+child.execFile = (...args) => execFile(...args);
+// systemd takes no message, and says so once the request is stuck.
+child.execFile[promisify.custom] = (command, ...rest) => command === "/usr/bin/systemd-notify"
+  ? point.then(() => { throw new Error("no systemd"); }) : run(command, ...rest);
+require("node:module").syncBuiltinESMExports();
+`, { mode: 0o600 });
+  return ["--require", file];
+}
+function signRelease(f: AgentFixture) {
+  return async () => {
+    const client = await createManagedKeyClient({
+      socket: f.config.socket, installationId: f.config.installationId, authenticationKey: f.authKeyBytes,
+      lease: { assertHeld: async () => {} } as never, web2SigningDirectory: f.config.web2SigningDirectory,
+    });
+    try {
+      return await client.signWeb2Record({ purpose: "full-release", generation: 1, body: {
+        ...f.bootstrapBody, schema: "pirate.complete-linux-web2-release/1",
+        requiredRoles: f.policyBody.graph.requiredRoles, graph: f.policyBody.graph,
+      } });
+    } finally {
+      client.dispose();
+    }
+  };
+}
+async function signsAfterTheCut(t: test.TestContext, f: AgentFixture, sign: () => Promise<unknown>) {
+  const names = async () => (await readdir(f.config.web2SigningDirectory)).filter((name) => !name.startsWith("web2-intent-"));
+  const left = await names(), record = left.find((name) => name.startsWith("web2-signed-"));
+  assert(record && left.length === 2, String(left));
+  const path = join(f.config.web2SigningDirectory, record);
+  assert.equal((await lstat(path)).nlink, 2);
+  const next = await serve(t, f);
+  assert.equal(next.child.exitCode, null, next.errors());
+  verifyRecord(await sign() as SignedRecord<object>, f.issuer.trust);
+  assert.deepEqual(await names(), [record]);
+  assert.equal((await lstat(path)).nlink, 1);
+  assert.deepEqual(await next.end("SIGTERM"), [0, null]);
+}
+
+test("a record whose signing was cut before its temporary name was gone can be signed again", { timeout: 60_000 }, async (t) => {
+  const f = await createAgentFixture(t), sign = signRelease(f);
+  const agent = await serve(t, f, await stopBeforeUnlink(f, "killed"));
+  assert.equal(agent.child.exitCode, null, agent.errors());
+  await assert.rejects(sign());
+  assert.deepEqual(await agent.exited, [null, "SIGKILL"]);
+  await signsAfterTheCut(t, f, sign);
+});
+
+test("a failed start ends its process even if a request never ends, and the next start takes over", { timeout: 120_000 }, async (t) => {
+  const f = await createAgentFixture(t), sign = signRelease(f);
+  const agent = await serve(t, f, await stopBeforeUnlink(f, "stuck"));
+  assert.equal(agent.child.exitCode, null, agent.errors());
+  const began = performance.now();
+  await assert.rejects(sign());
+  assert.deepEqual(await agent.exited, [1, null], agent.errors());
+  const seconds = (performance.now() - began) / 1000;
+  assert(seconds > 35 && seconds < 60, String(seconds));
+  assert(agent.errors().includes('{"error":"web2_agent_startup_and_cleanup_failed"}'), agent.errors());
+  assert((await lstat(lockFile(f))).isFile());
+  await signsAfterTheCut(t, f, sign);
 });

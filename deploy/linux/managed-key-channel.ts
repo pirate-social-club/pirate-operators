@@ -4,10 +4,9 @@ import {verifyWeb2PlanForSigning, type RegisteredPlanPolicy} from "./web2-plan-s
 import assert from "node:assert/strict";
 import {createHmac, randomBytes, timingSafeEqual} from "node:crypto";
 import {connect, createServer, type Socket} from "node:net";
-import {lstat, chmod, open, link, unlink} from "node:fs/promises";
-import {constants} from "node:fs";
+import {lstat, chmod} from "node:fs/promises";
 import {dirname, join} from "node:path";
-import {privateFile, privateDirectory, createJSON, hash, syncDirectory, type OperationLease} from "./backend-state.ts";
+import {privateFile, privateDirectory, createJSON, hash, writePrivateFileOnce, type OperationLease} from "./backend-state.ts";
 import {canonicalDigest, canonicalPublicKeyIdentity, readPrivateJSON, signRecord, verifyRecord, type SignedRecord, type TrustAnchor} from "./installed-records.ts";
 import {canonicalProfile} from "./profile-canonical.ts";
 import {verifyWeb2BootstrapRelease} from "./installed-release.ts";
@@ -100,22 +99,13 @@ async function retainCanonical(directory:string,kind:"intent"|"signed"|"transact
   } catch(error) {
     if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;
     proceed?.();
-    const temporary=join(directory,`.${kind}-${process.pid}-${randomBytes(12).toString("hex")}.tmp`);
-    const file=await open(temporary,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|constants.O_NOFOLLOW,0o600);
-    try{await file.writeFile(bytes);await file.sync();}finally{await file.close();}
-    try {
-      proceed?.();
-      await link(temporary,path);
-    } catch(linkError) {
-      try{await unlink(temporary);}catch{}
-      if((linkError as NodeJS.ErrnoException).code!=="EEXIST")throw linkError;
+    try {await writePrivateFileOnce(path,bytes,proceed);}
+    catch(writeError) {
+      if((writeError as NodeJS.ErrnoException).code!=="EEXIST")throw writeError;
       const existingAfter=await privateFile(path,16*1024**2);
       try {assert((await existingAfter.readFile()).equals(bytes),"web2_signing_handoff_changed");}
       finally{await existingAfter.close();}
-      return {digest,byteLength:bytes.length};
     }
-    await unlink(temporary);
-    await syncDirectory(directory);
   }
   return {digest,byteLength:bytes.length};
 }
