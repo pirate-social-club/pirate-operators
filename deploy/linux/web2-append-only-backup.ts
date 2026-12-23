@@ -776,8 +776,8 @@ export interface QueueRestoreCompatibilityReport {
  * message values or contents). Reconciles real workerd PersistentQueue storage:
  * - _cf_KV `identity` and `stats` metadata rows are allowed (real values are
  *   V8-serialized `FF0F`, not JSON).
- * - _cf_KV `d:*` / `dead:*` dead letters are inert (never redelivered or pruned
- *   by PersistentQueue); they are preserved and counted in `deadMessages`
+ * - _cf_KV `d:*` / `dead:*` dead letters are inert (never redelivered;
+ *   PersistentQueue keeps the newest few); they are preserved and counted in `deadMessages`
  *   without blocking restore.
  * - _cf_KV `m:*` / `t:*` pending entries, active `_cf_ALARM` rows in
  *   `metadata.sqlite`, unknown `_cf_KV` keys, or non-empty unrecognized tables
