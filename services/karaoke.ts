@@ -22,6 +22,7 @@ import {
   validateManifest,
   PAYMENT_GRACE_S,
   RECONNECT_WINDOW_S,
+  type AttemptPastCutoff,
   type AttemptStart,
   type KaraokeManifest,
   type KaraokeResultBody,
@@ -578,7 +579,8 @@ export async function karaokeRoute(
     return Response.json({ consented: true, attemptId: attempt.attemptId });
   }
   if (url.pathname === "/attempt-start" && env.SERVICE_MODE === "internal") {
-    const { ticketId, ticketHash } = await body<{ ticketId: string; ticketHash?: Hex }>(request);
+    const { ticketId, ticketHash, cutoffAt } =
+      await body<{ ticketId: string; ticketHash?: Hex; cutoffAt?: number }>(request);
     const start = store.get<Signed<AttemptStart>>("attemptStart:" + ticketId);
     // Preserve learner readback. Repair needs a positive answer bound to the
     // issuer's exact signed preparation, even for a ticket that never started.
@@ -587,6 +589,19 @@ export async function karaokeRoute(
     const { ticket, manifest, attempt } = load(store, ticketId);
     check(prepared && digest(prepared) === ticketHash && ticket?.ticketId === ticketId &&
       manifest && digest(manifest) === ticket.manifestSha256, "attempt_preparation_unavailable");
+    if (attempt && cutoffAt !== undefined) {
+      check(Number.isSafeInteger(cutoffAt), "invalid_cutoff");
+      // Read the clock before the timers run: whatever they leave open can only
+      // end later. A dropped singer is left to the reconnect window.
+      const now = store.now();
+      const settled = settle(store, env, ticketId);
+      if (settled && now * 1000 >= cutoffAt &&
+        (settled.ended ? settled.ended.endedAt * 1000 >= cutoffAt : settled.connected)) {
+        const past: AttemptPastCutoff = { ticketId: ticket.ticketId,
+          attemptId: settled.attemptId, startedAt: settled.startedAt, cutoffAt };
+        return Response.json(await sign("attempt_past_cutoff", past, env.PRIVATE_KEY, signatureChainId(env)));
+      }
+    }
     if (attempt) return Response.json(await ensureAttemptStart(env, store, ticket, attempt));
     if (start) return Response.json(start);
     check(attempt === undefined && start === undefined &&
