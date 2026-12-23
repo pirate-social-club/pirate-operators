@@ -150,8 +150,9 @@ def install(folder, digest):
 
 def only_site(system):
     """The one community of this server, from its units."""
-    names = [m[1] for path in system.glob("pirate-web2-*.service")
-             if (m := re.fullmatch(r"pirate-web2-(?!agent-)([a-z0-9][a-z0-9-]*)\.service", path.name))]
+    names = [m[1] for path in system.glob("pirate-web2-agent-*.service")
+             if (m := re.fullmatch(r"pirate-web2-agent-([a-z0-9][a-z0-9-]*)\.service", path.name))
+             and (system / f"pirate-web2-{m[1]}.service").exists()]
     if len(names) != 1:
         refuse("site_not_found" if not names else "several_sites", sites=sorted(names), next=f"Name one: {USAGE}")
     return names[0]
