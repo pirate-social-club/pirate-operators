@@ -95,6 +95,7 @@ import { createHandleDisplayNameSync } from "../shell/profiles/handle-display-na
 import type {
   ShellFeatureContext,
   ShellIntegrations,
+  ShellPublicVideo,
 } from "../shell/interfaces.ts";
 import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 
@@ -202,7 +203,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       createSignal<CommunityCapabilities | null>(null),
     [feed, setFeed] = createSignal<CommunityFeed | null>(null),
     [videoFeedVersion, setVideoFeedVersion] = createSignal(0),
-    [publicVideoCount, setPublicVideoCount] = createSignal<number | undefined>(),
+    [publicVideos, setPublicVideos] = createSignal<readonly ShellPublicVideo[] | undefined>(
+      undefined,
+      // Leaving the page takes them back, from its cleanup.
+      { ownedWrite: true },
+    ),
     // Reads that nobody asked for and that failed, one after the other.
     [feedMisses, setFeedMisses] = createSignal(0),
     [composerInitialVideo, setComposerInitialVideo] = createSignal<{
@@ -2663,7 +2668,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
               : (session()?.csrf ?? "anonymous")
           }
-          authorIds={feedAuthorIds(feed())}
+          authorIds={feedAuthorIds(feed(), publicVideos())}
           navigate={(href) =>
             location.assign(
               fragmentNavigationHref(href, new URL(location.href)),
@@ -2672,6 +2677,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           signIn={profileSignIn}
           logout={profileLogout}
           canSignIn={signInAvailable()}
+          publicVideo={boot()?.publicVideo === true}
           canSignOut={!!session() && !settling()}
           canGetHandle={canGetHandle(handleState())}
           getHandle={() => void handleStep.open("profile")}
@@ -2739,12 +2745,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                             refreshKey={videoFeedVersion()}
                             moderation={videoModeration()}
                             onRevoked={onVideoRemoved}
-                            onCount={setPublicVideoCount}
+                            onVideos={setPublicVideos}
                             reportUrl={reportUrl()}
                           />
                         </DeferredFeatureBoundary>
                       ),
-                      publicFeedCount: publicVideoCount(),
+                      publicVideos,
                     }
                   : {}),
               }}

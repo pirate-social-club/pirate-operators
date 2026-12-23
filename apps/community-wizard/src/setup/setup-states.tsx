@@ -235,7 +235,7 @@ export function StatusPage(props: StatusPageProps) {
   return (
     <SetupShell>
       <section
-        class="flex flex-col items-center gap-5"
+        class="flex flex-col items-center gap-5 group-has-[.setup-rows>:nth-child(5)]/state:gap-2"
         data-error-code={stopped()?.code}
         role={props.kind === "live" ? "status" : "alert"}
       >
@@ -243,7 +243,7 @@ export function StatusPage(props: StatusPageProps) {
           when={props.kind !== "live" && STATUSES[props.kind as Exclude<StatusKind, "live">]}
           fallback={
             <>
-              <IconCheckCircle class="size-14 text-success" />
+              <IconCheckCircle class="size-14 text-success group-has-[.setup-rows>:nth-child(5)]/state:size-10 max-sm:group-has-[.setup-rows>:nth-child(5)]/state:hidden" />
               <StateText line={props.domain} title="Your community is live" />
               <div class="flex justify-center pt-2">
                 <a class={cn(buttonVariants({ size: "lg" }), "px-7")} href={props.href ?? `https://${props.domain}`}>
@@ -281,7 +281,9 @@ export function StatusPage(props: StatusPageProps) {
           )}
         </Show>
       </section>
-      <div class="flex flex-col gap-3 pt-7 empty:hidden">{props.children}</div>
+      <div class="setup-rows flex flex-col gap-3 pt-7 empty:hidden has-[>:nth-child(5)]:gap-2 has-[>:nth-child(5)]:pt-2 has-[>:nth-child(5)]:[&_.rounded-2xl]:py-3 max-sm:has-[>:nth-child(5)]:[&_.rounded-2xl]:px-4 max-sm:has-[>:nth-child(5)]:[&_.gap-4]:gap-3">
+        {props.children}
+      </div>
     </SetupShell>
   );
 }

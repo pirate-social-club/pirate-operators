@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   Avatar,
@@ -67,11 +67,9 @@ export interface SongDetailScreenProps {
   readonly ageLabel?: string;
   readonly loading?: boolean;
   readonly error?: boolean;
-  /** Plain activity links, for a visitor or a community without rewards. */
+  /** Everything this song offers, for everyone. */
   readonly activities?: readonly SongDetailActivity[];
-  /** Hold the row's place until the session decides which activity control shows. */
-  readonly activitiesPending?: boolean;
-  /** Activities behind the rewards button. Its number is how many there are. */
+  /** What earns now, behind the rewards button. Its number is how many. */
   readonly earnActivities?: readonly SongEarnActivity[];
   readonly discussion?: JSX.Element;
   readonly menuActions?: readonly ContentAction[];
@@ -101,7 +99,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
   // Reading a JSX getter twice can create two forms with different focus targets.
   const discussion = createMemo(() => props.discussion);
   const cardActions = createMemo(() => props.cardActions);
-  const [earnOpen, setEarnOpen] = createSignal(false);
+  const [earnOpen, setEarnOpen] = createSignal(false, { ownedWrite: true });
   const [earnTerms, setEarnTerms] = createSignal<SongRewardTerms | null>(null);
   let earnSheetFocusTarget: HTMLDivElement | undefined;
   const setEarnSheet = (open: boolean) => {
@@ -124,6 +122,13 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           : "unavailable";
   const activities = () => props.activities ?? [];
   const earnActivities = () => props.earnActivities ?? [];
+  // The draw can close while its terms are read. Then the list is empty.
+  createEffect(
+    () => earnOpen() && !earnTerms() && earnActivities().length === 0,
+    (empty) => {
+      if (empty) setEarnOpen(false);
+    },
+  );
   const headerMenuActions = () =>
     props.post &&
     !props.loading &&
@@ -346,43 +351,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                       readAccess={song().readPlayback}
                     />
 
-                    <Show when={cardActions() || earnActivities().length > 0}>
-                      <div
-                        class="flex flex-wrap items-center gap-2 pt-1"
-                        role="group"
-                        aria-label="Post actions"
-                      >
-                        {cardActions()}
-                        <Show when={earnActivities().length > 0}>
-                          <button
-                            type="button"
-                            aria-haspopup="dialog"
-                            aria-label={`Rewards, ${earnActivities().length} ${earnActivities().length === 1 ? "activity" : "activities"}`}
-                            class="flex h-11 shrink-0 items-center gap-2 rounded-full border border-border-soft bg-background px-3.5 transition-colors hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                            onClick={() => setEarnSheet(true)}
-                          >
-                            <IconGift class="size-[22px] shrink-0 text-warning" />
-                            <span class="text-base leading-6 font-semibold tabular-nums text-foreground">
-                              {earnActivities().length}
-                            </span>
-                          </button>
-                        </Show>
-                      </div>
-                    </Show>
-
-                    <Show when={props.activitiesPending}>
-                      <div aria-hidden="true" class="pt-1" data-song-activities-pending>
-                        <div class="h-11 rounded-full bg-surface-skeleton" />
-                      </div>
-                    </Show>
-
-                    <Show
-                      when={
-                        !props.activitiesPending &&
-                        activities().length > 0 &&
-                        earnActivities().length === 0
-                      }
-                    >
+                    <Show when={activities().length > 0}>
                       <nav
                         aria-label="Song activities"
                         class={
@@ -409,6 +378,31 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                           )}
                         </For>
                       </nav>
+                    </Show>
+
+                    {/* It comes after the links, so its late arrival moves none. */}
+                    <Show when={cardActions() || earnActivities().length > 0}>
+                      <div
+                        class="flex flex-wrap items-center gap-2 pt-1"
+                        role="group"
+                        aria-label="Post actions"
+                      >
+                        {cardActions()}
+                        <Show when={earnActivities().length > 0}>
+                          <button
+                            type="button"
+                            aria-haspopup="dialog"
+                            aria-label={`Rewards, ${earnActivities().length} ${earnActivities().length === 1 ? "activity" : "activities"}`}
+                            class="flex h-11 shrink-0 items-center gap-2 rounded-full border border-border-soft bg-background px-3.5 transition-colors hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                            onClick={() => setEarnSheet(true)}
+                          >
+                            <IconGift class="size-[22px] shrink-0 text-warning" />
+                            <span class="text-base leading-6 font-semibold tabular-nums text-foreground">
+                              {earnActivities().length}
+                            </span>
+                          </button>
+                        </Show>
+                      </div>
                     </Show>
 
                     {props.extraContent}

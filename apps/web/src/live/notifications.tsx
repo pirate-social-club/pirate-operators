@@ -1,4 +1,5 @@
-// The signed-in member's own list: a prize to claim, a reviewed dance
+// The signed-in member's own list: a prize to claim, a reviewed dance, a video
+// that could not be posted
 // and, for the operator, work of the site that keeps failing.
 import { createSignal, onCleanup } from "solid-js";
 import { formatUnits } from "viem";
@@ -29,6 +30,19 @@ const jobNames: Partial<Record<MaintenanceJob, string>> = {
   rewards: "Checking prize payments",
 };
 
+/** What the author can do about a video that could not be posted. */
+const videoAdvice = (reason?: string) => {
+  switch (reason) {
+    case "media_video_too_short":
+    case "media_source_too_short":
+      return "It was shorter than your part of the song. Post a longer one.";
+    case "media_video_invalid":
+      return "Post an MP4, MOV or WebM video.";
+    default:
+      return "Post it again.";
+  }
+};
+
 export function LiveNotifications(props: {
   communityId: string;
   authorId: string;
@@ -54,6 +68,13 @@ export function LiveNotifications(props: {
       };
     if (item.kind === "site_job_failing")
       return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.` };
+    if (item.kind === "video_failed")
+      return {
+        ...shared,
+        tone: "problem",
+        text: `Your video couldn’t be posted. ${videoAdvice(item.reason)}`,
+        href: "/#/publish",
+      };
     const passed = item.verdict === "pass",
       href = danceUrl(new URL(location.href), props.communityId, { kind: "result", reviewId: item.id }).href,
       open = props.openDance;

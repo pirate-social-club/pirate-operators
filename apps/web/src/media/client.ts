@@ -26,6 +26,8 @@ export interface MediaClient {
   status(id: string, account?: string): Promise<MediaStatus>;
   retry(id: string, account?: string): Promise<MediaStatus>;
   withdraw(id: string, signal?: AbortSignal, account?: string): Promise<MediaStatus>;
+  /** Withdraws an unfinished upload. Refused once the host has the whole video. */
+  abandon(id: string, account?: string): Promise<MediaStatus>;
   revoke?(id: string, signal?: AbortSignal): Promise<void>;
 }
 /** A parsed HTTP refusal is distinct from a lost or malformed acknowledgement. */
@@ -176,6 +178,8 @@ export function mediaClient(
       call(`/api/media/${id}/upload`, { method: "PUT", body: file, signal, headers: of(account) }),
     status: (id, account) => call(`/api/media/${id}`, { headers: of(account) }),
     retry: (id, account) => call(`/api/media/${id}/retry`, { method: "POST", headers: of(account) }),
+    abandon: (id, account) =>
+      call(`/api/media/${id}?unless=held`, { method: "DELETE", headers: of(account) }),
     withdraw: (id, signal, account) =>
       call(`/api/media/${id}`, { method: "DELETE", signal, headers: of(account) }),
     revoke: async (id, signal) => {

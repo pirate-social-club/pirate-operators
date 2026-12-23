@@ -291,6 +291,7 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   const offer = {
     offerId: "group_song", postId, drawingId: "34933571", ticketCount: 0,
     mode: "quicknet-6343", opensAt: now - 60000, cutoffAt: now + 60000,
+    chance: { numerator: "5", denominator: "10" },
   };
   await page.route(origin + "/api/rewards/offers", (route) => route.fulfill({ json: {
     practiceOnly: true, offers: [offer, { ...offer, offerId: "other", postId: null }],
@@ -310,13 +311,16 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await page.route(origin + "/api/karaoke/posts/" + postId + "/instrumental", (route) =>
     route.fulfill({ contentType: "audio/wav", body: silentBacking() }));
   await page.goto(origin + "/#song-" + postId);
-  // The song page offers one rewards button. Activities open from it, and the
-  // draw terms from the Lottery pill. Nothing sits loose under the player.
+  // The links are for everyone. The gift counts and lists only what earns, and
+  // the draw terms open from the Lottery pill.
   const rewards = page.getByRole("article")
     .getByRole("group", { name: "Post actions" })
-    .getByRole("button", { name: "Rewards, 2 activities", exact: true });
-  await expect(rewards).toHaveText("2");
-  const activities = page.getByRole("navigation", { name: "Song activities" });
+    .getByRole("button", { name: "Rewards, 1 activity", exact: true });
+  await expect(rewards).toHaveText("1");
+  const links = page.getByRole("article").getByRole("navigation", { name: "Song activities" });
+  await expect(links.getByRole("link")).toHaveCount(2);
+  await expect(links.getByRole("link", { name: "Study", exact: true })).toHaveAttribute("href", "/?study=" + postId);
+  const activities = page.getByRole("dialog").getByRole("navigation", { name: "Song activities" });
   const draw = page.getByRole("region", { name: "Karaoke draw" });
   await expect(activities).toHaveCount(0);
   await expect(draw).toHaveCount(0);
@@ -324,13 +328,11 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await rewards.click();
   const sheet = page.getByRole("dialog", { name: "Rewards" });
   await expect(sheet).toBeVisible();
-  await expect(activities.getByRole("link")).toHaveCount(2);
-  await expect(activities.getByRole("link", { name: "Study", exact: true })).toHaveAttribute("href", "/?study=" + postId);
-  // Only Karaoke enters this draw, so Study must not claim a reward.
+  // Only Karaoke enters this draw, so nothing else is listed.
+  await expect(activities.getByRole("link")).toHaveCount(1);
   const pill = activities.getByRole("button", { name: "Lottery terms", exact: true });
   await expect(activities.getByRole("button")).toHaveCount(1);
   await expect(pill).toHaveText("Lottery");
-  await expect(sheet.getByText("Each activity pays its own rewards.")).toHaveCount(0);
   await expect(draw).toHaveCount(0);
   await expect(sheet.getByRole("link", { name: "Wallet" })).toHaveCount(0);
   await pill.click();
@@ -345,6 +347,7 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
   await expect(draw).toContainText("qualifying public Karaoke result");
   await expect(draw).toContainText("automatically");
   await expect(draw).toContainText("first 500 accounts");
+  await expect(draw).toContainText("The song’s chance to win is 1 in 2.");
   await expect(draw).toContainText("equal shares");
   await expect(draw).toContainText("only to claim");
   await expect(draw).toContainText("no cash value");
@@ -358,10 +361,17 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     await expect(draw).not.toContainText("Finish a recorded Karaoke performance");
   }
   await terms.getByRole("button", { name: "Back to rewards", exact: true }).click();
-  await expect(sheet).toBeVisible();
   await expect(draw).toHaveCount(0);
-  await expect(sing).toHaveAttribute("href", "/?sing=" + postId);
-  await sing.click();
+  if (phase === "closed") {
+    // Nothing earns any more, so there is no list to go back to.
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(rewards).toHaveCount(0);
+    await links.getByRole("link", { name: "Karaoke", exact: true }).click();
+  } else {
+    await expect(sheet).toBeVisible();
+    await expect(sing).toHaveAttribute("href", "/?sing=" + postId);
+    await sing.click();
+  }
   await expect(overlay(page).getByRole("button", { name: "Start", exact: true })).toBeEnabled();
   expect(new URL(page.url()).searchParams.get("sing")).toBe(postId);
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -382,9 +392,9 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     const offersRead = page.waitForResponse(origin + "/api/rewards/offers");
     await page.goto(origin + "/#song-" + postId);
     await offersRead;
-    await rewards.click();
-    await expect(activities.getByRole("link", { name: "Karaoke", exact: true })).toBeVisible();
-    await expect(activities.getByText("Lottery", { exact: true })).toHaveCount(0);
+    // Without an open draw nothing earns, so there is no gift.
+    await expect(links.getByRole("link", { name: "Karaoke", exact: true })).toBeVisible();
+    await expect(rewards).toHaveCount(0);
     await expect(draw).toHaveCount(0);
     await page.goto(origin + "/wallet");
     await expect(page.getByRole("button", { name: "Refresh balances" })).toBeVisible();
@@ -395,17 +405,15 @@ for (const phase of ["open", "closed"]) test("Quicknet song shows automatic entr
     state.signedInAs(null);
     await page.goto(origin + "/#song-" + postId);
     await page.reload();
-    await expect(activities.getByRole("link")).toHaveCount(2);
-    await expect(activities.getByRole("link", { name: "Study", exact: true })).toHaveAttribute("href", "/?study=" + postId);
-    await expect(activities.getByRole("link", { name: "Karaoke", exact: true })).toHaveAttribute("href", "/?sing=" + postId);
+    await expect(links.getByRole("link")).toHaveCount(2);
+    await expect(links.getByRole("link", { name: "Study", exact: true })).toHaveAttribute("href", "/?study=" + postId);
+    await expect(links.getByRole("link", { name: "Karaoke", exact: true })).toHaveAttribute("href", "/?sing=" + postId);
     await expect(rewards).toHaveCount(0);
     await expect(draw).toHaveCount(0);
   }
 });
 
-for (const outcome of ["member", "visitor", "session 503", "session unreachable"] as const) test("rewards song holds the activity row until the session read settles (" + outcome + ")", async ({ page }) => {
-  // A failed read ends the wait too. The member's cookie is present, so only
-  // the failure can explain the plain links.
+for (const outcome of ["member", "visitor", "session 503", "session unreachable"] as const) test("a song shows its links before the session answers, and the gift moves none of them (" + outcome + ")", async ({ page }) => {
   const member = outcome === "member";
   await page.setViewportSize({ width: 390, height: 844 });
   const state = await serveAccounts(page);
@@ -416,7 +424,10 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
     study: true, rewards: true, policyVersion: "fixture",
   });
   await page.route(origin + "/api/rewards/offers", (route) =>
-    route.fulfill({ json: { practiceOnly: true, offers: [] } }));
+    route.fulfill({ json: { practiceOnly: true, offers: [{
+      offerId: "group_song", postId: state.firstLesson.song.postId, drawingId: "34933571", ticketCount: 0,
+      mode: "quicknet-6343", opensAt: Date.now() - 60_000, cutoffAt: Date.now() + 600_000,
+    }] } }));
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   await page.route(origin + "/api/session", async (route) => {
@@ -427,26 +438,26 @@ for (const outcome of ["member", "visitor", "session 503", "session unreachable"
   }, { times: 1 });
   try {
     await page.goto(origin + "/#song-" + state.firstLesson.song.postId);
-    const pending = page.locator("[data-song-activities-pending]");
-    const rewards = page.getByRole("button", { name: "Rewards, 2 activities", exact: true });
-    const activities = page.getByRole("navigation", { name: "Song activities" });
-    await expect(pending).toBeVisible();
+    const rewards = page.getByRole("button", { name: "Rewards, 1 activity", exact: true });
+    const study = page.getByRole("navigation", { name: "Song activities" })
+      .getByRole("link", { name: "Study", exact: true });
+    await expect(study).toBeVisible();
     await expect(rewards).toHaveCount(0);
-    await expect(activities).toHaveCount(0);
-    const before = (await pending.locator("div").boundingBox())!;
+    const before = (await study.boundingBox())!;
+    const settled = outcome === "session unreachable"
+      ? page.waitForEvent("requestfailed", (request) => request.url() === origin + "/api/session")
+      : page.waitForResponse(origin + "/api/session");
     release();
-    const control = member ? rewards : activities.getByRole("link", { name: "Study", exact: true });
-    await expect(control).toBeVisible();
-    await expect(pending).toHaveCount(0);
-    await expect(member ? activities : rewards).toHaveCount(0);
-    const after = (await control.boundingBox())!;
-    expect({ y: after.y, height: after.height }).toEqual({ y: before.y, height: before.height });
+    await settled;
+    if (member) await expect(rewards).toBeVisible();
+    else await expect(rewards).toHaveCount(0);
+    expect(await study.boundingBox()).toEqual(before);
   } finally {
     release();
   }
 });
 
-test("an unanswered session read gives way to the plain links after 25 seconds, and a tap asks again", async ({ page }) => {
+test("an unanswered session read holds back no link, and a tap asks again", async ({ page }) => {
   const state = await serveAccounts(page);
   state.signedInAs("first");
   const { postId } = state.firstLesson.song;
@@ -468,18 +479,10 @@ test("an unanswered session read gives way to the plain links after 25 seconds, 
   // The server accepts the first read and never answers it.
   await page.route(origin + "/api/session", () => undefined, { times: 1 });
   await page.goto(origin + "/#song-" + postId);
-  const pending = page.locator("[data-song-activities-pending]");
-  const rewards = page.getByRole("button", { name: "Rewards, 2 activities", exact: true });
+  const rewards = page.getByRole("button", { name: /^Rewards, / });
   const study = page.getByRole("navigation", { name: "Song activities" })
     .getByRole("link", { name: "Study", exact: true });
-  await expect(pending).toBeVisible();
-  await expect(study).toHaveCount(0);
-  await page.clock.fastForward(20_000);
-  await expect(pending).toBeVisible();
-  await expect(study).toHaveCount(0);
-  await page.clock.fastForward(5_000);
   await expect(study).toBeVisible();
-  await expect(pending).toHaveCount(0);
 
   // Nothing asks again or swaps the row back by itself.
   await page.clock.fastForward(60000);

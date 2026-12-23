@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { bytes32, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { createJSON, hash, rawDigest } from "../deploy/linux/backend-state.ts";
 import { readPrivateBytes, readPrivateJSON } from "../deploy/linux/installed-records.ts";
-import type { RoleLocation, RoleStore } from "./create-install-roles.ts";
+import type { ApprovalStore } from "./launch-break-approvals.ts";
 import type { Look } from "./launch-break-approvals.ts";
 import type { Step } from "./launch-break-journal.ts";
 
@@ -33,8 +33,8 @@ export interface Ports {
   hostPlan(signed: Row, trust: Row): Row;
   packet(record: Row, trust: Row, site: string): Row;
   package(plan: BreakPlan, directory: string, expected: Row, profileHash: string): Promise<Row>;
-  /** With `replace`, for the operator's own login only. */
-  approvals(plan: BreakPlan): Promise<RoleStore & { replace(at: RoleLocation, value: string): Promise<void> }>;
+  /** `writer` and `replace` are for the operator's own login only. */
+  approvals(plan: BreakPlan): Promise<ApprovalStore>;
   /** Looks for a signing key that a killed run left in memory, and removes it. */
   leftKey(): Promise<"none" | "removed" | "in-use" | "unknown">;
   /** Starts the process that closes registration if this program ends. */

@@ -934,14 +934,20 @@ iphoneTest("delayed post-verify credits read aborted by claim refresh keeps /wal
   const f = await fixture(page);
   await page.goto(origin + "/wallet");
   await claimWin(page);
+  // The page asks again three seconds after each answer. Wait for the answers.
+  const asked = () => page.waitForResponse((response) => response.url().endsWith("/complete"));
+  const first = asked();
   await page.getByRole("button", { name: "Open Very", exact: true }).click();
   await expect(phoneCheck(page)).toBeVisible();
+  await first;
   expect(f.polls()).toBe(1);
 
   // Hold the first post-verify credits read long enough for WalletWinnings's
   // resumed claim refresh to abort and supersede it.
   f.delayFirstVerifiedCredits(1200);
+  const verified = asked();
   f.verify();
+  await verified;
 
   await expect(
     page.getByText("Waiting to be paid. Payments go out daily.", {
