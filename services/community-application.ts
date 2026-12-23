@@ -1243,6 +1243,8 @@ function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeplo
   if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
   return ports.freshConfiguration??ports.configuration;
 }
+/** The part of /api/capabilities that decides nothing but what a page shows. */
+const openingCapabilitiesPath = "/api/capabilities/opening";
 function web2ExcludedPath(path: string) {
   return /^\/api\/public\/posts\/[^/]+\/karaoke(?:\/|$)/.test(path) ||
     ["/api/study", "/api/karaoke", "/api/learning", "/api/media", "/api/dance", "/api/member-name",
@@ -2620,14 +2622,14 @@ async function communityFetchBusiness(
         songs = await publicSongFeed({ ...kept, db: env.DB });
       config =
         songs?.config ??
-        (await (kept && url.pathname === "/.well-known/pirate-client.json"
+        (await (kept && ["/.well-known/pirate-client.json", openingCapabilitiesPath].includes(url.pathname)
           ? publicConfiguration(kept)
           : configuration()));
     } catch (error) {
       // While the installation is only included, give the browser a reason
       // to wait. Never expose a pending configuration or grant any capability.
       if (web2 && env.NATIVE_APPLICATION_ORIGINAL_JSON && request.method === "GET" &&
-          ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities"].includes(url.pathname)) {
+          ["/.well-known/pirate-client.json", "/api/public/community", "/api/feed", "/api/capabilities", openingCapabilitiesPath].includes(url.pathname)) {
         const pending = await pendingConfiguration().catch(() => undefined);
         if (pending?.config.configurationRevision === 1)
           return reply({ error: "community_registration_confirming" }, 503);
@@ -2672,7 +2674,10 @@ async function communityFetchBusiness(
       };
       return reply(boot);
     }
-    if (request.method === "GET" && url.pathname === "/api/capabilities") {
+    if (request.method === "GET" && ["/api/capabilities", openingCapabilitiesPath].includes(url.pathname)) {
+      // What a page needs to open: no chain read of its own, and nothing about
+      // posting or money. Those stay off here until /api/capabilities says so.
+      const forOpening = url.pathname === openingCapabilitiesPath;
       let releaseReady = false;
       const checkRelease = async () => {
         try {
@@ -2695,7 +2700,7 @@ async function communityFetchBusiness(
         // The entry point is account-wide. The selected song and member
         // authority are checked again before a public release.
         publicVideo = runtime.hasPublicPosting;
-        publicVideoPublishing = publicVideo && runtime.media.publishingAvailable();
+        publicVideoPublishing = !forOpening && publicVideo && runtime.media.publishingAvailable();
         try {
           const candidate = await runtime.danceCapability(false);
           if (candidate) danceCapability = candidate;
@@ -2718,12 +2723,14 @@ async function communityFetchBusiness(
         }
         catch { /* Fail closed when Web2 rewards runtime inputs do not verify. */ }
       };
-      const [, , creatorConnection] = await Promise.all([
-        checkRelease(),
-        checkDance(),
-        creatorAvailable(config),
-        checkRewards(),
-      ]);
+      const [creatorConnection] = forOpening
+        ? await Promise.all([false, checkDance()])
+        : await Promise.all([
+            creatorAvailable(config),
+            checkDance(),
+            checkRelease(),
+            checkRewards(),
+          ]);
       let privateStudy=false;
       if(web2 && privatePractice?.activities.study) {
         try { requirePrivateStudy(env,config,privatePractice); privateStudy=true; }
@@ -2739,7 +2746,7 @@ async function communityFetchBusiness(
         ...(publicVideo ? { publicVideo: true, publicVideoPublishing } : {}),
         ...(danceCapability ? { dance: danceCapability } : {}),
         ...(danceSongs ? { danceSongs } : {}),
-        ...((!web2 && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
+        ...((!web2 && !forOpening && env.REWARDS_PROFILE_JSON) || privateRewards ? { rewards: true } : {}),
         study: web2 ? privateStudy : studyAvailable(env, config),
         ...(privateStudy ? {studyRuntime:"private-v5" as const} : {}),
         schema: "pirate.community-capabilities/1",

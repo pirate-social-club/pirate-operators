@@ -4,6 +4,7 @@
 // Lessons are scoped by account and Study routes enforce x-study-account the
 // way services/study-community-api.ts does. Server cryptography, D1 and the
 // real lesson service have their own tests.
+import { openingAnswer } from "./capabilities-fixture.ts";
 import { expect, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { extname, resolve } from "node:path";
@@ -133,8 +134,8 @@ export async function serveAccounts(page: Page) {
         communityId: song.communityId,
         name: "Study account fixture",
       });
-    if (path === "/api/capabilities")
-      return json({
+    if (path === "/api/capabilities" || path === "/api/capabilities/opening") {
+      const full = {
         schema: "pirate.community-capabilities/1",
         signIn: true,
         creatorConnection: false,
@@ -143,7 +144,9 @@ export async function serveAccounts(page: Page) {
         learningServiceMode: "internal",
         study: true,
         policyVersion: "fixture",
-      });
+      };
+      return json(path.endsWith("/opening") ? openingAnswer(full) : full);
+    }
     // Membership is independent of the Study/publication behavior under test.
     // Only its authenticated read is simulated; no join or name is accepted.
     if (path === "/api/community/join") {

@@ -1,5 +1,6 @@
 // Explicit HTTP protocol fixture for the actual built App. No SDK substitute,
 // cryptography/D1/provider/publication acceptance, external audio or real funds.
+import { openingAnswer } from "./capabilities-fixture.ts";
 import { expect, type Page } from "@playwright/test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -378,12 +379,13 @@ export async function serveCommunity(
           });
     if (path === "/api/public/community")
       return json({ communityId, name: "Browser Fixture Community" });
-    if (path === "/api/capabilities") {
-      if (options.capabilitiesUnavailable?.())
+    if (path === "/api/capabilities" || path === "/api/capabilities/opening") {
+      const quick = path.endsWith("/opening");
+      if (!quick && options.capabilitiesUnavailable?.())
         return json({ error: "capabilities_unavailable" }, 503);
       const dance = options.getDanceCapability?.(),
         danceSongs = options.getDanceSongs?.();
-      return json({
+      const full = {
         schema: "pirate.community-capabilities/1",
         signIn: true,
         creatorConnection: false,
@@ -395,7 +397,8 @@ export async function serveCommunity(
         ...(dance ? { dance } : {}),
         ...(danceSongs ? { danceSongs } : {}),
         ...(options.membership === undefined ? {} : {membership: options.membership}),
-      });
+      };
+      return json(quick ? openingAnswer(full) : full);
     }
     if (path === "/api/live/posts")
       return json({

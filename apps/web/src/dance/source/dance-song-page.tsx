@@ -89,7 +89,6 @@ export interface DanceSongPageProps {
 type Ready = {
   account: DanceAccount;
   choices: readonly DanceReferenceChoice[];
-  canCreate: boolean;
   consent: DanceConsentPolicy;
   owner: boolean;
   cursor: string | null;
@@ -101,6 +100,8 @@ export function DanceSongPage(props: DanceSongPageProps) {
     "loading" | "anonymous" | "error" | "ready"
   >("loading");
   const [value, setValue] = createSignal<Ready | null>(null);
+  // Apart from the list: a new list would mount an open recorder again.
+  const [canCreate, setCanCreate] = createSignal(false);
   const [selected, setSelected] = createSignal<DanceReferenceChoice | null>(
     null,
   );
@@ -113,6 +114,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
   let alive = true,
     generation = 0,
     selection = 0,
+    question = 0,
     request: AbortController | undefined,
     detailRequest: AbortController | undefined;
   let unsubscribeAccount: (() => void) | undefined;
@@ -125,6 +127,8 @@ export function DanceSongPage(props: DanceSongPageProps) {
   };
   const clear = () => {
     releaseSelection();
+    question++;
+    setCanCreate(false);
     setValue(null);
     setSelected(null);
     setDetail(null);
@@ -150,6 +154,14 @@ export function DanceSongPage(props: DanceSongPageProps) {
       ? scope(target, account)
       : null;
   };
+  /** The last question counts, whichever answer comes first. */
+  async function askToCreate(signal: AbortSignal) {
+    const asked = ++question;
+    const allowed = props.canCreateDance && props.onCreateDance
+      ? await props.canCreateDance(props.songKey, signal).catch(() => false)
+      : false;
+    if (alive && asked === question && !signal.aborted) setCanCreate(allowed);
+  }
   async function load() {
     clear();
     const attempt = generation,
@@ -172,14 +184,12 @@ export function DanceSongPage(props: DanceSongPageProps) {
       }
       if (!account.accountId || !account.sessionKey || !account.profileLabel)
         throw Error("dance_owner_account_required");
-      const [options, canCreate] = await Promise.all([
+      const [options] = await Promise.all([
         props.catalogue.options(
           { communityId: community, songKey: song, accountId: account.accountId },
           pending.signal,
         ),
-        props.canCreateDance && props.onCreateDance
-          ? props.canCreateDance(song, pending.signal).catch(() => false)
-          : Promise.resolve(false),
+        askToCreate(pending.signal),
       ]);
       if (!owns()) return;
       const fresh = props.account.current();
@@ -204,7 +214,6 @@ export function DanceSongPage(props: DanceSongPageProps) {
       setValue({
         account,
         choices: options.choices,
-        canCreate: Boolean(canCreate),
         consent: options.consent,
         owner: options.owner,
         cursor: options.cursor,
@@ -410,6 +419,14 @@ export function DanceSongPage(props: DanceSongPageProps) {
         });
     },
   );
+  // The right to post can come or go while the page is open. Before the first
+  // load there is nothing to ask again.
+  createEffect(
+    () => Boolean(props.canCreateDance && props.onCreateDance),
+    () => {
+      if (request && !request.signal.aborted) void askToCreate(request.signal);
+    },
+  );
   onSettled(() => {
     if (!alive) return;
     unsubscribeAccount = props.account.subscribe(() => {
@@ -472,7 +489,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
               <Show
                 when={
                   shown.choices.length > 0 ||
-                  (shown.canCreate && !!props.onCreateDance && postingAllowed())
+                  (canCreate() && !!props.onCreateDance && postingAllowed())
                 }
                 fallback={<p>No dances are available for this song yet.</p>}
               >
@@ -483,7 +500,7 @@ export function DanceSongPage(props: DanceSongPageProps) {
                 >
                   <Show
                     when={
-                      shown.canCreate &&
+                      canCreate() &&
                       !!props.onCreateDance &&
                       postingAllowed()
                     }
