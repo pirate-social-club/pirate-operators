@@ -24,4 +24,10 @@ jobs:
       - name: Text looks the same
         run: |
           google-chrome-stable --version
-          node --test --test-reporter=spec test/font-pictures.measure.test.ts
+          mkdir -p "$RUNNER_TEMP/shots"
+          SHOTS="$RUNNER_TEMP/shots" node --test --test-reporter=spec test/font-pictures.measure.test.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: ${{ runner.temp }}/shots

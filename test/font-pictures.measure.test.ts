@@ -25,8 +25,8 @@ const TEXT: [string, string, string[]][] = [
   ["Arabic", "أغنية جديدة من القاهرة ١٢٣", [CORE]],
   ["Hebrew", "שיר חדש מתל אביב 12", [CORE]],
 ];
-/** On a display of scale 2 Chrome turns hinting off and draws the outlines as they are. "full" is a plain Linux display: reported, not judged. */
-for (const hinting of ["none", "full"]) test(`text looks the same, hinting ${hinting}`, { timeout: 300_000 }, async (t) => {
+/** Turned text cannot be snapped to pixels, so it shows the outlines as they are: judged. Plain text: reported, with pictures. */
+for (const hinting of ["turned", "geometric", "plain"]) test(`text looks the same, hinting ${hinting}`, { timeout: 300_000 }, async (t) => {
   const asked: string[] = [];
   const server = http.createServer((q, r) => {
     const url = new URL(q.url!, "http://x"), file = url.pathname.split("/").at(-1)!;
@@ -34,16 +34,17 @@ for (const hinting of ["none", "full"]) test(`text looks the same, hinting ${hin
     if (file.endsWith(".css")) return void r.writeHead(200, { "content-type": "text/css" }).end(file === "old.css" ? OLD : NEW);
     const text = TEXT[Number(url.searchParams.get("n"))]![1], rows = [];
     for (const size of [12, 14, 16, 20, 24, 36, 72]) for (const weight of [400, 500, 600, 700]) for (const nums of ["normal", "tabular-nums"]) rows.push(`<p dir="auto" style="font:${weight} ${size}px/1.4 var(--font-sans);font-variant-numeric:${nums}">${text.replaceAll("<", "&lt;")}</p>`);
-    r.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html><link rel=stylesheet href="/${url.searchParams.get("css")}.css"><style>p{margin:2px;width:760px}</style>${rows.join("")}`);
+    r.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html><link rel=stylesheet href="/${url.searchParams.get("css")}.css"><style>p{margin:2px;width:760px}${url.searchParams.get("how") === "turned" ? "p{transform:rotate(1.5deg)}" : url.searchParams.get("how") === "geometric" ? "p{text-rendering:geometricPrecision}" : ""}</style>${rows.join("")}`);
   });
   await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok)); t.after(() => server.close());
-  const at = `http://127.0.0.1:${(server.address() as any).port}`, browser = await chromium.launch({ channel: "chrome", args: hinting === "none" ? ["--force-device-scale-factor=2", "--font-render-hinting=none"] : [] }); t.after(() => browser.close());
+  const at = `http://127.0.0.1:${(server.address() as any).port}`, browser = await chromium.launch({ channel: "chrome", args: [] }); t.after(() => browser.close());
   const wrong: string[] = [];
   for (const [n, [name, , files]] of TEXT.entries()) {
+    if (hinting !== "turned" && !["English", "Spanish", "arrows and signs"].includes(name)) continue;
     const shots: Buffer[] = [], got: string[][] = [], widths: string[] = [];
     for (const css of ["old", "new", "none", "old"]) {
       const context = await browser.newContext({ viewport: { width: 800, height: 900 }, deviceScaleFactor: 2 }), page = await context.newPage(); asked.length = 0;
-      await page.goto(`${at}/?n=${n}&css=${css === "none" ? "old" : css}`); await page.evaluate(() => document.fonts.ready);
+      await page.goto(`${at}/?n=${n}&css=${css === "none" ? "old" : css}&how=${hinting}`); await page.evaluate(() => document.fonts.ready);
       if (css === "none") await page.addStyleTag({ content: "p{font-family:sans-serif!important}" });
       shots.push(await page.screenshot({ fullPage: true })); got.push([...new Set(asked)].sort());
       widths.push(await page.evaluate(() => JSON.stringify([...document.querySelectorAll("p")].map((p) => { const r = document.createRange(); r.selectNodeContents(p); const b = r.getBoundingClientRect(); return [b.width, b.height]; }))));
@@ -61,9 +62,14 @@ for (const hinting of ["none", "full"]) test(`text looks the same, hinting ${hin
       return { pixels: points.length, of: p.width * p.height, most, chars };
     }, [shots[0]!.toString("base64"), shots[1]!.toString("base64")]);
     await compare.close();
+    if (where && hinting === "plain") { // The last lines are the largest text: old above, new below.
+      const both = await browser.newPage({ viewport: { width: 1540, height: 900 } });
+      await both.setContent(`<body style="margin:0">${[0, 1].map((k) => `<div style="height:440px;overflow:hidden;position:relative;border-bottom:2px solid red"><img style="position:absolute;bottom:0;left:0" src="data:image/png;base64,${shots[k]!.toString("base64")}"></div>`).join("")}`);
+      await both.waitForTimeout(300); await both.screenshot({ path: `${process.env.SHOTS}/${n}.png` }); await both.close();
+    }
     const same = shots[0]!.equals(shots[1]!), row = { hinting, text: name, samePicture: same, where, sameOldTwice: shots[0]!.equals(shots[3]!), sameSize: widths[0] === widths[1], otherFontDiffers: !shots[0]!.equals(shots[2]!), files: got[1], bytes: got[1]!.reduce((s, f) => s + readFileSync(new URL(`fonts/${f}`, S)).length, 0) };
     console.log("PICTURE " + JSON.stringify(row));
-    if ((hinting === "none" && !same) || !row.sameSize || JSON.stringify(got[1]) !== JSON.stringify([...files].sort())) wrong.push(name);
+    if ((hinting === "turned" && !same) || !row.sameSize || JSON.stringify(got[1]) !== JSON.stringify([...files].sort())) wrong.push(name);
   }
   assert.deepEqual(wrong, []);
 });
