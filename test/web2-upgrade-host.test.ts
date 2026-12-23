@@ -20,7 +20,8 @@
 // 16. Ctrl-C ends in a traceback, claims that nothing happened while the site is
 //     down, or stops the switch halfway.
 // 17. The boot unit gives up for good over something that passes: a lock that
-//     is taken, or a network that is away for hours.
+//     is taken, or a network that is away for hours. Or it waits for a person
+//     and says so nowhere.
 // 18. A disk with discard goes unnoticed, another disk is blamed, or the
 //     warning refuses the upgrade or comes with every look at the space.
 import assert from "node:assert/strict";

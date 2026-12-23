@@ -117,7 +117,15 @@ The new version starts no work of its own before the upgrade is finished: it pos
 
 The warning `public_address_not_reached` means that the site answers on the server, but the server cannot reach it at its public address. That is normal behind some routers. Open the site from another network to be sure.
 
-After a restart, the server tries to finish by itself until it succeeds, also when the network, the chain or a lock is away for hours. It waits one minute between two tries, and about ten minutes after six failures. You can repeat the command at any time; `upgrade_already_running` means that a try is at work.
+After a restart, the server tries to finish by itself until it succeeds, also when the network, the chain or a lock is away for hours. It waits one minute between two tries, and about ten minutes after six failures of the switch. You can repeat the command at any time; `upgrade_already_running` means that a try is at work.
+
+Some reasons need a person. The server cannot tell, so it keeps trying, and `systemctl --failed` does not list it. If the site stays down after a restart, read why:
+
+```sh
+sudo journalctl -n 20 -u 'community-upgrade-*'
+```
+
+`recovery_waits` gives the reason and the time of the next try. If the reason stays the same, repeat the command and follow its `next`.
 
 If you finished the upgrade by hand, then began a restore by hand and that was cut, `community-upgrade` ends with 5 and `going_back_incomplete`, because only you may give up what members did since. Finish that restore yourself, then repeat `community-upgrade`:
 

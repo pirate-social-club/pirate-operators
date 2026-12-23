@@ -33,6 +33,7 @@ import sys
 import tarfile
 import time
 
+SYSTEM = Path("/etc/systemd/system")
 LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sbin/community-upgrade")
 OPEN = COMMAND.with_name("community-open")  # web2-upgrade-host/open.py
 SOURCE = "source/deploy/linux/"
@@ -48,17 +49,22 @@ def refuse(code, **detail):
     sys.exit(1)
 
 
-def interrupted(status=1, next="This run has stopped nothing and changed nothing on the site. Repeat the command to go on."):
-    """The end after Ctrl-C. A second one must not cut the answer."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    print(json.dumps({"error": "interrupted", "next": next}), file=sys.stderr, flush=True)
-    return status
+def interrupted():
+    """The end after Ctrl-C. The boot unit is there from just before the stop until
+    the end, so it also tells what an earlier or another run has begun."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # A second one must not cut the answer.
+    site = sys.argv[sys.argv.index("--site") + 1] if "--site" in sys.argv[:-1] else "*"
+    begun = any(SYSTEM.glob(f"community-upgrade-{site}.service"))
+    print(json.dumps({"error": "interrupted", "next": "This run changed nothing, but an earlier one began the upgrade and the site may be down. "
+                      "Repeat the command to finish it." if begun else
+                      "This run has stopped nothing and changed nothing on the site. Repeat the command to go on."}), file=sys.stderr, flush=True)
+    return 5 if begun else 1
 
 
 def goes_on(*_):
     """Ctrl-C during the switch. Not `print`, which may be at work right now."""
     try:
-        os.write(2, b'\n{"status": "upgrade_goes_on", "next": "The upgrade can no longer be stopped and goes on by itself. Wait here for its result."}\n')
+        os.write(2, b'\n{"status": "upgrade_goes_on", "next": "Ctrl-C no longer stops the command. It goes on by itself until its result. Wait for that here."}\n')
     except OSError:
         pass  # The terminal is gone.
 
@@ -207,7 +213,7 @@ def boot_id():
 
 def upgrade(folder, digest, flags, site):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
-    from base import PYTHON, SYSTEM, Stop, say
+    from base import PYTHON, Stop, say
     from host import UNFINISHED, Host
     from owner import Approved
     from switch import Switch
@@ -274,18 +280,15 @@ def upgrade(folder, digest, flags, site):
         # runs. Anything before it, such as a lock that is taken, can pass.
         status = 5 if stop.status == 1 and not switching else stop.status
         boot, round = h.done.get("rounds", [None, 0])
-        if status == 5 and boot == boot_id() and round >= ROUNDS:
+        long = boot == boot_id() and round >= ROUNDS
+        if status == 5:
+            # In the journal, because a unit that tries again never counts as failed.
+            print(json.dumps({"status": "recovery_waits", "reason": stop.reason, "next": f"The site may be down. The next try comes in about {10 if long else 1} "
+                              "min. If the reason stays the same, a person is needed: repeat the command above and read its answer."}), file=sys.stderr, flush=True)
+        if status == 5 and long:
             h.unlock()  # A person can repeat the command meanwhile.
             time.sleep(PAUSE)
         return status
-    except KeyboardInterrupt:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            begun = "plan" in h.done and (h.stage() not in ("ready", "done", "rolled_back") or not h.active(f"pirate-web2-{site}.service"))
-        except (Stop, OSError):
-            begun = True
-        return interrupted(5, "This run changed nothing, but an earlier one began the upgrade and the site may be down. "
-                              "Repeat the command to finish it.") if begun else interrupted()
 
 
 def main(argv):

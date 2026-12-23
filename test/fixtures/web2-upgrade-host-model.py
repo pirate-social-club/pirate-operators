@@ -494,7 +494,19 @@ class Upgrade(unittest.TestCase):
             os.kill(os.getpid(), signal.SIGINT)
         with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", Owner),
               mock.patch.object(*name, press)):
-            return self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site"))
+            return self.asked(server, lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site"))
+
+    def asked(self, server, run):
+        """`run` as the end of the file calls it, on a server with this boot unit."""
+        def whole():
+            try:
+                return run()
+            except KeyboardInterrupt:
+                return cli.interrupted()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(cli, "SYSTEM", Path(folder)):
+            for name in ["pirate-web2-site.service", *(["community-upgrade-site.service"] if server.armed else [])]:
+                Path(folder, name).touch()
+            return self.pressed(whole)
 
     def test_ctrl_c_before_the_switch_stops_nothing_and_says_so(self):
         for name, flags in (((Server, "open"), ()), ((Server, "clear_copies"), ()), ((Owner, "all"), ("--check",)),
@@ -525,9 +537,16 @@ class Upgrade(unittest.TestCase):
         with self.assertRaises(Cut):
             command(s)
         s.cut = None
-        code, said = self.press_during(s, (Server, "clear_copies"))
-        self.assertEqual((code, [row["error"] for row in said], s.stage()), (5, ["interrupted"], "held"))
-        self.assertIn("may be down", said[0]["next"])
+        # Also before the command has read what an earlier run did.
+        for name in ("open", "clear_copies"):
+            code, said = self.press_during(s, (Server, name))
+            self.assertEqual((code, [row["error"] for row in said], s.stage()), (5, ["interrupted"], "held"))
+            self.assertIn("may be down", said[0]["next"])
+        def early():
+            raise KeyboardInterrupt
+        self.assertEqual(self.asked(s, early)[0], 5)
+        with mock.patch("sys.argv", ["community-upgrade", "a", "b", "--site", "other"]):
+            self.assertEqual(self.asked(s, early)[0], 1, "another community has begun it")
         self.assertEqual(command(s), 0)
         self.ends(s, 2)
 
@@ -547,6 +566,15 @@ class Upgrade(unittest.TestCase):
                     code, said = self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
                 self.assertEqual((code, [row["status"] for row in said]), (0, ["upgrade_goes_on"]))
                 self.ends(s, 2)
+        # The last checks can still refuse, so it may not promise an upgrade.
+        s = Server()
+        s.live = "web2_live_capture_active"
+        s.check_space = lambda: os.kill(os.getpid(), signal.SIGINT)
+        with mock.patch.object(host, "Host", lambda *_: s), mock.patch.object(owner, "Approved", Owner):
+            code, said = self.pressed(lambda: cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site"))
+        self.assertEqual((code, said[-1]["error"]), (1, "live_work_unfinished"))
+        self.assertNotIn("upgrade goes on", said[0]["next"])
+        self.ends(s, 1)
 
     def test_the_first_run_of_a_release_clears_what_another_one_left(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -725,6 +753,18 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(tries[1:6], [60, 120, 180, 240, 300], "the first tries follow quickly")
         self.assertLess(len(tries), 160, "a long failure must not fill the disk with receipts")
         self.assertLess(tries[-1], 24 * 3600 + 660)
+
+    def test_a_boot_unit_that_waits_says_why(self):
+        s = self.held(fail_at="created", always=True)
+        s.refuse.add("rollback")
+        with mock.patch.object(cli.time, "sleep", lambda _: None):
+            for wait in [1] * 5 + [10] * 2:
+                self.assertEqual(command(s, "--continue"), 5)
+                last = json.loads(s.said.splitlines()[-1])
+                self.assertEqual((last["status"], last["reason"]), ("recovery_waits", "going_back_incomplete"))
+                self.assertIn(f"about {wait} min", last["next"])
+        self.assertEqual(command(s), 5)
+        self.assertNotIn("recovery_waits", s.said, "a person who repeats it is not told to wait")
 
     def test_a_restart_never_opens_the_page_or_begins_an_upgrade(self):
         s = Server()
