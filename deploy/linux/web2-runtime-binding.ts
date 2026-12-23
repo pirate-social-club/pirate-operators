@@ -333,13 +333,12 @@ export async function validateWeb2PolicyFeatures(
   }
   policyMaintenance(policy);
   validateLiveTarget(policy);
-  if (policy.generation === 1 &&
-      (policy.privatePracticeTemplate?.rewards?.profile?.mode === "quicknet-6343" ||
-       policy.privatePractice?.rewards?.profile?.mode === "quicknet-6343")) {
+  // Both for every generation: a successor cannot use what its ledger never created.
+  if ([policy.privatePracticeTemplate, policy.privatePractice]
+    .some(selection => selection?.rewards?.profile?.mode === "quicknet-6343")) {
     await requireFreshRewardMigration(bootstrap, "0030_quicknet.sql",
       "6e9a13bd6c7e98ceccf58b3e72428b22dde74903c83a397d08a93cbd3b030627", "web2_quicknet_migration_required", archivePlan);
   }
-  // Every generation: a successor cannot name a sender its ledger never created.
   if ([policy.privatePracticeTemplate, policy.privatePractice]
     .some(selection => selection?.rewards?.profile?.drawingWallet !== undefined)) {
     await requireFreshRewardMigration(bootstrap, "0032_drawing_sender.sql",

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -53,7 +54,7 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.payment, self.why, self.said, self.copies = None, None, None, "", 0
+        self.live, self.payment, self.why, self.said, self.copies, self.late = None, None, None, "", 0, None
 
     def effect(self, name, change):
         self.count += 1
@@ -140,6 +141,8 @@ class Server:
 
     def terminate(self, unit):
         def change():
+            if unit == WEB and self.late and self.running.get(WEB) == "web-1":
+                self.live = self.late  # Someone went live after the last look and before the stop.
             self.running.pop(unit, None)
             if unit == WEB and self.lock == "service":
                 self.lock = None
@@ -371,18 +374,17 @@ class Upgrade(unittest.TestCase):
             with self.subTest(code=code):
                 s = Server()
                 setattr(s, name, code)
-                # The operator reads the true reason, and only one of them names /tmp.
+                # The operator reads the true reason.
                 for s.why, told in ((None, "may be damaged"), ("busy", "wrote to it during every try"), ("full", "no room")):
                     self.assertEqual(command(s), 1)
                     self.assertIn(told, s.said)
-                    self.assertEqual("/tmp" in s.said, s.why == "full")
                 self.assertNotIn("terminate " + WEB, s.trace)
                 self.assertTrue(s.owner_approved())
                 self.ends(s, 1)
 
     def test_every_disk_that_is_written_is_checked_before_the_stop(self):
         gib, tight, left = 1024 ** 3, None, 1024 ** 2
-        size = {"/tmp": 4 * gib, "/run/systemd/system": gib}  # Often a part of the memory.
+        size = {"/run/systemd/system": gib}  # A part of the memory.
         names = ["/state/database", "/state/maintenance", "/state", "/binding", "/srv/release", "/docker", "/var/lib/pirate-web2-upgrade",
                  "/var/lib/pirate-web2-setup", "/var/lib/pirate-web2-keys", "/etc/systemd/system", *size]
         def disk(path):
@@ -444,6 +446,26 @@ class Upgrade(unittest.TestCase):
                 signal.signal(signal.SIGINT, before)
             self.assertEqual(os.listdir(folder), [])
 
+    def test_the_first_run_of_a_release_clears_what_another_one_left(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gone = subprocess.Popen(["true"])
+            gone.wait()
+            os.mkdir(f"{folder}/pirate-web2-inspect-{gone.pid}-abc123", 0o700)
+            h = host.Host("site", "b" * 64)
+            h.save = lambda name, value: h.done.__setitem__(name, value)
+            h.installed_facts = lambda _: {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding", "maintenanceDirectory": folder}
+            # Not the /tmp of this computer.
+            h.as_service = lambda args: account.files([args[0], *(path for path in args[1:] if path != "/tmp")])
+            left = []
+            h.check_space = lambda: left.append(os.listdir(folder))
+            h.check_docker = h.check_live = h.check_rewards = lambda: None
+            h.done["release"] = {"root": "/srv/new", "planDirectory": "/binding"}
+            copy = prepare.Copy(h, None)
+            copy.service_file = lambda: "/service.json"
+            with mock.patch.object(account, "UID", os.getuid()):
+                copy.look()
+            self.assertEqual(left, [[]])  # Before the space is counted.
+
     def test_a_changed_site_after_a_fallback_gets_a_new_folder_for_its_signed_records(self):
         """The issuer signs one plan in a folder and refuses every other one there."""
         site = {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding", "nextGeneration": 2, "telegram": None,
@@ -451,7 +473,7 @@ class Upgrade(unittest.TestCase):
         h = host.Host("site", "a" * 64)
         h.save = lambda name, value: h.done.__setitem__(name, value)
         h.installed_facts = lambda _: dict(site)
-        h.check_docker = h.check_space = h.check_live = h.check_rewards = lambda: None
+        h.check_docker = h.check_space = h.check_live = h.check_rewards = h.clear_copies = lambda: None
         h.done.update(release={"root": "/srv/new", "planDirectory": "/binding"}, place={"root": "/srv/new"}, verify={"imageId": "sha256:1"})
         copy, clock, signed = APPROVED(h, None), 1_800_000_000, {}
         copy.service_file = lambda: "/service.json"
@@ -475,6 +497,32 @@ class Upgrade(unittest.TestCase):
             clock += 60
             self.assertNotEqual(attempt(), first)
             self.assertEqual(attempt(), h.done["candidate"]["keys"])
+
+    def test_a_live_that_began_just_before_the_stop_goes_on(self):
+        whole = Server()
+        whole.late = "web2_live_capture_active"
+        self.assertEqual(command(whole), 1)
+        self.assertIn("terminate " + WEB, whole.trace)
+        self.assertNotIn("disable " + WEB, whole.trace)
+        self.assertIn("Repeat the command when it has ended", whole.said)
+        self.assertTrue(whole.owner_approved())
+        self.ends(whole, 1)
+        whole.late = whole.live = None
+        self.assertEqual(command(whole), 0)  # The approval still holds.
+        self.ends(whole, 2)
+        whole = Server()
+        whole.late = "web2_live_capture_active"
+        command(whole)
+        for number in range(1, whole.count + 1):
+            for after in (False, True):
+                with self.subTest(cut=whole.trace[number - 1], after=after):
+                    s = Server(cut=number, after=after)
+                    s.late = whole.late
+                    with self.assertRaises(Cut):
+                        command(s)
+                    s.cut = None
+                    nobody(s)
+                    self.ends(s, 1)
 
     def test_an_old_service_that_keeps_its_lock_starts_again(self):
         s = Server()

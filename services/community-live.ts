@@ -1138,7 +1138,8 @@ export async function communityLiveApi(
       response.headers.set("cache-control", "private, no-store");
       return response;
     }
-    if (paidStart) insist(captureId, "live_capture_changed", 409);
+    // Without heartbeats nothing would ever end a live whose page has gone.
+    insist(captureId, "live_capture_changed", 409);
     // Keep observation deadlines in memory only. Legacy adoption, a queued
     // INSERT or a delayed retry lookup can outlive the last verified read.
     let validThrough = 0;
@@ -1209,7 +1210,7 @@ export async function communityLiveApi(
       title: stored.title,
       state: "live",
       startedAtMs: nowMs,
-      ...(captureId ? { hostCapture: { id: captureId, lastAtMs: nowMs } } : {}),
+      hostCapture: { id: captureId, lastAtMs: nowMs },
       replayUntilMs: nowMs + stored.replayHours * 60 * 60 * 1000,
       playlistPath: "live.m3u8",
       mediaTransport: configuredTransport

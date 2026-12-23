@@ -72,12 +72,12 @@ const actions = {
 
   // The upgrade tool asks this too, but only once the site has stopped. By then
   // nobody finishes the work, and the refusal has cost an outage. A free live is
-  // asked about only here.
+  // asked about only here, and again right after the stop.
   async "live-work"(input: { service: string }) {
     const { policy } = await installed(input.service);
     try {
       await requireSettledPaidLive(policy, Date.now());
-      await requireNoFreeLive(policy);
+      await requireNoFreeLive(policy, Date.now());
       return { code: null };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
