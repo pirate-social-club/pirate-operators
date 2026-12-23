@@ -1,8 +1,8 @@
 /** The owner chooses the community's names here, on a paired page that host
- * setup opens before it prepares anything to sign. This process runs as the
+ * setup or an upgrade opens before it prepares anything to sign. This process runs as the
  * service account. It reads where the .eth name points and makes the Handshake
  * certificate, so the owner sees a refusal and the records at once. It signs
- * and publishes nothing. Setup checks the saved names again as root. */
+ * and publishes nothing. The caller checks the saved names again as root. */
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { canonicalEnsName } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
@@ -28,6 +28,10 @@ export interface HostNamesConfiguration {
   serverIpv4: string;
   offer: HostNameKind[];
   portsClosed: boolean;
+  /** The page belongs to an upgrade of a running site. */
+  upgrade?: true;
+  /** For the owner's SSH line. Without it the line has marked parts to fill in. */
+  ssh?: { destination: string; port: number };
   /** Private folder for the saved names, the access file and the pairing record. */
   directory: string;
   /** Private folder with one certificate folder for each Handshake name. */
@@ -70,6 +74,7 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
   const snapshot = (): HostNamesView => ({
     schema: "pirate.web2-host-names-view/1", state, hostname: cfg.hostname, offer: [...cfg.offer], ...choice,
     records: structuredClone(records), portsClosed: choice.hns !== null && cfg.portsClosed,
+    ...(cfg.upgrade ? { upgrade: true } : {}),
   });
 
   function spelled(kind: HostNameKind, value: unknown): string | null {
@@ -88,11 +93,12 @@ export async function createHostNames(cfg: HostNamesConfiguration, readEns: type
     return name;
   }
 
-  /** Setup can keep a key that exists, but only an administrator can name it. */
+  /** Setup can keep a key that exists, but only an administrator can name it. An
+   * upgrade cannot keep one. */
   async function requireFreeEns(ensName: string) {
     const found = await readEns({ installationId: cfg.installationId, ensName });
     insist(found.state !== "rpc_unavailable", "host_names_ens_unread", 503);
-    insist(found.state === "ready", "host_names_ens_key_in_use", 409);
+    insist(found.state === "ready", cfg.upgrade ? "host_names_ens_content_in_use" : "host_names_ens_key_in_use", 409);
   }
 
   async function exclusively(work: () => Promise<void>) {
@@ -131,7 +137,7 @@ export async function serveHostNames(cfg: HostNamesConfiguration, options: { rea
   const names = await createHostNames(cfg, options.readEns);
   const page = await servePairedPage({
     installationId: cfg.installationId, setup: "web2-names", directory: cfg.directory, dist: cfg.dist,
-    frontPort: cfg.frontPort, innerPort: cfg.innerPort, clock: options.clock,
+    frontPort: cfg.frontPort, innerPort: cfg.innerPort, ssh: cfg.ssh, clock: options.clock,
     integrations: (authorizeNames) => ({ names, authorizeNames }),
   });
   return { ...page, done: names.done };

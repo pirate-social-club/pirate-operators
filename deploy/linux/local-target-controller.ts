@@ -44,6 +44,18 @@ export interface InstalledTarget {
   environment:NodeJS.ProcessEnv;containers:InstalledContainer[];hostWriters:ReadonlyArray<NonNullable<Awaited<ReturnType<typeof processIdentity>>>>;
   allowedReadOnlyRoots:string[];allowedWritableRoots:string[];
 }
+/** Independent read-only questions, asked side by side. The first failure stops the
+ * others, and none is still running when this returns. */
+async function together<T extends readonly unknown[]>(signal:AbortSignal,
+  tasks:readonly [...{[K in keyof T]:(signal:AbortSignal)=>Promise<T[K]>}]):Promise<T> {
+  const failed=new AbortController(),either=AbortSignal.any([signal,failed.signal]);
+  let first:{error:unknown}|undefined;
+  const results=await Promise.all(tasks.map(async task=>{
+    try{return await task(either);}catch(error){first??={error};failed.abort(error);return undefined;}
+  }));
+  if(first)throw (first as {error:unknown}).error;
+  return results as unknown as T;
+}
 export async function createLocalController(config:InstalledTarget,lease:OperationLease,
   waits:{answerSeconds:number;noticeMs:number;notice:(line:string)=>void}={answerSeconds:DOCKER_ANSWER_SECONDS,
     noticeMs:DOCKER_NOTICE_MS,notice:line=>{process.stderr.write(line+"\n");}}) {
@@ -58,12 +70,14 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
   const socket=await lstat(config.socket);assert(socket.isSocket(),"local_docker_socket_required");
   assert(config.environment.HOME && !("DOCKER_HOST" in config.environment) && !("DOCKER_CONTEXT" in config.environment));
   let sequence=0,closed=false,lastDaemonInfo:unknown=null;
-  async function command(args:string[],signal:AbortSignal,limit?:number,assertCurrent?:()=>Promise<void>) {
+  async function command(args:string[],signal:AbortSignal,limit?:number,assertCurrent?:()=>Promise<unknown>) {
     const readOnly=args[0]==="info" || args[0]==="inspect" ||
       args[0]==="network" && args[1]==="inspect" || args[0]==="container" && args[1]==="ls";
     const mutation=args[0]==="container" && ["create","start","stop","rm"].includes(args[1]!);
     assert(readOnly || mutation && typeof assertCurrent==="function","actual_current_effect_authority_required");
-    assert(!closed && !signal.aborted);await lease.assertHeld();
+    assert(!closed && !signal.aborted);
+    const name="target-"+String(++sequence).padStart(6,"0");
+    await lease.assertHeld();
     requireObserverHostFrame(lease.holder,await processIdentity(process.pid));
     const current=await lstat(config.socket);assert(current.dev===socket.dev && current.ino===socket.ino && current.isSocket(),"daemon_socket_changed");
     const seconds=limit??(readOnly?waits.answerSeconds:45);
@@ -86,7 +100,7 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     const input={lease,progress,executable:config.docker,executableSha256:config.dockerSha256,
       argv:["--host","unix://"+config.socket,"--config",config.dockerConfig,...args],
       outputDirectory:commandOutputDirectory,cwd:config.cwd,environment:config.environment,
-      signal,name:"target-"+String(++sequence).padStart(6,"0"),seconds,
+      signal,name,seconds,
       ...(readOnly?{completedMetadataChild:true as const}:{})};
     const result=mutation?await runCurrentAuthorityCommand(input,assertCurrent!):await runOwnedCommand(input);
     const file=await privateFile(result.stdoutPath,16*1024**2);
@@ -97,21 +111,25 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     assert(value.ID===config.daemonId && value.Name===hostname(),"actual_daemon_changed");
     lastDaemonInfo=value;return value;
   }
-  async function allWithEngine(signal:AbortSignal):Promise<{engine:any;rows:any[]}> {
-    const engine=await daemon(signal);
-    const ids=(await command(["container","ls","--all","--quiet","--no-trunc"],signal)).text.trim().split(/\s+/).filter(Boolean);
+  async function askEngineAndIds(signal:AbortSignal):Promise<{engine:any;ids:string[]}> {
+    const [engine,listed]=await together<[any,Awaited<ReturnType<typeof command>>]>(signal,[daemon,
+      either=>command(["container","ls","--all","--quiet","--no-trunc"],either)]);
+    const ids=listed.text.trim().split(/\s+/).filter(Boolean);
     assert(ids.length<=10000 && ids.every(x=>/^[a-f0-9]{64}$/.test(x)));
-    if(!ids.length)return {engine,rows:[]};
+    return {engine,ids};
+  }
+  async function inspectRows(ids:string[],signal:AbortSignal):Promise<any[]> {
+    if(!ids.length)return [];
     // Foreign containers are inspected only for identity and mount conflicts.
     // Their environment/configuration can contain unrelated service secrets.
     const selected=config.containers.map(x=>`(eq .Name ${JSON.stringify("/"+x.name)})`).join(" ");
     const format=`{"Id":{{json .Id}},"Name":{{json .Name}},"Mounts":{{json .Mounts}}`+
       `{{if or ${selected}}},"Image":{{json .Image}},"Config":{{json .Config}},"HostConfig":{{json .HostConfig}},"State":{{json .State}}{{end}}}`;
     const rows=(await command(["inspect","--type","container","--format",format,...ids],signal)).text.trim().split("\n").map(line=>JSON.parse(line));
-    assert(rows.length===ids.length && new Set(rows.map(x=>x.Id)).size===ids.length && rows.every(x=>ids.includes(x.Id)));return {engine,rows};
+    assert(rows.length===ids.length && new Set(rows.map(x=>x.Id)).size===ids.length && rows.every(x=>ids.includes(x.Id)));return rows;
   }
   async function all(signal:AbortSignal):Promise<any[]> {
-    return (await allWithEngine(signal)).rows;
+    return inspectRows((await askEngineAndIds(signal)).ids,signal);
   }
   // Only a bind or volume mount reaches host files. Docker reports a tmpfs with
   // an empty source, which matches nothing. The whole disk matches every root.
@@ -136,11 +154,11 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       expectedLaunch:{user:spec.user,argv:spec.argv},
     });
   }
-  async function owned(spec:InstalledContainer,rows:any[],signal:AbortSignal) {
+  async function owned(spec:InstalledContainer,rows:any[],signal:AbortSignal,image?:VerifiedDockerImageIdentity) {
     const found=rows.filter(x=>x.Name==="/"+spec.name);assert(found.length<=1,"ambiguous_container_name");
     if(!found.length)return null;
     const row=found[0];
-    const identity=await resolveSpecImage(spec,signal);
+    const identity=image ?? await resolveSpecImage(spec,signal);
     assert(row.Config.Labels["io.pirate.installation"]===config.installationId &&
       row.Config.Labels["io.pirate.resource"]===spec.key,"container_identity_or_config_conflict");
     assertContainerMatchesSpecImage(row,identity,spec.configurationDigest,"container_identity_or_config_conflict");
@@ -168,18 +186,28 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       .filter(row=>row.paths.length>0);
   }
   async function inspectWithEngine(signal:AbortSignal) {
-    const {engine,rows}=await allWithEngine(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
+    const {engine,ids}=await askEngineAndIds(signal),roots=config.containers.flatMap(x=>x.mounts.filter(m=>!m.readOnly).map(m=>m.source));
     await resolveStoreMode(signal);
+    // Without any container there is no image to compare one with.
+    const [rows,images]=await together<[any[],VerifiedDockerImageIdentity[]]>(signal,[either=>inspectRows(ids,either),
+      either=>ids.length?together(either,config.containers.map(spec=>(each:AbortSignal)=>resolveSpecImage(spec,each))):Promise.resolve([])]);
     for(const row of rows) {
       const touches=row.Mounts.some((m:any)=>roots.some(r=>writesTo(m,r)));
       assert(!touches || config.containers.some(x=>row.Name==="/"+x.name),"unregistered_state_writer");
     }
     const resources=[];
-    for(const spec of config.containers) resources.push({spec,actual:await owned(spec,rows,signal)});
+    for(const [index,spec] of config.containers.entries()) resources.push({spec,actual:await owned(spec,rows,signal,images[index])});
     const machine=(await readFile("/etc/machine-id","utf8")).trim();assert(/^[a-f0-9]{32}$/.test(machine));
     const fingerprint=canonicalDigest({machineId:machine,daemonId:config.daemonId,installationId:config.installationId,stateRoot:config.stateRoot});
     return {engine,result:{fingerprint,resources,platform:platform(),architecture:arch()}};
   }
+  type Inspected=Awaited<ReturnType<typeof inspectWithEngine>>["result"];
+  /** What this controller itself answered, and nothing a caller made up. */
+  const answers=new WeakSet<object>();
+  /** An authority check has just asked Docker the same questions. Use what it
+   * returned instead of asking again with nothing in between. */
+  const orInspect=async(checked:unknown,signal:AbortSignal):Promise<Inspected>=>
+    typeof checked==="object" && checked!==null && answers.has(checked)?checked as Inspected:inspect(signal);
   async function inspect(signal:AbortSignal) {
     return (await inspectWithEngine(signal)).result;
   }
@@ -192,15 +220,16 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       // journey remain independently checked; this is not universal support.
       const supported=result.platform==="linux" && result.architecture==="x64" && engine.OSType==="linux" &&
         ["x86_64","amd64"].includes(engine.Architecture);
-      return {...result,operatingSystem,runtime:{dockerVersion:engine.ServerVersion,kernelVersion:engine.KernelVersion,
+      const answer={...result,operatingSystem,runtime:{dockerVersion:engine.ServerVersion,kernelVersion:engine.KernelVersion,
         storageDriver:engine.Driver,cgroupVersion:engine.CgroupVersion},supported,
         corrections:supported?[]:["The selected runtime requires a Linux amd64 host and Linux amd64 Docker daemon."]};
+      answers.add(answer);return answer;
     },
-    async create(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+    async create(signal:AbortSignal,assertCurrent:()=>Promise<unknown>) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
-      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const checked=await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
       await assertStartAllowed(config.maintenanceDirectory);
-      const before=await inspect(signal);assert(before.resources.every(x=>x.actual===null),"fresh_create_refuses_adoption");
+      const before=await orInspect(checked,signal);assert(before.resources.every(x=>x.actual===null),"fresh_create_refuses_adoption");
       for(const spec of config.containers) {
         await lease.assertHeld();await assertStartAllowed(config.maintenanceDirectory);
         assert(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(spec.name) && /^sha256:[a-f0-9]{64}$/.test(spec.imageId));
@@ -232,23 +261,26 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
       }
       return inspect(signal);
     },
-    async start(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+    /** `checked` is an authority check that the caller has just made. Every
+     * container start still makes its own right before it. */
+    async start(signal:AbortSignal,assertCurrent:()=>Promise<unknown>,checked?:unknown) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
-      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
-      const snapshot=await inspect(signal);
+      checked??=await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const snapshot=await orInspect(checked,signal);
+      let started=false;
       for(const row of [...snapshot.resources].sort((a,b)=>Number(a.spec.ingress)-Number(b.spec.ingress))) {
         assert(row.actual,"missing_original_resource");await assertStartAllowed(config.maintenanceDirectory);
         assert(!row.actual.State.Paused && !row.actual.State.Restarting && !row.actual.State.Dead);
-        if(!row.actual.State.Running)await command(["container","start",row.actual.Id],signal,45,assertCurrent);
+        if(!row.actual.State.Running){started=true;await command(["container","start",row.actual.Id],signal,45,assertCurrent);}
       }
-      const after=await inspect(signal);assert(after.resources.every(x=>x.actual?.State.Running),"required_service_not_running");
+      const after=started?await inspect(signal):snapshot;assert(after.resources.every(x=>x.actual?.State.Running),"required_service_not_running");
       return after;
     },
-    async stopForRestart(signal:AbortSignal,assertCurrent:()=>Promise<void>) {
+    async stopForRestart(signal:AbortSignal,assertCurrent:()=>Promise<unknown>) {
       assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
-      await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
+      const checked=await assertCurrent();assert(!signal.aborted,"native_effect_cancelled");
       await assertStartAllowed(config.maintenanceDirectory);
-      const before=await inspect(signal),stopped:Array<{key:string;id:string}>=[];
+      const before=await orInspect(checked,signal),stopped:Array<{key:string;id:string}>=[];
       for(const row of [...before.resources].sort((a,b)=>Number(b.spec.ingress)-Number(a.spec.ingress))) {
         assert(row.actual,"missing_original_resource");
         await assertStartAllowed(config.maintenanceDirectory);

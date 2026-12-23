@@ -76,6 +76,7 @@ import {
 import {
   verifyInstalledRelease,
   verifyWeb2BootstrapRelease,
+  type InstalledArtifactVerificationScope,
   type FullRelease,
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
@@ -89,6 +90,8 @@ import {
   authenticateInstalledWeb2ManagedServiceInputs,
   type InstalledWeb2ManagedServiceInputs,
 } from "./web2-managed-service-inputs.ts";
+import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
+import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import {
   liveUpgradeOrigins, requireLiveContinuity, requireLiveGraph, selectsPaidLive,
@@ -337,6 +340,9 @@ export interface Web2StatePreservingUpgradeInputs {
    * bootstrap contract). Never carries a provider API key and must be distinct
    * from `media.keyRef`, publisher custody, and managed bearer references. */
   serviceSpeech?: Web2ServiceSpeechKeyReference;
+  /** The admission file of a new ENS page, whose digest the successor policy
+   * names. It is checked before the stop and written into backend.json. */
+  ensMirrorAdmissionFile?: string;
   /** Optional pre-stop custody probe (invoked at Stage 0 before stopping
    * generation 1) verifying the managed key agent holds the planned speech
    * master-key reference and that its key material is 32 bytes. */
@@ -1582,6 +1588,7 @@ async function validateAndPlanServiceBootPromotion(input: {
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   serviceSpeech?: Web2ServiceSpeechKeyReference;
+  ensMirrorAdmissionFile?: string;
   verifyServiceSpeechKey?: (ref: Web2ServiceSpeechKeyReference) => Promise<void>;
   /** True ONLY on completed-receipt replay when existingCompleted has no
    * serviceSpeechDigest and the caller omitted serviceSpeech. Allows read-only
@@ -1852,8 +1859,34 @@ async function validateAndPlanServiceBootPromotion(input: {
     await validateProductionWeb2BootstrapConfiguration(backendConfig);
   }
 
+  // The policy names the exact bytes of the admission. A new one needs its own
+  // file, because with the old one the server would switch the ENS page off.
+  const { ensMirrorAdmissionFile } = input;
+  if (ensMirrorAdmissionFile === undefined)
+    insist(
+      successorPolicyBody.ensMirrorAdmissionSha256 === priorPolicyBody.ensMirrorAdmissionSha256 ||
+        backendPolicyMatchesSuccessor,
+      "web2_upgrade_ens_admission_required",
+      409,
+    );
+  else {
+    insist(successorPolicyBody.ensMirrorAdmissionSha256 !== undefined, "web2_upgrade_ens_admission_invalid", 409);
+    try {
+      await readSignedWeb2EnsMirrorAdmission({
+        admissionFile: ensMirrorAdmissionFile,
+        optional: false,
+        expectedSha256: successorPolicyBody.ensMirrorAdmissionSha256,
+        trust,
+        installationId,
+        canonicalOrigin: successorPolicyBody.origin,
+      });
+    } catch {
+      throw new CommunityError("web2_upgrade_ens_admission_invalid", 409);
+    }
+  }
   const promotedBackend: Record<string, unknown> = {
     ...structuredClone(backendConfig),
+    ...(ensMirrorAdmissionFile !== undefined ? { ensMirrorAdmissionFile } : {}),
     bootstrap: structuredClone(input.successorBootstrap),
     bindingPolicy: structuredClone(input.successorPolicy),
     speech: structuredClone(plannedSpeech),
@@ -2876,6 +2909,7 @@ async function runWeb2StatePreservingUpgrade(
     controllerApproval: inputs.controllerApproval,
     serviceConfigurationFile: inputs.serviceConfigurationFile,
     serviceSpeech: inputs.serviceSpeech,
+    ensMirrorAdmissionFile: inputs.ensMirrorAdmissionFile,
     allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
     wizardDirectory: inputs.wizardDirectory,
     readback: inputs.readback,
@@ -3193,6 +3227,7 @@ async function runWeb2StatePreservingUpgrade(
         ...(normalizedServiceSpeech
           ? { serviceSpeech: normalizedServiceSpeech }
           : {}),
+        ensMirrorAdmissionFile: captured.ensMirrorAdmissionFile,
         ...(inputs.verifyServiceSpeechKey
           ? { verifyServiceSpeechKey: inputs.verifyServiceSpeechKey }
           : {}),
@@ -5081,6 +5116,7 @@ type CompletedWeb2UpgradeRecoveryInputs = Pick<
   | "controllerApproval"
   | "serviceConfigurationFile"
   | "serviceSpeech"
+  | "ensMirrorAdmissionFile"
   | "allowHeadlessWithoutServiceBoot"
   | "wizardDirectory"
   | "readback"
@@ -5112,6 +5148,7 @@ async function recoverCompletedWeb2Upgrade(
     controllerApproval: inputs.controllerApproval,
     serviceConfigurationFile: inputs.serviceConfigurationFile,
     serviceSpeech: inputs.serviceSpeech,
+    ensMirrorAdmissionFile: inputs.ensMirrorAdmissionFile,
     allowHeadlessWithoutServiceBoot: inputs.allowHeadlessWithoutServiceBoot,
     wizardDirectory: inputs.wizardDirectory,
     readback: inputs.readback,
@@ -5257,6 +5294,7 @@ async function recoverCompletedWeb2Upgrade(
         ...(normalizedServiceSpeech
           ? { serviceSpeech: normalizedServiceSpeech }
           : {}),
+        ensMirrorAdmissionFile: captured.ensMirrorAdmissionFile,
         allowCompletedLegacy17KeyReplay:
           existingCompleted.serviceSpeechDigest === undefined &&
           normalizedServiceSpeech === undefined,
@@ -7738,6 +7776,10 @@ export function deriveWeb2SuccessorInputs(input: {
   live?: Web2LiveOptIn;
   /** Only for an installation without Telegram. Omit it to keep the policy. */
   telegram?: Web2TelegramOptIn;
+  /** The admission of a new ENS page. Omit it to keep the policy. */
+  ensMirrorAdmissionSha256?: string;
+  /** The redirect of a new Handshake name. Omit it to keep the policy. */
+  hnsRedirect?: HnsRedirectTls;
   issuedAt: number;
   expiresAt: number;
 }) {
@@ -7861,6 +7903,12 @@ export function deriveWeb2SuccessorInputs(input: {
       ? { privatePractice: structuredClone(input.privatePractice) }
       : {}),
     ...(live ? { live } : {}),
+    ...(input.ensMirrorAdmissionSha256 !== undefined
+      ? { ensMirrorAdmissionSha256: input.ensMirrorAdmissionSha256 }
+      : {}),
+    ...(input.hnsRedirect !== undefined
+      ? { ingress: { ...prior.ingress, hnsRedirect: structuredClone(input.hnsRedirect) } }
+      : {}),
     target: {
       ...target,
       ...(committedLive ? { livePolicyDigest: canonicalDigest(committedLive) } : {}),
@@ -7976,6 +8024,7 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
   policy: SignedRecord<Web2RuntimeBindingPolicy>;
   bootstrap: SignedRecord<Web2BootstrapRelease>;
   trust: TrustAnchor;
+  verificationScope?: InstalledArtifactVerificationScope;
 }): Promise<VerifiedCompletedWeb2Upgrade | null> {
   const policy = verifyRecord(input.policy, input.trust);
   const planDirectory = policy.bindingDirectory;
@@ -8086,7 +8135,7 @@ export async function readVerifiedCompletedWeb2Upgrade(input: {
     409,
   );
 
-  const launchRelease = await verifyInstalledRelease(launch.release, input.trust);
+  const launchRelease = await verifyInstalledRelease(launch.release, input.trust, input.verificationScope);
   insist(
     launchRelease.schema === "pirate.complete-linux-web2-release/1" &&
       launchRelease.artifactDigest === bootstrap.artifactDigest &&

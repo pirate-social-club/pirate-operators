@@ -111,16 +111,11 @@ export interface RewardPayments {
   /** One wallet approval. A failure counts as uncertain. */
   readonly onPay: (task: RewardTask) => Promise<RewardOutcome>;
   /**
-   * Looks again for a payment that may be out. Answer `cancelled` only when it
-   * certainly did not go out; any other answer but `done` keeps the check open.
+   * Looks for a payment that may be out. It is asked again by itself until it
+   * answers, so it only reads. Answer `cancelled` only when the payment certainly
+   * did not go out; any other answer but `done` keeps the check open.
    */
-  readonly onCheck?: (task: RewardTask) => Promise<RewardOutcome>;
-  /**
-   * Winners only. Wire this only where a second send cannot pay twice, such as
-   * a payout the contract pays once; otherwise leave it out and no
-   * "Send again" is drawn.
-   */
-  readonly onResend?: (task: RewardTask) => Promise<RewardOutcome>;
+  readonly onCheck: (task: RewardTask) => Promise<RewardOutcome>;
   /** Winners only: withdraws a payment that was declined or has not cleared. */
   readonly onCancel?: (task: RewardTask) => Promise<void>;
 }
@@ -167,6 +162,7 @@ export function taskCopy(task: RewardTask) {
         doneTitle: "Tickets bought",
         doneDetail: `${count(task.tickets, "ticket", "tickets")} for today’s drawing.`,
         checkingTitle: "Checking this payment",
+        unconfirmedTitle: "Couldn’t confirm the payment",
         checkingDetail: "Nothing else can be bought until it clears.",
         shortTitle: "Not enough USDC",
         shortDetail: "Add USDC to the ticket wallet, then pay. Nothing was sent.",
@@ -182,6 +178,7 @@ export function taskCopy(task: RewardTask) {
         doneTitle: "Collected",
         doneDetail: `${task.amount} is in the ticket wallet. Add prize money before you pay winners.`,
         checkingTitle: "Checking this collection",
+        unconfirmedTitle: "Couldn’t confirm the collection",
         checkingDetail: "Don’t collect again until it clears.",
         shortTitle: "Can’t pay the fee",
         shortDetail: "The ticket wallet needs a little ETH. Nothing was sent.",
@@ -204,7 +201,8 @@ export function taskCopy(task: RewardTask) {
         doneTitle: "Paid",
         doneDetail: `${task.amount} sent to ${paid}.`,
         checkingTitle: "Checking this payment",
-        checkingDetail: "Nothing else can be paid until it clears. Sending again can’t pay twice.",
+        unconfirmedTitle: "Couldn’t confirm the payment",
+        checkingDetail: "Nothing else can be paid until it clears.",
         shortTitle: "Not enough prize money",
         shortDetail: "Add prize money, then pay. Nothing was sent.",
         addLabel: "Add prize money",

@@ -1,5 +1,5 @@
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
-import { requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
+import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
 import { publicReport } from "../packages/community/public-report.ts";
 import {
   isRetryableMediaRenderError,
@@ -52,6 +52,7 @@ import { canonicalPath, communityPinSourcePath } from "../packages/recognition/c
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
+import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
 import {
@@ -243,7 +244,7 @@ import {
 } from "./rewards-community-api.ts";
 import { rewardProfile } from "../packages/rewards/validation.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
-import { quicknetRewards } from "./quicknet-rewards.ts";
+import { quicknetRewards, settledQuicknetRewards } from "./quicknet-rewards.ts";
 import { quicknetKaraokeReads } from "./quicknet-karaoke.ts";
 import { repairKaraokeRewardResults } from "./karaoke-reward-repair.ts";
 import { rewardChain } from "../packages/rewards/chain.ts";
@@ -1837,9 +1838,13 @@ async function communityFetchBusiness(
         /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
       const sourcesOptional = url.pathname === "/api/operator/rewards" ||
         /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
+      // What paying an accepted claim needs. Only these go on after the
+      // community changed its publisher.
+      const paying = request.method === "POST" &&
+        /^\/api\/operator\/rewards\/(?:payments(?:\/[^/]+\/dispatch)?|funding|audit|costs)$/.test(url.pathname);
       let sourcesError: unknown;
       const groupSources = group && !withoutSources
-        ? await installedQuicknet(env, config, privatePractice, profile, ports, chain)
+        ? await installedQuicknet(env, config, privatePractice, profile, ports, chain, paying)
           .catch((error: unknown) => {
             if (!sourcesOptional) throw error;
             sourcesError = error;
@@ -2102,6 +2107,8 @@ async function communityFetchBusiness(
         context,
         rewards: rewards(),
         dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
+        failing: () => scheduledJobs.failing(),
+        controller: async () => (await configuration()).controller,
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);
@@ -3415,6 +3422,7 @@ async function installedQuicknet(
   profile: RewardsProfile,
   ports: CommunityDependencies,
   chain = ports.rewards?.chain ?? rewardChain(),
+  paying = false,
 ) {
   insist(selection?.activities.rewards && !ports.rewards?.sources &&
     !ports.rewards?.verification && !ports.rewards?.megapotFetch,
@@ -3427,6 +3435,16 @@ async function installedQuicknet(
   insist(reads && typeof reads.client?.getBlock === "function" &&
     typeof reads.client.getChainId === "function" && typeof chain.balanceAt === "function",
     "reward_karaoke_cutoff_unavailable", 503);
+  const operatorAddress = env.KARAOKE_OPERATOR_ADDRESS!.toLowerCase() as Address;
+  const signatureChainId = Number(env.KARAOKE_SIGNATURE_CHAIN_ID);
+  const history = reads.configurationHistory;
+  const earlier = paying && history
+    ? await earlierQuicknetPublisher(env, config, profile, history) : undefined;
+  // The `offchain` reader selects the evidence format. It is never read here.
+  if (earlier)
+    return settledQuicknetRewards({
+      db: env.DB, config: { ...config, publisher: earlier }, profile, reads, operatorAddress, signatureChainId,
+    }, chain, input => ({ ...quicknetKaraokeReads(input), offchain: async () => [] }), ports.rewards?.quicknetFetch);
   // Keep Karaoke chain and token checks inside the shared admission gate.
   // A failed gate still allows scheduled recovery of existing payment guards.
   await requireQuicknetAuthority(env, config, profile);
@@ -3447,8 +3465,7 @@ async function installedQuicknet(
       await requireQuicknetAuthority(env, current, profile);
     },
     db: env.DB, config, profile, reads,
-    operatorAddress: env.KARAOKE_OPERATOR_ADDRESS!.toLowerCase() as Address,
-    signatureChainId: Number(env.KARAOKE_SIGNATURE_CHAIN_ID),
+    operatorAddress, signatureChainId,
   }, chain, input => ({
     ...quicknetKaraokeReads(input),
     offchain: offer => repairKaraokeRewardResults({ env, db: env.DB, config }, offer),
@@ -3581,80 +3598,100 @@ async function maintainWeb2Rewards(
     ports.now,
   );
 }
-export async function communityScheduled(
+/** Each part stands alone: what fails or waits in one holds up no other. */
+async function maintainWeb2Community(
   env: CommunityEnv,
-  provided?: CommunityDependencies,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig,
+  provided: CommunityDependencies | undefined,
+  run: ScheduledJobs["run"],
+  report: (errors: unknown[]) => void,
 ) {
-  const deployment=provided?.deployment??deploymentProfile(env);
-  if (isWeb2Deployment(deployment)) {
-    const ports = provided??dependencies(env), config = await freshAuthority(ports,deployment)();
-    insist(config.schema === "pirate.community-config/4" && config.communityId === deployment.directoryProfile.communityId &&
-      config.app.origin === deployment.origin, "community_configuration_changed", 503);
-    // A seal has a deadline, so the drawing step starts now and waits for none
-    // of the work below. None of that work waits for the drawing either.
-    const drawing = maintainWeb2Drawing(env, config, deployment, ports)
-      .then(() => [], (error: unknown) => [error]);
-    // A lost post of an earlier configuration keeps its nonce, and with it every
-    // later post and removal. Free it first. A failure is reported below and
-    // holds up nothing else.
-    const nonces =
-      env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
-        ? await (async () =>
-            freeOutdatedNonce(
-              firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
-              {
-                clock: env.CLOCK_NOW ?? ports.now,
-                history: ports.publicReads?.configurationHistory,
-                danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
-                  ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
-                  : undefined,
-              },
-            ))().then(() => [], (error: unknown) => [error])
-        : [];
-    // A stalled publication or Study repair must not starve withdrawals.
-    // Start media only after checking fresh community authority. Await both
-    // sides before reporting failures to the persistent scheduler.
-    const results = await Promise.allSettled([
-      maintainWeb2Media(env, deployment, ports, config, provided),
-      (async () => {
-        await recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
-          env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()));
-        await recoverLivePublications(env);
-        const [liveCleanup, uploadCleanup, studyWork] = await Promise.allSettled([
-          cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now),
-          cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now),
-          (async () => {
-            await deleteExpiredStudyHistory(env.DB, config.communityId, ports.now);
-            const [study] = await Promise.allSettled([
-              maintainWeb2Study(env, deployment, ports, config),
-              alignWeb2Karaoke(env, deployment, ports, config),
-            ]);
-            if (study.status === "rejected") throw study.reason;
-          })(),
-        ]);
-        const subErrors = [
-          ...(liveCleanup.status === "rejected" ? [liveCleanup.reason] : []),
-          ...(uploadCleanup.status === "rejected" ? [uploadCleanup.reason] : []),
-          ...(studyWork.status === "rejected" ? [studyWork.reason] : []),
-        ];
-        if (subErrors.length > 1) throw new AggregateError(subErrors, "community_scheduled_failed");
-        if (subErrors.length) throw subErrors[0];
-      })(),
-    ]);
-    const errors = results.flatMap((r) => r.status === "rejected" ? [r.reason] : []);
-    errors.push(...nonces);
+  // A seal has a deadline, so the drawing step starts now and waits for none
+  // of the work below. None of that work waits for the drawing either. Only the
+  // public random value has no deadline: its sources are asked less and less.
+  const drawing = run("drawing", () => maintainWeb2Drawing(env, config, deployment, ports),
+    (code) => code === "reward_relay_unavailable" ? usual : urgent);
+  // A lost post of an earlier configuration keeps its nonce, and with it every
+  // later post and removal. Free it first. A failure is reported below and
+  // holds up nothing else.
+  const nonces =
+    env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
+      ? await run("lost_posts", async () =>
+          freeOutdatedNonce(
+            firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).posting,
+            {
+              clock: env.CLOCK_NOW ?? ports.now,
+              history: ports.publicReads?.configurationHistory,
+              danceVerifier: env.DANCE_PRIVATE_V2_SOURCE_JSON
+                ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
+                : undefined,
+            },
+          ))
+      : [];
+  // Start media only after checking fresh community authority. Await every
+  // part before reporting failures to the persistent scheduler.
+  const parts = await Promise.all([
+    run("media", () => maintainWeb2Media(env, deployment, ports, config, provided)),
+    (async () => [
+      ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
+        env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
+      ...await run("live_posts", () => recoverLivePublications(env)),
+      ...(await Promise.all([
+        run("replay_cleanup", () => cleanupExpiredLiveReplayMedia(env.DB, env.MEDIA, config.communityId, ports.now)),
+        run("upload_cleanup", () => cleanupUnfinishedUploads(env.DB, env.MEDIA, config.communityId, ports.now)),
+        (async () => [
+          ...await run("study_history", () => deleteExpiredStudyHistory(env.DB, config.communityId, ports.now)),
+          ...(await Promise.all([
+            run("study", () => maintainWeb2Study(env, deployment, ports, config)),
+            run("karaoke", () => alignWeb2Karaoke(env, deployment, ports, config)),
+          ])).flat(),
+        ])(),
+      ])).flat(),
+    ])(),
+  ]);
+  report([
+    ...parts.flat(),
+    ...nonces,
     // Read-only payment reconciliation, claim expiry, and treasury audit run
     // last so a slow or failing reward RPC cannot hold media, job recovery,
     // Study retention, or Study/Karaoke maintenance. Failures remain isolated
     // and visible to the scheduler. It never submits or retries a payment.
-    try {
-      await maintainWeb2Rewards(env, config, deployment, ports);
-    } catch (error) {
-      errors.push(error);
-    }
-    errors.push(...await drawing);
-    if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
-    if (errors.length) throw errors[0];
+    ...await run("rewards", () => maintainWeb2Rewards(env, config, deployment, ports)),
+    ...await drawing,
+  ]);
+}
+
+export async function communityScheduled(
+  env: CommunityEnv,
+  provided?: CommunityDependencies,
+  /** The scheduler's own clock for each job. Without it every job runs now. */
+  jobs?: ScheduledJobs,
+) {
+  const deployment=provided?.deployment??deploymentProfile(env);
+  if (isWeb2Deployment(deployment)) {
+    const run: ScheduledJobs["run"] = async (job, work, pause, dueAgainMs) =>
+      jobs ? jobs.run(job, work, pause, dueAgainMs) : work().then(() => [], (error: unknown) => [error]);
+    const report = (all: unknown[]) => {
+      // One cause, such as a missing table, can stop several jobs. Say it once.
+      const errors = all.filter((error, at) => !(error instanceof Error) || error instanceof AggregateError ||
+        all.findIndex((other) => other instanceof Error && other.message === error.message) === at);
+      if (errors.length > 1) throw new AggregateError(errors, "community_scheduled_failed");
+      if (errors.length) throw errors[0];
+    };
+    const ports = provided??dependencies(env);
+    let config: CommunityConfig | undefined;
+    // Nothing starts without fresh authority, so this one is asked for again at
+    // once and for longer, and on every tick after that.
+    const authority = await run("authority", async () => {
+      const read = await freshAuthority(ports,deployment)();
+      insist(read.schema === "pirate.community-config/4" && read.communityId === deployment.directoryProfile.communityId &&
+        read.app.origin === deployment.origin, "community_configuration_changed", 503);
+      config = read;
+    }, () => urgent, 0);
+    if (!config) return report(authority);
+    await maintainWeb2Community(env, deployment, ports, config, provided, run, report);
     return;
   }
   const failures: unknown[] = [];
@@ -3942,12 +3979,20 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
     now,
   });
 }
+const scheduledJobs = new ScheduledJobs();
+/** Less than the minute between two ticks, or two rounds in a long one. */
+const WARM_NOT_BEFORE_MS = 45_000;
+let warmedAt = -Infinity;
 /** The scheduler tick of an entry point: maintenance, and warm public answers. */
 export async function communityTick(env: CommunityEnv) {
   const deployment = deploymentProfile(env),
-    maintenance = () => communityScheduled(env);
+    maintenance = () => communityScheduled(env, undefined, scheduledJobs);
   if (!isWeb2Deployment(deployment)) return maintenance();
   await warmDuring(maintenance, async () => {
+    // A tick that is repeated for one failed job does not prove the page again.
+    const now = Date.now();
+    if (now >= warmedAt && now - warmedAt < WARM_NOT_BEFORE_MS) return;
+    warmedAt = now;
     await warmPublicResults(
       (path, waitUntil) =>
         communityFetch(new Request(deployment.origin + path), {

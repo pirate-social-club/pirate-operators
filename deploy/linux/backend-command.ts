@@ -55,16 +55,16 @@ export async function scanSessionDescendants(
 }
 
 export async function runOwnedCommand(input:OwnedCommandInput) {return runCommand(input);}
-export async function runCurrentAuthorityCommand(input:OwnedCommandInput,assertCurrent:()=>Promise<void>){
+export async function runCurrentAuthorityCommand(input:OwnedCommandInput,assertCurrent:()=>Promise<unknown>){
   assert(typeof assertCurrent==="function","actual_current_effect_authority_required");
   return runCommand(input,assertCurrent);
 }
-async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<void>) {
+async function runCommand(input:OwnedCommandInput,assertCurrent?:()=>Promise<unknown>) {
   const began = performance.now(), wait: { what: "answer" | "disk" } = { what: "disk" }, progress = input.progress;
   const ticker = progress && setInterval(() => progress.waiting(wait.what, performance.now() - began), progress.everyMs);
   try { return await runBoundedCommand(input, wait, assertCurrent); } finally { clearInterval(ticker); }
 }
-async function runBoundedCommand(input:OwnedCommandInput,wait:{what:"answer"|"disk"},assertCurrent?:()=>Promise<void>) {
+async function runBoundedCommand(input:OwnedCommandInput,wait:{what:"answer"|"disk"},assertCurrent?:()=>Promise<unknown>) {
   await input.lease.assertHeld(); assert(!input.signal.aborted,"native_effect_cancelled");
   assert(!input.completedMetadataChild || !assertCurrent,"metadata_completion_cannot_authorize_mutation");
   assert(!input.completedArtifactChild || (!assertCurrent && !input.keyMaterial),"artifact_completion_cannot_authorize_mutation_or_keys");
@@ -193,22 +193,26 @@ async function runBoundedCommand(input:OwnedCommandInput,wait:{what:"answer"|"di
         `backend_live_child_identity_unproved reason=${reason} terminal=${terminal} exitCode=${child.exitCode ?? "null"} signalCode=${child.signalCode ?? "null"}${detail}`,
       );
     }
-    await input.lease.record(input.name + "-launch", { executable: input.executable, argv: input.argv, owned,
+    // The record is written while the command runs. If it cannot be saved the
+    // command is stopped, and no key is handed over before it is saved.
+    const recorded = input.lease.record(input.name + "-launch", { executable: input.executable, argv: input.argv, owned,
       ...(owned?{}:{completedBeforeNativeObservation:true,childPid:child.pid}) });
+    void recorded.catch(() => {}); // The same failure is awaited below.
     timer = setTimeout(() => interrupt(() => { timedOut = true; }), input.seconds * 1000);
     input.signal.addEventListener("abort", cancel, { once: true });
     if (input.signal.aborted) cancel();
     if (input.keyMaterial) {
+      await recorded;
       assert.equal(input.keyMaterial.byteLength, 32);
       const copy = Buffer.from(input.keyMaterial), pipe = child.stdio[3] as Writable;
       try { await new Promise<void>((resolve, reject) => { pipe.once("error", reject); pipe.end(copy, resolve); }); }
       finally { copy.fill(0); }
     }
-    const result = await exit;
+    const result = await Promise.race([exit, recorded.then(() => exit)]);
     // Nothing is left to stop, however long saving the evidence takes.
     clearTimeout(timer); clearTimeout(killTimer);
-    await stdout.sync(); await stderr.sync();
-    const descendants = await scanSessionDescendants(owned?.hostSession ?? child.pid!);
+    const [descendants] = await Promise.all([scanSessionDescendants(owned?.hostSession ?? child.pid!),
+      stdout.sync(), stderr.sync(), recorded]);
     const facts = { ...result, timedOut, cancelled, owned, descendants,
       ...(owned?{}:{completedBeforeNativeObservation:true,childPid:child.pid}),
       custodyUncertain: custodyError !== undefined || descendants.length > 0 };

@@ -1,10 +1,11 @@
 #!/usr/bin/python3 -IB
 """Upgrade the community on this server to a downloaded release.
 
-    sudo community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--check] [--site NAME]
+    sudo community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--names] [--check] [--site NAME]
 
 RELEASE_FOLDER holds the six files of the release. RELEASE_DIGEST is the digest
-from the release page. --check prepares and shows the upgrade and stops nothing.
+from the release page. --names first opens a page where the owner adds a Handshake
+name or an ENS name, which the upgrade then brings. --check prepares and shows the upgrade and stops nothing.
 --site is needed only if the server has more than one community.
 
 Repeat the same command after any interruption. Exit codes: 0 done, 1 refused and
@@ -31,7 +32,7 @@ LIBRARY, COMMAND = Path("/usr/local/lib/community-upgrade"), Path("/usr/local/sb
 SOURCE = "source/deploy/linux/"
 NAME = "web2-upgrade-host-cli.py"
 ROUNDS = 6  # What the boot unit tries after one start of the server.
-USAGE = "community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--check] [--site NAME]"
+USAGE = "community-upgrade RELEASE_FOLDER RELEASE_DIGEST [--names] [--check] [--site NAME]"
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", "web2-release-shipment-cli.py"}
 UNSAFE = re.compile(r"""[\s"'`$%;&|<>\\*?\[\]{}()\x00-\x1f\x7f]""")  # The boot unit names the folder.
 
@@ -46,7 +47,7 @@ def arguments(argv):
     argv = list(argv)
     while argv:
         word = argv.pop(0)
-        if word in ("--check", "--continue"):
+        if word in ("--names", "--check", "--continue"):
             flags.add(word)
         elif word == "--site" and argv:
             site = argv.pop(0)
@@ -197,15 +198,15 @@ def upgrade(folder, digest, flags, site):
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
-        if "--check" in flags and begun:
-            raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat without --check: {shlex.join(command)}")
+        if flags & {"--check", "--names"} and begun:
+            raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(command)}")
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
                 h.done.pop("refused", None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
-            prepare.all()
+            prepare.all("--names" in flags)
             if "--check" in flags:
                 say(status="checked", next="Nothing was stopped. Repeat without --check to ask the owner and upgrade.")
                 return 0

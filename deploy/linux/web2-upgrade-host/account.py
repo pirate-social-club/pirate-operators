@@ -103,6 +103,8 @@ def files(args):
             pass
         with os.fdopen(os.dup(int(args[2])), "rb") if len(args) == 3 else sys.stdin.buffer as source:
             write(path, pinned_chunks(source, args[1]))
+    elif action == "forget":
+        path.unlink(missing_ok=True)
     elif action == "aside":  # Only a file that is not complete JSON.
         if os.path.lexists(path):
             with regular(path) as f:

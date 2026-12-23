@@ -106,7 +106,7 @@ export function paymentTransition(state: PaymentState, event: Event): PaymentSta
       // Keep the last verified answer visible during repeat checks without flicker.
       return {
         ...state,
-        last: state.last.kind === "verified" ? state.last : { kind: "idle" },
+        last: event.automatic || state.last.kind === "verified" ? state.last : { kind: "idle" },
         inFlight: event.automatic ? "auto" : "manual",
       };
     case "cancelled":
@@ -164,20 +164,21 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
   const result = last.kind === "verified" ? last.result : undefined;
   const open = quote === "open" && purchase.kind === "none";
   const error = last.kind === "failed" ? last.message
-    : last.kind === "stale" ? "Verify the purchase again to refresh the storage check." : "";
+    : last.kind === "stale" ? "Checked a while ago. Check again before you go live." : "";
   const message = () => {
     if (purchase.kind === "submitted") {
       if (purchase.display.source === "server") {
         return purchase.display.phase === "expired"
           ? "The quote has expired. Check your purchase before paying again."
-          : "The purchase hasn’t been found yet. Don’t pay again. Check again shortly.";
+          // Without a hash only the wallet can say whether anything was sent.
+          : purchase.tx ? "Not found yet. Don’t pay again." : "Check your wallet. Don’t pay again.";
       }
       if (purchase.display.source === "receipt") {
         if (purchase.display.outcome === "mined")
-          return "Purchase mined. Verify it to confirm storage.";
+          return "Purchase mined. Don’t pay again.";
         if (purchase.display.outcome === "reverted")
           return "The purchase reverted. Check the transaction and payment status before starting a new order.";
-        return "Purchase sent. Check again after it confirms.";
+        return "Checking your payment. Don’t pay again.";
       }
       return purchase.tx
         ? "This browser already submitted a purchase. Don’t pay again."
@@ -201,6 +202,15 @@ export function paymentView({ purchase, last, inFlight, quote }: PaymentState) {
     recorded: purchase.kind === "recorded" || purchase.kind === "released" ? purchase.tx : undefined,
     ready: result?.phase === "ready" ? result : undefined,
     checking,
+    answered: result !== undefined,
+    sent: purchase.kind !== "none",
+    /** Something was sent and only the service can say what became of it. */
+    follow: purchase.kind !== "none" && purchase.kind !== "released" &&
+      !(purchase.kind === "submitted" && purchase.receipt === "reverted") &&
+      result?.phase !== "ready" && last.kind !== "stale",
+    /** The message already says why the check cannot go further by itself. */
+    unclear: purchase.kind === "missing" ||
+      (purchase.kind === "submitted" && purchase.display.source === "server" && purchase.display.phase === "expired"),
     showReview: open || purchase.kind === "submitted",
     canPay: open && !manualChecking && !error,
     canCheck: ((open && !error) || canCheckReceipt) && !manualChecking,

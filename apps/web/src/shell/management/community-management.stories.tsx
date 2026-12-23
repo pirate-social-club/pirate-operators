@@ -34,9 +34,11 @@ interface FixtureProps {
   unfinished?: boolean;
   /** A payment that may be out. */
   checking?: boolean;
+  /** What looking for it answers. */
+  found?: RewardOutcome;
   /** Another task's payment is still open. */
   blocked?: boolean;
-  /** Checking and cancelling never answer, to hold the screen while one is out. */
+  /** Cancelling never answers, to hold the screen while it is out. */
   slow?: boolean;
   /** Some recordings behind the queue have been removed. */
   someGone?: boolean;
@@ -138,8 +140,7 @@ function ManagementFixture(props: FixtureProps) {
           if (outcome === "done") setTasks((items) => items.filter((item) => item.id !== task.id));
           return Promise.resolve(outcome);
         },
-        onCheck: async () => (props.slow ? new Promise<never>(() => {}) : "uncertain"),
-        onResend: async () => "uncertain",
+        onCheck: async () => props.found ?? "uncertain",
         onCancel: async (task) => {
           if (props.slow) await new Promise(() => {});
           setTasks((items) =>
@@ -322,7 +323,7 @@ export const PaymentUncertain: Story = {
     await expect(page.queryByRole("button", { name: "Pay $3" })).not.toBeInTheDocument();
     await userEvent.click(page.getByRole("button", { name: "Close" }));
     await userEvent.click(await page.findByRole("button", { name: /Checking payment/ }));
-    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
+    await expect(await page.findByRole("heading", { name: "Checking this payment" })).toBeVisible();
     await expect(page.queryByRole("button", { name: "Pay $3" })).not.toBeInTheDocument();
     await expect(args.onPay).toHaveBeenCalledOnce();
   },
@@ -443,25 +444,28 @@ export const PaymentBlocked: Story = {
   },
 };
 
+/** It looks for the payment by itself; only cancelling is left to do. */
 export const StillChecking: Story = {
   args: { checking: true },
   play: async ({ canvasElement }) => {
     const page = whole(canvasElement);
     await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
-    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
-    await expect(await page.findByText("Still checking.")).toBeVisible();
+    await expect(await page.findByRole("heading", { name: "Checking this payment" })).toBeVisible();
+    await expect(page.queryByRole("button", { name: /^(Check|Send) again$/ })).not.toBeInTheDocument();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeEnabled();
   },
 };
 
-export const CheckingNow: Story = {
-  args: { checking: true, slow: true },
+/** The check stopped with a reason. It goes on quietly behind this screen. */
+export const CheckStopped: Story = {
+  args: { checking: true, found: "wrong_account" },
   play: async ({ canvasElement }) => {
     const page = whole(canvasElement);
     await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
-    await userEvent.click(await page.findByRole("button", { name: "Check again" }));
-    await expect(await page.findByRole("button", { name: "Checking" })).toBeDisabled();
-    await expect(page.getByRole("button", { name: "Send again" })).toBeDisabled();
-    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeDisabled();
+    await expect(await page.findByRole("heading", { name: "Couldn’t confirm the payment" })).toBeVisible();
+    await expect(page.getByText("Wrong account. Open the payout account in your wallet.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Check again" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Cancel payment" })).toBeEnabled();
   },
 };
 
