@@ -7,7 +7,8 @@ import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.t
 // before any effect. The page keeps the observation cadence and deadline for
 // the same step, moves on at once when the other client has advanced the
 // stage, and stops a one-shot step that keeps being refused. Ordinary
-// recovery then sends exactly one registration.
+// recovery then sends exactly one registration. Two real tabs on one step
+// must both reach the host, whichever of them is refused first.
 
 type Fixture = Awaited<ReturnType<typeof hostedWizardFixture>>;
 
@@ -96,6 +97,47 @@ test("sustained contention keeps the observation cadence and deadline; ordinary 
     await expect(page.getByRole("heading", { level: 1, name: "Registering your community" })).toBeVisible();
     await expect.poll(() => f.broadcasts()).toBe(1);
     expect([f.applies(), installs.sent.length, redeems.sent.length]).toEqual([1, 0, 0]);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("two tabs on the same step both reach the host within a few rounds", async ({ page, context }, info) => {
+  test.setTimeout(120000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ scriptedInstallation: true });
+  try {
+    // The host stays unavailable, so neither tab can leave the step.
+    await lostApply(f);
+    f.reportInstallationUnavailable(true);
+    await f.send("installation-observe", {});
+    // Both first requests leave together on the same revision, so one is
+    // refused. A slow connection then keeps the tabs' rounds overlapping.
+    let arrived = 0;
+    let release = () => {};
+    const bothArrived = new Promise<void>((resolve) => (release = resolve));
+    await context.route("**/api/web2/installation-observe", async (route) => {
+      if (++arrived === 2) release();
+      await bothArrived;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await route.continue().catch(() => {});
+    });
+    const second = await context.newPage();
+    const tabs = [page, second].map((tab) => ({ tab, observe: record(tab, "installation-observe") }));
+    await Promise.all(tabs.map(({ tab }) => open(tab, f)));
+    // Twice each: one early success must not hide a tab that is then shut out.
+    const reachedTwice = ({ observe }: (typeof tabs)[number]) => observe.statuses.filter((s) => s === 200).length >= 2;
+    await expect.poll(() => tabs.every(reachedTwice), { timeout: 60000 }).toBe(true);
+    await info.attach("two-tab-rounds.json", {
+      body: JSON.stringify(tabs.map(({ observe }) => observe), null, 2),
+      contentType: "application/json",
+    });
+    for (const { observe } of tabs) expect(observe.statuses.indexOf(200) + 1).toBeLessThanOrEqual(6);
+    // Without a refusal the tabs never competed.
+    expect(tabs.some(({ observe }) => observe.statuses.includes(409))).toBe(true);
+    expect([f.applies(), f.redeemDeliveries(), f.broadcasts()]).toEqual([1, 0, 0]);
   } finally {
     await f.close();
     process.chdir(previous);
