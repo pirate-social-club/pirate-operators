@@ -269,13 +269,23 @@ test("a rate limit told in one error instead of the list is retried like status 
 });
 
 test("a status that says nothing about batches fails the batch and is not repeated by single reads", async (t) => {
-  for (const status of [401, 402, 403, 404, 407, 408]) {
+  for (const status of [401, 402, 403, 404, 408]) {
     const rpc = await node(t, () => ({ status, body: "{}" }));
     const client = megaethReadClient(undefined, rpc.url, true);
     const results = await Promise.allSettled([1, 2, 3].map((n) => client.getBalance({ address: account(n) })));
     assert.deepEqual(results.map(({ status }) => status), ["rejected", "rejected", "rejected"]);
     assert.deepEqual(rpc.requests.map(({ batch }) => batch), [true]);
   }
+});
+
+// Node's fetch never delivers status 407. It fails like a lost connection, and
+// a read is sent again after that.
+test("status 407 arrives as a network failure: the batch is retried and never split into single reads", async (t) => {
+  const rpc = await node(t, () => ({ status: 407, body: "{}" }));
+  const client = megaethReadClient(undefined, rpc.url, true);
+  const results = await Promise.allSettled([1, 2, 3].map((n) => client.getBalance({ address: account(n) })));
+  assert.deepEqual(results.map(({ status }) => status), ["rejected", "rejected", "rejected"]);
+  assert.deepEqual(rpc.requests.map(({ batch }) => batch), [true, true, true]);
 });
 
 test("any other single error instead of the list fails every read", async (t) => {
