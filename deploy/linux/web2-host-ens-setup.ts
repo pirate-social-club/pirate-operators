@@ -1,12 +1,15 @@
-/** Makes the ENS admission of a first installation, before the host signs its
- * policy. It reads the name once, packs the release's own page for this
- * community and signs both with the host key. It never contacts Filebase,
- * creates no IPNS key and publishes nothing: the owner does that later. */
+/** Makes the ENS admission of a first installation or of an upgrade, before the
+ * host signs its policy. It packs the release's own page for this community and
+ * signs it with the host key. It never contacts Filebase, creates no IPNS key
+ * and publishes nothing: the owner does that later. An upgrade only reads the
+ * installed admission, because the server renews that page until then. */
 import { execFile } from "node:child_process";
 import { chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { Web2EnsMirrorConfig } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
+import {
+  canonicalBareIpnsKey, validateEnsMirrorConfig, type Web2EnsMirrorConfig,
+} from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { canonical, insist, object } from "../../packages/community/common.ts";
 import { hash, privateDirectory } from "./backend-state.ts";
 import { readPrivateJSON } from "./installed-records.ts";
@@ -18,20 +21,77 @@ import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
 
 const INVENTORY = "listener/inventory.json", PACKER = "listener/pack-listener.mjs";
 
-export interface HostEnsRequest extends HostEnsNameRequest {
+export interface HostEnsRequest extends Omit<HostEnsNameRequest, "ensName"> {
+  /** An upgrade can leave the name out, and then the installed one stays. */
+  ensName?: string;
   hostname: string;
-  communityId: string;
+  /** An upgrade can leave it out, because the installed admission names it. */
+  communityId?: string;
   /** The installed release and its reviewed file list. */
   release: string;
   bootstrap: string;
   issuerDir: string;
   /** A private folder. Each different request gets its own folder inside. */
   directory: string;
+  /** The signed admission of the site that is upgraded. publishedIpns is the key
+   * in the server's own record, which nobody signed. */
+  installed?: { admissionFile: string; publishedIpns?: string };
 }
 
 export type HostEnsSetup =
   | Exclude<HostEnsName, { state: "ready" }>
-  | { state: "ready"; ensName: string; content: "none" | "ipns" | "other"; admissionFile: string; rootCid: string };
+  | {
+      state: "ready";
+      /** Absent if the installed admission left the name to the owner. */
+      ensName?: string;
+      /** Where the name points. Absent if Ethereum was not asked or did not answer. */
+      content?: "none" | "ipns" | "other";
+      admissionFile: string;
+      rootCid: string;
+      /** The server's key, which this admission fixes for the first time. The
+       * approver has to see it. ipnsChecked says if the owner's name uses it. */
+      newlyFixedIpns?: string;
+      ipnsChecked?: boolean;
+    };
+
+type Chosen = { config: Web2EnsMirrorConfig; communityId: string } &
+  Omit<Extract<HostEnsSetup, { state: "ready" }>, "state" | "admissionFile" | "rootCid">;
+
+/** The settings of the installed page. The choices cannot move it to another
+ * name or key, only to another Ethereum address. */
+async function installedChoice(
+  request: HostEnsRequest & { installed: NonNullable<HostEnsRequest["installed"]> },
+  origin: string,
+  readName: (request: HostEnsNameRequest) => Promise<HostEnsName>,
+): Promise<Chosen> {
+  const { installationId, installed, ensKey } = request;
+  const { trust } = await readWeb2HostIssuerPublic(request.issuerDir);
+  const saved = await readSignedWeb2EnsMirrorAdmission({ admissionFile: installed.admissionFile, optional: false, trust,
+    installationId, canonicalOrigin: origin });
+  insist(saved, "host_setup_ens_admission_changed");
+  const before = saved.ensConfig, communityId = saved.receipt.expectedCommunityId;
+  insist(request.communityId === undefined || request.communityId.toLowerCase() === communityId.toLowerCase(),
+    "host_setup_ens_admission_changed");
+  insist(request.ensName === undefined || request.ensName === before.ens, "host_setup_ens_name_installed");
+  const recorded = installed.publishedIpns;
+  if (recorded !== undefined)
+    insist(canonicalBareIpnsKey(recorded, "host_setup_ens_key_invalid") === recorded, "host_setup_ens_key_invalid");
+  const ipns = before.expectedIpns ?? recorded;
+  insist(recorded === undefined || recorded === ipns, "host_setup_ens_key_installed");
+  insist(!ensKey || (ensKey.label === before.keyLabel && ensKey.ipns === ipns), "host_setup_ens_key_installed");
+  const config = validateEnsMirrorConfig({ ...before, rpcUrl: request.ensRpcUrl ?? before.rpcUrl,
+    ...(ipns ? { expectedIpns: ipns, allowCreate: false } : {}) });
+  const chosen: Chosen = { config, communityId, ...(before.ens ? { ensName: before.ens } : {}) };
+  if (before.expectedIpns || !ipns) return chosen;
+
+  // The first installation could not fix the key, because it did not exist. The
+  // service can write its own record, but only the owner can change the name.
+  const fixed = { ...chosen, newlyFixedIpns: ipns, ipnsChecked: false };
+  if (!before.ens) return fixed;
+  const name = await readName({ installationId, ensName: before.ens, ensKey: { label: before.keyLabel, ipns }, ensRpcUrl: config.rpcUrl });
+  insist(name.state === "ready" || name.state === "rpc_unavailable", "host_setup_ens_key_installed");
+  return name.state === "ready" ? { ...fixed, content: name.content, ipnsChecked: name.content === "ipns" } : fixed;
+}
 
 export async function prepareHostEns(
   request: HostEnsRequest,
@@ -41,11 +101,17 @@ export async function prepareHostEns(
   const inventorySha256 = bootstrap.files[INVENTORY], packerSha256 = bootstrap.files[PACKER];
   insist(inventorySha256 && packerSha256, "host_setup_ens_page_not_in_release");
   insist(bootstrap.root === request.release, "host_setup_ens_page_changed");
-  const name = await readName(request);
-  if (name.state !== "ready") return name;
-
-  const { ensName, content, config } = name, { installationId, communityId, issuerDir } = request;
-  const origin = "https://" + request.hostname;
+  const { installationId, issuerDir, installed } = request, origin = "https://" + request.hostname;
+  let chosen: Chosen;
+  if (installed) chosen = await installedChoice({ ...request, installed }, origin, readName);
+  else {
+    const { ensName, communityId } = request;
+    insist(ensName !== undefined && communityId !== undefined, "host_setup_ens_name_invalid");
+    const name = await readName({ ...request, ensName });
+    if (name.state !== "ready") return name;
+    chosen = { config: name.config, communityId, ensName: name.ensName, content: name.content };
+  }
+  const { config, communityId, ...told } = chosen;
   await privateDirectory(request.directory);
   // The name of the folder covers every input, so another choice never reuses it.
   const folder = join(request.directory, hash(canonical({ config: { ...config }, origin, communityId, inventorySha256, packerSha256,
@@ -59,7 +125,7 @@ export async function prepareHostEns(
       saved.receipt.expectedCommunityId.toLowerCase() === communityId.toLowerCase() &&
       saved.receipt.sourceCommit === bootstrap.sourceHead && saved.carFile === carFile, "host_setup_ens_admission_changed");
     await readAdmittedCar(saved);
-    return { state: "ready" as const, ensName, content, admissionFile, rootCid: saved.receipt.rootCid };
+    return { state: "ready" as const, ...told, admissionFile, rootCid: saved.receipt.rootCid };
   };
   const finished = await read();
   if (finished) return finished;

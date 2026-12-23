@@ -38,7 +38,8 @@ export async function ensHost(t: { after(done: () => Promise<void>): void }) {
   await writeFile(at("release/listener/pack-listener.mjs"), packer);
   await writeFile(at("release/listener/inventory.json"), inventory);
   const { trust } = await initWeb2HostIssuer({ issuerDir: at("keys/issuer"), keyId: "host", excludeRoots: [at("state")] });
-  const bootstrap = (files: Record<string, string>) => writeFile(at("bootstrap.json"), JSON.stringify({ root: at("release"), sourceHead, files }), { mode: 0o600 });
+  const bootstrap = (files: Record<string, string>, head = sourceHead) =>
+    writeFile(at("bootstrap.json"), JSON.stringify({ root: at("release"), sourceHead: head, files }), { mode: 0o600 });
   const files = { "listener/inventory.json": hash(inventory), "listener/pack-listener.mjs": hash(packer) };
   await bootstrap(files);
   const request = { installationId, hostname, ensName: "community-test.eth", communityId, release: at("release"), bootstrap: at("bootstrap.json"),
