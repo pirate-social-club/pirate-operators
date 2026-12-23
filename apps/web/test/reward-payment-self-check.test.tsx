@@ -80,7 +80,8 @@ async function mount(patch: Partial<RewardPayment>) {
     ),
     host,
   );
-  for (let turn = 0; turn < 5; turn += 1) await pass(0);
+  await pass(0);
+  await pass(0);
   return {
     calls,
     sign,
@@ -96,8 +97,9 @@ const LOOK = "/payments/payment-prepared-1/reconcile";
 
 test("an unclear payment is looked for until it is found, and only read", async () => {
   const page = await mount({});
-  expect(page.calls).toEqual([LOOK]);
   expect(page.checking()).toBe(true);
+  await pass(2_000);
+  expect(page.calls).toEqual([LOOK]);
   expect(page.text()).not.toContain("Check account proof");
   await pass(10_000);
   expect(page.calls.length).toBeGreaterThanOrEqual(3);
