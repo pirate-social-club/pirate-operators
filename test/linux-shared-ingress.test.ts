@@ -252,7 +252,7 @@ test("an early Caddy exit costs only the redirect, and a slow Caddy costs nothin
   /** Caddy behind a script that acts only on the shared configuration. */
   const start = async (label: string, shared: string, assertCurrent = () => f.lease.assertHeld()) => {
     const executable = join(f.root, label);
-    await writeFile(executable, `#!/bin/sh\necho >> ${executable}.launched\ncase "$3" in /proc/self/fd/6) ${shared};; esac\nexec ${f.ingress.executable} "$@"\n`, { mode: 0o700 });
+    await writeFile(executable, `#!/bin/sh\necho start >> ${executable}.launched\ncase "$3" in /proc/self/fd/6) ${shared};; esac\nexec ${f.ingress.executable} "$@"\n`, { mode: 0o700 });
     pids.length = logged.length = phases.length = 0;
     const edge = await startPublicIngress({ ...f.ingress, hnsRedirect, executable, executableSha256: hash(await readFile(executable)),
       configurationFile: join(f.root, "config", label) }, {
