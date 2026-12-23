@@ -6,6 +6,7 @@ import { create as createDigest } from "multiformats/hashes/digest";
 import {
   concatHex,
   encodeAbiParameters,
+  encodeErrorResult,
   encodeFunctionData,
   parseAbi,
   toHex,
@@ -14,17 +15,23 @@ import {
 import { namehash } from "viem/ens";
 import {
   checkEnsContent,
+  readEnsContent,
   type CheckEnsContentInput,
 } from "../apps/community-wizard/server/ens-listener.ts";
+import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
 
-const ENS_REGISTRY = "0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e";
+const UNIVERSAL_RESOLVER = "0xeeeeeeee14d718c2b47d9923deab1335e144eeee";
 const RESOLVER_ADDRESS = "0x231b0ee14048e9dccd1d247744d114a4eb5e8e63";
 const SAFE_BLOCK_HASH = ("0x" + "ab".repeat(32)) as Hex;
 const SAFE_BLOCK_NUMBER: Hex = "0x14d2000";
 const RPC_URL = "https://eth-mainnet.example/v2/RPC_SECRET_TOKEN_XYZ";
 
-const REGISTRY_ABI = parseAbi([
-  "function resolver(bytes32 node) view returns (address)",
+const UNIVERSAL_RESOLVER_ABI = parseAbi([
+  "function resolve(bytes name, bytes data) view returns (bytes, address)",
+  "error ResolverNotFound(bytes name)",
+  "error ResolverNotContract(bytes name, address resolver)",
+  "error UnsupportedResolverProfile(bytes4 selector)",
+  "error ResolverError(bytes errorData)",
 ]);
 const RESOLVER_ABI = parseAbi([
   "function contenthash(bytes32 node) view returns (bytes)",
@@ -71,15 +78,29 @@ function baseInput(
   };
 }
 
+function dnsEncode(name: string): Hex {
+  const labels = name.split(".").map((label) => new TextEncoder().encode(label));
+  return toHex(Uint8Array.from([...labels.flatMap((label) => [label.byteLength, ...label]), 0]));
+}
+
+type RpcError = { code: number; message: string; data?: unknown };
+const reverted = (data?: unknown): RpcError =>
+  ({ code: 3, message: "execution reverted", ...(data === undefined ? {} : { data }) });
+const notFound = (name: string) =>
+  encodeErrorResult({ abi: UNIVERSAL_RESOLVER_ABI, errorName: "ResolverNotFound", args: [dnsEncode(name)] });
+
+/** Ethereum as this check may see it. Only the Universal Resolver answers, so a
+ * question to the registry of ENSv1 or to any other contract fails the test. */
 function createEnsRpcMock(options: {
   chainId?: Hex;
   safeBlock?: { number: Hex; hash: Hex } | null;
-  resolver?: Hex;
-  resolverError?: { code: number; message: string; data?: Hex };
   contenthash?: Hex;
-  contenthashError?: { code: number; message: string; data?: Hex };
-  rawContenthashResult?: Hex;
-  onCall?: (method: string, params: unknown[]) => void;
+  /** What the name's own resolver returned, before it is wrapped. */
+  resolverReply?: Hex;
+  resolver?: Hex;
+  rawResult?: unknown;
+  error?: RpcError;
+  onCall?: (to: string, data: Hex) => void;
 } = {}): typeof fetch {
   return async (input, init) => {
     const req = input instanceof Request ? input : new Request(input, init);
@@ -92,56 +113,33 @@ function createEnsRpcMock(options: {
       params: unknown[];
     };
     assert.equal(body.jsonrpc, "2.0");
-    options.onCall?.(body.method, body.params);
-
-    if (body.method === "eth_chainId") {
-      return json({ jsonrpc: "2.0", id: body.id, result: options.chainId ?? "0x1" });
-    }
+    const reply = (row: { result: unknown } | { error: unknown }) =>
+      json({ jsonrpc: "2.0", id: body.id, ...row });
+    if (body.method === "eth_chainId") return reply({ result: options.chainId ?? "0x1" });
     if (body.method === "eth_getBlockByNumber") {
       assert.deepEqual(body.params, ["safe", false]);
-      return json({
-        jsonrpc: "2.0",
-        id: body.id,
-        result:
-          options.safeBlock === undefined
-            ? { number: SAFE_BLOCK_NUMBER, hash: SAFE_BLOCK_HASH }
-            : options.safeBlock,
+      return reply({
+        result: options.safeBlock === undefined
+          ? { number: SAFE_BLOCK_NUMBER, hash: SAFE_BLOCK_HASH }
+          : options.safeBlock,
       });
     }
-    if (body.method === "eth_call") {
-      const [callObj, blockParam] = body.params as [{ to: string; data: Hex }, unknown];
-      assert.deepEqual(blockParam, {
-        blockHash: options.safeBlock?.hash ?? SAFE_BLOCK_HASH,
-        requireCanonical: true,
-      });
-      if (callObj.to.toLowerCase() === ENS_REGISTRY) {
-        if (options.resolverError) {
-          return json({ jsonrpc: "2.0", id: body.id, error: options.resolverError });
-        }
-        return json({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: encodeAbiParameters(
-            [{ type: "address" }],
-            [options.resolver ?? RESOLVER_ADDRESS],
-          ),
-        });
-      }
-      if (callObj.to.toLowerCase() === (options.resolver ?? RESOLVER_ADDRESS).toLowerCase()) {
-        if (options.contenthashError) {
-          return json({ jsonrpc: "2.0", id: body.id, error: options.contenthashError });
-        }
-        if (options.rawContenthashResult !== undefined) {
-          return json({ jsonrpc: "2.0", id: body.id, result: options.rawContenthashResult });
-        }
-        return json({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: encodeAbiParameters([{ type: "bytes" }], [options.contenthash ?? "0x"]),
-        });
-      }
-    }
-    throw new Error(`unexpected rpc method ${body.method}`);
+    assert.equal(body.method, "eth_call");
+    const [call, block] = body.params as [{ to: string; data: Hex }, unknown];
+    assert.deepEqual(block, { blockHash: SAFE_BLOCK_HASH, requireCanonical: true });
+    assert.equal(call.to.toLowerCase(), UNIVERSAL_RESOLVER);
+    options.onCall?.(call.to.toLowerCase(), call.data);
+    if (options.error) return reply({ error: options.error });
+    if ("rawResult" in options) return reply({ result: options.rawResult });
+    return reply({
+      result: encodeAbiParameters(
+        [{ type: "bytes" }, { type: "address" }],
+        [
+          options.resolverReply ?? encodeAbiParameters([{ type: "bytes" }], [options.contenthash ?? "0x"]),
+          options.resolver ?? RESOLVER_ADDRESS,
+        ],
+      ),
+    });
   };
 }
 
@@ -186,12 +184,7 @@ test("checkEnsContent returns found, missing, and elsewhere pinned by EIP-1898 s
       ens: "Pirate-Community.eth",
       fetcher: createEnsRpcMock({
         contenthash: KEY_A.contenthash,
-        onCall: (method, params) => {
-          if (method === "eth_call") {
-            const [callObj] = params as [{ to: string; data: Hex }];
-            ethCalls.push({ to: callObj.to.toLowerCase(), data: callObj.data });
-          }
-        },
+        onCall: (to, data) => ethCalls.push({ to, data }),
       }),
     }),
   );
@@ -199,19 +192,22 @@ test("checkEnsContent returns found, missing, and elsewhere pinned by EIP-1898 s
   assert.equal(found, "found");
   assert.deepEqual(ethCalls, [
     {
-      to: ENS_REGISTRY,
-      data: encodeFunctionData({ abi: REGISTRY_ABI, functionName: "resolver", args: [expectedNode] }),
-    },
-    {
-      to: RESOLVER_ADDRESS,
-      data: encodeFunctionData({ abi: RESOLVER_ABI, functionName: "contenthash", args: [expectedNode] }),
+      to: UNIVERSAL_RESOLVER,
+      data: encodeFunctionData({
+        abi: UNIVERSAL_RESOLVER_ABI,
+        functionName: "resolve",
+        args: [
+          dnsEncode("pirate-community.eth"),
+          encodeFunctionData({ abi: RESOLVER_ABI, functionName: "contenthash", args: [expectedNode] }),
+        ],
+      }),
     },
   ]);
 
   assert.equal(
     await checkEnsContent(
       baseInput({
-        fetcher: createEnsRpcMock({ resolver: "0x0000000000000000000000000000000000000000" }),
+        fetcher: createEnsRpcMock({ error: reverted(notFound("pirate-community.eth")) }),
       }),
     ),
     "missing",
@@ -262,7 +258,7 @@ test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and red
 
   const requestedUrls: string[] = [];
   const ccipMock = createEnsRpcMock({
-    contenthashError: {
+    error: {
       code: 3,
       message: "execution reverted: OffchainLookup",
       data: ("0x556f1830" + "00".repeat(64)) as Hex,
@@ -287,7 +283,7 @@ test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and red
     /ens_rpc_safe_block_unavailable/,
   );
   await assert.rejects(
-    () => checkEnsContent(baseInput({ fetcher: createEnsRpcMock({ rawContenthashResult: "0x" }) })),
+    () => checkEnsContent(baseInput({ fetcher: createEnsRpcMock({ rawResult: "0x" }) })),
     /ens_resolver_invalid_response/,
   );
 
@@ -313,7 +309,7 @@ test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and red
       checkEnsContent(
         baseInput({
           fetcher: createEnsRpcMock({
-            contenthashError: {
+            error: {
               code: 3,
               message: "execution reverted",
               data: ("0x08c379a0" + "00".repeat(32)) as Hex,
@@ -329,7 +325,7 @@ test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and red
       checkEnsContent(
         baseInput({
           fetcher: createEnsRpcMock({
-            contenthashError: {
+            error: {
               code: -32000,
               message: "execution reverted",
             },
@@ -344,7 +340,7 @@ test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and red
       checkEnsContent(
         baseInput({
           fetcher: createEnsRpcMock({
-            resolverError: {
+            error: {
               code: -32000,
               message: "header not found",
             },
@@ -366,316 +362,60 @@ test("checkEnsContent rejects non-mainnet, CCIP OffchainLookup, outages, and red
   );
 });
 
-const PARENT_EXTENDED_RESOLVER = "0x3071ad643ce4ed8b3d67b289845b45db82b068a4";
-const ERC165_ABI = parseAbi([
-  "function supportsInterface(bytes4 interfaceID) view returns (bool)",
-]);
-const EXTENDED_RESOLVER_ABI = parseAbi([
-  "function resolve(bytes name, bytes data) view returns (bytes)",
-]);
+// Every answer that is not a clear yes or no. ENS could still hold a record.
+const UNREAD: Array<[string, Parameters<typeof createEnsRpcMock>[0], RegExp]> = [
+  ["no resolver for another name", { error: reverted(notFound("other-name.eth")) }, /ens_rpc_call_failed/],
+  ["no resolver, with more bytes after it", { error: reverted(notFound("pirate-community.eth") + "00") }, /ens_rpc_call_failed/],
+  ["no resolver, only the selector", { error: reverted("0x77209fe8") }, /ens_rpc_call_failed/],
+  ["a refusal without its reason", { error: reverted() }, /ens_rpc_call_failed/],
+  ["a resolver that is no contract", { error: reverted(encodeErrorResult({ abi: UNIVERSAL_RESOLVER_ABI,
+    errorName: "ResolverNotContract", args: [dnsEncode("pirate-community.eth"), RESOLVER_ADDRESS] })) }, /ens_rpc_call_failed/],
+  ["a resolver without Content", { error: reverted(encodeErrorResult({ abi: UNIVERSAL_RESOLVER_ABI,
+    errorName: "UnsupportedResolverProfile", args: ["0xbc1c58d1"] })) }, /ens_rpc_call_failed/],
+  ["a resolver that failed", { error: reverted(encodeErrorResult({ abi: UNIVERSAL_RESOLVER_ABI,
+    errorName: "ResolverError", args: ["0x"] })) }, /ens_rpc_call_failed/],
+  ["a record outside Ethereum", { error: reverted("0x556f1830" + "00".repeat(64)) }, /ens_ccip_not_supported/],
+  ["an empty reply", { rawResult: "0x" }, /ens_resolver_invalid_response/],
+  ["no reply", { rawResult: null }, /ens_resolver_invalid_response/],
+  ["an empty reply of the resolver", { resolverReply: "0x" }, /ens_resolver_invalid_response/],
+  ["an empty record without a resolver", { resolver: "0x0000000000000000000000000000000000000000" }, /ens_resolver_invalid_response/],
+  ["a broken reply of the resolver", { resolverReply: "0x1234" }, /ens_resolver_invalid_response/],
+];
 
-function dnsEncode(name: string): Hex {
-  const enc = new TextEncoder();
-  const labels = name.split(".").map((l) => enc.encode(l));
-  const out = new Uint8Array(labels.reduce((n, b) => n + 1 + b.byteLength, 1));
-  let offset = 0;
-  for (const label of labels) {
-    out[offset] = label.byteLength;
-    out.set(label, offset + 1);
-    offset += 1 + label.byteLength;
+test("an answer that is not clear is never read as a name without a record", async () => {
+  for (const [label, options, pattern] of UNREAD)
+    await assert.rejects(() => checkEnsContent(baseInput({ fetcher: createEnsRpcMock(options) })), pattern, label);
+  // Some Ethereum services put the reason one level deeper, or in capitals.
+  const reason = notFound("pirate-community.eth");
+  for (const data of [{ data: reason }, "0x" + reason.slice(2).toUpperCase()])
+    assert.equal(await checkEnsContent(baseInput({ fetcher: createEnsRpcMock({ error: reverted(data) }) })), "missing");
+});
+
+test("a subname is asked for by its own full name", async () => {
+  const names: Hex[] = [];
+  const ens = "listen.pirate-community.eth";
+  assert.equal(await checkEnsContent(baseInput({ ens,
+    fetcher: createEnsRpcMock({ contenthash: KEY_A.contenthash, onCall: (_to, data) => names.push(data) }) })), "found");
+  assert.ok(names[0].includes(dnsEncode(ens).slice(2)) && names[0].includes(namehash(ens).slice(2)));
+});
+
+test("setup recognises the key of a name that exists only in ENSv2 and never allows a new one", async () => {
+  const request = { installationId: "test-installation", ensName: "pirate-community.eth" };
+  const setup = (options: Parameters<typeof createEnsRpcMock>[0], extra = {}) =>
+    hostEnsName({ ...request, ...extra }, (input) => readEnsContent({ ...input, fetcher: createEnsRpcMock(options) }));
+
+  assert.deepEqual(await setup({ contenthash: KEY_A.contenthash }),
+    { state: "key_not_named", ensName: request.ensName, ipns: KEY_A.ipns });
+  assert.deepEqual(await setup({ contenthash: KEY_A.contenthash }, { ensKey: { label: "listener", ipns: KEY_B.ipns } }),
+    { state: "key_differs", ensName: request.ensName, ipns: KEY_A.ipns });
+  const kept = await setup({ contenthash: KEY_A.contenthash }, { ensKey: { label: "listener", ipns: KEY_A.ipns } });
+  assert.ok(kept.state === "ready" && !kept.config.allowCreate && kept.config.expectedIpns === KEY_A.ipns);
+
+  for (const [label, options, pattern] of UNREAD) {
+    const unread = await setup(options);
+    assert.ok(unread.state === "rpc_unavailable", label);
+    assert.match(unread.reason, pattern, label);
   }
-  out[offset] = 0;
-  return toHex(out);
-}
-
-function createEnsip10RpcMock(options: {
-  resolversByNode: Record<string, Hex>;
-  supportsExtended?: boolean | "empty";
-  supportsError?: { code: number; message: string; data?: Hex };
-  extendedContenthash?: Hex;
-  rawExtendedResult?: Hex;
-  extendedOuterBytes?: Hex;
-  extendedError?: { code: number; message: string; data?: Hex };
-  onCall?: (to: string, data: Hex) => void;
-}): typeof fetch {
-  return async (input, init) => {
-    const req = input instanceof Request ? input : new Request(input, init);
-    assert.equal(req.method, "POST");
-    assert.equal(req.redirect, "manual");
-    const body = (await req.json()) as {
-      jsonrpc: string;
-      id: number;
-      method: string;
-      params: unknown[];
-    };
-    if (body.method === "eth_chainId") {
-      return json({ jsonrpc: "2.0", id: body.id, result: "0x1" });
-    }
-    if (body.method === "eth_getBlockByNumber") {
-      assert.deepEqual(body.params, ["safe", false]);
-      return json({
-        jsonrpc: "2.0",
-        id: body.id,
-        result: { number: SAFE_BLOCK_NUMBER, hash: SAFE_BLOCK_HASH },
-      });
-    }
-    if (body.method === "eth_call") {
-      const [callObj, blockParam] = body.params as [{ to: string; data: Hex }, unknown];
-      assert.deepEqual(blockParam, {
-        blockHash: SAFE_BLOCK_HASH,
-        requireCanonical: true,
-      });
-      const to = callObj.to.toLowerCase();
-      options.onCall?.(to, callObj.data);
-      if (to === ENS_REGISTRY) {
-        const queriedNode = ("0x" + callObj.data.slice(10)).toLowerCase();
-        const addr =
-          options.resolversByNode[queriedNode] ??
-          "0x0000000000000000000000000000000000000000";
-        return json({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: encodeAbiParameters([{ type: "address" }], [addr]),
-        });
-      }
-      if (callObj.data.toLowerCase().startsWith("0x01ffc9a7")) {
-        if (options.supportsError) {
-          return json({ jsonrpc: "2.0", id: body.id, error: options.supportsError });
-        }
-        if (options.supportsExtended === "empty") {
-          return json({ jsonrpc: "2.0", id: body.id, result: "0x" });
-        }
-        return json({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: encodeAbiParameters(
-            [{ type: "bool" }],
-            [options.supportsExtended ?? true],
-          ),
-        });
-      }
-      if (callObj.data.toLowerCase().startsWith("0x9061b923")) {
-        if (options.extendedError) {
-          return json({ jsonrpc: "2.0", id: body.id, error: options.extendedError });
-        }
-        if (options.rawExtendedResult !== undefined) {
-          return json({ jsonrpc: "2.0", id: body.id, result: options.rawExtendedResult });
-        }
-        const inner =
-          options.extendedOuterBytes ??
-          encodeAbiParameters([{ type: "bytes" }], [options.extendedContenthash ?? "0x"]);
-        return json({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: encodeAbiParameters([{ type: "bytes" }], [inner]),
-        });
-      }
-    }
-    throw new Error(`unexpected rpc method ${body.method}`);
-  };
-}
-
-test("checkEnsContent resolves absent leaf via nearest ENSIP-10 parent extended resolver at same canonical safe block", async () => {
-  const leafName = "community-alpha.eth";
-  const leafNode = namehash(leafName);
-  const ethNode = namehash("eth");
-  const calls: Array<{ to: string; data: Hex }> = [];
-
-  const found = await checkEnsContent(
-    baseInput({
-      ens: "Community-Alpha.eth",
-      fetcher: createEnsip10RpcMock({
-        resolversByNode: {
-          [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER,
-        },
-        extendedContenthash: KEY_A.contenthash,
-        onCall: (to, data) => calls.push({ to, data }),
-      }),
-    }),
-  );
-
-  assert.equal(found, "found");
-  const expectedContenthashCall = encodeFunctionData({
-    abi: RESOLVER_ABI,
-    functionName: "contenthash",
-    args: [leafNode],
-  });
-  assert.deepEqual(calls, [
-    {
-      to: ENS_REGISTRY,
-      data: encodeFunctionData({ abi: REGISTRY_ABI, functionName: "resolver", args: [leafNode] }),
-    },
-    {
-      to: ENS_REGISTRY,
-      data: encodeFunctionData({ abi: REGISTRY_ABI, functionName: "resolver", args: [ethNode] }),
-    },
-    {
-      to: PARENT_EXTENDED_RESOLVER,
-      data: encodeFunctionData({ abi: ERC165_ABI, functionName: "supportsInterface", args: ["0x9061b923"] }),
-    },
-    {
-      to: PARENT_EXTENDED_RESOLVER,
-      data: encodeFunctionData({
-        abi: EXTENDED_RESOLVER_ABI,
-        functionName: "resolve",
-        args: [dnsEncode(leafName), expectedContenthashCall],
-      }),
-    },
-  ]);
-
-  // 3LD stops at nearest non-zero parent without walking to .eth
-  const subName = "sub.community-alpha.eth";
-  const subNode = namehash(subName);
-  const nearestResolver = "0x1111111111111111111111111111111111111111";
-  const subCalls: Array<{ to: string; data: Hex }> = [];
-  const subFound = await checkEnsContent(
-    baseInput({
-      ens: subName,
-      fetcher: createEnsip10RpcMock({
-        resolversByNode: {
-          [leafNode.toLowerCase()]: nearestResolver,
-          [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER,
-        },
-        extendedContenthash: KEY_A.contenthash,
-        onCall: (to, data) => subCalls.push({ to, data }),
-      }),
-    }),
-  );
-  assert.equal(subFound, "found");
-  assert.equal(subCalls.length, 4);
-  assert.equal(subCalls[0].to, ENS_REGISTRY);
-  assert.equal(subCalls[1].to, ENS_REGISTRY);
-  assert.equal(subCalls[2].to, nearestResolver);
-  assert.equal(subCalls[3].to, nearestResolver);
-  assert.equal(
-    subCalls[3].data,
-    encodeFunctionData({
-      abi: EXTENDED_RESOLVER_ABI,
-      functionName: "resolve",
-      args: [
-        dnsEncode(subName),
-        encodeFunctionData({ abi: RESOLVER_ABI, functionName: "contenthash", args: [subNode] }),
-      ],
-    }),
-  );
-
-  // Absent leaf + parent extended resolver with wrong record -> elsewhere
-  assert.equal(
-    await checkEnsContent(
-      baseInput({
-        ens: leafName,
-        fetcher: createEnsip10RpcMock({
-          resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
-          extendedContenthash: KEY_B.contenthash,
-        }),
-      }),
-    ),
-    "elsewhere",
-  );
-
-  // Absent leaf + no resolver anywhere -> missing
-  assert.equal(
-    await checkEnsContent(
-      baseInput({
-        ens: subName,
-        fetcher: createEnsip10RpcMock({ resolversByNode: {} }),
-      }),
-    ),
-    "missing",
-  );
-
-  // Absent leaf + nearest parent does not support 0x9061b923 -> missing (no walk past nearest)
-  assert.equal(
-    await checkEnsContent(
-      baseInput({
-        ens: subName,
-        fetcher: createEnsip10RpcMock({
-          resolversByNode: {
-            [leafNode.toLowerCase()]: nearestResolver,
-            [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER,
-          },
-          supportsExtended: false,
-        }),
-      }),
-    ),
-    "missing",
-  );
-  assert.equal(
-    await checkEnsContent(
-      baseInput({
-        ens: leafName,
-        fetcher: createEnsip10RpcMock({
-          resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
-          supportsExtended: "empty",
-        }),
-      }),
-    ),
-    "missing",
-  );
-
-  // Absent leaf + extended resolver returns empty outer or empty inner contenthash -> missing
-  assert.equal(
-    await checkEnsContent(
-      baseInput({
-        ens: leafName,
-        fetcher: createEnsip10RpcMock({
-          resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
-          extendedOuterBytes: "0x",
-        }),
-      }),
-    ),
-    "missing",
-  );
-  assert.equal(
-    await checkEnsContent(
-      baseInput({
-        ens: leafName,
-        fetcher: createEnsip10RpcMock({
-          resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
-          extendedContenthash: "0x",
-        }),
-      }),
-    ),
-    "missing",
-  );
-
-  // Extended resolver OffchainLookup fails closed with ens_ccip_not_supported and zero gateway calls
-  const ccipUrls: string[] = [];
-  const ccipParentMock = createEnsip10RpcMock({
-    resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
-    extendedError: {
-      code: 3,
-      message: "execution reverted: OffchainLookup",
-      data: ("0x556f1830" + "00".repeat(64)) as Hex,
-    },
-  });
-  await assert.rejects(
-    () =>
-      checkEnsContent(
-        baseInput({
-          ens: leafName,
-          fetcher: async (input, init) => {
-            ccipUrls.push(input instanceof Request ? input.url : String(input));
-            return ccipParentMock(input, init);
-          },
-        }),
-      ),
-    /ens_ccip_not_supported/,
-  );
-  assert.equal(ccipUrls.every((u) => u === RPC_URL), true);
-
-  // Malformed extended resolver output fails closed with ens_resolver_invalid_response
-  await assert.rejects(
-    () =>
-      checkEnsContent(
-        baseInput({
-          ens: leafName,
-          fetcher: createEnsip10RpcMock({
-            resolversByNode: { [ethNode.toLowerCase()]: PARENT_EXTENDED_RESOLVER },
-            rawExtendedResult: "0x",
-          }),
-        }),
-      ),
-    /ens_resolver_invalid_response/,
-  );
+  const free = await setup({ error: reverted(notFound(request.ensName)) });
+  assert.ok(free.state === "ready" && free.content === "none" && free.config.allowCreate);
 });
