@@ -16,6 +16,7 @@ import {
   mediaNeedsStartOver,
   type MediaAttemptStorage,
 } from "./media-attempt.ts";
+import { UnreadableCopy } from "./community-browser-storage.ts";
 import { createMediaOwnerLifetime } from "./media-owner-lifetime.ts";
 import {
   createVideoComposerMachine,
@@ -261,6 +262,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
       try {
         await controller.openNew();
       } catch (error) {
+        if (error instanceof UnreadableCopy)
+          return { record: null, released: false, resume: false, unreadable: true };
         if (!controller.current) throw error;
       }
       const record = controller.current;
@@ -340,6 +343,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         signal.removeEventListener("abort", abort);
       }
     },
+    dropUnreadable: () => controller.dropUnreadable(),
     async startOver() {
       await controller.startOver();
       if (controller.current) throw new ShownError(HELD);
@@ -545,6 +549,10 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     reservationExpired: () => record()?.status?.state === "expired",
     needsStartOver: () => mediaNeedsStartOver(record()),
     otherDestination: () => false,
+    unreadable: () =>
+      snapshot().matches("unreadable") || snapshot().matches("droppingUnreadable"),
+    droppingUnreadable: () => snapshot().matches("droppingUnreadable"),
+    dropUnreadable: () => send({ type: "DROP_UNREADABLE" }),
     reviewVisible: () => file() !== null && !record(),
     uploadUnconfirmed: () => Boolean(record()?.pending),
     uploading,

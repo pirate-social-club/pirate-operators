@@ -74,6 +74,7 @@ export type ComposerEvent =
   | { readonly type: "BACK_FROM_REVIEW" }
   | { readonly type: "PUBLISH" }
   | { readonly type: "START_OVER" }
+  | { readonly type: "DROP_UNREADABLE" }
   | { readonly type: "RECORD_CHANGED"; readonly record: PendingVideo | null }
   | { readonly type: "PROGRESS"; readonly progress: string }
   | { readonly type: "VISIBILITY"; readonly visible: boolean }
@@ -102,6 +103,8 @@ interface RestoredVideo {
   readonly record: PendingVideo | null;
   readonly released: boolean;
   readonly resume: boolean;
+  /** A copy is stored that this page cannot open. */
+  readonly unreadable?: true;
 }
 interface PublishedVideo {
   readonly posted: boolean;
@@ -148,6 +151,7 @@ export interface ComposerOperations {
     context: ComposerContext,
     signal: AbortSignal,
   ) => Promise<void>;
+  readonly dropUnreadable: () => Promise<void>;
   readonly refresh: (
     context: ComposerContext,
     signal: AbortSignal,
@@ -208,6 +212,7 @@ export function createVideoComposerMachine(
       startOver: fromPromise<void, ComposerContext>(({ input, signal }) =>
         operations.startOver(input, signal),
       ),
+      dropUnreadable: fromPromise<void, void>(() => operations.dropUnreadable()),
       refresh: fromPromise<boolean, ComposerContext>(({ input, signal }) =>
         operations.refresh(input, signal),
       ),
@@ -336,6 +341,7 @@ export function createVideoComposerMachine(
                 rating: ({ event }) => event.output.record?.rating ?? "general",
               }),
             },
+            { guard: ({ event }) => event.output.unreadable === true, target: "unreadable" },
             { target: "choosingSong" },
           ],
           onError: {
@@ -343,6 +349,24 @@ export function createVideoComposerMachine(
             actions: assign({
               error: ({ event }) =>
                 message(event.error, "Video restore failed"),
+            }),
+          },
+        },
+      },
+      unreadable: {
+        on: {
+          DROP_UNREADABLE: { target: "droppingUnreadable", actions: assign({ error: "" }) },
+        },
+      },
+      droppingUnreadable: {
+        invoke: {
+          src: "dropUnreadable",
+          onDone: "restoring",
+          onError: {
+            target: "unreadable",
+            actions: assign({
+              error: ({ event }) =>
+                message(event.error, "Couldn’t start over. Try again."),
             }),
           },
         },

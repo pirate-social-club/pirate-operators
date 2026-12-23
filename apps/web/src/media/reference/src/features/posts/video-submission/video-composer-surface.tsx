@@ -17,6 +17,7 @@ import {
 import { excerptLengthMs, formatExcerptTime } from "../post-composer/song-excerpt.ts";
 import { songLengthForClip } from "./clip-duration.ts";
 import { SongReviewPreview } from "./song-review-preview.tsx";
+import { UnreadableVideo } from "../../../../../unreadable-video.tsx";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
 export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const flow = props.flow;
@@ -401,6 +402,14 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
               </Show>
             </div>
           }
+        />
+      </Show>
+      <Show when={flow.unreadable()}>
+        <UnreadableVideo
+          dropping={flow.droppingUnreadable()}
+          error={error()}
+          onDrop={flow.dropUnreadable}
+          onExit={props.onExit}
         />
       </Show>
       <Show when={record() && !reviewVisible()}>

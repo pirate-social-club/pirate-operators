@@ -1,5 +1,6 @@
 // Prepared, not run by the source actor. Default strip-only node --test;
 // real media HTTP adapter and exact adopted machines, explicit memory services.
+import { UnreadableCopy } from "../src/media/community-browser-storage.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createActor, waitFor, type ActorRefFrom } from "xstate";
@@ -636,7 +637,7 @@ test("opening a new video lets go of the last one only when the host says now th
 // never lets a copy go. No page calls it: New video is openNew().
 // The rows are one tab. Two tabs over one copy have their own test below.
 // Not a state of the video, so not in the table: a copy that cannot be read at
-// all (its bytes or its version changed). New video and Post both refuse then.
+// all (its bytes or its version changed). It has its own test below.
 type Column = "song" | "song, stays" | "kept";
 type Row = readonly [
   copy: string,
@@ -936,6 +937,47 @@ test("a song changed during a lost upload is refused once, not at every look", {
   assert.equal(mediaNeedsStartOver(lane.current), true);
   await lane.refresh();
   assert.equal(sent, 1);
+});
+
+// The page itself never deletes it: New video says so and offers Start over,
+// which asks a second time. Post from another page says where to do that.
+test("a copy that cannot be read goes only through dropUnreadable, and a readable one never does", { timeout: 2000 }, async (t) => {
+  const good = await seed("upload");
+  const damaged: [string, () => MediaAttempt][] = [
+    ["other bytes", () => ({ ...good, file: new File(["changed recording bytes"], "fixture.mp4", { type: "video/mp4" }) })],
+    ["another version", () => ({ ...good, version: "pirate.media-attempt/2" }) as unknown as MediaAttempt],
+    ["half a record", () => ({ version: MEDIA_ATTEMPT_VERSION, file: good.file }) as unknown as MediaAttempt],
+    ["a file that cannot be read", () => {
+      const file = new File(["fixture recording bytes"], "fixture.mp4");
+      file.arrayBuffer = async () => { throw new DOMException("gone", "NotReadableError"); };
+      return { ...good, file };
+    }],
+  ];
+  const silent: typeof fetch = async () => assert.fail("The host is not asked");
+  for (const [name, copy] of damaged)
+    await t.test(name, async () => {
+      const store = memory(copy()), lane = make(store, silent);
+      await assert.rejects(lane.openNew(), UnreadableCopy);
+      await assert.rejects(
+        lane.begin({
+          file: new File(["another recording"], "mine.mp4", { type: "video/mp4" }),
+          rating: "general", song: good.song, startSample: 48000, durationSamples: 480000, publicConsent: true,
+        }),
+        /can’t be opened\. Open New video in another tab/,
+      );
+      assert.ok(store.value(), "Nothing but the second press deletes it");
+      await lane.dropUnreadable();
+      assert.equal(store.value(), null);
+      assert.equal(await lane.openNew(), null);
+    });
+  // Another tab has put a good one there between the two presses.
+  const store = memory(good);
+  await make(store, silent).dropUnreadable();
+  assert.equal(store.value(), good);
+  // The storage itself did not answer: that is no reason to delete.
+  store.storage.load = async () => { throw new Error("Browser storage is blocked by another version."); };
+  await assert.rejects(make(store, silent).dropUnreadable(), /blocked/);
+  assert.equal(store.value(), good);
 });
 
 // Two tabs show the same video and another one finishes it. This one keeps the
@@ -1293,6 +1335,7 @@ function videoOperations(lane: MediaAttemptController): ComposerOperations {
     startOver: async () => {
       await lane.startOver();
     },
+    dropUnreadable: () => lane.dropUnreadable(),
     refresh: async () => {
       await lane.refresh();
       return false;

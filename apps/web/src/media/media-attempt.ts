@@ -1,3 +1,4 @@
+import { UnreadableCopy } from "./community-browser-storage.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import type {
   MediaDanceIntent,
@@ -271,7 +272,11 @@ export class MediaAttemptController {
     return this.record;
   }
   private async validate(record: MediaAttempt) {
-    if (
+    if (await this.sound(record).catch(() => false)) return;
+    throw new UnreadableCopy("Retained video identity or digest changed");
+  }
+  private async sound(record: MediaAttempt) {
+    return !(
       record.version !== MEDIA_ATTEMPT_VERSION ||
       record.intent.purpose !== "public-feed" ||
       record.intent.publicConsent !== true ||
@@ -287,8 +292,7 @@ export class MediaAttemptController {
       record.intent.recordingSha256 !==
         (await digestBytes(await record.file.arrayBuffer())) ||
       record.intent.bytes !== record.file.size
-    )
-      throw new Error("Retained video identity or digest changed");
+    );
   }
   /** What is stored can be another tab's. Unless `adopts` accepts it, it does not
    * become this page's video. */
@@ -667,6 +671,20 @@ export class MediaAttemptController {
       );
     await this.ports.storage.remove();
   }
+  /** Only after the author agreed. One that can be read is left alone: another
+   * tab may have put it there since. What the host has of it stays there. */
+  dropUnreadable() {
+    if (this.busy) throw new Error("A video command is already in progress");
+    return this.ports.storage.exclusive(async () => {
+      try {
+        const stored = await this.ports.storage.load();
+        if (stored) await this.validate(stored);
+      } catch (error) {
+        if (!(error instanceof UnreadableCopy)) throw error;
+        await this.ports.storage.remove();
+      }
+    });
+  }
   async begin(input: {
     file: File;
     rating: "general" | "adult_18";
@@ -743,7 +761,11 @@ export class MediaAttemptController {
       );
       await this.execute("reserve", active);
       this.justReserved = true;
-    }, () => false);
+    }, () => false).catch((error) => {
+      throw error instanceof UnreadableCopy
+        ? new ShownError("Your last video can’t be opened. Open New video in another tab to start over.")
+        : error;
+    });
   }
   /** The same recording under a new request. The old one stays over. The new name
    * follows from the old, so two tabs that both send it again send one video. */

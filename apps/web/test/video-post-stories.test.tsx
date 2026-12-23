@@ -28,6 +28,7 @@ const HEADINGS: Record<string, string> = {
   NextAfterUpload: "Song",
   SongTakesNoVideos: "Video",
   UploadRanOut: "Video",
+  LastVideoUnreadable: "Song",
   FailedWithReason: "Video",
 };
 
