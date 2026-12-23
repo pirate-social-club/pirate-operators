@@ -142,8 +142,10 @@ async function fixture(t: TestContext, priorGeneration: number) {
   const candidateMigrationPlan = await loadMigrationAndSchemaPlan("22".repeat(32), { studyGraderV5: false });
   const priorReleaseRoot = join(root, "prior");
   const candidateReleaseRoot = join(root, "release");
+  // Every real release has this file, and a service unit names it.
+  const bootSelector = { "source/deploy/linux/web2-service-boot.ts": "// fixture\n" };
   const signedPriorBootstrap = await createImmutableReleaseTree(priorReleaseRoot, GEN1_SOURCE_HEAD,
-    PRIOR_TREE, PRIOR_IMAGE_ID, priorMigrationPlan, "prior", hostIssuer.trust, hostIssuer.privateKey);
+    PRIOR_TREE, PRIOR_IMAGE_ID, priorMigrationPlan, "prior", hostIssuer.trust, hostIssuer.privateKey, undefined, bootSelector);
   const priorBootstrapBody = signedPriorBootstrap.body;
   const candidateLockRoot = Buffer.from("{}");
   const candidateLockWeb = Buffer.from('{"name":"web"}');
@@ -152,7 +154,7 @@ async function fixture(t: TestContext, priorGeneration: number) {
     .map(m => ["sql/" + m.name.split("/").at(-1), m.sql]));
   const candidate = (await createImmutableReleaseTree(candidateReleaseRoot, GEN2_SOURCE_HEAD,
     CANDIDATE_TREE, CANDIDATE_IMAGE_ID, candidateMigrationPlan, "next", approvalAuthority.trust,
-    approvalAuthority.privateKey, undefined, { ...sql, "source/package-lock.json": candidateLockRoot.toString() })).body;
+    approvalAuthority.privateKey, undefined, { ...sql, ...bootSelector, "source/package-lock.json": candidateLockRoot.toString() })).body;
   await chmod(join(candidateReleaseRoot, "source/backend.ts"), 0o400);
   await chmod(join(candidateReleaseRoot, "workerd"), 0o555);
   const fileModes = Object.fromEntries(Object.keys(candidate.files).map(path => [
