@@ -35,7 +35,8 @@ import { MemorySqliteD1 } from "./dance-sqlite-fixture.ts";
 async function makeMovingHeadFixture(options: {
   seedCursor?: { nextBlock: string; checkpointHash: string | null } | null;
   seedPostRow?: boolean;
-  extraEvents?: { kind: 0 | 1; count: number };
+  /** Kind 0 are whole songs of the same author, each with its own manifest. */
+  extraEvents?: { kind: 0 | 1; count: number; block?: (index: number) => bigint };
   latestBlock?: bigint;
   registrationBlock?: bigint;
 } = {}) {
@@ -251,7 +252,50 @@ async function makeMovingHeadFixture(options: {
     ),
   };
 
+  const extra = options.extraEvents;
+  const songs = await Promise.all(
+    Array.from({ length: extra?.kind === 0 ? extra.count : 0 }, async (_, index) => {
+      const song = validatePost({ ...post, postId: dh(1000 + index), title: `Song ${index}` }),
+        bytes = new TextEncoder().encode(canonical(song)),
+        pinned = await preparePin(bytes, "application/json"),
+        blockNumber = extra!.block?.(index) ?? postBlock;
+      return {
+        bytes,
+        uri: pinned.uri,
+        log: {
+          ...publishedLog,
+          blockNumber,
+          blockHash: hashForBlock(blockNumber),
+          transactionHash: dh(3000 + index) as Hex,
+          logIndex: index + 1,
+          args: {
+            ...publishedLog.args,
+            postId: song.postId,
+            manifestSha256: pinned.sha256,
+            manifestURI: pinned.uri,
+          },
+          topics: encodeEventTopics({
+            abi: postsAbi,
+            eventName: "PostRevisionPublished",
+            args: { communityId, postId: song.postId, authorId: song.authorId },
+          }),
+          data: encodeAbiParameters(
+            [
+              { type: "uint8" },
+              { type: "uint64" },
+              { type: "uint64" },
+              { type: "bytes32" },
+              { type: "string" },
+            ],
+            [0, 1n, 1n, pinned.sha256, pinned.uri],
+          ),
+        },
+      };
+    }),
+  );
+
   const state = {
+    songReads: 0,
     latestBlock: options.latestBlock ?? 101n,
     blockNumberSequence: [] as bigint[],
     getLogsCalls: [] as Array<{ fromBlock: bigint; toBlock: bigint }>,
@@ -278,8 +322,11 @@ async function makeMovingHeadFixture(options: {
         fromBlock: args.fromBlock,
         toBlock: args.toBlock,
       });
+      if (extra?.kind === 0)
+        return [publishedLog, ...songs.map(({ log }) => log)].filter(
+          (log) => args.fromBlock <= log.blockNumber && log.blockNumber <= args.toBlock,
+        );
       if (args.fromBlock <= postBlock && postBlock <= args.toBlock) {
-        const extra = options.extraEvents;
         if (!extra) return [publishedLog];
         const events = Array.from({ length: extra.count }, (_, index) => ({
           ...publishedLog,
@@ -290,26 +337,32 @@ async function makeMovingHeadFixture(options: {
       }
       return [];
     },
-    getTransactionReceipt: async () => ({
-      status: "success",
-      transactionHash: dh(501) as Hex,
-      blockHash: postBlockHash,
-      blockNumber: postBlock,
-      logs: [publishedLog],
-    }),
-    readContract: async ({ functionName }: { functionName: string }) => {
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      const log = songs.find((song) => song.log.transactionHash === hash)?.log ?? publishedLog;
+      return {
+        status: "success",
+        transactionHash: log.transactionHash,
+        blockHash: log.blockHash,
+        blockNumber: log.blockNumber,
+        logs: [log],
+      };
+    },
+    readContract: async ({ functionName, args }: { functionName: string; args?: readonly unknown[] }) => {
       switch (functionName) {
         case "directory":
           return config.directory;
-        case "getPost":
+        case "getPost": {
+          state.songReads++;
+          const song = songs.find(({ log }) => log.args.postId === args?.[1]);
           return {
             authorId: post.authorId,
             kind: 0,
             revision: 1n,
             configurationRevision: 1n,
-            manifestSha256: manifest.sha256,
-            manifestURI: manifest.uri,
+            manifestSha256: song?.log.args.manifestSha256 ?? manifest.sha256,
+            manifestURI: song?.uri ?? manifest.uri,
           };
+        }
         default:
           throw new Error("unsupported simulation read " + functionName);
       }
@@ -318,7 +371,14 @@ async function makeMovingHeadFixture(options: {
 
   const manifestCid = manifest.uri.slice("ipfs://".length);
   const transport: IpfsTransport = async (request) => {
-    if (new URL(request.url).pathname.endsWith("/" + manifestCid)) {
+    const path = new URL(request.url).pathname,
+      song = songs.find(({ uri }) => path.endsWith("/" + uri.slice("ipfs://".length)));
+    if (song)
+      return new Response(song.bytes, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (path.endsWith("/" + manifestCid)) {
       return new Response(manifestBytes, {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -643,7 +703,7 @@ test("a song remains discoverable among more than 100 video revisions", async (t
   assert.deepEqual(rows.map((row) => row.post_id), [f.post.postId]);
 });
 
-test("an oversized song page still fails before advancing the index", async (t) => {
+test("more than 100 songs in one block are indexed together", async (t) => {
   const f = await makeMovingHeadFixture({
     seedCursor: null,
     seedPostRow: false,
@@ -653,11 +713,27 @@ test("an oversized song page still fails before advancing the index", async (t) 
   });
   t.after(() => f.close());
 
-  await assert.rejects(
-    f.resources.publication(f.songKey, f.selected),
-    { message: "public_index_page_too_large", status: 503 },
-  );
-  assert.equal(f.readCursor(), undefined);
+  const pub = await f.resources.publication(f.songKey, f.selected);
+  assert.equal(pub.title, "Moving Head Song");
+  assert.equal(f.readCursor()?.next_block, "104");
+  assert.equal(f.db.sqlite.prepare("SELECT 1 FROM public_post_revisions").all().length, 101);
+});
+
+test("a window with more than 100 songs is indexed in parts that end with a block", async (t) => {
+  const f = await makeMovingHeadFixture({
+    seedCursor: null,
+    seedPostRow: false,
+    latestBlock: 200n,
+    extraEvents: { kind: 0, count: 240, block: (index) => 101n + BigInt(Math.floor(index / 60)) },
+  });
+  t.after(() => f.close());
+
+  // The feed still shows the newest hundred.
+  assert.equal((await publicSongs(f.db.asD1(), f.config, f.reads)).length, 100);
+  assert.deepEqual(f.state.getLogsCalls.map((call) => call.fromBlock), [1n, 102n, 103n, 104n]);
+  assert.equal(f.readCursor()?.next_block, "200");
+  assert.equal(f.readCursor()?.checkpoint_hash, f.hashForBlock(199n));
+  assert.equal(f.db.sqlite.prepare("SELECT 1 FROM public_post_revisions").all().length, 241);
 });
 
 test("a caller-pinned Song read uses the historical height with a newer cursor", async (t) => {
