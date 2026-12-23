@@ -26,6 +26,7 @@ import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-r
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { privateDirectory } from "./backend-state.ts";
+import { acceptStartHandover } from "./web2-start-handover.ts";
 import { assertSharedDirectories } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
@@ -738,6 +739,7 @@ export async function launchWeb2LocalInstallation(
 ) {
   const guarded = await assertServiceDockerAccess(config, configurationFile);
   const startupScope = createInstalledArtifactVerificationScope();
+  acceptStartHandover(startupScope);
   const { inputs, runtime, execution } = await openWeb2ServiceInputs(
     config,
     configurationFile,
@@ -746,8 +748,34 @@ export async function launchWeb2LocalInstallation(
     guarded.policyDigest,
   );
   const hadRenewalCutover = inputs.resumeRenewalCutover !== undefined;
+  // The renderer needs only the verified release and the lease, so it starts
+  // while the installation is checked. After an interrupted renewal it waits:
+  // that recovery comes before everything else.
+  const openRenderer = () => inputs.communityDanceRenderer
+    ? openInstalledCommunityDanceRenderer(
+        runtime.wizardDirectory,
+        inputs.binding,
+        inputs.communityDanceRenderer,
+        // systemd restarts the permanent unit, but not the attended one.
+        process.env.PIRATE_WEB2_ATTENDED === "1"
+          ? { attempts: ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS, signal }
+          : {},
+      )
+    : undefined;
+  let danceRenderer = hadRenewalCutover ? undefined : openRenderer();
+  danceRenderer?.catch(() => {}); // Awaited below, after the installation.
+  /** Also ends one that is still starting. Always before the lease is given back. */
+  const closeRenderer = async () => {
+    await (await danceRenderer?.catch(() => undefined))?.close();
+  };
   const installation = await openForegroundInstallation(
-      inputs,
+      {
+        ...inputs,
+        async closeControl() {
+          await closeRenderer();
+          await inputs.closeControl();
+        },
+      },
       runtime.wizardDirectory,
       signal,
       hadRenewalCutover ? undefined : startupScope,
@@ -756,9 +784,6 @@ export async function launchWeb2LocalInstallation(
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
-  let danceRenderer:
-    | Awaited<ReturnType<typeof openInstalledCommunityDanceRenderer>>
-    | undefined;
   let ensMirror:
     | Awaited<ReturnType<typeof openInstalledCommunityEnsMirror>>
     | undefined;
@@ -778,17 +803,9 @@ export async function launchWeb2LocalInstallation(
         inputs.communityTelegram,
       );
     }
-    if (inputs.communityDanceRenderer) {
-      danceRenderer = await openInstalledCommunityDanceRenderer(
-        runtime.wizardDirectory,
-        inputs.binding,
-        inputs.communityDanceRenderer,
-        // systemd restarts the permanent unit, but not the attended one.
-        process.env.PIRATE_WEB2_ATTENDED === "1"
-          ? { attempts: ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS, signal }
-          : {},
-      );
-    }
+    // No container starts before the renderer it uses is ready.
+    danceRenderer ??= openRenderer();
+    await danceRenderer;
     if (inputs.communityEnsMirror) {
       ensMirror = await openInstalledCommunityEnsMirror(
         runtime.wizardDirectory,
@@ -846,16 +863,26 @@ export async function launchWeb2LocalInstallation(
       runtime: { close: closeSetup },
       shutdownService: () =>
         (serviceStop ??= (async () => {
-          // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
-          await ensMirror?.close();
-          // Stop explicit service ingress first; closing only setup never does so.
-          await installation.shutdownService();
-          await closeSetup();
-          await danceRenderer?.close();
-          await telegram?.close();
-          await speech?.close();
-          await storage?.close();
-          await inputs.closeControl();
+          const steps: Record<string, number> = {};
+          const step = async (name: string, close: () => unknown) => {
+            const began = performance.now();
+            try { await close(); }
+            finally { steps[name] = Math.round(performance.now() - began); }
+          };
+          try {
+            // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
+            await step("renewal", () => ensMirror?.close());
+            // Stop explicit service ingress first; closing only setup never does so.
+            await step("ingress", () => installation.shutdownService());
+            await step("setup", closeSetup);
+            await step("renderer", closeRenderer);
+            await step("telegram", () => telegram?.close());
+            await step("speech", () => speech?.close());
+            await step("storage", () => storage?.close());
+            await step("control", () => inputs.closeControl());
+          } finally {
+            process.stderr.write(JSON.stringify({ event: "web2-service-stop", ms: steps }) + "\n");
+          }
         })().catch((error) => {
           serviceStop = undefined;
           throw error;
@@ -867,7 +894,7 @@ export async function launchWeb2LocalInstallation(
       await ensMirror?.close();
       await installation.shutdownService();
       if (error instanceof PairedOperatorStartupFailure) await error.close();
-      await danceRenderer?.close();
+      await closeRenderer();
       await telegram?.close();
       await speech?.close();
       await storage?.close();

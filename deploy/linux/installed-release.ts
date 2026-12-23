@@ -53,6 +53,43 @@ export function installedExecutionPaths(release:FullRelease|Web2BootstrapRelease
   return {node:join(release.root,e.node),loader:join(release.root,e.loader),backend:join(release.root,e.backend),
     main:join(release.sourceRoot,web2?"deploy/linux/web2-service.ts":"deploy/linux/local-install-main.ts"),wizardDist:join(release.root,"wizard")};
 }
+/** What a file or directory looked like when it was checked. Every write, rename,
+ * link and change of mode or owner moves ctime, which no user can set back. */
+const pathState=async(path:string)=>{
+  const s=await lstat(path,{bigint:true});
+  return {s,state:[s.dev,s.ino,s.size,s.mode,s.nlink,s.mtimeNs,s.ctimeNs].join(":")};
+};
+/** Every release file and every directory above one, down to the root "". */
+function treePaths(release:FullRelease|Web2BootstrapRelease) {
+  const paths=new Set([""]);
+  for(const file of Object.keys(release.files))
+    for(let path=file;path!==".";path=dirname(path))paths.add(path);
+  return [...paths];
+}
+const stateDigest=(release:FullRelease|Web2BootstrapRelease,states:ReadonlyMap<string,string>)=>
+  canonicalDigest(Object.fromEntries(treePaths(release).map(path=>[path,states.get(path)!])));
+/** The same digest without reading any contents. A directory's ctime also moves
+ * when an entry in it is added or removed. */
+async function readTreeState(release:FullRelease|Web2BootstrapRelease,signal?:AbortSignal) {
+  const states=new Map<string,string>(),pending=treePaths(release);let next=0;
+  await Promise.all(Array.from({length:8},async()=>{
+    while(next<pending.length){signal?.throwIfAborted();const path=pending[next++]!;
+      states.set(path,(await pathState(join(release.root,path))).state);}
+  }));
+  return stateDigest(release,states);
+}
+/** No ancestor can provide a checkout, package fallback, or ambient NODE_PATH dependency. */
+async function refuseAmbientDependencies(root:string) {
+  assert.equal(await realpath(root),root);
+  for(let parent=root;;parent=dirname(parent)) {
+    for(const name of [".git","node_modules"]){
+      try{await lstat(join(parent,name));throw new Error("ambient_installed_dependency_or_checkout_refused");}
+      catch(error){if(!(error instanceof Error && "code" in error && error.code==="ENOENT"))throw error;}
+    }
+    if(dirname(parent)===parent)break;
+  }
+}
+/** Returns the state of every path, each read before that path's contents. */
 async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease,signal?:AbortSignal) {
   const started=performance.now(),fileCount=Object.keys(release.files).length;
   let filesVerified=0,completed=false;
@@ -62,20 +99,14 @@ async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease
   assert((release.schema==="pirate.complete-linux-release/1" || release.schema==="pirate.complete-linux-web2-release/1" ||
     release.schema==="pirate.linux-web2-bootstrap-release/1") &&
     /^[a-f0-9]{40}$/.test(release.sourceHead) && /^[a-f0-9]{40}$/.test(release.sourceTree));
-  assert.equal(await realpath(release.root),release.root);
   installedExecutionPaths(release);
-  // The signed record is external to this immutable tree. No ancestor can
-  // provide a checkout, package fallback, or ambient NODE_PATH dependency.
-  for(let parent=release.root;;parent=dirname(parent)) {
-    for(const name of [".git","node_modules"]){
-      try{await lstat(join(parent,name));throw new Error("ambient_installed_dependency_or_checkout_refused");}
-      catch(error){if(!(error instanceof Error && "code" in error && error.code==="ENOENT"))throw error;}
-    }
-    if(dirname(parent)===parent)break;
-  }
+  // The signed record is external to this immutable tree.
+  await refuseAmbientDependencies(release.root);
+  const states=new Map<string,string>();
   const expected=Object.keys(release.files).sort(),found:string[]=[];
   async function walk(path:string,prefix:string) {
-    const directory=await lstat(path);assert(directory.isDirectory() && !(directory.mode&0o222),"immutable_installed_directory_required");
+    const {s:directory,state}=await pathState(path);assert(directory.isDirectory() && !(directory.mode&0o222n),"immutable_installed_directory_required");
+    states.set(prefix.slice(0,-1),state);
     for(const row of await readdir(path,{withFileTypes:true})){
       assert(!row.isSymbolicLink());const rel=prefix+row.name;
       if(row.isDirectory())await walk(join(path,row.name),rel+"/");else{assert(row.isFile());found.push(rel);}
@@ -91,11 +122,11 @@ async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease
    const buffer=Buffer.allocUnsafeSlow(64*1024); // one per worker, reused for every file it reads
    for(;;){signal?.throwIfAborted();const index=next++;if(index>=entries.length)return;const [path,sha]=entries[index]!;
     assert(!path.startsWith("/") && path.split("/").every(x=>x && x!=="." && x!==".."));
-    const file=join(release.root,path),s=await lstat(file);assert(s.isFile() && !s.isSymbolicLink());
+    const file=join(release.root,path),{s,state}=await pathState(file);assert(s.isFile() && !s.isSymbolicLink());
     assert.equal(await realpath(file),file,"installed_symlink_ancestor_refused");
-    assert(!(s.mode&0o222),"immutable_installed_file_required");
+    assert(!(s.mode&0o222n),"immutable_installed_file_required");
     assert.equal(await digestFile(file,buffer,signal),sha,"complete_release_bytes_changed");
-    filesVerified++;
+    states.set(path,state);filesVerified++;
    }
   }));
   const failures=verified.filter((result):result is PromiseRejectedResult=>result.status==="rejected");
@@ -121,6 +152,7 @@ async function verifyInstalledArtifacts(release:FullRelease|Web2BootstrapRelease
   assert.equal(release.sourceDigest,"0x"+canonicalDigest(release.sourceHashes));
   assert.equal(release.artifactDigest,"0x"+canonicalDigest(release.files));
   completed=true;
+  return stateDigest(release,states);
   }finally{
    console.error(JSON.stringify({...facts,phase:"end",at:Date.now(),elapsedMs:performance.now()-started,
      filesVerified,outcome:completed?"verified":"refused"}));
@@ -130,12 +162,38 @@ declare const installedArtifactVerificationScopeBrand:unique symbol;
 export interface InstalledArtifactVerificationScope {
   readonly [installedArtifactVerificationScopeBrand]:true;
 }
-const verifiedArtifactScopes=new WeakMap<InstalledArtifactVerificationScope,Set<string>>();
+/** Per release identity, the tree state that was checked. `handed` came from the
+ * process that started this one, and counts only after its state is read again. */
+const verifiedArtifactScopes=new WeakMap<InstalledArtifactVerificationScope,{verified:Map<string,string>;handed:Map<string,string>}>();
+const scopeOf=(scope:InstalledArtifactVerificationScope)=>{
+  const found=verifiedArtifactScopes.get(scope);
+  assert(found,"invalid_installed_artifact_verification_scope");
+  return found;
+};
 /** Create an unforgeable verification scope bounded to one operation. Never share across operations or restarts. */
 export function createInstalledArtifactVerificationScope():InstalledArtifactVerificationScope {
   const scope=Object.freeze({}) as InstalledArtifactVerificationScope;
-  verifiedArtifactScopes.set(scope,new Set());
+  verifiedArtifactScopes.set(scope,{verified:new Map(),handed:new Map()});
   return scope;
+}
+/** Only for the process that this one starts next, inside the same start. */
+export const handOverVerifiedArtifacts=(scope:InstalledArtifactVerificationScope)=>JSON.stringify([...scopeOf(scope).verified]);
+export function acceptVerifiedArtifacts(scope:InstalledArtifactVerificationScope,text:string) {
+  const rows:unknown=JSON.parse(text);
+  assert(Array.isArray(rows) && rows.length<=16 && rows.every(row=>Array.isArray(row) && row.length===2 &&
+    row.every(x=>typeof x==="string" && /^[a-f0-9]{64}$/.test(x))),"invalid_installed_artifact_handover");
+  for(const [identity,state] of rows as Array<[string,string]>)scopeOf(scope).handed.set(identity,state);
+}
+/** Whether nothing in the tree moved since the other process read all of it. */
+async function handedTreeUnchanged(release:FullRelease|Web2BootstrapRelease,handed:string,signal?:AbortSignal) {
+  const started=performance.now();
+  await refuseAmbientDependencies(release.root);
+  // A path that is gone is for the whole check to refuse.
+  const unchanged=await readTreeState(release,signal).then(state=>state===handed,()=>false);
+  signal?.throwIfAborted();
+  console.error(JSON.stringify({event:"installed-artifact-recheck",sourceHead:release.sourceHead,artifactDigest:release.artifactDigest,
+    at:Date.now(),elapsedMs:performance.now()-started,outcome:unchanged?"unchanged":"changed"}));
+  return unchanged;
 }
 const artifactIdentity=(release:FullRelease|Web2BootstrapRelease,trust:TrustAnchor)=>canonicalDigest({
   web2:release.schema!=="pirate.complete-linux-release/1",
@@ -154,13 +212,14 @@ const artifactIdentity=(release:FullRelease|Web2BootstrapRelease,trust:TrustAnch
 });
 async function verifyInstalledArtifactsInScope(release:FullRelease|Web2BootstrapRelease,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope,signal?:AbortSignal) {
   if(scope===undefined){await verifyInstalledArtifacts(release,signal);return;}
-  const verified=verifiedArtifactScopes.get(scope);
-  assert(verified,"invalid_installed_artifact_verification_scope");
+  const {verified,handed}=scopeOf(scope);
   installedExecutionPaths(release);
   const identity=artifactIdentity(release,trust);
   if(verified.has(identity))return;
-  await verifyInstalledArtifacts(release,signal);
-  verified.add(identity);
+  const before=handed.get(identity);
+  // Any difference means reading every byte again, which decides as always.
+  verified.set(identity,before!==undefined && await handedTreeUnchanged(release,before,signal)
+    ?before:await verifyInstalledArtifacts(release,signal));
 }
 export async function verifyWeb2BootstrapRelease(record:SignedRecord<Web2BootstrapRelease>,trust:TrustAnchor,scope?:InstalledArtifactVerificationScope,signal?:AbortSignal) {
   const release=verifyRecord(record,trust);
