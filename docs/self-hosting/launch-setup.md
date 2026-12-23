@@ -48,12 +48,17 @@ While registration is open, the service at Cloudflare holds the registrar key. I
 | The program stops with an error | Before it ends |
 | The program is killed, or its terminal is closed | A second process closes it within a few minutes. Its log is `attempt-1/guard.log` |
 | The connection of the operator’s computer is lost | As soon as the connection is back |
+| The operator’s computer is off or asleep | The service stops using the key 15 minutes after opening |
 
-One case is not covered. The service cannot close itself, so it stays open while the operator’s computer is off or asleep. Keep the computer on until the program says that the service is closed. If it went off before that, start the same command again: it closes the service first. A limit inside the service needs a new version of the service and a new deployment of it.
+The last limit is inside the service. Opening writes an end time beside the key, and the service neither prepares nor sends a registration after it. The key itself stays in the service until it is closed, so start the same command again when the computer is back: it closes the service first.
+
+Only a registration service that was created with this release has this limit. The tools of this release refuse an older one. Close it with the tools that opened it, and create a new service.
 
 If nothing was sent, the same command makes a new plan in the next folder, `attempt-2`, and opens registration again when the owner is ready. If something was sent, it waits for that result and never sends another. If the owner closed the setup page, ask them to open it again. If other sites use the same registration service, agree on the time with them first.
 
-If the line “THE REGISTRATION SERVICE COULD NOT BE CLOSED” appears, run the printed `disarm` command until it answers `contained` or `closed`. It may be repeated. If it keeps refusing, the last change was cut off inside Cloudflare’s tool. Then remove the secret `HOSTED_REGISTRAR_PRIVATE_KEY` from the Worker in the Cloudflare dashboard and get help before the next registration.
+If the line “THE REGISTRATION SERVICE COULD NOT BE CLOSED” appears, run the printed `disarm` command until it answers `contained` or `closed`. It may be repeated, also after a change that was cut off. `arm_outcome_unknown_do_not_retry` means that opening never finished and the service holds no key. After `disarm_outcome_unknown_do_not_retry` something else changed the service: do not repeat it, and get help before the next registration.
+
+If the program stops with `enrollment_change_interrupted` before approval 1, an earlier opening or closing was cut off. Go on with the setup that opened the service: start its command again, or run `disarm` with its request and review. Then start this one again.
 
 After a lost reply from a signature or the deployment, follow [the handoff page](launch-break.md#if-a-reply-is-lost). After the deployment, revoke the creation token at Cloudflare. Nothing waits for that.
 
