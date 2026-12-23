@@ -239,5 +239,5 @@ export type SafeViews = ReturnType<typeof safeViews>;
 /** What a caller that plans or reports hands to its reader. */
 export interface SharedSafeView {
   views: SafeViews;
-  scope: SafeViewScope;
+  endpoint: string;
 }

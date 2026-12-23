@@ -53,6 +53,9 @@ export function requireSameCanonicalSource(
     );
   return current;
 }
+/** "plan" is for a first look that a live one always follows before anything is
+ * written, sent or paid. It may rest on a safe block a few seconds old. */
+export type CanonicalPurpose = "plan";
 export interface CanonicalAttemptObserver {
   onConfigurationRead?(durationMs: number, fresh: boolean): void;
   onHostCall?(action: string, durationMs: number): void;
@@ -72,8 +75,8 @@ export interface CanonicalCommunity {
   /** Start an attempt-scoped view that reuses one opening configuration read
    * across intermediate host/signature checks and exposes verifyFreshAuthority()
    * for the required uncached pre-send recheck. */
-  beginAttempt?(observer?: CanonicalAttemptObserver): Promise<CanonicalAttempt>;
-  read(jobId: string): Promise<CanonicalSnapshot>;
+  beginAttempt?(observer?: CanonicalAttemptObserver, purpose?: CanonicalPurpose): Promise<CanonicalAttempt>;
+  read(jobId: string, purpose?: CanonicalPurpose): Promise<CanonicalSnapshot>;
   source(publication: CanonicalSource): Promise<AcceptedIntent>;
   posting(intent: AcceptedIntent, claimed: unknown): Promise<PostingBinding>;
   publication(

@@ -15,7 +15,7 @@ import { recognitionAuthority } from "../packages/recognition/authorization.ts";
 import { recognitionProfile, type AcceptedIntent, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import type { ReservationAttempt } from "./shared-recognition-reservations.ts";
 import type { CanonicalIntentPorts, RecognitionWindow } from "../packages/recognition/canonical-intent.ts";
-import { canonicalCommunity, type CanonicalAttemptObserver, type CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
+import { canonicalCommunity, type CanonicalAttemptObserver, type CanonicalCommunity, type CanonicalPurpose } from "../packages/recognition/canonical-community.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
 import type { Recording, VerifiedPublication } from "../packages/recognition/model.ts";
 import type { EnrollmentResult } from "../packages/recognition/worker.ts";
@@ -165,12 +165,12 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       },
     };
   };
-  const beginReservationAttempt=async(communityId:string,observer?:CanonicalAttemptObserver):Promise<ReservationAttempt|null>=>{
+  const beginReservationAttempt=async(communityId:string,observer?:CanonicalAttemptObserver,purpose?:CanonicalPurpose):Promise<ReservationAttempt|null>=>{
     await installation();
     const openingEntry=inputs.communities.get(communityId);
     if(!openingEntry) return null;
     const base=community(communityId);
-    const attempt=base.beginAttempt?await base.beginAttempt(observer):null;
+    const attempt=base.beginAttempt?await base.beginAttempt(observer,purpose):null;
     const ports=attempt?attempt.community:base;
     const config=attempt?attempt.config:await base.currentConfiguration();
     insist(config.communityId===communityId&&canonical(config.policies.recognition)===canonical(profile),'recognition_profile_changed',403);
@@ -179,8 +179,8 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
       publisher:config.publisher,configurationRevision:config.configurationRevision,enabled:true,
     });
     const attemptOwnerWindows=new Map<string,RecognitionWindow>();
-    const verifyIntent=async(jobId:string)=>{
-      const s=await ports.read(jobId);
+    const verifyIntent=async(jobId:string,look?:CanonicalPurpose)=>{
+      const s=await ports.read(jobId,look);
       // Keyed by the owner record's content hash, so the dates cannot differ between reads.
       attemptOwnerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);
       ownerWindows.set(s.intent.ownerAuthorizationSha256,s.ownerWindow);

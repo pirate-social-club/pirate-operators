@@ -10,14 +10,15 @@ import { ABANDONED_AFTER_MS, refuseUnresolved, UNANSWERED_AFTER_MS } from "../pa
 import { logGateAlert, type RecognitionGateAlertSink } from "../packages/recognition/gate-watch.ts";
 import type { VerifiedPublication } from "../packages/recognition/model.ts";
 import { noteRecognitionFailure, recognitionFailureEvent, recognitionReservationTimingEvent, reportRecognitionFailure, reportRecognitionReservationTiming, type RecognitionFailureSink, type RecognitionFailureStage, type RecognitionReservationTimingSink } from "../packages/recognition/failure-diagnostics.ts";
-import type { CanonicalAttemptObserver } from "../packages/recognition/canonical-community.ts";
+import type { CanonicalAttemptObserver, CanonicalPurpose } from "../packages/recognition/canonical-community.ts";
 
 export const RESERVATION_REQUEST_BUDGET_MS = 24_000;
 export const RESERVATION_HEAVY_WRITE_BUDGET_MS = 20_000;
 
 export interface ReservationAttempt {
   readonly authority:RecognitionAuthority;
-  verifyIntent(jobId:string):Promise<AcceptedIntent>;
+  /** "plan" only for the first look. The last one before a write or a send is live. */
+  verifyIntent(jobId:string,purpose?:CanonicalPurpose):Promise<AcceptedIntent>;
   verifyPosting(intent:AcceptedIntent,posting:unknown):Promise<PostingBinding>;
   verifyPublication(intent:AcceptedIntent,posting:PostingBinding):Promise<VerifiedPublication>;
   /** Full uncached authority recheck (installation, admission, pinned chain
@@ -34,7 +35,7 @@ export interface ReservationAttempt {
 export interface SharedReservationPorts {
   db:D1Database; profile:RecognitionProfile; signer:PrivateKeyAccount;
   loadAuthority(communityId:string):Promise<RecognitionAuthority|null>;
-  beginAttempt?(communityId:string,observer?:CanonicalAttemptObserver):Promise<ReservationAttempt|null>;
+  beginAttempt?(communityId:string,observer?:CanonicalAttemptObserver,purpose?:CanonicalPurpose):Promise<ReservationAttempt|null>;
   verifyIntent(authority:RecognitionAuthority,jobId:string):Promise<AcceptedIntent>;
   verifyPosting(authority:RecognitionAuthority,intent:AcceptedIntent,posting:unknown):Promise<PostingBinding>;
   verifyPublication(authority:RecognitionAuthority,intent:AcceptedIntent,posting:PostingBinding):Promise<VerifiedPublication>;
@@ -109,7 +110,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       if(again?.kind==='waiting') return "catalog_pending";
       if(again?.kind==='due') await s.requireOpen(id);
     }
-    const attempt=ports.beginAttempt?await ports.beginAttempt(community):null;
+    // A queued song takes the gate and its two charges right after this look, so
+    // it is live. In every other state a live check comes before the first write.
+    const purpose:CanonicalPurpose|undefined=r.state==='queued'?undefined:"plan";
+    const attempt=ports.beginAttempt?await ports.beginAttempt(community,undefined,purpose):null;
     const a=attempt?validateAuthority(attempt.authority):await authority(community);
     const verifyIntentAndAuthority=async()=>{
       if(attempt) {
@@ -119,7 +123,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         await fresh(a,p);
       }
     };
-    if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId)))===canonical(p),"recognition_intent_changed",403);
+    if(attempt) insist(canonical(acceptedIntent(await attempt.verifyIntent(p.jobId,purpose)))===canonical(p),"recognition_intent_changed",403);
     else await fresh(a,p);
     let refreshedBeforeReady=false;
     if(r.state==='queued'||r.state==='identification_unknown') {
@@ -246,7 +250,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         const loadAttemptAuthority=async(communityId:string)=>{
           checkBudget();
           if(!ports.beginAttempt) return ports.loadAuthority(communityId);
-          const opened=await ports.beginAttempt(communityId,observer);
+          const opened=await ports.beginAttempt(communityId,observer,"plan");
           if(!opened) return null;
           const validated=validateAuthority(opened.authority);
           attempt=opened;
@@ -254,7 +258,10 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         };
         const auth=await measure('authMs',()=>authorizeRecognitionRequest(ports.db.withSession('first-primary'),wire,action!,profile.namespace,profile.sha256,profile.origin,loadAttemptAuthority,()=>Math.floor(now()/1000))),
           a=auth.authority,body=auth.body;
-        const readIntent=(jobId:string)=>{checkBudget();return attempt?attempt.verifyIntent(jobId):ports.verifyIntent(a,jobId);};
+        // Accepting a reservation asks only the configuration once more, not the
+        // owner's signature. Every other action asks for both again, live.
+        const planned:CanonicalPurpose|undefined=action==='intent_reserve'?undefined:"plan";
+        const readIntent=(jobId:string)=>{checkBudget();return attempt?attempt.verifyIntent(jobId,planned):ports.verifyIntent(a,jobId);};
         const readPosting=(intent:AcceptedIntent,posting:unknown)=>{checkBudget();return attempt?attempt.verifyPosting(intent,posting):ports.verifyPosting(a,intent,posting);};
         const readPublication=(intent:AcceptedIntent,posting:PostingBinding)=>{checkBudget();return attempt?attempt.verifyPublication(intent,posting):ports.verifyPublication(a,intent,posting);};
         const verifyFreshAuthority=async()=>{

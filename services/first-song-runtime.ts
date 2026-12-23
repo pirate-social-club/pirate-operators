@@ -228,8 +228,7 @@ export function ownerSongRuntime(
     ownerAuthorization,
     ownerVerification: live && planning ? { ...live, planning: { ...live,
       currentConfiguration: () => planning.currentConfiguration(),
-      view: { views: planning.views, scope: { communityId: configuration.communityId,
-        configuration: hashJson(configuration), endpoint: deployment.rpcUrl } } } } : live,
+      view: { views: planning.views, endpoint: deployment.rpcUrl } } } : live,
     ...(planning ? { sharedViewEnds: () => planning.views.forget(configuration.communityId) } : {}),
     liveTransport: configuredSwarmLiveTransport(env) ?? undefined,
     async checkServices() {

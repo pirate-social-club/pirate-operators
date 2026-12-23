@@ -35,14 +35,13 @@ export async function verifyOwnerTypedAuthorization(
   insist(verification, "owner_authorization_verification_unavailable", 503);
   const { view } = verification;
   if (!view) return prove(record, config, verification);
-  insist(
-    !verification.setup &&
-      view.scope.communityId === config.communityId &&
-      view.scope.configuration === hashJson(config),
-    "owner_authorization_verification_unavailable",
-    503,
-  );
-  return view.views.read(verification.client, view.scope, (client) =>
+  insist(!verification.setup, "owner_authorization_verification_unavailable", 503);
+  const scope = {
+    communityId: config.communityId,
+    configuration: hashJson(config),
+    endpoint: view.endpoint,
+  };
+  return view.views.read(verification.client, scope, (client) =>
     prove(record, config, { ...verification, client }),
   );
 }

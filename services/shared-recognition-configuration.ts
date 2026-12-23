@@ -1,5 +1,5 @@
 import { requireOwnerGrantTime, type ActiveGrantWindow } from "../packages/release/owner-grant.ts";
-import { hexToBytes, keccak256, zeroAddress, type Address, type Hex } from "viem";
+import { hexToBytes, keccak256, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import { bytes32, canonical, exact, hashJson, insist, integer, object, text } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
@@ -8,6 +8,8 @@ import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directo
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
 import { bindWeb2RegistrationTransaction, observeWeb2Registration, parseWeb2RegistrationTransaction } from "../packages/community/web2-registration-chain.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
+import { safeViews } from "../packages/community/safe-view.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { learningResultsV5Abi, learningResultsV5Build, learningResultsV5RuntimeTemplate } from "../packages/protocol/generated/learning-results-v5.ts";
 import { communityIpfsTransport } from "./community-deployment-profile.ts";
 import { memoryIpfsCache } from "../packages/community/ipfs.ts";
@@ -52,11 +54,13 @@ function matchesLearningResultsV5Template(code: Hex): boolean {
  * managed configuration. An admission hash alone is never independent evidence. */
 export async function readPinnedManagedCommunity(
   input: ManagedPublishingRegistration,
-  options?: { expectedLearningRecords?: Address; initialSetup?: boolean },
+  options?: { expectedLearningRecords?: Address; initialSetup?: boolean;
+    /** The reader of a shared safe block, only for a look that plans. */
+    client?: PublicClient },
 ) {
   const r = structuredClone(input), d = r.deployment, p = parseWeb2ProfileDocument(d.directoryProfile),
     plan = parsePlan(r.registrationOriginal.plan), tx = parseWeb2RegistrationTransaction(r.registrationOriginal.rawTransaction),
-    client = megaethReadClient(undefined, d.rpcUrl);
+    client = options?.client ?? megaethReadClient(undefined, d.rpcUrl);
   insist(plan.profile.chainId === 6343 && canonical({ ...plan.profile, deploymentBlock: String(plan.profile.deploymentBlock) }) === canonical(d.directoryProfile) &&
     hashJson(plan.config) === r.configurationSha256 && tx.type === "eip1559" && tx.nonce !== undefined && tx.gas !== undefined &&
     tx.maxFeePerGas !== undefined && tx.maxPriorityFeePerGas !== undefined, "managed_registration_original_changed", 409);
@@ -136,6 +140,8 @@ export async function readPinnedManagedCommunity(
     BigInt(Math.floor(Date.now() / 1000)) - head.timestamp <= BigInt(d.freshness.maxSafeBlockAgeSeconds), "managed_pinned_deployment_unavailable", 503);
   return c;
 }
+/** One safe block for a few seconds, only for a first look. */
+const sharedViews = safeViews();
 export interface SharedRecognitionConfiguration {
   schema: "pirate.shared-recognition-service/1";
   profile: RecognitionProfile;
@@ -206,22 +212,34 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     const selected = publishing.registrations.find(value => value.body.admissionReference === r.admissionReference);
     if (selected) insist(canonical(selected) === canonical(signed), "recognition_admission_changed", 503);
     if (purpose === "effect") insist(selected, "recognition_admission_changed", 503);
+    const client = megaethReadClient(undefined, d.rpcUrl);
     const admitted = async () => {
       await admissions.registration(r, purpose === "effect");
       insist((await admissions.observation(r, selectionFor(r).selectionDigest)).state === "attached", "recognition_admission_unattached", 503);
       if (purpose === "effect") requireOwnerGrantTime(r.grant);
     };
-    const currentConfiguration = async () => {
+    const configurationWith = async (read: (options: { expectedLearningRecords?: Address }) => Promise<CommunityConfig>) => {
       insist(env.RECOGNITION_CONFIGURATION_JSON === canonical(record) || canonical(JSON.parse(env.RECOGNITION_CONFIGURATION_JSON)) === canonical(record),
         "recognition_configuration_changed", 409);
       await admitted();
-      const config = await readPinnedManagedCommunity(r, {
+      const config = await read({
         expectedLearningRecords: managedPrivatePracticeTarget(publishing, r.scope.communityId),
       });
       await admitted();
       insist(canonical(config.policies.recognition) === canonical(c.profile), "recognition_profile_changed", 403);
       return config;
     };
+    const currentConfiguration = async () => {
+      const config = await configurationWith((options) => readPinnedManagedCommunity(r, options));
+      sharedViews.seen(config.communityId, hashJson(config));
+      return config;
+    };
+    // The database's own checks run every time. Only the chain is shared.
+    const planningConfiguration = () => configurationWith((options) =>
+      sharedViews.read(client, { communityId: r.scope.communityId, configuration: hashJson(d.directoryProfile), endpoint: d.rpcUrl },
+        (reader) => readPinnedManagedCommunity(r, { ...options, client: reader })));
+    const live = { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
+      maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) };
     grants.set(r.scope.communityId, {
       validFrom: r.grant.validFrom,
       expiresAt: r.grant.expiresAt,
@@ -234,10 +252,9 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
           }
         : {}),
     });
-    const client = megaethReadClient(undefined, d.rpcUrl);
-    communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration,
-      chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
-        maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) },
+    communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration, planningConfiguration,
+      chain: { client, ownerVerification: { ...live, planning: { ...live, currentConfiguration: planningConfiguration,
+        view: { views: sharedViews, endpoint: d.rpcUrl } } },
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));
   }
   return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,

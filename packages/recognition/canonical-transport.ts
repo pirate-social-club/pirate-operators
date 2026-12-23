@@ -1,4 +1,4 @@
-import type { OwnerVerification } from "../community/owner-authorization-verifier.ts";
+import { forPlanning, type OwnerVerification } from "../community/owner-authorization-verifier.ts";
 import {
   canonicalPath, communityPinSourcePath,
   signCanonicalRequest,
@@ -145,6 +145,8 @@ export interface CanonicalClientInputs {
   chain: CanonicalChainInputs;
   /** Independently selected registry/chain reader, never learned from a response. */
   currentConfiguration(): Promise<CommunityConfig>;
+  /** The same read for a first look, at most seconds old. */
+  planningConfiguration?(): Promise<CommunityConfig>;
   transport?: (request: Request) => Promise<Response>;
 }
 export function canonicalCommunityClient(
@@ -182,6 +184,9 @@ export function canonicalCommunityClient(
         ? {
             ...inputs.chain.ownerVerification,
             currentConfiguration: currentConfig,
+            ...(inputs.chain.ownerVerification.planning
+              ? { planning: { ...inputs.chain.ownerVerification.planning, currentConfiguration: currentConfig } }
+              : {}),
           }
         : undefined;
     const attemptChain: CanonicalChainInputs = ownerVerification
@@ -285,11 +290,13 @@ export function canonicalCommunityClient(
     };
     return {
       currentConfiguration: currentConfig,
-      async beginAttempt(nextObserver) {
+      async beginAttempt(nextObserver, purpose) {
         const started = Date.now();
         let opening: CommunityConfig;
         try {
-          opening = await inputs.currentConfiguration();
+          opening = purpose === "plan" && inputs.planningConfiguration
+            ? await inputs.planningConfiguration()
+            : await inputs.currentConfiguration();
         } finally {
           nextObserver?.onConfigurationRead?.(Date.now() - started, true);
         }
@@ -321,9 +328,10 @@ export function canonicalCommunityClient(
           },
         };
       },
-      async read(jobId) {
+      async read(jobId, purpose) {
         const r = await call("read", { jobId }),
-          value = await snapshot(r.data, r.config, ownerVerification);
+          value = await snapshot(r.data, r.config,
+            purpose === "plan" ? forPlanning(ownerVerification) : ownerVerification);
         insist(value.intent.jobId === jobId, "canonical_snapshot_changed", 409);
         return value;
       },
