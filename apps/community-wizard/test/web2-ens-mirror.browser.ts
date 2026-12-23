@@ -34,8 +34,8 @@ const RPC_URL = "https://rpc.example.invalid";
 const RESOLVER_ADDRESS = "0x4976fb03C32e5B8cfe2b6cCB31c09Ba78EBaBa41";
 const SAFE_BLOCK_HASH: Hex = `0x${"11".repeat(32)}`;
 
-const REGISTRY_ABI = parseAbi([
-  "function resolver(bytes32 node) view returns (address)",
+const UNIVERSAL_RESOLVER_ABI = parseAbi([
+  "function resolve(bytes name, bytes data) view returns (bytes, address)",
 ]);
 const RESOLVER_ABI = parseAbi([
   "function contenthash(bytes32 node) view returns (bytes)",
@@ -150,24 +150,17 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
       }
       if (payload.method === "eth_call") {
         const call = payload.params[0] as { to: string };
-        if (call.to.toLowerCase() === "0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e") {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: payload.id,
-            result: encodeFunctionResult({
-              abi: REGISTRY_ABI,
-              functionName: "resolver",
-              result: RESOLVER_ADDRESS,
-            }),
-          });
-        }
+        expect(call.to.toLowerCase()).toBe("0xeeeeeeee14d718c2b47d9923deab1335e144eeee");
         return Response.json({
           jsonrpc: "2.0",
           id: payload.id,
           result: encodeFunctionResult({
-            abi: RESOLVER_ABI,
-            functionName: "contenthash",
-            result: ensContenthash,
+            abi: UNIVERSAL_RESOLVER_ABI,
+            functionName: "resolve",
+            result: [
+              encodeFunctionResult({ abi: RESOLVER_ABI, functionName: "contenthash", result: ensContenthash }),
+              RESOLVER_ADDRESS,
+            ],
           }),
         });
       }

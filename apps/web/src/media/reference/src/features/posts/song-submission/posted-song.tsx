@@ -28,11 +28,14 @@ import {
   SONG_ON_HOLD_TEXT,
   SONG_PAUSED_HEADING,
   SONG_PAUSED_TEXT,
+  SONG_POSTED_HEADING,
+  SONG_POSTED_TEXT,
   SONG_SAVED_HEADING,
   SONG_SAVED_TEXT,
   songFailureMessage,
   songOnHold,
   songPaused,
+  songPosted,
   songSaved,
 } from "./song-failure.ts";
 import type { SongSubmissionItem } from "./song-submission-store.tsx";
@@ -179,8 +182,16 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
         <Match when={view().status === "published"}>
           {state(
             <IconCheckCircle aria-hidden="true" class="size-14 text-success" />,
-            "Published",
+            SONG_POSTED_HEADING,
             title(),
+            "status",
+          )}
+        </Match>
+        <Match when={songPosted(view())}>
+          {state(
+            <IconCheckCircle aria-hidden="true" class="size-14 text-success" />,
+            SONG_POSTED_HEADING,
+            SONG_POSTED_TEXT,
             "status",
           )}
         </Match>

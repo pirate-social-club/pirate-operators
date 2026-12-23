@@ -25,8 +25,17 @@ const MESSAGES: Record<string, string> = {
   web2_upgrade_approval_note_invalid: "The release note does not match the approved release. Nothing was approved.",
   web2_upgrade_approval_chain_late: "The network has not confirmed a recent state yet. Wait a few minutes, then approve again.",
   web2_wallet_account_changed: "Choose the account that owns this community in MOSS, then approve again.",
+  web2_wallet_address_missing: "No MOSS account is connected. Sign in to MOSS, then approve again.",
+  web2_wallet_network_changed: "MOSS used the wrong network. Nothing was approved. Try again.",
+  web2_wallet_connection_cancelled: "No account was chosen in MOSS. Nothing was approved.",
   web2_wallet_popup_blocked_retry: "Your browser blocked the MOSS window. Allow it, then approve again.",
 };
+
+/** The MOSS window: open and awaited, or closed without a signature. */
+const MOSS_LINES = {
+  waiting: "Finish in the MOSS window.",
+  closed: "The MOSS window closed. Try again.",
+} as const;
 
 function failure(error: unknown): Failure {
   const code = safeErrorCode((error as { code?: unknown } | null)?.code);
@@ -86,8 +95,14 @@ export function UpgradeApprovalPage(props: {
   view: Web2UpgradeApprovalView;
   busy?: boolean;
   failure?: Failure;
+  moss?: keyof typeof MOSS_LINES;
   onApprove?: () => void;
 }) {
+  // Which account to choose is in the view, not in the table of messages.
+  const said = (shown: Failure) =>
+    shown.code === "web2_wallet_account_changed"
+      ? `Choose the account ending in ${props.view.signing.controller.slice(-4)} in MOSS, then approve again.`
+      : shown.text;
   const title = () =>
     props.view.state === "approved"
       ? "Upgrade approved"
@@ -105,20 +120,6 @@ export function UpgradeApprovalPage(props: {
   return (
     <SetupShell>
       <SetupHeading line={props.view.address} title={title()} />
-      <Show when={props.view.state === "approved"}>
-        <p class="flex items-center gap-2 text-base leading-6" role="status">
-          <IconCheckCircle class="size-5 text-success" />
-          The server continues by itself. You can close this page.
-        </p>
-      </Show>
-      <Show when={props.failure}>
-        {(shown) => (
-          <div class="flex flex-col gap-2">
-            <SetupAlert>{shown().text}</SetupAlert>
-            <Show when={shown().code}>{(code) => <SetupErrorCode code={code()} />}</Show>
-          </div>
-        )}
-      </Show>
       <section class="flex flex-col gap-2">
         <Type as="h2" class="text-lg leading-6" variant="h2">
           Release note
@@ -155,9 +156,33 @@ export function UpgradeApprovalPage(props: {
           <Rows mono rows={props.view.details} />
         </div>
       </details>
-      <Show when={props.view.state === "review"}>
-        <SetupAction label="Approve with MOSS" loading={props.busy} onClick={props.onApprove} />
-      </Show>
+      {/* What happened stands at the button, or where it was: the page is long, and the title is out of sight there. */}
+      <div class="flex flex-col gap-2">
+        <Show when={props.view.state === "approved"}>
+          <p class="flex items-center justify-end gap-2 pt-2 text-base leading-6" role="status">
+            <IconCheckCircle class="size-5 shrink-0 text-success" />
+            The server continues by itself. You can close this page.
+          </p>
+        </Show>
+        <Show when={props.view.state === "review"}>
+          {/* One line is always kept, so that nothing moves when it fills. */}
+          <p class="flex justify-end text-sm leading-6 text-muted-foreground" role="status">
+            {props.moss ? MOSS_LINES[props.moss] : "\u00a0"}
+          </p>
+        </Show>
+        {/* The saved state decides: once approved, a refusal or a lost reply no longer counts. */}
+        <Show when={props.view.state !== "approved" && props.failure}>
+          {(shown) => (
+            <div class="flex flex-col gap-2">
+              <SetupAlert>{said(shown())}</SetupAlert>
+              <Show when={shown().code}>{(code) => <SetupErrorCode code={code()} />}</Show>
+            </div>
+          )}
+        </Show>
+        <Show when={props.view.state === "review"}>
+          <SetupAction label="Approve with MOSS" loading={props.busy} onClick={props.onApprove} />
+        </Show>
+      </div>
     </SetupShell>
   );
 }
@@ -166,6 +191,7 @@ export function UpgradeApproval() {
   const [snapshot, setSnapshot] = createSignal<Snapshot>();
   const [shown, setShown] = createSignal<Failure>();
   const [busy, setBusy] = createSignal(false);
+  const [moss, setMoss] = createSignal<keyof typeof MOSS_LINES>();
   onSettled(() => {
     void call("state").then(setSnapshot, (error) => setShown(failure(error)));
   });
@@ -175,6 +201,7 @@ export function UpgradeApproval() {
     const { signing, planDigest } = current.view;
     setBusy(true);
     setShown(undefined);
+    setMoss("waiting");
     void (async () => {
       try {
         // This runs up to window.open before the first await, so the browser
@@ -184,12 +211,15 @@ export function UpgradeApproval() {
           expectedController: signing.controller as Address,
           requestDigest: signing.requestDigest as Hex,
         });
+        // Also a window that a blocker or a hand closed at once reads as cancelled.
+        setMoss(signed.status === "cancelled" ? "closed" : undefined);
         if (signed.status === "cancelled") return;
         if (signed.status === "error") throw Object.assign(new Error(signed.code), { code: signed.code });
         setSnapshot(
           await call("approve", current.csrf, { planDigest, requestDigest: signing.requestDigest, signature: signed.signature }),
         );
       } catch (error) {
+        setMoss(undefined);
         setShown(failure(error));
         // The server's saved state decides, also when only its reply was lost.
         await call("state").then(setSnapshot, () => {});
@@ -214,7 +244,9 @@ export function UpgradeApproval() {
         </SetupShell>
       }
     >
-      {(current) => <UpgradeApprovalPage busy={busy()} failure={shown()} onApprove={approve} view={current().view} />}
+      {(current) => (
+        <UpgradeApprovalPage busy={busy()} failure={shown()} moss={moss()} onApprove={approve} view={current().view} />
+      )}
     </Show>
   );
 }

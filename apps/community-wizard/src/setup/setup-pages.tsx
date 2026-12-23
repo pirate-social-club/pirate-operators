@@ -341,6 +341,10 @@ export function ApprovalPage(props: ApprovalPageProps) {
   const approval = () => APPROVALS[props.kind];
   const total = () => props.total ?? 3;
   const terms = () => typeof props.publishing === "object" && props.publishing;
+  // At the button: a long review page leaves the title out of sight there.
+  const failed = () => (
+    <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
+  );
   return (
     <SetupShell step="approve">
       <SetupHeading
@@ -348,17 +352,19 @@ export function ApprovalPage(props: ApprovalPageProps) {
         onBack={props.onBack}
         title={approval().title}
       />
-      <Show when={props.error}>{(error) => <SetupAlert>{APPROVAL_ERRORS[error()]}</SetupAlert>}</Show>
       <Show
         when={props.publishing !== "unavailable" && props.publishing !== "expired" && props.publishing !== "not-started"}
         fallback={
-          <SetupAlert>
-            {props.publishing === "expired"
-              ? "Publishing limits expired. Update the host publishing grant to continue."
-              : props.publishing === "not-started"
-                ? "Publishing window has not started yet. Reload setup to check again."
-                : "Publishing limits could not be verified for the current window. Reload setup to check again."}
-          </SetupAlert>
+          <>
+            {failed()}
+            <SetupAlert>
+              {props.publishing === "expired"
+                ? "Publishing limits expired. Update the host publishing grant to continue."
+                : props.publishing === "not-started"
+                  ? "Publishing window has not started yet. Reload setup to check again."
+                  : "Publishing limits could not be verified for the current window. Reload setup to check again."}
+            </SetupAlert>
+          </>
         }
       >
         <Show when={terms()} fallback={<ApprovalSummary rows={props.rows} />}>
@@ -375,6 +381,7 @@ export function ApprovalPage(props: ApprovalPageProps) {
             </div>
           )}
         </Show>
+        {failed()}
         <SetupAction
           label={props.publishing === "prepare" ? "Review limits" : "Approve"}
           loading={props.approving}
