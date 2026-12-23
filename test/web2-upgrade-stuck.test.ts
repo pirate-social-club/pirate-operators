@@ -116,6 +116,11 @@ async function restoreCutBeforeSwap(t: TestContext) {
       onRestorePhasePersisted: (phase) => { if (phase === "swapping_database") throw new Error("restore_cut"); },
     }), /restore_cut/);
   } finally { await control.closeControl(); }
+  // This process stood in for the command that was cut. After a reboot its PID
+  // can belong to root.
+  const guard = await readPrivateJSON<{ holder: { hostPid: number } }>(paths.guard);
+  guard.holder.hostPid = 1;
+  await writeFile(paths.guard, JSON.stringify(guard));
   assert.equal((await readPrivateJSON<{ phase: string }>(paths.restoring)).phase, "swapping_database");
   return { f, paths };
 }
