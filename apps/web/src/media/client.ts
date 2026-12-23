@@ -73,6 +73,8 @@ export function mediaErrorText(code: string) {
       "There’s no room for another video. Remove one in Settings, or try later.",
     media_capacity_full_unfinished:
       "You have too many unfinished videos. Finish one, or try later.",
+    media_capacity_full_waiting:
+      "Five of your dances are waiting for review. Try again after one is reviewed.",
     media_capacity_full_community:
       "Too many videos are being posted here. Try later.",
     media_capacity_full_today:

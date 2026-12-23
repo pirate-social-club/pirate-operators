@@ -3,7 +3,7 @@ import { bytes32, canonical, exact, hashText, insist, object } from "../packages
 import type {
   MediaActor, MediaIntent, MediaRecord, PublishedMediaSong,
 } from "../packages/community-media/contracts.ts";
-import type { MediaReservationFence } from "../packages/community-media/repository.ts";
+import type { MediaLimit, MediaReservationFence } from "../packages/community-media/repository.ts";
 import type { DanceCapture, DanceFence, DancePorts } from "../packages/dance/contracts.ts";
 import { DanceStore, DANCE_DB_NOW } from "../packages/dance/store.ts";
 import {
@@ -89,6 +89,19 @@ export function source3ReservationFence(fences: DanceFence[]): MediaReservationF
   // The unchanged MediaRepository contributes 17 bindings; this contributes 1.
   return compactDanceFence(fences);
 }
+
+/** Dances of one member that may wait for a reviewer at once. Each keeps its
+ * files here for up to seven days, and all members share the disk. */
+const WAITING_DANCES = 5;
+const waitingLimit = (communityId: string, accountId: string): MediaLimit => ({
+  code: "media_capacity_full_waiting",
+  sql: `(SELECT count(*) FROM community_media m WHERE m.community_id=? AND m.account_id=?
+    AND m.purpose='private-review' AND m.state='ready'
+    AND json_extract(m.body,'$.submissionId') IS NOT NULL
+    AND NOT EXISTS(SELECT 1 FROM dance_decision_intents i
+      WHERE i.review_id=json_extract(m.body,'$.submissionId'))) < ?`,
+  values: [communityId, accountId, WAITING_DANCES],
+});
 
 export class DanceSource3Bindings {
   readonly store: DanceStore;
@@ -229,7 +242,10 @@ export class DanceSource3Bindings {
     insist(original && original.intent_json === canonical(intent), "dance_source3_original_missing", 403);
     const { capture, fences } = await this.access(actor, original.capture_id, original.capture_hash);
     this.matches(capture, intent, song);
-    return source3ReservationFence([...fences, this.requestFence(actor, intent.requestId, original)]);
+    return {
+      ...source3ReservationFence([...fences, this.requestFence(actor, intent.requestId, original)]),
+      limits: [waitingLimit(this.communityId, actor.accountId)],
+    };
   }
   async preview(actor: MediaActor, media: MediaRecord) {
     actor = structuredClone(actor); media = structuredClone(media);

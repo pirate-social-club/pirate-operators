@@ -105,6 +105,30 @@ test("original capture/request survives lost commit ACK and reserves exactly one
   await f.bindings.assertSubmission(first.id, f.capture.captureHash, "0x" + f.intent.recordingSha256);
 });
 
+// Ways this limit can wrong a member: it counts dances that were decided or
+// taken back, or another member's; it refuses the repeat of an upload it already
+// took; or it does not hold, and one member fills the disk for everybody.
+test("five dances of one member may wait for a reviewer, and a decided one makes room", async t => {
+  const f = await fixture(t);
+  await f.bindings.bindIntent(f.actor, f.capture.captureId, f.capture.captureHash, f.intent);
+  const fence = await f.bindings.reservation(f.actor, f.intent, f.song);
+  const add = (n: number, patch: Partial<MediaRecord> = {}) => {
+    const r = { ...f.record, id: crypto.randomUUID(), requestId: "waiting_" + n, submissionId: dh(500 + n), ...patch };
+    f.db.sqlite.prepare(`INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,body)
+      VALUES(?,?,?,?,?,?,?,?,?)`).run(r.id, r.communityId, r.accountId, r.requestId, r.revision, r.state, r.purpose, r.expiresAt, JSON.stringify(r));
+  };
+  for (let n = 0; n < 5; n++) add(n);
+  add(5, { accountId: "another_member" });
+  add(6, { state: "withdrawn" });
+  await assert.rejects(f.repository.reserve(f.record, undefined, fence), /media_capacity_full_waiting/);
+  assert.equal(f.db.count("community_media"), 7);
+  f.db.sqlite.exec("PRAGMA foreign_keys=OFF");
+  f.db.sqlite.prepare("INSERT INTO dance_decision_intents VALUES(?,?,?,?)").run(dh(500), "decision_0", "{}", dh(1));
+  const first = await f.repository.reserve(f.record, undefined, fence);
+  add(7);
+  assert.equal((await f.repository.reserve({ ...f.record, id: crypto.randomUUID() }, undefined, fence)).id, first.id);
+});
+
 test("same song/interval never repairs a foreign request, capture, account, digest or mediaId", async t => {
   const f = await fixture(t);
   await assert.rejects(f.bindings.reservation(f.actor, f.intent, f.song), /original_missing/);
