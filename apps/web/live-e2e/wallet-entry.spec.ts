@@ -110,3 +110,18 @@ for (const [failed, opens] of [
     await expect(unavailable).toBeVisible();
     await expect(page.getByRole("button", { name: "Reload", exact: true })).toBeVisible();
   });
+
+test("Your songs says so when nobody can tell who is signed in, and Try again asks again", async ({ page }) => {
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true });
+  let down = true;
+  await page.route(origin + "/api/session", (route) =>
+    down ? route.fulfill({ status: 503, json: { error: "peer_unavailable" } }) : route.fallback());
+  await page.goto(origin + "/#/songs");
+  const main = page.getByRole("main");
+  await expect(main.getByText("Couldn’t load your songs", { exact: true })).toBeVisible();
+  await expect(main.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+  down = false;
+  await main.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(main.getByText("Couldn’t load your songs", { exact: true })).toHaveCount(0);
+  await expect(main.getByRole("button", { name: "Sign in", exact: true })).toHaveCount(0);
+});
