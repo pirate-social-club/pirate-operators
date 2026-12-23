@@ -129,9 +129,11 @@ After the block becomes safe, use authenticated status again, then repeat
 `dispatched`. The Wizard does this read. The page of a funded installation
 repeats it while it waits. For an installation without funding, the Wizard
 server repeats it every 30 seconds, also after the page has moved to “Turn on
-publishing” and after a restart. If the service does not answer, the server
+publishing”, after a restart and in the permanent service. If the service does not answer, the server
 waits longer between reads, up to 10 minutes. The read cannot redeem, fund or
-send. Keep the Wizard running until `observe` reports `closed`. Upgrade the
+send. The permanent site can start before that: it runs the same server and
+finishes the read. Keep one of the two running until `observe` reports
+`closed`. A funded installation still needs its open page. Upgrade the
 enrollment service [before the Wizard](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service).
 The exception is a Wizard from before `a2307612`, such as `586a9e81`: finish or
 upgrade it first, because it saves the pending flag in its journal and does not

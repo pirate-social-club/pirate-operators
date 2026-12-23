@@ -3,7 +3,8 @@ import type { HostedEnrollmentStatus } from "../../../packages/community-setup/l
 const READ_MS = 30_000;
 const SLOWEST_READ_MS = 600_000;
 
-/** Repeat a background read while the Wizard is open. A failure waits longer
+/** Repeat a background read while this server runs, during setup and later in
+ * the permanent service, which starts the same server. A failure waits longer
  * before the next attempt. The read asks for the next one itself. */
 export function createBackgroundRead(run: () => Promise<void>, everyMs = READ_MS) {
   let timer: ReturnType<typeof setTimeout> | undefined;

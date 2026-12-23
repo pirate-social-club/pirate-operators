@@ -420,6 +420,8 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     // This application fixture emulates the installed native binding tables it
     // uses; the guarded migration itself is exercised by the Linux installation
     // tests against their exact release schema.
+    // The bindings refer to uploaded media, so a sign-in needs that table too.
+    await apply(community.db, "apps/community-wizard/infra/migrations/0015_community_media.sql");
     await community.db.batch([
       community.db.prepare(`CREATE TABLE native_application_original(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),

@@ -302,7 +302,7 @@ Write the Learning terms as `STEP_TERMS`. These figures worked on 21 December 20
 
 The highest cost of a step is `gas` times `maxFeePerGasWei`, plus `dataFeeReserveWei`. The deployer’s balance must cover that and `danceReserveWei`, and stay below the cap. Send it 0.0015 test ETH before you start and do not touch it until Dance is verified. At the time of writing, the public MegaETH testnet faucet at `https://testnet.megaeth.com` gives 1 test ETH per 24 hours per IP address, covering the roughly 0.02 test ETH needed across steps 2 and 6.
 
-The Dance terms are a second file, written after Learning is verified. They have the same fields without `confirmation`, with `step` as `dance`, `gas` as `"320000000"` and `danceReserveWei` as `"0"`.
+The Dance terms are a second file with the same fields, with `step` as `dance`, `gas` as `"320000000"` and `danceReserveWei` as `"0"`. Write both files now, so that the reviewer can approve them together. Tools from an earlier release refuse `confirmation` in the Dance terms, so leave it out there.
 
 ```sh
 FIXED=(--inputs "$INPUTS" --inputs-sha256 "$INPUTS_SHA256")
@@ -320,9 +320,11 @@ node harness/launch-contracts.ts --action send --approve "$REVIEW_DIGEST" "${STE
 node harness/launch-contracts.ts --action verify "${STEP_ARGS[@]}"
 ```
 
-Repeat only `verify`, about once a minute, while it says `waiting`. Never repeat `send`. With `confirmation` as `included`, Learning should be verified soon after inclusion. That was not timed. At `586a9e81`, or without that line, it waits for a safe block, 2 to 10 minutes in samples.
+Repeat only `verify`, every few seconds, while it says `waiting`. Never repeat `send`. With `confirmation` as `included`, a step should be verified soon after inclusion. That was not timed. Without that line it waits for a safe block, 2 to 10 minutes in samples.
 
-Now set `STEP_TERMS` to the Dance terms, `STEP` to `dance`, and run `TERMS_ARGS`, `STEP_ARGS` and the four commands again. If `prepare` stops with `launch_contract_learning_not_verified`, the safe block has not reached Learning yet. Nothing was sent. Wait a minute and run the same `prepare` again, for up to 10 minutes. Dance itself always waits for a safe block, so its `verify` takes another 2 to 10 minutes. After 15 minutes of `waiting`, give the output to the reviewer.
+As soon as Learning is `verified`, set `STEP_TERMS` to the Dance terms, `STEP` to `dance`, and run `TERMS_ARGS`, `STEP_ARGS` and the four commands again. If `prepare` stops with `launch_contract_learning_not_verified`, Learning is not in the checked block. Nothing was sent. Run `verify` for Learning, then the same `prepare` again. After 15 minutes of `waiting`, give the output to the reviewer.
+
+The network can still replace a recent block. Dance contains its own block number, so it would then be another contract. Run Dance’s `verify` once more just before approval 4. It must say `verified` again, and it does not wait for a safe block. After anything else, stop and ask the reviewer.
 
 | Stop | What to do |
 | --- | --- |
@@ -1595,7 +1597,7 @@ Each took about 35 seconds and is given 15 minutes. `machine_outcome_unknown` fr
 
 ### Approval 4, “Turn on Study, Karaoke, and Dance”
 
-A site with songs only skips this section and continues at [Wait for the network to settle](#wait-for-the-network-to-settle).
+A site with songs only skips this section and continues at [Hand over to the permanent service](#hand-over-to-the-permanent-service).
 
 This approval sends a transaction, so it is more than a signature. It also names the owner’s wallet as the one that decides Dance results, for ten years.
 
@@ -1607,7 +1609,7 @@ This approval sends a transaction, so it is more than a signature. It also names
      else error("transaction_hash_absent") end' "$STATE/wizard/web2-activation-sidecar.json" > "$OUT/batch-before.json"
    ```
 
-2. The operator compares it with the contracts. `RESULT` is `launch-contracts-result.json` and `STOCK_PLAN` the dry run, both from step 2. `CONTROLLER` is the owner’s controller address.
+2. The operator runs `verify` for Dance from step 2 once more. It must say `verified`. This shows that Dance is still in the block that was reviewed. Then the operator compares the batch with the contracts. `RESULT` is `launch-contracts-result.json` and `STOCK_PLAN` the dry run, both from step 2. `CONTROLLER` is the owner’s controller address.
 
    ```sh
    node harness/launch-approval4.ts before \
@@ -1664,27 +1666,9 @@ If the log says `publication_nonce_fee_too_low`, the network fee is above what t
 
 With Rewards, a new publisher address ends the current prize program. Before you change it, finish every open drawing and let the winners claim: no drawing can be opened, closed or settled afterwards, and no further prize can be claimed. Claims that were accepted before the change are still paid at `/operator/rewards`. Keep the signed Rewards profile as it is in the next release, or those claims cannot be paid. While the operator address or the learning contract differs from before, paying them is refused too, but they are not lost: they can be paid once both are the same as before.
 
-### Wait for the network to settle
-
-The owner’s work is done, but leave everything running. The operator repeats these about once a minute.
-
-```sh
-node harness/launch-safe-block.ts prompt --rpc "$RPC"
-node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
-node harness/managed-machine.ts --action health "${MACHINE_ARGS[@]}" > "$RUN_OUT/health-2.json"
-```
-
-`observe` must report `closed`. The Wizard reads the settlement every 30 seconds, or up to every 10 minutes if the service was unreachable. `health` must pass again, now against a safe block. Use a new output name for each try. Expect 2 to 10 minutes after the activation, and usually less for the registration because it is older. After 20 minutes without `closed`, call the reviewer.
-
-Once both have passed, the machine approvals have done their work. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
-
-```sh
-unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
-```
-
 ### Hand over to the permanent service
 
-This is the first time the setup service stops. The administrator does this only after `closed`, the second `health` and the deletion of the five approvals.
+The owner’s work is done. Nothing here waits for a safe block. The administrator does this as soon as approval 4 has passed its check, or for a site with songs only as soon as `health` has passed. This is the first time the setup service stops.
 
 ```sh
 . "$HOME/server.env"
@@ -1713,12 +1697,30 @@ curl --fail --silent --show-error --max-time 20 "https://$SITE_HOSTNAME/health"
 
 The recorded site answered 48 seconds after the start. If it does not answer within 5 minutes, read `sudo journalctl --no-pager -n 100 -u "$WEB_UNIT"`. A new certificate normally takes seconds to a few minutes, which was not measured. If it is still pending after 15 minutes, check the A record and that ports 80 and 443 are reachable from outside. Do not restart again and again, because the certificate authority limits failed attempts.
 
-A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`. `firstSong` is `not_ready` until a song is published. `The network is confirming this community’s registration. Try again shortly.` means that the safe block is still behind. Save the [evidence of the run](BARE-SERVER-REFERENCE.md#keep-evidence-of-the-run) the same day.
+A healthy answer has `"infrastructure":"provisioned"` and `"signIn":"available"`. `firstSong` is `not_ready` until a song is published. Save the [evidence of the run](BARE-SERVER-REFERENCE.md#keep-evidence-of-the-run) the same day.
+
+### Clean up after the site is open
+
+Two things remain. Neither holds up the site.
+
+The machine approvals have done their work once `health` has passed. The Infisical administrator deletes any of these five values present in the automation folder and checks that all five names are absent. An unused recovery approval can already be absent. Check `MANAGED_ACCESS_APPROVAL_RECOVER`, `MANAGED_ACCESS_APPROVAL_INIT`, `MANAGED_ACCESS_APPROVAL_SEAL`, `MANAGED_ACCESS_APPROVAL_ATTACH` and `MANAGED_ACCESS_APPROVAL_HEALTH`. A later action needs a new approval. Then unset the machine login.
+
+```sh
+unset INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET
+```
+
+The registration’s gas budget is settled when its block is safe, 2 to 10 minutes after the registration. The permanent service does this by itself. It asks the registration service every 30 seconds, or up to every 10 minutes if that service was unreachable, also after a restart. Leave it running, and later on the same day the operator checks once:
+
+```sh
+node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
+```
+
+It must report `closed`. Until then no other community can be registered with this registrar. If it does not say so after 20 minutes, call the reviewer. This is also what shows that the network kept the registration. Nothing sends a lost registration again by itself.
 
 ## Use the permanent site
 
 1. Open the public address in a new tab and check the certificate and the name.
-2. The owner signs in there with the controller wallet. This sign-in is separate from the Wizard. Its first use needs a safe block under 10 minutes old, so try again after a minute if it refuses.
+2. The owner signs in there with the controller wallet. This sign-in is separate from the Wizard. It works as soon as the site is open. A song can be posted at once. Until the registration and approval 4 are safe, 2 to 10 minutes in samples, it says “Waiting for the network to confirm this new community.” Then it goes on by itself, within about a minute. Never post it a second time. The one exception is a song posted before approval 4: it can end with “The community’s settings changed. Nothing was published.” Then choose “Start again” on that song.
 3. Use music you have the right to publish. Add the full MP3 mix, the instrumental and the vocals in their own fields, enter a title, review and choose Post once. Keep the post’s address.
 4. Open that address in a second browser. Play the song and move to another place in it. The home page alone proves nothing.
 5. Open `/health?firstSong=wait` on the site. `firstSong` should become `ready`. The time for a first song was not measured. Look once a minute. A song check without a usable answer is repeated after 1, 2, 4, 8, 16 and 30 minutes and then hourly, for about a day. After one hour, tell the operator and do not post again.
@@ -1766,7 +1768,7 @@ The forced reset restarted the kernel without a clean stop. A power cut can also
 
 ## Run a live stream
 
-Skip this without Live. It covers storage paid for each stream. With storage you already hold, the host goes straight to the title and camera.
+Skip this without Live. It covers storage paid for each stream. With storage you already hold, the host goes straight to the title and camera. In the first minutes after setup the live pages say “Waiting for the network to confirm this new community. Paying opens in a few minutes.” Nobody can pay before that ends. Then choose “Try again”, or open the link again.
 
 An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in to the site with the same address. Nobody has shown yet that this works, so try it before you agree on a date.
 

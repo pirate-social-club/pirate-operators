@@ -4,7 +4,8 @@ import { Button, Input, Spinner } from "../design-system.ts";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
 import { LivePayerReview, TransactionLink } from "../media/live-storage-payment.tsx";
 import {
-  CheckoutUnavailable, liveCheckout, reserveWaitEnded, stillSettling, whileSettling, type LiveCheckout,
+  CheckoutUnavailable, liveCheckout, networkUnconfirmed, networkWait, reserveWaitEnded, stillSettling, whileSettling,
+  type LiveCheckout,
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState } from "./live-payment-state.ts";
 
@@ -37,7 +38,7 @@ export function LiveOrder(props: {
 }) {
   type Public = Awaited<ReturnType<LiveCheckout["status"]>>;
   type Order = { value: Public; payment: PaymentState };
-  const [order, setOrder] = createSignal<Order | "loading" | "failed">("loading");
+  const [order, setOrder] = createSignal<Order | "loading" | "failed" | "unconfirmed">("loading");
   const loaded = () => {
     const current = order();
     return typeof current === "string" ? undefined : current;
@@ -90,13 +91,13 @@ export function LiveOrder(props: {
       if (stopped) return;
       setOrder({ value, payment: initialPayment(value.view) });
       if (value.view.phase === "review") watchQuote(value.funding.expiresAtMs);
-    } catch {
-      if (!stopped) setOrder("failed");
+    } catch (error) {
+      if (!stopped) setOrder(networkUnconfirmed(error) ? "unconfirmed" : "failed");
     }
   }
   onSettled(() => { void read(); });
   function retry() {
-    if (order() !== "failed") return;
+    if (order() !== "failed" && order() !== "unconfirmed") return;
     setOrder("loading");
     void read();
   }
@@ -204,8 +205,9 @@ export function LiveOrder(props: {
   }
   return <section aria-label="Storage payment" class="grid min-w-0 gap-3 rounded-2xl border border-border-soft bg-card p-4 text-foreground sm:gap-4 sm:p-5">
     <Show when={loaded()?.value} keyed fallback={
-      <Show when={order() === "failed"} fallback={<p role="status">Checking the storage order…</p>}>
-        <p role="alert">Payment details are unavailable. Check the link and try again.</p>
+      <Show when={order() !== "loading"} fallback={<p role="status">Checking the storage order…</p>}>
+        <p role="alert">{order() === "unconfirmed" ? networkWait
+          : "Payment details are unavailable. Check the link and try again."}</p>
         <Button onClick={retry}>Try again</Button>
       </Show>
     }>
@@ -286,7 +288,7 @@ export function LivePaymentPage(props: {
       current();
       setReserved(true);
     } catch (error) {
-      if (!lifetime.signal.aborted) setProblem(stillSettling(error) ? reserveWaitEnded
+      if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait : stillSettling(error) ? reserveWaitEnded
         : "Couldn’t reserve. Ask the host before trying again.");
     } finally { if (!lifetime.signal.aborted) setBusy(false); }
   }

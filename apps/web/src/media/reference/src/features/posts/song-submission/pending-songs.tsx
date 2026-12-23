@@ -64,6 +64,10 @@ export const FEE_WAIT_PROCESSING_TEXT = "Waiting for lower fees.";
 
 export const FUNDS_WAIT_PROCESSING_TEXT = "Waiting for publishing funds.";
 
+/** The community was set up minutes ago. Nothing is published before the network
+ * confirms it for good, and then the song goes on by itself. */
+export const NETWORK_WAIT_PROCESSING_TEXT = "Waiting for the network to confirm this new community.";
+
 /** The permission was renewed and an upload is still unclear; the job goes on. */
 export const UPLOAD_CHECK_PROCESSING_TEXT = "Still checking your song.";
 
@@ -75,6 +79,8 @@ export function songWaitText(view: SongSubmissionView): string | null {
       return FEE_WAIT_PROCESSING_TEXT;
     case "publication_publisher_balance_low":
       return FUNDS_WAIT_PROCESSING_TEXT;
+    case "community_registration_confirming":
+      return NETWORK_WAIT_PROCESSING_TEXT;
     case "publication_upload_unclear":
       return UPLOAD_CHECK_PROCESSING_TEXT;
     default:
