@@ -63,6 +63,7 @@ function start(view: () => JSX.Element, script: Record<string, Reply[]>) {
     ["GET /api/public/live-payment/" + handle]: [200, { funding }],
     [reviewPath]: [200, { handle, chainId: 100, funding: { ...funding, review } }],
     [reservePath]: [200, { reserved: true }],
+    ["POST /api/live/payment-confirmation/" + handle]: [200, { handle, chainId: 100, phase: "waiting" }],
     "GET /api/live/active": [200, { active: null }],
   };
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
@@ -102,15 +103,15 @@ test("a sponsor sees what the reservation waits for, then gets exactly one", asy
   const ui = start(sponsor(invitation), {
     [reservePath]: [wait("price_update"), wait("price_update"), [200, { reserved: true }]],
   });
-  await ui.click("Reserve storage");
-  expect(ui.text()).toMatch(/updating its storage price/);
+  await ui.click("Reserve");
+  expect(ui.text()).toMatch(/Getting the price/);
   expect(ui.text()).toMatch(/Nothing is reserved yet/);
-  expect(ui.button("Reserve storage")!.disabled).toBe(true);
+  expect(ui.button("Reserve")!.disabled).toBe(true);
   await advance(5_000);
-  expect(ui.text()).toMatch(/updating its storage price/);
+  expect(ui.text()).toMatch(/Getting the price/);
   await advance(5_000);
   expect(ui.text()).toMatch(/Storage reserved/);
-  expect(ui.text()).not.toMatch(/updating its storage price/);
+  expect(ui.text()).not.toMatch(/Getting the price/);
   await advance(300_000);
   expect(ui.count(reservePath)).toBe(3);
 });
@@ -118,17 +119,17 @@ test("a sponsor sees what the reservation waits for, then gets exactly one", asy
 test("a persistent price discrepancy ends the wait and leaves the next attempt to the sponsor", async () => {
   const script = { [reservePath]: [wait("price_update")] };
   const ui = start(sponsor(invitation), script);
-  await ui.click("Reserve storage");
+  await ui.click("Reserve");
   await advance(120_000);
   expect(ui.root.querySelector('[role="alert"]')?.textContent).toMatch(/Nothing was reserved/);
-  expect(ui.text()).not.toMatch(/updating its storage price/);
+  expect(ui.text()).not.toMatch(/Getting the price/);
   const attempts = ui.count(reservePath);
   expect(attempts).toBeGreaterThan(10);
   expect(attempts).toBeLessThan(25);
   await advance(600_000);
   expect(ui.count(reservePath)).toBe(attempts);
   script[reservePath] = [[200, { reserved: true }]];
-  await ui.click("Reserve storage");
+  await ui.click("Try again");
   expect(ui.text()).toMatch(/Storage reserved/);
 });
 
@@ -138,7 +139,7 @@ test("only a confirmed refusal repeats, never a lost reply, conflict or other ou
     [500, { error: "live_quote_settling", waitingFor: "price_update" }],
     [503, "gateway"]] as Reply[]) {
     const ui = start(sponsor(invitation), { [reservePath]: [wait("price_update"), last] });
-    await ui.click("Reserve storage");
+    await ui.click("Reserve");
     await advance(5_000);
     expect(ui.root.querySelector('[role="alert"]')?.textContent).toMatch(/Couldn’t reserve/);
     await advance(300_000);
@@ -151,7 +152,7 @@ test("only a confirmed refusal repeats, never a lost reply, conflict or other ou
 test("leaving the page or changing the link ends the wait", async () => {
   for (const leave of [unmount, () => { location.hash = "#/community"; }]) {
     const ui = start(sponsor(invitation), { [reservePath]: [wait("price_update")] });
-    await ui.click("Reserve storage");
+    await ui.click("Reserve");
     leave();
     await advance(300_000);
     expect(ui.count(reservePath)).toBe(1);
@@ -187,8 +188,9 @@ test("a broadcaster waits, sees the settled price and still has to choose each p
   expect(ui.count(reservePath)).toBe(2);
   expect(ui.count("POST /api/live/setup")).toBe(1);
   await ui.click("Show payment link");
-  expect(ui.text()).toContain(amount);
-  expect(ui.button("Review wallet order")).toBeTruthy();
+  await appears(() => ui.button("Pay"), "pay offered");
+  expect(ui.text()).toContain("6.08 xBZZ");
+  expect(ui.button("Copy payment link")).toBeTruthy();
   await advance(60_000);
   expect(ui.count(reviewPath)).toBe(0);
   expect(provider.request).not.toHaveBeenCalled();
@@ -199,13 +201,12 @@ test("a payer review waits for the reserved price and refuses a new one", async 
     [reviewPath]: [wait("price_update"), [409, { error: "live_quote_changed" }]],
   });
   await advance();
-  await ui.click("Review wallet order");
-  expect(ui.text()).toMatch(/updating its storage price/);
-  expect(ui.text()).toMatch(/order hasn’t changed/);
+  await ui.click("Pay");
+  expect(ui.text()).toMatch(/Prices are still updating. Nothing was sent./);
   await advance(5_000);
-  expect(ui.text()).toMatch(/price changed, so this can’t be paid/i);
-  expect(ui.text()).toMatch(/new invitation/);
-  expect(ui.button("Connect wallet")).toBeUndefined();
+  expect(ui.text()).toMatch(/The price changed, so this order can’t be paid./);
+  expect(ui.button("Done")).toBeTruthy();
+  expect(ui.button("Pay")).toBeUndefined();
   await advance(300_000);
   expect(ui.count(reviewPath)).toBe(2);
 });
@@ -241,24 +242,21 @@ test("the payer sees the old and new allowance before choosing to change it", as
   const script: Record<string, Reply[]> = {};
   const ui = start(sponsor(payment), script);
   await advance();
-  await ui.click("Review wallet order");
-  await ui.click("Connect wallet");
-  await ui.click("Check wallet");
-  await appears(() => ui.button("Change approval"), "replacement approval");
-  expect(ui.text()).toMatch(/currently allows 5 xBZZ/);
-  expect(ui.text()).toContain("exactly " + amount);
-  expect(ui.button("Buy storage")).toBeUndefined();
+  await ui.click("Pay");
+  await appears(() => ui.button("Change allowance"), "replacement approval");
+  expect(ui.text()).toContain("Your wallet already allows 5.00 xBZZ. This changes it to 6.08.");
+  expect(ui.button("Pay 6.08 xBZZ")).toBeUndefined();
   expect(sends).toEqual([]);
   // A price update between the review and the click never opens the wallet.
   script[reviewPath] = [wait("price_update")];
-  await ui.click("Change approval");
-  await appears(() => ui.text().includes("Prices are updating. Nothing was sent"), "price notice");
+  await ui.click("Change allowance");
+  await appears(() => ui.text().includes("Prices are still updating. Nothing was sent"), "price notice");
   expect(sends).toEqual([]);
   delete script[reviewPath];
   await advance(60_000);
   expect(sends).toEqual([]);
-  await ui.click("Check wallet");
-  await ui.click("Change approval");
+  await ui.click("Check again");
+  await ui.click("Change allowance");
   await appears(() => ui.text().includes("Approval sent"), "approval notice");
   expect(sends).toEqual([ui.review.approval]);
   // The page waits for the approval by itself, also while the payer is in the wallet app.
@@ -270,13 +268,12 @@ test("the payer sees the old and new allowance before choosing to change it", as
   await advance(60_000);
   expect(ui.count(reviewPath)).toBe(away);
   expect(ui.text()).toContain("Approval sent. Waiting for it to confirm.");
-  expect(ui.button("Check wallet")).toBeUndefined();
-  expect(ui.button("Buy storage")).toBeUndefined();
+  expect(ui.button("Pay 6.08 xBZZ")).toBeUndefined();
   receipt = { status: "0x1", transactionHash: "0x" + "5".repeat(64), from: payer, to: token };
   Reflect.deleteProperty(document, "visibilityState");
   document.dispatchEvent(new Event("visibilitychange"));
   // Buying stays a separate choice.
-  await appears(() => ui.button("Buy storage"), "buy offered once the approval confirmed");
+  await appears(() => ui.button("Pay 6.08 xBZZ"), "buy offered once the approval confirmed");
   expect(ui.text()).not.toContain("Waiting for it to confirm");
   expect(sends).toHaveLength(1);
 });
@@ -301,15 +298,13 @@ test("an approval that does not confirm offers Check again and never a second ap
   }));
   const ui = start(sponsor(payment), {});
   await advance();
-  await ui.click("Review wallet order");
-  await ui.click("Connect wallet");
-  await ui.click("Check wallet");
-  await ui.click("Approve xBZZ");
+  await ui.click("Pay");
+  await ui.click("Allow 6.08 xBZZ");
   await appears(() => ui.text().includes("Waiting for it to confirm"), "approval waited for");
   expect(ui.button("Check again")).toBeUndefined();
   await advance(5 * 60_000 + 10_000);
   await appears(() => ui.button("Check again"), "check offered after a while");
-  expect(ui.button("Approve xBZZ")).toBeUndefined();
+  expect(ui.button("Allow 6.08 xBZZ")).toBeUndefined();
   await ui.click("Check again");
   await appears(() => ui.text().includes("Waiting for it to confirm"), "waiting again");
   expect(sends).toHaveLength(1);

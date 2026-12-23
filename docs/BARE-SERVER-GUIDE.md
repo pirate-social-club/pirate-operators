@@ -1763,12 +1763,12 @@ Skip this without Live. It covers storage paid for each stream. With storage you
 An order buys eight days of storage, and the site needs at least 96 hours left at the start, so pay less than four days before the event. The payer needs a direct browser wallet on Gnosis, chain `100`, with real xBZZ for the storage and a little xDAI for fees. Both are bought on public exchanges, and the amount is shown in the order. The payer signs in to the site with the same address. Nobody has shown yet that this works, so try it before you agree on a date.
 
 1. The host signs in with the `hostWallet` account and opens the site’s live page. Under “Set up a live stream”, enter a title and choose “Create invitation”.
-2. A sponsor opens the invitation link, signs in and chooses “Reserve storage”, and the host chooses “Check reservation”. A host who pays chooses “Reserve for myself”.
-3. The host chooses “Show payment link” and sends it to the sponsor, or stays on the page to pay. The quote lasts 10 minutes, so everyone should be present.
-4. The payer chooses “Review wallet order”, compares the payer, storage owner and amount, and chooses “Connect wallet”. Keep the page open and visible.
-5. The payer chooses “Check wallet”, then “Approve xBZZ”. The page waits for the approval by itself and then offers “Buy storage”. Never send tokens to the contract by hand.
-6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Storage is ready.” If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
-7. If a sponsor paid, the host chooses “Verify purchase” on their own page once, and the page then follows the purchase by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
+2. A sponsor opens the invitation link, signs in and chooses “Reserve”, and the host chooses “Check reservation”. A host who pays chooses “Reserve for myself”.
+3. The host chooses “Show payment link”, then “Copy payment link”, and sends it to the sponsor, or stays on the page to pay. The quote lasts 10 minutes, so everyone should be present.
+4. The payer chooses “Pay”. The page looks for an earlier payment, then connects the wallet and checks the order. The price is shown rounded up; the wallet shows the exact amount. Keep the page open and visible.
+5. The payer chooses “Allow … xBZZ”. The page waits for the approval by itself and then offers “Pay … xBZZ”. Never send tokens to the contract by hand.
+6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid. Storage is ready.” If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
+7. If a sponsor paid, the host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host chooses “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
 If the camera page closes, open Live again at once and choose “Resume live”. The site ends the broadcast about 40 seconds after it last heard from the camera. Other messages are in [Live messages and limits](BARE-SERVER-REFERENCE.md#live-messages-and-limits).

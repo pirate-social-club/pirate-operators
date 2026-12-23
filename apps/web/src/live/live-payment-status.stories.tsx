@@ -3,8 +3,7 @@ import { expect, fn, userEvent, within } from "storybook/test";
 import type { CommunitySessionView } from "../api-contract.ts";
 import { sponsorReview, type MountedFunding } from "../media/live-storage-review.ts";
 import { CheckoutUnavailable, type LiveCheckout } from "./live-checkout.ts";
-import { Button } from "../design-system.ts";
-import { LiveOrder, LivePaymentPage, ShareLink } from "./live-payment-status.tsx";
+import { LiveOrder, LivePageHeader, LivePaymentPage } from "./live-payment-status.tsx";
 
 const handle = "7".repeat(64);
 const invite = "1".repeat(64);
@@ -55,29 +54,52 @@ async function storageSlot(orderId: string, payerAddress: string) {
   return "pirate.live-payment.v1." + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
 
-function storedPurchaseFixture(receiptStatus: "pending" | "mined" | "reverted") {
+interface WalletFixture {
+  chain?: string;
+  /** What the wallet already allows for storage. */
+  allowance?: bigint;
+  /** Never answers, as while the payer reads the request. */
+  asks?: boolean;
+  /** A purchase this browser sent earlier, and what became of it. */
+  sent?: "pending" | "mined" | "reverted";
+}
+const hex = (value: bigint) => "0x" + value.toString(16).padStart(64, "0");
+
+function walletFixture(options: WalletFixture = {}) {
   return async () => {
     const slot = await storageSlot(order, payer);
     const previousSlot = localStorage.getItem(slot);
-    localStorage.setItem(slot, "buy:" + purchase);
+    if (options.sent) localStorage.setItem(slot, "buy:" + purchase);
+    else localStorage.removeItem(slot);
     const previousWallet = Object.getOwnPropertyDescriptor(window, "ethereum");
     Object.defineProperty(window, "ethereum", {
       configurable: true,
       writable: true,
       value: {
-        async request({ method, params }: { method: string; params?: unknown[] }) {
+        async request({ method, params }: { method: string; params?: { data?: string }[] }) {
           switch (method) {
             case "eth_requestAccounts":
             case "eth_accounts":
               return [payer];
             case "eth_chainId":
-              return "0x64";
+              return options.chain ?? "0x64";
             case "eth_getCode":
               return "0x";
+            case "eth_call":
+              return hex(params?.[0]?.data?.startsWith("0xdd62ed3e") ? options.allowance ?? 0n : total);
+            case "eth_estimateGas":
+              return "0xc350";
+            case "eth_gasPrice":
+              return "0xb2d05e00";
+            case "eth_getBalance":
+              return "0xde0b6b3a7640000";
+            case "eth_sendTransaction":
+              if (options.asks) return new Promise(() => {});
+              throw new Error("No story sends a payment.");
             case "eth_getTransactionReceipt":
-              if (params?.[0] !== purchase || receiptStatus === "pending") return null;
+              if (!options.sent || options.sent === "pending") return null;
               return {
-                status: receiptStatus === "mined" ? "0x1" : "0x0",
+                status: options.sent === "mined" ? "0x1" : "0x0",
                 transactionHash: purchase,
                 from: payer,
                 to: postage,
@@ -114,80 +136,47 @@ function quote(phase: "review" | "preparing" | "released"): MountedFunding {
   };
 }
 
+const unexpected = async (): Promise<never> => {
+  throw new Error("This example does not use this part of the checkout.");
+};
+
+function HostOrder(props: { client: LiveCheckout }) {
+  return (
+    <main class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 pb-4 sm:px-5 sm:pb-8">
+      <LivePageHeader title="Set up a live stream" onClose={fn()} />
+      <h2 class="break-words font-semibold">Saturday studio session</h2>
+      <LiveOrder handle={handle} community={community} client={props.client} payer={payer}
+        current={() => "fixture"} ready={fn()} leave={fn()} share />
+    </main>
+  );
+}
+
 function RecordedPurchase(props: { failFirstRead?: boolean; failVerification?: boolean }) {
   const funding = quote("preparing");
-  const unexpected = async (): Promise<never> => {
-    throw new Error("This example only reads and verifies a recorded purchase.");
-  };
   let attempts = 0;
-  const client: LiveCheckout = {
-    create: unexpected,
-    reserve: unexpected,
-    reserved: unexpected,
-    paymentLink: unexpected,
-    review: unexpected,
+  return <HostOrder client={{
+    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected, review: unexpected,
     status: async () => {
       if (props.failFirstRead && attempts++ === 0) throw new Error("Order unavailable");
       return { funding, view: sponsorReview(funding).view };
     },
     confirm: async (order, hash) => {
       if (order !== handle || hash !== purchase) return unexpected();
-      if (props.failVerification) throw new CheckoutUnavailable(404);
+      if (props.failVerification) throw new CheckoutUnavailable(503);
       return { phase: "ready", tx: purchase, validUntilMs: Date.now() + 60_000 };
     },
-  };
-  return (
-    <main class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
-      <div class="flex items-center justify-between gap-3">
-        <h1 class="text-xl font-semibold">Set up a live stream</h1>
-        <Button variant="ghost" onClick={fn()}>Close</Button>
-      </div>
-      <h2 class="break-words font-semibold">Saturday studio session</h2>
-      <ShareLink label="Payment link" route="live-payment" handle={handle} />
-      <LiveOrder
-        handle={handle}
-        community={funding.community}
-        client={client}
-        payer={"0x" + "1".repeat(40)}
-        current={() => "fixture"}
-        ready={fn()}
-      />
-    </main>
-  );
+  }} />;
 }
 
-function StoredPurchase() {
+/** An order nothing is recorded for yet. The service finds no payment. */
+function OpenOrder() {
   const funding = quote("review");
-  const unexpected = async (): Promise<never> => {
-    throw new Error("This example only inspects a submitted purchase.");
-  };
-  const client: LiveCheckout = {
-    create: unexpected,
-    reserve: unexpected,
-    reserved: unexpected,
-    paymentLink: unexpected,
+  return <HostOrder client={{
+    create: unexpected, reserve: unexpected, reserved: unexpected, paymentLink: unexpected,
     status: async () => ({ funding, view: sponsorReview(funding).view }),
     review: async () => ({ handle, chainId: 100, funding: { ...funding, review: reviewTerms } }),
     confirm: async () => ({ phase: "waiting" }),
-  };
-  return (
-    <main class="mx-auto grid w-full min-w-0 max-w-lg gap-3 px-4 py-4 sm:gap-5 sm:px-5 sm:py-8">
-      <div class="flex items-center justify-between gap-3">
-        <h1 class="text-xl font-semibold">Set up a live stream</h1>
-        <Button variant="ghost" onClick={fn()}>Close</Button>
-      </div>
-      <h2 class="break-words font-semibold">Saturday studio session</h2>
-      <ShareLink label="Payment link" route="live-payment" handle={handle} />
-      <LiveOrder
-        handle={handle}
-        community={funding.community}
-        client={client}
-        payer={payer}
-        current={() => "fixture"}
-        ready={fn()}
-      />
-    </main>
-  );
+  }} />;
 }
 
 const meta = {
@@ -229,24 +218,85 @@ export const AwaitingPayment: StoryObj<typeof meta> = {
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByText(amountDisplay)).toBeVisible();
-    await expect(canvas.getByText(/Fees in xDAI/)).toBeVisible();
-    await expect(canvas.getByText("Never send tokens directly to this address.")).toBeVisible();
-    await expect(canvas.getByRole("button", { name: "Sign in to pay" })).toBeEnabled();
-    await expect(canvas.queryByRole("button", { name: "Connect wallet" })).toBeNull();
+    await expect(await canvas.findByText("6.08 xBZZ")).toBeVisible();
+    await expect(canvas.getByText(/^Price held until \d+ \w+, \d\d:\d\d\.$/)).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Sign in" })).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: /^Pay/ })).toBeNull();
+  },
+};
+
+type Canvas = ReturnType<typeof within>;
+const pay = async (canvas: Canvas) => userEvent.click(await canvas.findByRole("button", { name: "Pay" }));
+async function expectDetails(canvas: Canvas) {
+  await expect(await canvas.findByRole("link", { name: "Details" })).toHaveAttribute(
+    "href", "https://gnosisscan.io/tx/" + purchase,
+  );
+  await expect(canvas.queryByRole("button", { name: /^(Pay|Allow)/ })).toBeNull();
+}
+
+export const ReadyToPay: StoryObj<typeof meta> = {
+  beforeEach: walletFixture(),
+  render: () => <OpenOrder />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText(/The fee is paid in xDAI\./)).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Pay" })).toBeEnabled();
+    await expect(canvas.getByRole("button", { name: "Copy payment link" })).toBeEnabled();
+  },
+};
+
+export const WrongNetwork: StoryObj<typeof meta> = {
+  beforeEach: walletFixture({ chain: "0x1" }),
+  render: () => <OpenOrder />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await pay(canvas);
+    await expect(await canvas.findByText("Switch your wallet to Gnosis.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Check again" })).toBeEnabled();
+  },
+};
+
+export const AllowAmount: StoryObj<typeof meta> = {
+  beforeEach: walletFixture(),
+  render: () => <OpenOrder />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await pay(canvas);
+    await expect(await canvas.findByRole("button", { name: "Allow 6.08 xBZZ" })).toBeEnabled();
+    await expect(canvas.getByText(/^Step 1 of 2\. Fee about 0\.0002 xDAI\.$/)).toBeVisible();
+  },
+};
+
+export const PayStep: StoryObj<typeof meta> = {
+  beforeEach: walletFixture({ allowance: total }),
+  render: () => <OpenOrder />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await pay(canvas);
+    await expect(await canvas.findByRole("button", { name: "Pay 6.08 xBZZ" })).toBeEnabled();
+    await expect(canvas.getByText(/^Step 2 of 2\. Fee about 0\.0002 xDAI\.$/)).toBeVisible();
+  },
+};
+
+export const ConfirmInWallet: StoryObj<typeof meta> = {
+  beforeEach: walletFixture({ allowance: total, asks: true }),
+  render: () => <OpenOrder />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await pay(canvas);
+    await userEvent.click(await canvas.findByRole("button", { name: "Pay 6.08 xBZZ" }));
+    await expect(await canvas.findByText("Confirm in your wallet.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Paying" })).toBeDisabled();
   },
 };
 
 export const VerifyPurchase: StoryObj<typeof meta> = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const link = canvas.getByRole("textbox", { name: "Payment link" });
-    await expect(link).toHaveValue(location.origin + "/#/live-payment/" + handle);
-    await expect(await canvas.findByText("Storage is ready.")).toBeVisible();
-    await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
-      "href", "https://gnosisscan.io/tx/" + purchase,
-    );
+    await expect(await canvas.findByText("Paid. Storage is ready.")).toBeVisible();
+    await expectDetails(canvas);
     await expect(canvas.getByRole("button", { name: "Open camera" })).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: "Copy payment link" })).toBeNull();
   },
 };
 
@@ -254,84 +304,61 @@ export const RetryOrder: StoryObj<typeof meta> = {
   args: { failFirstRead: true },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("alert")).toHaveTextContent("Payment details are unavailable.");
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Couldn’t load this payment. Check the link.");
     await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
-    await expect(await canvas.findByText("Storage is ready.")).toBeVisible();
+    await expect(await canvas.findByText("Paid. Storage is ready.")).toBeVisible();
     await expect(canvas.queryByRole("alert")).toBeNull();
   },
 };
 
-/** The service refuses to say more: only then is there a button. */
+/** After five failed reads the page says so, and still looks every minute. */
 export const VerificationFailed: StoryObj<typeof meta> = {
   args: { failVerification: true },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("alert")).toHaveTextContent(
-      "Couldn’t find this purchase for your account. Check the link and account.",
-    );
+    // Coming back to the page asks at once, so the story need not wait.
+    for (let turn = 0; turn < 8 && !canvas.queryByRole("alert"); turn++) {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    await expect(await canvas.findByRole("alert")).toHaveTextContent("Couldn’t check. Don’t pay again.");
     await expect(canvas.getByRole("button", { name: "Check again" })).toBeEnabled();
+    await expectDetails(canvas);
     await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
   },
 };
 
 export const SubmittedAfterReload: StoryObj<typeof meta> = {
-  beforeEach: storedPurchaseFixture("pending"),
-  render: () => <StoredPurchase />,
+  beforeEach: walletFixture({ sent: "pending" }),
+  render: () => <OpenOrder />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Review wallet order" }));
-    await expect(
-      await canvas.findByText("Not found yet. Don’t pay again."),
-    ).toBeVisible();
-    await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
-      "href", "https://gnosisscan.io/tx/" + purchase,
-    );
-    await expect(canvas.queryByText(/Approve the exact amount, then buy storage/)).toBeNull();
-    await expect(canvas.queryByText(/Start within about four days/)).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Connect wallet" })).toBeEnabled();
-    await expect(canvas.queryByRole("button", { name: "Approve xBZZ" })).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Buy storage" })).toBeNull();
+    await expectDetails(canvas);
+    await expect(canvas.getByRole("status")).toHaveTextContent(/Don’t pay again\.$/);
   },
 };
 
 export const MinedReceipt: StoryObj<typeof meta> = {
-  beforeEach: storedPurchaseFixture("mined"),
-  render: () => <StoredPurchase />,
+  beforeEach: walletFixture({ sent: "mined" }),
+  render: () => <OpenOrder />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Review wallet order" }));
-    await userEvent.click(await canvas.findByRole("button", { name: "Connect wallet" }));
-    await userEvent.click(await canvas.findByRole("button", { name: "Check wallet" }));
-    await expect(await canvas.findByText("Purchase mined. Don’t pay again.")).toBeVisible();
-    await expect(canvas.queryByText("This browser already submitted a purchase. Don’t pay again.")).toBeNull();
-    await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
-      "href", "https://gnosisscan.io/tx/" + purchase,
-    );
-    await expect(canvas.queryByRole("button", { name: "Approve xBZZ" })).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Buy storage" })).toBeNull();
+    await expectDetails(canvas);
+    await expect(await canvas.findByText("Checking your payment. Don’t pay again.")).toBeVisible();
     await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Verify purchase" })).toBeNull();
   },
 };
 
 export const RevertedReceipt: StoryObj<typeof meta> = {
-  beforeEach: storedPurchaseFixture("reverted"),
-  render: () => <StoredPurchase />,
+  beforeEach: walletFixture({ sent: "reverted" }),
+  render: () => <OpenOrder />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole("button", { name: "Review wallet order" }));
-    await userEvent.click(await canvas.findByRole("button", { name: "Connect wallet" }));
-    await userEvent.click(await canvas.findByRole("button", { name: "Check wallet" }));
-    await expect(
-      await canvas.findByText("The purchase reverted. Check the transaction and payment status before starting a new order."),
-    ).toBeVisible();
-    await expect(canvas.queryByText("This browser already submitted a purchase. Don’t pay again.")).toBeNull();
-    await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
-      "href", "https://gnosisscan.io/tx/" + purchase,
-    );
-    await expect(canvas.queryByRole("button", { name: "Approve xBZZ" })).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Buy storage" })).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Check again" })).toBeEnabled();
+    await expect(await canvas.findByText(
+      /^Payment failed\. No storage was bought\. After \d\d:\d\d, start with a new invitation\.$/, {}, { timeout: 5000 },
+    )).toBeVisible();
+    await expectDetails(canvas);
+    await expect(canvas.getByRole("button", { name: "Done" })).toBeEnabled();
   },
 };
 
@@ -364,11 +391,10 @@ export const ReserveWaitingForPriceUpdate: StoryObj<typeof meta> = {
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const reserve = await canvas.findByRole("button", { name: "Reserve storage" });
+    const reserve = await canvas.findByRole("button", { name: "Reserve" });
     await userEvent.click(reserve);
-    await expect(await canvas.findByRole("status")).toHaveTextContent(
-      /Swarm is updating its storage price\..*Nothing is reserved yet\./,
-    );
+    await expect(await canvas.findByText("Getting the price")).toBeVisible();
+    await expect(canvas.getByRole("status")).toHaveTextContent("Nothing is reserved yet.");
     await expect(reserve).toBeDisabled();
   },
 };
@@ -396,16 +422,12 @@ export const ReleasedOrder: StoryObj<typeof meta> = {
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByText(amountDisplay)).toBeVisible();
+    await expect(await canvas.findByText("6.08 xBZZ")).toBeVisible();
     await expect(
-      await canvas.findByText("This storage no longer covers a replay. The host can set up a new stream."),
+      canvas.getByText("No longer covers a full replay. The host can set up a new stream."),
     ).toBeVisible();
-    await expect(canvas.queryByText(/Purchase recorded/)).toBeNull();
-    await expect(canvas.getByRole("link", { name: /Purchase transaction/ })).toHaveAttribute(
-      "href", "https://gnosisscan.io/tx/" + purchase,
-    );
-    await expect(canvas.queryByRole("button", { name: "Sign in to pay" })).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Review wallet order" })).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Open camera" })).toBeNull();
+    await expectDetails(canvas);
+    await expect(canvas.getByRole("button", { name: "Done" })).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: "Sign in" })).toBeNull();
   },
 };
