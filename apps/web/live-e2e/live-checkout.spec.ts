@@ -516,10 +516,11 @@ test("a pending purchase stays visible across failed checks, a disappearance and
     await expect(pay).toHaveCount(0);
   }
   // Any other failed read is no answer: the page keeps what it knew and asks on.
-  await again.click();
   for (const failure of [503, "timeout", "malformed"] as const) {
     service = failure;
-    await page.waitForRequest(/payment-confirmation/, {timeout: 15_000});
+    const asked = page.waitForRequest(/payment-confirmation/, {timeout: 15_000});
+    if (failure === 503) await again.click();
+    await asked;
     await expect(link).toHaveAttribute("href", "https://gnosisscan.io/tx/" + pending);
     await expect(pay).toHaveCount(0);
   }
