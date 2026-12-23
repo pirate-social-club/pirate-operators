@@ -190,7 +190,12 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       );
     } catch (error) {
       if (!current() || generation !== revision) return;
-      setError(readableError(error, "Try again."));
+      // Opening only reads, so there is nothing to confirm.
+      setError(
+        (error as { code?: string }).code === "learning_response_uncertain"
+          ? "Check your connection."
+          : readableError(error, "Try again."),
+      );
     }
   }
   function observe(lesson: StudyLesson) {

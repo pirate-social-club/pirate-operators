@@ -72,6 +72,8 @@ export interface KaraokePracticeSurfaceProps {
   bestCombo?: number;
   /** Start-screen feedback; result recovery notices belong to the page overlay. */
   startError?: string;
+  /** Said above Start, with the words still on screen. */
+  microphoneError?: string;
   /** Route-owned recovery status rendered above the activity actions. */
   statusSlot?: JSX.Element;
   /** The results screen stays up while the next take is requested, so
@@ -303,6 +305,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
           secondaryLabel={footerKind() === "start" && resultsFooter() ? "Sing again" : undefined}
           secondaryLoading={resultsFooter() && (busy() || Boolean(props.restarting))}
           topSlot={props.statusSlot}
+          error={footerKind() === "start" && !ended() && !busy() ? props.microphoneError : undefined}
         />
       ) : undefined}
       header={showHeader() ? (
