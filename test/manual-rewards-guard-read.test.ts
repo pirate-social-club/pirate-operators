@@ -23,9 +23,7 @@ import {
 // Failures listed before the code: an unused ID read as cancelled, a record that
 // disagrees with its event, someone else's event, a lookalike contract, changed
 // code, a missing or doubled event, a failed or moved receipt, a record older
-// than the payment, and a chain that reorganizes during the read. Also a payment
-// from the operator's other account read as unpaid, before or after it is safe,
-// and that account's cancellation read as final.
+// than the payment, and a chain that reorganizes during the read.
 // Real viem RPC decoding. The chain's answers are explicitly simulated.
 const code = "0x6001600155",
   pin = {
@@ -77,8 +75,6 @@ const cancelledLog = () =>
 function reader() {
   const state = {
     record: (135n << 8n) | 1n,
-    other: 0n,
-    otherLatest: undefined as bigint | undefined,
     code: code as string,
     logs: [paidLog()],
     receiptLogs: undefined as ReturnType<typeof log>[] | undefined,
@@ -116,22 +112,17 @@ function reader() {
             case "eth_call": {
               const call = args[0] as { to: string; data: string };
               assert.equal(call.to.toLowerCase(), pin.address);
-              const read = (account: string) =>
+              assert.equal(
+                call.data,
                 encodeFunctionData({
                   abi: payOnceAbi,
                   functionName: "records",
-                  args: [account as Hex, id],
-                });
-              const answer = (record: bigint) =>
-                encodeAbiParameters([{ type: "uint256" }], [record]);
-              if (call.data === read(p.operatorWallet) && args[1] === "latest")
-                return answer(state.otherLatest ?? state.other);
+                  args: [p.payoutWallet as Hex, id],
+                }),
+              );
               // Older state is never needed, so a pruned node is enough.
               assert.equal(BigInt(args[1] as string), 200n);
-              if (call.data === read(p.operatorWallet))
-                return answer(state.other);
-              assert.equal(call.data, read(p.payoutWallet));
-              return answer(state.record);
+              return encodeAbiParameters([{ type: "uint256" }], [state.record]);
             }
             case "eth_getLogs": {
               const filter = args[0] as {
@@ -204,31 +195,6 @@ test("one safe-block record finds the payment or cancellation after every wallet
   unused.state.record = 0n;
   assert.equal(await unused.read(), null);
   assert.ok(!unused.state.calls.includes("eth_getLogs"));
-});
-
-test("a payment sent from the operator's other account is found, and blocks a second one until it is safe", async () => {
-  const other = reader();
-  other.state.record = 0n;
-  other.state.other = (135n << 8n) | 1n;
-  other.state.logs = [paidLog(stranger, "0x0"), paidLog(p.operatorWallet)];
-  const proof = await other.read();
-  assert.equal(proof?.account, p.operatorWallet);
-  assert.deepEqual(proof?.paid, {
-    token: p.token,
-    recipient,
-    amountAtomic: "180000",
-  });
-
-  const pending = reader();
-  pending.state.record = 0n;
-  pending.state.otherLatest = (201n << 8n) | 1n;
-  await assert.rejects(pending.read(), /reward_payment_other_account/);
-
-  // The payout account can still pay after the other account cancels.
-  const cancelled = reader();
-  cancelled.state.record = 0n;
-  cancelled.state.other = (135n << 8n) | 2n;
-  assert.equal(await cancelled.read(), null);
 });
 
 test("a payment is refused when the contract, record, event, receipt or chain does not agree", async () => {

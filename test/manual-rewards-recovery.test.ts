@@ -206,57 +206,6 @@ test("a payment that lands below a replaced latest block still settles and frees
   }
 });
 
-test("a prize paid from the operator's other account settles once, leaves the reserve whole and cannot be paid again", async () => {
-  const { f, learner, payment } = await ready();
-  try {
-    await f.payments.dispatch(payment.paymentId, "pay", "attempt_001");
-    const hash = rewardHash(240),
-      wallet = rewardTestProfile.operatorWallet,
-      row = {
-        ...f.receipt(hash, learner.wallet, payment.amountAtomic),
-        sender: wallet,
-      };
-    await f.payments.outcome(payment.paymentId, "attempt_001", "unknown", hash);
-    const proof = { ...f.guard(payment, hash, [row]), account: wallet };
-    for (const patch of [
-      { account: `0x${"99".repeat(20)}` },
-      { paid: null, transfers: [] },
-      { transfers: [{ ...row, sender: payment.sender }] },
-    ]) {
-      f.guards.set(payment.guardNonce, { ...proof, ...patch });
-      await assert.rejects(
-        f.payments.reconcile(payment.paymentId),
-        /reward_(payment|guard)_receipt_mismatch/,
-      );
-    }
-    f.guards.set(payment.guardNonce, proof);
-    await assert.rejects(
-      f.payments.dispatch(payment.paymentId, "pay", "attempt_002"),
-      /reward_payment_already_resolved/,
-    );
-    assert.equal(
-      (await f.store.payment(payment.paymentId)).state,
-      "confirmed",
-    );
-    assert.equal(
-      (await f.store.credits(learner.accountId))[0].paid_atomic,
-      payment.amountAtomic,
-    );
-    await assert.rejects(
-      f.payments.prepare("payment_002", learner.accountId),
-      /reward_payment_credit_limit/,
-    );
-    assert.deepEqual(
-      await f.store
-        .statement("SELECT reserved_atomic,paid_atomic FROM reward_inventory")
-        .first(),
-      { reserved_atomic: "0", paid_atomic: "0" },
-    );
-  } finally {
-    await f.dispose();
-  }
-});
-
 test("a payment winning the cancellation race is paid once; ambiguous or malformed guard receipts cannot release money", async () => {
   const { f, learner, payment } = await ready();
   try {

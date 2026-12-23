@@ -82,7 +82,8 @@ export async function readPaymentGuard(
   insist(payOnceReady(pin), "reward_pay_once_not_deployed", 503);
   insist(isPayOnceId(raw), "reward_guard_namespace_invalid", 409);
   const id = payOnceId(raw),
-    contract = pin.address as Hex;
+    contract = pin.address as Hex,
+    payer = p.payoutWallet as Hex;
   const safe = await client.getBlock({ blockTag: "safe" });
   const code = await client.getCode({
     address: contract,
@@ -93,33 +94,16 @@ export async function readPaymentGuard(
     "reward_pay_once_code_changed",
     409,
   );
-  const readRecord = (account: string, latest = false) =>
+  const readRecord = () =>
     client.readContract({
       address: contract,
       abi: payOnceAbi,
       functionName: "records",
-      args: [account as Hex, id],
-      ...(latest ? {} : { blockNumber: safe.number }),
+      args: [payer, id],
+      blockNumber: safe.number,
     });
   // Zero is unused. Otherwise it is (block number << 8) | status.
-  let payer = p.payoutWallet,
-    record = await readRecord(payer);
-  // PayOnce records whichever account the wallet sent from. The operator's
-  // sign-in account is the other one in that wallet: if it paid this ID, the
-  // winner has the prize. Until that is safe, refuse to pay or cancel. Its
-  // cancellation means nothing, because the payout account can still pay.
-  if (record === 0n && p.operatorWallet !== payer) {
-    const other = await readRecord(p.operatorWallet);
-    if ((other & 0xffn) === 1n) {
-      payer = p.operatorWallet;
-      record = other;
-    } else
-      insist(
-        ((await readRecord(p.operatorWallet, true)) & 0xffn) !== 1n,
-        "reward_payment_other_account",
-        409,
-      );
-  }
+  const record = await readRecord();
   if (record === 0n) return null;
   const status = record & 0xffn,
     height = record >> 8n;
@@ -146,7 +130,7 @@ export async function readPaymentGuard(
       !e.removed &&
       e.blockHash === block.hash &&
       e.args.id === id &&
-      e.args.payer.toLowerCase() === payer,
+      e.args.payer.toLowerCase() === p.payoutWallet,
   );
   insist(
     matches.length === 1 && matches[0].logIndex !== null,
@@ -175,7 +159,7 @@ export async function readPaymentGuard(
   insist(
     recorded.eventName === (status === 1n ? "Paid" : "Cancelled") &&
       recorded.args.id === id &&
-      recorded.args.payer.toLowerCase() === payer,
+      recorded.args.payer.toLowerCase() === p.payoutWallet,
     "reward_guard_receipt_changed",
     409,
   );
@@ -194,13 +178,13 @@ export async function readPaymentGuard(
     (await client.getBlock({ blockNumber: height })).hash === block.hash &&
       (await client.getBlock({ blockNumber: safe.number })).hash ===
         safe.hash &&
-      (await readRecord(payer)) === record,
+      (await readRecord()) === record,
     "reward_guard_reorged",
     409,
   );
   return {
     chainId: 6343,
-    account: payer,
+    account: p.payoutWallet,
     nonce: raw,
     transactionHash: event.transactionHash,
     blockHash: block.hash,
