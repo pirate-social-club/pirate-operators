@@ -4,10 +4,14 @@
 // - its nonce stays taken, so nobody can post on the site any more;
 // - it is posted all the same, or signed again without its author;
 // - it is closed before a receipt proves that it was refused, or its fee stays held;
-// - its author is refused the same recording because of their own lost song.
+// - its author is refused the same recording because of their own lost song;
+// - it is sent without a valid permission, on the word of a node that lags
+//   behind, twice by two workers, or again at once after a restart.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { communityScheduled } from "../services/community-application.ts";
+import { firstSongRuntime } from "../services/first-song-runtime.ts";
+import { freeOutdatedNonce } from "../services/outdated-publisher-nonce.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 test("a lost song ends after a new revision and its author can post it again", { timeout: 240_000 }, async (t) => {
@@ -56,4 +60,71 @@ test("a lost song ends after a new revision and its author can post it again", {
   const again = await f.publish(owner);
   assert.equal(again.job.phase, "published");
   assert.notEqual(again.jobId, lost.jobId);
+});
+
+test("the bytes of a lost song go out once, and only while that is proven and permitted", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const { env, db, deployment } = f.application;
+  f.chain.dropNextBroadcast();
+  const lost = await f.publish(await f.login(), { stopWhenPostUnconfirmed: true });
+  assert.equal(lost.job.phase, "uncertain");
+  await f.chain.nextRevision();
+
+  const { posting } = firstSongRuntime(env, f.chain.current(), async () => f.chain.current(), deployment),
+    { client, ownerGrant } = posting,
+    now = Date.now(),
+    before = f.chain.effects.broadcasts,
+    sent = () => f.chain.effects.broadcasts - before,
+    reservations = () =>
+      db.prepare("SELECT count(*) AS n FROM transaction_guards WHERE guard_id LIKE 'outdated-resend:%'").first<number>("n"),
+    /** The same node, with one kind of answer replaced. */
+    answering = (method: string, answer: (...args: unknown[]) => unknown) => ({
+      ...posting,
+      client: new Proxy(client, {
+        get: (target, name) => (name === method ? answer : Reflect.get(target, name)),
+      }),
+    });
+  assert.ok(ownerGrant);
+
+  await freeOutdatedNonce(posting, () => ownerGrant.expiresAt * 1000);
+  assert.equal(sent(), 0, "the permission has ended");
+
+  type Read = Parameters<typeof client.readContract>[0];
+  const revision = (present: (call: number) => bigint) => {
+    let calls = 0;
+    return answering("readContract", async (input) => {
+      const value = await client.readContract(input as Read);
+      return (input as Read).functionName === "getCommunity"
+        ? { ...(value as object), configurationRevision: present(++calls) }
+        : value;
+    });
+  };
+  await freeOutdatedNonce(revision(() => 1n), () => now);
+  assert.equal(sent(), 0, "the node still reports the earlier configuration");
+  await freeOutdatedNonce(answering("getTransactionCount", async () => 1_000), () => now);
+  assert.equal(sent(), 0, "the nonce is not the next one");
+  await freeOutdatedNonce(answering("getTransaction", async () => ({})), () => now);
+  assert.equal(sent(), 0, "the node still has it");
+  await freeOutdatedNonce(
+    answering("getBlock", async (input) => ({
+      ...(await client.getBlock(input as Parameters<typeof client.getBlock>[0])),
+      baseFeePerGas: 10n ** 18n,
+    })),
+    () => now,
+  );
+  assert.equal(sent(), 0, "the network fee is above what it may pay");
+  assert.equal(await reservations(), 0);
+
+  // The facts change between the reservation and the send, as after a restart.
+  await freeOutdatedNonce(revision((call) => (call === 1 ? 2n : 1n)), () => now);
+  assert.equal(sent(), 0, "decided again right before the send");
+  assert.equal(await reservations(), 1);
+  await freeOutdatedNonce(posting, () => now);
+  assert.equal(sent(), 0, "this interval is used");
+
+  const later = () => now + 300_000;
+  await Promise.all([freeOutdatedNonce(posting, later), freeOutdatedNonce(posting, later)]);
+  assert.equal(sent(), 1, "two workers send it once");
 });
