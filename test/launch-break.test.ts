@@ -233,8 +233,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       },
       has: async at => grants.has(at.secretName),
       read: async at => ({ value: grants.get(at.secretName)!, version: versions.get(at.secretName) ?? 1 }),
-      create: async (at, value) => { if (/ATTACH|HEALTH/.test(at.secretName)) assert(activated);
-        assert(!grants.has(at.secretName)); grants.set(at.secretName, value); },
+      writer: async () => ({ create: async (at, value) => { if (/ATTACH|HEALTH/.test(at.secretName)) assert(activated);
+        assert(!grants.has(at.secretName)); grants.set(at.secretName, value); } }),
     }),
     host: async (_, action, data) => {
       if (action === "registration" && losses-- > 0) return { connectionLost: true };

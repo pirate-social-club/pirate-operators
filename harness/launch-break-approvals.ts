@@ -56,17 +56,28 @@ export async function recordLook(dir: string, pin: string, file: string, digest:
 }
 
 export class Denied extends Error {}
+/** Infisical keeps the new value until an administrator approves it there. */
+export class Held extends Error {}
 export const recognizeDenial = (send: PostOnce): PostOnce => async (...args) => {
   const response = await send(...args);
   if (response.status === 403) throw new Denied();
+  if (response.status === 200) {
+    let reply: unknown;
+    try { reply = JSON.parse(response.body); } catch { /* The caller refuses it. */ }
+    if (reply && typeof reply === "object" && "approval" in reply) throw new Held();
+  }
   return response;
+};
+/** `writer` logs in as the operator. Nothing is sent before its `create`. */
+export type ApprovalStore = Pick<RoleStore, "has" | "read"> & {
+  writer(): Promise<Pick<RoleStore, "create">>; replace(at: RoleLocation, value: string): Promise<void>;
 };
 type Group = "recover" | "initial" | "finish";
 type Request = {
   dir: string; step: Step; group: Group; recovered?: boolean; access: Look;
   target: { accountId: string; prefix: string; profileHash: string; packageDir: string; bindingDigest: string };
   projectId: string; cloudTokenId: string; commitment: string;
-  store(): Promise<RoleStore & { replace(at: RoleLocation, value: string): Promise<void> }>; wait(ms: number): Promise<void>;
+  store(): Promise<ApprovalStore>; wait(ms: number): Promise<void>;
   paste(values: Record<string, string>, digest: string): void;
 };
 
@@ -109,23 +120,29 @@ export async function ensureApprovals(req: Request) {
   const ours = (i: number, row: Saved) => check(known(i).includes(row.value) && (row.version === 1 || stamps.length > 1));
   const outcome = (i: number) => join(dir, "approval-" + operations[i] + ".json");
   const exists = (name: string) => lstat(name).catch(e => { if (e.code !== "ENOENT") throw e; return null; });
-  async function write(i: number, session: Awaited<ReturnType<Request["store"]>>) {
+  async function write(i: number, session: ApprovalStore, login: () => ReturnType<ApprovalStore["writer"]>) {
     if (await exists(outcome(i))) return check(recorded(i, (await read(outcome(i))).valueHash));
-    const sent = "sent-approval-" + operations[i], refused = "denied-" + operations[i];
+    const sent = "sent-approval-" + operations[i], refused = "denied-" + operations[i], held = "held-" + operations[i];
     let manual = false;
     if (await exists(join(dir, refused + ".json"))) {
       check(recorded(i, (await read(join(dir, refused + ".json"))).valueHash) && !await session.has(at(i)));
       manual = true;
-    } else if (await exists(join(dir, sent + ".json"))) {
-      // A lost POST or a change held for approval never authorizes a paste.
+    } else if (await session.has(at(i))) {
+      // Saved, but the reply was lost. A value that this program never sent is refused.
+      check(await exists(join(dir, sent + ".json")));
       ours(i, await session.read(at(i)));
     } else {
-      check(!await session.has(at(i)));
+      // Not there, also when it was sent before: the login or the connection
+      // failed. Infisical refuses a second value under one name, so sending
+      // again is safe. A held one only waits for the administrator.
+      check(!await exists(join(dir, held + ".json")));
       freshLook(access);
       if (access.canCreate) {
-        await createJSON(dir, sent, { valueHash: hash(value(i)) });
-        try { await session.create(at(i), value(i)); }
+        const writer = await login();
+        if (!await exists(join(dir, sent + ".json"))) await createJSON(dir, sent, { valueHash: hash(value(i)) });
+        try { await writer.create(at(i), value(i)); }
         catch (error) {
+          if (error instanceof Held) await createJSON(dir, held, { valueHash: hash(value(i)) });
           if (!(error instanceof Denied)) throw error;
           await createJSON(dir, refused, { valueHash: hash(value(i)) });
           check(!await session.has(at(i)));
@@ -139,8 +156,10 @@ export async function ensureApprovals(req: Request) {
   await step("approval-write-" + group, "recover", async () => {
     const session = await store();
     await guard();
+    let writer: ReturnType<ApprovalStore["writer"]> | undefined;
+    const login = () => writer ??= session.writer();
     // Both at the same time. Neither is left running when the other one fails.
-    for (const result of await Promise.allSettled(keys.map(i => write(i, session))))
+    for (const result of await Promise.allSettled(keys.map(i => write(i, session, login))))
       if (result.status === "rejected") throw result.reason;
   }, evidence(...keys.map(outcome)), async () => {
     await guard();
@@ -156,7 +175,7 @@ export async function ensureApprovals(req: Request) {
   async function settle() {
     let shown = "", failures = 0;
     const tried = new Set<string>();
-    let session: Awaited<ReturnType<Request["store"]>> | undefined;
+    let session: ApprovalStore | undefined;
     for (;;) {
       await guard();
       const block: Record<string, string> = {};

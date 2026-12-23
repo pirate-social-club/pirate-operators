@@ -167,9 +167,8 @@ export const terminal: Ports = {
     return { has: reader.has, read: reader.read, async replace({ secretPath, secretName }, secretValue) {
       await (await operator()).secrets().updateSecret(secretName, { projectId: plan.automationProject,
         environment: target.environment, secretPath, secretValue });
-    }, async create(at, value) {
-      const writer = infisicalRoleStore(await operator(), plan.automationProject, recognizeDenial(postOnce), target);
-      await writer.create(at, value);
+    }, async writer() {
+      return infisicalRoleStore(await operator(), plan.automationProject, recognizeDenial(postOnce), target);
     } };
   },
   async host(plan, action, data) {
