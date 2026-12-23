@@ -47,6 +47,8 @@ export interface RewardsApiPorts {
   chain: RewardChain;
   verification: RewardVerificationProvider;
   sources?: RewardSources;
+  /** Why the sources are missing. Nothing new may be paid until they return. */
+  sourcesError?: unknown;
   now?: () => number;
   songs?: () => Promise<{ songKey: string; title: string; postId?: string }[]>;
   /** Safe-confirmed timestamp in Unix milliseconds; absence never unlocks closing. */
@@ -468,6 +470,8 @@ export async function rewardsCommunityApi(
           body.action === "pay" || body.action === "cancel",
           "invalid_reward_payment_action",
         );
+        if (body.action === "pay" && ports.sourcesError !== undefined)
+          throw ports.sourcesError;
         return reply(
           await payments.dispatch(id, body.action, text(body.attemptId, 128)),
         );

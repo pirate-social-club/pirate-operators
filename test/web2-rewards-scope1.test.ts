@@ -1921,7 +1921,7 @@ test(
               "content-type": "application/json" }, body: JSON.stringify(body),
           }), { ...installed, ...change }, deps);
         assert.equal((await post({}, "/reserve", reserve, { ...groupPorts, publicReads: undefined })).status, 503);
-        const { checkSchedule, checkPending } = await checkMountedGates({
+        const { checkSchedule, checkPending, stale } = await checkMountedGates({
           installed, ports: groupPorts, pool: evidence.pool, operator: actor, origin,
           reserve: (change, deps) => post(change, "/reserve", reserve, deps),
         });
@@ -2074,7 +2074,7 @@ test(
         await walletJourney({
           origin, signer, learner, peer, db, offerId: reserve.offerId, cutoffAt, state,
           pool: evidence.pool, veryUrls: palmCalls, checkPending,
-          send: (request, chain) => communityFetch(request, installed, {
+          send: (request, chain, away) => communityFetch(request, away ? { ...installed, ...stale } : installed, {
             ...ports, now: () => state.now, publicReads,
             rewards: { quicknetFetch: evidence.request, songs: ports.rewards.songs, chain, veryFetch: groupPalm },
           }),

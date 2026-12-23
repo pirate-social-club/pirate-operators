@@ -118,5 +118,5 @@ export async function checkMountedGates(input: {
     assert.equal(operator.probes(), count + 1);
     assert.equal(guards, 1);
   }
-  return { checkSchedule, checkPending };
+  return { checkSchedule, checkPending, stale };
 }

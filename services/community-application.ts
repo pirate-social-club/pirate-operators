@@ -1818,11 +1818,26 @@ async function communityFetchBusiness(
             })
           : undefined;
       const chain = ports.rewards?.chain ?? rewardChain();
-      const groupSources = profile.mode === "quicknet-6343"
+      // A payment already sent must settle, and balances must load, while the
+      // Karaoke operator restarts. These routes read no drawing source. The
+      // operator page and dispatch go on without one, but dispatch then only
+      // cancels. Everything else still needs the operator.
+      const group = profile.mode === "quicknet-6343";
+      const withoutSources = group && (
+        (request.method === "GET" && /^\/api\/rewards\/(?:wallet|credits)$/.test(url.pathname)) ||
+        /^\/api\/operator\/rewards\/payments\/[^/]+\/(?:outcome|transaction|recover|reconcile|cancel)$/.test(url.pathname));
+      const sourcesOptional = url.pathname === "/api/operator/rewards" ||
+        /^\/api\/operator\/rewards\/payments\/[^/]+\/dispatch$/.test(url.pathname);
+      let sourcesError: unknown;
+      const groupSources = group && !withoutSources
         ? await installedQuicknet(env, config, privatePractice, profile, ports, chain)
+          .catch((error: unknown) => {
+            if (!sourcesOptional) throw error;
+            sourcesError = error;
+            return undefined;
+          })
         : undefined;
-      const sources =
-        groupSources ??
+      const sources = group ? groupSources :
         ports.rewards?.sources ??
         web2SimulatedSources ??
         web2LiveTestnetSources ??
@@ -1924,6 +1939,7 @@ async function communityFetchBusiness(
           chain,
           verification,
           sources,
+          ...(sourcesError === undefined ? {} : { sourcesError }),
           now: ports.now,
           confirmedCutoffTimestamp: groupSources ? readChainCutoffTimestamp :
             ports.rewards?.confirmedCutoffTimestamp ??
