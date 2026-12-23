@@ -26,6 +26,7 @@ import {
 } from "./public-checked-state.ts";
 import { openClips } from "./public-clips.ts";
 import type { PublicResultStore } from "./public-result-store.ts";
+import { newestIsYoung } from "./public-slow-chain.ts";
 import { openSongs } from "./public-song-feed.ts";
 
 /** The opening is given up after this long. The full check runs beside it. */
@@ -180,13 +181,12 @@ async function changesSince(
       client.getBlock({ blockTag: "latest" }),
       client.getBlock({ blockTag: "safe" }),
     ]),
-    seconds = BigInt(Math.floor((input.now ?? Date.now)() / 1000)),
-    young = (block: { timestamp: bigint }) =>
-      seconds - block.timestamp <= input.maxSafeBlockAgeSeconds;
+    seconds = BigInt(Math.floor((input.now ?? Date.now)() / 1000));
   insist(chainId === directory.chainId, "wrong_application_chain", 503);
   // An older safe block only means a chain that is slow to confirm.
   insist(
-    young(latest) && seconds >= safe.timestamp,
+    newestIsYoung(latest.timestamp, seconds, input.maxSafeBlockAgeSeconds) &&
+      seconds >= safe.timestamp,
     "community_authority_unavailable",
     503,
   );
